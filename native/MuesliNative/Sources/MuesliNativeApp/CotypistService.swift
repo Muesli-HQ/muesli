@@ -32,9 +32,10 @@ final class CotypistService {
     private var engineTask: Task<CotypistEngine, Error>?
     /// The model `engineTask` loads; another selection replaces the engine and frees the old one.
     private var engineModel: CotypistModel?
-    /// Screen OCR per app with the document it was read from, refreshed in the background through
-    /// the dictation context plumbing. Used only while that document is still the focused one.
-    private var screenText: [String: (text: String, at: Date, document: String?)] = [:]
+    /// Screen OCR per app — its lines, placed on screen, and the focused field's frame — with the
+    /// document it was read from, refreshed in the background through the dictation context
+    /// plumbing. Used only while that document is still the focused one.
+    private var screenText: [String: (lines: [OCRLine], field: CGRect?, at: Date, document: String?)] = [:]
     private var screenInFlight: Set<String> = []
     /// The text before the caret for recent suggestions, keyed by the suggestion's ID (sent with the
     /// reply and returned with its outcome), so an outcome is recorded with the sentence it completed.
@@ -205,9 +206,12 @@ final class CotypistService {
             // Only with a known document: without one, OCR from another tab or chat could slip in.
             if let document {
                 refreshScreenIfNeeded(bundleID: bundleID, document: document)
-                if let screen = screenText[bundleID], screen.document == document, !screen.text.isEmpty {
-                    prompt = screen.text + "\n\n" + prompt
-                    source += "+ocr"
+                if let screen = screenText[bundleID], screen.document == document {
+                    let text = Self.promptReadyScreenText(screen.lines, field: screen.field, typed: textBeforeCaret)
+                    if !text.isEmpty {
+                        prompt = text + "\n\n" + prompt
+                        source += "+ocr"
+                    }
                 }
             }
         }
@@ -334,9 +338,9 @@ final class CotypistService {
             )
             guard epoch == privacyEpoch, !ContentPrivacy.shared.isEnabled else { return }
             screenInFlight.remove(bundleID)
-            let text = captured.bundleID == bundleID ? Self.promptReadyScreenText(captured.ocrText) : ""
-            screenText[bundleID] = (text, Date(), captured.documentIdentifier)
-            log("OCR \(text.count) chars")  // lengths only, and no app: that's kept only for accepted suggestions
+            let lines = captured.bundleID == bundleID ? captured.ocrLines : []
+            screenText[bundleID] = (lines, captured.focusedElementFrame, Date(), captured.documentIdentifier)
+            log("OCR \(lines.count) lines")  // counts only, and no app: that's kept only for accepted suggestions
         }
     }
 
@@ -354,20 +358,47 @@ final class CotypistService {
     }
 
     /// OCR comes back as a column of short lines (labels, buttons, chat rows); fed as-is, a base model
-    /// expects another short line and predicts a line break. Keep lines of 3+ words, nearest the
-    /// bottom of the window (the conversation or document around an input box), as flowing text.
-    static func promptReadyScreenText(_ ocr: String, maxCharacters: Int = 600) -> String {
-        let lines = ocr.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.split(separator: " ").count >= 3 }
+    /// expects another short line and predicts a line break. Keeps the text around the field: lines
+    /// in its column and not below it (no sidebars, toolbars or status bars), minus the user's own
+    /// text and whatever sits below it (the rest of the field), which the model would only copy.
+    /// Of what's left, lines of 3+ words nearest the field, as flowing text.
+    static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, typed: String,
+                                      maxCharacters: Int = 600) -> String {
+        var lines = lines.sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+        // A field too small to stand for a pane (a one-line box in a toolbar) doesn't crop.
+        if let field, field.width >= 120 {
+            lines = lines.filter { line in
+                let overlap = min(line.frame.maxX, field.maxX) - max(line.frame.minX, field.minX)
+                return overlap >= line.frame.width / 2 && line.frame.midY <= field.maxY
+            }
+        }
+        if let last = lines.lastIndex(where: { isOwnText($0.text, typed: typed) }) {
+            lines = lines[..<last].filter { !isOwnText($0.text, typed: typed) }
+        }
         var kept: [String] = []
         var length = 0
         for line in lines.reversed() {
-            guard length + line.count <= maxCharacters else { break }
-            kept.insert(line, at: 0)
-            length += line.count + 1
+            let text = line.text.trimmingCharacters(in: .whitespaces)
+            guard text.split(separator: " ").count >= 3 else { continue }
+            guard length + text.count <= maxCharacters else { break }
+            kept.insert(text, at: 0)
+            length += text.count + 1
         }
         return kept.joined(separator: " ")
+    }
+
+    /// Whether an OCR line shows the user's own text: most of its word pairs occur in `typed`.
+    /// Pairs rather than exact text, so an OCR misread or a line wrapped mid-sentence still matches.
+    static func isOwnText(_ line: String, typed: String) -> Bool {
+        let linePairs = wordPairs(line)
+        guard linePairs.count >= 2 else { return false }
+        let typedPairs = Set(wordPairs(typed))
+        return linePairs.filter(typedPairs.contains).count * 3 >= linePairs.count * 2
+    }
+
+    private static func wordPairs(_ text: String) -> [String] {
+        let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return zip(words, words.dropFirst()).map { "\($0) \($1)" }
     }
 
     // MARK: - History

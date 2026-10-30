@@ -12,6 +12,16 @@ struct DictationContext {
     let url: String?
     let documentIdentifier: String?
     let ocrText: String
+    /// The OCR lines with where they sit on screen, and the focused element's frame, both in
+    /// global top-left coordinates: for keeping only the text around the field (typeahead).
+    var ocrLines: [OCRLine] = []
+    var focusedElementFrame: CGRect? = nil
+}
+
+/// One line of screen OCR and its frame in global top-left screen coordinates.
+struct OCRLine: Equatable {
+    let text: String
+    let frame: CGRect
 }
 
 enum DictationContextCapture {
@@ -52,7 +62,10 @@ enum DictationContextCapture {
             selectedText: base.selectedText,
             url: base.url,
             documentIdentifier: base.documentIdentifier,
-            ocrText: ocrText
+            ocrText: ocrText,
+            ocrLines: screenContext?.lines ?? [],
+            focusedElementFrame: NSWorkspace.shared.frontmostApplication
+                .flatMap { focusedUIElement(for: $0) }.flatMap { windowFrame($0) }
         )
     }
 
@@ -468,6 +481,8 @@ struct ScreenContext {
     let documentIdentifier: String?
     let ocrText: String
     let capturedAt: Date
+    /// `ocrText` line by line, placed on screen.
+    var lines: [OCRLine] = []
 }
 
 enum ScreenContextCapture {
@@ -529,6 +544,7 @@ enum ScreenContextCapture {
             fputs("[muesli-native] screen context: focused window could not be bound for \(appName)\n", stderr)
             return nil
         }
+        let windowFrame = candidates.first { $0.id == windowID }?.frame ?? focusedFrame
         if let shouldCapture, !(await shouldCapture()) {
             return nil
         }
@@ -543,14 +559,16 @@ enum ScreenContextCapture {
         }
 
         do {
-            let text = try await ocrImage(image)
+            let observations = try await ocrImage(image)
+            let text = observations.map(\.text).joined(separator: "\n")
             fputs("[muesli-native] screen context: captured \(text.count) \(logLabel) chars from \(appName)\n", stderr)
             return ScreenContext(
                 appName: appName,
                 bundleID: bundleID,
                 documentIdentifier: focusedWindow.documentIdentifier,
                 ocrText: text,
-                capturedAt: Date()
+                capturedAt: Date(),
+                lines: observations.map { OCRLine(text: $0.text, frame: screenFrame($0.box, in: windowFrame)) }
             )
         } catch {
             fputs("[muesli-native] screen context: \(logLabel) failed: \(error)\n", stderr)
@@ -645,7 +663,16 @@ enum ScreenContextCapture {
         }
     }
 
-    private static func ocrImage(_ image: CGImage) async throws -> String {
+    /// A Vision box (normalized to the image, bottom-left origin) in global top-left coordinates,
+    /// for a screenshot of the window at `windowFrame`.
+    static func screenFrame(_ box: CGRect, in windowFrame: CGRect) -> CGRect {
+        CGRect(x: windowFrame.minX + box.minX * windowFrame.width,
+               y: windowFrame.minY + (1 - box.maxY) * windowFrame.height,
+               width: box.width * windowFrame.width,
+               height: box.height * windowFrame.height)
+    }
+
+    private static func ocrImage(_ image: CGImage) async throws -> [(text: String, box: CGRect)] {
         try await withCheckedThrowingContinuation { continuation in
             // Dispatch to background queue to avoid blocking the Swift cooperative thread pool
             DispatchQueue.global(qos: .userInitiated).async {
@@ -658,10 +685,10 @@ enum ScreenContextCapture {
                 do {
                     try handler.perform([request])
                     let observations = request.results ?? []
-                    let text = observations
-                        .compactMap { $0.topCandidates(1).first?.string }
-                        .joined(separator: "\n")
-                    continuation.resume(returning: text)
+                    let lines = observations.compactMap { observation in
+                        observation.topCandidates(1).first.map { (text: $0.string, box: observation.boundingBox) }
+                    }
+                    continuation.resume(returning: lines)
                 } catch {
                     continuation.resume(throwing: error)
                 }

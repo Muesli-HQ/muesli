@@ -1,3 +1,4 @@
+import CoreGraphics
 import Testing
 @testable import MuesliNativeApp
 
@@ -120,11 +121,47 @@ struct CotypistShaperTests {
         #expect(CotypistService.splitPartialWord("the ") == nil)
     }
 
-    @Test("screen OCR keeps sentence-like lines nearest the bottom, as flowing text")
+    /// OCR lines stacked 20 pt apart from y = 100, all starting at `x`.
+    private func ocrLines(_ texts: [String], x: CGFloat = 300, width: CGFloat = 400) -> [OCRLine] {
+        texts.enumerated().map { OCRLine(text: $1, frame: CGRect(x: x, y: 100 + CGFloat($0) * 20, width: width, height: 16)) }
+    }
+
+    @Test("screen OCR keeps sentence-like lines nearest the field, as flowing text")
     @MainActor
     func screenText() {
-        let ocr = "File\nEdit\nThe quarterly numbers look right\nSend\nThanks, I will forward them to legal today\nOK"
-        #expect(CotypistService.promptReadyScreenText(ocr) == "The quarterly numbers look right Thanks, I will forward them to legal today")
-        #expect(CotypistService.promptReadyScreenText(ocr, maxCharacters: 50) == "Thanks, I will forward them to legal today")
+        let lines = ocrLines(["File", "Edit", "The quarterly numbers look right", "Send",
+                              "Thanks, I will forward them to legal today", "OK"])
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: "")
+            == "The quarterly numbers look right Thanks, I will forward them to legal today")
+        #expect(CotypistService.promptReadyScreenText(lines.shuffled(), field: nil, typed: "", maxCharacters: 50)
+            == "Thanks, I will forward them to legal today")
+    }
+
+    @Test("screen OCR keeps only lines in the field's column and not below it")
+    @MainActor
+    func screenTextAroundField() {
+        let field = CGRect(x: 280, y: 80, width: 460, height: 120)  // lines at y 100...180 overlap it
+        let lines = ocrLines(["Can you send the quarterly numbers", "Sure, they are attached here"])
+            + [OCRLine(text: "Inbox Drafts Sent Archive", frame: CGRect(x: 0, y: 100, width: 200, height: 16)),
+               OCRLine(text: "Connected to the sync server", frame: CGRect(x: 300, y: 400, width: 400, height: 16))]
+        #expect(CotypistService.promptReadyScreenText(lines, field: field, typed: "")
+            == "Can you send the quarterly numbers Sure, they are attached here")
+        // A field too small to stand for a pane leaves the window's text as it is.
+        let tiny = CGRect(x: 300, y: 100, width: 60, height: 20)
+        #expect(CotypistService.promptReadyScreenText(lines, field: tiny, typed: "").contains("Inbox Drafts"))
+    }
+
+    @Test("screen OCR drops the user's own text and what follows it, despite OCR misreads")
+    @MainActor
+    func screenTextWithoutOwnText() {
+        let typed = "Thanks for the numbers. I will forward them to legal"
+        let lines = ocrLines(["Can you send the quarterly numbers",
+                              "Thanks for the numbers. I wi11 forward",  // the draft, misread and wrapped
+                              "them to legal",
+                              "and the board before Friday's call"])   // past the caret, in the same field
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed) == "Can you send the quarterly numbers")
+        // A line that only shares a couple of words with the draft stays.
+        #expect(!CotypistService.isOwnText("Can you send the quarterly numbers", typed: typed))
+        #expect(CotypistService.isOwnText("for the numbers. I will", typed: typed))
     }
 }
