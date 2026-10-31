@@ -364,7 +364,7 @@ final class CotypistService {
     /// Of what's left, lines of 3+ words nearest the field, as flowing text.
     static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, typed: String,
                                       maxCharacters: Int = 600) -> String {
-        var lines = lines.sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+        var lines = readingOrder(lines)
         // A field too small to stand for a pane (a one-line box in a toolbar) doesn't crop.
         if let field, field.width >= 120 {
             lines = lines.filter { line in
@@ -385,6 +385,22 @@ final class CotypistService {
             length += text.count + 1
         }
         return kept.joined(separator: " ")
+    }
+
+    /// Top to bottom, and left to right within a row. Vision often splits one visual line into
+    /// pieces whose tops differ by a point or two, so pieces centred within half a line of each
+    /// other count as one row.
+    static func readingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        var rows: [[OCRLine]] = []
+        for line in lines.sorted(by: { $0.frame.midY < $1.frame.midY }) {
+            if let first = rows.last?.first,
+               abs(line.frame.midY - first.frame.midY) < min(line.frame.height, first.frame.height) / 2 {
+                rows[rows.count - 1].append(line)
+            } else {
+                rows.append([line])
+            }
+        }
+        return rows.flatMap { $0.sorted { $0.frame.minX < $1.frame.minX } }
     }
 
     /// Whether an OCR line shows the user's own text: most of its word pairs occur in `typed`.

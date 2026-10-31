@@ -137,6 +137,16 @@ struct CotypistShaperTests {
             == "Thanks, I will forward them to legal today")
     }
 
+    @Test("screen OCR pieces of one visual line read left to right, even when the right one sits higher")
+    @MainActor
+    func screenTextReadingOrder() {
+        let lines = [OCRLine(text: "(PID 19382).", frame: CGRect(x: 520, y: 98, width: 90, height: 16)),
+                     OCRLine(text: "DevA is rebuilt and running again", frame: CGRect(x: 300, y: 101, width: 210, height: 16)),
+                     OCRLine(text: "The prompt log is on", frame: CGRect(x: 300, y: 120, width: 150, height: 16))]
+        #expect(CotypistService.readingOrder(lines).map(\.text)
+            == ["DevA is rebuilt and running again", "(PID 19382).", "The prompt log is on"])
+    }
+
     @Test("screen OCR keeps only lines in the field's column and not below it")
     @MainActor
     func screenTextAroundField() {
