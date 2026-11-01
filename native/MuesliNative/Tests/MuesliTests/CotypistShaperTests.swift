@@ -161,17 +161,48 @@ struct CotypistShaperTests {
         #expect(CotypistService.promptReadyScreenText(lines, field: tiny, typed: "").contains("Inbox Drafts"))
     }
 
-    @Test("screen OCR drops the user's own text and what follows it, despite OCR misreads")
+    @Test("screen OCR drops the user's draft and what follows it, despite OCR misreads")
     @MainActor
-    func screenTextWithoutOwnText() {
+    func screenTextWithoutDraft() {
         let typed = "Thanks for the numbers. I will forward them to legal"
         let lines = ocrLines(["Can you send the quarterly numbers",
                               "Thanks for the numbers. I wi11 forward",  // the draft, misread and wrapped
                               "them to legal",
                               "and the board before Friday's call"])   // past the caret, in the same field
         #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed) == "Can you send the quarterly numbers")
-        // A line that only shares a couple of words with the draft stays.
-        #expect(!CotypistService.isOwnText("Can you send the quarterly numbers", typed: typed))
-        #expect(CotypistService.isOwnText("for the numbers. I will", typed: typed))
+        // A dropped first word still lines up.
+        let typedWords = CotypistService.words(typed)
+        #expect(CotypistService.startsDraft(CotypistService.words("for the numbers. I will"), typed: typedWords))
+        #expect(!CotypistService.startsDraft(CotypistService.words("the numbers. I will forward"), typed: typedWords))
+    }
+
+    @Test("a line the user quotes, with the draft not yet on screen, doesn't cut the conversation below it")
+    @MainActor
+    func screenTextQuotedLine() {
+        let typed = "Thanks! On your question: can you send the quarterly numbers by Friday, yes I can"
+        let lines = ocrLines(["Can you send the quarterly numbers by Friday",
+                              "Also loop in the legal team please",
+                              "Legal wants the final draft by noon"])
+        // The quoted line goes; the messages after it stay.
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+            == "Also loop in the legal team please Legal wants the final draft by noon")
+        // With the draft on screen below them, the cut is at the draft.
+        let withDraft = lines + ocrLines(["Thanks! On your question: can you send the", "quarterly numbers by Friday, yes I can"], x: 300)
+            .map { OCRLine(text: $0.text, frame: $0.frame.offsetBy(dx: 0, dy: 100)) }
+        #expect(CotypistService.promptReadyScreenText(withDraft, field: nil, typed: typed)
+            == "Also loop in the legal team please Legal wants the final draft by noon")
+    }
+
+    @Test("short, everyday lines aren't taken for the user's text, however long the draft")
+    @MainActor
+    func screenTextEverydayLines() {
+        let typed = "I think that we should ship it on Monday, let me know what works for you and I will set it up"
+        let lines = ocrLines(["Ship it today?", "let me know", "I think that works for me",
+                              "Sounds good, merging the PR now"])
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+            == "Ship it today? let me know I think that works for me Sounds good, merging the PR now")
+        #expect(!CotypistService.repeatsTypedText("I think that works for me", typed: typed))
+        #expect(!CotypistService.repeatsTypedText("let me know if that is ok", typed: typed))  // only filler in common
+        #expect(CotypistService.repeatsTypedText("ship it on Monday, let me know what works", typed: typed))
     }
 }

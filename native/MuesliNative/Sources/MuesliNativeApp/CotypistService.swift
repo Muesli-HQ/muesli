@@ -359,9 +359,10 @@ final class CotypistService {
 
     /// OCR comes back as a column of short lines (labels, buttons, chat rows); fed as-is, a base model
     /// expects another short line and predicts a line break. Keeps the text around the field: lines
-    /// in its column and not below it (no sidebars, toolbars or status bars), minus the user's own
-    /// text and whatever sits below it (the rest of the field), which the model would only copy.
-    /// Of what's left, lines of 3+ words nearest the field, as flowing text.
+    /// in its column and not below it (no sidebars, toolbars or status bars), minus the user's draft
+    /// and whatever sits below it (the rest of the field), which the model would only copy, and
+    /// other lines that repeat the user's text. Of what's left, lines of 3+ words nearest the
+    /// field, as flowing text.
     static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, typed: String,
                                       maxCharacters: Int = 600) -> String {
         var lines = readingOrder(lines)
@@ -372,9 +373,11 @@ final class CotypistService {
                 return overlap >= line.frame.width / 2 && line.frame.midY <= field.maxY
             }
         }
-        if let last = lines.lastIndex(where: { isOwnText($0.text, typed: typed) }) {
-            lines = lines[..<last].filter { !isOwnText($0.text, typed: typed) }
+        let typedWords = words(typed)
+        if let start = lines.lastIndex(where: { startsDraft(words($0.text), typed: typedWords) }) {
+            lines = Array(lines[..<start])
         }
+        lines = lines.filter { !repeatsTypedText($0.text, typed: typed) }
         var kept: [String] = []
         var length = 0
         for line in lines.reversed() {
@@ -403,19 +406,60 @@ final class CotypistService {
         return rows.flatMap { $0.sorted { $0.frame.minX < $1.frame.minX } }
     }
 
-    /// Whether an OCR line shows the user's own text: most of its word pairs occur in `typed`.
-    /// Pairs rather than exact text, so an OCR misread or a line wrapped mid-sentence still matches.
-    static func isOwnText(_ line: String, typed: String) -> Bool {
-        let linePairs = wordPairs(line)
-        guard linePairs.count >= 2 else { return false }
-        let typedPairs = Set(wordPairs(typed))
-        return linePairs.filter(typedPairs.contains).count * 3 >= linePairs.count * 2
+    /// Whether an OCR line is where the user's draft starts on screen: its words follow the text
+    /// before the caret in order from its first word or two (allowing for misread or dropped
+    /// words), with at least three of them matched. A line the user quotes partway through their
+    /// text doesn't line up with its start, so it isn't taken for the draft.
+    static func startsDraft(_ line: [Substring], typed: [Substring]) -> Bool {
+        guard typed.count >= 3 else { return false }
+        var next = 0, matched = 0
+        for (index, word) in line.enumerated() where next < typed.count {
+            // Look a couple of words ahead: OCR can drop a word or split one in two.
+            if let hit = typed[next..<min(typed.count, next + 3)].firstIndex(of: word) {
+                if matched == 0, hit > 1 || index > 1 { return false }
+                matched += 1
+                next = hit + 1
+            } else {
+                next += 1  // a misread word still stands for one typed word
+            }
+        }
+        return matched >= 3 && matched * 3 >= min(line.count, typed.count) * 2
     }
 
-    private static func wordPairs(_ text: String) -> [String] {
-        let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }
-        return zip(words, words.dropFirst()).map { "\($0) \($1)" }
+    /// Whether an OCR line elsewhere repeats the user's text (a line they quoted, or the draft where
+    /// it doesn't line up): a run of 4+ words, two of them more than filler ("let", "the"), appears
+    /// word for word in `typed` and covers two-thirds of the line. Words merely shared, scattered
+    /// through a long draft ("I think", "works for"), don't count.
+    static func repeatsTypedText(_ line: String, typed: String) -> Bool {
+        let line = words(line), typed = words(typed)
+        guard line.count >= 4, typed.count >= 4 else { return false }
+        // The longest run of words the line and `typed` share, in order.
+        var longest = 0..<0
+        var runs = [Int](repeating: 0, count: typed.count + 1)
+        for i in line.indices {
+            var previous = 0
+            for j in typed.indices {
+                let current = runs[j + 1]
+                runs[j + 1] = line[i] == typed[j] ? previous + 1 : 0
+                if runs[j + 1] > longest.count { longest = (i + 1 - runs[j + 1])..<(i + 1) }
+                previous = current
+            }
+        }
+        let content = line[longest].filter { !fillerWords.contains(String($0)) }.count
+        return longest.count >= 4 && content >= 2 && longest.count * 3 >= line.count * 2
     }
+
+    static func words(_ text: String) -> [Substring] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }
+    }
+
+    private static let fillerWords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "if", "so", "then", "to", "of", "in", "on", "at", "for",
+        "with", "by", "from", "as", "is", "are", "was", "were", "be", "been", "am", "do", "does", "did",
+        "can", "will", "would", "should", "could", "just", "not", "no", "yes", "it", "its", "i", "me",
+        "my", "we", "us", "our", "you", "your", "he", "she", "him", "her", "they", "them", "their",
+        "this", "that", "these", "those", "there", "here", "what", "let", "have", "has", "had",
+    ]
 
     // MARK: - History
 
