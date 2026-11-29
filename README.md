@@ -148,6 +148,8 @@ After an upgrade, **Vocabulary → Words** offers a one-time review of older map
 
 Vocabulary words correct close spellings. Each token must pass the saved similarity threshold for both Jaro–Winkler similarity and edit agreement (one minus the number of spelling edits divided by the combined length of both words). An adjacent transposition counts as one edit. Optional aliases match a listed mishearing exactly. Shortcuts expand their exact spoken phrase, ignoring capitalization and preserving surrounding punctuation. For older spelling pairs, the replacement becomes the preferred word and the original spelling becomes an exact alias. Choose **Add shortcut** for a deliberate expansion. Legacy empty replacements still remove the exact phrase.
 
+When the same phrase is saved in more than one place, its use as a shortcut’s primary spoken phrase takes priority, followed by a preferred word, then an alias. For example, with the preferred word `Mail` and the shortcut `my email → person@example.org`, adding `mail` as an alternate phrase still leaves “mail” as `Mail`. Say “my email” to expand the address.
+
 ```json
 [
   { "word": "TypeScript", "kind": "vocabulary", "aliases": ["type script"] },

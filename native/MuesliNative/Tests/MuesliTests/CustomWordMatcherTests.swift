@@ -264,4 +264,15 @@ struct CustomWordMatcherApplyTests {
         ]
         #expect(CustomWordMatcher.apply(text: "use my email.", customWords: words) == "use person@example.org.")
     }
+
+    @Test("a preferred word wins a tie with an alternate shortcut phrase")
+    func preferredWordWinsOverShortcutAlias() {
+        let word = CustomWord(word: "Mail")
+        let shortcut = CustomWord(word: "my email", replacement: "person@example.org",
+                                  aliases: ["mail", "email address"], kind: .shortcut)
+        for entries in [[word, shortcut], [shortcut, word]] {
+            #expect(CustomWordMatcher.apply(text: "mail, my email, email address.", customWords: entries)
+                    == "Mail, person@example.org, person@example.org.")
+        }
+    }
 }
