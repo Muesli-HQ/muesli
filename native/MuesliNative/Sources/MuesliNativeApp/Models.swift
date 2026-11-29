@@ -1849,11 +1849,14 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
         Self.key(observed: observed, replacement: replacement)
     }
 
+    // Dismissals already on disk use the original case-insensitive key.
+    var dismissalKey: String { "\(Self.normalize(observed))->\(Self.normalize(replacement))" }
+
     func isCovered(by entries: [CustomWord]) -> Bool {
-        let target = Self.normalize(replacement)
+        let target = CustomWordDictionaryCodec.vocabularyKey(replacement)
         let trigger = Self.normalize(observed)
         return entries.contains { entry in
-            Self.normalize(entry.targetWord) == target
+            CustomWordDictionaryCodec.vocabularyKey(entry.targetWord) == target
                 && (Self.normalize(entry.word) == trigger || entry.aliases.contains { Self.normalize($0) == trigger })
         }
     }
@@ -1868,7 +1871,8 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func key(observed: String, replacement: String) -> String {
-        "\(normalize(observed))->\(normalize(replacement))"
+        let target = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(normalize(observed))->\(CustomWordDictionaryCodec.vocabularyKey(target))"
     }
 
     static func timestamp() -> String {
@@ -1962,12 +1966,18 @@ extension AppConfig {
 
 extension AppConfig {
     mutating func acceptVocabularySuggestion(_ suggestion: DictionarySuggestion) {
+        // An accepted spelling owns this alias. Other aliases and explicit shortcuts keep their bindings.
+        let target = CustomWordDictionaryCodec.vocabularyKey(suggestion.replacement)
+        for index in customWords.indices where customWords[index].kind == .vocabulary
+            && CustomWordDictionaryCodec.vocabularyKey(customWords[index].targetWord) != target {
+            customWords[index].aliases.removeAll { $0.caseInsensitiveCompare(suggestion.observed) == .orderedSame }
+        }
         if !suggestion.isCovered(by: customWords) {
             saveVocabularyWord(suggestion.replacement, aliases: [suggestion.observed])
         }
         let key = suggestion.key
         dictionarySuggestions.removeAll { $0.key == key }
-        dismissedDictionarySuggestionKeys.removeAll { $0 == key }
+        dismissedDictionarySuggestionKeys.removeAll { $0 == suggestion.dismissalKey }
     }
 
     mutating func moveShortcutToWords(id: UUID) {
@@ -2978,7 +2988,7 @@ struct AppConfig: Codable, Equatable {
             ?? OnboardingUseCase.resolved(onboardingUseCase).includesPushToTalk
         userName = (try? c.decode(String.self, forKey: .userName)) ?? defaults.userName
         customMeetingTemplates = (try? c.decode([CustomMeetingTemplate].self, forKey: .customMeetingTemplates)) ?? defaults.customMeetingTemplates
-        let storedWords = try? c.decode([StoredDictionaryEntry].self, forKey: .customWords)
+        let storedWords = try? c.decode(LossyConfigEntries<StoredDictionaryEntry>.self, forKey: .customWords).values
         customWords = storedWords.map { CustomWordDictionaryCodec.normalizeSpellingPairs($0.map(\.entry)) } ?? defaults.customWords
         if c.contains(.shortcutUpgradeSuggestions) {
             shortcutUpgradeSuggestions = (try? c.decode(LossyConfigEntries<ShortcutUpgradeSuggestion>.self, forKey: .shortcutUpgradeSuggestions).values) ?? []

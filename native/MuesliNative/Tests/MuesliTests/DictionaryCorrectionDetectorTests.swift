@@ -522,6 +522,41 @@ struct DictionaryCorrectionSnapshotStabilizerTests {
 
 @Suite("Dictionary suggestion config")
 struct DictionarySuggestionConfigTests {
+    @Test func acceptedSuggestionUsesTheExactExpansionForItsAlias() throws {
+        let old = DictionarySuggestion(observed: "guide", replacement: "example.org/api")
+        let updated = DictionarySuggestion(observed: "guide", replacement: "example.org/API")
+        var config = AppConfig()
+        config.customWords = [CustomWord(word: old.replacement, aliases: ["GUIDE", "public guide"])]
+        config.dictionarySuggestions = [old, updated]
+        #expect(updated.dismissalKey == "guide->example.org/api")
+        #expect(!updated.isCovered(by: config.customWords))
+        config.acceptVocabularySuggestion(updated)
+
+        let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        #expect(restored.dictionarySuggestions.map(\.key) == [old.key])
+        #expect(updated.isCovered(by: restored.customWords))
+        #expect(!old.isCovered(by: restored.customWords))
+        #expect(CustomWordMatcher.apply(text: "guide and public guide", customWords: restored.customWords)
+                == "example.org/API and example.org/api")
+    }
+
+    @Test func malformedKindCannotEraseSavedWords() throws {
+        let data = Data(#"""
+        {"custom_words":[
+          {"kind":"invalid","word":"Muesli","aliases":["musli"]},
+          {"kind":42,"word":"omit","replacement":""},
+          {"word":42},
+          {"kind":"shortcut","word":"my email","replacement":"person@example.org"}
+        ]}
+        """#.utf8)
+        let loaded = try JSONDecoder().decode(AppConfig.self, from: data)
+        let saved = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(loaded))
+        #expect(saved.customWords.map(\.word) == ["Muesli", "omit", "my email"])
+        #expect(saved.customWords.map(\.kind) == [.vocabulary, .shortcut, .shortcut])
+        #expect(CustomWordMatcher.apply(text: "musli and my email", customWords: saved.customWords)
+                == "Muesli and person@example.org")
+    }
+
     @Test("accepted corrections collect exact aliases on the preferred word")
     func acceptedCorrectionsSharePreferredWord() {
         var config = AppConfig()

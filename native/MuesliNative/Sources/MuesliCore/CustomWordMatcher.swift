@@ -36,7 +36,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         word = try c.decode(String.self, forKey: .word)
         aliases = (try? c.decode([String].self, forKey: .aliases)) ?? []
         replacement = try c.decodeIfPresent(String.self, forKey: .replacement)
-        kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? (replacement == "" ? .shortcut : .vocabulary)
+        kind = (try? c.decode(Kind.self, forKey: .kind)) ?? (replacement == "" ? .shortcut : .vocabulary)
         matchingThreshold = Self.clampedThreshold(try c.decodeIfPresent(Double.self, forKey: .matchingThreshold) ?? 0.85)
     }
 
@@ -115,6 +115,19 @@ public struct CustomWordMatcher {
             hasBoundaryPunctuation = CustomWordMatcher.isBoundaryPunctuation(first)
                 || CustomWordMatcher.isBoundaryPunctuation(last)
         }
+
+        /// Layout outside the matched tokens may already be part of the preferred value.
+        func alreadyPresent(at matched: Substring) -> Bool {
+            if matched == replacement { return true }
+            guard replacement.first?.isWhitespace == true || replacement.last?.isWhitespace == true else { return false }
+            let leading = replacement.prefix(while: \.isWhitespace)
+            let afterLeading = replacement.dropFirst(leading.count)
+            guard afterLeading.hasPrefix(matched) else { return false }
+            let trailing = afterLeading.dropFirst(matched.count)
+            return trailing.allSatisfy(\.isWhitespace)
+                && matched.base[..<matched.startIndex].hasSuffix(leading)
+                && matched.base[matched.endIndex...].hasPrefix(trailing)
+        }
     }
 
     /// Apply custom word replacements to transcribed text.
@@ -150,13 +163,13 @@ public struct CustomWordMatcher {
     }
 
     private static func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]]) -> String {
-        let words = run.components(separatedBy: " ")
+        let words = run.split(separator: " ", omittingEmptySubsequences: false)
         var result: [String] = []
         var index = 0
 
         while index < words.count {
             guard let match = bestMatch(in: words, startingAt: index, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount) else {
-                result.append(words[index])
+                result.append(String(words[index]))
                 index += 1
                 continue
             }
@@ -182,7 +195,7 @@ public struct CustomWordMatcher {
     private static let boundaryPunctuation = CharacterSet(charactersIn: ".,!?;:\"'()[]{}")
 
     private static func bestMatch(
-        in words: [String],
+        in words: [Substring],
         startingAt index: Int,
         tokenCounts: [Int],
         entriesByTokenCount: [Int: [Entry]]
@@ -191,7 +204,7 @@ public struct CustomWordMatcher {
         for count in tokenCounts {
             guard count > 0, index + count <= words.count, let entries = entriesByTokenCount[count] else { continue }
             let window = Array(words[index..<(index + count)])
-            let phrase = window.joined(separator: " ")
+            let phrase = words[index].base[words[index].startIndex..<words[index + count - 1].endIndex]
             let corePhrase = phrase.trimmingCharacters(in: boundaryPunctuation).lowercased()
             var exactMatch: Match?
             for entry in entries {
@@ -201,8 +214,8 @@ public struct CustomWordMatcher {
                       phrase[range.upperBound...].allSatisfy(isBoundaryPunctuation) else { continue }
                 // Shortcuts come first. Among case variants of a vocabulary term,
                 // prefer its existing literal spelling (e.g. distinct URL paths).
-                if entry.matchingThreshold != nil && phrase[range] == entry.replacement {
-                    return Match(text: phrase, consumed: count)
+                if entry.matchingThreshold != nil && entry.alreadyPresent(at: phrase[range]) {
+                    return Match(text: String(phrase), consumed: count)
                 }
                 if exactMatch == nil {
                     exactMatch = Match(text: phrase.replacingCharacters(in: range, with: entry.replacement), consumed: count)
@@ -292,7 +305,7 @@ public struct CustomWordMatcher {
         return previous[destination.count]
     }
 
-    private static func tokenParts(for token: String) -> TokenParts? {
+    private static func tokenParts(for token: Substring) -> TokenParts? {
         var start = token.startIndex
         var end = token.endIndex
 

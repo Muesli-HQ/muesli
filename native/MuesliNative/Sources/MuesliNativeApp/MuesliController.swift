@@ -5288,7 +5288,7 @@ public final class MuesliController: NSObject {
 
         let key = DictionarySuggestion.key(observed: trimmedObserved, replacement: trimmedReplacement)
         let metadata = dictionarySuggestionLogMetadata(observed: trimmedObserved, replacement: trimmedReplacement)
-        guard !config.dismissedDictionarySuggestionKeys.contains(key) else {
+        guard !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) else {
             logDictionarySuggestion("skip reason=dismissed \(metadata)")
             return
         }
@@ -5347,8 +5347,8 @@ public final class MuesliController: NSObject {
         let key = suggestion.key
         updateConfig { config in
             config.dictionarySuggestions.removeAll { $0.key == key }
-            if !config.dismissedDictionarySuggestionKeys.contains(key) {
-                config.dismissedDictionarySuggestionKeys.append(key)
+            if !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) {
+                config.dismissedDictionarySuggestionKeys.append(suggestion.dismissalKey)
             }
             if config.dismissedDictionarySuggestionKeys.count > Self.maxDismissedDictionarySuggestionKeys {
                 config.dismissedDictionarySuggestionKeys = Array(config.dismissedDictionarySuggestionKeys.suffix(Self.maxDismissedDictionarySuggestionKeys))
@@ -5425,8 +5425,8 @@ public final class MuesliController: NSObject {
 
         while !queuedDictionarySuggestionPromptKeys.isEmpty {
             let key = queuedDictionarySuggestionPromptKeys.removeFirst()
-            guard !config.dismissedDictionarySuggestionKeys.contains(key) else { continue }
             guard let suggestion = config.dictionarySuggestions.first(where: { $0.key == key }) else { continue }
+            guard !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) else { continue }
             guard !suggestion.isCovered(by: config.customWords) else { continue }
             presentDictionarySuggestionPrompt(suggestion)
             return

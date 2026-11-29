@@ -237,6 +237,16 @@ struct CustomWordMatcherApplyTests {
         #expect(CustomWordMatcher.apply(text: "ready set; ready, set!", customWords: entries) == "ready set; go!")
     }
 
+    @Test func formattedPreferredValueIsAppliedOnce() {
+        let formatted = "  Best regards\n"
+        let words = [CustomWord(word: "signature", replacement: formatted)]
+        #expect(CustomWordMatcher.apply(text: "signature", customWords: words) == formatted)
+        #expect(CustomWordMatcher.apply(text: "Best regards", customWords: words) == formatted)
+        let paragraph = "Intro.\n" + formatted + "Footer."
+        #expect(CustomWordMatcher.apply(text: paragraph, customWords: words) == paragraph)
+        #expect(CustomWordMatcher.apply(text: formatted, customWords: words) == formatted)
+    }
+
     @Test("shortcuts and aliases preserve surrounding paragraph breaks and tabs")
     func formattedTranscriptBoundaries() {
         let entries = [CustomWord(word: "my email", replacement: "user@example.org", kind: .shortcut),
