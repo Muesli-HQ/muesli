@@ -10,6 +10,20 @@ Retrieval initializes its FTS index lazily, and `importGranola` creates import
 provenance on demand. `TimeTurnerRecapStore` lazily creates the local daily-recap
 table when the Recap tab is first used. Update this guide whenever these schemas change.
 
+The onboarding workflow selection lives in app configuration and the local
+onboarding-progress JSON. The legacy value `everything` means Voice Notes,
+Dictation, and Meetings. New selections serialize their capability IDs in order,
+joined by `_and_`, including `time_turner` when explicitly selected. The
+Time Turner capture switch is a separate preference.
+
+Personal dictionary entries live in the app configuration under `custom_words`.
+The optional `aliases` string array lists additional spoken forms for an entry.
+Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
+word itself, while an explicit replacement (including an empty string) retains
+its existing meaning. Portable dictionary JSON uses the same fields without IDs.
+
+The app scans legacy pairs without `kind` once, before grouping, for replacements containing whitespace, email addresses, URLs with a host, or bare domains (including ones with a path). The replacement alone determines eligibility, so a domain-to-domain spelling correction is also offered for review. Pairs stay in Words until the user chooses Add to Shortcuts. `shortcut_upgrade_suggestions` in local config holds the pending trigger, expansion, vocabulary entry ID, and whether grouping created that entry. Malformed review items are skipped individually. An empty array records completion. Each decision saves the remaining queue and dictionary together. Portable dictionary exports contain only entries. Later imports and newly saved aliases do not start an upgrade review.
+
 ## Where the database lives
 
 The database filename is `muesli.db` inside the active app's Application
