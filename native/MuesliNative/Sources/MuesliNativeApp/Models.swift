@@ -235,7 +235,7 @@ struct BackendOption: Equatable {
 
     static let experimental: [BackendOption] = [
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
-    ]
+    ] + FluidCatalogModel.devOptions
 
     /// Native streaming backends used by low-latency product surfaces.
     /// Meeting-only helpers such as Parakeet Realtime EOU are managed by their
@@ -332,6 +332,7 @@ struct BackendOption: Equatable {
     }
 
     static func resolve(backend: String, model: String) -> BackendOption? {
+        if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue, FluidCatalogModel.devOptions.contains(FluidCatalogModel.lfm.option) { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
         // Compatibility for saved selections from the retired Indic backend.
@@ -365,7 +366,7 @@ struct BackendOption: Equatable {
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
-            || self == .nemotron35Multilingual
+            || self == .nemotron35Multilingual || self == FluidCatalogModel.lite.option
     }
 
     var isSystemManaged: Bool {
@@ -379,7 +380,7 @@ struct BackendOption: Equatable {
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         }
         switch backend {
-        case "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
+        case "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         case "apple-speech":
             return OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
@@ -498,6 +499,7 @@ struct BackendOption: Equatable {
 
     var isDownloaded: Bool {
         let fm = FileManager.default
+        if let entry = FluidCatalogModel(rawValue: model) { return entry.plans.allSatisfy { $0.isAvailableLocally(fileManager: fm) } }
         switch backend {
         case "whisper":
             return WhisperKitTranscriber.isModelDownloaded(model)
@@ -2414,6 +2416,7 @@ struct AppConfig: Codable, Equatable {
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
     var whisperLanguage: String = WhisperKitLanguage.defaultLanguage.rawValue
     var qwen3AsrLanguage: String = Qwen3AsrLanguage.defaultLanguage.rawValue
+    var canaryPair: String = "en-en"
     var parakeetLanguage: String = ParakeetLanguage.defaultLanguage.rawValue
     var appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier
     var meetingTranscriptionBackend: String = BackendOption.whisper.backend
@@ -2644,6 +2647,7 @@ struct AppConfig: Codable, Equatable {
         case nemotron35Language = "nemotron35_language"
         case whisperLanguage = "whisper_language"
         case qwen3AsrLanguage = "qwen3_asr_language"
+        case canaryPair = "canary_language_pair"
         case parakeetLanguage = "parakeet_language"
         case appleSpeechLanguage = "apple_speech_language"
         case meetingTranscriptionBackend = "meeting_transcription_backend"
@@ -2873,6 +2877,7 @@ struct AppConfig: Codable, Equatable {
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
         whisperLanguage = WhisperKitLanguage.resolvedCode(try? c.decode(String.self, forKey: .whisperLanguage))
         qwen3AsrLanguage = Qwen3AsrLanguage.resolvedCode(try? c.decode(String.self, forKey: .qwen3AsrLanguage))
+        canaryPair = (try? c.decode(String.self, forKey: .canaryPair)) ?? "en-en"
         parakeetLanguage = ParakeetLanguage.resolvedCode(try? c.decode(String.self, forKey: .parakeetLanguage))
         appleSpeechLanguage = AppleSpeechLanguageOption.normalize(try? c.decode(String.self, forKey: .appleSpeechLanguage))
         meetingTranscriptionBackend = (try? c.decode(String.self, forKey: .meetingTranscriptionBackend)) ?? sttBackend

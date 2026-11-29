@@ -193,11 +193,11 @@ enum AudioFileImportController {
 
         // Run speaker diarization if available
         var diarizedTranscript = rawTranscript
-        if let diarizerManager = await transcriptionCoordinator.getDiarizerManager(),
-           diarizerManager.isAvailable {
+        let standardDiarizer = await transcriptionCoordinator.getDiarizerManager()
+        if backend == FluidCatalogModel.lite.option || standardDiarizer?.isAvailable == true {
             progress("Identifying speakers...")
             do {
-                let speakerSegments = try await transcriptionCoordinator.diarizeRecordedAudio(at: wavURL) { fraction in
+                let speakerSegments = try await transcriptionCoordinator.diarizeRecordedAudio(at: wavURL, backend: backend) { fraction in
                     progress("Identifying speakers · \(Int(fraction * 100))%")
                 }
                 if !speakerSegments.isEmpty {

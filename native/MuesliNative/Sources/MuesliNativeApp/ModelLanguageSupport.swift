@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 
 /// Spoken input languages, not translation targets or general text capabilities.
@@ -15,6 +16,15 @@ extension BackendOption {
     /// Apple coverage is supplied separately from SpeechTranscriber's supported locales.
     /// Gemma lists published ASR evaluation coverage, not its text-language count.
     var inputLanguages: [ModelInputLanguage] {
+        if let entry = FluidCatalogModel(rawValue: model) {
+            let codes: [String]
+            switch entry {
+            case .unified: codes = NemotronUnifiedLanguage.allCases.filter { $0 != .auto }.map(\.rawValue)
+            case .canary: codes = CanaryLanguage.allCases.map(\.rawValue)
+            case .bark, .barkClean, .lfm, .lite: codes = ["en"]
+            }
+            return codes.map { .init(id: $0, name: Locale(identifier: "en").localizedString(forLanguageCode: $0) ?? $0) }
+        }
         switch backend {
         case "parakeet-unified", "medasr":
             return [.init(id: "en", name: "English")]

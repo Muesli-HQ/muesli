@@ -23,7 +23,7 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.3.2"),
         .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.32.3"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.3"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
         // Fork owner: salmonumbrella; Muesli maintainers own the pin and review fork-only
         // changes against argmaxinc/WhisperKit before advancing its exact revision.
         .package(url: "https://github.com/salmonumbrella/WhisperKit.git", revision: "b0495d85f2e2cdc5b86ce58b0d1b814f01f2c0ca"), // Producer-owned local-only model/tokenizer loading.

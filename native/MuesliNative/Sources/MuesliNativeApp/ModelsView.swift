@@ -1483,6 +1483,7 @@ struct ModelsView: View {
     }
 
     private func logoForBackend(_ option: BackendOption) -> String? {
+        if let entry = FluidCatalogModel(rawValue: option.model) { return entry.logo }
         if option == .phonon25 { return "fermion-logo" }
         switch option.backend {
         case "fluidaudio": return "nvidia-logo"
@@ -1715,6 +1716,14 @@ struct ModelsView: View {
                     .foregroundStyle(MuesliTheme.textTertiary)
             }
 
+            if option == FluidCatalogModel.bark.option || option == FluidCatalogModel.barkClean.option {
+                Text("[Conway Research](https://huggingface.co/LoyalAI) · [Core ML by Fluid Inference](https://huggingface.co/FluidInference/bark-3.0-coreml) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+            }
+            if option == FluidCatalogModel.canary.option {
+                MuesliSettingControl(controller: controller, id: "canary_language_pair")
+            }
             parakeetLanguageControls(for: option)
 
             if option.backend == BackendOption.cohereTranscribe.backend {
@@ -2401,6 +2410,11 @@ struct ModelsView: View {
     /// Transcribers unload on their coordinator first; the file removal itself then runs
     /// off the main actor so deleting multi-GB weights cannot stall rendering.
     private func deleteModelFiles(_ option: BackendOption) async throws {
+        if let entry = FluidCatalogModel(rawValue: option.model) {
+            await controller.transcriptionCoordinator.releaseFluidCatalogModel()
+            try await Task.detached { for plan in entry.plans { try plan.delete() } }.value
+            return
+        }
         switch option.backend {
         case "medasr":
             await controller.transcriptionCoordinator.unloadMedASRTranscriber()
@@ -2496,6 +2510,7 @@ struct ModelsView: View {
     }
 
     private func isModelDownloaded(_ option: BackendOption, fm: FileManager) -> Bool {
+        if let entry = FluidCatalogModel(rawValue: option.model) { return entry.plans.allSatisfy { $0.isAvailableLocally() } }
         switch option.backend {
         case "whisper":
             return WhisperKitTranscriber.isModelDownloaded(option.model)

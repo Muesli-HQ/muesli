@@ -8,6 +8,18 @@ import MuesliCore
 
 @Suite("BackendOption")
 struct BackendOptionTests {
+    @Test("Dev C speech models have pinned downloads, languages and catalog artwork")
+    func fluidCatalogEntries() {
+        let entries = FluidCatalogModel.allCases
+        #expect(entries.count == 6)
+        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 7)
+        for entry in entries {
+            #expect(!entry.logo.isEmpty)
+            #expect(!entry.option.inputLanguages.isEmpty)
+            #expect(entry.plans.allSatisfy { $0.revision.count == 40 })
+            #expect(entry.option.supportsMeetingTranscription == (entry == .lite))
+        }
+    }
 
     @Test("Cached search returns model matches and language highlights together")
     func indexedLanguageMatches() {

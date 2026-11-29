@@ -9,6 +9,40 @@ import MuesliCore
 public enum MuesliAppEntry {
     public static func run() {
         #if DEBUG
+        if Bundle.main.bundleIdentifier == "com.muesli.dev.c",
+           CommandLine.arguments.dropFirst().first == "--fluid-catalog-replay" {
+            let arguments = Array(CommandLine.arguments.dropFirst(2))
+            guard arguments.count >= 2, let entry = FluidCatalogModel(rawValue: arguments[0]) else {
+                fputs("Expected a catalog model ID, WAV path and optional Canary language pair.\n", stderr)
+                exit(2)
+            }
+            Task.detached {
+                do {
+                    guard let option = BackendOption.resolve(backend: entry.option.backend, model: entry.rawValue),
+                          option.isDownloaded else { throw CocoaError(.fileNoSuchFile) }
+                    let coordinator = TranscriptionCoordinator()
+                    let url = URL(fileURLWithPath: arguments[1])
+                    let result = try await coordinator.transcribeDictation(at: url, backend: option,
+                        canaryPair: arguments.count > 2 ? arguments[2] : "en-en")
+                    var report: [String: Any] = ["model": entry.rawValue, "text": result.text]
+                    if entry == .lite {
+                        let recorded = try await coordinator.transcribeRecordedAudio(at: url, backend: option)
+                        let segments = try await coordinator.diarizeRecordedAudio(at: url, backend: option)
+                        report["meetingText"] = recorded.text
+                        report["speakerTranscript"] = await AudioFileImportController.formatTranscriptWithSpeakers(transcription: recorded, diarizationSegments: segments, meetingStart: .init(timeIntervalSince1970: 0))
+                        report["speakers"] = Set(segments.map(\.speakerId)).count
+                        report["speakerSegments"] = segments.count
+                    }
+                    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: report) + Data([10]))
+                    exit(0)
+                } catch {
+                    fputs("Catalog replay failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+            dispatchMain()
+        }
+
         // Exercise the actual actor preparation path, including scheduled warmup.
         if #available(macOS 15, *), ProcessInfo.processInfo.environment["MUESLI_BODHAN_PREPARE_BENCH"] == "1",
            let audio = ProcessInfo.processInfo.environment["MUESLI_BODHAN_BENCH_AUDIO"],

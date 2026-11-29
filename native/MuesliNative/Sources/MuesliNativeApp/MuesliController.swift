@@ -7265,9 +7265,9 @@ public final class MuesliController: NSObject {
                 self.appState.meetingRetranscriptions[meeting.id]?.message = "Loading speaker identification…"
                 let coordinator = self.transcriptionCoordinator
                 let diarization = try await RecordedTranscriptDiarization.apply(to: transcription) { [weak self] in
-                    await coordinator.preloadDiarizer(trigger: .retranscription)
+                    if backend != FluidCatalogModel.lite.option { await coordinator.preloadDiarizer(trigger: .retranscription) }
                     return try await coordinator.diarizeRecordedAudio(
-                        at: recordingURL,
+                        at: recordingURL, backend: backend,
                         progress: { [weak self] fraction in
                             await MainActor.run {
                                 self?.appState.meetingRetranscriptions[meeting.id]?.fraction = fraction
@@ -11823,6 +11823,7 @@ public final class MuesliController: NSObject {
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: dictationBackend,
+                            canaryPair: self.config.canaryPair,
                             cohereLanguage: configSnapshot.resolvedCohereLanguage,
                             bodhanLanguage: configSnapshot.resolvedBodhanLanguage,
                             bodhanOutputMode: configSnapshot.resolvedBodhanOutputMode,
@@ -12373,6 +12374,7 @@ public final class MuesliController: NSObject {
                 let result = try await self.transcriptionCoordinator.transcribeDictation(
                     at: wavURL,
                     backend: self.selectedBackend,
+                    canaryPair: self.config.canaryPair,
                     cohereLanguage: self.config.resolvedCohereLanguage,
                     bodhanLanguage: self.config.resolvedBodhanLanguage,
                     bodhanOutputMode: self.config.resolvedBodhanOutputMode,
@@ -14890,6 +14892,7 @@ public final class MuesliController: NSObject {
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: fallbackBackend,
+                            canaryPair: self.config.canaryPair,
                             cohereLanguage: transcriptionLanguage,
                             bodhanLanguage: bodhanTranscriptionLanguage,
                             bodhanOutputMode: bodhanTranscriptionOutputMode,
@@ -14932,6 +14935,7 @@ public final class MuesliController: NSObject {
                             try await self.transcriptionCoordinator.transcribeDictation(
                                 at: wavURL,
                                 backend: transcriptionBackend,
+                                canaryPair: self.config.canaryPair,
                                 cohereLanguage: transcriptionLanguage,
                                 bodhanLanguage: bodhanTranscriptionLanguage,
                                 bodhanOutputMode: bodhanTranscriptionOutputMode,
@@ -15406,6 +15410,7 @@ public final class MuesliController: NSObject {
                     await self.configureTranscriptCleanupForRuntime(option: ppOption)
                     let result = try await self.transcriptionCoordinator.transcribeDictation(
                         at: audio, backend: backend,
+                        canaryPair: self.config.canaryPair,
                         cohereLanguage: settings.resolvedCohereLanguage,
                         bodhanLanguage: settings.resolvedBodhanLanguage,
                         bodhanOutputMode: settings.resolvedBodhanOutputMode,
