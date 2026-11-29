@@ -34,7 +34,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
         word = try c.decode(String.self, forKey: .word)
-        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        aliases = (try? c.decode([String].self, forKey: .aliases)) ?? []
         replacement = try c.decodeIfPresent(String.self, forKey: .replacement)
         kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? (replacement == "" ? .shortcut : .vocabulary)
         matchingThreshold = Self.clampedThreshold(try c.decodeIfPresent(Double.self, forKey: .matchingThreshold) ?? 0.85)
@@ -46,7 +46,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         let source = word.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !target.isEmpty, source.caseInsensitiveCompare(target) != .orderedSame else { return nil }
-        var preferred = CustomWord(id: id, word: target, matchingThreshold: matchingThreshold)
+        var preferred = CustomWord(id: id, word: replacement, matchingThreshold: matchingThreshold)
         preferred.addAliases([source] + aliases)
         return preferred
     }
@@ -137,7 +137,20 @@ public struct CustomWordMatcher {
 
         let entriesByTokenCount = Dictionary(grouping: entries, by: { $0.tokens.count })
         let tokenCounts = entriesByTokenCount.keys.sorted(by: >)
-        let words = text.components(separatedBy: " ")
+        // Preserve layout outside each run, and never expand a phrase across a paragraph or tab.
+        var output = ""
+        var start = text.startIndex
+        for run in text.split(whereSeparator: { $0.isWhitespace && $0 != " " }) {
+            output += text[start..<run.startIndex]
+            output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount)
+            start = run.endIndex
+        }
+        output += text[start...]
+        return output
+    }
+
+    private static func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]]) -> String {
+        let words = run.components(separatedBy: " ")
         var result: [String] = []
         var index = 0
 
@@ -180,14 +193,23 @@ public struct CustomWordMatcher {
             let window = Array(words[index..<(index + count)])
             let phrase = window.joined(separator: " ")
             let corePhrase = phrase.trimmingCharacters(in: boundaryPunctuation).lowercased()
+            var exactMatch: Match?
             for entry in entries {
                 guard entry.hasBoundaryPunctuation || entry.normalizedPhrase == corePhrase else { continue }
                 guard let range = phrase.range(of: entry.normalizedPhrase, options: .caseInsensitive),
                       phrase[..<range.lowerBound].allSatisfy(isBoundaryPunctuation),
                       phrase[range.upperBound...].allSatisfy(isBoundaryPunctuation) else { continue }
-                let output = phrase.replacingCharacters(in: range, with: entry.replacement)
-                return Match(text: output, consumed: count)
+                // Shortcuts come first. Among case variants of a vocabulary term,
+                // prefer its existing literal spelling (e.g. distinct URL paths).
+                if entry.matchingThreshold != nil && phrase[range] == entry.replacement {
+                    return Match(text: phrase, consumed: count)
+                }
+                if exactMatch == nil {
+                    exactMatch = Match(text: phrase.replacingCharacters(in: range, with: entry.replacement), consumed: count)
+                    if entry.matchingThreshold == nil { return exactMatch }
+                }
             }
+            if let exactMatch { return exactMatch }
 
             guard longestFuzzyMatch == nil else { continue }
             let parts = window.compactMap(tokenParts)

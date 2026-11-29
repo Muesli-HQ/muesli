@@ -1908,26 +1908,9 @@ struct ShortcutUpgradeSuggestion: Codable, Equatable, Hashable {
     let expansion: String
     let createdFromPair: Bool
 
-    private static func needsReview(_ expansion: String) -> Bool {
-        if expansion.contains(where: \.isWhitespace)
-            || expansion.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+$"#, options: .regularExpression) != nil {
-            return true
-        }
-
-        // Parse locally. A bare domain and a spelling correction can look identical.
-        let hasScheme = expansion.range(of: #"^[A-Za-z][A-Za-z0-9+.\-]*://"#, options: .regularExpression) != nil
-        let address = hasScheme ? expansion : "https://" + expansion
-        guard let url = URLComponents(string: address), let host = url.host, !host.isEmpty else { return false }
-        if hasScheme { return true }
-        guard url.user == nil, url.password == nil else { return false }
-        // Use domain syntax so newer suffixes such as .works need no maintained list.
-        return host.range(of: #"^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+[\p{L}]{2,}\.?$"#,
-                          options: .regularExpression) != nil
-    }
-
     fileprivate static func candidates(from stored: [StoredDictionaryEntry], words: [CustomWord]) -> [Self] {
         let preferredWords = words.filter { $0.kind == .vocabulary }
-        let bySpelling = Dictionary(preferredWords.map { (CustomWordDictionaryCodec.normalizedWordKey($0.targetWord), $0) },
+        let bySpelling = Dictionary(preferredWords.map { (CustomWordDictionaryCodec.vocabularyKey($0.targetWord), $0) },
                                     uniquingKeysWith: { first, _ in first })
         let explicitWords = Set(stored.compactMap { row -> UUID? in
             let entry = row.entry
@@ -1936,11 +1919,11 @@ struct ShortcutUpgradeSuggestion: Codable, Equatable, Hashable {
         var seen = Set<Self>()
         return stored.compactMap { row in
             guard !row.hasKind, let replacement = row.entry.replacement else { return nil }
-            let expansion = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expansion = replacement
             let trigger = row.entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trigger.isEmpty, trigger.caseInsensitiveCompare(expansion) != .orderedSame,
-                  needsReview(expansion),
-                  let word = bySpelling[CustomWordDictionaryCodec.normalizedWordKey(expansion)],
+                  CustomWordDictionaryCodec.isShortcutReviewCandidate(expansion),
+                  let word = bySpelling[CustomWordDictionaryCodec.vocabularyKey(expansion)],
                   let alias = word.aliases.first(where: { $0.caseInsensitiveCompare(trigger) == .orderedSame }) else { return nil }
             let suggestion = Self(wordID: word.id, trigger: alias, expansion: word.targetWord,
                                   createdFromPair: !explicitWords.contains(word.id))
@@ -1996,8 +1979,9 @@ extension AppConfig {
     }
 
     private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+        let key = CustomWordDictionaryCodec.vocabularyKey(spelling)
         let index = customWords.firstIndex {
-            $0.kind == .vocabulary && $0.targetWord.caseInsensitiveCompare(spelling) == .orderedSame
+            $0.kind == .vocabulary && CustomWordDictionaryCodec.vocabularyKey($0.targetWord) == key
         } ?? customWords.endIndex
         if index == customWords.endIndex {
             customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
@@ -2997,7 +2981,7 @@ struct AppConfig: Codable, Equatable {
         let storedWords = try? c.decode([StoredDictionaryEntry].self, forKey: .customWords)
         customWords = storedWords.map { CustomWordDictionaryCodec.normalizeSpellingPairs($0.map(\.entry)) } ?? defaults.customWords
         if c.contains(.shortcutUpgradeSuggestions) {
-            shortcutUpgradeSuggestions = (try? c.decode([ShortcutUpgradeSuggestion].self, forKey: .shortcutUpgradeSuggestions)) ?? []
+            shortcutUpgradeSuggestions = (try? c.decode(LossyConfigEntries<ShortcutUpgradeSuggestion>.self, forKey: .shortcutUpgradeSuggestions).values) ?? []
         } else if let storedWords {
             shortcutUpgradeSuggestions = ShortcutUpgradeSuggestion.candidates(from: storedWords, words: customWords)
         }
@@ -3065,8 +3049,8 @@ struct AppConfig: Codable, Equatable {
         postProcessorOllamaModel = (try? c.decode(String.self, forKey: .postProcessorOllamaModel)) ?? defaults.postProcessorOllamaModel
         postProcessorLMStudioModel = (try? c.decode(String.self, forKey: .postProcessorLMStudioModel)) ?? defaults.postProcessorLMStudioModel
         postProcessorCustomLLMModel = (try? c.decode(String.self, forKey: .postProcessorCustomLLMModel)) ?? defaults.postProcessorCustomLLMModel
-        dictationAppFormattingRules = (try? c.decode(DictationFormattingEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
-        dictationFormattingTemplates = (try? c.decode(DictationFormattingEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
+        dictationAppFormattingRules = (try? c.decode(LossyConfigEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
+        dictationFormattingTemplates = (try? c.decode(LossyConfigEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
         dictationFormattingSetupDismissed = (try? c.decode(Bool.self, forKey: .dictationFormattingSetupDismissed)) ?? false
         customTranscriptCleanupPrompts = (try? c.decode([CustomTranscriptCleanupPrompt].self, forKey: .customTranscriptCleanupPrompts)) ?? defaults.customTranscriptCleanupPrompts
         activeTranscriptCleanupPromptId = (try? c.decode(String.self, forKey: .activeTranscriptCleanupPromptId)) ?? defaults.activeTranscriptCleanupPromptId

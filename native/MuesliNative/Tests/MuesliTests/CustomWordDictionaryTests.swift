@@ -29,6 +29,20 @@ struct CustomWordDictionaryTests {
         #expect(CustomWordMatcher.apply(text: "type script via my email", customWords: imported) == "TypeScript via person@example.org")
     }
 
+    @Test func malformedOptionalAliasesDoNotDiscardOtherWords() throws {
+        let data = Data(#"[{"word":"muesli","aliases":"musli"},{"word":"TypeScript","aliases":["type script"]}]"#.utf8)
+        let words = try CustomWordDictionaryCodec.decode(data)
+        #expect(words.map(\.word) == ["muesli", "TypeScript"])
+        #expect(words.map(\.aliases) == [[], ["type script"]])
+    }
+
+    @Test func importPreservesShortcutFormatting() throws {
+        let entry = CustomWord(word: "signature", replacement: "\tThanks,\n  Team\n", kind: .shortcut)
+        let decoded = try CustomWordDictionaryCodec.decodeForImport(CustomWordDictionaryCodec.encode([entry]))
+        let imported = CustomWordDictionaryCodec.merge(decoded, into: [CustomWord(word: "signature", replacement: "old", kind: .shortcut)])
+        #expect(imported.words.first?.replacement == entry.replacement)
+    }
+
     @Test("decodes a portable dictionary array")
     func decodesPortableArray() throws {
         let data = Data(

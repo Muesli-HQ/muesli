@@ -141,14 +141,14 @@ struct CustomWordMatcherApplyTests {
 
     @Test("multi-word entries do not partial-match shorter utterances")
     func multiWordDoesNotPartialMatchShorterUtterance() {
-        let words = [CustomWord(word: "new york city", replacement: "NYC", matchingThreshold: 0.85)]
+        let words = [CustomWord(word: "new york city", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "book new york", customWords: words)
         #expect(result == "book new york")
     }
 
     @Test("multi-word fuzzy match requires each token to match")
     func multiWordFuzzyMatchRequiresEachTokenToMatch() {
-        let words = [CustomWord(word: "new york city", replacement: "NYC", matchingThreshold: 0.85)]
+        let words = [CustomWord(word: "new york city", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "book new york flights", customWords: words)
         #expect(result == "book new york flights")
     }
@@ -194,7 +194,8 @@ struct CustomWordMatcherApplyTests {
 
     @Test("whole-word coverage applies to every word of a phrase")
     func rejectsPartialPhraseToken() {
-        let words = [CustomWord(word: "typescript compiler", replacement: "tsc", matchingThreshold: 0.85)]
+        let words = [CustomWord(word: "typescript compiler", matchingThreshold: 0.85)]
+        #expect(CustomWordMatcher.apply(text: "typscrpt compiler", customWords: words) == "typescript compiler")
         #expect(CustomWordMatcher.apply(text: "types compiler", customWords: words) == "types compiler")
     }
 
@@ -234,6 +235,15 @@ struct CustomWordMatcherApplyTests {
     func literalPunctuation() {
         let entries = [CustomWord(word: "ready, set", replacement: "go", kind: .shortcut)]
         #expect(CustomWordMatcher.apply(text: "ready set; ready, set!", customWords: entries) == "ready set; go!")
+    }
+
+    @Test("shortcuts and aliases preserve surrounding paragraph breaks and tabs")
+    func formattedTranscriptBoundaries() {
+        let entries = [CustomWord(word: "my email", replacement: "user@example.org", kind: .shortcut),
+                       CustomWord(word: "TypeScript", aliases: ["type script"])]
+        let input = "\tUse my email.\n\nThanks!\r\ntype script\tmy email\nmy\nemail"
+        let expected = "\tUse user@example.org.\n\nThanks!\r\nTypeScript\tuser@example.org\nmy\nemail"
+        #expect(CustomWordMatcher.apply(text: input, customWords: entries) == expected)
     }
 
     @Test("an existing shortcut takes precedence over an identical alias")

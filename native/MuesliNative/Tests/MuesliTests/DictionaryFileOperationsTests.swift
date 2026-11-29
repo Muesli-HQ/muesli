@@ -122,6 +122,44 @@ struct DictionaryFileOperationsTests {
         #expect(text == "person@example.org person@example.org Thanks for your time.")
     }
 
+    @Test func distinctExpansionsSurviveGroupingReloadAndReview() throws {
+        let (controller, root) = try fixture(legacyJSON: #"""
+        {"custom_words":[
+          {"word":"public guide","replacement":"example.org/api"},
+          {"word":"internal guide","replacement":"example.org/API"},
+          {"word":"signature","replacement":"  Best regards\n"},
+          {"word":"closing","replacement":"Best  regards"}]}
+        """#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        controller.addCustomWord(CustomWord(word: "unrelated"))
+        let store = makeTestConfigStore(supportDirectory: root)
+        var restored = store.load()
+        let urls = "example.org/API and example.org/api"
+        #expect(CustomWordMatcher.apply(text: urls, customWords: restored.customWords) == urls)
+        let pending = restored.shortcutUpgradeSuggestions
+        #expect(pending.map(\.expansion) == ["example.org/api", "example.org/API", "  Best regards\n", "Best  regards"])
+        for suggestion in pending {
+            restored.resolveShortcutUpgradeSuggestion(suggestion, addShortcut: suggestion.trigger != "public guide")
+        }
+        #expect(store.save(restored))
+        let final = store.load()
+        #expect(final.shortcutUpgradeSuggestions.isEmpty)
+        #expect(CustomWordMatcher.apply(text: "public guide internal guide signature closing", customWords: final.customWords)
+                == "example.org/api example.org/API   Best regards\n Best  regards")
+    }
+
+    @Test func corruptReviewItemsDoNotDiscardValidSiblings() throws {
+        let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[{"word":"site","replacement":"example.org"}]}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let valid = try #require(controller.config.shortcutUpgradeSuggestions.first)
+        let data = try JSONEncoder().encode(controller.config)
+        var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let row = try #require((json["shortcut_upgrade_suggestions"] as? [[String: Any]])?.first)
+        json["shortcut_upgrade_suggestions"] = [row.filter { $0.key != "createdFromPair" }, row]
+        let restored = try JSONDecoder().decode(AppConfig.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(restored.shortcutUpgradeSuggestions == [valid])
+    }
+
     @Test func webAddressReviewLetsUsersChooseExpansionOrSpelling() throws {
         let (controller, root) = try fixture(legacyJSON: #"""
         {"custom_words":[

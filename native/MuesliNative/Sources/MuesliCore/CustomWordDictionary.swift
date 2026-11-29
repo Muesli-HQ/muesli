@@ -54,11 +54,11 @@ public enum CustomWordDictionaryCodec {
         var words = entries.filter { $0.spellingCorrection == nil }
         var indices = [String: Int]()
         for (i, word) in words.enumerated() where word.kind == .vocabulary {
-            let key = normalizedWordKey(word.targetWord)
+            let key = vocabularyKey(word.targetWord)
             if indices[key] == nil { indices[key] = i }
         }
         for correction in entries.compactMap(\.spellingCorrection) {
-            let key = normalizedWordKey(correction.word)
+            let key = vocabularyKey(correction.word)
             if let i = indices[key] {
                 words[i].addAliases(correction.aliases)
             } else {
@@ -106,8 +106,8 @@ public enum CustomWordDictionaryCodec {
             }
 
             var normalizedWord = CustomWord(
-                word: word,
-                replacement: importedWord.replacement?.trimmingCharacters(in: .whitespacesAndNewlines),
+                word: importedWord.replacement == nil ? importedWord.word : word,
+                replacement: importedWord.replacement,
                 matchingThreshold: importedWord.matchingThreshold,
                 aliases: importedWord.aliases,
                 kind: importedWord.kind
@@ -148,7 +148,7 @@ public enum CustomWordDictionaryCodec {
 
         init(_ entry: CustomWord) {
             kind = entry.kind
-            word = normalizedWordKey(kind == .vocabulary ? entry.targetWord : entry.word)
+            word = kind == .vocabulary ? vocabularyKey(entry.targetWord) : normalizedWordKey(entry.word)
         }
     }
 
@@ -166,6 +166,29 @@ public enum CustomWordDictionaryCodec {
         func encode(to encoder: Encoder) throws {
             try entry.encode(to: encoder, includeID: false)
         }
+    }
+
+    public static func isShortcutReviewCandidate(_ expansion: String) -> Bool {
+        if expansion.contains(where: \.isWhitespace) { return true }
+        guard expansion.contains(".") || expansion.contains("://") else { return false }
+        if expansion.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+$"#, options: .regularExpression) != nil {
+            return true
+        }
+
+        // Parse locally. A bare domain and a spelling correction can look identical.
+        let hasScheme = expansion.range(of: #"^[A-Za-z][A-Za-z0-9+.\-]*://"#, options: .regularExpression) != nil
+        let address = hasScheme ? expansion : "https://" + expansion
+        guard let url = URLComponents(string: address), let host = url.host, !host.isEmpty else { return false }
+        if hasScheme { return true }
+        guard url.user == nil, url.password == nil else { return false }
+        // Use domain syntax so newer suffixes such as .works need no maintained list.
+        return host.range(of: #"^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+[\p{L}]{2,}\.?$"#,
+                          options: .regularExpression) != nil
+    }
+
+    /// Exact output matters for potential expansions, including URL paths and formatted text.
+    public static func vocabularyKey(_ spelling: String) -> String {
+        isShortcutReviewCandidate(spelling) ? spelling : normalizedWordKey(spelling)
     }
 
     public static func normalizedWordKey(_ word: String) -> String {
