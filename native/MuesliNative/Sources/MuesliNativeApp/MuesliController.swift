@@ -2290,8 +2290,15 @@ public final class MuesliController: NSObject {
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
         let previousConfig = config
         mutate(&config)
-        if !config.shortcutUpgradeSuggestions.isEmpty && previousConfig.customWords != config.customWords {
+        if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
+            && previousConfig.customWords != config.customWords {
             config.pruneShortcutUpgradeSuggestions()
+            config.pruneConflictingVocabularySuggestions()
+            if dictionarySuggestionPrompt.isShowing, let key = activeDictionarySuggestionPromptKey,
+               !config.dictionarySuggestions.contains(where: { $0.key == key }) {
+                dictionarySuggestionPrompt.dismissWithoutNotification()
+                completeDictionarySuggestionPrompt(key: key, action: "removed")
+            }
         }
         if !previousConfig.hasSameAmbientCaptureSettings(as: config)
             || previousConfig.timeTurnerRetentionPolicy != config.timeTurnerRetentionPolicy
@@ -5292,7 +5299,8 @@ public final class MuesliController: NSObject {
             logDictionarySuggestion("skip reason=dismissed \(metadata)")
             return
         }
-        guard !suggestion.isCovered(by: config.customWords) else {
+        guard !suggestion.conflictsWithPreferredWord(in: config.customWords),
+              !suggestion.isCovered(by: config.customWords) else {
             logDictionarySuggestion("skip reason=customWordExists \(metadata)")
             return
         }

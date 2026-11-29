@@ -1852,6 +1852,11 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
     // Dismissals already on disk use the original case-insensitive key.
     var dismissalKey: String { "\(Self.normalize(observed))->\(Self.normalize(replacement))" }
 
+    func conflictsWithPreferredWord(in entries: [CustomWord]) -> Bool {
+        let trigger = Self.normalize(observed)
+        return entries.contains { $0.kind == .vocabulary && Self.normalize($0.targetWord) == trigger }
+    }
+
     func isCovered(by entries: [CustomWord]) -> Bool {
         let target = CustomWordDictionaryCodec.vocabularyKey(replacement)
         let trigger = Self.normalize(observed)
@@ -1965,7 +1970,16 @@ extension AppConfig {
 }
 
 extension AppConfig {
+    mutating func pruneConflictingVocabularySuggestions() {
+        let words = customWords
+        dictionarySuggestions.removeAll { $0.conflictsWithPreferredWord(in: words) }
+    }
+
     mutating func acceptVocabularySuggestion(_ suggestion: DictionarySuggestion) {
+        let key = suggestion.key
+        dictionarySuggestions.removeAll { $0.key == key }
+        guard !suggestion.conflictsWithPreferredWord(in: customWords) else { return }
+
         // An accepted spelling owns this alias. Other aliases and explicit shortcuts keep their bindings.
         let target = CustomWordDictionaryCodec.vocabularyKey(suggestion.replacement)
         for index in customWords.indices where customWords[index].kind == .vocabulary
@@ -1975,8 +1989,6 @@ extension AppConfig {
         if !suggestion.isCovered(by: customWords) {
             saveVocabularyWord(suggestion.replacement, aliases: [suggestion.observed])
         }
-        let key = suggestion.key
-        dictionarySuggestions.removeAll { $0.key == key }
         dismissedDictionarySuggestionKeys.removeAll { $0 == suggestion.dismissalKey }
     }
 
@@ -2997,6 +3009,7 @@ struct AppConfig: Codable, Equatable {
         }
         pruneShortcutUpgradeSuggestions()
         dictionarySuggestions = (try? c.decode([DictionarySuggestion].self, forKey: .dictionarySuggestions)) ?? defaults.dictionarySuggestions
+        pruneConflictingVocabularySuggestions()
         dismissedDictionarySuggestionKeys = (try? c.decode([String].self, forKey: .dismissedDictionarySuggestionKeys)) ?? defaults.dismissedDictionarySuggestionKeys
         retainLongDictationAudio = (try? c.decode(Bool.self, forKey: .retainLongDictationAudio)) ?? false
         dictationAudioThresholdMinutes = max(1, (try? c.decode(Int.self, forKey: .dictationAudioThresholdMinutes)) ?? 1)

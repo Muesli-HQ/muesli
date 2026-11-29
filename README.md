@@ -138,7 +138,7 @@ See the [CLI quickstart](https://muesli.works/docs/), [coding agent guide](https
 
 ### Custom vocabulary and dictionary
 
-In **Vocabulary → Words**, add a preferred spelling or accept a suggested correction to save its mishearing as an alias. In **Shortcuts**, add a spoken phrase and its expansion. Choose **+ Add alias**, enter one mishearing or alternate phrase, and click the checkmark. **Save** keeps the entry and its aliases. On a shortcut row, the left arrow (**Move to Words**) uses its expansion as the preferred spelling and its spoken phrase as an alias. Import and Export include both tabs. Imports merge words by preferred spelling and shortcuts by spoken trigger. The same file can be used for CLI transcription:
+In **Vocabulary → Words**, add a preferred spelling or accept a suggested correction to save its mishearing as an alias. muesli skips a suggested alias when that spoken form is already a preferred word. In **Shortcuts**, add a spoken phrase and its expansion. Choose **+ Add alias**, enter one mishearing or alternate phrase, and click the checkmark. **Save** keeps the entry and its aliases. On a shortcut row, the left arrow (**Move to Words**) uses its expansion as the preferred spelling and its spoken phrase as an alias. Import and Export include both tabs. Imports merge words by preferred spelling and shortcuts by spoken trigger. The same file can be used for CLI transcription:
 
 ```bash
 muesli-cli transcribe interview.m4a --dictionary dictionary.json

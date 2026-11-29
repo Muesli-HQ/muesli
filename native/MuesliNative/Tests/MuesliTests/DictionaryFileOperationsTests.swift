@@ -23,6 +23,36 @@ struct DictionaryFileOperationsTests {
                                 dictationStore: database, configStore: config), root)
     }
 
+    @Test func preferredWordBlocksNewPendingAndStaleAliasSuggestions() throws {
+        let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[],"enable_dictionary_correction_prompts":true}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let conflict = DictionarySuggestion(observed: "GUIDE", replacement: "example.org/API")
+        let other = DictionarySuggestion(observed: "musley", replacement: "Muesli")
+        let guide = CustomWord(word: "Guide", aliases: ["gaide"])
+        // Both suggestions predate the word. Saving it should remove only its conflict.
+        controller.updateConfig { $0.dictionarySuggestions = [conflict, other] }
+        controller.addCustomWord(guide)
+        #expect(controller.config.dictionarySuggestions == [other])
+        controller.addDictionarySuggestion(conflict)
+        #expect(controller.config.dictionarySuggestions == [other])
+
+        // Restore an older pending list and simulate an Add callback from the old prompt.
+        var stale = controller.config
+        stale.dictionarySuggestions = [conflict, other]
+        let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(stale))
+        #expect(restored.dictionarySuggestions == [other])
+        stale.acceptVocabularySuggestion(conflict)
+        #expect(stale.dictionarySuggestions == [other])
+        #expect(stale.customWords == [guide])
+        #expect(CustomWordMatcher.apply(text: "guide", customWords: stale.customWords) == "Guide")
+
+        let shortcut = CustomWord(word: "guide", replacement: "example.org/API", kind: .shortcut)
+        controller.addCustomWord(shortcut)
+        let saved = makeTestConfigStore(supportDirectory: root).load()
+        #expect(saved.customWords == [guide, shortcut])
+        #expect(CustomWordMatcher.apply(text: "guide", customWords: saved.customWords) == "example.org/API")
+    }
+
     @Test func importSurvivesNavigationRejectsDuplicatesAndPreservesConcurrentEdits() async throws {
         let (controller, root) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
