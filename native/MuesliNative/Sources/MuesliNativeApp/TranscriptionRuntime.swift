@@ -1616,7 +1616,7 @@ actor TranscriptionCoordinator {
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .postprocess],
             model: .catalog(provider: backend.backend, model: backend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
-        let result = try await MeetingRecordingTranscriber().transcribe(url: url, infer: { chunk in
+        let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option, infer: { chunk in
             try await self.transcribeMeetingChunk(
                 at: chunk,
                 backend: backend,

@@ -6,6 +6,17 @@ import Testing
 
 @Suite("Bounded meeting recording transcription")
 struct MeetingRecordingTranscriberTests {
+    @Test("Retained words preserve absolute turn times after overlap and filler removal")
+    func preserveWordTimes() throws {
+        let words = ["hello", "hello", "um", "again"].enumerated().map {
+            SpeechSegment(start: Double($0.offset), end: Double($0.offset + 1), text: $0.element)
+        }
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: "hello again", in: words, offset: 59.6))
+        #expect(timed.map(\.text) == ["hello", "again"])
+        #expect(timed.map(\.start) == [60.6, 62.6])
+        #expect(MeetingRecordingTranscriber.timedWords(for: "missing", in: words, offset: 0) == nil)
+    }
+
     @Test("direct diarization PCM preserves mono samples and converts stereo bounded windows",
           arguments: [16_000.0, 44_100.0, 48_000.0])
     func directPCM(rate: Double) throws {

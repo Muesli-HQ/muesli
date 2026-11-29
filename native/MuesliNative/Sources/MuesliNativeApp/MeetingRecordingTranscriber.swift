@@ -232,10 +232,11 @@ actor MeetingRecordingTranscriber {
 
     func transcribe(
         url: URL,
+        preserveWordTimes: Bool = false,
         infer: @Sendable (URL) async throws -> SpeechTranscriptionResult,
         progress: @Sendable (Double, String) async -> Void
     ) async throws -> SpeechTranscriptionResult {
-        let reader = try RecordingAudioWindowReader(url: url, seconds: Self.windowSeconds, overlapSeconds: Self.overlapSeconds)
+        let reader = try RecordingAudioWindowReader(url: url, seconds: preserveWordTimes ? 60 : Self.windowSeconds, overlapSeconds: Self.overlapSeconds)
         defer { reader.close() }
         var transcript = ""
         var previousWindowText = ""
@@ -249,12 +250,29 @@ actor MeetingRecordingTranscriber {
             previousWindowText = String(result.text.suffix(400))
             if !addition.isEmpty {
                 transcript += transcript.isEmpty ? addition : " " + addition
-                segments.append(SpeechSegment(start: window.start, end: window.end, text: addition))
+                if preserveWordTimes, let words = Self.timedWords(for: addition, in: result.segments, offset: window.start) {
+                    segments.append(contentsOf: words)
+                } else {
+                    segments.append(SpeechSegment(start: window.start, end: window.end, text: addition))
+                }
             }
             try FileManager.default.removeItem(at: window.url)
             await progress(window.fraction, String(transcript.suffix(2_000)))
         }
         return SpeechTranscriptionResult(text: transcript, segments: segments)
+    }
+
+    /// Match backwards so deduplicated overlap words and filtered fillers cannot reappear.
+    static func timedWords(for text: String, in segments: [SpeechSegment], offset: Double) -> [SpeechSegment]? {
+        var remaining = segments[...]
+        var matched: [SpeechSegment] = []
+        for token in text.split(whereSeparator: \.isWhitespace).reversed() {
+            guard let index = remaining.lastIndex(where: { $0.text == String(token) }) else { return nil }
+            let segment = remaining[index]
+            matched.append(SpeechSegment(start: offset + segment.start, end: offset + segment.end, text: segment.text))
+            remaining = remaining[..<index]
+        }
+        return matched.reversed()
     }
 
     /// Only reconcile the short shared boundary; never deduplicate the body of a chunk.
