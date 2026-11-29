@@ -16,10 +16,19 @@ public enum MuesliAppEntry {
                 fputs("Expected a catalog model ID, WAV path and optional Canary language pair.\n", stderr)
                 exit(2)
             }
+            // Synthetic replays bypass normal app startup and should emit no usage events.
+            UserDefaults.standard.setVolatileDomain(
+                [TelemetryPrivacyGate.disabledKey: true], forName: UserDefaults.argumentDomain
+            )
             Task.detached {
                 do {
-                    guard let option = BackendOption.resolve(backend: entry.option.backend, model: entry.rawValue),
-                          option.isDownloaded else { throw CocoaError(.fileNoSuchFile) }
+                    guard let option = BackendOption.resolve(backend: entry.option.backend, model: entry.rawValue)
+                    else { throw CocoaError(.featureUnsupported) }
+                    if !option.isDownloaded {
+                        try await ModelLibraryFileDownloader.download(
+                            backend: option.backend, model: option.model, progress: nil, progressSnapshot: nil
+                        )
+                    }
                     let coordinator = TranscriptionCoordinator()
                     let url = URL(fileURLWithPath: arguments[1])
                     let result = try await coordinator.transcribeDictation(at: url, backend: option,
