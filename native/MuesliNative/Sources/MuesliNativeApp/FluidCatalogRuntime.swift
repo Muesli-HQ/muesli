@@ -26,7 +26,7 @@ final class FluidCatalogRuntime {
           SpeechSegment(
             start: word.start,
             end: index + 1 < result.words.count
-              ? result.words[index + 1].start : result.durationSeconds, text: word.text)
+              ? result.words[index + 1].start : result.durationSeconds, text: word.text, isCompleteWord: true)
         }
         return .init(text: result.text, segments: words, words: words)
       }

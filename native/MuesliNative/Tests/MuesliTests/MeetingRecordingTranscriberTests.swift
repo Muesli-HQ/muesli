@@ -14,6 +14,10 @@ struct MeetingRecordingTranscriberTests {
         let timed = try #require(MeetingRecordingTranscriber.timedWords(for: "hello again", in: words, offset: 59.6))
         #expect(timed.map(\.text) == ["hello", "again"])
         #expect(timed.map(\.start) == [60.6, 62.6])
+        let adjacent = [SpeechSegment(start: 0, end: 0.2, text: "in", isCompleteWord: true),
+                        SpeechSegment(start: 0.2, end: 0.4, text: "New", isCompleteWord: true)]
+        let transcript = TranscriptFormatter.merge(micSegments: [], systemSegments: adjacent, meetingStart: .now)
+        #expect(transcript.hasSuffix("in New"))
         #expect(MeetingRecordingTranscriber.timedWords(for: "missing", in: words, offset: 0) == nil)
     }
 

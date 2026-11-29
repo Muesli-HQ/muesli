@@ -6,6 +6,7 @@ struct SpeechSegment: Sendable {
     let start: Double
     let end: Double
     let text: String
+    var isCompleteWord = false
 }
 
 struct SpeechTranscriptionResult: Sendable {
