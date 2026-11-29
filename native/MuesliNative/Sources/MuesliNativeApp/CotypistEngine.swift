@@ -123,16 +123,16 @@ enum CotypistModel: String, Codable, CaseIterable, Identifiable, Sendable {
     /// Minimum log-probability of the first suggested word, per model: each model's confidence is
     /// on its own scale, so each is calibrated separately on real writing.
     func firstWordGate(_ frequency: CotypistFrequency, midWord: Bool) -> Double {
-        // Calibrated separately per model on 600 cut points of real dictations
-        // (CotypistModelComparisonTests). All three land on the same values: Balanced keeps about
-        // 90–100% of the characters saved while cutting wrong suggestions by about 40%.
+        // First calibrated per model on 600 cut points of real dictations
+        // (CotypistModelComparisonTests), then raised by 0.5 across the board: in live use, about
+        // 9 in 10 suggestions shown below -1.0 went unaccepted.
         // A model that calibrates differently gets its own cases here.
         switch (frequency, midWord) {
-        case (.fewer, _): -1.0
-        case (.balanced, false): -1.5
-        case (.balanced, true): -2.0
-        case (.more, false): -2.5
-        case (.more, true): -3.0
+        case (.fewer, _): -0.5
+        case (.balanced, false): -1.0
+        case (.balanced, true): -1.5
+        case (.more, false): -2.0
+        case (.more, true): -2.5
         }
     }
 }
