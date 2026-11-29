@@ -2290,6 +2290,16 @@ public final class MuesliController: NSObject {
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
         let previousConfig = config
         mutate(&config)
+        if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
+            && previousConfig.customWords != config.customWords {
+            config.pruneShortcutUpgradeSuggestions()
+            config.pruneConflictingVocabularySuggestions()
+        }
+        if dictionarySuggestionPrompt.isShowing, let key = activeDictionarySuggestionPromptKey,
+           !config.dictionarySuggestions.contains(where: { $0.key == key }) {
+            dictionarySuggestionPrompt.dismissWithoutNotification()
+            completeDictionarySuggestionPrompt(key: key, action: "removed")
+        }
         if !previousConfig.hasSameAmbientCaptureSettings(as: config)
             || previousConfig.timeTurnerRetentionPolicy != config.timeTurnerRetentionPolicy
             || previousConfig.useCoreAudioTap != config.useCoreAudioTap {
@@ -5285,13 +5295,12 @@ public final class MuesliController: NSObject {
 
         let key = DictionarySuggestion.key(observed: trimmedObserved, replacement: trimmedReplacement)
         let metadata = dictionarySuggestionLogMetadata(observed: trimmedObserved, replacement: trimmedReplacement)
-        guard !config.dismissedDictionarySuggestionKeys.contains(key) else {
+        guard !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) else {
             logDictionarySuggestion("skip reason=dismissed \(metadata)")
             return
         }
-        guard !config.customWords.contains(where: {
-            DictionarySuggestion.key(observed: $0.word, replacement: $0.targetWord) == key
-        }) else {
+        guard !suggestion.conflictsWithPreferredWord(in: config.customWords),
+              !suggestion.isCovered(by: config.customWords) else {
             logDictionarySuggestion("skip reason=customWordExists \(metadata)")
             return
         }
@@ -5338,16 +5347,7 @@ public final class MuesliController: NSObject {
     }
 
     private func acceptDictionarySuggestion(_ suggestion: DictionarySuggestion) {
-        let key = suggestion.key
-        updateConfig { config in
-            if !config.customWords.contains(where: {
-                DictionarySuggestion.key(observed: $0.word, replacement: $0.targetWord) == key
-            }) {
-                config.customWords.append(suggestion.customWord)
-            }
-            config.dictionarySuggestions.removeAll { $0.key == key }
-            config.dismissedDictionarySuggestionKeys.removeAll { $0 == key }
-        }
+        updateConfig { $0.acceptVocabularySuggestion(suggestion) }
         logDictionarySuggestion("accept \(dictionarySuggestionLogMetadata(suggestion))")
     }
 
@@ -5355,8 +5355,8 @@ public final class MuesliController: NSObject {
         let key = suggestion.key
         updateConfig { config in
             config.dictionarySuggestions.removeAll { $0.key == key }
-            if !config.dismissedDictionarySuggestionKeys.contains(key) {
-                config.dismissedDictionarySuggestionKeys.append(key)
+            if !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) {
+                config.dismissedDictionarySuggestionKeys.append(suggestion.dismissalKey)
             }
             if config.dismissedDictionarySuggestionKeys.count > Self.maxDismissedDictionarySuggestionKeys {
                 config.dismissedDictionarySuggestionKeys = Array(config.dismissedDictionarySuggestionKeys.suffix(Self.maxDismissedDictionarySuggestionKeys))
@@ -5374,12 +5374,12 @@ public final class MuesliController: NSObject {
             anchorFrame: indicator.currentFrame,
             onAdd: { [weak self] in
                 guard let self else { return }
-                self.acceptDictionarySuggestion(suggestion)
+                self.acceptDictionarySuggestion(id: suggestion.id)
                 self.completeDictionarySuggestionPrompt(key: key, action: "add")
             },
             onIgnore: { [weak self] in
                 guard let self else { return }
-                self.dismissDictionarySuggestion(suggestion)
+                self.dismissDictionarySuggestion(id: suggestion.id)
                 self.completeDictionarySuggestionPrompt(key: key, action: "ignore")
             },
             onDismiss: { [weak self] in
@@ -5433,12 +5433,9 @@ public final class MuesliController: NSObject {
 
         while !queuedDictionarySuggestionPromptKeys.isEmpty {
             let key = queuedDictionarySuggestionPromptKeys.removeFirst()
-            guard !config.dismissedDictionarySuggestionKeys.contains(key) else { continue }
             guard let suggestion = config.dictionarySuggestions.first(where: { $0.key == key }) else { continue }
-            let hasCustomWord = config.customWords.contains {
-                DictionarySuggestion.key(observed: $0.word, replacement: $0.targetWord) == key
-            }
-            guard !hasCustomWord else { continue }
+            guard !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) else { continue }
+            guard !suggestion.isCovered(by: config.customWords) else { continue }
             presentDictionarySuggestionPrompt(suggestion)
             return
         }
@@ -5457,11 +5454,28 @@ public final class MuesliController: NSObject {
         fputs("[dictionary-suggestion] \(message)\n", stderr)
     }
 
-    func updateCustomWord(_ word: CustomWord) {
-        updateConfig { config in
-            guard let index = config.customWords.firstIndex(where: { $0.id == word.id }) else { return }
-            config.customWords[index] = word
+    func updateCustomWord(_ entry: CustomWord, replacing original: CustomWord) -> String? {
+        guard entry.id == original.id, let index = config.customWords.firstIndex(of: original) else {
+            return "This entry changed while it was open. Reopen it to edit the latest version."
         }
+        updateConfig { $0.customWords[index] = entry }
+        return nil
+    }
+
+    func resolveShortcutUpgradeSuggestion(_ suggestion: ShortcutUpgradeSuggestion, addShortcut: Bool) {
+        guard config.shortcutUpgradeSuggestions.contains(suggestion) else { return }
+        var next = config
+        next.resolveShortcutUpgradeSuggestion(suggestion, addShortcut: addShortcut)
+        guard configStore.save(next) else {
+            appState.dictionaryFileMessage = "Couldn’t save your shortcut decision. Please try again."
+            return
+        }
+        config = next
+        publishConfig()
+    }
+
+    func moveShortcutToWords(id: UUID) {
+        updateConfig { $0.moveShortcutToWords(id: id) }
     }
 
     func removeCustomWord(id: UUID) {
@@ -15733,14 +15747,7 @@ public final class MuesliController: NSObject {
     }
 
     func serializedCustomWords() -> [[String: Any]] {
-        config.customWords.map { word in
-            var dict: [String: Any] = ["word": word.word]
-            if let replacement = word.replacement {
-                dict["replacement"] = replacement
-            }
-            dict["matchingThreshold"] = word.matchingThreshold
-            return dict
-        }
+        config.customWords.map(\.runtimeDictionary)
     }
 }
 

@@ -345,11 +345,7 @@ actor TranscriptionCoordinator {
     }
 
     private func quillCustomWords(_ config: AppConfig) -> [[String: Any]] {
-        config.customWords.map { word in
-            var entry: [String: Any] = ["word": word.word, "matchingThreshold": word.matchingThreshold]
-            entry["replacement"] = word.replacement
-            return entry
-        }
+        config.customWords.map(\.runtimeDictionary)
     }
 
     func finalizeQuillQuestion(_ text: String, backend: BackendOption, config: AppConfig) async -> String {
@@ -1998,7 +1994,9 @@ actor TranscriptionCoordinator {
         let entries = customWords.compactMap { dict -> CustomWord? in
             guard let word = dict["word"] as? String else { return nil }
             let threshold = dict["matchingThreshold"] as? Double ?? 0.85
-            return CustomWord(word: word, replacement: dict["replacement"] as? String, matchingThreshold: threshold)
+            return CustomWord(word: word, replacement: dict["replacement"] as? String,
+                              matchingThreshold: threshold, aliases: dict["aliases"] as? [String] ?? [],
+                              kind: (dict["kind"] as? String).flatMap(CustomWord.Kind.init(rawValue:)))
         }
         guard !entries.isEmpty else { return result }
         let correctedText = CustomWordMatcher.apply(text: result.text, customWords: entries)
@@ -2401,5 +2399,14 @@ extension TranscriptionCoordinator {
             }
             return transcript.text.isEmpty ? .unavailable("no speech recognized", source: backend.backend, model: backend.model) : transcript
         }
+    }
+}
+
+extension CustomWord {
+    var runtimeDictionary: [String: Any] {
+        var entry: [String: Any] = ["word": word, "kind": kind.rawValue, "aliases": aliases]
+        entry["matchingThreshold"] = matchingThreshold
+        entry["replacement"] = replacement
+        return entry
     }
 }

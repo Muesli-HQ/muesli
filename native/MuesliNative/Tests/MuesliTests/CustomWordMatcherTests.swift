@@ -79,7 +79,7 @@ struct CustomWordMatcherApplyTests {
 
     @Test("fuzzy match replaces similar word")
     func fuzzyMatch() {
-        let words = [CustomWord(word: "kubernetes", replacement: "Kubernetes")]
+        let words = [CustomWord(word: "kubernetes", replacement: "Kubernetes", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "deploy to kubernete", customWords: words)
         // "kubernete" vs "kubernetes" should be > 0.85 Jaro-Winkler
         #expect(result == "deploy to Kubernetes")
@@ -105,7 +105,7 @@ struct CustomWordMatcherApplyTests {
 
     @Test("word with no replacement uses word itself")
     func noReplacement() {
-        let words = [CustomWord(word: "muesli", replacement: nil)]
+        let words = [CustomWord(word: "muesli", replacement: nil, matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "I love museli", customWords: words)
         // "museli" fuzzy matches "muesli", replacement is nil so uses word "muesli"
         #expect(result == "I love muesli")
@@ -127,35 +127,35 @@ struct CustomWordMatcherApplyTests {
 
     @Test("multi-word exact match replaces the full phrase")
     func multiWordExactMatch() {
-        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry")]
+        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "ship open telemetry traces", customWords: words)
         #expect(result == "ship OpenTelemetry traces")
     }
 
     @Test("multi-word fuzzy match replaces only same-length phrase windows")
     func multiWordFuzzyMatch() {
-        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry")]
+        let words = [CustomWord(word: "open telemetry", replacement: "Open Telemetry", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "ship open telemtry traces", customWords: words)
-        #expect(result == "ship OpenTelemetry traces")
+        #expect(result == "ship Open Telemetry traces")
     }
 
     @Test("multi-word entries do not partial-match shorter utterances")
     func multiWordDoesNotPartialMatchShorterUtterance() {
-        let words = [CustomWord(word: "new york city", replacement: "NYC")]
+        let words = [CustomWord(word: "new york city", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "book new york", customWords: words)
         #expect(result == "book new york")
     }
 
     @Test("multi-word fuzzy match requires each token to match")
     func multiWordFuzzyMatchRequiresEachTokenToMatch() {
-        let words = [CustomWord(word: "new york city", replacement: "NYC")]
+        let words = [CustomWord(word: "new york city", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "book new york flights", customWords: words)
         #expect(result == "book new york flights")
     }
 
     @Test("three-word exact match replaces the full phrase")
     func threeWordExactMatch() {
-        let words = [CustomWord(word: "new york city", replacement: "NYC")]
+        let words = [CustomWord(word: "new york city", replacement: "NYC", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "book new york city flights", customWords: words)
         #expect(result == "book NYC flights")
     }
@@ -164,7 +164,7 @@ struct CustomWordMatcherApplyTests {
     func longestPhraseWinsBeforeShorterWord() {
         let words = [
             CustomWord(word: "open", replacement: "Open"),
-            CustomWord(word: "open telemetry", replacement: "OpenTelemetry"),
+            CustomWord(word: "open telemetry", replacement: "OpenTelemetry", matchingThreshold: 0.85),
         ]
         let result = CustomWordMatcher.apply(text: "open telemetry helps open systems", customWords: words)
         #expect(result == "OpenTelemetry helps Open systems")
@@ -172,15 +172,107 @@ struct CustomWordMatcherApplyTests {
 
     @Test("multi-word phrase replacement preserves trailing punctuation")
     func multiWordPreservesTrailingPunctuation() {
-        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry")]
+        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "try open telemetry, please", customWords: words)
         #expect(result == "try OpenTelemetry, please")
     }
 
     @Test("multi-word phrase replacement does not drop internal punctuation")
     func multiWordDoesNotDropInternalPunctuation() {
-        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry")]
+        let words = [CustomWord(word: "open telemetry", replacement: "OpenTelemetry", matchingThreshold: 0.85)]
         let result = CustomWordMatcher.apply(text: "try open, telemetry now", customWords: words)
         #expect(result == "try open, telemetry now")
+    }
+
+    @Test("a shared prefix cannot expand an ordinary word into a much longer term",
+          arguments: [0.70, 0.85])
+    func rejectsPartialWords(threshold: Double) {
+        let words = [CustomWord(word: "TypeScript", replacement: nil, matchingThreshold: threshold)]
+        let text = "type, typed, and types: the function returns two types"
+        #expect(CustomWordMatcher.apply(text: text, customWords: words) == text)
+    }
+
+    @Test("whole-word coverage applies to every word of a phrase")
+    func rejectsPartialPhraseToken() {
+        let words = [CustomWord(word: "typescript compiler", matchingThreshold: 0.85)]
+        #expect(CustomWordMatcher.apply(text: "typscrpt compiler", customWords: words) == "typescript compiler")
+        #expect(CustomWordMatcher.apply(text: "types compiler", customWords: words) == "types compiler")
+    }
+
+    @Test("a close misspelling and an explicit phrase alias still resolve")
+    func correctsWholeTermAndPhraseAlias() {
+        let words = [
+            CustomWord(word: "TypeScript", replacement: nil, matchingThreshold: 0.85),
+            CustomWord(word: "type script", replacement: "TypeScript"),
+        ]
+        let result = CustomWordMatcher.apply(text: "typscrpt, type script, and two types", customWords: words)
+        #expect(result == "TypeScript, TypeScript, and two types")
+    }
+
+    @Test("vocabulary words correct close spellings and explicit aliases")
+    func preferredWordAndAliases() {
+        let words = [CustomWord(word: "TypeScript", aliases: ["type script", "tea ess"])]
+        let text = "typscrpt, typescript, TYPE SCRIPT, tea ess, and types"
+        #expect(CustomWordMatcher.apply(text: text, customWords: words) == "TypeScript, TypeScript, TypeScript, TypeScript, and types")
+        #expect(CustomWordMatcher.apply(text: "type, script and tea less", customWords: words) == "type, script and tea less")
+    }
+
+    @Test("vocabulary corrects a one-letter omission and preserves similar ordinary words")
+    func exactDictionary() {
+        let entries = [CustomWord(word: "muesli"), CustomWord(word: "my email", replacement: "person@example.org", kind: .shortcut)]
+        let text = "Musli, music, muslin, mussel, my emails, and my email"
+        #expect(CustomWordMatcher.apply(text: text, customWords: entries) == "muesli, music, muslin, mussel, my emails, and person@example.org")
+    }
+
+    @Test("a shortcut stays literal across export even when its output is the same spelling")
+    func verbatimShortcut() throws {
+        let word = CustomWord(word: "Script", replacement: "Script", kind: .shortcut)
+        let entries = try CustomWordDictionaryCodec.decode(CustomWordDictionaryCodec.encode([word]))
+        #expect(CustomWordMatcher.apply(text: "run scripts or SCRIPT.", customWords: entries) == "run scripts or Script.")
+    }
+
+    @Test("punctuation inside a shortcut belongs to its trigger")
+    func literalPunctuation() {
+        let entries = [CustomWord(word: "ready, set", replacement: "go", kind: .shortcut)]
+        #expect(CustomWordMatcher.apply(text: "ready set; ready, set!", customWords: entries) == "ready set; go!")
+    }
+
+    @Test func formattedPreferredValueIsAppliedOnce() {
+        let formatted = "  Best regards\n"
+        let words = [CustomWord(word: "signature", replacement: formatted)]
+        #expect(CustomWordMatcher.apply(text: "signature", customWords: words) == formatted)
+        #expect(CustomWordMatcher.apply(text: "Best regards", customWords: words) == formatted)
+        let paragraph = "Intro.\n" + formatted + "Footer."
+        #expect(CustomWordMatcher.apply(text: paragraph, customWords: words) == paragraph)
+        #expect(CustomWordMatcher.apply(text: formatted, customWords: words) == formatted)
+    }
+
+    @Test("shortcuts and aliases preserve surrounding paragraph breaks and tabs")
+    func formattedTranscriptBoundaries() {
+        let entries = [CustomWord(word: "my email", replacement: "user@example.org", kind: .shortcut),
+                       CustomWord(word: "TypeScript", aliases: ["type script"])]
+        let input = "\tUse my email.\n\nThanks!\r\ntype script\tmy email\nmy\nemail"
+        let expected = "\tUse user@example.org.\n\nThanks!\r\nTypeScript\tuser@example.org\nmy\nemail"
+        #expect(CustomWordMatcher.apply(text: input, customWords: entries) == expected)
+    }
+
+    @Test("an existing shortcut takes precedence over an identical alias")
+    func explicitShortcutWins() {
+        let words = [
+            CustomWord(word: "Mail", aliases: ["my email"]),
+            CustomWord(word: "my email", replacement: "person@example.org", kind: .shortcut),
+        ]
+        #expect(CustomWordMatcher.apply(text: "use my email.", customWords: words) == "use person@example.org.")
+    }
+
+    @Test("a preferred word wins a tie with an alternate shortcut phrase")
+    func preferredWordWinsOverShortcutAlias() {
+        let word = CustomWord(word: "Mail")
+        let shortcut = CustomWord(word: "my email", replacement: "person@example.org",
+                                  aliases: ["mail", "email address"], kind: .shortcut)
+        for entries in [[word, shortcut], [shortcut, word]] {
+            #expect(CustomWordMatcher.apply(text: "mail, my email, email address.", customWords: entries)
+                    == "Mail, person@example.org, person@example.org.")
+        }
     }
 }

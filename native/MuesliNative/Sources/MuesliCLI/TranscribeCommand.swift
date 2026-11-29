@@ -141,7 +141,7 @@ struct TranscribeCommand: AsyncParsableCommand {
     var title: String?
     @Option(name: .long, help: "Write command output to a file instead of stdout.")
     var output: String?
-    @Option(name: .long, help: "Path to a portable dictionary JSON array ({word, replacement, matching_threshold}), or an app config JSON object with custom_words, to apply to the transcript.")
+    @Option(name: .long, help: "Path to a dictionary JSON array or an app config containing custom_words. Entries can be vocabulary words or spoken shortcuts.")
     var dictionary: String?
 
     mutating func validate() throws {
@@ -435,7 +435,7 @@ struct MuesliAudioTranscriptionPipeline {
     /// dictionary can be pointed at directly).
     static func loadCustomWords(from url: URL) throws -> [CustomWord] {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw CLIError.notFound("Dictionary file does not exist: \(url.path)", fix: "Pass a JSON array of {word, replacement, matching_threshold} entries.")
+            throw CLIError.notFound("Dictionary file does not exist: \(url.path)", fix: "Pass a JSON array of dictionary entries with a word field.")
         }
 
         let data: Data
@@ -444,7 +444,7 @@ struct MuesliAudioTranscriptionPipeline {
         } catch {
             throw CLIError.invalidInput(
                 "Could not read dictionary file \(url.path): \(error.localizedDescription)",
-                fix: "Check that the path is a readable file and pass a JSON array of {word, replacement, matching_threshold} entries."
+                fix: "Check that the path is a readable file and pass a JSON array of dictionary entries with a word field."
             )
         }
         do {
@@ -452,7 +452,7 @@ struct MuesliAudioTranscriptionPipeline {
         } catch {
             throw CLIError.invalidInput(
                 "Could not parse \(url.path) as a dictionary.",
-                fix: "Provide a JSON array of {\"word\": ..., \"replacement\": ..., \"matching_threshold\": ...} objects, or an object with a \"custom_words\" key in that shape."
+                fix: "Provide a JSON array of dictionary entries, optionally wrapped in a custom_words object."
             )
         }
     }
