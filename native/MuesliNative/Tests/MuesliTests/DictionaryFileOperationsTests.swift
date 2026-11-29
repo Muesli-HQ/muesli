@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import os
 import Testing
 @testable import MuesliCore
@@ -7,13 +8,17 @@ import Testing
 @MainActor
 @Suite("Dictionary file operation ownership")
 struct DictionaryFileOperationsTests {
-    private func fixture() throws -> (MuesliController, URL) {
+    private func fixture(legacyJSON: String? = nil) throws -> (MuesliController, URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let database = DictationStore(databaseURL: root.appendingPathComponent("test.db"))
         try database.migrateIfNeeded()
         let config = makeTestConfigStore(supportDirectory: root)
-        config.save(AppConfig())
+        if let legacyJSON {
+            try Data(legacyJSON.utf8).write(to: config.configPath())
+        } else {
+            config.save(AppConfig())
+        }
         return (MuesliController(runtime: .init(repoRoot: root, menuIcon: nil, appIcon: nil, bundlePath: nil),
                                 dictationStore: database, configStore: config), root)
     }
@@ -48,6 +53,156 @@ struct DictionaryFileOperationsTests {
         #expect(controller.appState.config.customWords == controller.config.customWords)
         #expect(controller.appState.dictionaryFileOperation == nil)
         #expect(controller.appState.dictionaryFileMessage?.contains("Imported 1 new") == true)
+    }
+
+    @Test func movingAndDeletingShortcutPersistsAcrossReloads() throws {
+        let (controller, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeTestConfigStore(supportDirectory: root)
+        let baseline = store.load().customWords
+        let shortcut = CustomWord(word: "kwill", replacement: "Quill", kind: .shortcut)
+        controller.addCustomWord(shortcut)
+        #expect(store.load().customWords == baseline + [shortcut])
+
+        controller.moveShortcutToWords(id: shortcut.id)
+        let word = CustomWord(id: shortcut.id, word: "Quill", aliases: ["kwill"])
+        #expect(store.load().customWords == baseline + [word])
+
+        controller.removeCustomWord(id: word.id)
+        #expect(store.load().customWords == baseline)
+    }
+
+    @Test func editedAliasesPersistAndStaleEditsAreRejected() throws {
+        let (controller, root) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeTestConfigStore(supportDirectory: root)
+        let original = CustomWord(word: "Quill", aliases: ["quell", "kwell"])
+        controller.addCustomWord(original)
+        var edited = original
+        edited.aliases = ["quell", "kwill"]
+        #expect(controller.updateCustomWord(edited, replacing: original) == nil)
+        #expect(controller.updateCustomWord(original, replacing: original) != nil)
+        #expect(store.load().customWords.first { $0.id == original.id } == edited)
+    }
+
+    @Test func upgradeReviewSurvivesRestartAndResolvesOnlyTheChosenPair() throws {
+        let (controller, root) = try fixture(legacyJSON: #"""
+        {"custom_words":[
+          {"word":"my email","replacement":"person@example.org"},
+          {"word":"work email","replacement":"person@example.org"},
+          {"word":"signoff","replacement":"Thanks for your time."},
+          {"word":"nyc","replacement":"New York","kind":"vocabulary"},
+          {"word":"musley","replacement":"muesli"},
+          {"word":"my code","replacement":"Qwen3"},
+          {"word":"omit","replacement":""},
+          {"word":"thank you","replacement":"Thank You"},
+          {"word":"meeting end","replacement":"Thanks for coming.","kind":"shortcut"}
+        ]}
+        """#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeTestConfigStore(supportDirectory: root)
+        let pending = controller.config.shortcutUpgradeSuggestions
+        #expect(pending.map(\.trigger) == ["my email", "work email", "signoff"])
+        #expect(!controller.config.enableDictionaryCorrectionPrompts)
+        controller.addCustomWord(CustomWord(word: "another preferred phrase", aliases: ["another trigger"]))
+        #expect(store.load().shortcutUpgradeSuggestions == pending)
+        controller.resolveShortcutUpgradeSuggestion(pending[0], addShortcut: true)
+        let first = store.load()
+        #expect(first.customWords.first { $0.kind == .vocabulary && $0.word == "person@example.org" }?.aliases == ["work email"])
+        #expect(first.customWords.first { $0.kind == .shortcut && $0.word == "my email" }?.targetWord == "person@example.org")
+        controller.resolveShortcutUpgradeSuggestion(pending[1], addShortcut: false)
+        controller.resolveShortcutUpgradeSuggestion(pending[2], addShortcut: true)
+        controller.resolveShortcutUpgradeSuggestion(pending[2], addShortcut: true)
+        let final = store.load()
+        #expect(final.shortcutUpgradeSuggestions.isEmpty)
+        #expect(final.customWords.filter { $0.word == "signoff" && $0.kind == .shortcut }.count == 1)
+        #expect(!final.customWords.contains { $0.kind == .vocabulary && $0.word == "Thanks for your time." })
+        #expect(final.customWords.first { $0.word == "person@example.org" }?.aliases == ["work email"])
+        let text = CustomWordMatcher.apply(text: "my email work email signoff", customWords: final.customWords)
+        #expect(text == "person@example.org person@example.org Thanks for your time.")
+    }
+
+    @Test func webAddressReviewLetsUsersChooseExpansionOrSpelling() throws {
+        let (controller, root) = try fixture(legacyJSON: #"""
+        {"custom_words":[
+          {"word":"my site","replacement":"example.org"},
+          {"word":"musely.work","replacement":"muesli.works"},
+          {"word":"guide","replacement":"https://docs.example.org:8443/guide?q=one#start"},
+          {"word":"help link","replacement":"support.example.org/help"},
+          {"word":"version","replacement":"1.2.3"},
+          {"word":"local path","replacement":"/docs/example.org"},
+          {"word":"already chosen","replacement":"example.net","kind":"shortcut"}
+        ]}
+        """#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pending = controller.config.shortcutUpgradeSuggestions
+        #expect(pending.map(\.trigger) == ["my site", "musely.work", "guide", "help link"])
+        let site = try #require(pending.first { $0.trigger == "my site" })
+        let spelling = try #require(pending.first { $0.trigger == "musely.work" })
+        #expect(controller.config.customWords.contains { $0.kind == .vocabulary && $0.word == site.expansion && $0.aliases.contains(site.trigger) })
+        controller.resolveShortcutUpgradeSuggestion(site, addShortcut: true)
+        controller.resolveShortcutUpgradeSuggestion(spelling, addShortcut: false)
+        let saved = makeTestConfigStore(supportDirectory: root).load()
+        #expect(saved.customWords.contains { $0.kind == .shortcut && $0.word == "my site" && $0.replacement == "example.org" })
+        #expect(saved.customWords.contains { $0.kind == .vocabulary && $0.word == "muesli.works" && $0.aliases == ["musely.work"] })
+        #expect(saved.shortcutUpgradeSuggestions.map(\.trigger) == ["guide", "help link"])
+    }
+
+    @Test func reviewPreservesExistingWordAndRejectsStaleDecisions() throws {
+        let (controller, root) = try fixture(legacyJSON: #"""
+        {"custom_words":[
+          {"word":"New York"},{"word":"nyc","replacement":"New York"},
+          {"word":"closing","replacement":"Have a great day"},
+          {"word":"address","replacement":"101 Example Street"}
+        ]}
+        """#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pending = controller.config.shortcutUpgradeSuggestions
+        #expect(pending.map(\.trigger) == ["nyc", "closing", "address"])
+        controller.resolveShortcutUpgradeSuggestion(pending[0], addShortcut: true)
+        #expect(controller.config.customWords.contains { $0.word == "New York" && $0.aliases.isEmpty })
+        controller.removeCustomWord(id: pending[1].wordID)
+        controller.addCustomWord(CustomWord(word: "postal", replacement: "different text", aliases: ["Address"], kind: .shortcut))
+        controller.resolveShortcutUpgradeSuggestion(pending[1], addShortcut: true)
+        controller.resolveShortcutUpgradeSuggestion(pending[2], addShortcut: true)
+        let saved = makeTestConfigStore(supportDirectory: root).load()
+        #expect(saved.shortcutUpgradeSuggestions.isEmpty)
+        #expect(!saved.customWords.contains { $0.kind == .shortcut && ["closing", "address"].contains($0.word) })
+    }
+
+    @Test func vocabularyReviewButtonsResolveLegacyEntriesInPlace() async throws {
+        let (controller, root) = try fixture(legacyJSON: #"""
+        {"custom_words":[{"word":"signature","replacement":"Best regards"},{"word":"my email","replacement":"person@example.org"}]}
+        """#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        controller.publishConfig()
+        _ = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(attribute)
+        NSApp.accessibilitySetValue(true, forAttribute: attribute)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+        let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 560),
+                                                        styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: DictionaryView(appState: controller.appState, controller: controller))
+        panel.contentView = host
+        defer { panel.contentView = nil; panel.close() }
+        let inspector = FeedbackCapturePillTests()
+        for (trigger, expansion, action) in [("signature", "Best regards", "Add to Words"), ("my email", "person@example.org", "Add to Shortcuts")] {
+            func showsTrigger() -> Bool {
+                inspector.accessibilityElements(host).contains { element in
+                    let text = [element.accessibilityLabel(), element.accessibilityValue() as? String].compactMap { $0 }
+                    return text.contains("\(trigger) expands to \(expansion)")
+                }
+            }
+            for _ in 0..<100 where !showsTrigger() { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(showsTrigger(), "Expected the upgrade prompt for \(trigger)")
+            let button = try #require(inspector.accessibilityElements(host).first { $0.accessibilityLabel() == action })
+            #expect(button.accessibilityPerformPress())
+        }
+        let saved = makeTestConfigStore(supportDirectory: root).load()
+        #expect(saved.shortcutUpgradeSuggestions.isEmpty)
+        #expect(saved.customWords.contains { $0.kind == .vocabulary && $0.word == "Best regards" && $0.aliases == ["signature"] })
+        #expect(saved.customWords.first { $0.word == "my email" }?.kind == .shortcut)
     }
 
     @Test func exportUsesCurrentConfigAndFailureReleasesTheOperation() async throws {

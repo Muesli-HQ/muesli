@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -521,6 +522,53 @@ struct DictionaryCorrectionSnapshotStabilizerTests {
 
 @Suite("Dictionary suggestion config")
 struct DictionarySuggestionConfigTests {
+    @Test("accepted corrections collect exact aliases on the preferred word")
+    func acceptedCorrectionsSharePreferredWord() {
+        var config = AppConfig()
+        config.customWords = []
+        let first = DictionarySuggestion(observed: "newsly", replacement: "muesli")
+        let second = DictionarySuggestion(observed: "Musley", replacement: "Muesli")
+        config.dictionarySuggestions = [first, second]
+        config.acceptVocabularySuggestion(first)
+        config.acceptVocabularySuggestion(second)
+        config.acceptVocabularySuggestion(first)
+
+        #expect(config.dictionarySuggestions.isEmpty)
+        #expect(config.customWords.count == 1)
+        #expect(config.customWords.first?.kind == .vocabulary)
+        #expect(config.customWords.first?.word == "muesli")
+        #expect(config.customWords.first?.aliases == ["newsly", "Musley"])
+        #expect(first.isCovered(by: config.customWords))
+        #expect(CustomWordMatcher.apply(text: "newsly in New Delhi", customWords: config.customWords) == "muesli in New Delhi")
+    }
+
+    @Test("moving a correction to Words keeps its triggers and merges with the saved spelling")
+    func moveShortcutToWords() {
+        var config = AppConfig()
+        let email = CustomWord(word: "my email", replacement: "name@example.com", kind: .shortcut)
+        let oldCorrection = CustomWord(word: "Musley", replacement: "Muesli", aliases: ["Muselee"], kind: .shortcut)
+        let preferred = CustomWord(word: "muesli", matchingThreshold: 0.9, aliases: ["musley"])
+        config.customWords = [email, oldCorrection, preferred]
+        config.moveShortcutToWords(id: oldCorrection.id)
+        config.moveShortcutToWords(id: oldCorrection.id)
+        #expect(config.customWords.map(\.id) == [email.id, preferred.id])
+        #expect(config.customWords.last?.matchingThreshold == 0.9)
+        #expect(config.customWords.last?.aliases == ["musley", "Muselee"])
+        #expect(CustomWordMatcher.apply(text: "Muselee my email", customWords: config.customWords) == "muesli name@example.com")
+    }
+
+    @Test("config reload retains vocabulary aliases and the explicitly chosen expansion")
+    func reloadMigratedPairs() throws {
+        let data = Data(#"{"custom_words":[{"word":"musley","replacement":"Muesli"},{"kind":"vocabulary","word":"Muesli"},{"kind":"vocabulary","word":"muselee","replacement":"Muesli"},{"kind":"shortcut","word":"my email","replacement":"person@example.org"}]}"#.utf8)
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.customWords.count == 2)
+        #expect(config.customWords.first?.aliases == ["musley", "muselee"])
+        #expect(config.customWords.last?.kind == .shortcut)
+        let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        #expect(restored.customWords == config.customWords)
+        #expect(CustomWordMatcher.apply(text: "muselee my emails my email", customWords: restored.customWords) == "Muesli my emails person@example.org")
+    }
+
     @Test("old configs decode with correction prompts disabled")
     func oldConfigDefaults() throws {
         let data = Data(#"{"custom_words":[]}"#.utf8)

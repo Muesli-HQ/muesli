@@ -645,13 +645,15 @@ struct MuesliCLITests {
     func loadCustomWordsAcceptsPlainArray() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-dictionary-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         try Data("""
         [{"word": "museli", "replacement": "muesli", "matching_threshold": 0.85}]
         """.utf8).write(to: url)
 
         let words = try MuesliAudioTranscriptionPipeline.loadCustomWords(from: url)
         #expect(words.count == 1)
-        #expect(words[0].word == "museli")
+        #expect(words[0].word == "muesli")
+        #expect(words[0].aliases == ["museli"])
         #expect(words[0].targetWord == "muesli")
     }
 
@@ -659,6 +661,7 @@ struct MuesliCLITests {
     func loadCustomWordsAcceptsConfigShape() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-dictionary-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         try Data("""
         {"custom_words": [{"word": "kubernete", "replacement": "Kubernetes"}], "other_config_key": true}
         """.utf8).write(to: url)

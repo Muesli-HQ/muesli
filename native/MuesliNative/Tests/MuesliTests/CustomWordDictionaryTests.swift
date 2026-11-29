@@ -4,6 +4,31 @@ import Testing
 
 @Suite("Custom word dictionary portability")
 struct CustomWordDictionaryTests {
+    @Test("old and new vocabulary entries use the same rule after export")
+    func exactAndLegacyMatchingRoundTrip() throws {
+        let old = try JSONDecoder().decode(CustomWord.self, from: Data(#"{"word":"Script"}"#.utf8))
+        let entries = [old, CustomWord(word: "muesli", aliases: ["musli"])]
+        let config = try JSONDecoder().decode([CustomWord].self, from: JSONEncoder().encode(entries))
+        let portable = try CustomWordDictionaryCodec.decode(CustomWordDictionaryCodec.encode(config))
+        #expect(portable.map(\.matchingThreshold) == [0.85, 0.85])
+        #expect(CustomWordMatcher.apply(text: "scripts muslin musli", customWords: portable) == "Script muslin muesli")
+    }
+
+    @Test("new aliases round-trip alongside explicit shortcuts and empty replacements")
+    func mixedDictionary() throws {
+        let data = Data(#"{"custom_words":[{"word":"TypeScript","aliases":["type script","tea ess"]},{"kind":"shortcut","word":"my email","replacement":"person@example.org"},{"word":"omit","replacement":""}]}"#.utf8)
+        let decoded = try CustomWordDictionaryCodec.decode(data)
+        let portable = try CustomWordDictionaryCodec.decode(CustomWordDictionaryCodec.encode(decoded))
+        let original = CustomWord(word: "TypeScript", aliases: ["old alias"])
+        let imported = CustomWordDictionaryCodec.merge(portable, into: [original]).words
+        #expect(imported[0].id == original.id)
+        #expect(imported[0].aliases == ["type script", "tea ess"])
+        #expect(imported.map(\.kind) == [.vocabulary, .shortcut, .shortcut])
+        #expect(imported[1].aliases.isEmpty)
+        #expect(imported[2].replacement == "")
+        #expect(CustomWordMatcher.apply(text: "type script via my email", customWords: imported) == "TypeScript via person@example.org")
+    }
+
     @Test("decodes a portable dictionary array")
     func decodesPortableArray() throws {
         let data = Data(
@@ -13,9 +38,10 @@ struct CustomWordDictionaryTests {
         let words = try CustomWordDictionaryCodec.decode(data)
 
         #expect(words.count == 1)
-        #expect(words[0].word == "museli")
+        #expect(words[0].word == "muesli")
+        #expect(words[0].aliases == ["museli"])
         #expect(words[0].targetWord == "muesli")
-        #expect(words[0].matchingThreshold == 0.9)
+        #expect(words[0].kind == .vocabulary)
     }
 
     @Test("decodes the app config dictionary shape")
@@ -27,6 +53,23 @@ struct CustomWordDictionaryTests {
         let words = try CustomWordDictionaryCodec.decode(data)
 
         #expect(words.map(\.targetWord) == ["Kubernetes"])
+    }
+
+    @Test("spelling pairs group by preferred word and explicit shortcuts have their own namespace")
+    func legacyPairsAndExplicitShortcut() throws {
+        let json = Data(#"[{"word":"newzly","replacement":"muesli"},{"word":"musley","replacement":"Muesli"},{"kind":"shortcut","word":"muesli","replacement":"my saved phrase"}]"#.utf8)
+        let decoded = try CustomWordDictionaryCodec.decode(json)
+        #expect(decoded.filter { $0.kind == .vocabulary }.map(\.aliases) == [["newzly", "musley"]])
+        #expect(CustomWordMatcher.apply(text: "musley and muesli", customWords: decoded) == "muesli and my saved phrase")
+
+        let saved = CustomWord(word: "muesli", matchingThreshold: 0.92, aliases: ["muselee"])
+        let raw = try CustomWordDictionaryCodec.decodeForImport(json)
+        let result = CustomWordDictionaryCodec.merge(raw, into: [saved])
+        #expect(result.words[0].aliases == ["muselee", "newzly", "musley"])
+        #expect(result.words[0].id == saved.id)
+        #expect(result.words[0].matchingThreshold == 0.92)
+        #expect(result.words[1].kind == .shortcut)
+        #expect(CustomWordDictionaryCodec.merge(raw, into: result.words).words == result.words)
     }
 
     @Test("exports portable entries without app-specific IDs")
@@ -42,8 +85,8 @@ struct CustomWordDictionaryTests {
         #expect(json.contains("\"matching_threshold\""))
         let decoded = try CustomWordDictionaryCodec.decode(data)
         #expect(decoded.count == 1)
-        #expect(decoded[0].word == words[0].word)
-        #expect(decoded[0].replacement == words[0].replacement)
+        #expect(decoded[0].word == "muesli")
+        #expect(decoded[0].aliases == ["museli"])
         #expect(decoded[0].matchingThreshold == words[0].matchingThreshold)
     }
 

@@ -1849,10 +1849,13 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
         Self.key(observed: observed, replacement: replacement)
     }
 
-    var customWord: CustomWord {
-        // Auto-learned corrections come from one observed edit pair, so keep
-        // them stricter than manually configured words to avoid broad rewrites.
-        CustomWord(word: observed, replacement: replacement, matchingThreshold: 0.92)
+    func isCovered(by entries: [CustomWord]) -> Bool {
+        let target = Self.normalize(replacement)
+        let trigger = Self.normalize(observed)
+        return entries.contains { entry in
+            Self.normalize(entry.targetWord) == target
+                && (Self.normalize(entry.word) == trigger || entry.aliases.contains { Self.normalize($0) == trigger })
+        }
     }
 
     var appDisplayName: String {
@@ -1883,6 +1886,123 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .lowercased()
+    }
+}
+
+/// Inspect the old on-disk shape before the dictionary codec groups spelling pairs.
+private struct StoredDictionaryEntry: Decodable {
+    let entry: CustomWord
+    let hasKind: Bool
+
+    private enum CodingKeys: String, CodingKey { case kind }
+
+    init(from decoder: Decoder) throws {
+        entry = try CustomWord(from: decoder)
+        hasKind = try decoder.container(keyedBy: CodingKeys.self).contains(.kind)
+    }
+}
+
+struct ShortcutUpgradeSuggestion: Codable, Equatable, Hashable {
+    let wordID: UUID
+    let trigger: String
+    let expansion: String
+    let createdFromPair: Bool
+
+    private static func needsReview(_ expansion: String) -> Bool {
+        if expansion.contains(where: \.isWhitespace)
+            || expansion.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+$"#, options: .regularExpression) != nil {
+            return true
+        }
+
+        // Parse locally. A bare domain and a spelling correction can look identical.
+        let hasScheme = expansion.range(of: #"^[A-Za-z][A-Za-z0-9+.\-]*://"#, options: .regularExpression) != nil
+        let address = hasScheme ? expansion : "https://" + expansion
+        guard let url = URLComponents(string: address), let host = url.host, !host.isEmpty else { return false }
+        if hasScheme { return true }
+        guard url.user == nil, url.password == nil else { return false }
+        // Use domain syntax so newer suffixes such as .works need no maintained list.
+        return host.range(of: #"^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?\.)+[\p{L}]{2,}\.?$"#,
+                          options: .regularExpression) != nil
+    }
+
+    fileprivate static func candidates(from stored: [StoredDictionaryEntry], words: [CustomWord]) -> [Self] {
+        let preferredWords = words.filter { $0.kind == .vocabulary }
+        let bySpelling = Dictionary(preferredWords.map { (CustomWordDictionaryCodec.normalizedWordKey($0.targetWord), $0) },
+                                    uniquingKeysWith: { first, _ in first })
+        let explicitWords = Set(stored.compactMap { row -> UUID? in
+            let entry = row.entry
+            return row.hasKind || entry.word.caseInsensitiveCompare(entry.targetWord) == .orderedSame ? entry.id : nil
+        })
+        var seen = Set<Self>()
+        return stored.compactMap { row in
+            guard !row.hasKind, let replacement = row.entry.replacement else { return nil }
+            let expansion = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trigger = row.entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trigger.isEmpty, trigger.caseInsensitiveCompare(expansion) != .orderedSame,
+                  needsReview(expansion),
+                  let word = bySpelling[CustomWordDictionaryCodec.normalizedWordKey(expansion)],
+                  let alias = word.aliases.first(where: { $0.caseInsensitiveCompare(trigger) == .orderedSame }) else { return nil }
+            let suggestion = Self(wordID: word.id, trigger: alias, expansion: word.targetWord,
+                                  createdFromPair: !explicitWords.contains(word.id))
+            return seen.insert(suggestion).inserted ? suggestion : nil
+        }
+    }
+}
+
+extension AppConfig {
+    mutating func pruneShortcutUpgradeSuggestions() {
+        guard !shortcutUpgradeSuggestions.isEmpty else { return }
+        let byID = Dictionary(customWords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let shortcutTriggers = Set(customWords.filter { $0.kind == .shortcut }
+            .flatMap { [$0.word] + $0.aliases }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        shortcutUpgradeSuggestions.removeAll { suggestion in
+            guard let word = byID[suggestion.wordID], word.kind == .vocabulary,
+                  word.targetWord == suggestion.expansion, word.aliases.contains(suggestion.trigger) else { return true }
+            return shortcutTriggers.contains(suggestion.trigger.lowercased())
+        }
+    }
+
+    mutating func resolveShortcutUpgradeSuggestion(_ suggestion: ShortcutUpgradeSuggestion, addShortcut: Bool) {
+        pruneShortcutUpgradeSuggestions()
+        guard shortcutUpgradeSuggestions.contains(suggestion) else { return }
+        shortcutUpgradeSuggestions.removeAll { $0 == suggestion }
+        guard addShortcut, let index = customWords.firstIndex(where: { $0.id == suggestion.wordID }) else { return }
+        customWords[index].aliases.removeAll { $0 == suggestion.trigger }
+        if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
+            customWords.remove(at: index)
+        }
+        customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
+        pruneShortcutUpgradeSuggestions()
+    }
+}
+
+extension AppConfig {
+    mutating func acceptVocabularySuggestion(_ suggestion: DictionarySuggestion) {
+        if !suggestion.isCovered(by: customWords) {
+            saveVocabularyWord(suggestion.replacement, aliases: [suggestion.observed])
+        }
+        let key = suggestion.key
+        dictionarySuggestions.removeAll { $0.key == key }
+        dismissedDictionarySuggestionKeys.removeAll { $0 == key }
+    }
+
+    mutating func moveShortcutToWords(id: UUID) {
+        guard let index = customWords.firstIndex(where: { $0.id == id && $0.kind == .shortcut }),
+              !customWords[index].targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let shortcut = customWords.remove(at: index)
+        saveVocabularyWord(shortcut.targetWord, aliases: [shortcut.word] + shortcut.aliases,
+                           id: shortcut.id, threshold: shortcut.matchingThreshold)
+    }
+
+    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+        let index = customWords.firstIndex {
+            $0.kind == .vocabulary && $0.targetWord.caseInsensitiveCompare(spelling) == .orderedSame
+        } ?? customWords.endIndex
+        if index == customWords.endIndex {
+            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
+        }
+        customWords[index].addAliases(aliases)
     }
 }
 
@@ -2384,6 +2504,7 @@ struct AppConfig: Codable, Equatable {
     var customWords: [CustomWord] = [
         CustomWord(word: "muesli", replacement: "muesli"),
     ]
+    var shortcutUpgradeSuggestions: [ShortcutUpgradeSuggestion] = []
     var dictionarySuggestions: [DictionarySuggestion] = []
     var dismissedDictionarySuggestionKeys: [String] = []
     var retainLongDictationAudio = false
@@ -2588,6 +2709,7 @@ struct AppConfig: Codable, Equatable {
         case userName = "user_name"
         case customMeetingTemplates = "custom_meeting_templates"
         case customWords = "custom_words"
+        case shortcutUpgradeSuggestions = "shortcut_upgrade_suggestions"
         case dictionarySuggestions = "dictionary_suggestions"
         case dismissedDictionarySuggestionKeys = "dismissed_dictionary_suggestion_keys"
         case retainLongDictationAudio = "retain_long_dictation_audio"
@@ -2872,7 +2994,14 @@ struct AppConfig: Codable, Equatable {
             ?? OnboardingUseCase.resolved(onboardingUseCase).includesPushToTalk
         userName = (try? c.decode(String.self, forKey: .userName)) ?? defaults.userName
         customMeetingTemplates = (try? c.decode([CustomMeetingTemplate].self, forKey: .customMeetingTemplates)) ?? defaults.customMeetingTemplates
-        customWords = (try? c.decode([CustomWord].self, forKey: .customWords)) ?? defaults.customWords
+        let storedWords = try? c.decode([StoredDictionaryEntry].self, forKey: .customWords)
+        customWords = storedWords.map { CustomWordDictionaryCodec.normalizeSpellingPairs($0.map(\.entry)) } ?? defaults.customWords
+        if c.contains(.shortcutUpgradeSuggestions) {
+            shortcutUpgradeSuggestions = (try? c.decode([ShortcutUpgradeSuggestion].self, forKey: .shortcutUpgradeSuggestions)) ?? []
+        } else if let storedWords {
+            shortcutUpgradeSuggestions = ShortcutUpgradeSuggestion.candidates(from: storedWords, words: customWords)
+        }
+        pruneShortcutUpgradeSuggestions()
         dictionarySuggestions = (try? c.decode([DictionarySuggestion].self, forKey: .dictionarySuggestions)) ?? defaults.dictionarySuggestions
         dismissedDictionarySuggestionKeys = (try? c.decode([String].self, forKey: .dismissedDictionarySuggestionKeys)) ?? defaults.dismissedDictionarySuggestionKeys
         retainLongDictationAudio = (try? c.decode(Bool.self, forKey: .retainLongDictationAudio)) ?? false

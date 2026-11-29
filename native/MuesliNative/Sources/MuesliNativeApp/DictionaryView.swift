@@ -4,10 +4,8 @@ import MuesliCore
 import UniformTypeIdentifiers
 
 private enum DictionaryRowMetrics {
-    static let arrowWidth: CGFloat = 14
     static let thresholdWidth: CGFloat = 76
     static let actionButtonSize: CGFloat = 28
-    static let actionsWidth: CGFloat = actionButtonSize * 2 + MuesliTheme.spacing8
     static let suggestionPageSize = 10
 }
 
@@ -15,17 +13,19 @@ struct DictionaryView: View {
     let appState: AppState
     let controller: MuesliController
 
+    @State private var selection: CustomWord.Kind = .vocabulary
     @State private var isAdding = false
-    @State private var newWord = ""
-    @State private var newReplacement = ""
-    @State private var newThreshold = 0.85
     @State private var isShowingAccessibilityPrompt = false
     @State private var suggestionPage = 0
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
                 header
-                if !appState.config.dictionarySuggestions.isEmpty {
+                sectionToolbar
+                if selection == .vocabulary, let suggestion = appState.config.shortcutUpgradeSuggestions.first {
+                    shortcutUpgradeReview(suggestion)
+                }
+                if selection == .vocabulary, !appState.config.dictionarySuggestions.isEmpty {
                     suggestionList
                 }
                 wordList
@@ -39,6 +39,12 @@ struct DictionaryView: View {
         .onAppear {
             controller.reconcilePendingDictionaryCorrectionAccessibilityEnable()
         }
+        .onChange(of: appState.activeFeatureTourTarget, initial: true) { _, target in
+            if target == .dictionarySuggestions { selection = .vocabulary }
+        }
+        .sheet(isPresented: $isAdding) {
+            DictionaryEntryEditor(kind: selection, original: nil, controller: controller)
+        }
         .alert("Enable Accessibility?", isPresented: $isShowingAccessibilityPrompt) {
             Button("Cancel", role: .cancel) {
                 controller.cancelDictionaryCorrectionAccessibilityEnableRequest()
@@ -47,10 +53,10 @@ struct DictionaryView: View {
                 controller.requestDictionaryCorrectionAccessibilityEnable()
             }
         } message: {
-            Text("Dictionary suggestions briefly read focused app text via Accessibility after dictation. Grant access, then relaunch muesli to turn suggestions on.")
+            Text("Vocabulary suggestions briefly read focused app text via Accessibility after dictation. Grant access, then relaunch muesli to turn suggestions on.")
         }
         .alert(
-            "Dictionary",
+            "Vocabulary",
             isPresented: Binding(
                 get: { appState.dictionaryFileMessage != nil },
                 set: { if !$0 { appState.dictionaryFileMessage = nil } }
@@ -63,65 +69,79 @@ struct DictionaryView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
-            HStack {
-                Text("Dictionary")
-                    .font(MuesliTheme.title1())
-                    .foregroundStyle(MuesliTheme.textPrimary)
-                Spacer()
-                Toggle(
-                    "Dictionary suggestions",
-                    isOn: Binding(
-                        get: { appState.config.enableDictionaryCorrectionPrompts },
-                        set: { handleDictionaryCorrectionPromptsToggle($0) }
-                    )
-                )
-                .toggleStyle(.switch)
-                .tint(MuesliTheme.toggleAccent)
-                .font(MuesliTheme.caption())
-                .foregroundStyle(MuesliTheme.textSecondary)
-                .help("Briefly reads focused app text after dictation to detect corrections.")
-                .featureTourTarget(.dictionarySuggestions)
-                Button {
-                    importDictionary()
-                } label: {
-                    fileActionLabel("Import", systemImage: "square.and.arrow.down", busy: appState.dictionaryFileOperation == .importing)
-                }
-                .buttonStyle(.muesli(.secondary))
-                .disabled(appState.dictionaryFileOperation != nil)
-                .help("Import dictionary entries from a JSON file")
-                Button {
-                    exportDictionary()
-                } label: {
-                    fileActionLabel("Export", systemImage: "square.and.arrow.up", busy: appState.dictionaryFileOperation == .exporting)
-                }
-                .buttonStyle(.muesli(.secondary))
-                .disabled(appState.dictionaryFileOperation != nil)
-                .help("Export the current dictionary as JSON")
-                Button {
-                    isAdding = true
-                    newWord = ""
-                    newReplacement = ""
-                    newThreshold = 0.85
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("Add new")
-                            .font(MuesliTheme.font(size: 13, weight: .medium))
-                    }
-                    .padding(.horizontal, MuesliTheme.spacing12)
-                    .padding(.vertical, MuesliTheme.spacing8)
-                }
-                .buttonStyle(.muesli(.secondary))
+        HStack {
+            Text("Vocabulary")
+                .font(MuesliTheme.title1())
+                .foregroundStyle(MuesliTheme.textPrimary)
+            Spacer()
+            Button {
+                importDictionary()
+            } label: {
+                actionLabel("Import", systemImage: "square.and.arrow.down", busy: appState.dictionaryFileOperation == .importing)
             }
-            Text("Add custom words for names, brands, and domain terms, and tune how aggressively each entry should fuzzy-match transcription errors.")
-                .font(MuesliTheme.body())
-                .foregroundStyle(MuesliTheme.textSecondary)
+            .buttonStyle(.muesli(.secondary))
+            .disabled(appState.dictionaryFileOperation != nil)
+            .help("Import words and shortcuts from JSON")
+            Button {
+                exportDictionary()
+            } label: {
+                actionLabel("Export", systemImage: "square.and.arrow.up", busy: appState.dictionaryFileOperation == .exporting)
+            }
+            .buttonStyle(.muesli(.secondary))
+            .disabled(appState.dictionaryFileOperation != nil)
+            .help("Export all words and shortcuts as JSON")
         }
     }
 
-    private func fileActionLabel(_ title: String, systemImage: String, busy: Bool) -> some View {
+    private var sectionToolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                tabs
+                Spacer()
+                sectionActions
+            }
+            VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+                tabs
+                sectionActions
+            }
+        }
+    }
+
+    private var tabs: some View {
+        Picker("Vocabulary section", selection: $selection) {
+            Text("Words").tag(CustomWord.Kind.vocabulary)
+            Text("Shortcuts").tag(CustomWord.Kind.shortcut)
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+    }
+
+    @ViewBuilder private var sectionActions: some View {
+        if selection == .vocabulary {
+            Toggle(
+                "Vocabulary suggestions",
+                isOn: Binding(
+                    get: { appState.config.enableDictionaryCorrectionPrompts },
+                    set: { handleDictionaryCorrectionPromptsToggle($0) }
+                )
+            )
+            .toggleStyle(.switch)
+            .tint(MuesliTheme.toggleAccent)
+            .font(MuesliTheme.caption())
+            .foregroundStyle(MuesliTheme.textSecondary)
+            .help("Briefly reads focused app text after dictation to detect corrections.")
+            .featureTourTarget(.dictionarySuggestions)
+        }
+        Button {
+            isAdding = true
+        } label: {
+            actionLabel(selection == .vocabulary ? "Add word" : "Add shortcut", systemImage: "plus", busy: false)
+        }
+        .buttonStyle(.muesli(.secondary))
+    }
+
+    private func actionLabel(_ title: String, systemImage: String, busy: Bool) -> some View {
         HStack(spacing: 6) {
             if busy {
                 ProgressView().controlSize(.mini)
@@ -143,7 +163,7 @@ struct DictionaryView: View {
 
     private func importDictionary() {
         let panel = NSOpenPanel()
-        panel.title = "Import muesli Dictionary"
+        panel.title = "Import vocabulary and shortcuts"
         panel.message = "Choose a JSON dictionary file"
         panel.prompt = "Import"
         panel.allowedContentTypes = [.json]
@@ -156,7 +176,7 @@ struct DictionaryView: View {
 
     private func exportDictionary() {
         let panel = NSSavePanel()
-        panel.title = "Export muesli Dictionary"
+        panel.title = "Export vocabulary and shortcuts"
         panel.prompt = "Export"
         panel.nameFieldStringValue = "muesli-dictionary.json"
         panel.allowedContentTypes = [.json]
@@ -177,6 +197,49 @@ struct DictionaryView: View {
                 guard response == .OK, let url = panel.url else { return }
                 onPick(url)
             }
+        }
+    }
+
+    private func shortcutUpgradeReview(_ suggestion: ShortcutUpgradeSuggestion) -> some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack {
+                Text("Suggested shortcut")
+                    .font(MuesliTheme.headline())
+                Spacer()
+                let count = appState.config.shortcutUpgradeSuggestions.count
+                if count > 1 {
+                    Text("\(count) to review")
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                }
+            }
+            Text(verbatim: "\(suggestion.trigger) → \(suggestion.expansion)")
+                .font(MuesliTheme.body())
+                .textSelection(.enabled)
+                .accessibilityLabel(Text(verbatim: "\(suggestion.trigger) expands to \(suggestion.expansion)"))
+            HStack(spacing: MuesliTheme.spacing8) {
+                Button {
+                    controller.resolveShortcutUpgradeSuggestion(suggestion, addShortcut: true)
+                } label: {
+                    actionLabel("Add to Shortcuts", systemImage: "plus", busy: false)
+                }
+                .buttonStyle(.muesli(.primary))
+                Button {
+                    controller.resolveShortcutUpgradeSuggestion(suggestion, addShortcut: false)
+                } label: {
+                    actionLabel("Add to Words", systemImage: "character.book.closed", busy: false)
+                }
+                .buttonStyle(.muesli(.secondary))
+            }
+        }
+        .foregroundStyle(MuesliTheme.textPrimary)
+        .padding(MuesliTheme.spacing16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MuesliTheme.backgroundRaised, in: RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
+        .overlay {
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
+                .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                .allowsHitTesting(false)
         }
     }
 
@@ -272,19 +335,12 @@ struct DictionaryView: View {
     }
 
     private var wordList: some View {
-        VStack(spacing: 0) {
-            columnHeader
-            Divider().background(MuesliTheme.surfaceBorder)
-
-            if isAdding {
-                addWordRow
-                Divider().background(MuesliTheme.surfaceBorder)
-            }
-
-            if appState.config.customWords.isEmpty && !isAdding {
+        let entries = appState.config.customWords.filter { $0.kind == selection }
+        return VStack(spacing: 0) {
+            if entries.isEmpty {
                 emptyState
             } else {
-                ForEach(appState.config.customWords) { word in
+                ForEach(entries) { word in
                     DictionaryWordEditorRow(word: word, controller: controller)
                     Divider().background(MuesliTheme.surfaceBorder)
                 }
@@ -300,86 +356,18 @@ struct DictionaryView: View {
 
     private var emptyState: some View {
         VStack(spacing: MuesliTheme.spacing8) {
-            Image(systemName: "character.book.closed")
+            Image(systemName: selection == .vocabulary ? "character.book.closed" : "text.insert")
                 .font(.system(size: 28))
                 .foregroundStyle(MuesliTheme.textTertiary)
-            Text("No custom words yet")
+            Text(selection == .vocabulary ? "No words yet" : "No shortcuts yet")
                 .font(MuesliTheme.body())
                 .foregroundStyle(MuesliTheme.textSecondary)
-            Text("Add words that transcription frequently gets wrong")
+            Text(selection == .vocabulary ? "Add a preferred spelling and any common mishearings." : "Add a spoken phrase and the text it should insert.")
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textTertiary)
         }
         .frame(maxWidth: .infinity)
         .padding(MuesliTheme.spacing32)
-    }
-
-    private var columnHeader: some View {
-        HStack(spacing: MuesliTheme.spacing8) {
-            Text("Match")
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Color.clear
-                .frame(width: DictionaryRowMetrics.arrowWidth)
-            Text("Replace")
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text("Threshold")
-                .frame(width: DictionaryRowMetrics.thresholdWidth, alignment: .leading)
-            Color.clear
-                .frame(width: DictionaryRowMetrics.actionsWidth)
-        }
-        .font(MuesliTheme.caption())
-        .foregroundStyle(MuesliTheme.textTertiary)
-        .padding(.horizontal, MuesliTheme.spacing16)
-        .padding(.vertical, MuesliTheme.spacing8)
-    }
-
-    private var addWordRow: some View {
-        HStack(spacing: MuesliTheme.spacing8) {
-            TextField("Word", text: $newWord)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: .infinity)
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(MuesliTheme.textTertiary)
-                .frame(width: DictionaryRowMetrics.arrowWidth)
-            TextField("Replace with", text: $newReplacement)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: .infinity)
-            ThresholdEditor(value: $newThreshold)
-            DictionaryIconButton(
-                systemName: "checkmark",
-                label: "Add word",
-                tint: MuesliTheme.accent,
-                isDisabled: newWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ) {
-                let trimmedWord = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedWord.isEmpty else { return }
-                let replacement = newReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
-                controller.addCustomWord(
-                    CustomWord(
-                        word: trimmedWord,
-                        replacement: replacement.isEmpty ? nil : replacement,
-                        matchingThreshold: newThreshold
-                    )
-                )
-                isAdding = false
-                newWord = ""
-                newReplacement = ""
-                newThreshold = 0.85
-            }
-            DictionaryIconButton(
-                systemName: "xmark",
-                label: "Cancel",
-                tint: MuesliTheme.textTertiary
-            ) {
-                isAdding = false
-                newWord = ""
-                newReplacement = ""
-                newThreshold = 0.85
-            }
-        }
-        .padding(.horizontal, MuesliTheme.spacing16)
-        .padding(.vertical, MuesliTheme.spacing12)
     }
 }
 
@@ -441,71 +429,200 @@ private struct DictionaryWordEditorRow: View {
     let word: CustomWord
     let controller: MuesliController
 
-    @State private var draftWord: String
-    @State private var draftReplacement: String
-    @State private var draftThreshold: Double
-
-    init(word: CustomWord, controller: MuesliController) {
-        self.word = word
-        self.controller = controller
-        _draftWord = State(initialValue: word.word)
-        _draftReplacement = State(initialValue: word.replacement ?? "")
-        _draftThreshold = State(initialValue: word.matchingThreshold)
-    }
-
-    private var trimmedWord: String {
-        draftWord.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var trimmedReplacement: String {
-        draftReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasChanges: Bool {
-        trimmedWord != word.word
-            || (trimmedReplacement.isEmpty ? nil : trimmedReplacement) != word.replacement
-            || abs(draftThreshold - word.matchingThreshold) > 0.001
-    }
+    @State private var editing = false
 
     var body: some View {
         HStack(spacing: MuesliTheme.spacing8) {
-            TextField("Word", text: $draftWord)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: .infinity)
-            Image(systemName: "arrow.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(MuesliTheme.textTertiary)
-                .frame(width: DictionaryRowMetrics.arrowWidth)
-            TextField("Replace with", text: $draftReplacement)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: .infinity)
-            ThresholdEditor(value: $draftThreshold)
-            DictionaryIconButton(
-                systemName: "checkmark",
-                label: "Save word",
-                tint: hasChanges && !trimmedWord.isEmpty ? MuesliTheme.accent : MuesliTheme.textTertiary,
-                isDisabled: trimmedWord.isEmpty || !hasChanges
-            ) {
-                controller.updateCustomWord(
-                    CustomWord(
-                        id: word.id,
-                        word: trimmedWord,
-                        replacement: trimmedReplacement.isEmpty ? nil : trimmedReplacement,
-                        matchingThreshold: draftThreshold
-                    )
-                )
+            VStack(alignment: .leading, spacing: 3) {
+                Text(word.kind == .vocabulary ? word.targetWord : word.word)
+                    .font(MuesliTheme.body())
+                    .foregroundStyle(MuesliTheme.textPrimary)
+                if word.kind == .shortcut {
+                    Text(word.targetWord.isEmpty ? "Removes the spoken phrase" : "Inserts  ·  \(word.targetWord)")
+                        .font(MuesliTheme.callout())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                        .lineLimit(3)
+                }
+                if !word.aliases.isEmpty {
+                    let label = word.kind == .vocabulary ? "Also heard as" : "Also triggered by"
+                    Text("\(label)  ·  \(word.aliases.joined(separator: ", "))")
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                }
             }
-            DictionaryIconButton(
-                systemName: "trash",
-                label: "Delete word",
-                tint: MuesliTheme.recording,
-                weight: .regular
-            ) {
+            Spacer()
+            DictionaryIconButton(systemName: "pencil", label: "Edit entry", tint: MuesliTheme.textSecondary) {
+                editing = true
+            }
+            if word.kind == .shortcut, !word.targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                DictionaryIconButton(systemName: "arrow.left", label: "Move to Words", tint: MuesliTheme.textSecondary) {
+                    controller.moveShortcutToWords(id: word.id)
+                }
+                .accessibilityLabel("Move \(word.word) to Words")
+            }
+            DictionaryIconButton(systemName: "trash", label: "Delete \(word.word)",
+                                 tint: MuesliTheme.destructiveText, weight: .regular, role: .destructive) {
                 controller.removeCustomWord(id: word.id)
             }
         }
         .padding(.horizontal, MuesliTheme.spacing16)
         .padding(.vertical, MuesliTheme.spacing12)
+        .sheet(isPresented: $editing) {
+            DictionaryEntryEditor(kind: word.kind, original: word, controller: controller)
+        }
+    }
+}
+
+private struct DictionaryEntryEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    private let shortcut: Bool
+    @State private var word: String
+    @State private var replacement: String
+    @State private var aliases: [String]
+    @State private var addingAlias = false
+    @State private var pendingAlias = ""
+    @FocusState private var aliasFieldFocused: Bool
+    @State private var threshold: Double
+
+    @State private var saveError: String?
+    @State private var original: CustomWord?
+    let controller: MuesliController
+
+    init(kind: CustomWord.Kind, original: CustomWord?, controller: MuesliController) {
+        _original = State(initialValue: original)
+        self.controller = controller
+        shortcut = kind == .shortcut
+        _word = State(initialValue: (kind == .shortcut ? original?.word : original?.targetWord) ?? "")
+        _replacement = State(initialValue: original?.replacement ?? "")
+        _aliases = State(initialValue: original?.aliases ?? [])
+        _threshold = State(initialValue: original?.matchingThreshold ?? 0.85)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text(shortcut ? (original == nil ? "Add shortcut" : "Edit shortcut") : (original == nil ? "Add word" : "Edit word"))
+                .font(MuesliTheme.headline())
+            TextField(shortcut ? "Spoken phrase" : "Preferred spelling", text: $word)
+            if shortcut {
+                TextField("Replacement text", text: $replacement, axis: .vertical)
+            }
+            aliasEditor
+            if !shortcut {
+                HStack {
+                    Text("Matching threshold")
+                    ThresholdEditor(value: $threshold)
+                }
+            }
+            if let saveError {
+                Text(saveError)
+                    .font(MuesliTheme.callout())
+                    .foregroundStyle(MuesliTheme.destructiveText)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { commit() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(addingAlias || trimmedWord.isEmpty || (shortcut && replacement.isEmpty && original?.replacement != ""))
+            }
+        }
+        .font(MuesliTheme.body())
+        .textFieldStyle(.roundedBorder)
+        .padding(MuesliTheme.spacing24)
+        .frame(minWidth: 340, idealWidth: 420)
+    }
+
+    private var aliasEditor: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack {
+                Text(shortcut ? "Alternate spoken phrases" : "Common mishearings")
+                    .font(MuesliTheme.callout())
+                Spacer()
+                Button {
+                    addingAlias = true
+                } label: {
+                    Label("Add alias", systemImage: "plus")
+                }
+                .disabled(addingAlias)
+            }
+            if !aliases.isEmpty {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(Array(aliases.enumerated()), id: \.offset) { index, alias in
+                            HStack {
+                                Text(alias)
+                                    .lineLimit(1)
+                                    .help(alias)
+                                Spacer()
+                                DictionaryIconButton(systemName: "xmark", label: "Remove \(alias)",
+                                                     tint: MuesliTheme.textSecondary) {
+                                    aliases.remove(at: index)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(aliases.count, 5)) * DictionaryRowMetrics.actionButtonSize)
+            }
+            if addingAlias {
+                HStack(spacing: MuesliTheme.spacing8) {
+                    TextField(shortcut ? "Alternate spoken phrase" : "Misheard word or phrase", text: $pendingAlias)
+                        .focused($aliasFieldFocused)
+                        .task {
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            aliasFieldFocused = true
+                        }
+                        .onSubmit(confirmAlias)
+                    DictionaryIconButton(systemName: "checkmark", label: "Confirm alias", tint: MuesliTheme.textPrimary,
+                                         isDisabled: trimmedAlias.isEmpty || duplicateAlias, action: confirmAlias)
+                    DictionaryIconButton(systemName: "xmark", label: "Discard alias", tint: MuesliTheme.textSecondary) {
+                        pendingAlias = ""
+                        addingAlias = false
+                    }
+                }
+                if duplicateAlias {
+                    Text("This alias is already listed.")
+                        .font(MuesliTheme.callout())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                }
+            }
+        }
+    }
+
+    private var trimmedAlias: String {
+        pendingAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var duplicateAlias: Bool {
+        aliases.contains { $0.caseInsensitiveCompare(trimmedAlias) == .orderedSame }
+    }
+
+    private func confirmAlias() {
+        guard addingAlias, !trimmedAlias.isEmpty, !duplicateAlias else { return }
+        aliases.append(trimmedAlias)
+        pendingAlias = ""
+        addingAlias = false
+    }
+
+    private func commit() {
+        let entry = CustomWord(id: original?.id ?? UUID(), word: trimmedWord,
+                               replacement: shortcut ? replacement : nil, matchingThreshold: threshold,
+                               aliases: aliases, kind: shortcut ? .shortcut : .vocabulary)
+        if let original {
+            if let error = controller.updateCustomWord(entry, replacing: original) {
+                saveError = error
+                return
+            }
+        } else {
+            controller.addCustomWord(entry)
+        }
+        dismiss()
+    }
+
+    private var trimmedWord: String {
+        word.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -515,7 +632,7 @@ private struct ThresholdEditor: View {
     @State private var isPresented = false
     @State private var draftPercent = ""
 
-    private static let bounds = 0.70...0.99
+    private static let bounds = 0.70...0.95
     private static let sliderTint = Color.adaptive(dark: 0xFFFFFF, light: 0x000000)
 
     var body: some View {
@@ -589,7 +706,7 @@ private struct ThresholdEditor: View {
             HStack {
                 Text("70%")
                 Spacer()
-                Text("99%")
+                Text("95%")
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(MuesliTheme.textTertiary)
@@ -691,11 +808,12 @@ private struct DictionaryIconButton: View {
     let label: String
     let tint: Color
     var weight: Font.Weight = .bold
+    var role: ButtonRole? = nil
     var isDisabled = false
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        Button(role: role, action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 11, weight: weight))
                 .foregroundStyle(tint)

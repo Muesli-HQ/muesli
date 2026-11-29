@@ -138,17 +138,20 @@ See the [CLI quickstart](https://muesli.works/docs/), [coding agent guide](https
 
 ### Custom vocabulary and dictionary
 
-Use the app's **Dictionary** tab to add custom words and replacement phrases, or import and export entries as JSON. Imports merge by match word, update changed definitions, and append new entries. The same file can be used for CLI transcription:
+In **Vocabulary → Words**, add a preferred spelling or accept a suggested correction to save its mishearing as an alias. In **Shortcuts**, add a spoken phrase and its expansion. Choose **+ Add alias**, enter one mishearing or alternate phrase, and click the checkmark. **Save** keeps the entry and its aliases. On a shortcut row, the left arrow (**Move to Words**) uses its expansion as the preferred spelling and its spoken phrase as an alias. Import and Export include both tabs. Imports merge words by preferred spelling and shortcuts by spoken trigger. The same file can be used for CLI transcription:
 
 ```bash
 muesli-cli transcribe interview.m4a --dictionary dictionary.json
 ```
 
-Each entry specifies a word, its replacement, and a matching threshold:
+After an upgrade, **Vocabulary → Words** offers a one-time review of older mappings that insert a phrase, email address, URL, or bare domain. Choose **Add to Shortcuts** for a deliberate expansion or **Add to Words** to keep the spoken form as a spelling alias.
+
+Vocabulary words correct close spellings. Each token must pass the saved similarity threshold for both Jaro–Winkler similarity and edit agreement (one minus the number of spelling edits divided by the combined length of both words). An adjacent transposition counts as one edit. Optional aliases match a listed mishearing exactly. Shortcuts expand their exact spoken phrase, ignoring capitalization and preserving surrounding punctuation. For older spelling pairs, the replacement becomes the preferred word and the original spelling becomes an exact alias. Choose **Add shortcut** for a deliberate expansion. Legacy empty replacements still remove the exact phrase.
 
 ```json
 [
-  { "word": "museli", "replacement": "muesli", "matching_threshold": 0.85 }
+  { "word": "TypeScript", "kind": "vocabulary", "aliases": ["type script"] },
+  { "word": "my email", "kind": "shortcut", "replacement": "person@example.org" }
 ]
 ```
 
