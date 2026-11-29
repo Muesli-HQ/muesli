@@ -1,5 +1,6 @@
 import FluidAudio
 import Foundation
+import MuesliCore
 
 final class FluidCatalogRuntime {
   let entry: FluidCatalogModel
@@ -60,9 +61,10 @@ final class FluidCatalogRuntime {
     -> [TimedSpeakerSegment]
   {
     let config = Nemotron3Config.offline
-    let models = try await Nemotron3Models.load(
-      config: config, directory: FluidCatalogModel.speakerPlan.cacheDirectory,
-      computeUnits: .cpuAndNeuralEngine)
+    // The offline graph exceeds the Neural Engine compiler limit. Use the GPU for recorded meetings.
+    let models = try await ManagedASRModelDownloader.loadValidated(FluidCatalogModel.speakerPlan) { directory in
+      try await Nemotron3Models.load(config: config, directory: directory, computeUnits: .cpuAndGPU)
+    }
     let session = Nemotron3Diarizer(config: config, models: models)
     let reader = try DiarizationPCMWindowReader(url: url)
     var probabilities: [Float] = []
