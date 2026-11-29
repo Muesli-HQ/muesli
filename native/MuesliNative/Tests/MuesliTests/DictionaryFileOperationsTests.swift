@@ -23,6 +23,27 @@ struct DictionaryFileOperationsTests {
                                 dictationStore: database, configStore: config), root)
     }
 
+    @Test(arguments: [true, false])
+    func resolvingLastSuggestionInVocabularyClosesItsPanel(accept: Bool) throws {
+        let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[],"enable_dictionary_correction_prompts":true}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = NSApplication.shared
+        let previousWindows = Set(app.windows.map(ObjectIdentifier.init))
+        controller.addDictionarySuggestion(DictionarySuggestion(observed: "musley", replacement: "Muesli"))
+        let suggestion = try #require(controller.config.dictionarySuggestions.first)
+        let panel = try #require(app.windows.first {
+            $0.identifier?.rawValue == "dictionarySuggestionPrompt" && !previousWindows.contains(ObjectIdentifier($0))
+        })
+        #expect(panel.isVisible)
+        if accept {
+            controller.acceptDictionarySuggestion(id: suggestion.id)
+        } else {
+            controller.dismissDictionarySuggestion(id: suggestion.id)
+        }
+        #expect(controller.config.dictionarySuggestions.isEmpty)
+        #expect(!panel.isVisible)
+    }
+
     @Test func preferredWordBlocksNewPendingAndStaleAliasSuggestions() throws {
         let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[],"enable_dictionary_correction_prompts":true}"#)
         defer { try? FileManager.default.removeItem(at: root) }

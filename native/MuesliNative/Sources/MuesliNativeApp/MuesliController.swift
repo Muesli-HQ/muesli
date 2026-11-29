@@ -2294,11 +2294,11 @@ public final class MuesliController: NSObject {
             && previousConfig.customWords != config.customWords {
             config.pruneShortcutUpgradeSuggestions()
             config.pruneConflictingVocabularySuggestions()
-            if dictionarySuggestionPrompt.isShowing, let key = activeDictionarySuggestionPromptKey,
-               !config.dictionarySuggestions.contains(where: { $0.key == key }) {
-                dictionarySuggestionPrompt.dismissWithoutNotification()
-                completeDictionarySuggestionPrompt(key: key, action: "removed")
-            }
+        }
+        if dictionarySuggestionPrompt.isShowing, let key = activeDictionarySuggestionPromptKey,
+           !config.dictionarySuggestions.contains(where: { $0.key == key }) {
+            dictionarySuggestionPrompt.dismissWithoutNotification()
+            completeDictionarySuggestionPrompt(key: key, action: "removed")
         }
         if !previousConfig.hasSameAmbientCaptureSettings(as: config)
             || previousConfig.timeTurnerRetentionPolicy != config.timeTurnerRetentionPolicy
@@ -5374,12 +5374,12 @@ public final class MuesliController: NSObject {
             anchorFrame: indicator.currentFrame,
             onAdd: { [weak self] in
                 guard let self else { return }
-                self.acceptDictionarySuggestion(suggestion)
+                self.acceptDictionarySuggestion(id: suggestion.id)
                 self.completeDictionarySuggestionPrompt(key: key, action: "add")
             },
             onIgnore: { [weak self] in
                 guard let self else { return }
-                self.dismissDictionarySuggestion(suggestion)
+                self.dismissDictionarySuggestion(id: suggestion.id)
                 self.completeDictionarySuggestionPrompt(key: key, action: "ignore")
             },
             onDismiss: { [weak self] in

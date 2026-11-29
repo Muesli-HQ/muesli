@@ -51,6 +51,7 @@ final class DictionarySuggestionPromptController: NSObject {
             backing: .buffered,
             defer: false
         )
+        panel.identifier = NSUserInterfaceItemIdentifier("dictionarySuggestionPrompt")
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isOpaque = false
