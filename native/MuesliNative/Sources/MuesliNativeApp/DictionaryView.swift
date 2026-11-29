@@ -473,7 +473,7 @@ private struct DictionaryWordEditorRow: View {
     }
 }
 
-private struct DictionaryEntryEditor: View {
+struct DictionaryEntryEditor: View {
     @Environment(\.dismiss) private var dismiss
     private let shortcut: Bool
     @State private var word: String
@@ -607,7 +607,8 @@ private struct DictionaryEntryEditor: View {
     }
 
     private func commit() {
-        let entry = CustomWord(id: original?.id ?? UUID(), word: trimmedWord,
+        let savedWord = !shortcut && word == original?.targetWord ? word : trimmedWord
+        let entry = CustomWord(id: original?.id ?? UUID(), word: savedWord,
                                replacement: shortcut ? replacement : nil, matchingThreshold: threshold,
                                aliases: aliases, kind: shortcut ? .shortcut : .vocabulary)
         if let original {

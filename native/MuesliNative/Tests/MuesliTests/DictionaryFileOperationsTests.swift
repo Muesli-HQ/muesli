@@ -259,6 +259,31 @@ struct DictionaryFileOperationsTests {
         #expect(!saved.customWords.contains { $0.kind == .shortcut && ["closing", "address"].contains($0.word) })
     }
 
+    @Test func editingAliasesKeepsFormattedPreferredSpelling() throws {
+        let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[{"word":"signature","replacement":"  Best regards\n"}]}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try #require(controller.config.customWords.first)
+        _ = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(attribute)
+        NSApp.accessibilitySetValue(true, forAttribute: attribute)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+        let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 450),
+                                                        styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: DictionaryEntryEditor(kind: .vocabulary, original: original, controller: controller))
+        panel.contentView = host
+        defer { panel.contentView = nil; panel.close() }
+        let inspector = FeedbackCapturePillTests()
+        for label in ["Remove signature", "Save"] {
+            host.layoutSubtreeIfNeeded()
+            let button = try #require(inspector.accessibilityElements(host).first { $0.accessibilityLabel() == label })
+            #expect(button.accessibilityPerformPress())
+        }
+        let saved = try #require(makeTestConfigStore(supportDirectory: root).load().customWords.first)
+        #expect(saved.aliases.isEmpty)
+        #expect(saved.targetWord == "  Best regards\n")
+    }
+
     @Test func vocabularyReviewButtonsResolveLegacyEntriesInPlace() async throws {
         let (controller, root) = try fixture(legacyJSON: #"""
         {"custom_words":[{"word":"signature","replacement":"Best regards"},{"word":"my email","replacement":"person@example.org"}]}
