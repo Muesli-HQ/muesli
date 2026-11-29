@@ -83,7 +83,7 @@ final class DictionarySuggestionPromptController: NSObject {
         )
         contentView.addSubview(cardView)
 
-        let dismissButton = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
+        let dismissButton = NotificationDismissButton.make(target: self, action: #selector(dismissWithFade))
         dismissButton.frame = NSRect(
             x: cardX - closeButtonSize / 2,
             y: cardHeight + topGutter - closeButtonSize,
@@ -153,7 +153,8 @@ final class DictionarySuggestionPromptController: NSObject {
         dismissTimer?.invalidate()
         dismissDeadline = Date().addingTimeInterval(duration)
         dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            Task { @MainActor in
+            // This timer is scheduled on the main run loop.
+            MainActor.assumeIsolated {
                 self?.autoDismissNow()
             }
         }
@@ -200,19 +201,20 @@ final class DictionarySuggestionPromptController: NSObject {
         progressLayer.beginTime = resumeHostTime - pausedTime
     }
 
-    @objc private func handleDismiss() {
+    @objc func dismissWithFade() {
         animateOut { [weak self] in
             self?.dismiss()
         }
     }
 
     private func animateOut(completion: @escaping @MainActor @Sendable () -> Void) {
-        guard let panel else { completion(); return }
+        guard let panel else { return }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.2
             panel.animator().alphaValue = 0
-        }, completionHandler: {
+        }, completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
+                guard let panel, self?.panel === panel else { return }
                 completion()
             }
         })
