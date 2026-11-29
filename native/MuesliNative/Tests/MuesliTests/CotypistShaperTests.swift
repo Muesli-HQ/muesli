@@ -19,12 +19,12 @@ struct CotypistShaperTests {
 
     @Test("suggestion length and frequency settings set the word limit and the gate")
     func settings() throws {
-        let raw = completion([(" file", -2.5), (" to", -0.5), (" you", -0.4), (" in", -0.3), (" a", -0.2)])
+        let raw = completion([(" file", -1.8), (" to", -0.5), (" you", -0.4), (" in", -0.3), (" a", -0.2)])
         let phrase = CotypistShaper.Thresholds(firstWord: CotypistModel.gemma4E2B.firstWordGate(.more, midWord: false),
                                                maxWords: CotypistSuggestionLength.phrase.maxWords)
         #expect(try CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: phrase).get().text == "file to you")
         let balanced = CotypistShaper.Thresholds(firstWord: CotypistModel.gemma4E2B.firstWordGate(.balanced, midWord: false))
-        #expect(CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: balanced) == .failure(.lowConfidence(-2.5)))
+        #expect(CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: balanced) == .failure(.lowConfidence(-1.8)))
         // Completing a half-typed word allows a looser gate than starting a new one; Fewer is stricter than More.
         for model in CotypistModel.allCases {
             #expect(model.firstWordGate(.balanced, midWord: true) <= model.firstWordGate(.balanced, midWord: false))
@@ -161,15 +161,16 @@ struct CotypistShaperTests {
         #expect(CotypistService.promptReadyScreenText(lines, field: tiny, typed: "").contains("Inbox Drafts"))
     }
 
-    @Test("screen OCR drops the user's draft and what follows it, despite OCR misreads")
+    @Test("screen OCR drops the user's draft, despite OCR misreads, and keeps what follows it")
     @MainActor
     func screenTextWithoutDraft() {
         let typed = "Thanks for the numbers. I will forward them to legal"
         let lines = ocrLines(["Can you send the quarterly numbers",
                               "Thanks for the numbers. I wi11 forward",  // the draft, misread and wrapped
                               "them to legal",
-                              "and the board before Friday's call"])   // past the caret, in the same field
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed) == "Can you send the quarterly numbers")
+                              "and the board before Friday's call"])   // past the caret, in the same document
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+            == "Can you send the quarterly numbers and the board before Friday's call")
         // A dropped first word still lines up.
         let typedWords = CotypistService.words(typed)
         #expect(CotypistService.startsDraft(CotypistService.words("for the numbers. I will"), typed: typedWords))
@@ -204,5 +205,34 @@ struct CotypistShaperTests {
         #expect(!CotypistService.repeatsTypedText("I think that works for me", typed: typed))
         #expect(!CotypistService.repeatsTypedText("let me know if that is ok", typed: typed))  // only filler in common
         #expect(CotypistService.repeatsTypedText("ship it on Monday, let me know what works", typed: typed))
+    }
+
+    @Test("with the caret's frame, the draft is the caret's line and its wrapped lines above, however misread")
+    @MainActor
+    func screenTextAtCaret() {
+        let typed = "Sounds good, I will send the deck tonight"
+        // Misread past what text matching can line up with the start of the draft.
+        let misread = ocrLines(["Can you add the pricing slide too", "S0unds g00d, l wiII send the deck"])
+        #expect(CotypistService.promptReadyScreenText(misread, field: nil, typed: typed)
+            == "Can you add the pricing slide too S0unds g00d, l wiII send the deck")
+        let caret = CGRect(x: 520, y: 122, width: 1, height: 14)  // on the second line (y 120...136)
+        #expect(CotypistService.promptReadyScreenText(misread, field: nil, caret: caret, typed: typed)
+            == "Can you add the pricing slide too")
+        // Wrapped: the caret sits on the draft's last line; the lines above it that continue the draft go too.
+        let wrapped = ocrLines(["Can you add the pricing slide too", "Sounds good, I will send the", "deck tonight after"])
+        let caretOnThird = CGRect(x: 420, y: 142, width: 1, height: 14)
+        #expect(CotypistService.promptReadyScreenText(wrapped, field: nil, caret: caretOnThird, typed: typed)
+            == "Can you add the pricing slide too")
+        // A caret off every OCR line (the screen changed since) falls back to text matching.
+        let offScreen = CGRect(x: 420, y: 600, width: 1, height: 14)
+        #expect(CotypistService.draftLines(wrapped, caret: offScreen, typed: typed) == 1...2)
+    }
+
+    @Test("screen OCR leaves out lines Vision read with low confidence")
+    @MainActor
+    func screenTextConfidence() {
+        var lines = ocrLines(["Can you send the quarterly numbers", "Th3 b0ard rneets on Fr1day at noon"])
+        lines[1].confidence = 0.3
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: "") == "Can you send the quarterly numbers")
     }
 }

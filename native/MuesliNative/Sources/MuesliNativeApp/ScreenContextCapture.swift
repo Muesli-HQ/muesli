@@ -12,16 +12,19 @@ struct DictationContext {
     let url: String?
     let documentIdentifier: String?
     let ocrText: String
-    /// The OCR lines with where they sit on screen, and the focused element's frame, both in
-    /// global top-left coordinates: for keeping only the text around the field (typeahead).
+    /// The OCR lines with where they sit on screen, the focused element's frame, and the caret's,
+    /// all in global top-left coordinates: for keeping only the text around the field (typeahead).
     var ocrLines: [OCRLine] = []
     var focusedElementFrame: CGRect? = nil
+    var caretFrame: CGRect? = nil
 }
 
-/// One line of screen OCR and its frame in global top-left screen coordinates.
+/// One line of screen OCR, its frame in global top-left screen coordinates, and Vision's
+/// confidence in the reading (0–1).
 struct OCRLine: Equatable {
     let text: String
     let frame: CGRect
+    var confidence: Float = 1
 }
 
 enum DictationContextCapture {
@@ -46,6 +49,10 @@ enum DictationContextCapture {
     ) async -> DictationContext {
         let base = capture(allowTitleFallback: allowTitleFallback, maxDocumentChars: maxDocumentChars)
         guard includeScreenOCR, CGPreflightScreenCaptureAccess() else { return base }
+        // Read just before the screenshot, so the caret matches what the OCR sees.
+        let focused = NSWorkspace.shared.frontmostApplication.flatMap { focusedUIElement(for: $0) }
+        let focusedFrame = focused.flatMap { windowFrame($0) }
+        let caret = focused.flatMap { caretFrame($0) }
         let screenContext = await ScreenContextCapture.captureVisibleScreen(
             shouldCapture: shouldCaptureScreenOCR,
             allowTitleFallback: allowTitleFallback
@@ -64,8 +71,8 @@ enum DictationContextCapture {
             documentIdentifier: base.documentIdentifier,
             ocrText: ocrText,
             ocrLines: screenContext?.lines ?? [],
-            focusedElementFrame: NSWorkspace.shared.frontmostApplication
-                .flatMap { focusedUIElement(for: $0) }.flatMap { windowFrame($0) }
+            focusedElementFrame: focusedFrame,
+            caretFrame: caret
         )
     }
 
@@ -320,6 +327,24 @@ enum DictationContextCapture {
         )
     }
 
+    /// The caret's frame in global top-left coordinates, for apps that report text bounds: the
+    /// bounds of the empty range at the caret, or else of the character just before it.
+    static func caretFrame(_ element: AXUIElement) -> CGRect? {
+        guard let selection = selectedTextRange(element) else { return nil }
+        var candidates = [CFRange(location: selection.location, length: 0)]
+        if selection.location > 0 { candidates.append(CFRange(location: selection.location - 1, length: 1)) }
+        for var range in candidates {
+            guard let axRange = AXValueCreate(.cfRange, &range) else { continue }
+            var boundsRef: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                             axRange, &boundsRef) == .success,
+                  let boundsRef, CFGetTypeID(boundsRef) == AXValueGetTypeID() else { continue }
+            var bounds = CGRect.zero
+            if AXValueGetValue(boundsRef as! AXValue, .cgRect, &bounds), bounds.height > 0 { return bounds }
+        }
+        return nil
+    }
+
     static func windowFrame(_ window: AXUIElement) -> CGRect? {
         var positionRef: CFTypeRef?
         var sizeRef: CFTypeRef?
@@ -568,7 +593,9 @@ enum ScreenContextCapture {
                 documentIdentifier: focusedWindow.documentIdentifier,
                 ocrText: text,
                 capturedAt: Date(),
-                lines: observations.map { OCRLine(text: $0.text, frame: screenFrame($0.box, in: windowFrame)) }
+                lines: observations.map {
+                    OCRLine(text: $0.text, frame: screenFrame($0.box, in: windowFrame), confidence: $0.confidence)
+                }
             )
         } catch {
             fputs("[muesli-native] screen context: \(logLabel) failed: \(error)\n", stderr)
@@ -672,7 +699,7 @@ enum ScreenContextCapture {
                height: box.height * windowFrame.height)
     }
 
-    private static func ocrImage(_ image: CGImage) async throws -> [(text: String, box: CGRect)] {
+    private static func ocrImage(_ image: CGImage) async throws -> [(text: String, box: CGRect, confidence: Float)] {
         try await withCheckedThrowingContinuation { continuation in
             // Dispatch to background queue to avoid blocking the Swift cooperative thread pool
             DispatchQueue.global(qos: .userInitiated).async {
@@ -686,7 +713,9 @@ enum ScreenContextCapture {
                     try handler.perform([request])
                     let observations = request.results ?? []
                     let lines = observations.compactMap { observation in
-                        observation.topCandidates(1).first.map { (text: $0.string, box: observation.boundingBox) }
+                        observation.topCandidates(1).first.map {
+                            (text: $0.string, box: observation.boundingBox, confidence: $0.confidence)
+                        }
                     }
                     continuation.resume(returning: lines)
                 } catch {

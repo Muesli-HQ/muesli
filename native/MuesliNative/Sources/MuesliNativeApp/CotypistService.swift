@@ -35,7 +35,7 @@ final class CotypistService {
     /// Screen OCR per app — its lines, placed on screen, and the focused field's frame — with the
     /// document it was read from, refreshed in the background through the dictation context
     /// plumbing. Used only while that document is still the focused one.
-    private var screenText: [String: (lines: [OCRLine], field: CGRect?, at: Date, document: String?)] = [:]
+    private var screenText: [String: (lines: [OCRLine], field: CGRect?, caret: CGRect?, at: Date, document: String?)] = [:]
     private var screenInFlight: Set<String> = []
     /// The text before the caret for recent suggestions, keyed by the suggestion's ID (sent with the
     /// reply and returned with its outcome), so an outcome is recorded with the sentence it completed.
@@ -207,7 +207,8 @@ final class CotypistService {
             if let document {
                 refreshScreenIfNeeded(bundleID: bundleID, document: document)
                 if let screen = screenText[bundleID], screen.document == document {
-                    let text = Self.promptReadyScreenText(screen.lines, field: screen.field, typed: textBeforeCaret)
+                    let text = Self.promptReadyScreenText(screen.lines, field: screen.field, caret: screen.caret,
+                                                         typed: textBeforeCaret)
                     if !text.isEmpty {
                         prompt = text + "\n\n" + prompt
                         source += "+ocr"
@@ -339,8 +340,9 @@ final class CotypistService {
             guard epoch == privacyEpoch, !ContentPrivacy.shared.isEnabled else { return }
             screenInFlight.remove(bundleID)
             let lines = captured.bundleID == bundleID ? captured.ocrLines : []
-            screenText[bundleID] = (lines, captured.focusedElementFrame, Date(), captured.documentIdentifier)
-            log("OCR \(lines.count) lines")  // counts only, and no app: that's kept only for accepted suggestions
+            screenText[bundleID] = (lines, captured.focusedElementFrame, captured.caretFrame, Date(), captured.documentIdentifier)
+            let unsure = lines.filter { $0.confidence < Self.minimumOCRConfidence }.count
+            log("OCR \(lines.count) lines, \(unsure) low confidence, caret \(captured.caretFrame == nil ? "unknown" : "known")")  // counts only, and no app: that's kept only for accepted suggestions
         }
     }
 
@@ -357,15 +359,17 @@ final class CotypistService {
         return (String(text[..<start]), partial)
     }
 
+    /// Vision's confidence below which an OCR line is too likely misread to show the model.
+    static let minimumOCRConfidence: Float = 0.5
+
     /// OCR comes back as a column of short lines (labels, buttons, chat rows); fed as-is, a base model
     /// expects another short line and predicts a line break. Keeps the text around the field: lines
-    /// in its column and not below it (no sidebars, toolbars or status bars), minus the user's draft
-    /// and whatever sits below it (the rest of the field), which the model would only copy, and
-    /// other lines that repeat the user's text. Of what's left, lines of 3+ words nearest the
-    /// field, as flowing text.
-    static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, typed: String,
+    /// Vision read confidently, in the field's column and not below it (no sidebars, toolbars or
+    /// status bars), minus the user's draft, which the model would only copy, and other lines that
+    /// repeat the user's text. Of what's left, lines of 3+ words nearest the field, as flowing text.
+    static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, caret: CGRect? = nil, typed: String,
                                       maxCharacters: Int = 600) -> String {
-        var lines = readingOrder(lines)
+        var lines = readingOrder(lines.filter { $0.confidence >= minimumOCRConfidence })
         // A field too small to stand for a pane (a one-line box in a toolbar) doesn't crop.
         if let field, field.width >= 120 {
             lines = lines.filter { line in
@@ -373,9 +377,8 @@ final class CotypistService {
                 return overlap >= line.frame.width / 2 && line.frame.midY <= field.maxY
             }
         }
-        let typedWords = words(typed)
-        if let start = lines.lastIndex(where: { startsDraft(words($0.text), typed: typedWords) }) {
-            lines = Array(lines[..<start])
+        if let draft = draftLines(lines, caret: caret, typed: typed) {
+            lines.removeSubrange(draft)
         }
         lines = lines.filter { !repeatsTypedText($0.text, typed: typed) }
         var kept: [String] = []
@@ -388,6 +391,31 @@ final class CotypistService {
             length += text.count + 1
         }
         return kept.joined(separator: " ")
+    }
+
+    /// The lines (in reading order) that show the user's draft, and only those: what's above and
+    /// below stays. With the caret's frame, the draft ends on the caret's line and runs up through
+    /// its wrapped lines to where it starts; without it, it starts at the last line that lines up
+    /// with the start of `typed` and runs down through lines that continue it.
+    static func draftLines(_ lines: [OCRLine], caret: CGRect?, typed: String) -> ClosedRange<Int>? {
+        let typedWords = words(typed)
+        let typedSet = Set(typedWords)
+        let starts = { (index: Int) in startsDraft(words(lines[index].text), typed: typedWords) }
+        // Words mostly from the draft: a wrapped line of it, perhaps misread.
+        let continues = { (index: Int) -> Bool in
+            let line = words(lines[index].text)
+            return !line.isEmpty && line.filter(typedSet.contains).count * 3 >= line.count * 2
+        }
+        if let caret,
+           let end = lines.lastIndex(where: { $0.frame.minY - 2 <= caret.midY && caret.midY <= $0.frame.maxY + 2 }) {
+            var start = end
+            while !starts(start), start > 0, continues(start - 1) { start -= 1 }
+            return start...end
+        }
+        guard let start = lines.indices.last(where: starts) else { return nil }
+        var end = start
+        while end + 1 < lines.count, continues(end + 1) { end += 1 }
+        return start...end
     }
 
     /// Top to bottom, and left to right within a row. Vision often splits one visual line into
