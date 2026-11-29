@@ -658,6 +658,8 @@ final class MeetingSession {
         }
     }
 
+    func testingRotateMicChunk() { chunkRotationQueue.sync { rotateChunkOnQueue() } }
+
     func testingPipelineBarrier(_ inspect: () -> Void = {}) { chunkRotationQueue.sync(execute: inspect) }
     func testingEnqueuePipeline(_ operation: @escaping () -> Void) {
         chunkRotationQueue.async(execute: DispatchWorkItem(block: operation))
@@ -1161,7 +1163,8 @@ final class MeetingSession {
 
     private func rotateChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        appendFlushedStreamingMicOnQueue()
+        // A live file boundary leaves pending AEC frames for the next chunk.
+        // Pause and stop explicitly drain the stream before closing it.
         guard let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
