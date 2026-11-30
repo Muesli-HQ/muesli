@@ -1073,7 +1073,7 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         case .parakeetRealtimeEOU: return MeetingLiveCaptionModelStore.label
         case .appleSpeech: return BackendOption.appleSpeechAnalyzer.label
         case .nemotron35: return BackendOption.nemotron35Multilingual.label
-        case .selectedModelBuffered: return "Selected final model"
+        case .selectedModelBuffered: return "Use meeting model"
         }
     }
 
@@ -1082,7 +1082,7 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         case .parakeetRealtimeEOU: return "\(label) (live preview only)"
         case .appleSpeech: return "\(label) (live + final)"
         case .nemotron35: return "\(label) (live + final)"
-        case .selectedModelBuffered: return "\(label) (experimental preview)"
+        case .selectedModelBuffered: return label
         }
     }
 
