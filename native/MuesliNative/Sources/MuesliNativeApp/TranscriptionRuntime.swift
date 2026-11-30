@@ -1426,7 +1426,7 @@ actor TranscriptionCoordinator {
         enabled: Bool,
         transcriptionBackend: BackendOption? = nil
     ) async {
-        guard enabled,
+        guard enabled, transcriptionBackend != FluidCatalogModel.speechPro.option,
               transcriptionBackend.map({ postProcessorBackend.isCompatible(with: $0) }) ?? true,
               #available(macOS 15, *) else { return }
         do {
@@ -1549,13 +1549,15 @@ actor TranscriptionCoordinator {
             // empty-output policy for this dictation.
             let postProcessorSnapshot = currentPostProcessorSnapshot()
             let cleanupStart = ProcessInfo.processInfo.systemUptime
-            result = await postProcessDictationIfNeeded(
-                result,
-                backend: backend,
-                enabled: enablePostProcessor,
-                postProcessorSnapshot: postProcessorSnapshot,
-                appContext: appContext
-            ) ?? removeFillersWithLogging(result)
+            if backend != FluidCatalogModel.speechPro.option {
+                result = await postProcessDictationIfNeeded(
+                    result,
+                    backend: backend,
+                    enabled: enablePostProcessor,
+                    postProcessorSnapshot: postProcessorSnapshot,
+                    appContext: appContext
+                ) ?? removeFillersWithLogging(result)
+            }
             TranscriptCleanupDebugLogger.timing("cleanup_total", since: cleanupStart,
                                                 detail: "enabled=\(enablePostProcessor) model=\(postProcessorSnapshot.modelId)")
             let final = removeArtifacts(applyCustomWords(result, customWords: customWords), preservingLayout: true)

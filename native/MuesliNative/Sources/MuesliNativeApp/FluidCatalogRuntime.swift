@@ -10,6 +10,30 @@ final class FluidCatalogRuntime {
   init(_ entry: FluidCatalogModel, directory: URL) async throws {
     self.entry = entry
     switch entry {
+    case .speechPro:
+      let model = try FluidSpeechMLX(directory: directory)
+      decode = { url, _ in
+        let reader = try DiarizationPCMWindowReader(url: url)
+        var samples: [Float] = []
+        var parts: [String] = []
+        var previous = ""
+        func appendTranscript() throws {
+          let text = try model.transcribe(samples: samples)
+          let addition = MeetingRecordingTranscriber.removingOverlap(previous: previous, next: text)
+          if !addition.isEmpty { parts.append(addition) }
+          previous = String(text.suffix(400))
+        }
+        while let window = try reader.next() {
+          samples.append(contentsOf: window.samples)
+          // Bound attention memory while retaining speech across long-recording boundaries.
+          if samples.count >= 16_000 * 60 && window.fraction < 1 {
+            try appendTranscript()
+            samples = Array(samples.suffix(Int(16_000 * MeetingRecordingTranscriber.overlapSeconds)))
+          }
+        }
+        try appendTranscript()
+        return .init(text: parts.joined(separator: " "), segments: [])
+      }
     case .unified:
       let manager = UnifiedAsrManager(config: UnifiedConfig(family: .nemotronMultilingual(.auto)))
       try await manager.loadModels(from: directory)

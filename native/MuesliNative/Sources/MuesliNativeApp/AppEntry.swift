@@ -9,6 +9,20 @@ import MuesliCore
 public enum MuesliAppEntry {
     public static func run() {
         #if DEBUG
+        if Bundle.main.bundleIdentifier == "com.muesli.dev.c", CommandLine.arguments.dropFirst().first == "--fluid-speech-bench" {
+            UserDefaults.standard.setVolatileDomain([TelemetryPrivacyGate.disabledKey: true], forName: UserDefaults.argumentDomain)
+            Task {
+                do {
+                    try await FluidSpeechBenchmark.run(Array(CommandLine.arguments.dropFirst(2)))
+                    exit(0)
+                } catch {
+                    fputs("Fluid Speech benchmark failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+            NSApplication.shared.run()
+            return
+        }
         if Bundle.main.bundleIdentifier == "com.muesli.dev.c",
            CommandLine.arguments.dropFirst().first == "--fluid-catalog-replay" {
             let arguments = Array(CommandLine.arguments.dropFirst(2))

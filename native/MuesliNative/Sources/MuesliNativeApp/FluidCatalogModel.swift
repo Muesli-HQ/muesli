@@ -2,6 +2,7 @@ import Foundation
 import MuesliCore
 
 enum FluidCatalogModel: String, CaseIterable {
+  case speechPro = "FluidVoice-Labs/fluid-speech-pro-mlx"
   case unified = "FluidInference/nemotron-labs-unified-asr-0.6b-coreml"
   case lite = "FluidInference/nemotron-3.5-transcribe-lite-coreml"
   case barkClean = "FluidInference/bark-3.0-coreml/bark-3.0-clean"
@@ -10,13 +11,17 @@ enum FluidCatalogModel: String, CaseIterable {
 
   static var devOptions: [BackendOption] {
     #if DEBUG
-      if Bundle.main.bundleIdentifier == "com.muesli.dev.c" { return allCases.map(\.option) }
+      if Bundle.main.bundleIdentifier == "com.muesli.dev.c" { return allCases.filter { $0 != .speechPro }.map(\.option) }
     #endif
     return []
   }
 
   var option: BackendOption {
     switch self {
+    case .speechPro:
+      return BackendOption(
+        backend: "fluid-catalog", model: rawValue, label: "Fluid Speech Pro (Clean)", sizeLabel: "806 MB",
+        description: "Dictate in 25 languages with fewer fillers and repeated words.", recommended: false)
     case .unified:
       return BackendOption(
         backend: "fluid-catalog", model: rawValue, label: "Nemotron Unified", sizeLabel: "626 MB",
@@ -46,6 +51,7 @@ enum FluidCatalogModel: String, CaseIterable {
 
   var logo: String {
     switch self {
+    case .speechPro: return "fluidvoice-logo"
     case .barkClean: return "loyal-logo"
     case .lfm: return "liquid-logo"
     default: return "nvidia-logo"
@@ -54,6 +60,12 @@ enum FluidCatalogModel: String, CaseIterable {
 
   var plan: ManagedASRModelPlan {
     switch self {
+    case .speechPro:
+      let files = ["config.json", "model.8bit.safetensors", "clean-mode.safetensors", "LICENSE", "NOTICE"]
+      return ManagedASRModelPlan(
+        modelID: "fluid-speech-pro-mlx", repository: rawValue, revision: "aeb1d4e43487586b15d86c0a1dd4511e1cf6b7a0",
+        cacheDirectory: ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent("fluid-speech-pro-mlx"),
+        selections: [.init(includedPaths: Set(files))], requiredArtifactAlternatives: files.map { [$0] })
     case .unified:
       return Self.makePlan(
         repo: "nemotron-labs-unified-asr-0.6b-coreml",

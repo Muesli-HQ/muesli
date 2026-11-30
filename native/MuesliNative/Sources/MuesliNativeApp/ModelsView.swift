@@ -1748,6 +1748,10 @@ struct ModelsView: View {
                     .foregroundStyle(MuesliTheme.textTertiary)
             }
 
+            if option == FluidCatalogModel.speechPro.option {
+                Text("[Fluid Speech Pro by FluidVoice](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-mlx), built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
+                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+            }
             if option == FluidCatalogModel.barkClean.option {
                 Text("[Conway Research](https://huggingface.co/LoyalAI) · [Core ML by Fluid Inference](https://huggingface.co/FluidInference/bark-3.0-coreml) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
                     .font(MuesliTheme.caption())

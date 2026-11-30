@@ -19,7 +19,7 @@ extension BackendOption {
         if let entry = FluidCatalogModel(rawValue: model) {
             let codes: [String]
             switch entry {
-            case .unified: codes = NemotronUnifiedLanguage.allCases.filter { $0 != .auto }.map(\.rawValue)
+            case .speechPro, .unified: codes = NemotronUnifiedLanguage.allCases.filter { $0 != .auto }.map(\.rawValue)
             case .canary: codes = CanaryLanguage.allCases.map(\.rawValue)
             case .barkClean, .lfm, .lite: codes = ["en"]
             }

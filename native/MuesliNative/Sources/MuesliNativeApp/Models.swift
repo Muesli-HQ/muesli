@@ -241,7 +241,7 @@ struct BackendOption: Equatable {
         $0 == FluidCatalogModel.barkClean.option || $0 == FluidCatalogModel.lfm.option
     }
 
-    static let experimental: [BackendOption] = FluidCatalogModel.devOptions.filter { $0 == FluidCatalogModel.canary.option } + [
+    static let experimental: [BackendOption] = [FluidCatalogModel.speechPro.option] + FluidCatalogModel.devOptions.filter { $0 == FluidCatalogModel.canary.option } + [
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
     ]
 
