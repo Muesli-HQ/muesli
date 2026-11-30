@@ -2865,6 +2865,9 @@ struct AppConfig: Codable, Equatable {
         computerUseTimeoutSeconds = (try? c.decode(Int.self, forKey: .computerUseTimeoutSeconds)) ?? defaults.computerUseTimeoutSeconds
         sttBackend = (try? c.decode(String.self, forKey: .sttBackend)) ?? defaults.sttBackend
         sttModel = (try? c.decode(String.self, forKey: .sttModel)) ?? defaults.sttModel
+        if sttBackend == "fluid-catalog", sttModel == "FluidInference/bark-3.0-coreml/bark-3.0" {
+            sttModel = FluidCatalogModel.barkClean.rawValue
+        }
         dictationProvider = DictationProvider.resolved(try? c.decode(String.self, forKey: .dictationProvider)).rawValue
         openaiDictationModel = (try? c.decode(String.self, forKey: .openaiDictationModel)) ?? defaults.openaiDictationModel
         openRouterDictationModel = (try? c.decode(String.self, forKey: .openRouterDictationModel))

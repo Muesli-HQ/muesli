@@ -11,14 +11,21 @@ struct BackendOptionTests {
     @Test("Dev C speech models have pinned downloads, languages and catalog artwork")
     func fluidCatalogEntries() {
         let entries = FluidCatalogModel.allCases
-        #expect(entries.count == 6)
-        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 7)
+        #expect(entries.filter { $0.rawValue.contains("/bark-3.0-coreml/") } == [.barkClean])
+        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 6)
         for entry in entries {
             #expect(!entry.logo.isEmpty)
             #expect(!entry.option.inputLanguages.isEmpty)
             #expect(entry.plans.allSatisfy { $0.revision.count == 40 })
             #expect(entry.option.supportsMeetingTranscription == (entry == .unified || entry == .lite))
         }
+    }
+
+    @Test("Saved standard Bark dictation choices migrate to Clean")
+    func migrateBarkChoice() throws {
+        let data = Data(#"{"stt_backend":"fluid-catalog","stt_model":"FluidInference/bark-3.0-coreml/bark-3.0"}"#.utf8)
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.sttModel == FluidCatalogModel.barkClean.rawValue)
     }
 
     @Test("Cached search returns model matches and language highlights together")

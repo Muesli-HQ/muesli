@@ -21,7 +21,7 @@ extension BackendOption {
             switch entry {
             case .unified: codes = NemotronUnifiedLanguage.allCases.filter { $0 != .auto }.map(\.rawValue)
             case .canary: codes = CanaryLanguage.allCases.map(\.rawValue)
-            case .bark, .barkClean, .lfm, .lite: codes = ["en"]
+            case .barkClean, .lfm, .lite: codes = ["en"]
             }
             return codes.map { .init(id: $0, name: Locale(identifier: "en").localizedString(forLanguageCode: $0) ?? $0) }
         }

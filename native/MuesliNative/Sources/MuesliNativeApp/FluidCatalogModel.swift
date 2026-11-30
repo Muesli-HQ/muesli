@@ -4,7 +4,6 @@ import MuesliCore
 enum FluidCatalogModel: String, CaseIterable {
   case unified = "FluidInference/nemotron-labs-unified-asr-0.6b-coreml"
   case lite = "FluidInference/nemotron-3.5-transcribe-lite-coreml"
-  case bark = "FluidInference/bark-3.0-coreml/bark-3.0"
   case barkClean = "FluidInference/bark-3.0-coreml/bark-3.0-clean"
   case canary = "FluidInference/canary-1b-v2-coreml"
   case lfm = "FluidInference/lfm3-audio-2b-coreml"
@@ -27,10 +26,6 @@ enum FluidCatalogModel: String, CaseIterable {
         backend: "fluid-catalog", model: rawValue, label: "Nemotron 3.5 Transcribe Lite",
         sizeLabel: "1.57 GB", description: "Transcribe meetings and see who spoke when.",
         recommended: false)
-    case .bark:
-      return BackendOption(
-        backend: "fluid-catalog", model: rawValue, label: "Bark 3.0", sizeLabel: "436 MB",
-        description: "Capture English speech as spoken, including hesitations.", recommended: false)
     case .barkClean:
       return BackendOption(
         backend: "fluid-catalog", model: rawValue, label: "Bark 3.0 Clean", sizeLabel: "447 MB",
@@ -51,7 +46,7 @@ enum FluidCatalogModel: String, CaseIterable {
 
   var logo: String {
     switch self {
-    case .bark, .barkClean: return "loyal-logo"
+    case .barkClean: return "loyal-logo"
     case .lfm: return "liquid-logo"
     default: return "nvidia-logo"
     }
@@ -76,14 +71,6 @@ enum FluidCatalogModel: String, CaseIterable {
         files: [
           "coreml/lite_encoder_w48.mlmodelc", "coreml/lite_ctc_head_w48.mlmodelc",
           "assets/vocab.json", "assets/mel_filterbank.bin", "assets/mel_window.bin",
-        ])
-    case .bark:
-      return Self.makePlan(
-        repo: "bark-3.0-coreml", revision: "73b0c0da665d29ea0332e9f0d32da8e26a4cdb38",
-        folder: "bark-3.0", remote: "bark-3.0",
-        files: [
-          "Encoder.mlmodelc", "Decoder.mlmodelc", "Preprocessor.mlmodelc",
-          "JointDecisionv3.mlmodelc", "parakeet_vocab.json", "NOTICE",
         ])
     case .barkClean:
       return Self.makePlan(

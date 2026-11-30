@@ -30,9 +30,9 @@ final class FluidCatalogRuntime {
         }
         return .init(text: result.text, segments: words, words: words)
       }
-    case .bark, .barkClean:
+    case .barkClean:
       let models = try AsrModels.loadLocal(
-        from: directory, version: entry == .bark ? .bark3 : .bark3Clean)
+        from: directory, version: .bark3Clean)
       let manager = AsrManager(config: .default)
       try await manager.loadModels(models)
       decode = { url, _ in

@@ -1716,7 +1716,7 @@ struct ModelsView: View {
                     .foregroundStyle(MuesliTheme.textTertiary)
             }
 
-            if option == FluidCatalogModel.bark.option || option == FluidCatalogModel.barkClean.option {
+            if option == FluidCatalogModel.barkClean.option {
                 Text("[Conway Research](https://huggingface.co/LoyalAI) · [Core ML by Fluid Inference](https://huggingface.co/FluidInference/bark-3.0-coreml) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textTertiary)
