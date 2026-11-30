@@ -3785,7 +3785,7 @@ public final class MuesliController: NSObject {
         _ option: BackendOption,
         makePrimaryDictationModel: Bool
     ) {
-        guard option.isCompatible(currentOSVersion: modelOSVersion),
+        guard option.supportsDictation, option.isCompatible(currentOSVersion: modelOSVersion),
               ensureNoMeetingRetranscription() else { return }
         if option == .medASR, !medASRTerms.isAccepted {
             let previous = appState.selectedBackend
@@ -15374,7 +15374,7 @@ public final class MuesliController: NSObject {
               !isMeetingRecording(), !isStartingMeetingRecording,
               appState.modelFileMutationCount == 0, ensureNoMeetingRetranscription(),
               canBeginDictationInteraction else { return }
-        guard downloadedBackendOptions().contains(backend) else {
+        guard backend.supportsDictation, downloadedBackendOptions().contains(backend) else {
             presentErrorAlert(title: "Choose a local transcription model",
                               message: "Download and select a local model in Models, then retry this recording.")
             return

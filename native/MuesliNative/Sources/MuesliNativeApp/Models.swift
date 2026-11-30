@@ -241,9 +241,9 @@ struct BackendOption: Equatable {
         $0 == FluidCatalogModel.barkClean.option || $0 == FluidCatalogModel.lfm.option
     }
 
-    static let experimental: [BackendOption] = [
+    static let experimental: [BackendOption] = FluidCatalogModel.devOptions.filter { $0 == FluidCatalogModel.canary.option } + [
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
-    ] + FluidCatalogModel.devOptions.filter { $0 == FluidCatalogModel.canary.option }
+    ]
 
     /// Native streaming backends used by low-latency product surfaces.
     /// Meeting-only helpers such as Parakeet Realtime EOU are managed by their
@@ -361,8 +361,10 @@ struct BackendOption: Equatable {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self)
     }
 
+    var supportsDictation: Bool { self != FluidCatalogModel.lite.option }
+
     var supportsHostedDictationFallback: Bool {
-        !isStreamingDictationBackend
+        supportsDictation && !isStreamingDictationBackend
     }
 
     static func resolveHostedDictationFallback(
@@ -472,13 +474,13 @@ struct BackendOption: Equatable {
     ) -> Bool {
         let dictation = resolve(backend: config.sttBackend, model: config.sttModel)
         let meeting = resolve(backend: config.meetingTranscriptionBackend, model: config.meetingTranscriptionModel)
-        let unsupportedDictation = dictation?.isCompatible(currentOSVersion: currentOSVersion) == false
+        let unsupportedDictation = dictation?.supportsDictation == false || dictation?.isCompatible(currentOSVersion: currentOSVersion) == false
         let unsupportedMeeting = meeting?.isCompatible(currentOSVersion: currentOSVersion) == false
         guard unsupportedDictation || unsupportedMeeting else { return false }
         let available = compatibleOptions(downloadedOptions(), currentOSVersion: currentOSVersion)
         var changed = false
         if unsupportedDictation {
-            let replacement = available.first ?? .whisper
+            let replacement = available.first(where: \.supportsDictation) ?? .whisper
             config.sttBackend = replacement.backend
             config.sttModel = replacement.model
             changed = true
@@ -502,7 +504,7 @@ struct BackendOption: Equatable {
     static func feedbackCaptureBackend(preferred: BackendOption?, installed: [BackendOption]) -> BackendOption? {
         // Measured families first, then the remaining local catalog in catalog order.
         let ordered = parakeetFamily.filter { $0.backend == "fluidaudio" } + whisperFamily + [appleSpeechAnalyzer] + all
-        let candidates = ordered.filter { installed.contains($0) }
+        let candidates = ordered.filter { $0.supportsDictation && installed.contains($0) }
         return resolveDownloaded(backend: preferred?.backend ?? "", model: preferred?.model ?? "",
             fallback: nil, downloadedOptions: candidates)
     }

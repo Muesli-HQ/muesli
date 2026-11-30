@@ -13,6 +13,12 @@ struct BackendOptionTests {
         let entries = FluidCatalogModel.allCases
         #expect(entries.filter { $0.rawValue.contains("/bark-3.0-coreml/") } == [.barkClean])
         #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 6)
+        #expect(!FluidCatalogModel.lite.option.supportsDictation)
+        #expect(!FluidCatalogModel.lite.option.supportsHostedDictationFallback)
+        #expect(FluidCatalogModel.unified.option.supportsDictation)
+        if BackendOption.experimental.contains(FluidCatalogModel.canary.option) {
+            #expect(BackendOption.experimental.first == FluidCatalogModel.canary.option)
+        }
         for entry in entries {
             #expect(!entry.logo.isEmpty)
             #expect(!entry.option.inputLanguages.isEmpty)

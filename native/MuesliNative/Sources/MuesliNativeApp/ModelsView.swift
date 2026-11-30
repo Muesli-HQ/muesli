@@ -127,7 +127,8 @@ struct ModelsView: View {
         self.controller = controller
 
         let active = appState.selectedBackend
-        _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(active) ? active.model : FluidCatalogModel.unified.rawValue)
+        let meeting = appState.selectedMeetingTranscriptionBackend
+        _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
@@ -207,6 +208,9 @@ struct ModelsView: View {
         }
         .onChange(of: appState.modelLibrary.downloadedModels) { _, _ in
             checkNemotron35Update()
+        }
+        .onChange(of: appState.selectedMeetingTranscriptionBackend.model) { _, model in
+            if BackendOption.nemotronFamily.contains(where: { $0.model == model }) { selectedNemotronModel = model }
         }
         .onChange(of: appState.selectedBackend.model) { _, _ in
             syncSelectionsFromActiveBackend()
@@ -357,6 +361,13 @@ struct ModelsView: View {
 
     @ViewBuilder
     private var dictationModelCatalog: some View {
+        ForEach(BackendOption.compatibleOptions(BackendOption.nemotronFamily).filter(\.supportsDictation), id: \.model) { option in
+            modelCard(option: option, logo: logoForBackend(option))
+        }
+        ForEach(BackendOption.compatibleOptions(BackendOption.standaloneFluidModels), id: \.model) { option in
+            modelCard(option: option, logo: logoForBackend(option))
+        }
+
         ForEach(BackendOption.compatibleOptions(BackendOption.systemManaged), id: \.model) { option in
             let featureTourTarget: FeatureTourTarget? = option.backend == BackendOption.appleSpeechAnalyzer.backend
                 ? .appleSpeechCard
@@ -380,21 +391,6 @@ struct ModelsView: View {
         )
         .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
         .featureTourTarget(.parakeetFamilyCard)
-
-        let nemotronOptions = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
-        if !nemotronOptions.isEmpty {
-            familyCard(
-                title: "Nemotron Family",
-                subtitle: "Choose multilingual transcription or English meeting transcripts with speaker labels.",
-                logo: "nvidia-logo",
-                selection: $selectedNemotronModel,
-                options: nemotronOptions
-            )
-        }
-
-        ForEach(BackendOption.compatibleOptions(BackendOption.standaloneFluidModels), id: \.model) { option in
-            modelCard(option: option, logo: logoForBackend(option))
-        }
 
         familyCard(
             title: "Whisper",
@@ -538,6 +534,16 @@ struct ModelsView: View {
 
     private var streamingSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            let options = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
+            if !options.isEmpty {
+                SettingsSectionHeading(title: "Final meeting transcripts")
+                familyCard(
+                    title: "Nemotron Family",
+                    subtitle: "Choose Transcribe Lite for English speaker labels or Unified for multilingual meetings.",
+                    logo: "nvidia-logo", selection: $selectedNemotronModel, options: options,
+                    forMeetings: true
+                )
+            }
             VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
                 SettingsSectionHeading(title: "Live meetings")
 
@@ -1224,10 +1230,12 @@ struct ModelsView: View {
         defaultBadge: String? = nil,
         logo: String? = nil,
         selection: Binding<String>,
-        options: [BackendOption]
+        options: [BackendOption],
+        forMeetings: Bool = false
     ) -> some View {
         let selectedOption = options.first(where: { $0.model == selection.wrappedValue }) ?? options[0]
-        let isActive = appState.selectedBackend == selectedOption
+        let liveFinal = forMeetings && appState.config.enableLiveStreamingPartials && appState.config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript
+        let isActive = forMeetings ? (!liveFinal && appState.selectedMeetingTranscriptionBackend == selectedOption) : appState.selectedBackend == selectedOption
         let isDownloaded = downloadedModels.contains(selectedOption.model)
         let isDownloading = downloadingModels.contains(selectedOption.model)
         let progress = downloadProgress[selectedOption.model] ?? 0
@@ -1331,7 +1339,12 @@ struct ModelsView: View {
                 isActive: isActive,
                 isDownloaded: isDownloaded,
                 isDownloading: isDownloading,
-                incompatibilityReason: incompatibilityReason
+                actionTitle: forMeetings ? "Use for meetings" : "Set Active",
+                activationDisabledReason: liveFinal ? "The live meeting model produces the final transcript." : nil,
+                incompatibilityReason: incompatibilityReason,
+                onSetActive: forMeetings ? {
+                    controller.setSettingFromUI("meeting_model", value: selectedOption.backend + ":" + selectedOption.model)
+                } : nil
             )
         }
         .padding(MuesliTheme.spacing16)
@@ -2304,7 +2317,7 @@ struct ModelsView: View {
     }
 
     private func updateModelSearchResults(_ query: String) {
-        let results = modelLanguageIndex.search(query)
+        let results = modelLanguageIndex.search(query).filter { $0.option.supportsDictation }
         if results != matchingModels { matchingModels = results }
     }
 
@@ -2381,7 +2394,7 @@ struct ModelsView: View {
         }
         if appState.selectedBackend == option {
             let fallback = BackendOption.compatibleOptions().first {
-                $0 != option && downloadedModels.contains($0.model)
+                $0.supportsDictation && $0 != option && downloadedModels.contains($0.model)
             } ?? (option == .parakeetUnified ? .parakeetMultilingual : .parakeetUnified)
             controller.selectBackend(fallback)
         }
@@ -2513,9 +2526,6 @@ struct ModelsView: View {
 
     private func syncSelectionsFromActiveBackend() {
         let active = appState.selectedBackend
-        if BackendOption.nemotronFamily.contains(active) {
-            selectedNemotronModel = active.model
-        }
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }
