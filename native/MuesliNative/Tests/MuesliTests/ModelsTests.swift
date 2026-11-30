@@ -666,7 +666,12 @@ struct BackendOptionTests {
         #expect(BackendOption.parakeetMultilingual.supportsMeetingTranscription)
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
         #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
-        #expect(BackendOption.experimental.filter(\.supportsMeetingTranscription) == FluidCatalogModel.devOptions.filter { [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option].contains($0) })
+        #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
+        for option in FluidCatalogModel.devOptions {
+            #expect(BackendOption.all.filter { $0 == option }.count == 1)
+            #expect(BackendOption.experimental.contains(option) == (option == FluidCatalogModel.canary.option))
+            #expect(BackendOption.nemotronFamily.contains(option) == option.supportsMeetingTranscription)
+        }
         #expect(BackendOption.bodhanFamily.allSatisfy { $0.supportsMeetingTranscription })
     }
 

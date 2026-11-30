@@ -233,9 +233,17 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let nemotronFamily = FluidCatalogModel.devOptions.filter {
+        $0 == FluidCatalogModel.unified.option || $0 == FluidCatalogModel.lite.option
+    }
+
+    static let standaloneFluidModels = FluidCatalogModel.devOptions.filter {
+        $0 == FluidCatalogModel.barkClean.option || $0 == FluidCatalogModel.lfm.option
+    }
+
     static let experimental: [BackendOption] = [
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
-    ] + FluidCatalogModel.devOptions
+    ] + FluidCatalogModel.devOptions.filter { $0 == FluidCatalogModel.canary.option }
 
     /// Native streaming backends used by low-latency product surfaces.
     /// Meeting-only helpers such as Parakeet Realtime EOU are managed by their
@@ -249,6 +257,8 @@ struct BackendOption: Equatable {
         let all = systemManaged
             + parakeetFamily
             + whisperFamily
+            + nemotronFamily
+            + standaloneFluidModels
             + [.phonon25, .medASR, .cohereTranscribe]
             + streaming
             + bodhanFamily

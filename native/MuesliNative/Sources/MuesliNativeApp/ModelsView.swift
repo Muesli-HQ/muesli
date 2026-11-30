@@ -64,6 +64,7 @@ struct ModelsView: View {
     @State private var matchingModels: [ModelLanguageSearchResult] = []
     @State private var supportedAppleSpeechLanguages: [AppleSpeechLanguageOption] = []
     @State private var modelToDelete: BackendOption?
+    @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
@@ -126,6 +127,7 @@ struct ModelsView: View {
         self.controller = controller
 
         let active = appState.selectedBackend
+        _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(active) ? active.model : FluidCatalogModel.unified.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
@@ -378,6 +380,21 @@ struct ModelsView: View {
         )
         .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
         .featureTourTarget(.parakeetFamilyCard)
+
+        let nemotronOptions = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
+        if !nemotronOptions.isEmpty {
+            familyCard(
+                title: "Nemotron Family",
+                subtitle: "Choose multilingual transcription or English meeting transcripts with speaker labels.",
+                logo: "nvidia-logo",
+                selection: $selectedNemotronModel,
+                options: nemotronOptions
+            )
+        }
+
+        ForEach(BackendOption.compatibleOptions(BackendOption.standaloneFluidModels), id: \.model) { option in
+            modelCard(option: option, logo: logoForBackend(option))
+        }
 
         familyCard(
             title: "Whisper",
@@ -1204,7 +1221,7 @@ struct ModelsView: View {
     private func familyCard(
         title: String,
         subtitle: String,
-        defaultBadge: String,
+        defaultBadge: String? = nil,
         logo: String? = nil,
         selection: Binding<String>,
         options: [BackendOption]
@@ -1226,13 +1243,15 @@ struct ModelsView: View {
                             .font(MuesliTheme.headline())
                             .foregroundStyle(MuesliTheme.textPrimary)
 
-                        Text(defaultBadge)
-                            .font(MuesliTheme.metadata())
-                            .foregroundStyle(MuesliTheme.accentText)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(MuesliTheme.accentSubtle)
-                            .clipShape(Capsule())
+                        if let defaultBadge {
+                            Text(defaultBadge)
+                                .font(MuesliTheme.metadata())
+                                .foregroundStyle(MuesliTheme.accentText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(MuesliTheme.accentSubtle)
+                                .clipShape(Capsule())
+                        }
                     }
 
                     Text(subtitle)
@@ -2494,6 +2513,9 @@ struct ModelsView: View {
 
     private func syncSelectionsFromActiveBackend() {
         let active = appState.selectedBackend
+        if BackendOption.nemotronFamily.contains(active) {
+            selectedNemotronModel = active.model
+        }
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }
