@@ -17,7 +17,7 @@ struct BackendOptionTests {
             #expect(!entry.logo.isEmpty)
             #expect(!entry.option.inputLanguages.isEmpty)
             #expect(entry.plans.allSatisfy { $0.revision.count == 40 })
-            #expect(entry.option.supportsMeetingTranscription == (entry == .lite))
+            #expect(entry.option.supportsMeetingTranscription == (entry == .unified || entry == .lite))
         }
     }
 
@@ -659,7 +659,7 @@ struct BackendOptionTests {
         #expect(BackendOption.parakeetMultilingual.supportsMeetingTranscription)
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
         #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
-        #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
+        #expect(BackendOption.experimental.filter(\.supportsMeetingTranscription) == FluidCatalogModel.devOptions.filter { [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option].contains($0) })
         #expect(BackendOption.bodhanFamily.allSatisfy { $0.supportsMeetingTranscription })
     }
 

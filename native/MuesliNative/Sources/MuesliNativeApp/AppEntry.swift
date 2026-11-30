@@ -34,13 +34,15 @@ public enum MuesliAppEntry {
                     let result = try await coordinator.transcribeDictation(at: url, backend: option,
                         canaryPair: arguments.count > 2 ? arguments[2] : "en-en")
                     var report: [String: Any] = ["model": entry.rawValue, "text": result.text]
-                    if entry == .lite {
+                    if option.supportsMeetingTranscription {
                         let recorded = try await coordinator.transcribeRecordedAudio(at: url, backend: option)
-                        let segments = try await coordinator.diarizeRecordedAudio(at: url, backend: option)
                         report["meetingText"] = recorded.text
-                        report["speakerTranscript"] = await AudioFileImportController.formatTranscriptWithSpeakers(transcription: recorded, diarizationSegments: segments, meetingStart: .init(timeIntervalSince1970: 0))
-                        report["speakers"] = Set(segments.map(\.speakerId)).count
-                        report["speakerSegments"] = segments.count
+                        if entry == .lite {
+                            let segments = try await coordinator.diarizeRecordedAudio(at: url, backend: option)
+                            report["speakerTranscript"] = await AudioFileImportController.formatTranscriptWithSpeakers(transcription: recorded, diarizationSegments: segments, meetingStart: .init(timeIntervalSince1970: 0))
+                            report["speakers"] = Set(segments.map(\.speakerId)).count
+                            report["speakerSegments"] = segments.count
+                        }
                     }
                     FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: report) + Data([10]))
                     exit(0)

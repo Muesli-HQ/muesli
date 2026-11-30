@@ -366,7 +366,7 @@ struct BackendOption: Equatable {
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
-            || self == .nemotron35Multilingual || self == FluidCatalogModel.lite.option
+            || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 
     var isSystemManaged: Bool {
