@@ -1188,6 +1188,11 @@ struct ComputerUseSettingsTests {
             for match in references.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
                 let range = match.range(at: match.range(at: 1).location == NSNotFound ? 2 : 1)
                 let id = (source as NSString).substring(with: range)
+                if id == "canary_language_pair" {
+                    let hasCanary = BackendOption.all.contains(FluidCatalogModel.canary.option)
+                    #expect(settings.contains { $0.id == id } == hasCanary)
+                    continue
+                }
                 #expect(settings.contains { $0.id == id }, "UI setting \(id) must be in the same catalog used by voice.")
             }
         }
