@@ -312,6 +312,17 @@ never derive the mutation source from model arguments. Manual model cards may
 configure inactive models. Voice must distinguish saved-for-later preferences
 from effective model activation, and report partial writes accurately.
 
+## Latency measurements
+
+Measure muesli latency in the native Swift app or a Swift harness that exercises
+the same runtime as the app. Keep the timed path native, including model inference
+and cleanup. A Swift timer around a Python inference worker measures a prototype
+and cannot establish app latency.
+
+Report the build configuration, warm or cold model state, and the exact start and
+end events. For dictation, distinguish recorder-stop to insertion in a harness
+text view from physical hotkey release to confirmed paste in another app.
+
 ## Native Gemma evaluation builds
 
 `MUESLI_CLEANUP_EVALUATION_ONLY=1` narrows the application test target to the
