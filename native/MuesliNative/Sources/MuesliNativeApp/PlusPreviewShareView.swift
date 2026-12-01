@@ -43,10 +43,11 @@ struct PlusPreviewShareView: View {
     }
     private var emails: [String] { recipients.emails }
     private var validRecipients: Bool { recipients.isReady }
+    private var composing: Bool { session.sharingAccess == .ready && sharedURL == nil }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Share meeting").font(.title2.bold())
+                Text("Share meeting").font(MuesliTheme.title2())
                 Spacer()
                 Text("Plus Preview").foregroundStyle(.secondary)
                 Button("Close") {
@@ -56,6 +57,8 @@ struct PlusPreviewShareView: View {
             }
             if let sharedURL {
                 SharingSuccessView(url: sharedURL, recipients: emails)
+            } else if !composing {
+                accessCard
             } else {
                 Text(
                     "A copy will leave this Mac. Only invited people who sign in can read it. Your local meeting stays unchanged."
@@ -118,35 +121,57 @@ struct PlusPreviewShareView: View {
                 if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary) }
                 if !session.message.isEmpty { Text(session.message).font(.callout).foregroundStyle(.secondary) }
                 HStack {
-                    if account == nil {
-                        Button("Sign in with your account", systemImage: "person.crop.circle") { session.signIn() }
-                            .buttonStyle(SharingPrimaryButtonStyle())
-                            .help("Sign in to Muesli Plus to check sharing access. Nothing is uploaded yet.")
-                            .disabled(busy)
-                    } else if session.subscriptionTesting && !session.canShare {
-                        Button("Subscribe · $2.99/month", systemImage: "creditcard") { session.subscribe() }
-                            .buttonStyle(SharingPrimaryButtonStyle()).disabled(busy)
-                        Text("Test checkout · no charge").font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Button("Sign out", systemImage: "person.crop.circle.badge.xmark") { session.signOut() }.disabled(busy)
-                        Spacer()
-                        Button("Upload and invite", systemImage: "square.and.arrow.up") { upload() }
-                            .buttonStyle(SharingPrimaryButtonStyle())
-                            .disabled(
-                                busy || attempted || !accepted || !validRecipients
-                                    || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    || (summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                        && (!includeTranscript
-                                            || transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-                            )
-                    }
+                    Button("Sign out", systemImage: "person.crop.circle.badge.xmark") { session.signOut() }.disabled(busy)
+                    Spacer()
+                    Button("Upload and invite", systemImage: "square.and.arrow.up") { upload() }
+                        .buttonStyle(SharingPrimaryButtonStyle())
+                        .disabled(
+                            busy || attempted || !accepted || !validRecipients
+                                || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || (summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    && (!includeTranscript
+                                        || transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                        )
                     if busy { ProgressView().controlSize(.small) }
                 }
             }
-        }.padding(24).frame(width: 620, height: sharedURL == nil ? 680 : 260)
+        }.padding(24).frame(width: composing || sharedURL != nil ? 620 : 450, height: composing ? 680 : (sharedURL != nil ? 260 : nil))
             .task { session.refresh() }
             .onDisappear { session.cancelSignIn() }
     }
+    private var accessCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch session.sharingAccess {
+            case .checking:
+                HStack { ProgressView().controlSize(.small); Text("Checking sharing access…") }
+            case .signedOut:
+                Label("Share with muesli Plus", systemImage: "person.2")
+                    .font(MuesliTheme.title3())
+                Text("Sharing meeting notes requires a Plus subscription. Sign in or create an account to continue.")
+                Button("Sign in or create an account") { session.signIn() }
+                    .buttonStyle(.borderedProminent).disabled(busy)
+            case .needsSubscription:
+                Text("Subscribe to share").font(MuesliTheme.title3())
+                if let account { Text("Signed in as \(account)").textSelection(.enabled) }
+                Text("muesli Plus is $2.99/month. This preview uses test checkout; you won’t be charged.")
+                Button("Continue to checkout") { session.subscribe() }
+                    .buttonStyle(.borderedProminent).disabled(busy)
+            case .unavailable:
+                Text("Sharing access unavailable").font(MuesliTheme.title3())
+                Button("Check again") { session.refresh() }.buttonStyle(.borderedProminent).disabled(busy)
+            case .ready:
+                EmptyView()
+            }
+            if !session.message.isEmpty { Text(session.message).font(MuesliTheme.callout()) }
+        }
+        .font(MuesliTheme.body())
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(MuesliTheme.surfacePrimary, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(MuesliTheme.surfaceBorder).allowsHitTesting(false) }
+        .tint(MuesliTheme.accent)
+    }
+
     private func upload() {
         guard Self.enabled, !busy, !attempted, accepted, validRecipients, let token, let termsVersion, account != nil, session.canShare else { return }
         // This is the sole content-bearing network call, reachable only from the explicit button.
