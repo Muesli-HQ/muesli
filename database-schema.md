@@ -919,8 +919,9 @@ Permission recovery preserves the existing capture scope and monitor selection.
 configurations (defaults to empty). Settings accepts HTTP(S) URLs or hostnames
 and saves canonical lower-case ASCII/IDNA hosts only, without paths, queries or
 credentials. A host excludes itself and its subdomains, with DNS label boundaries.
-Malformed stored rules fail closed rather than silently disabling exclusions;
-the settings list lets the user remove and replace them. These preferences and
+Malformed stored rules block website capture until repaired. If an array contains
+non-string entries, Settings shows one invalid rule for them. Removing it preserves
+the other domain rules. These preferences and
 transient inspected URLs are not added to SQLite, CloudKit, telemetry, exports
 or CLI history. Existing history is not retroactively deleted.
 
@@ -936,10 +937,11 @@ Each recognized browser window needs its own verified document. Missing/opaque
 browser URLs, unreadable browser roots, expired inspection budgets and excluded domains reject the app's
 candidate group for that cycle, including windows on secondary displays. Window
 titles, address-bar text, and ordinary hyperlink targets are not URL evidence.
-This remains best-effort accessibility-based protection, not a browser extension
-or pixel redaction: unsupported browser surfaces must be excluded as apps or
-capture paused. Excluded content is never passed to OCR or saved by that sample,
-so it cannot enter new recaps, search indexes or CLI retrieval through Time Turner.
+When either check detects a blocked website or cannot verify a recognized browser
+window, Time Turner discards the affected sample before OCR or storage. That sample
+contributes nothing to recaps, search indexes or CLI retrieval. A page can change
+between the accessibility checks and screenshot acquisition, so excluded content
+can go undetected. For unsupported browsing surfaces, exclude the app or pause capture.
 
 Before writing a new screenshot the store records its path in
 `pending_media_deletions`. The observation, OCR index and removal of that

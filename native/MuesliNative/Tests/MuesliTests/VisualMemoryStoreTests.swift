@@ -143,6 +143,22 @@ struct VisualMemoryStoreTests {
         #expect(TimeTurnerWebsitePrivacy(exclusions: invalid.timeTurnerExcludedDomains).hasInvalidRule)
     }
 
+    @Test func repairingMalformedWebsiteExclusionsPreservesIntactRules() throws {
+        let data = Data(#"{"time_turner_excluded_domains":["x.com",null,42,{},"private.test"]}"#.utf8)
+        var config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.timeTurnerExcludedDomains == ["x.com", "private.test", ""])
+        let damaged = TimeTurnerWebsitePrivacy(exclusions: config.timeTurnerExcludedDomains)
+        #expect(!damaged.permits(url: "https://safe.test"))
+
+        // Remove the invalid row as in Settings, save, and reopen the configuration.
+        config.timeTurnerExcludedDomains.removeAll { $0 == "" }
+        let reopened = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        let repaired = TimeTurnerWebsitePrivacy(exclusions: reopened.timeTurnerExcludedDomains)
+        #expect(!repaired.permits(url: "https://x.com/home"))
+        #expect(!repaired.permits(url: "https://sub.private.test"))
+        #expect(repaired.permits(url: "https://safe.test"))
+    }
+
     @Test func displayPrivacyChecksSecureFieldsInTheSecondWindow() {
         let focused = CGRect(x: 10, y: 10, width: 400, height: 240)
         let other = focused.offsetBy(dx: 420, dy: 0)
