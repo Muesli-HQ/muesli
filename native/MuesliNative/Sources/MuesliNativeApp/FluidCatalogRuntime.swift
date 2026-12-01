@@ -76,9 +76,20 @@ final class FluidCatalogRuntime {
       }
     case .canary:
       let models = try CanaryModels.load(from: directory)
+      var translationVAD: VadManager?
       decode = { url, pair in
         guard let languages = CanaryLanguagePair.parse(pair) else { throw CocoaError(.validationMissingMandatoryProperty) }
         let manager = try CanaryManager(models: models, source: languages.source, target: languages.target)
+        if languages.source != languages.target {
+          let vad: VadManager
+          if let translationVAD {
+            vad = translationVAD
+          } else {
+            vad = try await GemmaNativeAudioModels.loadVAD()
+            translationVAD = vad
+          }
+          return .init(text: try await manager.transcribe(audioURL: url, vad: vad), segments: [])
+        }
         return .init(text: try await manager.transcribe(audioURL: url), segments: [])
       }
     case .lfm:

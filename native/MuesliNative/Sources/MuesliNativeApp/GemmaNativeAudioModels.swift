@@ -43,7 +43,7 @@ enum GemmaNativeAudioModels {
             return try await VadManager(vadModel: MLModel.load(contentsOf: modelURL, configuration: config))
         } catch {
             throw NSError(domain: "FeedbackCapture", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Installed Gemma VAD unavailable: \(error.localizedDescription)"])
+                userInfo: [NSLocalizedDescriptionKey: "Installed voice activity detector unavailable: \(error.localizedDescription)"])
         }
     }
 

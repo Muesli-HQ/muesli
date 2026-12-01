@@ -6,6 +6,45 @@ import Testing
 
 @Suite("Bounded meeting recording transcription")
 struct MeetingRecordingTranscriberTests {
+    @Test("Long Canary translation uses the installed model and a speech fixture",
+          .enabled(if: ProcessInfo.processInfo.environment["MUESLI_CANARY_TRANSLATION_WAV"] != nil))
+    func canaryTranslationFixture() async throws {
+        guard #available(macOS 15, *) else { return }
+        let env = ProcessInfo.processInfo.environment
+        let clip = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_TRANSLATION_WAV"]))
+        let audio = try AVAudioFile(forReading: clip)
+        try #require(Double(audio.length) / audio.fileFormat.sampleRate > 15)
+        let directory = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_MODEL_DIR"]))
+        let model = try await FluidCatalogRuntime(.canary, directory: directory)
+        for pair in ["en-en", "en-fr"] {
+            let result = try await model.decode(clip, pair)
+            #expect(!result.text.isEmpty)
+            print("Canary fixture (\(pair)): \(result.text)")
+        }
+    }
+
+    @Test("Filler cleanup keeps source word timing through punctuation and overlap trimming")
+    func cleanedWordIdentity() throws {
+        func clean(_ tokens: [String]) -> SpeechTranscriptionResult {
+            let words = tokens.enumerated().map { index, token in
+                SpeechSegment(start: Double(index), end: Double(index) + 0.04, text: token, isCompleteWord: true)
+            }
+            return FillerWordFilter.cleanMeetingWords(.init(text: TranscriptionEngineArtifactsFilter.apply(tokens.joined(separator: " ")), segments: words))
+        }
+        let repeated = clean(["before", "kind", "kind", "of,", "yes"])
+        #expect(repeated.text == "Before kind, yes")
+        let rest = MeetingRecordingTranscriber.removingOverlap(previous: "before", next: repeated.text)
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: rest, in: repeated.segments, offset: 60))
+        #expect(timed.map(\.text) == ["kind,", "yes"])
+        #expect(timed.map(\.start) == [61, 64])
+        let separateComma = clean(["before", "kind", "of", ",", "yes"])
+        #expect(separateComma.text == "Before, yes")
+        #expect(separateComma.segments.map(\.start) == [0, 4])
+        let leading = clean(["kind", "of,", "yes"])
+        #expect(leading.text == "Yes")
+        #expect(leading.segments.map(\.start) == [2])
+    }
+
     @Test("Retained words preserve absolute turn times after overlap and filler removal")
     func preserveWordTimes() throws {
         let words = ["hello", "hello", "um", "again"].enumerated().map {

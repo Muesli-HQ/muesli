@@ -1759,7 +1759,7 @@ actor TranscriptionCoordinator {
     }
 
     private func cleanMeetingTranscript(_ result: SpeechTranscriptionResult) -> SpeechTranscriptionResult {
-        removeFillers(removeArtifacts(result))
+        FillerWordFilter.cleanMeetingWords(removeArtifacts(result))
     }
 
     private func removeArtifacts(_ result: SpeechTranscriptionResult, preservingLayout: Bool = false) -> SpeechTranscriptionResult {
