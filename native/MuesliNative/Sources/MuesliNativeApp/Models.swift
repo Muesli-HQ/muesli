@@ -2578,6 +2578,7 @@ struct AppConfig: Codable, Equatable {
     var recapIncludeChat: Bool = false
     var recapIncludeVidshots: Bool = false
     var timeTurnerExcludedApps: String = ""
+    var timeTurnerExcludedDomains: [String] = []
     var enableScreenContext: Bool = false
     var enableDictationOCRContext: Bool = false
     var cotypistSuggestionLength: CotypistSuggestionLength = .sentence
@@ -2777,6 +2778,7 @@ struct AppConfig: Codable, Equatable {
         case recapIncludeChat = "recap_include_chat"
         case recapIncludeVidshots = "recap_include_vidshots"
         case timeTurnerExcludedApps = "time_turner_excluded_apps"
+        case timeTurnerExcludedDomains = "time_turner_excluded_domains"
         case enableScreenContext = "enable_screen_context"
         case enableDictationOCRContext = "enable_dictation_ocr_context"
         case cotypistSuggestionLength = "cotypist_suggestion_length"
@@ -2808,6 +2810,25 @@ struct AppConfig: Codable, Equatable {
     }
 
     init() {}
+
+    private static func decodeExcludedDomains(from config: KeyedDecodingContainer<CodingKeys>) throws -> [String] {
+        guard config.contains(.timeTurnerExcludedDomains) else { return [] }
+        guard var entries = try? config.nestedUnkeyedContainer(forKey: .timeTurnerExcludedDomains) else { return [""] }
+
+        var domains: [String] = []
+        var hasUnreadableEntry = false
+        while !entries.isAtEnd {
+            let entry = try entries.superDecoder()
+            if let domain = try? String(from: entry) {
+                domains.append(domain)
+            } else {
+                hasUnreadableEntry = true
+            }
+        }
+        // Settings exposes the empty rule for repair. Keep every intact rule alongside it.
+        if hasUnreadableEntry && !domains.contains("") { domains.append("") }
+        return domains
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -3101,6 +3122,7 @@ struct AppConfig: Codable, Equatable {
         recapIncludeChat = (try? c.decode(Bool.self, forKey: .recapIncludeChat)) ?? false
         recapIncludeVidshots = (try? c.decode(Bool.self, forKey: .recapIncludeVidshots)) ?? false
         timeTurnerExcludedApps = (try? c.decode(String.self, forKey: .timeTurnerExcludedApps)) ?? ""
+        timeTurnerExcludedDomains = try Self.decodeExcludedDomains(from: c)
         enableScreenContext = (try? c.decode(Bool.self, forKey: .enableScreenContext)) ?? defaults.enableScreenContext
         enableDictationOCRContext = (try? c.decode(Bool.self, forKey: .enableDictationOCRContext)) ?? defaults.enableDictationOCRContext
         cotypistSuggestionLength = (try? c.decode(CotypistSuggestionLength.self, forKey: .cotypistSuggestionLength)) ?? defaults.cotypistSuggestionLength

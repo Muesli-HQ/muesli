@@ -915,6 +915,34 @@ settings offers the same picker. Disconnected selections persist across restarts
 New monitors are not implicitly selected; an empty or disconnected selection never
 falls back to another monitor. Selection changes invalidate in-flight capture.
 Permission recovery preserves the existing capture scope and monitor selection.
+`time_turner_excluded_domains` is a local AppConfig string array, absent in older
+configurations (defaults to empty). Settings accepts HTTP(S) URLs or hostnames
+and saves canonical lower-case ASCII/IDNA hosts only, without paths, queries or
+credentials. A host excludes itself and its subdomains, with DNS label boundaries.
+Malformed stored rules block website capture until repaired. If an array contains
+non-string entries, Settings shows one invalid rule for them. Removing it preserves
+the other domain rules. These preferences and
+transient inspected URLs are not added to SQLite, CloudKit, telemetry, exports
+or CLI history. Existing history is not retroactively deleted.
+
+Website exclusions participate in capture-generation invalidation. When configured,
+the existing bounded AX inspection validates window documents and web-area URLs
+both before screenshots and again before OCR/encoding. Browser identity uses the
+app's HTTP(S) URL-scheme **and HTML document** registration. HTTP(S) deep-link
+registration alone does not make native apps such as Codex browsers. Native
+web views without a website address (including app-local URLs) remain eligible;
+their exposed HTTP(S) documents still undergo domain matching. This is not a
+guarantee for opaque embedded browsing surfaces; exclude their host app when needed.
+Each recognized browser window needs its own verified document. Missing/opaque
+browser URLs, unreadable browser roots, expired inspection budgets and excluded domains reject the app's
+candidate group for that cycle, including windows on secondary displays. Window
+titles, address-bar text, and ordinary hyperlink targets are not URL evidence.
+When either check detects a blocked website or cannot verify a recognized browser
+window, Time Turner discards the affected sample before OCR or storage. That sample
+contributes nothing to recaps, search indexes or CLI retrieval. A page can change
+between the accessibility checks and screenshot acquisition, so excluded content
+can go undetected. For unsupported browsing surfaces, exclude the app or pause capture.
+
 Before writing a new screenshot the store records its path in
 `pending_media_deletions`. The observation, OCR index and removal of that
 cleanup entry commit together after the final capture authorization check.
