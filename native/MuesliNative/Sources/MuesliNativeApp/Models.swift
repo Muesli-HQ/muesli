@@ -121,7 +121,7 @@ struct BackendOption: Equatable {
         model: "FluidInference/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b-CoreML",
         label: "Nemotron 3.5 Multilingual",
         sizeLabel: "~665 MB",
-        description: "Live text appears as you speak in more than 100 locales, including Hindi, Chinese, and Japanese, with language auto-detection and punctuation. It works for hold-to-talk, hands-free dictation, and meetings, but it only appends words—it does not go back to correct earlier text.",
+        description: "Live text appears as you speak in 32 supported locales, including Hindi, Chinese, and Japanese, with language auto-detection and punctuation. It works for hold-to-talk, hands-free dictation, and meetings, but it only appends words—it does not go back to correct earlier text.",
         recommended: false
     )
 
@@ -169,7 +169,7 @@ struct BackendOption: Equatable {
         model: "FluidInference/sensevoice-small-coreml",
         label: "SenseVoice Small",
         sizeLabel: SenseVoiceTranscriber.downloadedModelSizeLabel,
-        description: "A compact option covering more than 50 languages, with punctuation included in the result. Quality varies by language and accent, so try it with your own voice before relying on it.",
+        description: "A compact option for Mandarin, Cantonese, English, Japanese, and Korean, with punctuation included in the result. Quality varies by language and accent, so try it with your own voice before relying on it.",
         recommended: false
     )
 
@@ -229,7 +229,7 @@ struct BackendOption: Equatable {
         model: "FluidInference/qwen3-asr-0.6b-coreml",
         label: "Qwen3 ASR",
         sizeLabel: "~1.3 GB",
-        description: "Experimental multilingual transcription across 52 languages. Accuracy can vary noticeably for accented English, so try it with your own voice before relying on it. Expect a short 2–3 second wait compared with Parakeet, and about 30 seconds of one-time preparation the first time it runs.",
+        description: "Experimental multilingual transcription across 30 languages and 22 Chinese dialects. Accuracy can vary noticeably for accented English, so try it with your own voice before relying on it. Expect a short 2–3 second wait compared with Parakeet, and about 30 seconds of one-time preparation the first time it runs.",
         recommended: false
     )
 
@@ -1073,7 +1073,7 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         case .parakeetRealtimeEOU: return MeetingLiveCaptionModelStore.label
         case .appleSpeech: return BackendOption.appleSpeechAnalyzer.label
         case .nemotron35: return BackendOption.nemotron35Multilingual.label
-        case .selectedModelBuffered: return "Selected final model"
+        case .selectedModelBuffered: return "Use meeting model"
         }
     }
 
@@ -1082,7 +1082,7 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         case .parakeetRealtimeEOU: return "\(label) (live preview only)"
         case .appleSpeech: return "\(label) (live + final)"
         case .nemotron35: return "\(label) (live + final)"
-        case .selectedModelBuffered: return "\(label) (experimental preview)"
+        case .selectedModelBuffered: return label
         }
     }
 
@@ -1849,10 +1849,21 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
         Self.key(observed: observed, replacement: replacement)
     }
 
-    var customWord: CustomWord {
-        // Auto-learned corrections come from one observed edit pair, so keep
-        // them stricter than manually configured words to avoid broad rewrites.
-        CustomWord(word: observed, replacement: replacement, matchingThreshold: 0.92)
+    // Dismissals already on disk use the original case-insensitive key.
+    var dismissalKey: String { "\(Self.normalize(observed))->\(Self.normalize(replacement))" }
+
+    func conflictsWithPreferredWord(in entries: [CustomWord]) -> Bool {
+        let trigger = Self.normalize(observed)
+        return entries.contains { $0.kind == .vocabulary && Self.normalize($0.targetWord) == trigger }
+    }
+
+    func isCovered(by entries: [CustomWord]) -> Bool {
+        let target = CustomWordDictionaryCodec.vocabularyKey(replacement)
+        let trigger = Self.normalize(observed)
+        return entries.contains { entry in
+            CustomWordDictionaryCodec.vocabularyKey(entry.targetWord) == target
+                && (Self.normalize(entry.word) == trigger || entry.aliases.contains { Self.normalize($0) == trigger })
+        }
     }
 
     var appDisplayName: String {
@@ -1865,7 +1876,8 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func key(observed: String, replacement: String) -> String {
-        "\(normalize(observed))->\(normalize(replacement))"
+        let target = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(normalize(observed))->\(CustomWordDictionaryCodec.vocabularyKey(target))"
     }
 
     static func timestamp() -> String {
@@ -1883,6 +1895,120 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .lowercased()
+    }
+}
+
+/// Inspect the old on-disk shape before the dictionary codec groups spelling pairs.
+private struct StoredDictionaryEntry: Decodable {
+    let entry: CustomWord
+    let hasKind: Bool
+
+    private enum CodingKeys: String, CodingKey { case kind }
+
+    init(from decoder: Decoder) throws {
+        entry = try CustomWord(from: decoder)
+        hasKind = try decoder.container(keyedBy: CodingKeys.self).contains(.kind)
+    }
+}
+
+struct ShortcutUpgradeSuggestion: Codable, Equatable, Hashable {
+    let wordID: UUID
+    let trigger: String
+    let expansion: String
+    let createdFromPair: Bool
+
+    fileprivate static func candidates(from stored: [StoredDictionaryEntry], words: [CustomWord]) -> [Self] {
+        let preferredWords = words.filter { $0.kind == .vocabulary }
+        let bySpelling = Dictionary(preferredWords.map { (CustomWordDictionaryCodec.vocabularyKey($0.targetWord), $0) },
+                                    uniquingKeysWith: { first, _ in first })
+        let explicitWords = Set(stored.compactMap { row -> UUID? in
+            let entry = row.entry
+            return row.hasKind || entry.word.caseInsensitiveCompare(entry.targetWord) == .orderedSame ? entry.id : nil
+        })
+        var seen = Set<Self>()
+        return stored.compactMap { row in
+            guard !row.hasKind, let replacement = row.entry.replacement else { return nil }
+            let expansion = replacement
+            let trigger = row.entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trigger.isEmpty, trigger.caseInsensitiveCompare(expansion) != .orderedSame,
+                  CustomWordDictionaryCodec.isShortcutReviewCandidate(expansion),
+                  let word = bySpelling[CustomWordDictionaryCodec.vocabularyKey(expansion)],
+                  let alias = word.aliases.first(where: { $0.caseInsensitiveCompare(trigger) == .orderedSame }) else { return nil }
+            let suggestion = Self(wordID: word.id, trigger: alias, expansion: word.targetWord,
+                                  createdFromPair: !explicitWords.contains(word.id))
+            return seen.insert(suggestion).inserted ? suggestion : nil
+        }
+    }
+}
+
+extension AppConfig {
+    mutating func pruneShortcutUpgradeSuggestions() {
+        guard !shortcutUpgradeSuggestions.isEmpty else { return }
+        let byID = Dictionary(customWords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let shortcutTriggers = Set(customWords.filter { $0.kind == .shortcut }
+            .flatMap { [$0.word] + $0.aliases }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        shortcutUpgradeSuggestions.removeAll { suggestion in
+            guard let word = byID[suggestion.wordID], word.kind == .vocabulary,
+                  word.targetWord == suggestion.expansion, word.aliases.contains(suggestion.trigger) else { return true }
+            return shortcutTriggers.contains(suggestion.trigger.lowercased())
+        }
+    }
+
+    mutating func resolveShortcutUpgradeSuggestion(_ suggestion: ShortcutUpgradeSuggestion, addShortcut: Bool) {
+        pruneShortcutUpgradeSuggestions()
+        guard shortcutUpgradeSuggestions.contains(suggestion) else { return }
+        shortcutUpgradeSuggestions.removeAll { $0 == suggestion }
+        guard addShortcut, let index = customWords.firstIndex(where: { $0.id == suggestion.wordID }) else { return }
+        customWords[index].aliases.removeAll { $0 == suggestion.trigger }
+        if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
+            customWords.remove(at: index)
+        }
+        customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
+        pruneShortcutUpgradeSuggestions()
+    }
+}
+
+extension AppConfig {
+    mutating func pruneConflictingVocabularySuggestions() {
+        let words = customWords
+        dictionarySuggestions.removeAll { $0.conflictsWithPreferredWord(in: words) }
+    }
+
+    mutating func acceptVocabularySuggestion(_ suggestion: DictionarySuggestion) {
+        let key = suggestion.key
+        dictionarySuggestions.removeAll { $0.key == key }
+        guard !suggestion.conflictsWithPreferredWord(in: customWords) else { return }
+
+        // An accepted spelling owns this alias. Other aliases and explicit shortcuts keep their bindings.
+        let target = CustomWordDictionaryCodec.vocabularyKey(suggestion.replacement)
+        for index in customWords.indices where customWords[index].kind == .vocabulary
+            && CustomWordDictionaryCodec.vocabularyKey(customWords[index].targetWord) != target {
+            customWords[index].aliases.removeAll { $0.caseInsensitiveCompare(suggestion.observed) == .orderedSame }
+        }
+        if !suggestion.isCovered(by: customWords) {
+            saveVocabularyWord(suggestion.replacement, aliases: [suggestion.observed])
+        }
+        dismissedDictionarySuggestionKeys.removeAll { $0 == suggestion.dismissalKey }
+    }
+
+    mutating func moveShortcutToWords(id: UUID) {
+        guard let index = customWords.firstIndex(where: { $0.id == id && $0.kind == .shortcut }),
+              !customWords[index].targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let shortcut = customWords.remove(at: index)
+        saveVocabularyWord(shortcut.targetWord, aliases: [shortcut.word] + shortcut.aliases,
+                           id: shortcut.id, threshold: shortcut.matchingThreshold)
+    }
+
+    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+        let key = CustomWordDictionaryCodec.vocabularyKey(spelling)
+        let index = customWords.firstIndex {
+            $0.kind == .vocabulary && CustomWordDictionaryCodec.vocabularyKey($0.targetWord) == key
+        } ?? customWords.endIndex
+        if index == customWords.endIndex {
+            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
+        }
+        customWords[index].addAliases(aliases)
     }
 }
 
@@ -2076,37 +2202,45 @@ enum OnboardingCapability: String, Codable, CaseIterable, Hashable {
     case voiceNotes = "voice_notes"
     case dictation
     case meetings
+    case timeTurner = "time_turner"
 }
 
-enum OnboardingUseCase: String, Codable, CaseIterable {
-    case voiceNotes = "voice_notes"
-    case dictation = "dictation"
-    case meetings = "meetings"
-    case voiceNotesAndDictation = "voice_notes_and_dictation"
-    case voiceNotesAndMeetings = "voice_notes_and_meetings"
-    case dictationAndMeetings = "dictation_and_meetings"
-    case everything = "everything"
+struct OnboardingUseCase: RawRepresentable, Codable, Hashable {
+    let capabilities: Set<OnboardingCapability>
 
     static let allCapabilities = Set(OnboardingCapability.allCases)
+    static let voiceNotes = Self(capabilities: [.voiceNotes])
+    static let dictation = Self(capabilities: [.dictation])
+    static let meetings = Self(capabilities: [.meetings])
+    static let timeTurner = Self(capabilities: [.timeTurner])
+    static let voiceNotesAndDictation = Self(capabilities: [.voiceNotes, .dictation])
+    static let voiceNotesAndMeetings = Self(capabilities: [.voiceNotes, .meetings])
+    static let dictationAndMeetings = Self(capabilities: [.dictation, .meetings])
+    static let everything = Self(capabilities: allCapabilities)
 
-    var capabilities: Set<OnboardingCapability> {
-        switch self {
-        case .voiceNotes:
-            [.voiceNotes]
-        case .dictation:
-            [.dictation]
-        case .meetings:
-            [.meetings]
-        case .voiceNotesAndDictation:
-            [.voiceNotes, .dictation]
-        case .voiceNotesAndMeetings:
-            [.voiceNotes, .meetings]
-        case .dictationAndMeetings:
-            [.dictation, .meetings]
-        case .everything:
-            Self.allCapabilities
-        }
+    private init(capabilities: Set<OnboardingCapability>) {
+        self.capabilities = capabilities.isEmpty ? [.dictation] : capabilities
     }
+
+    // Earlier builds wrote "everything" for the three original audio workflows.
+    // Preserve that choice on resume, including the permissions it authorized.
+    var rawValue: String {
+        if capabilities == [.voiceNotes, .dictation, .meetings] { return "everything" }
+        return OnboardingCapability.allCases.filter(capabilities.contains).map(\.rawValue).joined(separator: "_and_")
+    }
+
+    init?(rawValue: String) {
+        if rawValue == "everything" {
+            self.init(capabilities: [.voiceNotes, .dictation, .meetings])
+            return
+        }
+        let parts = rawValue.components(separatedBy: "_and_")
+        let capabilities = Set(parts.compactMap(OnboardingCapability.init(rawValue:)))
+        guard capabilities.count == parts.count else { return nil }
+        self.init(capabilities: capabilities)
+    }
+
+    var includesTimeTurner: Bool { capabilities.contains(.timeTurner) }
 
     var includesDictation: Bool {
         capabilities.contains(.dictation)
@@ -2125,7 +2259,7 @@ enum OnboardingUseCase: String, Codable, CaseIterable {
     }
 
     var canSwitchToVoiceNotesOnly: Bool {
-        includesDictation && !includesVoiceNotes
+        includesDictation && !includesVoiceNotes && !includesTimeTurner
     }
 
     func toggling(_ capability: OnboardingCapability) -> OnboardingUseCase {
@@ -2147,14 +2281,7 @@ enum OnboardingUseCase: String, Codable, CaseIterable {
     }
 
     static func from(capabilities: Set<OnboardingCapability>) -> OnboardingUseCase {
-        let normalized = capabilities.isEmpty ? Set([OnboardingCapability.dictation]) : capabilities
-        if normalized == [.voiceNotes] { return .voiceNotes }
-        if normalized == [.dictation] { return .dictation }
-        if normalized == [.meetings] { return .meetings }
-        if normalized == [.voiceNotes, .dictation] { return .voiceNotesAndDictation }
-        if normalized == [.voiceNotes, .meetings] { return .voiceNotesAndMeetings }
-        if normalized == [.dictation, .meetings] { return .dictationAndMeetings }
-        return .everything
+        Self(capabilities: capabilities)
     }
 
     static func resolved(_ rawValue: String?) -> OnboardingUseCase {
@@ -2383,8 +2510,16 @@ struct AppConfig: Codable, Equatable {
     var customWords: [CustomWord] = [
         CustomWord(word: "muesli", replacement: "muesli"),
     ]
+    var shortcutUpgradeSuggestions: [ShortcutUpgradeSuggestion] = []
     var dictionarySuggestions: [DictionarySuggestion] = []
     var dismissedDictionarySuggestionKeys: [String] = []
+    var retainLongDictationAudio = false
+    var dictationAudioThresholdMinutes = 1
+
+    func shouldRetainDictationAudio(duration: Double) -> Bool {
+        retainLongDictationAudio && duration > Double(max(1, dictationAudioThresholdMinutes)) * 60
+    }
+
     var enableDictionaryCorrectionPrompts: Bool = false
     var enableAutomaticDiagnosticIssuePrompts: Bool = false
     var folderOrder: [Int64] = []
@@ -2425,6 +2560,9 @@ struct AppConfig: Codable, Equatable {
     var postProcessorSystemPrompt: String = PostProcessorOption.defaultSystemPrompt
     var timeTurnerEnabled: Bool = false
     var timeTurnerPauseOnInactivity: Bool = true
+    var timeTurnerCaptureScope: String = "focused"
+    /// Stable display UUID → last known name; absent monitors remain selected.
+    var timeTurnerSelectedDisplays: [String: String] = [:]
     var timeTurnerInterval: String = "10"
     var timeTurnerBudget: String = "10"
     var timeTurnerScreenshotRetention: String = "7"
@@ -2440,6 +2578,7 @@ struct AppConfig: Codable, Equatable {
     var recapIncludeChat: Bool = false
     var recapIncludeVidshots: Bool = false
     var timeTurnerExcludedApps: String = ""
+    var timeTurnerExcludedDomains: [String] = []
     var enableScreenContext: Bool = false
     var enableDictationOCRContext: Bool = false
     var cotypistSuggestionLength: CotypistSuggestionLength = .sentence
@@ -2577,8 +2716,11 @@ struct AppConfig: Codable, Equatable {
         case userName = "user_name"
         case customMeetingTemplates = "custom_meeting_templates"
         case customWords = "custom_words"
+        case shortcutUpgradeSuggestions = "shortcut_upgrade_suggestions"
         case dictionarySuggestions = "dictionary_suggestions"
         case dismissedDictionarySuggestionKeys = "dismissed_dictionary_suggestion_keys"
+        case retainLongDictationAudio = "retain_long_dictation_audio"
+        case dictationAudioThresholdMinutes = "dictation_audio_threshold_minutes"
         case enableDictionaryCorrectionPrompts = "enable_dictionary_correction_prompts"
         case enableAutomaticDiagnosticIssuePrompts = "enable_automatic_diagnostic_issue_prompts"
         case folderOrder = "folder_order"
@@ -2619,6 +2761,8 @@ struct AppConfig: Codable, Equatable {
         case postProcessorSystemPrompt = "post_processor_system_prompt"
         case timeTurnerEnabled = "time_turner_enabled"
         case timeTurnerPauseOnInactivity = "time_turner_pause_on_inactivity"
+        case timeTurnerCaptureScope = "time_turner_capture_scope"
+        case timeTurnerSelectedDisplays = "time_turner_selected_displays"
         case timeTurnerInterval = "time_turner_interval"
         case timeTurnerBudget = "time_turner_budget"
         case timeTurnerScreenshotRetention = "time_turner_screenshot_retention"
@@ -2634,6 +2778,7 @@ struct AppConfig: Codable, Equatable {
         case recapIncludeChat = "recap_include_chat"
         case recapIncludeVidshots = "recap_include_vidshots"
         case timeTurnerExcludedApps = "time_turner_excluded_apps"
+        case timeTurnerExcludedDomains = "time_turner_excluded_domains"
         case enableScreenContext = "enable_screen_context"
         case enableDictationOCRContext = "enable_dictation_ocr_context"
         case cotypistSuggestionLength = "cotypist_suggestion_length"
@@ -2665,6 +2810,25 @@ struct AppConfig: Codable, Equatable {
     }
 
     init() {}
+
+    private static func decodeExcludedDomains(from config: KeyedDecodingContainer<CodingKeys>) throws -> [String] {
+        guard config.contains(.timeTurnerExcludedDomains) else { return [] }
+        guard var entries = try? config.nestedUnkeyedContainer(forKey: .timeTurnerExcludedDomains) else { return [""] }
+
+        var domains: [String] = []
+        var hasUnreadableEntry = false
+        while !entries.isAtEnd {
+            let entry = try entries.superDecoder()
+            if let domain = try? String(from: entry) {
+                domains.append(domain)
+            } else {
+                hasUnreadableEntry = true
+            }
+        }
+        // Settings exposes the empty rule for repair. Keep every intact rule alongside it.
+        if hasUnreadableEntry && !domains.contains("") { domains.append("") }
+        return domains
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2857,9 +3021,19 @@ struct AppConfig: Codable, Equatable {
             ?? OnboardingUseCase.resolved(onboardingUseCase).includesPushToTalk
         userName = (try? c.decode(String.self, forKey: .userName)) ?? defaults.userName
         customMeetingTemplates = (try? c.decode([CustomMeetingTemplate].self, forKey: .customMeetingTemplates)) ?? defaults.customMeetingTemplates
-        customWords = (try? c.decode([CustomWord].self, forKey: .customWords)) ?? defaults.customWords
+        let storedWords = try? c.decode(LossyConfigEntries<StoredDictionaryEntry>.self, forKey: .customWords).values
+        customWords = storedWords.map { CustomWordDictionaryCodec.normalizeSpellingPairs($0.map(\.entry)) } ?? defaults.customWords
+        if c.contains(.shortcutUpgradeSuggestions) {
+            shortcutUpgradeSuggestions = (try? c.decode(LossyConfigEntries<ShortcutUpgradeSuggestion>.self, forKey: .shortcutUpgradeSuggestions).values) ?? []
+        } else if let storedWords {
+            shortcutUpgradeSuggestions = ShortcutUpgradeSuggestion.candidates(from: storedWords, words: customWords)
+        }
+        pruneShortcutUpgradeSuggestions()
         dictionarySuggestions = (try? c.decode([DictionarySuggestion].self, forKey: .dictionarySuggestions)) ?? defaults.dictionarySuggestions
+        pruneConflictingVocabularySuggestions()
         dismissedDictionarySuggestionKeys = (try? c.decode([String].self, forKey: .dismissedDictionarySuggestionKeys)) ?? defaults.dismissedDictionarySuggestionKeys
+        retainLongDictationAudio = (try? c.decode(Bool.self, forKey: .retainLongDictationAudio)) ?? false
+        dictationAudioThresholdMinutes = max(1, (try? c.decode(Int.self, forKey: .dictationAudioThresholdMinutes)) ?? 1)
         enableDictionaryCorrectionPrompts = (try? c.decode(Bool.self, forKey: .enableDictionaryCorrectionPrompts)) ?? defaults.enableDictionaryCorrectionPrompts
         enableAutomaticDiagnosticIssuePrompts = (try? c.decode(Bool.self, forKey: .enableAutomaticDiagnosticIssuePrompts)) ?? defaults.enableAutomaticDiagnosticIssuePrompts
         folderOrder = (try? c.decode([Int64].self, forKey: .folderOrder)) ?? defaults.folderOrder
@@ -2919,8 +3093,8 @@ struct AppConfig: Codable, Equatable {
         postProcessorOllamaModel = (try? c.decode(String.self, forKey: .postProcessorOllamaModel)) ?? defaults.postProcessorOllamaModel
         postProcessorLMStudioModel = (try? c.decode(String.self, forKey: .postProcessorLMStudioModel)) ?? defaults.postProcessorLMStudioModel
         postProcessorCustomLLMModel = (try? c.decode(String.self, forKey: .postProcessorCustomLLMModel)) ?? defaults.postProcessorCustomLLMModel
-        dictationAppFormattingRules = (try? c.decode(DictationFormattingEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
-        dictationFormattingTemplates = (try? c.decode(DictationFormattingEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
+        dictationAppFormattingRules = (try? c.decode(LossyConfigEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
+        dictationFormattingTemplates = (try? c.decode(LossyConfigEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
         dictationFormattingSetupDismissed = (try? c.decode(Bool.self, forKey: .dictationFormattingSetupDismissed)) ?? false
         customTranscriptCleanupPrompts = (try? c.decode([CustomTranscriptCleanupPrompt].self, forKey: .customTranscriptCleanupPrompts)) ?? defaults.customTranscriptCleanupPrompts
         activeTranscriptCleanupPromptId = (try? c.decode(String.self, forKey: .activeTranscriptCleanupPromptId)) ?? defaults.activeTranscriptCleanupPromptId
@@ -2931,6 +3105,8 @@ struct AppConfig: Codable, Equatable {
         }
         timeTurnerPauseOnInactivity = (try? c.decode(Bool.self, forKey: .timeTurnerPauseOnInactivity)) ?? true
         timeTurnerEnabled = (try? c.decode(Bool.self, forKey: .timeTurnerEnabled)) ?? false
+        timeTurnerCaptureScope = (try? c.decode(String.self, forKey: .timeTurnerCaptureScope)) ?? "focused"
+        timeTurnerSelectedDisplays = (try? c.decode([String: String].self, forKey: .timeTurnerSelectedDisplays)) ?? [:]
         timeTurnerInterval = (try? c.decode(String.self, forKey: .timeTurnerInterval)) ?? "10"
         timeTurnerBudget = (try? c.decode(String.self, forKey: .timeTurnerBudget)) ?? "10"
         timeTurnerScreenshotRetention = (try? c.decode(String.self, forKey: .timeTurnerScreenshotRetention)) ?? "7"
@@ -2946,6 +3122,7 @@ struct AppConfig: Codable, Equatable {
         recapIncludeChat = (try? c.decode(Bool.self, forKey: .recapIncludeChat)) ?? false
         recapIncludeVidshots = (try? c.decode(Bool.self, forKey: .recapIncludeVidshots)) ?? false
         timeTurnerExcludedApps = (try? c.decode(String.self, forKey: .timeTurnerExcludedApps)) ?? ""
+        timeTurnerExcludedDomains = try Self.decodeExcludedDomains(from: c)
         enableScreenContext = (try? c.decode(Bool.self, forKey: .enableScreenContext)) ?? defaults.enableScreenContext
         enableDictationOCRContext = (try? c.decode(Bool.self, forKey: .enableDictationOCRContext)) ?? defaults.enableDictationOCRContext
         cotypistSuggestionLength = (try? c.decode(CotypistSuggestionLength.self, forKey: .cotypistSuggestionLength)) ?? defaults.cotypistSuggestionLength

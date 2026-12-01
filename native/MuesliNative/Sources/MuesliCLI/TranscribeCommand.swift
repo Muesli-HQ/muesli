@@ -141,7 +141,7 @@ struct TranscribeCommand: AsyncParsableCommand {
     var title: String?
     @Option(name: .long, help: "Write command output to a file instead of stdout.")
     var output: String?
-    @Option(name: .long, help: "Path to a portable dictionary JSON array ({word, replacement, matching_threshold}), or an app config JSON object with custom_words, to apply to the transcript.")
+    @Option(name: .long, help: "Path to a dictionary JSON array or an app config containing custom_words. Entries can be vocabulary words or spoken shortcuts.")
     var dictionary: String?
 
     mutating func validate() throws {
@@ -331,7 +331,7 @@ struct MuesliAudioTranscriptionPipeline {
                 fputs("[muesli-cli] \(message)\n", stderr)
             }
         )
-        var transcript = transcription.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var transcript = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(transcription.text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.hasMeaningfulSpeech(transcript) else {
             throw CLIError.invalidInput("No speech was transcribed from the selected audio file.", fix: "Check that the file contains audible speech and try again.")
         }
@@ -435,7 +435,7 @@ struct MuesliAudioTranscriptionPipeline {
     /// dictionary can be pointed at directly).
     static func loadCustomWords(from url: URL) throws -> [CustomWord] {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw CLIError.notFound("Dictionary file does not exist: \(url.path)", fix: "Pass a JSON array of {word, replacement, matching_threshold} entries.")
+            throw CLIError.notFound("Dictionary file does not exist: \(url.path)", fix: "Pass a JSON array of dictionary entries with a word field.")
         }
 
         let data: Data
@@ -444,7 +444,7 @@ struct MuesliAudioTranscriptionPipeline {
         } catch {
             throw CLIError.invalidInput(
                 "Could not read dictionary file \(url.path): \(error.localizedDescription)",
-                fix: "Check that the path is a readable file and pass a JSON array of {word, replacement, matching_threshold} entries."
+                fix: "Check that the path is a readable file and pass a JSON array of dictionary entries with a word field."
             )
         }
         do {
@@ -452,7 +452,7 @@ struct MuesliAudioTranscriptionPipeline {
         } catch {
             throw CLIError.invalidInput(
                 "Could not parse \(url.path) as a dictionary.",
-                fix: "Provide a JSON array of {\"word\": ..., \"replacement\": ..., \"matching_threshold\": ...} objects, or an object with a \"custom_words\" key in that shape."
+                fix: "Provide a JSON array of dictionary entries, optionally wrapped in a custom_words object."
             )
         }
     }
@@ -882,20 +882,51 @@ actor ParakeetUnifiedCLITranscriber: AudioTranscribing {
 /// model directory maintained by the app's native Nemotron RNNT backend. The
 /// shared store prevents the app and CLI from downloading separate copies.
 actor Nemotron35CLITranscriber: AudioTranscribing {
+    static let trailingSilenceSampleCount = 35_840
+
     private var manager: StreamingNemotronMultilingualAsrManager?
 
     func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         let manager = try await loadedManager(progress: progress)
         let start = CFAbsoluteTimeGetCurrent()
         let samples = try AudioConverter().resampleAudioFile(wavURL)
-        _ = try await manager.process(samples: samples)
-        let text = try await manager.finish()
-        await manager.reset()
+        let chunkSampleCount = await manager.config.chunkSamples
+        let text = try await Self.transcribeSamples(
+            samples,
+            chunkSampleCount: chunkSampleCount,
+            process: { try await manager.process(samples: $0) },
+            finish: { try await manager.finish() },
+            reset: { await manager.reset() }
+        )
         progress("transcription complete in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - start))s")
         return HeadlessTranscription(
             text: text,
             durationSeconds: Double(samples.count) / Double(CLIWavWriter.sampleRate)
         )
+    }
+
+    static func transcribeSamples(
+        _ samples: [Float],
+        chunkSampleCount: Int = trailingSilenceSampleCount,
+        process: @Sendable ([Float]) async throws -> String,
+        finish: @Sendable () async throws -> String,
+        reset: @Sendable () async -> Void
+    ) async throws -> String {
+        guard !samples.isEmpty else { return "" }
+        _ = try await process(samples)
+        if chunkSampleCount > 0 {
+            // Nemotron's streaming encoder buffers trailing context; append one full chunk of
+            // silence so the final word is flushed before finish().
+            _ = try await process(Array(repeating: Float(0), count: chunkSampleCount))
+        }
+        do {
+            let text = try await finish()
+            await reset()
+            return text
+        } catch {
+            await reset()
+            throw error
+        }
     }
 
     private func loadedManager(progress: @escaping (String) -> Void) async throws -> StreamingNemotronMultilingualAsrManager {

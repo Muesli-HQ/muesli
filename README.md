@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="https://chatgpt.com/plugins/plugins_6abe2bb24af081919ea718e221cfdafa">Get the Muesli plugin for ChatGPT and Codex</a> · <a href="https://muesli.works/blog/muesli-chatgpt-codex-plugin/">Setup guide</a>
+  <a href="https://chatgpt.com/plugins/plugins_6abe2bb24af081919ea718e221cfdafa">Get the muesli plugin for ChatGPT and Codex</a> · <a href="https://muesli.works/blog/muesli-chatgpt-codex-plugin/">Setup guide</a>
 </p>
 
 ---
@@ -97,9 +97,23 @@ This installs an unsigned `MuesliDev.app` with a separate bundle ID and app data
 
 ## ChatGPT and Codex plugin
 
-[Install the official Muesli plugin](https://chatgpt.com/plugins/plugins_6abe2bb24af081919ea718e221cfdafa) to extract decisions and action items or turn a meeting into an implementation plan.
+[Install the official muesli plugin](https://chatgpt.com/plugins/plugins_6abe2bb24af081919ea718e221cfdafa) to extract decisions and action items or turn a meeting into an implementation plan.
 
-- **With local shell access on your Mac:** The agent can use Muesli's bundled CLI to find meetings and dictations, read transcripts, transcribe audio, and save revised notes when requested.
+Install from GitHub with **Codex CLI**:
+
+```sh
+codex plugin marketplace add Muesli-HQ/muesli --sparse .agents/plugins --sparse plugins/muesli
+codex plugin add muesli@muesli
+```
+
+Install the same skill with **Claude Code**:
+
+```sh
+claude plugin marketplace add Muesli-HQ/muesli --sparse .claude-plugin plugins/muesli
+claude plugin install muesli@muesli
+```
+
+- **With local shell access on your Mac:** The agent can use muesli's bundled CLI to find meetings and dictations, read transcripts, transcribe audio, and save revised notes when requested.
 - **Without local access:** Export a meeting as Markdown and attach it to your conversation. Installing the plugin alone does not expose your Mac's meeting database.
 
 Transcripts shared with ChatGPT or a hosted Codex model become part of that assistant's context and may be processed by its provider. Read the [plugin setup guide and example prompts](https://muesli.works/blog/muesli-chatgpt-codex-plugin/) for the full workflow.
@@ -124,17 +138,22 @@ See the [CLI quickstart](https://muesli.works/docs/), [coding agent guide](https
 
 ### Custom vocabulary and dictionary
 
-Use the app's **Dictionary** tab to add custom words and replacement phrases, or import and export entries as JSON. Imports merge by match word, update changed definitions, and append new entries. The same file can be used for CLI transcription:
+In **Vocabulary → Words**, add a preferred spelling or accept a suggested correction to save its mishearing as an alias. muesli skips a suggested alias when that spoken form is already a preferred word. In **Shortcuts**, add a spoken phrase and its expansion. Choose **+ Add alias**, enter one mishearing or alternate phrase, and click the checkmark. **Save** keeps the entry and its aliases. On a shortcut row, the left arrow (**Move to Words**) uses its expansion as the preferred spelling and its spoken phrase as an alias. Import and Export include both tabs. Imports merge words by preferred spelling and shortcuts by spoken trigger. The same file can be used for CLI transcription:
 
 ```bash
 muesli-cli transcribe interview.m4a --dictionary dictionary.json
 ```
 
-Each entry specifies a word, its replacement, and a matching threshold:
+After an upgrade, **Vocabulary → Words** offers a one-time review of older mappings that insert a phrase, email address, URL, or bare domain. Choose **Add to Shortcuts** for a deliberate expansion or **Add to Words** to keep the spoken form as a spelling alias.
+
+Vocabulary words correct close spellings. Each token must pass the saved similarity threshold for both Jaro–Winkler similarity and edit agreement (one minus the number of spelling edits divided by the combined length of both words). An adjacent transposition counts as one edit. Optional aliases match a listed mishearing exactly. Shortcuts expand their exact spoken phrase, ignoring capitalization and preserving surrounding punctuation. For older spelling pairs, the replacement becomes the preferred word and the original spelling becomes an exact alias. Choose **Add shortcut** for a deliberate expansion. Legacy empty replacements still remove the exact phrase.
+
+When the same phrase is saved in more than one place, its use as a shortcut’s primary spoken phrase takes priority, followed by a preferred word, then an alias. For example, with the preferred word `Mail` and the shortcut `my email → person@example.org`, adding `mail` as an alternate phrase still leaves “mail” as `Mail`. Say “my email” to expand the address.
 
 ```json
 [
-  { "word": "museli", "replacement": "muesli", "matching_threshold": 0.85 }
+  { "word": "TypeScript", "kind": "vocabulary", "aliases": ["type script"] },
+  { "word": "my email", "kind": "shortcut", "replacement": "person@example.org" }
 ]
 ```
 

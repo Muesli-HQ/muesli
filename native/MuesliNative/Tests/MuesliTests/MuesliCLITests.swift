@@ -552,6 +552,22 @@ struct MuesliCLITests {
         #expect(detailPayload.selectedTemplatePrompt == "## Weekly Overview")
     }
 
+    @Test("meeting discovery omits private content while detail includes the selected notes")
+    func meetingListPrivacy() throws {
+        let record = MeetingRecord(
+            id: 42, title: "Weekly Sync", startTime: "2026-03-22T10:00:00Z",
+            durationSeconds: 60, rawTranscript: "Private transcript", formattedNotes: "Private summary",
+            wordCount: 2, folderID: nil, manualNotes: "Private handwritten notes"
+        )
+        let list = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(MeetingListRow(record))) as? [String: Any])
+        let detail = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(MeetingDetailPayload(record))) as? [String: Any])
+        #expect(list["id"] as? Int == 42)
+        #expect(list["manualNotes"] == nil)
+        #expect(list["rawTranscript"] == nil)
+        #expect(list["formattedNotes"] == nil)
+        #expect(detail["manualNotes"] as? String == record.manualNotes)
+    }
+
     @Test("dictation CLI payloads do not expose local target app metadata")
     func dictationPayloadExcludesTargetAppMetadata() throws {
         let record = DictationRecord(
@@ -629,13 +645,15 @@ struct MuesliCLITests {
     func loadCustomWordsAcceptsPlainArray() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-dictionary-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         try Data("""
         [{"word": "museli", "replacement": "muesli", "matching_threshold": 0.85}]
         """.utf8).write(to: url)
 
         let words = try MuesliAudioTranscriptionPipeline.loadCustomWords(from: url)
         #expect(words.count == 1)
-        #expect(words[0].word == "museli")
+        #expect(words[0].word == "muesli")
+        #expect(words[0].aliases == ["museli"])
         #expect(words[0].targetWord == "muesli")
     }
 
@@ -643,6 +661,7 @@ struct MuesliCLITests {
     func loadCustomWordsAcceptsConfigShape() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-dictionary-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         try Data("""
         {"custom_words": [{"word": "kubernete", "replacement": "Kubernetes"}], "other_config_key": true}
         """.utf8).write(to: url)
@@ -714,7 +733,7 @@ struct MuesliCLITests {
 
         let pipeline = MuesliAudioTranscriptionPipeline(
             audioPreparer: FakeAudioPreparer(wavURL: fixture.wavURL, durationSeconds: 3),
-            transcriber: FakeTranscriber(text: "I love museli"),
+            transcriber: FakeTranscriber(text: "I love REDACTED museli"),
             summarizer: SuccessfulSummarizer(notes: "unused"),
             dataChangePoster: {}
         )
@@ -964,6 +983,56 @@ struct MuesliCLITests {
 
         #expect(try String(contentsOf: outputURL, encoding: .utf8) == "plain transcript\n")
     }
+
+    @Test("nemotron35 CLI helper flushes one chunk of trailing silence before finish")
+    func nemotron35CLIFlushesTrailingSilence() async throws {
+        let probe = NemotronCLIProbe()
+        let speech = Array(repeating: Float(0.25), count: 16_000)
+        let transcript = try await Nemotron35CLITranscriber.transcribeSamples(
+            speech,
+            chunkSampleCount: Nemotron35CLITranscriber.trailingSilenceSampleCount,
+            process: { samples in
+                await probe.recordProcess(samples)
+                return ""
+            },
+            finish: {
+                await probe.recordFinish()
+                return "final word"
+            },
+            reset: {
+                await probe.recordReset()
+            }
+        )
+
+        #expect(transcript == "final word")
+        let processedChunks = await probe.processedChunks
+        #expect(processedChunks.count == 2)
+        #expect(processedChunks[0] == speech)
+        #expect(processedChunks[1] == Array(repeating: Float(0), count: 35_840))
+        #expect(await probe.finishCalls == 1)
+        #expect(await probe.resetCalls == 1)
+
+        await probe.clear()
+        let empty = try await Nemotron35CLITranscriber.transcribeSamples(
+            [],
+            chunkSampleCount: Nemotron35CLITranscriber.trailingSilenceSampleCount,
+            process: { samples in
+                await probe.recordProcess(samples)
+                return ""
+            },
+            finish: {
+                await probe.recordFinish()
+                return "unexpected"
+            },
+            reset: {
+                await probe.recordReset()
+            }
+        )
+        #expect(empty.isEmpty)
+        #expect(await probe.processedChunks.isEmpty)
+        #expect(await probe.finishCalls == 0)
+        #expect(await probe.resetCalls == 0)
+    }
 }
 
 private struct TranscribeFixture {
@@ -1031,5 +1100,29 @@ private actor NativeReplayProbe {
     func record(_ url: URL) -> Int {
         urls.append(url)
         return urls.count
+    }
+}
+
+private actor NemotronCLIProbe {
+    private(set) var processedChunks: [[Float]] = []
+    private(set) var finishCalls = 0
+    private(set) var resetCalls = 0
+
+    func recordProcess(_ samples: [Float]) {
+        processedChunks.append(samples)
+    }
+
+    func recordFinish() {
+        finishCalls += 1
+    }
+
+    func recordReset() {
+        resetCalls += 1
+    }
+
+    func clear() {
+        processedChunks.removeAll()
+        finishCalls = 0
+        resetCalls = 0
     }
 }

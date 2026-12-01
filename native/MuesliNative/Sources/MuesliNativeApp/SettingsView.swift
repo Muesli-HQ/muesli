@@ -251,9 +251,9 @@ struct SettingsView: View {
         }
         if selected == .selectedModelBuffered {
             guard appState.selectedMeetingTranscriptionBackend.supportsBufferedLiveTranscription else {
-                return "Choose Parakeet or Whisper as the final model to enable this preview."
+                return "Choose a downloaded Parakeet, Whisper, or Bodhan meeting model to show live captions."
             }
-            return "Previews the selected Parakeet or Whisper model while recording. Completed segments remain authoritative."
+            return "Shows live captions using your meeting model. Wording may change in the saved transcript."
         }
         return "Adds a low-latency preview."
     }
@@ -1958,6 +1958,21 @@ struct SettingsView: View {
                     description: "Suggests words from your corrections. Briefly reads focused app text via Accessibility after dictation."
                 ) {
                     settingsControl("dictionary_suggestions")
+                }
+            }
+
+            settingsSection("Recordings") {
+                settingsCompactRow("Keep long dictation recordings",
+                    description: "Save audio on this Mac for playback and retranscription in history. Deleting a dictation removes its recording.") {
+                    settingsControl("retain_long_dictation_audio")
+                }
+                if appState.config.retainLongDictationAudio {
+                    settingsRow("Keep audio longer than") {
+                        integerInput(label: "Minimum recording duration", value: Binding(
+                            get: { appState.config.dictationAudioThresholdMinutes },
+                            set: { controller.setSettingFromUI("dictation_audio_threshold_minutes", value: String($0)) }
+                        ), range: 1...Int.max, unit: { $0 == 1 ? "minute" : "minutes" })
+                    }
                 }
             }
 

@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import AudioToolbox
 import Foundation
@@ -14,6 +15,57 @@ struct MeetingMicrophoneDeliveryTests {
         config.analyticsDisabled = true
         TelemetryDeck.initialize(config: config)
     }()
+
+    @Test("An open menu's Stop cannot start a meeting or stop a replacement session")
+    @MainActor
+    func staleStatusMenuStop() async throws {
+        _ = NSApplication.shared
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let controller = MuesliController(runtime: runtime, dictationStore: store,
+                                         configStore: makeTestConfigStore(supportDirectory: directory))
+        func startSession() async throws -> MeetingSession {
+            let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+            let session = MeetingSession(title: "Synthetic meeting", calendarEventID: nil, backend: .parakeetEnglish,
+                runtime: runtime, config: controller.config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+                transcriptionCoordinator: controller.transcriptionCoordinator,
+                meetingMicRecorder: RouteAwareMeetingMicRecorder(systemDefaultRecorder: mic),
+                systemAudioCapture: ContractSystemAudio(), aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor()))
+            try await session.testingStartCapture()
+            controller.testingInstallMeetingCapture(session)
+            return session
+        }
+        let original = try await startSession()
+        defer { original.discard() }
+        let menu = NSMenu()
+        let status = StatusBarController(controller: controller, runtime: runtime, menu: menu)
+        status.menuNeedsUpdate(menu)
+        status.menuWillOpen(menu)
+        defer { status.menuDidClose(menu) }
+        let stop = try #require(menu.item(withTitle: "Stop Meeting Recording"))
+        let action = try #require(stop.action)
+        try #require(action == #selector(MuesliController.stopMeetingRecordingFromMenuBar(_:)))
+        #expect(stop.representedObject as? UUID == original.screenRecordingSessionID)
+
+        original.discard()
+        await original.testingWaitForDiscard()
+        controller.testingInstallMeetingCapture(nil)
+        status.refresh()
+        #expect(NSApp.sendAction(action, to: stop.target, from: stop))
+        #expect(!controller.isMeetingRecording())
+        #expect(!controller.appState.isMeetingStarting)
+
+        // Even resuming the same database meeting creates a new recording session.
+        let replacement = try await startSession()
+        #expect(NSApp.sendAction(action, to: stop.target, from: stop))
+        #expect(replacement.isRecording)
+        replacement.discard()
+        await replacement.testingWaitForDiscard()
+    }
 
     @Test("ordinary dictation output and capture boundaries preserve meeting PCM",
           arguments: [false, true], ["hold", "toggle", "cancel", "failure", "paused", "meeting-stop", "tap", "shortcut", "delayed-stop", "delayed-cancel", "finish-release", "finish-cancel", "nemotron-hold", "nemotron-preparing-cancel", "nemotron-preparing-finish", "nemotron-preparing-restart", "warmup-failure", "meeting-discard", "pending-release", "pending-shortcut", "ready", "optional-failure", "preparation-failure", "stale-ready", "activity-ready"])
@@ -585,6 +637,34 @@ struct MeetingMicrophoneDeliveryTests {
         delivery.receive(.init(samples: [99], startFrame: 104, admitted: true), from: next)
         delivery.drain()
         #expect(output == [1, 2, 3, 4, 5, 6, 9])
+    }
+
+    @Test("Live mic rotation preserves LocalVQE lookahead across chunk files")
+    func liveRotationPreservesLookahead() async throws {
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        let system = ContractSystemAudio()
+        let processor = ContractAecProcessor(name: "localvqe")
+        let session = MeetingSession(title: "Rotation", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(), templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: system, aec: MeetingNeuralAec(preloadedProcessor: processor))
+        var chunks: [Int] = []
+        session.testingConsumeChunk = { _, _, timing in chunks.append(Int(timing.sampleCount)) }
+        try await session.testingStartCapture()
+        defer { session.discard() }
+        let count = 2_048 + processor.frameSize
+        let input = (1...count).map(Int16.init)
+        mic.onRawPCMSamples?(.init(samples: input, startFrame: 100, admitted: true))
+        system.onPCMSamples?(Array(repeating: 100, count: count))
+        session.testingRotateMicChunk()
+        #expect(chunks == [processor.frameSize])
+        system.onPCMSamples?(Array(repeating: 200, count: 2_048))
+        session.testingRotateMicChunk()
+        #expect(chunks == [processor.frameSize, 2_048])
+        #expect(processor.input == input.map { Float($0) / 32767 })
+        #expect(processor.references == Array(repeating: Float(100) / 32767, count: processor.frameSize)
+                + Array(repeating: Float(200) / 32767, count: 2_048))
     }
 
     @Test("session pause drains admitted PCM before chunk rotation and AEC reset",
@@ -1401,14 +1481,17 @@ private final class ContractSystemAudio: SystemAudioCapturing {
 }
 
 private final class ContractAecProcessor: MeetingAecProcessor {
-    let name = "test", frameSize = 4, sampleRate = 16_000
+    let name: String
+    let frameSize = 4, sampleRate = 16_000
     var events: [String] = [] // Session pipeline queue only.
     var input: [Float] = []
     private let output: Float?
-    init(output: Float? = nil) { self.output = output }
+    var references: [Float] = []
+    init(output: Float? = nil, name: String = "test") { self.output = output; self.name = name }
     func reset() { events.append("reset") }
     func processFrame(mic: [Float], reference: [Float]) throws -> [Float] {
         events.append("process")
+        references += reference
         input += mic
         return output.map { Array(repeating: $0, count: mic.count) } ?? mic
     }
