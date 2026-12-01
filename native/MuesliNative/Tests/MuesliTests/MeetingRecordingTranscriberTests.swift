@@ -1,11 +1,73 @@
 import AVFoundation
 import Foundation
 import FluidAudio
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
 @Suite("Bounded meeting recording transcription")
 struct MeetingRecordingTranscriberTests {
+    @Test("Long Canary translation uses the installed model and a speech fixture",
+          .enabled(if: ProcessInfo.processInfo.environment["MUESLI_CANARY_TRANSLATION_WAV"] != nil))
+    func canaryTranslationFixture() async throws {
+        guard #available(macOS 15, *) else { return }
+        let env = ProcessInfo.processInfo.environment
+        let clip = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_TRANSLATION_WAV"]))
+        let audio = try AVAudioFile(forReading: clip)
+        try #require(Double(audio.length) / audio.fileFormat.sampleRate > 15)
+        let directory = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_MODEL_DIR"]))
+        // Optionally exercise a fresh install without touching the user's shared models.
+        let plan = env["MUESLI_CANARY_TEST_MODELS_ROOT"].map {
+            FluidCatalogModel.sileroPlan(modelsRoot: URL(fileURLWithPath: $0))
+        } ?? FluidCatalogModel.sileroPlan()
+        _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan)
+        try #require(plan.isAvailableLocally())
+        let model = try await FluidCatalogRuntime(.canary, directory: directory, sileroPlan: plan)
+        for pair in ["en-en", "en-fr"] {
+            let result = try await ManagedASRModelDownloader.$localOnly.withValue(true) {
+                try await model.decode(clip, pair)
+            }
+            #expect(!result.text.isEmpty)
+        }
+    }
+
+    @Test("Filler cleanup keeps source word timing through punctuation and overlap trimming")
+    func cleanedWordIdentity() throws {
+        func clean(_ tokens: [String]) -> SpeechTranscriptionResult {
+            let words = tokens.enumerated().map { index, token in
+                SpeechSegment(start: Double(index), end: Double(index) + 0.04, text: token, isCompleteWord: true)
+            }
+            return FillerWordFilter.cleanMeetingWords(.init(text: TranscriptionEngineArtifactsFilter.apply(tokens.joined(separator: " ")), segments: words))
+        }
+        let repeated = clean(["before", "kind", "kind", "of,", "yes"])
+        #expect(repeated.text == "Before kind, yes")
+        let rest = MeetingRecordingTranscriber.removingOverlap(previous: "before", next: repeated.text)
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: rest, in: repeated.segments, offset: 60))
+        #expect(timed.map(\.text) == ["kind,", "yes"])
+        #expect(timed.map(\.start) == [61, 64])
+        let separateComma = clean(["before", "kind", "of", ",", "yes"])
+        #expect(separateComma.text == "Before, yes")
+        #expect(separateComma.segments.map(\.start) == [0, 4])
+        let leading = clean(["kind", "of,", "yes"])
+        #expect(leading.text == "Yes")
+        #expect(leading.segments.map(\.start) == [2])
+    }
+
+    @Test("Retained words preserve absolute turn times after overlap and filler removal")
+    func preserveWordTimes() throws {
+        let words = ["hello", "hello", "um", "again"].enumerated().map {
+            SpeechSegment(start: Double($0.offset), end: Double($0.offset + 1), text: $0.element)
+        }
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: "Hello again", in: words, offset: 59.6))
+        #expect(timed.map(\.text) == ["Hello", "again"])
+        #expect(timed.map(\.start) == [60.6, 62.6])
+        let adjacent = [SpeechSegment(start: 0, end: 0.2, text: "in", isCompleteWord: true),
+                        SpeechSegment(start: 0.19, end: 0.4, text: "New")]
+        let transcript = TranscriptFormatter.merge(micSegments: [], systemSegments: adjacent, meetingStart: .now)
+        #expect(transcript.hasSuffix("in New"))
+        #expect(MeetingRecordingTranscriber.timedWords(for: "missing", in: words, offset: 0) == nil)
+    }
+
     @Test("direct diarization PCM preserves mono samples and converts stereo bounded windows",
           arguments: [16_000.0, 44_100.0, 48_000.0])
     func directPCM(rate: Double) throws {

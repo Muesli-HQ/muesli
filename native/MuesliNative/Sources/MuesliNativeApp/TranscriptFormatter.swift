@@ -103,11 +103,14 @@ enum TranscriptFormatter {
         var currentEnd = segments[0].segment.end
         var currentText = segments[0].segment.text
 
+        var previousIsCompleteWord = segments[0].segment.isCompleteWord
         for seg in segments.dropFirst() {
             let gap = max(0, seg.segment.start - currentEnd)
             if seg.speaker == currentSpeaker && gap <= consolidationGapThreshold {
                 // Same speaker, temporally close — accumulate text
-                currentText = appendText(currentText, seg.segment.text, gap: gap)
+                currentText = previousIsCompleteWord || seg.segment.isCompleteWord
+                    ? joinText(currentText, seg.segment.text)
+                    : appendText(currentText, seg.segment.text, gap: gap)
                 currentEnd = max(currentEnd, seg.segment.end)
             } else {
                 // Different speaker or too far apart — emit and start new segment
@@ -120,6 +123,7 @@ enum TranscriptFormatter {
                 currentEnd = seg.segment.end
                 currentText = seg.segment.text
             }
+            previousIsCompleteWord = seg.segment.isCompleteWord
         }
         // Emit last segment
         result.append(TaggedSegment(
@@ -139,7 +143,12 @@ enum TranscriptFormatter {
         // File ASR may only provide window-level timestamps. Do not invent word
         // alignment or assign a mixed-speaker window entirely to its loudest voice.
         let speakers = Set(diarizationSegments.filter {
-            min(Double($0.endTimeSeconds), segment.end) > max(Double($0.startTimeSeconds), segment.start)
+            if segment.isCompleteWord {
+                // Lite timestamps locate the onset. Use a half-open speaker turn at that instant.
+                let onset = Float(segment.start)
+                return $0.startTimeSeconds <= onset && onset < $0.endTimeSeconds
+            }
+            return min(Double($0.endTimeSeconds), segment.end) > max(Double($0.startTimeSeconds), segment.start)
         }.map(\.speakerId))
         if speakers.count > 1 { return "Multiple speakers" }
         guard let id = speakers.first else { return "Unknown speaker" }

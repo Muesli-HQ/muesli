@@ -635,6 +635,27 @@ struct TranscriptFormatterTests {
         #expect(!result.contains("Local speaker"))
     }
 
+    @Test("Recorded word onsets distinguish turn boundaries from simultaneous speech")
+    func recordedWordOnsets() throws {
+        let words = [
+            SpeechSegment(start: 0, end: 0.04, text: "um"),
+            SpeechSegment(start: 0.98, end: 1.02, text: "yes"),
+            SpeechSegment(start: 1, end: 1.04, text: "okay"),
+            SpeechSegment(start: 2.1, end: 2.14, text: "wait"),
+        ]
+        let retained = try #require(MeetingRecordingTranscriber.timedWords(for: "Yes okay wait", in: words, offset: 0))
+        let transcript = TranscriptFormatter.merge(
+            micSegments: [], systemSegments: retained,
+            diarizationSegments: [
+                makeDiarSeg(speakerId: "a", start: 0, end: 1),
+                makeDiarSeg(speakerId: "b", start: 1, end: 3),
+                makeDiarSeg(speakerId: "a", start: 2, end: 2.5),
+            ], meetingStart: .now, conservativeSpeakerAttribution: true)
+        #expect(transcript.contains("Speaker 1: Yes"))
+        #expect(transcript.contains("Speaker 2: okay"))
+        #expect(transcript.contains("Multiple speakers: wait"))
+    }
+
     // MARK: - Helpers
 
     /// Adds far-away speech so every speaker passes the significance filter

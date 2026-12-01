@@ -632,8 +632,8 @@ struct SettingsView: View {
     }
 
     private func backendOptions(including selection: BackendOption) -> [BackendOption] {
-        var options = downloadedBackendOptions
-        if !options.contains(where: { $0 == selection }) {
+        var options = downloadedBackendOptions.filter(\.supportsDictation)
+        if selection.supportsDictation, !options.contains(where: { $0 == selection }) {
             options.insert(selection, at: 0)
         }
         return options

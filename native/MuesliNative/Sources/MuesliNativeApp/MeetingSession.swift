@@ -936,7 +936,7 @@ final class MeetingSession {
         var diarizationSegments: [TimedSpeakerSegment]?
         if let systemAudioURL {
             // Run speaker diarization on system audio (batch post-processing)
-            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL) {
+            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL, backend: currentBackend()) {
                 diarizationSegments = diarizationResult
             }
         }
@@ -948,7 +948,7 @@ final class MeetingSession {
             // on failure the mic channel keeps its single "You" label.
             onProgress?(.diarizingSpeakers)
             do {
-                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL)
+                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL, backend: currentBackend())
                 let speakerCount = Set(segments.map(\.speakerId)).count
                 fputs("[meeting] mic diarization complete: \(segments.count) segments, \(speakerCount) speakers\n", stderr)
                 micDiarizationSegments = segments

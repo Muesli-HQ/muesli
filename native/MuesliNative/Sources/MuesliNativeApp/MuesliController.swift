@@ -3785,7 +3785,7 @@ public final class MuesliController: NSObject {
         _ option: BackendOption,
         makePrimaryDictationModel: Bool
     ) {
-        guard option.isCompatible(currentOSVersion: modelOSVersion),
+        guard option.supportsDictation, option.isCompatible(currentOSVersion: modelOSVersion),
               ensureNoMeetingRetranscription() else { return }
         if option == .medASR, !medASRTerms.isAccepted {
             let previous = appState.selectedBackend
@@ -7265,9 +7265,9 @@ public final class MuesliController: NSObject {
                 self.appState.meetingRetranscriptions[meeting.id]?.message = "Loading speaker identification…"
                 let coordinator = self.transcriptionCoordinator
                 let diarization = try await RecordedTranscriptDiarization.apply(to: transcription) { [weak self] in
-                    await coordinator.preloadDiarizer(trigger: .retranscription)
+                    if backend != FluidCatalogModel.lite.option { await coordinator.preloadDiarizer(trigger: .retranscription) }
                     return try await coordinator.diarizeRecordedAudio(
-                        at: recordingURL,
+                        at: recordingURL, backend: backend,
                         progress: { [weak self] fraction in
                             await MainActor.run {
                                 self?.appState.meetingRetranscriptions[meeting.id]?.fraction = fraction
@@ -11823,6 +11823,7 @@ public final class MuesliController: NSObject {
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: dictationBackend,
+                            canaryPair: self.config.canaryPair,
                             cohereLanguage: configSnapshot.resolvedCohereLanguage,
                             bodhanLanguage: configSnapshot.resolvedBodhanLanguage,
                             bodhanOutputMode: configSnapshot.resolvedBodhanOutputMode,
@@ -12373,6 +12374,7 @@ public final class MuesliController: NSObject {
                 let result = try await self.transcriptionCoordinator.transcribeDictation(
                     at: wavURL,
                     backend: self.selectedBackend,
+                    canaryPair: self.config.canaryPair,
                     cohereLanguage: self.config.resolvedCohereLanguage,
                     bodhanLanguage: self.config.resolvedBodhanLanguage,
                     bodhanOutputMode: self.config.resolvedBodhanOutputMode,
@@ -12844,7 +12846,8 @@ public final class MuesliController: NSObject {
         let directQuill = forQuill && quillUsesDirectAudio
         let dictation: Gemma4LiteRTModel? = !directQuill && !selectedDictationProvider.isHosted && selectedBackend.backend == "gemma4-litert"
             ? Gemma4LiteRTModel.resolved(selectedBackend.model) : nil
-        let cleanup: Gemma4LiteRTModel? = !forQuill && !selectedDictationProvider.isHosted && config.enablePostProcessor && selectedPostProcessorBackend.isCompatible(with: selectedBackend) && config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
+        let externalCleanup = config.enablePostProcessor && selectedBackend != FluidCatalogModel.speechPro.option
+        let cleanup: Gemma4LiteRTModel? = !forQuill && !selectedDictationProvider.isHosted && externalCleanup && selectedPostProcessorBackend.isCompatible(with: selectedBackend) && config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.postProcessorGemmaModel) : nil
         let quill: Gemma4LiteRTModel? = config.enableQuilMode && config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.quilModel) : nil
@@ -12852,7 +12855,7 @@ public final class MuesliController: NSObject {
         let localASRKey = forQuill && !selectedDictationProvider.isHosted && !directQuill && selectedBackend.backend != "gemma4-litert"
             ? "quill-asr:\(selectedBackend.backend):\(selectedBackend.model):\(config.resolvedAppleSpeechLanguage)" : nil
         let localCleanup = LocalCleanupPreparationPolicy.option(
-            enabled: config.enablePostProcessor && selectedPostProcessorBackend == .local,
+            enabled: externalCleanup && selectedPostProcessorBackend == .local,
             forQuill: forQuill, isHosted: selectedDictationProvider.isHosted,
             backend: selectedBackend, available: cachedCleanupOption())
         let cleanupKey = localCleanup.flatMap { option in
@@ -14890,6 +14893,7 @@ public final class MuesliController: NSObject {
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: fallbackBackend,
+                            canaryPair: self.config.canaryPair,
                             cohereLanguage: transcriptionLanguage,
                             bodhanLanguage: bodhanTranscriptionLanguage,
                             bodhanOutputMode: bodhanTranscriptionOutputMode,
@@ -14932,6 +14936,7 @@ public final class MuesliController: NSObject {
                             try await self.transcriptionCoordinator.transcribeDictation(
                                 at: wavURL,
                                 backend: transcriptionBackend,
+                                canaryPair: self.config.canaryPair,
                                 cohereLanguage: transcriptionLanguage,
                                 bodhanLanguage: bodhanTranscriptionLanguage,
                                 bodhanOutputMode: bodhanTranscriptionOutputMode,
@@ -15370,7 +15375,7 @@ public final class MuesliController: NSObject {
               !isMeetingRecording(), !isStartingMeetingRecording,
               appState.modelFileMutationCount == 0, ensureNoMeetingRetranscription(),
               canBeginDictationInteraction else { return }
-        guard downloadedBackendOptions().contains(backend) else {
+        guard backend.supportsDictation, downloadedBackendOptions().contains(backend) else {
             presentErrorAlert(title: "Choose a local transcription model",
                               message: "Download and select a local model in Models, then retry this recording.")
             return
@@ -15406,6 +15411,7 @@ public final class MuesliController: NSObject {
                     await self.configureTranscriptCleanupForRuntime(option: ppOption)
                     let result = try await self.transcriptionCoordinator.transcribeDictation(
                         at: audio, backend: backend,
+                        canaryPair: self.config.canaryPair,
                         cohereLanguage: settings.resolvedCohereLanguage,
                         bodhanLanguage: settings.resolvedBodhanLanguage,
                         bodhanOutputMode: settings.resolvedBodhanOutputMode,

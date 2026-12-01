@@ -233,7 +233,11 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
+    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
+
     static let experimental: [BackendOption] = [
+        FluidCatalogModel.canary.option,
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
     ]
 
@@ -249,6 +253,8 @@ struct BackendOption: Equatable {
         let all = systemManaged
             + parakeetFamily
             + whisperFamily
+            + nemotronFamily
+            + standaloneFluidModels
             + [.phonon25, .medASR, .cohereTranscribe]
             + streaming
             + bodhanFamily
@@ -332,6 +338,7 @@ struct BackendOption: Equatable {
     }
 
     static func resolve(backend: String, model: String) -> BackendOption? {
+        if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
         // Compatibility for saved selections from the retired Indic backend.
@@ -350,8 +357,10 @@ struct BackendOption: Equatable {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self)
     }
 
+    var supportsDictation: Bool { self != FluidCatalogModel.lite.option }
+
     var supportsHostedDictationFallback: Bool {
-        !isStreamingDictationBackend
+        supportsDictation && !isStreamingDictationBackend
     }
 
     static func resolveHostedDictationFallback(
@@ -365,7 +374,7 @@ struct BackendOption: Equatable {
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
-            || self == .nemotron35Multilingual
+            || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 
     var isSystemManaged: Bool {
@@ -379,7 +388,7 @@ struct BackendOption: Equatable {
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         }
         switch backend {
-        case "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
+        case "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         case "apple-speech":
             return OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
@@ -461,13 +470,13 @@ struct BackendOption: Equatable {
     ) -> Bool {
         let dictation = resolve(backend: config.sttBackend, model: config.sttModel)
         let meeting = resolve(backend: config.meetingTranscriptionBackend, model: config.meetingTranscriptionModel)
-        let unsupportedDictation = dictation?.isCompatible(currentOSVersion: currentOSVersion) == false
+        let unsupportedDictation = dictation?.supportsDictation == false || dictation?.isCompatible(currentOSVersion: currentOSVersion) == false
         let unsupportedMeeting = meeting?.isCompatible(currentOSVersion: currentOSVersion) == false
         guard unsupportedDictation || unsupportedMeeting else { return false }
         let available = compatibleOptions(downloadedOptions(), currentOSVersion: currentOSVersion)
         var changed = false
         if unsupportedDictation {
-            let replacement = available.first ?? .whisper
+            let replacement = available.first(where: \.supportsDictation) ?? .whisper
             config.sttBackend = replacement.backend
             config.sttModel = replacement.model
             changed = true
@@ -491,13 +500,14 @@ struct BackendOption: Equatable {
     static func feedbackCaptureBackend(preferred: BackendOption?, installed: [BackendOption]) -> BackendOption? {
         // Measured families first, then the remaining local catalog in catalog order.
         let ordered = parakeetFamily.filter { $0.backend == "fluidaudio" } + whisperFamily + [appleSpeechAnalyzer] + all
-        let candidates = ordered.filter { installed.contains($0) }
+        let candidates = ordered.filter { $0.supportsDictation && installed.contains($0) }
         return resolveDownloaded(backend: preferred?.backend ?? "", model: preferred?.model ?? "",
             fallback: nil, downloadedOptions: candidates)
     }
 
     var isDownloaded: Bool {
         let fm = FileManager.default
+        if let entry = FluidCatalogModel(rawValue: model) { return entry.plans.allSatisfy { $0.isAvailableLocally(fileManager: fm) } }
         switch backend {
         case "whisper":
             return WhisperKitTranscriber.isModelDownloaded(model)
@@ -2414,6 +2424,7 @@ struct AppConfig: Codable, Equatable {
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
     var whisperLanguage: String = WhisperKitLanguage.defaultLanguage.rawValue
     var qwen3AsrLanguage: String = Qwen3AsrLanguage.defaultLanguage.rawValue
+    var canaryPair: String = "en-en"
     var parakeetLanguage: String = ParakeetLanguage.defaultLanguage.rawValue
     var appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier
     var meetingTranscriptionBackend: String = BackendOption.whisper.backend
@@ -2644,6 +2655,7 @@ struct AppConfig: Codable, Equatable {
         case nemotron35Language = "nemotron35_language"
         case whisperLanguage = "whisper_language"
         case qwen3AsrLanguage = "qwen3_asr_language"
+        case canaryPair = "canary_language_pair"
         case parakeetLanguage = "parakeet_language"
         case appleSpeechLanguage = "apple_speech_language"
         case meetingTranscriptionBackend = "meeting_transcription_backend"
@@ -2861,6 +2873,9 @@ struct AppConfig: Codable, Equatable {
         computerUseTimeoutSeconds = (try? c.decode(Int.self, forKey: .computerUseTimeoutSeconds)) ?? defaults.computerUseTimeoutSeconds
         sttBackend = (try? c.decode(String.self, forKey: .sttBackend)) ?? defaults.sttBackend
         sttModel = (try? c.decode(String.self, forKey: .sttModel)) ?? defaults.sttModel
+        if sttBackend == "fluid-catalog", sttModel == "FluidInference/bark-3.0-coreml/bark-3.0" {
+            sttModel = FluidCatalogModel.barkClean.rawValue
+        }
         dictationProvider = DictationProvider.resolved(try? c.decode(String.self, forKey: .dictationProvider)).rawValue
         openaiDictationModel = (try? c.decode(String.self, forKey: .openaiDictationModel)) ?? defaults.openaiDictationModel
         openRouterDictationModel = (try? c.decode(String.self, forKey: .openRouterDictationModel))
@@ -2873,6 +2888,9 @@ struct AppConfig: Codable, Equatable {
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
         whisperLanguage = WhisperKitLanguage.resolvedCode(try? c.decode(String.self, forKey: .whisperLanguage))
         qwen3AsrLanguage = Qwen3AsrLanguage.resolvedCode(try? c.decode(String.self, forKey: .qwen3AsrLanguage))
+        if let pair = try? c.decode(String.self, forKey: .canaryPair), CanaryLanguagePair.parse(pair) != nil {
+            canaryPair = pair
+        }
         parakeetLanguage = ParakeetLanguage.resolvedCode(try? c.decode(String.self, forKey: .parakeetLanguage))
         appleSpeechLanguage = AppleSpeechLanguageOption.normalize(try? c.decode(String.self, forKey: .appleSpeechLanguage))
         meetingTranscriptionBackend = (try? c.decode(String.self, forKey: .meetingTranscriptionBackend)) ?? sttBackend

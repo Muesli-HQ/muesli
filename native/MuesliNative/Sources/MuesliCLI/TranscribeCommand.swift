@@ -22,6 +22,12 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case senseVoice = "sensevoice"
     case qwen3Asr = "qwen3-asr"
     case nemotron35 = "nemotron35"
+    case fluidSpeechPro = "fluid-speech-pro"
+    case nemotronUnified = "nemotron-unified"
+    case nemotronLite = "nemotron-3.5-transcribe-lite"
+    case barkClean = "bark-3.0-clean"
+    case canary = "canary-1b-v2"
+    case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
@@ -45,7 +51,8 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .parakeetV3, .phonon25: return .v3
         case .parakeetV2: return .v2
         case .parakeetRedux: return .redux
-        case .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
+             .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .whisperTiny, .whisperTinyEnglish,
              .whisperSmall, .whisperSmallEnglish, .whisperMediumEnglish,
@@ -63,7 +70,8 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .whisperSmallEnglish: return "small.en"
         case .whisperMediumEnglish: return "medium.en"
         case .whisperLargeTurbo: return "large-v3-v20240930_626MB"
-        case .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
+             .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25, .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35:
             return nil
         }
@@ -133,6 +141,10 @@ struct TranscribeCommand: AsyncParsableCommand {
     var format: TranscribeOutputFormat = .text
     @Option(name: .long, help: ArgumentHelp(TranscribeModel.modelHelp))
     var model: TranscribeModel = .parakeetUnified
+    @Option(name: .long, help: "Canary source and target language codes, for example cs-en. Defaults to en-en.")
+    var canaryPair: String?
+    @Flag(name: .long, help: "Add speaker labels with Nemotron 3.5 Transcribe Lite.")
+    var diarize = false
     @Flag(name: .long, help: "Generate meeting notes using the configured muesli summary backend when available.")
     var summarize = false
     @Flag(name: .long, help: "Save the transcript as an imported muesli meeting.")
@@ -145,6 +157,12 @@ struct TranscribeCommand: AsyncParsableCommand {
     var dictionary: String?
 
     mutating func validate() throws {
+        if let canaryPair, model != .canary || !NativeFileTranscriptionModel.supportsCanaryPair(canaryPair) {
+            throw ValidationError("--canary-pair requires the Canary model and a supported language pair such as cs-en.")
+        }
+        if diarize && model != .nemotronLite {
+            throw ValidationError("--diarize requires --model nemotron-3.5-transcribe-lite.")
+        }
         let url = URL(fileURLWithPath: file)
         guard MuesliAudioFilePreparer.isSupportedFileURL(url) else {
             throw ValidationError("Unsupported audio file extension. Supported extensions: mp3, mp4, m4a, wav.")
@@ -158,7 +176,8 @@ struct TranscribeCommand: AsyncParsableCommand {
             throw CLIError.notFound("Audio file does not exist: \(sourceURL.path)", fix: "Pass a local .mp3, .mp4, .m4a, or .wav file path.")
         }
 
-        let pipeline = MuesliAudioTranscriptionPipeline()
+        let native = NativeModelsCLITranscriber(canaryPair: canaryPair ?? "en-en", diarize: diarize)
+        let pipeline = MuesliAudioTranscriptionPipeline(transcriber: RoutingAudioTranscriber(native: native))
         let result = try await pipeline.run(
             request: MuesliAudioTranscriptionRequest(
                 sourceURL: sourceURL,
@@ -650,7 +669,8 @@ struct RoutingAudioTranscriber: AudioTranscribing {
     func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         let transcriber: AudioTranscribing
         switch model {
-        case .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
+             .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
             transcriber = native
         case .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25: transcriber = batch
         case .parakeetUnified: transcriber = parakeetUnified
@@ -670,8 +690,17 @@ struct RoutingAudioTranscriber: AudioTranscribing {
 /// Uses the app's shipping implementations rather than duplicating their model
 /// downloads, Apple asset reservations, CoreML/MLX policy or bounded file replay.
 struct NativeModelsCLITranscriber: AudioTranscribing {
-    var transcribeFile: (URL, NativeFileTranscriptionModel, @escaping (String) -> Void) async throws -> String = {
-        try await NativeFileTranscriber.transcribe(wavURL: $0, model: $1, progress: $2)
+    var transcribeFile: (URL, NativeFileTranscriptionModel, @escaping (String) -> Void) async throws -> String
+
+    init(canaryPair: String = "en-en", diarize: Bool = false) {
+        transcribeFile = {
+            try await NativeFileTranscriber.transcribe(wavURL: $0, model: $1, progress: $2,
+                                                       canaryPair: canaryPair, diarize: diarize)
+        }
+    }
+
+    init(transcribeFile: @escaping (URL, NativeFileTranscriptionModel, @escaping (String) -> Void) async throws -> String) {
+        self.transcribeFile = transcribeFile
     }
 
     func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {

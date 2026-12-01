@@ -1,3 +1,4 @@
+import FluidAudio
 import AppKit
 import MuesliCore
 
@@ -577,7 +578,8 @@ extension MuesliController {
             read: { $0.dictationProvider }) { value in
             if let provider = DictationProvider(rawValue: value) { self.selectDictationProvider(provider) }
         }
-        let backends = BackendOption.compatibleOptions()
+        let compatibleBackends = BackendOption.compatibleOptions()
+        let backends = compatibleBackends.filter(\.supportsDictation)
         func backendID(_ option: BackendOption) -> String { option.backend + ":" + option.model }
         add("dictation_model", "Dictation model", backends.map { .init(id: backendID($0), label: $0.label) },
             read: { ($0.dictationProvider == DictationProvider.local.rawValue ? "" : "fallback:") + $0.sttBackend + ":" + $0.sttModel }, unavailable: { value in
@@ -598,6 +600,24 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        var pairs = [Choice(id: "en-en", label: "English transcription")]
+        for language in CanaryLanguage.allCases where language != .english {
+            let code = language.rawValue
+            let name = Locale.current.localizedString(forLanguageCode: code) ?? code
+            pairs.append(.init(id: code + "-" + code, label: name + " transcription"))
+            pairs.append(.init(id: "en-" + code, label: "English → " + name))
+            pairs.append(.init(id: code + "-en", label: name + " → English"))
+        }
+        let canary = FluidCatalogModel.canary.option
+        add("canary_language_pair", "Canary transcription and translation", pairs, read: { $0.canaryPair },
+            activation: .init(label: canary.label, targets: [.init(id: "dictation_model", label: "Dictation")],
+                              compatibleChoices: { _ in [backendID(canary)] },
+                              unavailable: { _ in
+                                  self.selectedDictationProvider == .local && self.selectedBackend == canary
+                                      ? nil : "Activate Canary for dictation or save this language choice for later."
+                              })) { value in
+            self.updateConfig { $0.canaryPair = value }
+        }
         textMenu("parakeet_language", "Parakeet language", ParakeetLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.parakeetLanguage)
         textMenu("qwen_language", "Qwen language", Qwen3AsrLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.qwen3AsrLanguage)
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },
@@ -700,7 +720,7 @@ extension MuesliController {
             }) { value in
             if let option = backends.first(where: { backendID($0) == value }) { self.selectBackend(option) }
         }
-        let meetingModels = backends.filter(\.supportsMeetingTranscription)
+        let meetingModels = compatibleBackends.filter(\.supportsMeetingTranscription)
         add("meeting_model", "Final meeting transcript model", meetingModels.map { .init(id: backendID($0), label: $0.label) },
             read: { $0.meetingTranscriptionBackend + ":" + $0.meetingTranscriptionModel }, unavailable: { value in
                 if self.config.enableLiveStreamingPartials && self.config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript {

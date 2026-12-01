@@ -8,6 +8,46 @@ import MuesliCore
 
 @Suite("BackendOption")
 struct BackendOptionTests {
+    @Test("Dev C speech models have pinned downloads, languages and catalog artwork")
+    func fluidCatalogEntries() {
+        let entries = FluidCatalogModel.allCases
+        #expect(entries.filter { $0.rawValue.contains("/bark-3.0-coreml/") } == [.barkClean])
+        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 8)
+        #expect(!FluidCatalogModel.lite.option.supportsDictation)
+        #expect(!FluidCatalogModel.lite.option.supportsHostedDictationFallback)
+        #expect(FluidCatalogModel.unified.option.supportsDictation)
+        let speech = FluidCatalogModel.speechPro
+        #expect(BackendOption.standaloneFluidModels.first == speech.option)
+        #expect(!BackendOption.experimental.contains(speech.option))
+        #expect(BackendOption.all.filter { $0 == speech.option }.count == 1)
+        #expect(BackendOption.resolve(backend: speech.option.backend, model: speech.rawValue) == speech.option)
+        #expect(speech.option.supportsDictation)
+        #expect(FluidCatalogModel.downloadIDs(for: speech.option) == [speech.plan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: FluidCatalogModel.lite.option) ==
+            [FluidCatalogModel.lite.plan.modelID, FluidCatalogModel.speakerPlan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: .whisper) == [BackendOption.whisper.model])
+        let canary = FluidCatalogModel.canary
+        #expect(canary.plans.map(\.modelID) == [canary.plan.modelID, Repo.vad.rawValue])
+        #expect(canary.ownedPlans.map(\.modelID) == [canary.plan.modelID])
+        #expect(FluidCatalogModel.sileroPlan().cacheDirectory ==
+            ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent(Repo.vad.folderName))
+        #expect(speech.plans.count == 1)
+        #expect(Set(speech.plan.requiredArtifactAlternatives.flatMap { $0 }) ==
+            ["config.json", "model.8bit.safetensors", "clean-mode.safetensors", "LICENSE", "NOTICE"])
+        for entry in entries {
+            #expect(!entry.logo.isEmpty)
+            #expect(!entry.option.inputLanguages.isEmpty)
+            #expect(entry.plans.allSatisfy { $0.revision.count == 40 })
+            #expect(entry.option.supportsMeetingTranscription == (entry == .unified || entry == .lite))
+        }
+    }
+
+    @Test("Saved standard Bark dictation choices migrate to Clean")
+    func migrateBarkChoice() throws {
+        let data = Data(#"{"stt_backend":"fluid-catalog","stt_model":"FluidInference/bark-3.0-coreml/bark-3.0"}"#.utf8)
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.sttModel == FluidCatalogModel.barkClean.rawValue)
+    }
 
     @Test("Cached search returns model matches and language highlights together")
     func indexedLanguageMatches() {
@@ -155,7 +195,7 @@ struct BackendOptionTests {
 
     @Test("backend field is one of the known backends")
     func knownBackends() {
-        let known: Set<String> = ["fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
+        let known: Set<String> = ["fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
         for option in BackendOption.all {
             #expect(known.contains(option.backend), "Unknown backend: \(option.backend)")
         }
@@ -648,6 +688,11 @@ struct BackendOptionTests {
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
         #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
         #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
+        for option in FluidCatalogModel.allCases.map(\.option) {
+            #expect(BackendOption.all.filter { $0 == option }.count == 1)
+            #expect(BackendOption.experimental.contains(option) == (option == FluidCatalogModel.canary.option))
+            #expect(BackendOption.nemotronFamily.contains(option) == option.supportsMeetingTranscription)
+        }
         #expect(BackendOption.bodhanFamily.allSatisfy { $0.supportsMeetingTranscription })
     }
 
@@ -1249,6 +1294,21 @@ struct MeetingSummaryBackendTests {
 
 @Suite("AppConfig")
 struct AppConfigTests {
+    @Test func canaryLanguagePairDecodeAndRoundTrip() throws {
+        let decoder = JSONDecoder()
+        for (input, expected) in [("de-en", "de-en"), ("en-fr", "en-fr"), ("de-de", "de-de"),
+                                  ("invalid", "en-en"), ("de-fr", "en-en"), ("en--de", "en-en"),
+                                  ("en-xx-de", "en-en")] {
+            let json = try JSONEncoder().encode(["canary_language_pair": input])
+            let config = try decoder.decode(AppConfig.self, from: json)
+            #expect(config.canaryPair == expected)
+            #expect(try decoder.decode(AppConfig.self, from: JSONEncoder().encode(config)).canaryPair == expected)
+        }
+        for json in ["{}", #"{"canary_language_pair":2}"#] {
+            #expect(try decoder.decode(AppConfig.self, from: Data(json.utf8)).canaryPair == "en-en")
+        }
+    }
+
     @Test func displayCaptureScopeDefaultsToFocusedAndRoundTrips() throws {
         let old = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
         #expect(old.timeTurnerCaptureScope == "focused")

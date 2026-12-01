@@ -76,6 +76,19 @@ struct MuesliCLITests {
         }
     }
 
+    @Test("translation and diarization options require compatible file models")
+    func fluidModelOptions() throws {
+        let canary = try TranscribeCommand.parse(["test.wav", "--model", "canary-1b-v2", "--canary-pair", "cs-en"])
+        #expect(canary.canaryPair == "cs-en")
+        let lite = try TranscribeCommand.parse(["test.wav", "--model", "nemotron-3.5-transcribe-lite", "--diarize"])
+        #expect(lite.diarize)
+        for args in [["--model", "lfm3-audio-2b", "--canary-pair", "cs-en"],
+                     ["--model", "canary-1b-v2", "--canary-pair", "cs-fr"],
+                     ["--model", "nemotron-unified", "--diarize"]] {
+            #expect(throws: (any Error).self) { try TranscribeCommand.parse(["test.wav"] + args) }
+        }
+    }
+
     @Test("native CLI routing preserves model identity, audio URL, progress and raw text")
     func nativeModelRouting() async throws {
         let wavURL = URL(fileURLWithPath: "/tmp/native-model-routing.wav")

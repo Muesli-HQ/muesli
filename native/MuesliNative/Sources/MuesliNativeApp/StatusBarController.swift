@@ -240,7 +240,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let dictationModelItem = NSMenuItem(title: "Dictation Model", action: nil, keyEquivalent: "")
         let dictationModelMenu = NSMenu()
         dictationModelMenu.addItem(.sectionHeader(title: "Local"))
-        for option in BackendOption.downloaded {
+        for option in BackendOption.downloaded where option.supportsDictation {
             let isSelected = controller.selectedDictationProvider == .local
                 && controller.selectedBackend == option
             let prefix = isSelected ? "✓ " : ""
