@@ -22,7 +22,9 @@ final class PlusPreviewAccount: ObservableObject {
     @Published private(set) var email: String?
     @Published private(set) var token: String?
     @Published private(set) var termsVersion: String?
-    @Published private(set) var canShare = false
+    enum SharingAccess { case checking, signedOut, needsSubscription, ready, unavailable }
+    @Published private(set) var sharingAccess: SharingAccess = .checking
+    var canShare: Bool { sharingAccess == .ready }
     @Published private(set) var subscriptionTesting = false
     @Published private(set) var subscriptionBacked = false
     @Published private(set) var busy = false
@@ -50,6 +52,7 @@ final class PlusPreviewAccount: ObservableObject {
         operation = nil
         busy = false
         isSigningIn = false
+        if sharingAccess == .checking { sharingAccess = hasStoredSession ? .unavailable : .signedOut }
         message = ""
     }
 
@@ -57,7 +60,7 @@ final class PlusPreviewAccount: ObservableObject {
         email = nil
         token = nil
         termsVersion = nil
-        canShare = false
+        sharingAccess = .signedOut
         subscriptionTesting = false
         subscriptionBacked = false
     }
@@ -70,15 +73,20 @@ final class PlusPreviewAccount: ObservableObject {
         self.email = email
         self.token = token
         termsVersion = terms
-        canShare = info["eligible"] as? Bool ?? true // Compatibility with the existing test backend.
+
         subscriptionTesting = info["subscriptionTesting"] as? Bool ?? false
+        switch info["eligible"] as? Bool {
+        case true: sharingAccess = .ready
+        case false where subscriptionTesting: sharingAccess = .needsSubscription
+        default: sharingAccess = .unavailable
+        }
         subscriptionBacked = (info["subscription"] as? [String: Any])?["retentionPolicy"] as? String == "subscription"
     }
 
     /// Checkout carries identity and PKCE only. The sharing draft remains in its view.
     @discardableResult
     func subscribe() -> Task<Void, Never>? {
-        guard dependencies.enabled(), subscriptionTesting, let currentToken = token, !busy else { return nil }
+        guard dependencies.enabled(), sharingAccess == .needsSubscription, let currentToken = token, !busy else { return nil }
         busy = true
         isSigningIn = true
         message = ""
@@ -132,6 +140,7 @@ final class PlusPreviewAccount: ObservableObject {
             resetAccount()
             if !interactive { return nil }
         }
+        if saved != nil { sharingAccess = .checking }
         busy = true
         isSigningIn = interactive
         message = ""
@@ -192,6 +201,7 @@ final class PlusPreviewAccount: ObservableObject {
                 if let failure = error as? PlusPreviewClient.Failure, failure.status == 403 {
                     resetAccount()
                 }
+                sharingAccess = hasStoredSession ? .unavailable : .signedOut
                 message = error.localizedDescription
             }
         }

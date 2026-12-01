@@ -10,6 +10,7 @@ struct PlusPreviewAccountTests {
         let account = fixture.account()
         await account.refresh()?.value
         #expect(fixture.requests.isEmpty)
+        #expect(account.sharingAccess == .signedOut)
         #expect(account.email == nil)
     }
 
@@ -150,7 +151,7 @@ struct PlusPreviewAccountTests {
         }
         let account = fixture.account()
         await account.refresh()?.value
-        #expect(!account.canShare)
+        #expect(account.sharingAccess == .needsSubscription)
         await account.subscribe()?.value
         #expect(account.canShare)
         #expect(account.subscriptionBacked)
@@ -172,6 +173,34 @@ struct PlusPreviewAccountTests {
         #expect(!account.canShare)
         #expect(fixture.saved == "saved-token")
         #expect(!account.message.isEmpty)
+    }
+
+    @Test func existingAccessSkipsCheckoutAndFailedRecheckDoesNotOfferRepurchase() async {
+        let fixture = AccountFixture()
+        fixture.saved = "saved-token"
+        let account = fixture.account()
+        await account.refresh()?.value
+        #expect(account.sharingAccess == .ready)
+        #expect(account.subscribe() == nil)
+        fixture.handler = { _ in throw PlusPreviewClient.Failure(status: 503, message: "Offline") }
+        await account.refresh()?.value
+        #expect(account.sharingAccess == .unavailable)
+        #expect(account.subscribe() == nil)
+        fixture.handler = nil
+        await account.refresh()?.value
+        #expect(account.sharingAccess == .ready)
+        #expect(fixture.requests == ["account", "account", "account"])
+    }
+
+    @Test func unknownEligibilityDoesNotOfferCheckoutOrSharing() async {
+        let fixture = AccountFixture()
+        fixture.saved = "saved-token"
+        fixture.handler = { _ in ["email": "owner@example.com", "termsVersion": "test", "subscriptionTesting": true] }
+        let account = fixture.account()
+        await account.refresh()?.value
+        #expect(account.sharingAccess == .unavailable)
+        #expect(account.subscribe() == nil)
+        #expect(!account.canShare)
     }
 
     @Test func nonPreviewBuildCannotStartAccountOperations() async {
@@ -202,7 +231,7 @@ private final class AccountFixture {
     static func response(_ path: String) -> [String: Any] {
         switch path {
         case "auth/exchange": return ["token": "issued-token"]
-        case "account": return ["email": "owner@example.com", "termsVersion": "test-terms"]
+        case "account": return ["email": "owner@example.com", "termsVersion": "test-terms", "eligible": true]
         default: return [:]
         }
     }
