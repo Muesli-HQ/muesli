@@ -2578,6 +2578,7 @@ struct AppConfig: Codable, Equatable {
     var recapIncludeChat: Bool = false
     var recapIncludeVidshots: Bool = false
     var timeTurnerExcludedApps: String = ""
+    var timeTurnerExcludedDomains: [String] = []
     var enableScreenContext: Bool = false
     var enableDictationOCRContext: Bool = false
     var cotypistSuggestionLength: CotypistSuggestionLength = .sentence
@@ -2777,6 +2778,7 @@ struct AppConfig: Codable, Equatable {
         case recapIncludeChat = "recap_include_chat"
         case recapIncludeVidshots = "recap_include_vidshots"
         case timeTurnerExcludedApps = "time_turner_excluded_apps"
+        case timeTurnerExcludedDomains = "time_turner_excluded_domains"
         case enableScreenContext = "enable_screen_context"
         case enableDictationOCRContext = "enable_dictation_ocr_context"
         case cotypistSuggestionLength = "cotypist_suggestion_length"
@@ -3101,6 +3103,9 @@ struct AppConfig: Codable, Equatable {
         recapIncludeChat = (try? c.decode(Bool.self, forKey: .recapIncludeChat)) ?? false
         recapIncludeVidshots = (try? c.decode(Bool.self, forKey: .recapIncludeVidshots)) ?? false
         timeTurnerExcludedApps = (try? c.decode(String.self, forKey: .timeTurnerExcludedApps)) ?? ""
+        // Missing is the old configuration. Malformed exclusions must not silently disable privacy.
+        timeTurnerExcludedDomains = c.contains(.timeTurnerExcludedDomains)
+            ? ((try? c.decode([String].self, forKey: .timeTurnerExcludedDomains)) ?? [""]) : []
         enableScreenContext = (try? c.decode(Bool.self, forKey: .enableScreenContext)) ?? defaults.enableScreenContext
         enableDictationOCRContext = (try? c.decode(Bool.self, forKey: .enableDictationOCRContext)) ?? defaults.enableDictationOCRContext
         cotypistSuggestionLength = (try? c.decode(CotypistSuggestionLength.self, forKey: .cotypistSuggestionLength)) ?? defaults.cotypistSuggestionLength

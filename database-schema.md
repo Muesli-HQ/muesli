@@ -915,6 +915,28 @@ settings offers the same picker. Disconnected selections persist across restarts
 New monitors are not implicitly selected; an empty or disconnected selection never
 falls back to another monitor. Selection changes invalidate in-flight capture.
 Permission recovery preserves the existing capture scope and monitor selection.
+`time_turner_excluded_domains` is a local AppConfig string array, absent in older
+configurations (defaults to empty). Settings accepts HTTP(S) URLs or hostnames
+and saves canonical lower-case ASCII/IDNA hosts only, without paths, queries or
+credentials. A host excludes itself and its subdomains, with DNS label boundaries.
+Malformed stored rules fail closed rather than silently disabling exclusions;
+the settings list lets the user remove and replace them. These preferences and
+transient inspected URLs are not added to SQLite, CloudKit, telemetry, exports
+or CLI history. Existing history is not retroactively deleted.
+
+Website exclusions participate in capture-generation invalidation. When configured,
+the existing bounded AX inspection validates window documents and web-area URLs
+both before screenshots and again before OCR/encoding. Browser identity uses the
+app's HTTP(S) URL-scheme registration; embedded web areas are checked in other apps
+too. Each browser window needs its own verified document. Missing/opaque web URLs,
+unreadable roots, expired inspection budgets and excluded domains reject the app's
+candidate group for that cycle, including windows on secondary displays. Window
+titles, address-bar text, and ordinary hyperlink targets are not URL evidence.
+This remains best-effort accessibility-based protection, not a browser extension
+or pixel redaction: unsupported browser surfaces must be excluded as apps or
+capture paused. Excluded content is never passed to OCR or saved by that sample,
+so it cannot enter new recaps, search indexes or CLI retrieval through Time Turner.
+
 Before writing a new screenshot the store records its path in
 `pending_media_deletions`. The observation, OCR index and removal of that
 cleanup entry commit together after the final capture authorization check.

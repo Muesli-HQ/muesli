@@ -9,6 +9,34 @@ import Testing
 @Suite("Computer use settings")
 @MainActor
 struct ComputerUseSettingsTests {
+    @Test("Website exclusions persist before invalidating capture and survive failed edits")
+    func timeTurnerWebsiteExclusions() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.visualMemory.toggleAmbientPause() // Never capture the test host's screen.
+            controller.updateConfig { $0.timeTurnerEnabled = true }
+            defer { controller.updateConfig { $0.timeTurnerEnabled = false } }
+            let generation = controller.visualMemory.ambientGeneration
+            try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = ["private.test"] }
+            #expect(store.load().timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.appState.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.visualMemory.ambientGeneration != generation)
+            let protectedGeneration = controller.visualMemory.ambientGeneration
+            let file = store.configPath(), backup = store.configPath().appendingPathExtension("backup")
+            try FileManager.default.moveItem(at: file, to: backup)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+            defer {
+                try? FileManager.default.removeItem(at: file)
+                try? FileManager.default.moveItem(at: backup, to: file)
+            }
+            #expect(throws: MuesliSettings.Failure.self) {
+                try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = [] }
+            }
+            #expect(controller.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.appState.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.visualMemory.ambientGeneration == protectedGeneration)
+        }
+    }
+
     @Test("Monitor previews edit the setup draft from every capture mode")
     func timeTurnerSetupMonitorPreviews() {
         let connected = ["built-in": "Retina", "external": "HA240Y"]

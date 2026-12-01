@@ -10,6 +10,8 @@ struct TimeTurnerSettingsView: View {
     let appState: AppState
     @State private var presentationCatalog = SettingsPresentationCatalog()
     @State private var exclusionNames: [String: String] = [:]
+    @State private var domainDraft = ""
+    @State private var domainError: String?
     @State private var setup = false
     @State private var chooseDisplays = false
     @State private var screen = CGPreflightScreenCaptureAccess()
@@ -64,6 +66,35 @@ struct TimeTurnerSettingsView: View {
                         .padding(.vertical, MuesliTheme.spacing4)
                     }
                     SettingsNote("Sensitive apps and private windows are skipped where detected. Pause before opening private content.")
+                        .padding(.top, MuesliTheme.spacing8)
+                    subsection("Excluded websites")
+                    SettingsRow(label: "Website", description: "Includes its subdomains.") {
+                        HStack(spacing: MuesliTheme.spacing8) {
+                            TextField("example.com", text: $domainDraft)
+                                .font(MuesliTheme.body())
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit(addDomain)
+                            Button(action: addDomain) { Image(systemName: "plus") }
+                                .help("Exclude website")
+                                .accessibilityLabel("Exclude website")
+                                .disabled(domainDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    ForEach(Array(Set(appState.config.timeTurnerExcludedDomains)).sorted(), id: \.self) { domain in
+                        HStack(spacing: MuesliTheme.spacing8) {
+                            Image(systemName: "globe").foregroundStyle(MuesliTheme.textSecondary)
+                            Text(domain.isEmpty ? "Invalid exclusion — remove and add again" : domain)
+                                .font(MuesliTheme.body()).textSelection(.enabled)
+                            Spacer()
+                            Button("Remove") {
+                                _ = saveDomains(appState.config.timeTurnerExcludedDomains.filter { $0 != domain })
+                            }
+                            .accessibilityLabel("Remove \(domain) website exclusion")
+                        }
+                        .padding(.vertical, MuesliTheme.spacing4)
+                    }
+                    if let domainError { SettingsNote(domainError, tone: .warning) }
+                    SettingsNote("Applies to new screenshots and searchable text. Existing history is unchanged.")
                         .padding(.top, MuesliTheme.spacing8)
                     subsection("Storage & retention")
                     SettingsRow(label: "Keep screenshots for") {
@@ -151,6 +182,24 @@ struct TimeTurnerSettingsView: View {
         return url.deletingPathExtension().lastPathComponent
     }
     private func saveExclusions(_ bundles: [String]) { controller.updateConfig { $0.timeTurnerExcludedApps = bundles.joined(separator: ",") } }
+    private func addDomain() {
+        guard let domain = TimeTurnerWebsitePrivacy.domain(domainDraft) else {
+            domainError = "Enter a website domain or an http/https address. Wildcards are not needed."
+            return
+        }
+        guard saveDomains(Array(Set(appState.config.timeTurnerExcludedDomains + [domain])).sorted()) else { return }
+        domainDraft = ""
+    }
+    private func saveDomains(_ domains: [String]) -> Bool {
+        do {
+            try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = domains }
+        } catch {
+            domainError = "Website exclusions could not be saved. The previous exclusions are still active."
+            return false
+        }
+        domainError = nil
+        return true
+    }
     private func chooseExcludedApp() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]; panel.canChooseDirectories = false
