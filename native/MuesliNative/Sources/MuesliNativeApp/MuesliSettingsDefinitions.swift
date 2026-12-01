@@ -600,16 +600,14 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
-        if FluidCatalogModel.devOptions.contains(FluidCatalogModel.canary.option) {
-            var pairs = [Choice(id: "en-en", label: "English transcription")]
-            for language in CanaryLanguage.allCases where language != .english {
-                let code = language.rawValue
-                let name = Locale.current.localizedString(forLanguageCode: code) ?? code
-                pairs.append(.init(id: "en-" + code, label: "English → " + name))
-                pairs.append(.init(id: code + "-en", label: name + " → English"))
-            }
-            textMenu("canary_language_pair", "Canary translation", pairs, \.canaryPair)
+        var pairs = [Choice(id: "en-en", label: "English transcription")]
+        for language in CanaryLanguage.allCases where language != .english {
+            let code = language.rawValue
+            let name = Locale.current.localizedString(forLanguageCode: code) ?? code
+            pairs.append(.init(id: "en-" + code, label: "English → " + name))
+            pairs.append(.init(id: code + "-en", label: name + " → English"))
         }
+        textMenu("canary_language_pair", "Canary translation", pairs, \.canaryPair)
         textMenu("parakeet_language", "Parakeet language", ParakeetLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.parakeetLanguage)
         textMenu("qwen_language", "Qwen language", Qwen3AsrLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.qwen3AsrLanguage)
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },

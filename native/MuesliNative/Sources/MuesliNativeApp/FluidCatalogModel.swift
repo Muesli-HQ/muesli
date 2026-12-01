@@ -9,13 +9,6 @@ enum FluidCatalogModel: String, CaseIterable {
   case canary = "FluidInference/canary-1b-v2-coreml"
   case lfm = "FluidInference/lfm3-audio-2b-coreml"
 
-  static var devOptions: [BackendOption] {
-    #if DEBUG
-      if Bundle.main.bundleIdentifier == "com.muesli.dev.c" { return allCases.filter { $0 != .speechPro }.map(\.option) }
-    #endif
-    return []
-  }
-
   var option: BackendOption {
     switch self {
     case .speechPro:

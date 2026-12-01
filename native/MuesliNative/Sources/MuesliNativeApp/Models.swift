@@ -233,15 +233,11 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
-    static let nemotronFamily = FluidCatalogModel.devOptions.filter {
-        $0 == FluidCatalogModel.unified.option || $0 == FluidCatalogModel.lite.option
-    }
+    static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
+    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
 
-    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option] + FluidCatalogModel.devOptions.filter {
-        $0 == FluidCatalogModel.barkClean.option || $0 == FluidCatalogModel.lfm.option
-    }
-
-    static let experimental: [BackendOption] = FluidCatalogModel.devOptions.filter { $0 == FluidCatalogModel.canary.option } + [
+    static let experimental: [BackendOption] = [
+        FluidCatalogModel.canary.option,
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
     ]
 
@@ -342,7 +338,7 @@ struct BackendOption: Equatable {
     }
 
     static func resolve(backend: String, model: String) -> BackendOption? {
-        if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue, FluidCatalogModel.devOptions.contains(FluidCatalogModel.lfm.option) { return FluidCatalogModel.lfm.option }
+        if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
         // Compatibility for saved selections from the retired Indic backend.

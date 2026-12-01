@@ -679,7 +679,7 @@ struct BackendOptionTests {
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
         #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
         #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
-        for option in FluidCatalogModel.devOptions {
+        for option in FluidCatalogModel.allCases.map(\.option) {
             #expect(BackendOption.all.filter { $0 == option }.count == 1)
             #expect(BackendOption.experimental.contains(option) == (option == FluidCatalogModel.canary.option))
             #expect(BackendOption.nemotronFamily.contains(option) == option.supportsMeetingTranscription)
