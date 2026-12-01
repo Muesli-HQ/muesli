@@ -2888,7 +2888,9 @@ struct AppConfig: Codable, Equatable {
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
         whisperLanguage = WhisperKitLanguage.resolvedCode(try? c.decode(String.self, forKey: .whisperLanguage))
         qwen3AsrLanguage = Qwen3AsrLanguage.resolvedCode(try? c.decode(String.self, forKey: .qwen3AsrLanguage))
-        canaryPair = (try? c.decode(String.self, forKey: .canaryPair)) ?? "en-en"
+        if let pair = try? c.decode(String.self, forKey: .canaryPair), CanaryLanguagePair.parse(pair) != nil {
+            canaryPair = pair
+        }
         parakeetLanguage = ParakeetLanguage.resolvedCode(try? c.decode(String.self, forKey: .parakeetLanguage))
         appleSpeechLanguage = AppleSpeechLanguageOption.normalize(try? c.decode(String.self, forKey: .appleSpeechLanguage))
         meetingTranscriptionBackend = (try? c.decode(String.self, forKey: .meetingTranscriptionBackend)) ?? sttBackend

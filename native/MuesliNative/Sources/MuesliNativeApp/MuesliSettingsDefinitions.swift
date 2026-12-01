@@ -607,7 +607,16 @@ extension MuesliController {
             pairs.append(.init(id: "en-" + code, label: "English → " + name))
             pairs.append(.init(id: code + "-en", label: name + " → English"))
         }
-        textMenu("canary_language_pair", "Canary translation", pairs, \.canaryPair)
+        let canary = FluidCatalogModel.canary.option
+        add("canary_language_pair", "Canary translation", pairs, read: { $0.canaryPair },
+            activation: .init(label: canary.label, targets: [.init(id: "dictation_model", label: "Dictation")],
+                              compatibleChoices: { _ in [backendID(canary)] },
+                              unavailable: { _ in
+                                  self.selectedDictationProvider == .local && self.selectedBackend == canary
+                                      ? nil : "Activate Canary for dictation or save this translation choice for later."
+                              })) { value in
+            self.updateConfig { $0.canaryPair = value }
+        }
         textMenu("parakeet_language", "Parakeet language", ParakeetLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.parakeetLanguage)
         textMenu("qwen_language", "Qwen language", Qwen3AsrLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.qwen3AsrLanguage)
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },

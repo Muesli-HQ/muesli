@@ -2354,7 +2354,9 @@ struct ModelsView: View {
 
     private func cancelDownload(_ option: BackendOption) {
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            await ManagedASRModelDownloader.cancelAndWait(modelID: option.model)
+            for id in FluidCatalogModel.downloadIDs(for: option) {
+                await ManagedASRModelDownloader.cancelAndWait(modelID: id)
+            }
         } completion: {
             controller.refreshSettingsModelAvailability(force: true)
         }
@@ -2413,16 +2415,17 @@ struct ModelsView: View {
         Task {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
-            let deletionToken = await ManagedASRModelDownloader.beginDeletion(
-                modelID: option.model
-            )
+            var tokens: [ManagedASRModelDeletionToken] = []
+            for id in FluidCatalogModel.downloadIDs(for: option) {
+                tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
+            }
             do {
                 _ = await task?.value
                 let shouldDelete = await MainActor.run {
                     downloadGenerations[option.model] == deletionGeneration
                 }
                 guard shouldDelete else {
-                    await ManagedASRModelDownloader.endDeletion(deletionToken)
+                    for token in tokens { await ManagedASRModelDownloader.endDeletion(token) }
                     return
                 }
                 try await deleteModelFiles(option)
@@ -2439,7 +2442,7 @@ struct ModelsView: View {
                 fputs("[muesli-native] model delete failed for \(option.backend)/\(option.model): \(error)\n", stderr)
                 failure = "Couldn’t delete \(option.label): \(error.localizedDescription)"
             }
-            await ManagedASRModelDownloader.endDeletion(deletionToken)
+            for token in tokens { await ManagedASRModelDownloader.endDeletion(token) }
         }
     }
 

@@ -175,6 +175,13 @@ reads OpenRouter credentials without migrating or deleting legacy files; migrati
 requires the app or its bundled CLI. Rotated ChatGPT tokens remain only in memory
 if Keychain persistence fails, with a retry on their next use.
 
+### Canary dictation language pair
+
+Local `AppConfig` JSON stores the Canary source and target language codes in
+`canary_language_pair`, for example `de-en`. Matching codes select transcription.
+Translation requires English on one side. When the field is missing, malformed,
+or unsupported, decoding uses `en-en` and preserves the remaining settings.
+
 ### App formatting preferences outside SQLite
 
 `ConfigStore` saves dictation formatting preferences in the local `AppConfig`

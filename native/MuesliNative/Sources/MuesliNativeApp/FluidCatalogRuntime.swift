@@ -2,6 +2,17 @@ import FluidAudio
 import Foundation
 import MuesliCore
 
+enum CanaryLanguagePair {
+  static func parse(_ value: String) -> (source: CanaryLanguage, target: CanaryLanguage)? {
+    let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count == 2,
+          let source = CanaryLanguage(rawValue: String(parts[0])),
+          let target = CanaryLanguage(rawValue: String(parts[1])),
+          source == target || source == .english || target == .english else { return nil }
+    return (source, target)
+  }
+}
+
 final class FluidCatalogRuntime {
   let entry: FluidCatalogModel
   let decode: (URL, String) async throws -> SpeechTranscriptionResult
@@ -46,11 +57,10 @@ final class FluidCatalogRuntime {
         models: try NemotronTranscribeLiteModels.load(from: directory))
       decode = { url, _ in
         let result = try await manager.transcribe(audioURL: url)
-        let words = result.words.enumerated().map { index, word in
-          SpeechSegment(
-            start: word.start,
-            end: index + 1 < result.words.count
-              ? result.words[index + 1].start : result.durationSeconds, text: word.text, isCompleteWord: true)
+        // CTC identifies the first 40 ms frame, with no acoustic word-end timestamp.
+        let words = result.words.map { word in
+          SpeechSegment(start: word.start, end: min(word.start + 0.04, result.durationSeconds),
+                        text: word.text, isCompleteWord: true)
         }
         return .init(text: result.text, segments: words, words: words)
       }
@@ -67,11 +77,8 @@ final class FluidCatalogRuntime {
     case .canary:
       let models = try CanaryModels.load(from: directory)
       decode = { url, pair in
-        let languages = pair.split(separator: "-").compactMap {
-          CanaryLanguage(rawValue: String($0))
-        }
-        guard languages.count == 2 else { throw CocoaError(.validationMissingMandatoryProperty) }
-        let manager = try CanaryManager(models: models, source: languages[0], target: languages[1])
+        guard let languages = CanaryLanguagePair.parse(pair) else { throw CocoaError(.validationMissingMandatoryProperty) }
+        let manager = try CanaryManager(models: models, source: languages.source, target: languages.target)
         return .init(text: try await manager.transcribe(audioURL: url), segments: [])
       }
     case .lfm:

@@ -267,9 +267,10 @@ actor MeetingRecordingTranscriber {
         var remaining = segments[...]
         var matched: [SpeechSegment] = []
         for token in text.split(whereSeparator: \.isWhitespace).reversed() {
-            guard let index = remaining.lastIndex(where: { $0.text == String(token) }) else { return nil }
+            let display = String(token)
+            guard let index = remaining.lastIndex(where: { $0.text.caseInsensitiveCompare(display) == .orderedSame }) else { return nil }
             let segment = remaining[index]
-            matched.append(SpeechSegment(start: offset + segment.start, end: offset + segment.end, text: segment.text, isCompleteWord: true))
+            matched.append(SpeechSegment(start: offset + segment.start, end: offset + segment.end, text: display, isCompleteWord: true))
             remaining = remaining[..<index]
         }
         return matched.reversed()

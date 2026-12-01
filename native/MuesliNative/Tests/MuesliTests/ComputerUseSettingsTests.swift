@@ -896,6 +896,34 @@ struct ComputerUseSettingsTests {
         #expect(h.applies == 1)
     }
 
+    @Test("Canary translation activation follows the effective dictation provider and model")
+    func canaryTranslationActivation() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let canary = FluidCatalogModel.canary.option
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: makeTestConfigStore(supportDirectory: directory),
+            downloadedBackendOptions: { [.whisper, canary] })
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "canary_language_pair" })
+        let activation = try #require(setting.activation)
+        #expect(activation.targets.map(\.id) == ["dictation_model"])
+        #expect(activation.compatibleChoices("en-fr") == [canary.backend + ":" + canary.model])
+        #expect(setting.availability("en-fr") != nil)
+        #expect(setting.availability("en-fr", source: .manualUI) == nil)
+        controller.updateConfig {
+            $0.sttBackend = canary.backend
+            $0.sttModel = canary.model
+            $0.dictationProvider = DictationProvider.local.rawValue
+        }
+        #expect(setting.availability("en-fr") == nil)
+        controller.updateConfig { $0.dictationProvider = DictationProvider.openAI.rawValue }
+        #expect(setting.availability("en-fr") != nil)
+    }
+
     @Test("Bodhan voice choices must work on all selected Bodhan models", arguments: BodhanModel.allCases)
     func bodhanEffectiveChoices(model: BodhanModel) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -22,6 +22,10 @@ struct BackendOptionTests {
         #expect(BackendOption.all.filter { $0 == speech.option }.count == 1)
         #expect(BackendOption.resolve(backend: speech.option.backend, model: speech.rawValue) == speech.option)
         #expect(speech.option.supportsDictation)
+        #expect(FluidCatalogModel.downloadIDs(for: speech.option) == [speech.plan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: FluidCatalogModel.lite.option) ==
+            [FluidCatalogModel.lite.plan.modelID, FluidCatalogModel.speakerPlan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: .whisper) == [BackendOption.whisper.model])
         #expect(speech.plans.count == 1)
         #expect(Set(speech.plan.requiredArtifactAlternatives.flatMap { $0 }) ==
             ["config.json", "model.8bit.safetensors", "clean-mode.safetensors", "LICENSE", "NOTICE"])
@@ -1285,6 +1289,21 @@ struct MeetingSummaryBackendTests {
 
 @Suite("AppConfig")
 struct AppConfigTests {
+    @Test func canaryLanguagePairDecodeAndRoundTrip() throws {
+        let decoder = JSONDecoder()
+        for (input, expected) in [("de-en", "de-en"), ("en-fr", "en-fr"), ("de-de", "de-de"),
+                                  ("invalid", "en-en"), ("de-fr", "en-en"), ("en--de", "en-en"),
+                                  ("en-xx-de", "en-en")] {
+            let json = try JSONEncoder().encode(["canary_language_pair": input])
+            let config = try decoder.decode(AppConfig.self, from: json)
+            #expect(config.canaryPair == expected)
+            #expect(try decoder.decode(AppConfig.self, from: JSONEncoder().encode(config)).canaryPair == expected)
+        }
+        for json in ["{}", #"{"canary_language_pair":2}"#] {
+            #expect(try decoder.decode(AppConfig.self, from: Data(json.utf8)).canaryPair == "en-en")
+        }
+    }
+
     @Test func displayCaptureScopeDefaultsToFocusedAndRoundTrips() throws {
         let old = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
         #expect(old.timeTurnerCaptureScope == "focused")

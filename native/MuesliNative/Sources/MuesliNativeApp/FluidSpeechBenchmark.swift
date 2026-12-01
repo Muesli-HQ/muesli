@@ -54,7 +54,7 @@ enum FluidSpeechBenchmark {
                 board.releaseGlobally()
                 guard inserted else { throw CocoaError(.userCancelled) }
                 let row: [String: Any] = ["mode": mode, "model": option.model, "clip": url.lastPathComponent, "text": target.string,
-                    "trial": trial, "asrCleanupMs": (asrDone - asrStart) * 1000, "releaseToPasteMs": (insertedAt - start) * 1000]
+                    "trial": trial, "asrCleanupMs": (asrDone - asrStart) * 1000, "recorderStopToHarnessInsertionMs": (insertedAt - start) * 1000]
                 FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: row) + Data([10]))
             }
         }

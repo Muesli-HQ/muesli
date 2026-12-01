@@ -119,6 +119,10 @@ enum FluidCatalogModel: String, CaseIterable {
       ["Nemotron3Diarizer_offline.mlmodelc/weights/weight.bin"], ["learnable_sil_emb.bin"],
     ])
 
+  static func downloadIDs(for option: BackendOption) -> [String] {
+    FluidCatalogModel(rawValue: option.model)?.plans.map(\.modelID) ?? [option.model]
+  }
+
   var plans: [ManagedASRModelPlan] { self == .lite ? [plan, Self.speakerPlan] : [plan] }
 
   private static func makePlan(

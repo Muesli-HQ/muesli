@@ -111,6 +111,7 @@ enum ModelLibraryFileDownloader {
     ) async throws {
         if let entry = FluidCatalogModel(rawValue: model) {
             for plan in entry.plans {
+                try Task.checkCancellation()
                 _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
             }
             return
@@ -336,7 +337,7 @@ actor TranscriptionCoordinator {
                     appleSpeechLanguage: config.resolvedAppleSpeechLanguage)
             }
             try Task.checkCancellation()
-            return try await transcribeDictation(at: url, backend: backend,
+            return try await transcribeDictation(at: url, backend: backend, canaryPair: config.canaryPair,
                 cohereLanguage: config.resolvedCohereLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage, bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage, qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
@@ -2401,7 +2402,7 @@ extension TranscriptionCoordinator {
                                     appleSpeechLanguage: config.resolvedAppleSpeechLanguage, permitHeld: true)
                                 try Task.checkCancellation()
                                 if await self.foregroundActivity() { return nil }
-                                return try await self.route(url: window.url, backend: backend,
+                                return try await self.route(url: window.url, backend: backend, canaryPair: config.canaryPair,
                                     cohereLanguage: config.resolvedCohereLanguage, bodhanLanguage: config.resolvedBodhanLanguage,
                                     bodhanOutputMode: config.resolvedBodhanOutputMode, whisperLanguage: config.resolvedWhisperLanguage,
                                     qwen3AsrLanguage: config.resolvedQwen3AsrLanguage, parakeetLanguage: config.resolvedParakeetLanguage,
