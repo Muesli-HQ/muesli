@@ -165,7 +165,7 @@ struct CustomLLMHeaderPropagationTests {
             #expect(body?["max_completion_tokens"] == nil)
             if backend == "openai" {
                 #expect(request.url?.absoluteString == "https://api.openai.com/v1/responses")
-                #expect(body?["model"] as? String == "gpt-6.1-sol")
+                #expect(body?["model"] as? String == "gpt-6.2-sol")
                 #expect(body?["input"] != nil)
                 #expect(body?["max_output_tokens"] as? Int == limit)
                 #expect(body?["max_tokens"] == nil)
@@ -182,7 +182,6 @@ struct CustomLLMHeaderPropagationTests {
         var config = AppConfig()
         config.meetingSummaryBackend = backend
         config.openAIAPIKey = "test-openai-key"
-        config.openAIModel = "gpt-6.1-sol"
         config.openRouterAPIKey = "test-openrouter-key"
         config.openRouterModel = "anthropic/claude-sonnet-5.5"
         config.meetingSummaryMaxOutputTokens = limit

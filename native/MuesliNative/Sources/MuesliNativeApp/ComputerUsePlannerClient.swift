@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 
 enum ComputerUsePlannerError: LocalizedError, Equatable {
     case notAuthenticated
@@ -24,7 +25,7 @@ enum ComputerUsePlannerError: LocalizedError, Equatable {
 }
 
 enum ComputerUsePlannerClient {
-    static let defaultModel = "gpt-6.1-sol"
+    static let defaultModel = OpenAIAPISettings.defaultTextModel
 
     static var instructions: String {
         """

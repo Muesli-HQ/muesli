@@ -1344,7 +1344,6 @@ enum CLISummaryError: LocalizedError {
 }
 
 enum CLISummaryClient {
-    private static let defaultOpenAIModel = "gpt-6.1-sol"
     private static let defaultAnthropicModel = "claude-sonnet-5-5"
     private static let defaultOpenRouterModel = "openrouter/free"
 
@@ -1374,7 +1373,7 @@ enum CLISummaryClient {
                 backend: "OpenAI",
                 url: URL(string: "https://api.openai.com/v1/responses")!,
                 apiKey: key,
-                model: config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel,
+                model: config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel,
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens

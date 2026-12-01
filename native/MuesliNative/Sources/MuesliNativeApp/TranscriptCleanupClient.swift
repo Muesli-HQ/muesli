@@ -44,7 +44,7 @@ enum TranscriptCleanupClient {
         case .some(.chatGPT):
             return SummaryModelPreset.chatGPTTranscriptCleanupModels.first?.id ?? "gpt-6-luna"
         case .some(.openAI):
-            return SummaryModelPreset.openAIModels.first?.id ?? "gpt-6.1-sol"
+            return OpenAIAPISettings.defaultTextModel
         case .some(.anthropic):
             return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
         case .some(.openRouter):

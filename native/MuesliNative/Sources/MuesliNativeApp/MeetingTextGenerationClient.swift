@@ -210,8 +210,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         let configured = config[keyPath: provider.modelKeyPath].trimmingCharacters(in: .whitespacesAndNewlines)
         if !configured.isEmpty { return configured }
         switch provider {
-        case .chatGPT: return SummaryModelPreset.chatGPTModels.first?.id ?? "gpt-5.4-mini"
-        case .openAI: return SummaryModelPreset.openAIModels.first?.id ?? "gpt-5.4-mini"
+        case .chatGPT, .openAI: return OpenAIAPISettings.defaultTextModel
         case .anthropic: return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
         case .claudeCode: return "CLI default"
         case .openRouter: return "openrouter/free"
