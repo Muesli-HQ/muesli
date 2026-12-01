@@ -17,7 +17,8 @@ struct BackendOptionTests {
         #expect(!FluidCatalogModel.lite.option.supportsHostedDictationFallback)
         #expect(FluidCatalogModel.unified.option.supportsDictation)
         let speech = FluidCatalogModel.speechPro
-        #expect(BackendOption.experimental.first == speech.option)
+        #expect(BackendOption.standaloneFluidModels.first == speech.option)
+        #expect(!BackendOption.experimental.contains(speech.option))
         #expect(BackendOption.all.filter { $0 == speech.option }.count == 1)
         #expect(BackendOption.resolve(backend: speech.option.backend, model: speech.rawValue) == speech.option)
         #expect(speech.option.supportsDictation)
