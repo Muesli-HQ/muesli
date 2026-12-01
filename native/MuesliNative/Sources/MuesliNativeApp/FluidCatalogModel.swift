@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 import MuesliCore
 
@@ -31,7 +32,7 @@ enum FluidCatalogModel: String, CaseIterable {
         recommended: false)
     case .canary:
       return BackendOption(
-        backend: "fluid-catalog", model: rawValue, label: "Canary 1B v2", sizeLabel: "569 MB",
+        backend: "fluid-catalog", model: rawValue, label: "Canary 1B v2", sizeLabel: "570 MB",
         description:
           "Translate spoken English into another language, or translate speech into English.",
         recommended: false)
@@ -123,7 +124,21 @@ enum FluidCatalogModel: String, CaseIterable {
     FluidCatalogModel(rawValue: option.model)?.plans.map(\.modelID) ?? [option.model]
   }
 
-  var plans: [ManagedASRModelPlan] { self == .lite ? [plan, Self.speakerPlan] : [plan] }
+  // Silero belongs to the shared FluidAudio cache and must survive removal of Canary.
+  var ownedPlans: [ManagedASRModelPlan] { self == .lite ? [plan, Self.speakerPlan] : [plan] }
+
+  var plans: [ManagedASRModelPlan] { self == .canary ? ownedPlans + [Self.sileroPlan()] : ownedPlans }
+
+  static func sileroPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+    let bundle = ModelNames.VAD.sileroVadFile
+    return .init(
+      modelID: Repo.vad.rawValue, repository: Repo.vad.rawValue,
+      revision: "b419383c55c110e2c9271fa6ee0ea83d03c70d96",
+      cacheDirectory: modelsRoot.appendingPathComponent(Repo.vad.folderName),
+      selections: [.init(includedPaths: [bundle])],
+      requiredArtifactAlternatives: ["coremldata.bin", "model.mil", "metadata.json", "weights/weight.bin"]
+        .map { [bundle + "/" + $0] })
+  }
 
   private static func makePlan(
     repo: String, revision: String, folder: String, remote: String?, files: [String]

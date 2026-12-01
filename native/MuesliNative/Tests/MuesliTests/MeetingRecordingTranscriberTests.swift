@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import FluidAudio
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -15,11 +16,18 @@ struct MeetingRecordingTranscriberTests {
         let audio = try AVAudioFile(forReading: clip)
         try #require(Double(audio.length) / audio.fileFormat.sampleRate > 15)
         let directory = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_MODEL_DIR"]))
-        let model = try await FluidCatalogRuntime(.canary, directory: directory)
+        // Optionally exercise a fresh install without touching the user's shared models.
+        let plan = env["MUESLI_CANARY_TEST_MODELS_ROOT"].map {
+            FluidCatalogModel.sileroPlan(modelsRoot: URL(fileURLWithPath: $0))
+        } ?? FluidCatalogModel.sileroPlan()
+        _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan)
+        try #require(plan.isAvailableLocally())
+        let model = try await FluidCatalogRuntime(.canary, directory: directory, sileroPlan: plan)
         for pair in ["en-en", "en-fr"] {
-            let result = try await model.decode(clip, pair)
+            let result = try await ManagedASRModelDownloader.$localOnly.withValue(true) {
+                try await model.decode(clip, pair)
+            }
             #expect(!result.text.isEmpty)
-            print("Canary fixture (\(pair)): \(result.text)")
         }
     }
 

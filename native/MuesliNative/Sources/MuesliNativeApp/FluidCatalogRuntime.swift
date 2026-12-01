@@ -18,7 +18,7 @@ final class FluidCatalogRuntime {
   let decode: (URL, String) async throws -> SpeechTranscriptionResult
 
   @available(macOS 15, *)
-  init(_ entry: FluidCatalogModel, directory: URL) async throws {
+  init(_ entry: FluidCatalogModel, directory: URL, sileroPlan: ManagedASRModelPlan = FluidCatalogModel.sileroPlan()) async throws {
     self.entry = entry
     switch entry {
     case .speechPro:
@@ -85,7 +85,9 @@ final class FluidCatalogRuntime {
           if let translationVAD {
             vad = translationVAD
           } else {
-            vad = try await GemmaNativeAudioModels.loadVAD()
+            let cache = try await ManagedASRModelDownloader.downloadIfNeeded(sileroPlan)
+            vad = try await GemmaNativeAudioModels.loadInstalledVAD(
+              modelURL: cache.appendingPathComponent(ModelNames.VAD.sileroVadFile))
             translationVAD = vad
           }
           return .init(text: try await manager.transcribe(audioURL: url, vad: vad), segments: [])

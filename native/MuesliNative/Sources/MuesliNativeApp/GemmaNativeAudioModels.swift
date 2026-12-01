@@ -37,6 +37,10 @@ enum GemmaNativeAudioModels {
     static func loadVAD(modelURL: URL = ManagedASRModelPlans.fluidAudioModelsRoot()
         .appendingPathComponent(Repo.vad.folderName).appendingPathComponent(ModelNames.VAD.sileroVadFile)) async throws -> VadManager {
         guard ManagedASRModelDownloader.localOnly else { return try await VadManager() }
+        return try await loadInstalledVAD(modelURL: modelURL)
+    }
+
+    static func loadInstalledVAD(modelURL: URL) async throws -> VadManager {
         do {
             let config = MLModelConfiguration()
             config.computeUnits = VadConfig.default.computeUnits

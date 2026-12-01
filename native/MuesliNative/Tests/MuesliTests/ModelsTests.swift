@@ -12,7 +12,7 @@ struct BackendOptionTests {
     func fluidCatalogEntries() {
         let entries = FluidCatalogModel.allCases
         #expect(entries.filter { $0.rawValue.contains("/bark-3.0-coreml/") } == [.barkClean])
-        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 7)
+        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 8)
         #expect(!FluidCatalogModel.lite.option.supportsDictation)
         #expect(!FluidCatalogModel.lite.option.supportsHostedDictationFallback)
         #expect(FluidCatalogModel.unified.option.supportsDictation)
@@ -26,6 +26,11 @@ struct BackendOptionTests {
         #expect(FluidCatalogModel.downloadIDs(for: FluidCatalogModel.lite.option) ==
             [FluidCatalogModel.lite.plan.modelID, FluidCatalogModel.speakerPlan.modelID])
         #expect(FluidCatalogModel.downloadIDs(for: .whisper) == [BackendOption.whisper.model])
+        let canary = FluidCatalogModel.canary
+        #expect(canary.plans.map(\.modelID) == [canary.plan.modelID, Repo.vad.rawValue])
+        #expect(canary.ownedPlans.map(\.modelID) == [canary.plan.modelID])
+        #expect(FluidCatalogModel.sileroPlan().cacheDirectory ==
+            ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent(Repo.vad.folderName))
         #expect(speech.plans.count == 1)
         #expect(Set(speech.plan.requiredArtifactAlternatives.flatMap { $0 }) ==
             ["config.json", "model.8bit.safetensors", "clean-mode.safetensors", "LICENSE", "NOTICE"])

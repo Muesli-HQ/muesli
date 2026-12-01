@@ -2451,7 +2451,7 @@ struct ModelsView: View {
     private func deleteModelFiles(_ option: BackendOption) async throws {
         if let entry = FluidCatalogModel(rawValue: option.model) {
             await controller.transcriptionCoordinator.releaseFluidCatalogModel()
-            try await Task.detached { for plan in entry.plans { try plan.delete() } }.value
+            try await Task.detached { for plan in entry.ownedPlans { try plan.delete() } }.value
             return
         }
         switch option.backend {
