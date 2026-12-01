@@ -106,7 +106,6 @@ case "${shard}" in
       ProductAnalyticsModelTests
       DictionaryFileOperationsTests
       CustomWordDictionaryTests
-      ModelDownloadCoordinatorTests
       BodhanBackendTests
       BodhanArtifactValidationTests
       BodhanLifecycleTests
@@ -121,6 +120,9 @@ case "${shard}" in
     ;;
   dictation-transcription)
     filters=(
+      # Mirror deadlines and fixture handshakes need a responsive runner. The
+      # suite still starts concurrent transfers within individual test cases.
+      ModelDownloadCoordinatorTests
       NotchIndicatorTests
       FeedbackCaptureLifecycleTests
       FeedbackCapturePillTests
