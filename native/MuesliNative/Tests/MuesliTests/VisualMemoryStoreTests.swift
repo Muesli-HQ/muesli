@@ -55,14 +55,19 @@ struct VisualMemoryStoreTests {
         #expect(inspect([first, second.offsetBy(dx: 1, dy: 0)]) == nil)
         addresses[3] = nil
         #expect(inspect([first, second]) == nil)
-        #expect(inspect([first, second], browser: false) == nil) // Embedded web area also protected.
+        #expect(inspect([first, second], browser: false) != nil) // Native app-local web area needs no website URL.
+        addresses[3] = "https://private.test"
+        #expect(inspect([first, second], browser: false) == nil) // Exposed embedded websites remain protected.
         #expect(inspect([first, second], missingRole: true) == nil) // Opaque browser fails closed.
         #expect(inspect([first, second], browser: false, missingRole: true) != nil) // Native app unaffected.
         #expect(inspect([first], budget: false) == nil)
     }
 
     @Test func browserIdentityAndWindowDocumentEvidenceDoNotDependOnFrontmostApp() {
-        #expect(TimeTurnerWebsitePrivacy.isBrowser(info: ["CFBundleURLTypes": [["CFBundleURLSchemes": ["HTTPS", "custom"]]]]))
+        #expect(TimeTurnerWebsitePrivacy.isBrowser(info: [
+            "CFBundleURLTypes": [["CFBundleURLSchemes": ["HTTPS", "custom"]]],
+            "CFBundleDocumentTypes": [["LSItemContentTypes": ["public.html"]]]
+        ]))
         #expect(!TimeTurnerWebsitePrivacy.isBrowser(info: ["CFBundleURLTypes": [["CFBundleURLSchemes": ["custom"]]]]))
         let policy = TimeTurnerWebsitePrivacy(exclusions: ["private.test"])
         var evidence = TimeTurnerWebsitePrivacy.WindowEvidence()
@@ -86,6 +91,43 @@ struct VisualMemoryStoreTests {
         #expect(!TimeTurnerWindowPrivacy.optionalWebsiteAttributeReadable(AXValueCreate(.axError, &error)!))
         error = .attributeUnsupported
         #expect(TimeTurnerWindowPrivacy.optionalWebsiteAttributeReadable(AXValueCreate(.axError, &error)!))
+    }
+
+    @Test func nativeDeepLinksAndLocalWebViewsDoNotRequireBrowserAddresses() {
+        // Representative of Codex: HTTP(S) deep links and general documents, but no HTML association.
+        let nativeInfo: [String: Any] = [
+            "CFBundleURLTypes": [["CFBundleURLSchemes": ["codex", "http", "https"]]],
+            "CFBundleDocumentTypes": [["CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.data", "public.folder"]]]
+        ]
+        #expect(!TimeTurnerWebsitePrivacy.isBrowser(info: nativeInfo))
+        let policy = TimeTurnerWebsitePrivacy(exclusions: ["x.com"])
+        for address in [nil, "", "file:///app/index.html", "app://desktop/index.html", "about:blank", "https://chatgpt.com/"] as [String?] {
+            var native = TimeTurnerWebsitePrivacy.WindowEvidence()
+            let allowed = native.inspect(policy: policy, isRoot: false, role: "AXWebArea",
+                document: nil, webURL: address, requiresWebDocument: TimeTurnerWebsitePrivacy.isBrowser(info: nativeInfo))
+            #expect(allowed)
+            #expect(native.permitsWindow(requiresWebDocument: false))
+        }
+        var native = TimeTurnerWebsitePrivacy.WindowEvidence()
+        let excluded = native.inspect(policy: policy, isRoot: false, role: "AXWebArea",
+            document: nil, webURL: "https://x.com/home", requiresWebDocument: false)
+        #expect(!excluded)
+        for association in [
+            ["CFBundleTypeExtensions": ["html", "htm"]],
+            ["CFBundleTypeMIMETypes": ["text/html"]],
+            ["LSItemContentTypes": ["public.html"]]
+        ] {
+            var browserInfo = nativeInfo
+            browserInfo["CFBundleDocumentTypes"] = [association]
+            let requiresWebDocument = TimeTurnerWebsitePrivacy.isBrowser(info: browserInfo)
+            #expect(requiresWebDocument)
+            var browser = TimeTurnerWebsitePrivacy.WindowEvidence()
+            let opaque = browser.inspect(policy: policy, isRoot: false, role: "AXWebArea", document: nil,
+                webURL: nil, requiresWebDocument: requiresWebDocument)
+            #expect(!opaque)
+            #expect(!browser.permitsWindow(requiresWebDocument: requiresWebDocument))
+        }
+        #expect(!TimeTurnerWebsitePrivacy.isBrowser(info: ["CFBundleDocumentTypes": [["LSItemContentTypes": ["public.html"]]]]))
     }
 
     @Test func websiteExclusionsPersistAndInvalidateCaptureSettings() throws {

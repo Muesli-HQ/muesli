@@ -927,9 +927,13 @@ or CLI history. Existing history is not retroactively deleted.
 Website exclusions participate in capture-generation invalidation. When configured,
 the existing bounded AX inspection validates window documents and web-area URLs
 both before screenshots and again before OCR/encoding. Browser identity uses the
-app's HTTP(S) URL-scheme registration; embedded web areas are checked in other apps
-too. Each browser window needs its own verified document. Missing/opaque web URLs,
-unreadable roots, expired inspection budgets and excluded domains reject the app's
+app's HTTP(S) URL-scheme **and HTML document** registration. HTTP(S) deep-link
+registration alone does not make native apps such as Codex browsers. Native
+web views without a website address (including app-local URLs) remain eligible;
+their exposed HTTP(S) documents still undergo domain matching. This is not a
+guarantee for opaque embedded browsing surfaces; exclude their host app when needed.
+Each recognized browser window needs its own verified document. Missing/opaque
+browser URLs, unreadable browser roots, expired inspection budgets and excluded domains reject the app's
 candidate group for that cycle, including windows on secondary displays. Window
 titles, address-bar text, and ordinary hyperlink targets are not URL evidence.
 This remains best-effort accessibility-based protection, not a browser extension

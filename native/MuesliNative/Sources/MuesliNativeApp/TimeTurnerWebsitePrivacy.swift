@@ -37,15 +37,23 @@ struct TimeTurnerWebsitePrivacy {
         return !domains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
-    /// Browser registration covers third-party browsers without a product-name allowlist.
-    /// Apps embedding web areas are inspected even when they do not register HTTP(S).
+    /// HTTP(S) registration alone also matches native deep-link handlers, including Codex.
+    /// Require HTML document handling as well, without relying on a browser-name allowlist.
     static func isBrowser(info: [String: Any]) -> Bool {
         let types = info["CFBundleURLTypes"] as? [[String: Any]] ?? []
-        return types.contains { entry in
+        let handlesWebLinks = types.contains { entry in
             (entry["CFBundleURLSchemes"] as? [String] ?? []).contains {
                 ["http", "https"].contains($0.lowercased())
             }
         }
+        let documents = info["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
+        let handlesHTML = documents.contains { entry in
+            guard (entry["CFBundleTypeRole"] as? String)?.lowercased() != "none" else { return false }
+            let identifiers = ["CFBundleTypeExtensions", "CFBundleTypeMIMETypes", "LSItemContentTypes"]
+                .flatMap { entry[$0] as? [String] ?? [] }.map { $0.lowercased() }
+            return identifiers.contains { ["html", "htm", "text/html", "application/xhtml+xml", "public.html", "public.xhtml"].contains($0) }
+        }
+        return handlesWebLinks && handlesHTML
     }
 
     struct WindowEvidence {
@@ -63,8 +71,13 @@ struct TimeTurnerWebsitePrivacy {
                 }
             }
             if role == "AXWebArea" {
-                guard policy.permits(url: webURL) else { return false }
-                hasVerifiedWebDocument = true
+                // Native apps can render their own UI in a web view without a website URL.
+                // Still enforce exclusions whenever that view exposes an HTTP(S) document.
+                let scheme = webURL.flatMap { URL(string: $0)?.scheme?.lowercased() }
+                if requiresWebDocument || scheme == "http" || scheme == "https" {
+                    guard policy.permits(url: webURL) else { return false }
+                    hasVerifiedWebDocument = true
+                }
             }
             return true
         }

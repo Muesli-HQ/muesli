@@ -68,7 +68,7 @@ enum TimeTurnerWindowPrivacy {
         }, withinBudget: { ProcessInfo.processInfo.systemUptime < deadline }, visit: { node, root in
             guard policy.isEnabled else { return true }
             guard let attributes = websiteAttributes else { return false }
-            guard node != root || attributes.documentReadable else { return false }
+            guard node != root || !requiresWebDocument || attributes.documentReadable else { return false }
             return evidence[root, default: .init()].inspect(policy: policy, isRoot: node == root,
                 role: attributes.role, document: attributes.document, webURL: attributes.url,
                 requiresWebDocument: requiresWebDocument)
