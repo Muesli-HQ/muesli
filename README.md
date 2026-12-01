@@ -167,7 +167,13 @@ Choose and download models in the **Models** tab. English defaults to Parakeet U
 |---|---|---|
 | Apple Speech | System-managed dictation and live meeting transcription; macOS 26+ | Managed by macOS |
 | Parakeet | Unified, v2, v3, Redux, and Realtime EOU | 220–565 MB |
-| Nemotron 3.5 | Multilingual live and final transcripts | 665 MB |
+| Nemotron 3.5 Multilingual | Multilingual live and final transcripts | 665 MB |
+| Nemotron Unified | Dictation and meetings in 25 European languages | 626 MB |
+| Nemotron 3.5 Transcribe Lite | Meeting transcripts with speaker labels | 1.57 GB |
+| Fluid Speech Pro (Clean) | Dictation in 25 languages with fewer fillers and repetitions | 806 MB |
+| Bark 3.0 Clean | English dictation with fewer fillers and false starts | 447 MB |
+| Canary 1B v2 | Transcription in 25 languages and translation to and from English | 570 MB |
+| LFM3 Audio 2B | Dictation with punctuation | 2.62 GB |
 | Cohere Transcribe 2B | Multilingual transcription | 3.8 GB |
 | SenseVoice Small | Multilingual transcription | 240 MB |
 | Qwen3 ASR | Multilingual transcription | 1.3 GB |
@@ -184,7 +190,7 @@ Gemma uses MLX Swift LM for generation and a native Swift/MLX audio encoder. Mul
 
 Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Cleanup Lite and Qwen Pro Cleanup use the same native MLX-Swift-LM integration with 8-bit weights, as do Cotypist's base models (4-bit, no new runtime). LFM and S1-mini retain LLM.swift's llama.cpp runtime.
 
-Live transcription is off by default. Apple Speech and Nemotron provide live and final transcripts; Parakeet Realtime EOU provides an English preview alongside a separate final meeting model. Enable it under **Settings → Meetings → Transcription**.
+Live transcription is off by default. Apple Speech and Nemotron 3.5 Multilingual provide live and final transcripts; Parakeet Realtime EOU provides an English preview alongside a separate final meeting model. Enable it under **Settings → Meetings → Transcription**.
 
 For background on the local runtimes, see [Apple Neural Engine speech-to-text on Mac](https://muesli.works/apple-neural-engine-speech-to-text-mac) and the [speech-to-text glossary](https://muesli.works/local-speech-to-text-glossary).
 
