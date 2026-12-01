@@ -604,16 +604,17 @@ extension MuesliController {
         for language in CanaryLanguage.allCases where language != .english {
             let code = language.rawValue
             let name = Locale.current.localizedString(forLanguageCode: code) ?? code
+            pairs.append(.init(id: code + "-" + code, label: name + " transcription"))
             pairs.append(.init(id: "en-" + code, label: "English → " + name))
             pairs.append(.init(id: code + "-en", label: name + " → English"))
         }
         let canary = FluidCatalogModel.canary.option
-        add("canary_language_pair", "Canary translation", pairs, read: { $0.canaryPair },
+        add("canary_language_pair", "Canary transcription and translation", pairs, read: { $0.canaryPair },
             activation: .init(label: canary.label, targets: [.init(id: "dictation_model", label: "Dictation")],
                               compatibleChoices: { _ in [backendID(canary)] },
                               unavailable: { _ in
                                   self.selectedDictationProvider == .local && self.selectedBackend == canary
-                                      ? nil : "Activate Canary for dictation or save this translation choice for later."
+                                      ? nil : "Activate Canary for dictation or save this language choice for later."
                               })) { value in
             self.updateConfig { $0.canaryPair = value }
         }

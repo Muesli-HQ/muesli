@@ -34,7 +34,7 @@ enum FluidCatalogModel: String, CaseIterable {
       return BackendOption(
         backend: "fluid-catalog", model: rawValue, label: "Canary 1B v2", sizeLabel: "570 MB",
         description:
-          "Translate spoken English into another language, or translate speech into English.",
+          "Transcribe in 25 languages or translate to and from English.",
         recommended: false)
     case .lfm:
       return BackendOption(

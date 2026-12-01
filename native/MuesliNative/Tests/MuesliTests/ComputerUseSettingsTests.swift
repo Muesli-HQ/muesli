@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 import Observation
 import os
@@ -897,7 +898,7 @@ struct ComputerUseSettingsTests {
     }
 
     @Test("Canary translation activation follows the effective dictation provider and model")
-    func canaryTranslationActivation() throws {
+    func canaryTranslationActivation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -919,6 +920,13 @@ struct ComputerUseSettingsTests {
             $0.sttModel = canary.model
             $0.dictationProvider = DictationProvider.local.rawValue
         }
+        let choices = setting.choices.map(\.id)
+        let languages = CanaryLanguage.allCases.map(\.rawValue)
+        let expected = Set(languages.flatMap { ["\($0)-\($0)", "en-\($0)", "\($0)-en"] })
+        #expect(Set(choices) == expected)
+        #expect(choices.count == expected.count)
+        try await controller.applySetting("canary_language_pair", value: "de-de")
+        #expect(setting.read(controller.config) == "de-de")
         #expect(setting.availability("en-fr") == nil)
         controller.updateConfig { $0.dictationProvider = DictationProvider.openAI.rawValue }
         #expect(setting.availability("en-fr") != nil)
