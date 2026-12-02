@@ -1441,7 +1441,7 @@ struct WhisperKitLanguageTests {
         #expect(!options.detectLanguage)
         #expect(!options.wordTimestamps)
         let timed = WhisperKitTranscriber.makeDecodeOptions(language: language, modelName: "large-v3-v20240930_626MB", wordTimestamps: true)
-        #expect(timed.wordTimestamps && timed.language == language.rawValue)
+        #expect(timed.wordTimestamps && timed.language == language.decoderCode)
         let english = WhisperKitTranscriber.makeDecodeOptions(language: language, modelName: "small.en", wordTimestamps: true)
         #expect(english.wordTimestamps && english.language == nil)
         #expect(WhisperKitTranscriber.makeDecodeOptions(language: language, modelName: "small.en").language == nil)

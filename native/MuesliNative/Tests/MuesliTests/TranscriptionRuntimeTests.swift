@@ -118,7 +118,7 @@ struct SpeechTranscriptionResultTests {
 
     @Test("Traditional output preserves artifact cleanup spacing and paste spacing")
     func traditionalFiltersAndSpacing() {
-        let cleaned = FillerWordFilter.apply(TranscriptionEngineArtifactsFilter.apply("头发<|zh|>发展。"))
+        let cleaned = FillerWordFilter.apply(TranscriptionEngineArtifactsFilter.apply("头发 [music] 发展。"))
         let output = ChineseTranscriptionOutput.apply(cleaned, language: "zh-TW")
         #expect(cleaned == "头发 发展。")
         #expect(output == "頭髮 發展。")
@@ -128,10 +128,14 @@ struct SpeechTranscriptionResultTests {
 
     @Test("Traditional conversion uses context across segments and retains timing")
     func traditionalSegments() {
-        let result = SpeechTranscriptionResult(text: "头发", segments: [
-            SpeechSegment(start: 1, end: 2, text: "头"),
-            SpeechSegment(start: 2, end: 3, text: "发"),
-        ]).convertingChineseOutput(language: "zh-TW")
+        let words = [
+            SpeechSegment(start: 1, end: 2, text: "头", isCompleteWord: true),
+            SpeechSegment(start: 2, end: 3, text: "发", isCompleteWord: true),
+        ]
+        let result = SpeechTranscriptionResult(text: "头发", segments: words, words: words)
+            .convertingChineseOutput(language: "zh-TW")
+        #expect(result.words?.map(\.text) == ["頭", "髮"])
+        #expect(result.segments.allSatisfy(\.isCompleteWord))
         #expect(result.text == "頭髮")
         #expect(result.segments.map(\.text) == ["頭", "髮"])
         #expect(result.segments.map(\.start) == [1, 2])

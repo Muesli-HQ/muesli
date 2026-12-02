@@ -384,6 +384,9 @@ actor TranscriptionCoordinator {
     func finalizeQuillQuestion(_ text: String, backend: BackendOption, config: AppConfig) async -> String {
         await TranscriptCleanupDebugLogger.$suppressContentLogging.withValue(true) {
             await finalizeDictationTranscript(.init(text: text, segments: []), backend: backend,
+                outputLanguage: Self.chineseOutputLanguage(backend: backend, whisper: config.resolvedWhisperLanguage,
+                    qwen: config.resolvedQwen3AsrLanguage, cohere: config.resolvedCohereLanguage,
+                    nemotron: config.resolvedNemotron35Language),
                 enablePostProcessor: false, customWords: quillCustomWords(config)).text
         }
     }

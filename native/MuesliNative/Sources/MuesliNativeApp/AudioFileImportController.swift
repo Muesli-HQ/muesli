@@ -167,9 +167,6 @@ enum AudioFileImportController {
 
         try Task.checkCancellation()
 
-        // VAD runs per replay window, not against the whole imported file.
-        await transcriptionCoordinator.setNemotron35Language(config.resolvedNemotron35Language)
-
         progress("Transcribing audio...")
         let transcription = try await transcriptionCoordinator.transcribeRecordedAudio(
             at: wavURL,
