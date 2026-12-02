@@ -389,7 +389,7 @@ final class CotypistService {
             }
         }
         if let draft = draftLines(lines, caret: caret, typed: typed) {
-            lines.removeSubrange(draft)
+            lines = lines.indices.filter { !draft.contains($0) }.map { lines[$0] }
         }
         // On the main actor for every suggestion: the draft is split once, and only lines within the
         // budget, from the field upwards, are compared with it.
@@ -408,10 +408,12 @@ final class CotypistService {
     }
 
     /// The lines (in reading order) that show the user's draft, and only those: what's above and
-    /// below stays. With the caret's frame, the draft ends on the caret's line and runs up through
-    /// its wrapped lines to where it starts; without it, it starts at the last line that lines up
-    /// with the start of `typed` and runs down through lines that continue it.
-    static func draftLines(_ lines: [OCRLine], caret: CGRect?, typed: String) -> ClosedRange<Int>? {
+    /// below stays, and so does text beside the caret's end of the draft. With the caret's frame,
+    /// the draft ends with the pieces of the caret's row up to the caret (however misread), and runs
+    /// up through its wrapped lines to where it starts; without it, it starts at the last line that
+    /// lines up with the start of `typed` and runs down through lines that continue it, until the
+    /// lines hold as many words as `typed`.
+    static func draftLines(_ lines: [OCRLine], caret: CGRect?, typed: String) -> IndexSet? {
         let typedWords = words(typed)
         let typedSet = Set(typedWords)
         let starts = { (index: Int) in startsDraft(words(lines[index].text), typed: typedWords) }
@@ -420,16 +422,31 @@ final class CotypistService {
             let line = words(lines[index].text)
             return !line.isEmpty && line.filter(typedSet.contains).count * 3 >= line.count * 2
         }
-        if let caret,
-           let end = lines.lastIndex(where: { $0.frame.minY - 2 <= caret.midY && caret.midY <= $0.frame.maxY + 2 }) {
-            var start = end
-            while !starts(start), start > 0, continues(start - 1) { start -= 1 }
-            return start...end
+        if let caret {
+            // The caret's row, up to the caret: a piece starting past it (a label, a figure, a
+            // timestamp to the right) isn't the draft.
+            let row = lines.indices.filter {
+                lines[$0].frame.minY - 2 <= caret.midY && caret.midY <= lines[$0].frame.maxY + 2
+                    && lines[$0].frame.minX <= caret.midX + 4
+            }
+            if let first = row.first {
+                var draft = IndexSet(row)
+                var start = first
+                while !row.contains(where: starts), !starts(start), start > 0, continues(start - 1) {
+                    start -= 1
+                    draft.insert(start)
+                }
+                return draft
+            }
         }
         guard let start = lines.indices.last(where: starts) else { return nil }
         var end = start
-        while end + 1 < lines.count, continues(end + 1) { end += 1 }
-        return start...end
+        var covered = words(lines[start].text).count
+        while covered < typedWords.count, end + 1 < lines.count, continues(end + 1) {
+            end += 1
+            covered += words(lines[end].text).count
+        }
+        return IndexSet(start...end)
     }
 
     /// Top to bottom, and left to right within a row. Vision often splits one visual line into

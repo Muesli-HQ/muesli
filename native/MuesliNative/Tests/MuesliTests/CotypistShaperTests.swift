@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 @testable import MuesliNativeApp
 
@@ -243,7 +244,35 @@ struct CotypistShaperTests {
             == "Can you add the pricing slide too")
         // A caret off every OCR line (the screen changed since) falls back to text matching.
         let offScreen = CGRect(x: 420, y: 600, width: 1, height: 14)
-        #expect(CotypistService.draftLines(wrapped, caret: offScreen, typed: typed) == 1...2)
+        #expect(CotypistService.draftLines(wrapped, caret: offScreen, typed: typed) == IndexSet(1...2))
+    }
+
+    @Test("on the caret's row, the draft is every piece up to the caret, and only those")
+    @MainActor
+    func screenTextCaretRow() {
+        func piece(_ text: String, x: CGFloat, y: CGFloat = 100) -> OCRLine {
+            OCRLine(text: text, frame: CGRect(x: x, y: y, width: CGFloat(text.count) * 7, height: 16))
+        }
+        // Text to the right of the caret, on its row, stays.
+        let beside = [piece("Can you send the numbers?", x: 300, y: 80), piece("Thanks", x: 300), piece("Project Atlas", x: 600)]
+        let caret = CGRect(x: 351, y: 102, width: 1, height: 14)
+        #expect(CotypistService.promptReadyScreenText(beside, field: nil, caret: caret, typed: "Thanks")
+            == "Can you send the numbers?\nProject Atlas")
+        // Vision splits the row and misreads the first piece: both pieces up to the caret go.
+        let split = [piece("Agenda for Friday", x: 300, y: 80), piece("S0unds g00d", x: 300), piece("I will send", x: 390)]
+        let caretAfter = CGRect(x: 470, y: 102, width: 1, height: 14)
+        #expect(CotypistService.promptReadyScreenText(split, field: nil, caret: caretAfter, typed: "Sounds good I will send")
+            == "Agenda for Friday")
+    }
+
+    @Test("without the caret, the draft stops once it holds the typed words, before a line on the same topic")
+    @MainActor
+    func screenTextDraftStops() {
+        let typed = "I will send the quarterly numbers"
+        let lines = ocrLines(["Agenda", "I will send the quarterly numbers", "The quarterly numbers will change?"])
+        #expect(CotypistService.draftLines(lines, caret: nil, typed: typed) == IndexSet(integer: 1))
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+            == "Agenda\nThe quarterly numbers will change?")
     }
 
     @Test("screen OCR leaves out lines Vision read with low confidence")
