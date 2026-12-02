@@ -10,6 +10,20 @@ Retrieval initializes its FTS index lazily, and `importGranola` creates import
 provenance on demand. `TimeTurnerRecapStore` lazily creates the local daily-recap
 table when the Recap tab is first used. Update this guide whenever these schemas change.
 
+The onboarding workflow selection lives in app configuration and the local
+onboarding-progress JSON. The legacy value `everything` means Voice Notes,
+Dictation, and Meetings. New selections serialize their capability IDs in order,
+joined by `_and_`, including `time_turner` when explicitly selected. The
+Time Turner capture switch is a separate preference.
+
+Personal dictionary entries live in the app configuration under `custom_words`.
+The optional `aliases` string array lists additional spoken forms for an entry.
+Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
+word itself, while an explicit replacement (including an empty string) retains
+its existing meaning. Portable dictionary JSON uses the same fields without IDs.
+
+The app scans legacy pairs without `kind` once, before grouping, for replacements containing whitespace, email addresses, URLs with a host, or bare domains (including ones with a path). The replacement alone determines eligibility, so a domain-to-domain spelling correction is also offered for review. Pairs stay in Words until the user chooses Add to Shortcuts. `shortcut_upgrade_suggestions` in local config holds the pending trigger, expansion, vocabulary entry ID, and whether grouping created that entry. Malformed review items are skipped individually. An empty array records completion. Each decision saves the remaining queue and dictionary together. Portable dictionary exports contain only entries. Later imports and newly saved aliases do not start an upgrade review.
+
 ## Where the database lives
 
 The database filename is `muesli.db` inside the active app's Application
@@ -160,6 +174,13 @@ Observer reads cannot hydrate the owner's save baseline. The standalone CLI
 reads OpenRouter credentials without migrating or deleting legacy files; migration
 requires the app or its bundled CLI. Rotated ChatGPT tokens remain only in memory
 if Keychain persistence fails, with a retry on their next use.
+
+### Canary dictation language pair
+
+Local `AppConfig` JSON stores the Canary source and target language codes in
+`canary_language_pair`, for example `de-en`. Matching codes select transcription.
+Translation requires English on one side. When the field is missing, malformed,
+or unsupported, decoding uses `en-en` and preserves the remaining settings.
 
 ### App formatting preferences outside SQLite
 
@@ -901,6 +922,34 @@ settings offers the same picker. Disconnected selections persist across restarts
 New monitors are not implicitly selected; an empty or disconnected selection never
 falls back to another monitor. Selection changes invalidate in-flight capture.
 Permission recovery preserves the existing capture scope and monitor selection.
+`time_turner_excluded_domains` is a local AppConfig string array, absent in older
+configurations (defaults to empty). Settings accepts HTTP(S) URLs or hostnames
+and saves canonical lower-case ASCII/IDNA hosts only, without paths, queries or
+credentials. A host excludes itself and its subdomains, with DNS label boundaries.
+Malformed stored rules block website capture until repaired. If an array contains
+non-string entries, Settings shows one invalid rule for them. Removing it preserves
+the other domain rules. These preferences and
+transient inspected URLs are not added to SQLite, CloudKit, telemetry, exports
+or CLI history. Existing history is not retroactively deleted.
+
+Website exclusions participate in capture-generation invalidation. When configured,
+the existing bounded AX inspection validates window documents and web-area URLs
+both before screenshots and again before OCR/encoding. Browser identity uses the
+app's HTTP(S) URL-scheme **and HTML document** registration. HTTP(S) deep-link
+registration alone does not make native apps such as Codex browsers. Native
+web views without a website address (including app-local URLs) remain eligible;
+their exposed HTTP(S) documents still undergo domain matching. This is not a
+guarantee for opaque embedded browsing surfaces; exclude their host app when needed.
+Each recognized browser window needs its own verified document. Missing/opaque
+browser URLs, unreadable browser roots, expired inspection budgets and excluded domains reject the app's
+candidate group for that cycle, including windows on secondary displays. Window
+titles, address-bar text, and ordinary hyperlink targets are not URL evidence.
+When either check detects a blocked website or cannot verify a recognized browser
+window, Time Turner discards the affected sample before OCR or storage. That sample
+contributes nothing to recaps, search indexes or CLI retrieval. A page can change
+between the accessibility checks and screenshot acquisition, so excluded content
+can go undetected. For unsupported browsing surfaces, exclude the app or pause capture.
+
 Before writing a new screenshot the store records its path in
 `pending_media_deletions`. The observation, OCR index and removal of that
 cleanup entry commit together after the final capture authorization check.

@@ -513,11 +513,12 @@ final class MeetingSession {
                     return
                 }
 
+                let previewLanguage = backend == .parakeetRealtimeEOU ? nil : Self.outputLanguage(for: selectedBackend, config: self.config)
                 let mic = MeetingStreamingPartialSession(engine: engines.mic, label: "You", startsAtSegmentBoundary: false)
-                mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", text) }
+                mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", Self.captionPreview(text, language: previewLanguage)) }
                 await mic.connect()
                 let system = MeetingStreamingPartialSession(engine: engines.system, label: "Others", startsAtSegmentBoundary: false)
-                system.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("Others", text) }
+                system.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("Others", Self.captionPreview(text, language: previewLanguage)) }
                 await system.connect()
 
                 let stillRecording = self.chunkRotationQueue.sync { self.isRecording }
@@ -585,6 +586,24 @@ final class MeetingSession {
         return [SpeechSegment(start: start, end: max(end, start + 0.1), text: text)]
     }
 
+    /// The UI receives only the uncommitted tail. Bound conversion even if no
+    /// segment has been committed for a long time; the final result retains it all.
+    static func captionPreview(_ tail: String, language: String?) -> String {
+        guard ChineseTranscriptionOutput.isTraditional(language) else { return tail }
+        return ChineseTranscriptionOutput.apply(String(tail.suffix(2_000)), language: language)
+    }
+
+    private func finalTranscriptOutputLanguage() -> String? {
+        Self.outputLanguage(for: currentBackend(), config: config)
+    }
+
+    static func outputLanguage(for meetingBackend: BackendOption, config: AppConfig) -> String? {
+        let producer = config.finalMeetingBackend(selected: meetingBackend)
+        return TranscriptionCoordinator.chineseOutputLanguage(backend: producer,
+            whisper: config.resolvedWhisperLanguage, qwen: config.resolvedQwen3AsrLanguage,
+            cohere: config.resolvedCohereLanguage, nemotron: config.resolvedNemotron35Language)
+    }
+
     private func appleStreamingText(session: MeetingStreamingPartialSession?, id: UUID) async -> String? {
         guard config.enableLiveStreamingPartials,
               config.resolvedMeetingLiveCaptionBackend == .appleSpeech else { return nil }
@@ -601,6 +620,13 @@ final class MeetingSession {
         if let text = await finalizedText() { return segmentsFromFinalizedText(text, timing: timing) }
         guard !Task.isCancelled else { return [] }
         return await recordedAudio()
+    }
+
+    static func liveDisplaySegments(_ segments: [SpeechSegment], language: String?) -> [SpeechSegment] {
+        SpeechTranscriptionResult(
+            text: "",
+            segments: segments
+        ).convertingChineseOutput(language: language).segments
     }
 
     static func segmentsFromFinalizedText(_ text: String, timing: MeetingChunkTimingSnapshot) -> [SpeechSegment] {
@@ -657,6 +683,8 @@ final class MeetingSession {
             throw error
         }
     }
+
+    func testingRotateMicChunk() { chunkRotationQueue.sync { rotateChunkOnQueue() } }
 
     func testingPipelineBarrier(_ inspect: () -> Void = {}) { chunkRotationQueue.sync(execute: inspect) }
     func testingEnqueuePipeline(_ operation: @escaping () -> Void) {
@@ -781,8 +809,7 @@ final class MeetingSession {
 
     func stop(template: MeetingTemplateSnapshot? = nil, onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
-        let finalBackend: BackendOption = config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript
-            ? (config.resolvedMeetingLiveCaptionBackend == .appleSpeech ? .appleSpeechAnalyzer : .nemotron35Multilingual) : selected
+        let finalBackend = config.finalMeetingBackend(selected: selected)
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .live],
             model: .catalog(provider: finalBackend.backend, model: finalBackend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
@@ -909,6 +936,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -934,7 +963,7 @@ final class MeetingSession {
         var diarizationSegments: [TimedSpeakerSegment]?
         if let systemAudioURL {
             // Run speaker diarization on system audio (batch post-processing)
-            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL) {
+            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL, backend: currentBackend()) {
                 diarizationSegments = diarizationResult
             }
         }
@@ -946,7 +975,7 @@ final class MeetingSession {
             // on failure the mic channel keeps its single "You" label.
             onProgress?(.diarizingSpeakers)
             do {
-                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL)
+                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL, backend: currentBackend())
                 let speakerCount = Set(segments.map(\.speakerId)).count
                 fputs("[meeting] mic diarization complete: \(segments.count) segments, \(speakerCount) speakers\n", stderr)
                 micDiarizationSegments = segments
@@ -1022,12 +1051,17 @@ final class MeetingSession {
             : .catalog(provider: finalBackend.backend, model: finalBackend.model)
         let transcriptHadFailures = micChunkHealthTracker.snapshot().failedChunkCount > 0
             || systemChunkHealthTracker.snapshot().failedChunkCount > 0
-        let rawTranscript = TranscriptFormatter.merge(
-            micSegments: protectedTranscriptInputs.micSegments,
-            systemSegments: protectedTranscriptInputs.systemSegments,
-            diarizationSegments: protectedTranscriptInputs.diarizationSegments,
-            micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
-            meetingStart: meetingStart
+        let outputLanguage = finalTranscriptOutputLanguage()
+        let rawTranscript = ChineseTranscriptionOutput.apply(
+            TranscriptFormatter.merge(
+                micSegments: protectedTranscriptInputs.micSegments,
+                systemSegments: protectedTranscriptInputs.systemSegments,
+                diarizationSegments: protectedTranscriptInputs.diarizationSegments,
+                micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
+                meetingStart: meetingStart,
+                outputLanguage: outputLanguage
+            ),
+            language: outputLanguage
         )
 
         let titleManualNotes = await manualNotesProvider?()
@@ -1161,7 +1195,8 @@ final class MeetingSession {
 
     private func rotateChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        appendFlushedStreamingMicOnQueue()
+        // A live file boundary leaves pending AEC frames for the next chunk.
+        // Pause and stop explicitly drain the stream before closing it.
         guard let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
@@ -1214,7 +1249,11 @@ final class MeetingSession {
                 guard self.micChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitMicPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "You")
+                let displaySegments = Self.liveDisplaySegments(
+                    resolvedSegments,
+                    language: self.finalTranscriptOutputLanguage()
+                )
+                self.onChunkTranscribed?(displaySegments, "You")
             }
         } else {
             task.cancel()
@@ -1267,6 +1306,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1307,7 +1348,11 @@ final class MeetingSession {
                 guard self.systemChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitSystemPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "Others")
+                let displaySegments = Self.liveDisplaySegments(
+                    resolvedSegments,
+                    language: self.finalTranscriptOutputLanguage()
+                )
+                self.onChunkTranscribed?(displaySegments, "Others")
             }
         } else {
             task.cancel()
@@ -1500,6 +1545,8 @@ final class MeetingSession {
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
+                qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                nemotronLanguage: config.resolvedNemotron35Language,
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )
@@ -1612,6 +1659,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1648,6 +1697,8 @@ final class MeetingSession {
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
+                qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                nemotronLanguage: config.resolvedNemotron35Language,
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )

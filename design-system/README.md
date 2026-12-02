@@ -63,6 +63,9 @@ Time Turner shows only its Screen history description and Set up action while
 disabled. Capture, exclusions, storage/retention controls and their status details
 appear once enabled. Hiding these controls does not change saved options or the
 retention lifecycle. The explicit setup flow still explains capture before enablement.
+Website exclusions use the same settings rows: a domain field with an accessible
+Add icon and removable host rows. Host matching includes subdomains. A short note
+distinguishes new capture exclusion from history deletion.
 
 ### Permission recovery
 

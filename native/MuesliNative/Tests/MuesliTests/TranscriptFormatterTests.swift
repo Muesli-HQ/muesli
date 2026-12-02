@@ -87,6 +87,43 @@ struct TranscriptFormatterTests {
         #expect(lines[0].contains("Others: Hello world"))
     }
 
+    @Test("final meeting conversion sees phrase context across adjacent chunks")
+    func finalTraditionalMeetingConversion() {
+        let reconciled = TranscriptReconciler.reconcile(
+            micTurns: [
+                SpeechSegment(start: 0, end: 5, text: "头"),
+                SpeechSegment(start: 5, end: 10, text: "发"),
+            ],
+            systemSegments: [],
+            diarizationSegments: nil
+        )
+        let rawTranscript = TranscriptFormatter.merge(
+            micSegments: reconciled.micSegments,
+            systemSegments: [],
+            meetingStart: Date(timeIntervalSince1970: 0)
+        )
+
+        let finalTranscript = ChineseTranscriptionOutput.apply(rawTranscript, language: "zh-TW")
+        #expect(finalTranscript.contains("You: 頭髮"))
+    }
+
+    @Test("Traditional final conversion keeps phrase context across remote chunks")
+    func finalTraditionalRemoteMeetingConversion() {
+        let rawTranscript = TranscriptFormatter.merge(
+            micSegments: [],
+            systemSegments: [
+                SpeechSegment(start: 0, end: 5, text: "我们今天讨论如何剪头"),
+                SpeechSegment(start: 5, end: 10, text: "发以及后续的造型设计"),
+            ],
+            diarizationSegments: nil,
+            meetingStart: Date(timeIntervalSince1970: 0),
+            outputLanguage: "zh-TW"
+        )
+
+        let finalTranscript = ChineseTranscriptionOutput.apply(rawTranscript, language: "zh-TW")
+        #expect(finalTranscript.contains("Others: 我們今天討論如何剪頭髮以及後續的造型設計"))
+    }
+
     @Test("consolidation splits on speaker change")
     func consolidationSplitsOnSpeakerChange() {
         let meetingStart = Date(timeIntervalSince1970: 0)
@@ -633,6 +670,27 @@ struct TranscriptFormatterTests {
         let lines = result.components(separatedBy: "\n").filter { !$0.isEmpty }
         #expect(lines.allSatisfy { $0.contains("You:") })
         #expect(!result.contains("Local speaker"))
+    }
+
+    @Test("Recorded word onsets distinguish turn boundaries from simultaneous speech")
+    func recordedWordOnsets() throws {
+        let words = [
+            SpeechSegment(start: 0, end: 0.04, text: "um"),
+            SpeechSegment(start: 0.98, end: 1.02, text: "yes"),
+            SpeechSegment(start: 1, end: 1.04, text: "okay"),
+            SpeechSegment(start: 2.1, end: 2.14, text: "wait"),
+        ]
+        let retained = try #require(MeetingRecordingTranscriber.timedWords(for: "Yes okay wait", in: words, offset: 0))
+        let transcript = TranscriptFormatter.merge(
+            micSegments: [], systemSegments: retained,
+            diarizationSegments: [
+                makeDiarSeg(speakerId: "a", start: 0, end: 1),
+                makeDiarSeg(speakerId: "b", start: 1, end: 3),
+                makeDiarSeg(speakerId: "a", start: 2, end: 2.5),
+            ], meetingStart: .now, conservativeSpeakerAttribution: true)
+        #expect(transcript.contains("Speaker 1: Yes"))
+        #expect(transcript.contains("Speaker 2: okay"))
+        #expect(transcript.contains("Multiple speakers: wait"))
     }
 
     // MARK: - Helpers

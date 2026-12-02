@@ -785,45 +785,53 @@ struct FloatingIndicatorPointerInteractionTests {
         let compact = try #require(indicator.currentFrame)
         pointer = NSPoint(x: compact.midX, y: compact.midY)
         indicator.setHovered(true)
-        try await Task.sleep(for: .milliseconds(50))
-        // Interrupt expansion while its completion callback is still pending.
+        // Replace the hover before yielding the main actor to its animation completion.
+        let screen = try #require(NSScreen.main?.visibleFrame)
+        let size: NSSize
+        let center: CGPoint
+        let hoverSize = FloatingIndicatorController.idleHoverPillSize(
+            hotkeyLabel: config.dictationHotkey.label, screenWidth: screen.width,
+            isToggle: config.isDictationCombinationToggle)
+        let hoverCenter = CGPoint(x: compact.minX + hoverSize.width / 2, y: compact.minY + hoverSize.height / 2)
         switch presentation {
-        case "loading": indicator.showLoading("Transcribing audio…")
+        case "loading":
+            size = indicator.loadingPillSize(message: "Transcribing audio…", screen: screen)
+            center = hoverCenter
+            indicator.showLoading("Transcribing audio…")
         case "notice":
-            // This checks hover ownership, not notice expiry. A busy runner can
-            // resume the observations after a short notice has legitimately expired.
+            size = indicator.warningPillSize(message: "Microphone unavailable", icon: "⚡",
+                                             font: AppFonts.font(size: 11, weight: .medium), screen: screen)
+            center = hoverCenter
             indicator.showWarning("Microphone unavailable", duration: 60)
-        default: indicator.setState(.recording, config: config)
+        default:
+            size = FloatingIndicatorController.recordingPillSize(insertionStopTitle: nil, cursorInsertionStopped: false)
+            center = FloatingIndicatorController.anchorCenter(.bottomLeading, in: screen, size: size)
+            indicator.setState(.recording, config: config)
         }
         pointer = NSPoint(x: -100_000, y: -100_000)
-        // AppKit can still be moving the entrance frame after a fixed 300 ms
-        // delay on a busy runner. Establish a settled baseline before checking
-        // that the interrupted hover cannot move or retire this presentation.
+        let expected = NSRect(x: min(max(center.x - size.width / 2, screen.minX), screen.maxX - size.width),
+                              y: min(max(center.y - size.height / 2, screen.minY), screen.maxY - size.height),
+                              width: size.width, height: size.height)
+        func matchesDestination(_ frame: NSRect) -> Bool {
+            abs(frame.minX - expected.minX) <= 1 && abs(frame.minY - expected.minY) <= 1 &&
+                abs(frame.width - expected.width) <= 1 && abs(frame.height - expected.height) <= 1
+        }
+
+        // One observation at the requested destination suffices, even when the
+        // CI main actor resumes after the entrance animation has already ended.
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(10))
-        var presented = try #require(indicator.currentFrame)
-        var stableSamples = 0
-        while stableSamples < 3, clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(100))
-            let frame = try #require(indicator.currentFrame)
-            stableSamples = frame == presented ? stableSamples + 1 : 0
-            presented = frame
+        var frame = try #require(indicator.currentFrame)
+        while !matchesDestination(frame), clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            frame = try #require(indicator.currentFrame)
         }
-        try #require(stableSamples == 3, "The presentation's entrance frame did not settle")
-        #expect(presented.size != compact.size)
+        try #require(matchesDestination(frame), "Expected \(expected), reached \(frame)")
+        // Allow the stale hover completion and deferred exit a turn; neither
+        // may move or collapse the replacement presentation.
         try await Task.sleep(for: .milliseconds(400))
         let current = try #require(indicator.currentFrame)
-        let expandedPresentationCenter = CGPoint(x: compact.minX + 110, y: compact.minY + 18)
-        if presentation == "notice" || presentation == "loading" {
-            #expect(current.width > compact.width && current.width < 220)
-            let screen = try #require(NSScreen.main?.visibleFrame)
-            let expectedX = min(max(expandedPresentationCenter.x, screen.minX + current.width / 2), screen.maxX - current.width / 2)
-            let expectedY = min(max(expandedPresentationCenter.y, screen.minY + current.height / 2), screen.maxY - current.height / 2)
-            #expect(abs(current.midX - expectedX) <= 1, "Current: \(current), compact: \(compact), screen: \(screen), expected: \(expectedX)")
-            #expect(abs(current.midY - expectedY) <= 1, "Current: \(current), compact: \(compact), screen: \(screen), expected: \(expectedY)")
-        } else {
-            #expect(current == presented)
-        }
+        #expect(matchesDestination(current), "Expected \(expected), ended at \(current)")
     }
 
     @MainActor

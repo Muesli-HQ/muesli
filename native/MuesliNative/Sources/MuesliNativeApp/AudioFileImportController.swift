@@ -167,9 +167,6 @@ enum AudioFileImportController {
 
         try Task.checkCancellation()
 
-        // VAD runs per replay window, not against the whole imported file.
-        await transcriptionCoordinator.setNemotron35PromptId(config.resolvedNemotron35Language.promptId)
-
         progress("Transcribing audio...")
         let transcription = try await transcriptionCoordinator.transcribeRecordedAudio(
             at: wavURL,
@@ -178,6 +175,8 @@ enum AudioFileImportController {
             bodhanLanguage: config.resolvedBodhanLanguage,
             bodhanOutputMode: config.resolvedBodhanOutputMode,
             whisperLanguage: config.resolvedWhisperLanguage,
+            qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+            nemotronLanguage: config.resolvedNemotron35Language,
             parakeetLanguage: config.resolvedParakeetLanguage,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
             progress: { fraction, _ in
@@ -193,11 +192,11 @@ enum AudioFileImportController {
 
         // Run speaker diarization if available
         var diarizedTranscript = rawTranscript
-        if let diarizerManager = await transcriptionCoordinator.getDiarizerManager(),
-           diarizerManager.isAvailable {
+        let standardDiarizer = await transcriptionCoordinator.getDiarizerManager()
+        if backend == FluidCatalogModel.lite.option || standardDiarizer?.isAvailable == true {
             progress("Identifying speakers...")
             do {
-                let speakerSegments = try await transcriptionCoordinator.diarizeRecordedAudio(at: wavURL) { fraction in
+                let speakerSegments = try await transcriptionCoordinator.diarizeRecordedAudio(at: wavURL, backend: backend) { fraction in
                     progress("Identifying speakers · \(Int(fraction * 100))%")
                 }
                 if !speakerSegments.isEmpty {

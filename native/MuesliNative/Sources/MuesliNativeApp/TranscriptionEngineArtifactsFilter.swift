@@ -209,7 +209,7 @@ public struct TranscriptionEngineArtifactsFilter {
         segments.compactMap { segment in
             let text = preservingLayout ? applyPreservingLayout(segment.text) : apply(segment.text)
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return text == segment.text ? segment : SpeechSegment(start: segment.start, end: segment.end, text: text)
+            return text == segment.text ? segment : SpeechSegment(start: segment.start, end: segment.end, text: text, isCompleteWord: segment.isCompleteWord)
         }
     }
 

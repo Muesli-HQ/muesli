@@ -16,7 +16,8 @@ enum TranscriptFormatter {
         diarizationSegments: [TimedSpeakerSegment]?,
         micDiarizationSegments: [TimedSpeakerSegment]? = nil,
         meetingStart: Date,
-        conservativeSpeakerAttribution: Bool = false
+        conservativeSpeakerAttribution: Bool = false,
+        outputLanguage: String? = nil
     ) -> String {
         // The formatter is intentionally source-agnostic: upstream capture decides
         // which mic/system segments are valid, then this layer only labels/merges.
@@ -57,7 +58,10 @@ enum TranscriptFormatter {
         let tagged = (taggedMic + taggedSystem).sorted { $0.segment.start < $1.segment.start }
 
         // Consolidate consecutive segments from the same speaker into single lines
-        let consolidated = consolidate(tagged)
+        let consolidated = consolidate(
+            tagged,
+            preservingHanContext: ChineseTranscriptionOutput.isTraditional(outputLanguage)
+        )
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -94,7 +98,10 @@ enum TranscriptFormatter {
     /// so they interleave correctly with other speakers.
     private static let consolidationGapThreshold: TimeInterval = 2.0
 
-    private static func consolidate(_ segments: [TaggedSegment]) -> [TaggedSegment] {
+    private static func consolidate(
+        _ segments: [TaggedSegment],
+        preservingHanContext: Bool
+    ) -> [TaggedSegment] {
         guard !segments.isEmpty else { return [] }
 
         var result: [TaggedSegment] = []
@@ -103,11 +110,14 @@ enum TranscriptFormatter {
         var currentEnd = segments[0].segment.end
         var currentText = segments[0].segment.text
 
+        var previousIsCompleteWord = segments[0].segment.isCompleteWord
         for seg in segments.dropFirst() {
             let gap = max(0, seg.segment.start - currentEnd)
             if seg.speaker == currentSpeaker && gap <= consolidationGapThreshold {
                 // Same speaker, temporally close — accumulate text
-                currentText = appendText(currentText, seg.segment.text, gap: gap)
+                currentText = previousIsCompleteWord || seg.segment.isCompleteWord
+                    ? joinText(currentText, seg.segment.text)
+                    : appendText(currentText, seg.segment.text, gap: gap, preservingHanContext: preservingHanContext)
                 currentEnd = max(currentEnd, seg.segment.end)
             } else {
                 // Different speaker or too far apart — emit and start new segment
@@ -120,6 +130,7 @@ enum TranscriptFormatter {
                 currentEnd = seg.segment.end
                 currentText = seg.segment.text
             }
+            previousIsCompleteWord = seg.segment.isCompleteWord
         }
         // Emit last segment
         result.append(TaggedSegment(
@@ -139,7 +150,12 @@ enum TranscriptFormatter {
         // File ASR may only provide window-level timestamps. Do not invent word
         // alignment or assign a mixed-speaker window entirely to its loudest voice.
         let speakers = Set(diarizationSegments.filter {
-            min(Double($0.endTimeSeconds), segment.end) > max(Double($0.startTimeSeconds), segment.start)
+            if segment.isCompleteWord {
+                // Lite timestamps locate the onset. Use a half-open speaker turn at that instant.
+                let onset = Float(segment.start)
+                return $0.startTimeSeconds <= onset && onset < $0.endTimeSeconds
+            }
+            return min(Double($0.endTimeSeconds), segment.end) > max(Double($0.startTimeSeconds), segment.start)
         }.map(\.speakerId))
         if speakers.count > 1 { return "Multiple speakers" }
         guard let id = speakers.first else { return "Unknown speaker" }
@@ -161,7 +177,15 @@ enum TranscriptFormatter {
         return labelMap[speakerID] ?? fallback
     }
 
-    private static func appendText(_ lhs: String, _ rhs: String, gap: TimeInterval) -> String {
+    private static func appendText(
+        _ lhs: String,
+        _ rhs: String,
+        gap: TimeInterval,
+        preservingHanContext: Bool
+    ) -> String {
+        if preservingHanContext && ChineseTranscriptionOutput.joinsHanBoundary(previous: lhs, next: rhs) {
+            return lhs + rhs
+        }
         if shouldConcatenateDirectly(lhs, rhs, gap: gap) {
             return lhs + rhs
         }

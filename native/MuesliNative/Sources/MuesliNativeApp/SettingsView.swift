@@ -251,9 +251,9 @@ struct SettingsView: View {
         }
         if selected == .selectedModelBuffered {
             guard appState.selectedMeetingTranscriptionBackend.supportsBufferedLiveTranscription else {
-                return "Choose Parakeet or Whisper as the final model to enable this preview."
+                return "Choose a downloaded Parakeet, Whisper, or Bodhan meeting model to show live captions."
             }
-            return "Previews the selected Parakeet or Whisper model while recording. Completed segments remain authoritative."
+            return "Shows live captions using your meeting model. Wording may change in the saved transcript."
         }
         return "Adds a low-latency preview."
     }
@@ -632,8 +632,8 @@ struct SettingsView: View {
     }
 
     private func backendOptions(including selection: BackendOption) -> [BackendOption] {
-        var options = downloadedBackendOptions
-        if !options.contains(where: { $0 == selection }) {
+        var options = downloadedBackendOptions.filter(\.supportsDictation)
+        if selection.supportsDictation, !options.contains(where: { $0 == selection }) {
             options.insert(selection, at: 0)
         }
         return options
@@ -1439,7 +1439,7 @@ struct SettingsView: View {
                 settingsControl("cleanup_chatgpt_model")
             }
             let model = TranscriptCleanupClient.configuredModel(for: backend, config: appState.config)
-            if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+            if !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: model).isEmpty {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Thinking", controlWidth: meetingControlWidth) {
                     settingsControl("cleanup_thinking")
@@ -1461,7 +1461,7 @@ struct SettingsView: View {
                 settingsControl("cleanup_openai_model")
             }
             let model = TranscriptCleanupClient.configuredModel(for: backend, config: appState.config)
-            if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+            if !ReasoningEffortPolicy.openAI.selectableEfforts(for: model).isEmpty {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Thinking", controlWidth: meetingControlWidth) {
                     settingsControl("cleanup_thinking")
@@ -1640,7 +1640,7 @@ struct SettingsView: View {
                 let model = appState.config.chatGPTModel.isEmpty
                     ? (SummaryModelPreset.chatGPTModels.first?.id ?? "")
                     : appState.config.chatGPTModel
-                if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+                if !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: model).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("summary_thinking")
@@ -1663,7 +1663,7 @@ struct SettingsView: View {
                 let model = appState.config.openAIModel.isEmpty
                     ? (SummaryModelPreset.openAIModels.first?.id ?? "")
                     : appState.config.openAIModel
-                if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+                if !ReasoningEffortPolicy.openAI.selectableEfforts(for: model).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("summary_thinking")
@@ -2400,7 +2400,7 @@ struct SettingsView: View {
                             ? appState.settingsModelAvailability.localPlannerIDs
                             : Set(SummaryModelPreset.computerUsePlannerModels.map(\.id)))
                 }
-                if !isLocalPlanner, !ReasoningEffortPolicy.selectableEfforts(for: plannerModel).isEmpty {
+                if !isLocalPlanner, !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: plannerModel).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("cua_thinking")

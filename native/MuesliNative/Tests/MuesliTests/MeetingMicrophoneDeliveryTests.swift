@@ -639,6 +639,34 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(output == [1, 2, 3, 4, 5, 6, 9])
     }
 
+    @Test("Live mic rotation preserves LocalVQE lookahead across chunk files")
+    func liveRotationPreservesLookahead() async throws {
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        let system = ContractSystemAudio()
+        let processor = ContractAecProcessor(name: "localvqe")
+        let session = MeetingSession(title: "Rotation", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(), templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: system, aec: MeetingNeuralAec(preloadedProcessor: processor))
+        var chunks: [Int] = []
+        session.testingConsumeChunk = { _, _, timing in chunks.append(Int(timing.sampleCount)) }
+        try await session.testingStartCapture()
+        defer { session.discard() }
+        let count = 2_048 + processor.frameSize
+        let input = (1...count).map(Int16.init)
+        mic.onRawPCMSamples?(.init(samples: input, startFrame: 100, admitted: true))
+        system.onPCMSamples?(Array(repeating: 100, count: count))
+        session.testingRotateMicChunk()
+        #expect(chunks == [processor.frameSize])
+        system.onPCMSamples?(Array(repeating: 200, count: 2_048))
+        session.testingRotateMicChunk()
+        #expect(chunks == [processor.frameSize, 2_048])
+        #expect(processor.input == input.map { Float($0) / 32767 })
+        #expect(processor.references == Array(repeating: Float(100) / 32767, count: processor.frameSize)
+                + Array(repeating: Float(200) / 32767, count: 2_048))
+    }
+
     @Test("session pause drains admitted PCM before chunk rotation and AEC reset",
           arguments: ["stream", "queue", "fallback"], ["paused", "resume", "rapid", "stop", "discard"])
     func sessionPauseBoundary(backend: String, ending: String) async throws {
@@ -1453,14 +1481,17 @@ private final class ContractSystemAudio: SystemAudioCapturing {
 }
 
 private final class ContractAecProcessor: MeetingAecProcessor {
-    let name = "test", frameSize = 4, sampleRate = 16_000
+    let name: String
+    let frameSize = 4, sampleRate = 16_000
     var events: [String] = [] // Session pipeline queue only.
     var input: [Float] = []
     private let output: Float?
-    init(output: Float? = nil) { self.output = output }
+    var references: [Float] = []
+    init(output: Float? = nil, name: String = "test") { self.output = output; self.name = name }
     func reset() { events.append("reset") }
     func processFrame(mic: [Float], reference: [Float]) throws -> [Float] {
         events.append("process")
+        references += reference
         input += mic
         return output.map { Array(repeating: $0, count: mic.count) } ?? mic
     }

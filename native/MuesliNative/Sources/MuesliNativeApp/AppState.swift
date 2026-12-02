@@ -60,7 +60,7 @@ enum ModelsCategory: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .dictation: return "Dictation"
-        case .streaming: return "Live Meetings"
+        case .streaming: return "Meetings"
         case .postProcessing: return "Cleanup"
         case .quill: return "Quill"
         case .cotypist: return "Cotypist"

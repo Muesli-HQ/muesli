@@ -71,6 +71,15 @@ struct DictationBackendPreparationState {
     private(set) var readiness: DictationBackendReadiness = .preparing
     private var task: Task<Void, Never>?
 
+    static func shouldPrepareAtLaunch(_ config: AppConfig) -> Bool {
+        config.resolvedOnboardingUseCase != .timeTurner || config.enablePushToTalk
+            || config.enableQuilMode || config.enableComputerUseHotkey || config.enableFeedbackCapture
+    }
+
+    func needsLocalPreparation(isHosted: Bool) -> Bool {
+        !isHosted && readiness == .preparing && task == nil
+    }
+
     mutating func begin(isHosted: Bool) -> UUID {
         task?.cancel()
         task = nil
@@ -928,6 +937,7 @@ public final class MuesliController: NSObject {
     private var _streamingDictationController: Any?  // StreamingDictationController (macOS 15+)
     private var isNemotron35Streaming = false
     private var nemotron35StreamingSessionID: UUID?
+    private var streamingLanguage = Nemotron35Language.defaultLanguage
     private var previousStreamText = ""
     private var openWindowCount = 0
     private var capturedDictationContext: DictationContext?
@@ -1438,7 +1448,7 @@ public final class MuesliController: NSObject {
             startMeetingFeatureMonitors(includeMaraudersMap: true)
         }
 
-        if canRunMainApp {
+        if canRunMainApp && DictationBackendPreparationState.shouldPrepareAtLaunch(config) {
             let preparation = beginDictationBackendPreparation()
             let task = Task { [weak self] in
                 guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
@@ -1448,8 +1458,8 @@ public final class MuesliController: NSObject {
                 let ppOption = self.runtimePostProcessorOption()
                 if #available(macOS 15, *) {
                     await self.configureTranscriptCleanupForRuntime(option: ppOption)
-                    await self.transcriptionCoordinator.setNemotron35PromptId(
-                        self.config.resolvedNemotron35Language.promptId
+                    await self.transcriptionCoordinator.setNemotron35Language(
+                        self.config.resolvedNemotron35Language
                     )
                 }
                 guard self.dictationBackendPreparation.owns(preparation) else { return }
@@ -2281,6 +2291,16 @@ public final class MuesliController: NSObject {
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
         let previousConfig = config
         mutate(&config)
+        if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
+            && previousConfig.customWords != config.customWords {
+            config.pruneShortcutUpgradeSuggestions()
+            config.pruneConflictingVocabularySuggestions()
+        }
+        if dictionarySuggestionPrompt.isShowing, let key = activeDictionarySuggestionPromptKey,
+           !config.dictionarySuggestions.contains(where: { $0.key == key }) {
+            dictionarySuggestionPrompt.dismissWithoutNotification()
+            completeDictionarySuggestionPrompt(key: key, action: "removed")
+        }
         if !previousConfig.hasSameAmbientCaptureSettings(as: config)
             || previousConfig.timeTurnerRetentionPolicy != config.timeTurnerRetentionPolicy
             || previousConfig.useCoreAudioTap != config.useCoreAudioTap {
@@ -3766,7 +3786,7 @@ public final class MuesliController: NSObject {
         _ option: BackendOption,
         makePrimaryDictationModel: Bool
     ) {
-        guard option.isCompatible(currentOSVersion: modelOSVersion),
+        guard option.supportsDictation, option.isCompatible(currentOSVersion: modelOSVersion),
               ensureNoMeetingRetranscription() else { return }
         if option == .medASR, !medASRTerms.isAccepted {
             let previous = appState.selectedBackend
@@ -3803,7 +3823,7 @@ public final class MuesliController: NSObject {
             guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
             // Push the selected Nemotron 3.5 language before preload so the loaded
             // transcriber is conditioned on the right prompt_id.
-            await self.transcriptionCoordinator.setNemotron35PromptId(self.config.resolvedNemotron35Language.promptId)
+            await self.transcriptionCoordinator.setNemotron35Language(self.config.resolvedNemotron35Language)
             guard self.dictationBackendPreparation.owns(preparation) else { return }
             let ppOption = self.runtimePostProcessorOption()
             await self.configureTranscriptCleanupForRuntime(option: ppOption)
@@ -3853,12 +3873,20 @@ public final class MuesliController: NSObject {
         prepareSelectedLocalDictationBackend()
     }
 
+    private func prepareLocalDictationBackendIfNeeded() {
+        guard dictationBackendPreparation.needsLocalPreparation(isHosted: selectedDictationProvider.isHosted) else { return }
+        prepareSelectedLocalDictationBackend()
+    }
+
     private func prepareSelectedLocalDictationBackend() {
         let preparation = beginDictationBackendPreparation()
         let option = selectedBackend
         let task = Task { [weak self] in
             guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
-            await self.transcriptionCoordinator.setNemotron35PromptId(self.config.resolvedNemotron35Language.promptId)
+            await self.cleanupSwapRecoveryTask?.value
+            guard self.dictationBackendPreparation.owns(preparation) else { return }
+            await self.configureTranscriptCleanupForRuntime()
+            await self.transcriptionCoordinator.setNemotron35Language(self.config.resolvedNemotron35Language)
             let prepared = await self.prepareDictationBackend(option, preparation: preparation)
             if prepared {
                 await self.preloadOptionalTranscriptionResources(
@@ -3982,7 +4010,7 @@ public final class MuesliController: NSObject {
     /// Update the Nemotron 3.5 dictation language and push the prompt_id to the runtime.
     func setNemotron35Language(_ language: Nemotron35Language) async {
         updateConfig { $0.nemotron35Language = language.rawValue }
-        await transcriptionCoordinator.setNemotron35PromptId(language.promptId)
+        await transcriptionCoordinator.setNemotron35Language(language)
     }
 
     func selectMeetingTranscriptionBackend(_ option: BackendOption, requireDownloaded: Bool = true) {
@@ -5268,13 +5296,12 @@ public final class MuesliController: NSObject {
 
         let key = DictionarySuggestion.key(observed: trimmedObserved, replacement: trimmedReplacement)
         let metadata = dictionarySuggestionLogMetadata(observed: trimmedObserved, replacement: trimmedReplacement)
-        guard !config.dismissedDictionarySuggestionKeys.contains(key) else {
+        guard !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) else {
             logDictionarySuggestion("skip reason=dismissed \(metadata)")
             return
         }
-        guard !config.customWords.contains(where: {
-            DictionarySuggestion.key(observed: $0.word, replacement: $0.targetWord) == key
-        }) else {
+        guard !suggestion.conflictsWithPreferredWord(in: config.customWords),
+              !suggestion.isCovered(by: config.customWords) else {
             logDictionarySuggestion("skip reason=customWordExists \(metadata)")
             return
         }
@@ -5321,16 +5348,7 @@ public final class MuesliController: NSObject {
     }
 
     private func acceptDictionarySuggestion(_ suggestion: DictionarySuggestion) {
-        let key = suggestion.key
-        updateConfig { config in
-            if !config.customWords.contains(where: {
-                DictionarySuggestion.key(observed: $0.word, replacement: $0.targetWord) == key
-            }) {
-                config.customWords.append(suggestion.customWord)
-            }
-            config.dictionarySuggestions.removeAll { $0.key == key }
-            config.dismissedDictionarySuggestionKeys.removeAll { $0 == key }
-        }
+        updateConfig { $0.acceptVocabularySuggestion(suggestion) }
         logDictionarySuggestion("accept \(dictionarySuggestionLogMetadata(suggestion))")
     }
 
@@ -5338,8 +5356,8 @@ public final class MuesliController: NSObject {
         let key = suggestion.key
         updateConfig { config in
             config.dictionarySuggestions.removeAll { $0.key == key }
-            if !config.dismissedDictionarySuggestionKeys.contains(key) {
-                config.dismissedDictionarySuggestionKeys.append(key)
+            if !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) {
+                config.dismissedDictionarySuggestionKeys.append(suggestion.dismissalKey)
             }
             if config.dismissedDictionarySuggestionKeys.count > Self.maxDismissedDictionarySuggestionKeys {
                 config.dismissedDictionarySuggestionKeys = Array(config.dismissedDictionarySuggestionKeys.suffix(Self.maxDismissedDictionarySuggestionKeys))
@@ -5357,12 +5375,12 @@ public final class MuesliController: NSObject {
             anchorFrame: indicator.currentFrame,
             onAdd: { [weak self] in
                 guard let self else { return }
-                self.acceptDictionarySuggestion(suggestion)
+                self.acceptDictionarySuggestion(id: suggestion.id)
                 self.completeDictionarySuggestionPrompt(key: key, action: "add")
             },
             onIgnore: { [weak self] in
                 guard let self else { return }
-                self.dismissDictionarySuggestion(suggestion)
+                self.dismissDictionarySuggestion(id: suggestion.id)
                 self.completeDictionarySuggestionPrompt(key: key, action: "ignore")
             },
             onDismiss: { [weak self] in
@@ -5416,12 +5434,9 @@ public final class MuesliController: NSObject {
 
         while !queuedDictionarySuggestionPromptKeys.isEmpty {
             let key = queuedDictionarySuggestionPromptKeys.removeFirst()
-            guard !config.dismissedDictionarySuggestionKeys.contains(key) else { continue }
             guard let suggestion = config.dictionarySuggestions.first(where: { $0.key == key }) else { continue }
-            let hasCustomWord = config.customWords.contains {
-                DictionarySuggestion.key(observed: $0.word, replacement: $0.targetWord) == key
-            }
-            guard !hasCustomWord else { continue }
+            guard !config.dismissedDictionarySuggestionKeys.contains(suggestion.dismissalKey) else { continue }
+            guard !suggestion.isCovered(by: config.customWords) else { continue }
             presentDictionarySuggestionPrompt(suggestion)
             return
         }
@@ -5440,11 +5455,28 @@ public final class MuesliController: NSObject {
         fputs("[dictionary-suggestion] \(message)\n", stderr)
     }
 
-    func updateCustomWord(_ word: CustomWord) {
-        updateConfig { config in
-            guard let index = config.customWords.firstIndex(where: { $0.id == word.id }) else { return }
-            config.customWords[index] = word
+    func updateCustomWord(_ entry: CustomWord, replacing original: CustomWord) -> String? {
+        guard entry.id == original.id, let index = config.customWords.firstIndex(of: original) else {
+            return "This entry changed while it was open. Reopen it to edit the latest version."
         }
+        updateConfig { $0.customWords[index] = entry }
+        return nil
+    }
+
+    func resolveShortcutUpgradeSuggestion(_ suggestion: ShortcutUpgradeSuggestion, addShortcut: Bool) {
+        guard config.shortcutUpgradeSuggestions.contains(suggestion) else { return }
+        var next = config
+        next.resolveShortcutUpgradeSuggestion(suggestion, addShortcut: addShortcut)
+        guard configStore.save(next) else {
+            appState.dictionaryFileMessage = "Couldn’t save your shortcut decision. Please try again."
+            return
+        }
+        config = next
+        publishConfig()
+    }
+
+    func moveShortcutToWords(id: UUID) {
+        updateConfig { $0.moveShortcutToWords(id: id) }
     }
 
     func removeCustomWord(id: UUID) {
@@ -5840,6 +5872,10 @@ public final class MuesliController: NSObject {
     // MARK: - Onboarding
 
     func showOnboarding(resumeFrom progress: OnboardingProgress? = nil) {
+        if let onboardingWindowController {
+            onboardingWindowController.show()
+            return
+        }
         let wc = OnboardingWindowController(controller: self, resumeProgress: progress)
         self.onboardingWindowController = wc
         wc.show()
@@ -6300,11 +6336,13 @@ public final class MuesliController: NSObject {
         updateConfig { config in
             config.hasCompletedOnboarding = true
             config.userName = userName
-            config.sttBackend = backend.backend
-            config.sttModel = backend.model
-            config.cohereLanguage = cohereLanguage.rawValue
-            config.meetingTranscriptionBackend = backend.backend
-            config.meetingTranscriptionModel = backend.model
+            if onboardingUseCase != .timeTurner {
+                config.sttBackend = backend.backend
+                config.sttModel = backend.model
+                config.cohereLanguage = cohereLanguage.rawValue
+                config.meetingTranscriptionBackend = backend.backend
+                config.meetingTranscriptionModel = backend.model
+            }
             config.dictationHotkey = hotkey
             config.computerUseHotkey = HotkeyConfig.computerUseDefault(avoiding: hotkey)
             config.enableComputerUseHotkey = false
@@ -6330,7 +6368,7 @@ public final class MuesliController: NSObject {
                 }
             }
         }
-        selectBackend(backend)
+        if onboardingUseCase != .timeTurner { selectBackend(backend) }
         hotkeyMonitor.configure(hotkey)
         configureComputerUseHotkeyMonitor()
         clearDictationTestLifecycle()
@@ -6484,6 +6522,7 @@ public final class MuesliController: NSObject {
             return .disabled
         case .ready:
             pushToTalkEnablementIntentStore.clear()
+            prepareLocalDictationBackendIfNeeded()
             startDictationHotkeyMonitorIfNeeded(permissions: snapshot)
             syncDictationRecorderWarmup(intent: .idlePrewarm(.permissionsReady))
             if !wasEnabled || wasPending {
@@ -7195,7 +7234,7 @@ public final class MuesliController: NSObject {
                     appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage
                 )
                 await self.transcriptionCoordinator.preloadMeetingVAD()
-                await self.transcriptionCoordinator.setNemotron35PromptId(snapshot.resolvedNemotron35Language.promptId)
+                await self.transcriptionCoordinator.setNemotron35Language(snapshot.resolvedNemotron35Language)
                 try Task.checkCancellation()
                 self.appState.meetingRetranscriptions[meeting.id]?.phase = .transcribing
                 let transcription = try await self.transcriptionCoordinator.transcribeRecordedAudio(
@@ -7206,6 +7245,7 @@ public final class MuesliController: NSObject {
                     bodhanOutputMode: snapshot.resolvedBodhanOutputMode,
                     whisperLanguage: snapshot.resolvedWhisperLanguage,
                     qwen3AsrLanguage: snapshot.resolvedQwen3AsrLanguage,
+                    nemotronLanguage: snapshot.resolvedNemotron35Language,
                     parakeetLanguage: snapshot.resolvedParakeetLanguage,
                     appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage,
                     progress: { [weak self] fraction, preview in
@@ -7227,9 +7267,9 @@ public final class MuesliController: NSObject {
                 self.appState.meetingRetranscriptions[meeting.id]?.message = "Loading speaker identification…"
                 let coordinator = self.transcriptionCoordinator
                 let diarization = try await RecordedTranscriptDiarization.apply(to: transcription) { [weak self] in
-                    await coordinator.preloadDiarizer(trigger: .retranscription)
+                    if backend != FluidCatalogModel.lite.option { await coordinator.preloadDiarizer(trigger: .retranscription) }
                     return try await coordinator.diarizeRecordedAudio(
-                        at: recordingURL,
+                        at: recordingURL, backend: backend,
                         progress: { [weak self] fraction in
                             await MainActor.run {
                                 self?.appState.meetingRetranscriptions[meeting.id]?.fraction = fraction
@@ -11785,6 +11825,7 @@ public final class MuesliController: NSObject {
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: dictationBackend,
+                            canaryPair: self.config.canaryPair,
                             cohereLanguage: configSnapshot.resolvedCohereLanguage,
                             bodhanLanguage: configSnapshot.resolvedBodhanLanguage,
                             bodhanOutputMode: configSnapshot.resolvedBodhanOutputMode,
@@ -12335,6 +12376,7 @@ public final class MuesliController: NSObject {
                 let result = try await self.transcriptionCoordinator.transcribeDictation(
                     at: wavURL,
                     backend: self.selectedBackend,
+                    canaryPair: self.config.canaryPair,
                     cohereLanguage: self.config.resolvedCohereLanguage,
                     bodhanLanguage: self.config.resolvedBodhanLanguage,
                     bodhanOutputMode: self.config.resolvedBodhanOutputMode,
@@ -12806,7 +12848,8 @@ public final class MuesliController: NSObject {
         let directQuill = forQuill && quillUsesDirectAudio
         let dictation: Gemma4LiteRTModel? = !directQuill && !selectedDictationProvider.isHosted && selectedBackend.backend == "gemma4-litert"
             ? Gemma4LiteRTModel.resolved(selectedBackend.model) : nil
-        let cleanup: Gemma4LiteRTModel? = !forQuill && !selectedDictationProvider.isHosted && config.enablePostProcessor && selectedPostProcessorBackend.isCompatible(with: selectedBackend) && config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
+        let externalCleanup = config.enablePostProcessor && selectedBackend != FluidCatalogModel.speechPro.option
+        let cleanup: Gemma4LiteRTModel? = !forQuill && !selectedDictationProvider.isHosted && externalCleanup && selectedPostProcessorBackend.isCompatible(with: selectedBackend) && config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.postProcessorGemmaModel) : nil
         let quill: Gemma4LiteRTModel? = config.enableQuilMode && config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.quilModel) : nil
@@ -12814,7 +12857,7 @@ public final class MuesliController: NSObject {
         let localASRKey = forQuill && !selectedDictationProvider.isHosted && !directQuill && selectedBackend.backend != "gemma4-litert"
             ? "quill-asr:\(selectedBackend.backend):\(selectedBackend.model):\(config.resolvedAppleSpeechLanguage)" : nil
         let localCleanup = LocalCleanupPreparationPolicy.option(
-            enabled: config.enablePostProcessor && selectedPostProcessorBackend == .local,
+            enabled: externalCleanup && selectedPostProcessorBackend == .local,
             forQuill: forQuill, isHosted: selectedDictationProvider.isHosted,
             backend: selectedBackend, available: cachedCleanupOption())
         let cleanupKey = localCleanup.flatMap { option in
@@ -12949,6 +12992,7 @@ public final class MuesliController: NSObject {
         if selectedDictationProvider.isHosted || (forQuill && quillUsesDirectAudio) {
             return ensureNativeModelsReady(forQuill: forQuill)
         }
+        prepareLocalDictationBackendIfNeeded()
         guard !dictationBackendReadiness.allowsDictation else { return ensureNativeModelsReady(forQuill: forQuill) }
         guard let message = dictationBackendReadiness.blockingMessage(
             backendLabel: selectedBackend.label
@@ -13686,7 +13730,12 @@ public final class MuesliController: NSObject {
             self.statusBarController?.setStatus(self.indicator.insertionStoppedDetail)
         }
         let delivery = BufferedDictationPreviewDelivery(deliver: { update in
-            await target.update(committedText: update.committedText, tail: update.tail)
+            if backend.supportsWhisperLanguageSelection && whisperLanguage == .chineseTraditional {
+                // Keep contextual glyphs editable until finalization.
+                return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
+                    update.committedText + update.tail, language: whisperLanguage.rawValue))
+            }
+            return await target.update(committedText: update.committedText, tail: update.tail)
         }, onResult: { [weak self] update, accepted in
             guard let self else { return }
             self.markDictationLatency("buffered_preview revision=\(update.revision) committed=\(update.committedText.utf16.count) draft=\(update.tail.utf16.count) accepted=\(accepted)", trace: previewTrace)
@@ -13886,6 +13935,7 @@ public final class MuesliController: NSObject {
         let id = UUID()
         isNemotron35Streaming = true
         nemotron35StreamingSessionID = id
+        streamingLanguage = config.resolvedNemotron35Language
         previousStreamText = ""
         dictationStartedAt = Date()
         return id
@@ -13937,6 +13987,11 @@ public final class MuesliController: NSObject {
         let stable: Substring
         if isFinal || fullText.last.map({ ".,!?;:।".contains($0) }) == true {
             stable = fullText[...]
+        } else if streamingLanguage == .chineseTraditional {
+            // Cursor deltas are permanent. Finish the phrase before resolving a
+            // contextual glyph such as 发, which can become either 發 or 髮.
+            guard let boundary = fullText.lastIndex(where: { $0.isWhitespace || $0.isPunctuation }) else { return }
+            stable = fullText[...boundary]
         } else if let boundary = fullText.lastIndex(where: { character in
             character.isWhitespace || "。、，！？；：".contains(character)
                 || character.unicodeScalars.contains { $0.properties.isIdeographic || (0x3040...0x30FF).contains($0.value) }
@@ -13945,9 +14000,10 @@ public final class MuesliController: NSObject {
         } else {
             return
         }
-        let visible = (isFinal ? TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(String(stable))
+        let recognized = (isFinal ? TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(String(stable))
             : TranscriptionEngineArtifactsFilter.stableRecognitionPrefix(String(stable)))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = ChineseTranscriptionOutput.apply(recognized, language: streamingLanguage.rawValue)
         guard visible.hasPrefix(previousStreamText) else { return }
         let delta = String(visible.dropFirst(previousStreamText.count))
         previousStreamText = visible
@@ -14004,8 +14060,7 @@ public final class MuesliController: NSObject {
                 #if DEBUG
                 if let testingBeforeNemotronStart { try await testingBeforeNemotronStart() }
                 #endif
-                await transcriptionCoordinator.setNemotron35PromptId(config.resolvedNemotron35Language.promptId)
-                transcriber = try await transcriptionCoordinator.getLoadedNemotron35Transcriber()
+                transcriber = try await transcriptionCoordinator.getLoadedNemotron35Transcriber(language: streamingLanguage)
             } catch {
                 await MainActor.run {
                     self.handleNemotronStreamingRuntimeFailure(error: error, sessionID: sessionID)
@@ -14202,6 +14257,7 @@ public final class MuesliController: NSObject {
                 let sessionID = UUID()
                 isNemotron35Streaming = true
                 nemotron35StreamingSessionID = sessionID
+                streamingLanguage = config.resolvedNemotron35Language
                 previousStreamText = ""
                 dictationStartedAt = Date()
                 dictationCaptureSessionID = sessionID
@@ -14438,7 +14494,7 @@ public final class MuesliController: NSObject {
         let outputMode = currentDictationOutputMode
         fputs("[muesli-native] Nemotron streaming stop, got \(finalText.count) chars\n", stderr)
         // Preserve every recovered word; a failed session may end mid-phrase.
-        let recognized = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(finalText)
+        let recognized = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(ChineseTranscriptionOutput.apply(finalText, language: streamingLanguage.rawValue))
         let cleaned = (recoveredAfterFailure ? recognized : FillerWordFilter.apply(recognized))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldPersistTargetApp = DictationAttributionPolicy.shouldPersist(
@@ -14851,6 +14907,7 @@ public final class MuesliController: NSObject {
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: fallbackBackend,
+                            canaryPair: self.config.canaryPair,
                             cohereLanguage: transcriptionLanguage,
                             bodhanLanguage: bodhanTranscriptionLanguage,
                             bodhanOutputMode: bodhanTranscriptionOutputMode,
@@ -14884,6 +14941,9 @@ public final class MuesliController: NSObject {
                                 SpeechTranscriptionResult(text: transcript, segments: [],
                                     bodhanMeasurement: liveContext?.session.bodhanMeasurement(for: transcript)),
                                 backend: transcriptionBackend,
+                                outputLanguage: TranscriptionCoordinator.chineseOutputLanguage(backend: transcriptionBackend,
+                                    whisper: whisperTranscriptionLanguage, qwen: self.config.resolvedQwen3AsrLanguage,
+                                    cohere: transcriptionLanguage, nemotron: self.config.resolvedNemotron35Language),
                                 enablePostProcessor: self.canRunTranscriptCleanup(option: ppOption),
                                 customWords: self.serializedCustomWords(),
                                 appContext: promptContext,
@@ -14893,6 +14953,7 @@ public final class MuesliController: NSObject {
                             try await self.transcriptionCoordinator.transcribeDictation(
                                 at: wavURL,
                                 backend: transcriptionBackend,
+                                canaryPair: self.config.canaryPair,
                                 cohereLanguage: transcriptionLanguage,
                                 bodhanLanguage: bodhanTranscriptionLanguage,
                                 bodhanOutputMode: bodhanTranscriptionOutputMode,
@@ -15331,7 +15392,7 @@ public final class MuesliController: NSObject {
               !isMeetingRecording(), !isStartingMeetingRecording,
               appState.modelFileMutationCount == 0, ensureNoMeetingRetranscription(),
               canBeginDictationInteraction else { return }
-        guard downloadedBackendOptions().contains(backend) else {
+        guard backend.supportsDictation, downloadedBackendOptions().contains(backend) else {
             presentErrorAlert(title: "Choose a local transcription model",
                               message: "Download and select a local model in Models, then retry this recording.")
             return
@@ -15367,6 +15428,7 @@ public final class MuesliController: NSObject {
                     await self.configureTranscriptCleanupForRuntime(option: ppOption)
                     let result = try await self.transcriptionCoordinator.transcribeDictation(
                         at: audio, backend: backend,
+                        canaryPair: self.config.canaryPair,
                         cohereLanguage: settings.resolvedCohereLanguage,
                         bodhanLanguage: settings.resolvedBodhanLanguage,
                         bodhanOutputMode: settings.resolvedBodhanOutputMode,
@@ -15708,14 +15770,7 @@ public final class MuesliController: NSObject {
     }
 
     func serializedCustomWords() -> [[String: Any]] {
-        config.customWords.map { word in
-            var dict: [String: Any] = ["word": word.word]
-            if let replacement = word.replacement {
-                dict["replacement"] = replacement
-            }
-            dict["matchingThreshold"] = word.matchingThreshold
-            return dict
-        }
+        config.customWords.map(\.runtimeDictionary)
     }
 }
 

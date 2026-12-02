@@ -31,7 +31,6 @@ case "${shard}" in
       GlobalSearchWorkerTests
       GlobalSearchPresentationTests
       GranolaImportTests
-      ComputerUseSettingsTests
       ComputerUseLocalPlannerTests
       ComputerUseLocalPlannerBenchmarkTests
       ComputerUseExecutorTests
@@ -106,7 +105,6 @@ case "${shard}" in
       ProductAnalyticsModelTests
       DictionaryFileOperationsTests
       CustomWordDictionaryTests
-      ModelDownloadCoordinatorTests
       BodhanBackendTests
       BodhanArtifactValidationTests
       BodhanLifecycleTests
@@ -121,6 +119,11 @@ case "${shard}" in
     ;;
   dictation-transcription)
     filters=(
+      # Mirror deadlines and fixture handshakes need a responsive runner. The
+      # suite still starts concurrent transfers within individual test cases.
+      ModelDownloadCoordinatorTests
+      # Settings planner deadline tests also need predictable main-actor scheduling.
+      ComputerUseSettingsTests
       NotchIndicatorTests
       FeedbackCaptureLifecycleTests
       FeedbackCapturePillTests

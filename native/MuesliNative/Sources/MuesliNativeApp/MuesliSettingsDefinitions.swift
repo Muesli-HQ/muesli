@@ -1,3 +1,4 @@
+import FluidAudio
 import AppKit
 import MuesliCore
 
@@ -577,7 +578,8 @@ extension MuesliController {
             read: { $0.dictationProvider }) { value in
             if let provider = DictationProvider(rawValue: value) { self.selectDictationProvider(provider) }
         }
-        let backends = BackendOption.compatibleOptions()
+        let compatibleBackends = BackendOption.compatibleOptions()
+        let backends = compatibleBackends.filter(\.supportsDictation)
         func backendID(_ option: BackendOption) -> String { option.backend + ":" + option.model }
         add("dictation_model", "Dictation model", backends.map { .init(id: backendID($0), label: $0.label) },
             read: { ($0.dictationProvider == DictationProvider.local.rawValue ? "" : "fallback:") + $0.sttBackend + ":" + $0.sttModel }, unavailable: { value in
@@ -598,6 +600,24 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        var pairs = [Choice(id: "en-en", label: "English transcription")]
+        for language in CanaryLanguage.allCases where language != .english {
+            let code = language.rawValue
+            let name = Locale.current.localizedString(forLanguageCode: code) ?? code
+            pairs.append(.init(id: code + "-" + code, label: name + " transcription"))
+            pairs.append(.init(id: "en-" + code, label: "English → " + name))
+            pairs.append(.init(id: code + "-en", label: name + " → English"))
+        }
+        let canary = FluidCatalogModel.canary.option
+        add("canary_language_pair", "Canary transcription and translation", pairs, read: { $0.canaryPair },
+            activation: .init(label: canary.label, targets: [.init(id: "dictation_model", label: "Dictation")],
+                              compatibleChoices: { _ in [backendID(canary)] },
+                              unavailable: { _ in
+                                  self.selectedDictationProvider == .local && self.selectedBackend == canary
+                                      ? nil : "Activate Canary for dictation or save this language choice for later."
+                              })) { value in
+            self.updateConfig { $0.canaryPair = value }
+        }
         textMenu("parakeet_language", "Parakeet language", ParakeetLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.parakeetLanguage)
         textMenu("qwen_language", "Qwen language", Qwen3AsrLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.qwen3AsrLanguage)
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },
@@ -700,7 +720,7 @@ extension MuesliController {
             }) { value in
             if let option = backends.first(where: { backendID($0) == value }) { self.selectBackend(option) }
         }
-        let meetingModels = backends.filter(\.supportsMeetingTranscription)
+        let meetingModels = compatibleBackends.filter(\.supportsMeetingTranscription)
         add("meeting_model", "Final meeting transcript model", meetingModels.map { .init(id: backendID($0), label: $0.label) },
             read: { $0.meetingTranscriptionBackend + ":" + $0.meetingTranscriptionModel }, unavailable: { value in
                 if self.config.enableLiveStreamingPartials && self.config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript {
@@ -808,29 +828,38 @@ extension MuesliController {
             self.updateConfig { $0.quilBackend = model.quilBackend.backend; $0.quilModel = model.quilModelID }
             if self.config.enableQuilMode { _ = self.ensureQuilModelIsAvailable() }
         }
-        func thinking(_ id: String, _ label: String, model: @escaping (AppConfig) -> String, key: WritableKeyPath<AppConfig, ReasoningEffort?>) {
-            let efforts = ReasoningEffortPolicy.selectableEfforts(for: model(config))
+        func thinking(
+            _ id: String, _ label: String,
+            policy: @escaping (AppConfig) -> ReasoningEffortPolicy?,
+            model: @escaping (AppConfig) -> String,
+            key: WritableKeyPath<AppConfig, ReasoningEffort?>
+        ) {
+            func choices(_ config: AppConfig) -> [ReasoningEffort] {
+                policy(config)?.selectableEfforts(for: model(config)) ?? []
+            }
+            let efforts = choices(config)
             guard !efforts.isEmpty else { return }
             add(id, label, efforts.map { .init(id: $0.rawValue, label: $0.label) },
-                read: { ReasoningEffortPolicy.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
+                read: { policy($0)?.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
                 presentation: .discreteSlider,
                 unavailable: { value in
-                    ReasoningEffortPolicy.selectableEfforts(for: model(self.config)).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
+                    choices(self.config).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
                 }) { value in self.updateConfig { $0[keyPath: key] = ReasoningEffort(rawValue: value) } }
         }
-        thinking("cua_thinking", "Computer use thinking", model: { ComputerUsePlannerClient.plannerModel(for: $0) }, key: \.computerUseReasoningEffort)
-        thinking("cleanup_thinking", "Transcript cleanup thinking", model: {
-            TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0)
-        }, key: \.transcriptCleanupReasoningEffort)
-        thinking("summary_thinking", "Meeting summary thinking", model: {
-            if $0.meetingSummaryBackend == MeetingSummaryBackendOption.chatGPT.backend {
-                return $0.chatGPTModel.isEmpty ? SummaryModelPreset.chatGPTModels.first?.id ?? "" : $0.chatGPTModel
+        func settingsPolicy(_ backend: String) -> ReasoningEffortPolicy? {
+            switch backend {
+            case LLMBackendOption.openAI.backend: return .openAI
+            case LLMBackendOption.chatGPT.backend: return .chatGPT
+            default: return nil
             }
-            if $0.meetingSummaryBackend == MeetingSummaryBackendOption.openAI.backend {
-                return $0.openAIModel.isEmpty ? SummaryModelPreset.openAIModels.first?.id ?? "" : $0.openAIModel
-            }
-            return ""
-        }, key: \.meetingSummaryReasoningEffort)
+        }
+        thinking("cua_thinking", "Computer use thinking", policy: { _ in .chatGPT },
+            model: ComputerUsePlannerClient.plannerModel(for:), key: \.computerUseReasoningEffort)
+        thinking("cleanup_thinking", "Transcript cleanup thinking", policy: { settingsPolicy($0.postProcessorBackend) },
+            model: { TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0) },
+            key: \.transcriptCleanupReasoningEffort)
+        thinking("summary_thinking", "Meeting summary thinking", policy: { settingsPolicy($0.meetingSummaryBackend) },
+            model: MeetingTextGenerationClient.model, key: \.meetingSummaryReasoningEffort)
         let summaryLimits = Set(MeetingSummaryOutputPolicy.presets + [config.meetingSummaryMaxOutputTokens].compactMap { $0 }).sorted()
         add("summary_output_limit", "Meeting summary output token limit",
             [Choice(id: "0", label: "No added limit (default)")] + summaryLimits.map {
