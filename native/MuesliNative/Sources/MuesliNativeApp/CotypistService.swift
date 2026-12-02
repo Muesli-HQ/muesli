@@ -391,12 +391,15 @@ final class CotypistService {
         if let draft = draftLines(lines, caret: caret, typed: typed) {
             lines.removeSubrange(draft)
         }
-        lines = lines.filter { !repeatsTypedText($0.text, typed: typed) }
+        // On the main actor for every suggestion: the draft is split once, and only lines within the
+        // budget, from the field upwards, are compared with it.
+        let typedWords = words(typed)
         var kept: [String] = []
         var length = 0
         for line in lines.reversed() {
             let text = line.text.trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }
+            guard !repeatsTypedText(text, typedWords: typedWords) else { continue }
             guard length + text.count <= maxCharacters else { break }
             kept.insert(text, at: 0)
             length += text.count + 1
@@ -470,7 +473,11 @@ final class CotypistService {
     /// word for word in `typed` and covers two-thirds of the line. Words merely shared, scattered
     /// through a long draft ("I think", "works for"), don't count.
     static func repeatsTypedText(_ line: String, typed: String) -> Bool {
-        let line = words(line), typed = words(typed)
+        repeatsTypedText(line, typedWords: words(typed))
+    }
+
+    static func repeatsTypedText(_ line: String, typedWords typed: [Substring]) -> Bool {
+        let line = words(line)
         guard line.count >= 4, typed.count >= 4 else { return false }
         // The longest run of words the line and `typed` share, in order.
         var longest = 0..<0

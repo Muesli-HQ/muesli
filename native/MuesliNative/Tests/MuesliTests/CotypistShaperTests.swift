@@ -216,6 +216,15 @@ struct CotypistShaperTests {
         #expect(CotypistService.repeatsTypedText("ship it on Monday, let me know what works", typed: typed))
     }
 
+    @Test("a line repeating the user's text is dropped without using up the screen budget")
+    @MainActor
+    func screenTextRepeatOutsideBudget() {
+        let typed = "I think that we should ship it on Monday, let me know what works for you and I will set it up"
+        let lines = ocrLines(["Agenda for Monday", "ship it on Monday, let me know what works", "OK"])
+        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed, maxCharacters: 25)
+            == "Agenda for Monday\nOK")
+    }
+
     @Test("with the caret's frame, the draft is the caret's line and its wrapped lines above, however misread")
     @MainActor
     func screenTextAtCaret() {
