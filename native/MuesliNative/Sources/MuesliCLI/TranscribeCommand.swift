@@ -1268,6 +1268,7 @@ struct ConfiguredCLIMeetingSummarizer: MeetingSummarizing {
 }
 
 struct CLISummaryConfig: Decodable {
+    var meetingSummaryReasoningEffort: ReasoningEffort?
     var meetingSummaryBackend = "chatgpt"
     var meetingSummaryMaxOutputTokens: Int? = nil
     var openAIAPIKey = ""
@@ -1290,6 +1291,7 @@ struct CLISummaryConfig: Decodable {
     var claudeCodeExecutablePath = ""
 
     enum CodingKeys: String, CodingKey {
+        case meetingSummaryReasoningEffort = "meeting_summary_reasoning_effort"
         case meetingSummaryBackend = "meeting_summary_backend"
         case meetingSummaryMaxOutputTokens = "meeting_summary_max_output_tokens"
         case openAIAPIKey = "openai_api_key"
@@ -1316,6 +1318,7 @@ struct CLISummaryConfig: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        meetingSummaryReasoningEffort = try? container.decode(ReasoningEffort.self, forKey: .meetingSummaryReasoningEffort)
         meetingSummaryBackend = try container.decodeIfPresent(String.self, forKey: .meetingSummaryBackend) ?? meetingSummaryBackend
         meetingSummaryMaxOutputTokens = MeetingSummaryOutputPolicy.normalizedLimit(
             try? container.decode(Int.self, forKey: .meetingSummaryMaxOutputTokens)
@@ -1394,7 +1397,6 @@ enum CLISummaryError: LocalizedError {
 }
 
 enum CLISummaryClient {
-    private static let defaultOpenAIModel = "gpt-6.1-sol"
     private static let defaultAnthropicModel = "claude-sonnet-5-5"
     private static let defaultOpenRouterModel = "openrouter/free"
 
@@ -1424,7 +1426,8 @@ enum CLISummaryClient {
                 backend: "OpenAI",
                 url: URL(string: "https://api.openai.com/v1/responses")!,
                 apiKey: key,
-                model: config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel,
+                model: config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel,
+                reasoningEffort: config.meetingSummaryReasoningEffort,
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens
@@ -1564,16 +1567,18 @@ enum CLISummaryClient {
         "Meeting title: \(title)\n\nRaw transcript:\n\(transcript)"
     }
 
-    private static func responsesSummary(backend: String, url: URL, apiKey: String, model: String, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
+    private static func responsesSummary(backend: String, url: URL, apiKey: String, model: String, reasoningEffort: ReasoningEffort?, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
         var body: [String: Any] = [
             "model": model,
             "input": [
                 ["role": "system", "content": systemPrompt()],
                 ["role": "user", "content": userPrompt(transcript: transcript, title: title)],
             ],
-            "reasoning": ["effort": "low"],
             "text": ["verbosity": "low"],
         ]
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
+            body["reasoning"] = ["effort": effort]
+        }
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(maxOutputTokens) { body["max_output_tokens"] = limit }
         let data = try await postJSON(url: url, apiKey: apiKey, body: body, backend: backend)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],

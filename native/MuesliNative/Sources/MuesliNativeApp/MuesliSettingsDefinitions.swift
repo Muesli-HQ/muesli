@@ -828,29 +828,38 @@ extension MuesliController {
             self.updateConfig { $0.quilBackend = model.quilBackend.backend; $0.quilModel = model.quilModelID }
             if self.config.enableQuilMode { _ = self.ensureQuilModelIsAvailable() }
         }
-        func thinking(_ id: String, _ label: String, model: @escaping (AppConfig) -> String, key: WritableKeyPath<AppConfig, ReasoningEffort?>) {
-            let efforts = ReasoningEffortPolicy.selectableEfforts(for: model(config))
+        func thinking(
+            _ id: String, _ label: String,
+            policy: @escaping (AppConfig) -> ReasoningEffortPolicy?,
+            model: @escaping (AppConfig) -> String,
+            key: WritableKeyPath<AppConfig, ReasoningEffort?>
+        ) {
+            func choices(_ config: AppConfig) -> [ReasoningEffort] {
+                policy(config)?.selectableEfforts(for: model(config)) ?? []
+            }
+            let efforts = choices(config)
             guard !efforts.isEmpty else { return }
             add(id, label, efforts.map { .init(id: $0.rawValue, label: $0.label) },
-                read: { ReasoningEffortPolicy.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
+                read: { policy($0)?.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
                 presentation: .discreteSlider,
                 unavailable: { value in
-                    ReasoningEffortPolicy.selectableEfforts(for: model(self.config)).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
+                    choices(self.config).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
                 }) { value in self.updateConfig { $0[keyPath: key] = ReasoningEffort(rawValue: value) } }
         }
-        thinking("cua_thinking", "Computer use thinking", model: { ComputerUsePlannerClient.plannerModel(for: $0) }, key: \.computerUseReasoningEffort)
-        thinking("cleanup_thinking", "Transcript cleanup thinking", model: {
-            TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0)
-        }, key: \.transcriptCleanupReasoningEffort)
-        thinking("summary_thinking", "Meeting summary thinking", model: {
-            if $0.meetingSummaryBackend == MeetingSummaryBackendOption.chatGPT.backend {
-                return $0.chatGPTModel.isEmpty ? SummaryModelPreset.chatGPTModels.first?.id ?? "" : $0.chatGPTModel
+        func settingsPolicy(_ backend: String) -> ReasoningEffortPolicy? {
+            switch backend {
+            case LLMBackendOption.openAI.backend: return .openAI
+            case LLMBackendOption.chatGPT.backend: return .chatGPT
+            default: return nil
             }
-            if $0.meetingSummaryBackend == MeetingSummaryBackendOption.openAI.backend {
-                return $0.openAIModel.isEmpty ? SummaryModelPreset.openAIModels.first?.id ?? "" : $0.openAIModel
-            }
-            return ""
-        }, key: \.meetingSummaryReasoningEffort)
+        }
+        thinking("cua_thinking", "Computer use thinking", policy: { _ in .chatGPT },
+            model: ComputerUsePlannerClient.plannerModel(for:), key: \.computerUseReasoningEffort)
+        thinking("cleanup_thinking", "Transcript cleanup thinking", policy: { settingsPolicy($0.postProcessorBackend) },
+            model: { TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0) },
+            key: \.transcriptCleanupReasoningEffort)
+        thinking("summary_thinking", "Meeting summary thinking", policy: { settingsPolicy($0.meetingSummaryBackend) },
+            model: MeetingTextGenerationClient.model, key: \.meetingSummaryReasoningEffort)
         let summaryLimits = Set(MeetingSummaryOutputPolicy.presets + [config.meetingSummaryMaxOutputTokens].compactMap { $0 }).sorted()
         add("summary_output_limit", "Meeting summary output token limit",
             [Choice(id: "0", label: "No added limit (default)")] + summaryLimits.map {

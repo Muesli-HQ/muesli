@@ -1135,97 +1135,6 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
     }
 }
 
-enum ReasoningEffort: String, CaseIterable, Codable, Sendable {
-    case off = "none"
-    case minimal
-    case low
-    case medium
-    case high
-    case xhigh
-    case max
-
-    var label: String {
-        switch self {
-        case .off: return "None"
-        case .minimal: return "Minimal"
-        case .low: return "Low"
-        case .medium: return "Medium"
-        case .high: return "High"
-        case .xhigh: return "Extra High"
-        case .max: return "Maximum"
-        }
-    }
-}
-
-/// Centralizes the reasoning capabilities shared by OpenAI API and ChatGPT
-/// account-backed requests. Unsupported preferences fall back to the selected
-/// model's default rather than sending an invalid API value.
-enum ReasoningEffortPolicy {
-    private struct Capabilities {
-        let efforts: [ReasoningEffort]
-        let defaultEffort: ReasoningEffort
-    }
-
-    static func selectableEfforts(for model: String) -> [ReasoningEffort] {
-        capabilities(for: model)?.efforts ?? []
-    }
-
-    static func defaultEffort(for model: String) -> ReasoningEffort? {
-        capabilities(for: model)?.defaultEffort
-    }
-
-    static func resolvedEffort(
-        for model: String,
-        preferred: ReasoningEffort?
-    ) -> ReasoningEffort? {
-        guard let capabilities = capabilities(for: model) else { return nil }
-        if let preferred, capabilities.efforts.contains(preferred) {
-            return preferred
-        }
-        return capabilities.defaultEffort
-    }
-
-    static func apiValue(for model: String, preferred: ReasoningEffort? = nil) -> String? {
-        resolvedEffort(for: model, preferred: preferred)?.rawValue
-    }
-
-    private static func capabilities(for model: String) -> Capabilities? {
-        switch model.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "gpt-5.4-mini", "gpt-5.4", "gpt-5.4-nano", "gpt-5.2":
-            return Capabilities(
-                efforts: [.off, .low, .medium, .high, .xhigh],
-                defaultEffort: .off
-            )
-        case "gpt-5.4-pro":
-            return Capabilities(efforts: [.medium, .high, .xhigh], defaultEffort: .medium)
-        case "gpt-6-astra":
-            return Capabilities(
-                efforts: [.low, .medium, .high, .xhigh, .max],
-                defaultEffort: .high
-            )
-        case "gpt-6.1-sol":
-            return Capabilities(
-                efforts: [.low, .medium, .high, .xhigh, .max],
-                defaultEffort: .medium
-            )
-        case "gpt-6-sol", "gpt-6-luna":
-            return Capabilities(
-                efforts: [.off, .low, .medium, .high, .xhigh, .max],
-                defaultEffort: .medium
-            )
-        case "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna":
-            return Capabilities(
-                efforts: [.off, .low, .medium, .high, .xhigh, .max],
-                defaultEffort: .high
-            )
-        case "gpt-5-mini":
-            return Capabilities(efforts: [.minimal, .low, .medium, .high], defaultEffort: .medium)
-        default:
-            return nil
-        }
-    }
-}
-
 struct SummaryModelPreset {
     let id: String
     let label: String
@@ -1234,7 +1143,10 @@ struct SummaryModelPreset {
 
     // Verified model metadata; see docs/meeting-chat-architecture.md.
     static let openAIModels: [SummaryModelPreset] = [
-        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol (default)", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
@@ -1242,7 +1154,10 @@ struct SummaryModelPreset {
     ]
 
     static let chatGPTModels: [SummaryModelPreset] = [
-        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol (default)", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 272_000),
+        SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 500_000),
         SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra"),
         SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol"),
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna"),
@@ -1263,6 +1178,9 @@ struct SummaryModelPreset {
 
     static let chatGPTTranscriptCleanupModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna (default)"),
+        SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol"),
+        SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra"),
+        SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
         SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra"),
         SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol"),
@@ -1273,12 +1191,7 @@ struct SummaryModelPreset {
         "gpt-5.4-nano",
     ]
 
-    static let computerUsePlannerModels: [SummaryModelPreset] = [
-        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol (default)"),
-        SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra"),
-        SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol"),
-        SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna"),
-    ]
+    static let computerUsePlannerModels = chatGPTModels
 
     static let openRouterModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "openrouter/free", label: "OpenRouter Free (default)"),

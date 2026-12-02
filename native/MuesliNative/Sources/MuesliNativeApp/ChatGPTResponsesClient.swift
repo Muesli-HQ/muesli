@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 
 enum ChatGPTResponsesError: LocalizedError {
     case backendFailed(statusCode: Int, message: String)
@@ -291,7 +292,7 @@ enum ChatGPTResponsesClient {
                 "content": [["type": "input_text", "text": userPrompt]] + images.map(\.responsesContent),
             ] as [String: Any]],
         ]
-        if let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if let effort = ReasoningEffortPolicy.chatGPT.apiValue(for: model, preferred: reasoningEffort) {
             var reasoning = ["effort": effort]
             if includeReasoningSummary, effort != "none" { reasoning["summary"] = "auto" }
             body["reasoning"] = reasoning

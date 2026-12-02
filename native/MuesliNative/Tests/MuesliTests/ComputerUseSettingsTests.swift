@@ -652,6 +652,32 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test func terraReasoningChoicesFollowConnectionAndPreservePreference() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig {
+                $0.meetingSummaryBackend = "openai"
+                $0.openAIModel = "gpt-6.1-terra"
+                $0.chatGPTModel = "gpt-6.1-terra"
+                $0.postProcessorBackend = "openai"
+                $0.postProcessorOpenAIModel = "gpt-6.1-terra"
+                $0.computerUsePlannerModel = "gpt-6.1-terra"
+            }
+            let settings = controller.settingsDefinitions()
+            for id in ["summary_thinking", "cleanup_thinking"] {
+                let setting = try #require(settings.first { $0.id == id })
+                #expect(setting.choices.contains { $0.id == "none" })
+                try await controller.applySetting(id, value: "none")
+            }
+            let planner = try #require(settings.first { $0.id == "cua_thinking" })
+            #expect(!planner.choices.contains { $0.id == "none" })
+            controller.updateConfig { $0.meetingSummaryBackend = "chatgpt" }
+            let account = try #require(controller.settingsDefinitions().first { $0.id == "summary_thinking" })
+            #expect(!account.choices.contains { $0.id == "none" })
+            #expect(store.load().meetingSummaryReasoningEffort == .off)
+            #expect(store.load().transcriptCleanupReasoningEffort == .off)
+        }
+    }
+
     @Test func canonicalSettingPersistsThroughSharedExecutor() async throws {
         try await withShortcutSettings { controller, config in
             let definition = try #require(controller.settingsDefinitions().first { $0.id == "feedback_capture_draw_modifier" })
