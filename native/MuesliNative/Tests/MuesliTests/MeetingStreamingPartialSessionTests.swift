@@ -14,6 +14,30 @@ struct MeetingStreamingPartialSessionTests {
         #expect(ParakeetEOUMeetingPartialEngine.unambiguousControls(in: vocab).isEmpty)
     }
 
+    @Test("Traditional live meeting chunks display converted copies and retain raw text")
+    func traditionalLiveChunkDisplayCopy() {
+        let raw = [
+            SpeechSegment(start: 1, end: 2, text: "头"),
+            SpeechSegment(start: 2, end: 3, text: "发"),
+        ]
+
+        let display = MeetingSession.liveDisplaySegments(raw, language: "zh-TW")
+
+        #expect(display.map(\.text) == ["頭", "髮"])
+        #expect(raw.map(\.text) == ["头", "发"])
+        #expect(display.map(\.start) == [1, 2])
+        #expect(display.map(\.end) == [2, 3])
+    }
+
+    @Test("Traditional captions convert the visible tail without changing raw recognition")
+    func traditionalCaptionPreview() {
+        let raw = String(repeating: "开", count: 2_000) + "头发"
+        let preview = MeetingSession.captionPreview(raw, language: "zh-TW")
+        #expect(preview.count == 2_000)
+        #expect(preview.hasSuffix("頭髮"))
+        #expect(MeetingSession.captionPreview(raw, language: nil) == raw)
+    }
+
     @Test("successful streaming text and silence never invoke recorded-audio transcription")
     func streamingSuccessSkipsBatch() async {
         let timing = MeetingChunkTimingSnapshot(startSampleIndex: 0, sampleCount: 16_000)

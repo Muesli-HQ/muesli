@@ -229,10 +229,14 @@ final class RecordedAudioDiarizationSession {
 actor MeetingRecordingTranscriber {
     static let windowSeconds: Double = 5
     static let overlapSeconds: Double = 0.4
+    private static let overlapTokenExpression = try! NSRegularExpression(pattern: #"\p{Han}|[\p{L}\p{N}&&[^\p{Han}]]+|[^\s]"#)
+    private static let hanCharacterExpression = try? NSRegularExpression(pattern: #"\p{Han}"#)
+    private static let kanaHangulExpression = try? NSRegularExpression(pattern: #"[\p{Hiragana}\p{Katakana}\p{Hangul}]"#)
 
     func transcribe(
         url: URL,
         preserveWordTimes: Bool = false,
+        outputLanguage: String? = nil,
         infer: @Sendable (URL) async throws -> SpeechTranscriptionResult,
         progress: @Sendable (Double, String) async -> Void
     ) async throws -> SpeechTranscriptionResult {
@@ -244,12 +248,19 @@ actor MeetingRecordingTranscriber {
         while let window = try reader.next() {
             let result = try await infer(window.url)
             try Task.checkCancellation()
-            let addition = Self.removingOverlap(previous: previousWindowText, next: result.text)
+            let addition = Self.removingOverlap(
+                previous: previousWindowText,
+                next: result.text,
+                outputLanguage: outputLanguage
+            )
             // A silent window breaks the shared-word boundary. Never match text
             // from an earlier, non-overlapping speech region.
             previousWindowText = String(result.text.suffix(400))
             if !addition.isEmpty {
-                transcript += transcript.isEmpty ? addition : " " + addition
+                let joinsHanRun = Self.isChineseOutput(outputLanguage)
+                    && ChineseTranscriptionOutput.joinsHanBoundary(previous: transcript, next: addition)
+                let separator = transcript.isEmpty || joinsHanRun ? "" : " "
+                transcript += separator + addition
                 if preserveWordTimes, let words = Self.timedWords(for: addition, in: result.segments, offset: window.start) {
                     segments.append(contentsOf: words)
                 } else {
@@ -257,9 +268,11 @@ actor MeetingRecordingTranscriber {
                 }
             }
             try FileManager.default.removeItem(at: window.url)
-            await progress(window.fraction, String(transcript.suffix(2_000)))
+            let preview = String(transcript.suffix(2_000))
+            await progress(window.fraction, ChineseTranscriptionOutput.apply(preview, language: outputLanguage))
         }
         return SpeechTranscriptionResult(text: transcript, segments: segments)
+            .convertingChineseOutput(language: outputLanguage)
     }
 
     /// Match backwards so deduplicated overlap words and filtered fillers cannot reappear.
@@ -277,8 +290,36 @@ actor MeetingRecordingTranscriber {
     }
 
     /// Only reconcile the short shared boundary; never deduplicate the body of a chunk.
-    static func removingOverlap(previous: String, next: String) -> String {
-        let old = previous.suffix(400).split(whereSeparator: \.isWhitespace)
+    static func removingOverlap(previous: String, next: String, outputLanguage: String? = nil) -> String {
+        let previousTail = String(previous.suffix(400))
+        if isChineseOutput(outputLanguage),
+           supportsHanOverlap(previousTail), supportsHanOverlap(next) {
+            // Compare whole Latin words and individual Han characters. Matching
+            // a suffix of an English word would drop real speech ("model"/"let").
+            func tokens(_ text: String) -> [Substring] {
+                let pattern = Self.overlapTokenExpression
+                return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+                    Range($0.range, in: text).map { text[$0] }
+                }
+            }
+            var old = tokens(previousTail)
+            while old.last?.first?.isPunctuation == true { old.removeLast() }
+            let new = tokens(next)
+            for count in (1...16).reversed() where count <= min(old.count, new.count) {
+                let prefix = new.prefix(count)
+                guard old.suffix(count).elementsEqual(prefix), let last = prefix.last,
+                      prefix.filter({ containsHan(String($0)) }).count >= 2
+                        || prefix.contains(where: { $0.first?.isLetter == true && !containsHan(String($0)) })
+                else { continue }
+                var rest = next[last.endIndex...].drop(while: \.isWhitespace)
+                if previousTail.last?.isPunctuation == true, rest.first?.isPunctuation == true {
+                    rest = rest.dropFirst()
+                }
+                return String(rest)
+            }
+        }
+
+        let old = previousTail.split(whereSeparator: \.isWhitespace)
         let new = next.split(whereSeparator: \.isWhitespace)
         func key(_ word: Substring) -> String {
             word.lowercased().trimmingCharacters(in: .punctuationCharacters)
@@ -292,6 +333,29 @@ actor MeetingRecordingTranscriber {
             }
         }
         return next.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func supportsHanOverlap(_ text: String) -> Bool {
+        guard containsHan(text), let expression = kanaHangulExpression else {
+            return false
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        return expression.firstMatch(in: text, range: range) == nil
+    }
+
+    private static func isChineseOutput(_ language: String?) -> Bool {
+        guard let language = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return language == "zh" || language.hasPrefix("zh-")
+    }
+
+    private static func containsHan(_ text: String) -> Bool {
+        guard !text.isEmpty, let expression = hanCharacterExpression else {
+            return false
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        return expression.firstMatch(in: text, range: range) != nil
     }
 }
 

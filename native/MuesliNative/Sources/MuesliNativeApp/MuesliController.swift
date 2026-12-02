@@ -937,6 +937,7 @@ public final class MuesliController: NSObject {
     private var _streamingDictationController: Any?  // StreamingDictationController (macOS 15+)
     private var isNemotron35Streaming = false
     private var nemotron35StreamingSessionID: UUID?
+    private var streamingLanguage = Nemotron35Language.defaultLanguage
     private var previousStreamText = ""
     private var openWindowCount = 0
     private var capturedDictationContext: DictationContext?
@@ -1457,8 +1458,8 @@ public final class MuesliController: NSObject {
                 let ppOption = self.runtimePostProcessorOption()
                 if #available(macOS 15, *) {
                     await self.configureTranscriptCleanupForRuntime(option: ppOption)
-                    await self.transcriptionCoordinator.setNemotron35PromptId(
-                        self.config.resolvedNemotron35Language.promptId
+                    await self.transcriptionCoordinator.setNemotron35Language(
+                        self.config.resolvedNemotron35Language
                     )
                 }
                 guard self.dictationBackendPreparation.owns(preparation) else { return }
@@ -3822,7 +3823,7 @@ public final class MuesliController: NSObject {
             guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
             // Push the selected Nemotron 3.5 language before preload so the loaded
             // transcriber is conditioned on the right prompt_id.
-            await self.transcriptionCoordinator.setNemotron35PromptId(self.config.resolvedNemotron35Language.promptId)
+            await self.transcriptionCoordinator.setNemotron35Language(self.config.resolvedNemotron35Language)
             guard self.dictationBackendPreparation.owns(preparation) else { return }
             let ppOption = self.runtimePostProcessorOption()
             await self.configureTranscriptCleanupForRuntime(option: ppOption)
@@ -3885,7 +3886,7 @@ public final class MuesliController: NSObject {
             await self.cleanupSwapRecoveryTask?.value
             guard self.dictationBackendPreparation.owns(preparation) else { return }
             await self.configureTranscriptCleanupForRuntime()
-            await self.transcriptionCoordinator.setNemotron35PromptId(self.config.resolvedNemotron35Language.promptId)
+            await self.transcriptionCoordinator.setNemotron35Language(self.config.resolvedNemotron35Language)
             let prepared = await self.prepareDictationBackend(option, preparation: preparation)
             if prepared {
                 await self.preloadOptionalTranscriptionResources(
@@ -4009,7 +4010,7 @@ public final class MuesliController: NSObject {
     /// Update the Nemotron 3.5 dictation language and push the prompt_id to the runtime.
     func setNemotron35Language(_ language: Nemotron35Language) async {
         updateConfig { $0.nemotron35Language = language.rawValue }
-        await transcriptionCoordinator.setNemotron35PromptId(language.promptId)
+        await transcriptionCoordinator.setNemotron35Language(language)
     }
 
     func selectMeetingTranscriptionBackend(_ option: BackendOption, requireDownloaded: Bool = true) {
@@ -7233,7 +7234,7 @@ public final class MuesliController: NSObject {
                     appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage
                 )
                 await self.transcriptionCoordinator.preloadMeetingVAD()
-                await self.transcriptionCoordinator.setNemotron35PromptId(snapshot.resolvedNemotron35Language.promptId)
+                await self.transcriptionCoordinator.setNemotron35Language(snapshot.resolvedNemotron35Language)
                 try Task.checkCancellation()
                 self.appState.meetingRetranscriptions[meeting.id]?.phase = .transcribing
                 let transcription = try await self.transcriptionCoordinator.transcribeRecordedAudio(
@@ -7244,6 +7245,7 @@ public final class MuesliController: NSObject {
                     bodhanOutputMode: snapshot.resolvedBodhanOutputMode,
                     whisperLanguage: snapshot.resolvedWhisperLanguage,
                     qwen3AsrLanguage: snapshot.resolvedQwen3AsrLanguage,
+                    nemotronLanguage: snapshot.resolvedNemotron35Language,
                     parakeetLanguage: snapshot.resolvedParakeetLanguage,
                     appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage,
                     progress: { [weak self] fraction, preview in
@@ -13728,7 +13730,12 @@ public final class MuesliController: NSObject {
             self.statusBarController?.setStatus(self.indicator.insertionStoppedDetail)
         }
         let delivery = BufferedDictationPreviewDelivery(deliver: { update in
-            await target.update(committedText: update.committedText, tail: update.tail)
+            if backend.supportsWhisperLanguageSelection && whisperLanguage == .chineseTraditional {
+                // Keep contextual glyphs editable until finalization.
+                return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
+                    update.committedText + update.tail, language: whisperLanguage.rawValue))
+            }
+            return await target.update(committedText: update.committedText, tail: update.tail)
         }, onResult: { [weak self] update, accepted in
             guard let self else { return }
             self.markDictationLatency("buffered_preview revision=\(update.revision) committed=\(update.committedText.utf16.count) draft=\(update.tail.utf16.count) accepted=\(accepted)", trace: previewTrace)
@@ -13928,6 +13935,7 @@ public final class MuesliController: NSObject {
         let id = UUID()
         isNemotron35Streaming = true
         nemotron35StreamingSessionID = id
+        streamingLanguage = config.resolvedNemotron35Language
         previousStreamText = ""
         dictationStartedAt = Date()
         return id
@@ -13979,6 +13987,11 @@ public final class MuesliController: NSObject {
         let stable: Substring
         if isFinal || fullText.last.map({ ".,!?;:।".contains($0) }) == true {
             stable = fullText[...]
+        } else if streamingLanguage == .chineseTraditional {
+            // Cursor deltas are permanent. Finish the phrase before resolving a
+            // contextual glyph such as 发, which can become either 發 or 髮.
+            guard let boundary = fullText.lastIndex(where: { $0.isWhitespace || $0.isPunctuation }) else { return }
+            stable = fullText[...boundary]
         } else if let boundary = fullText.lastIndex(where: { character in
             character.isWhitespace || "。、，！？；：".contains(character)
                 || character.unicodeScalars.contains { $0.properties.isIdeographic || (0x3040...0x30FF).contains($0.value) }
@@ -13987,9 +14000,10 @@ public final class MuesliController: NSObject {
         } else {
             return
         }
-        let visible = (isFinal ? TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(String(stable))
+        let recognized = (isFinal ? TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(String(stable))
             : TranscriptionEngineArtifactsFilter.stableRecognitionPrefix(String(stable)))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = ChineseTranscriptionOutput.apply(recognized, language: streamingLanguage.rawValue)
         guard visible.hasPrefix(previousStreamText) else { return }
         let delta = String(visible.dropFirst(previousStreamText.count))
         previousStreamText = visible
@@ -14046,8 +14060,7 @@ public final class MuesliController: NSObject {
                 #if DEBUG
                 if let testingBeforeNemotronStart { try await testingBeforeNemotronStart() }
                 #endif
-                await transcriptionCoordinator.setNemotron35PromptId(config.resolvedNemotron35Language.promptId)
-                transcriber = try await transcriptionCoordinator.getLoadedNemotron35Transcriber()
+                transcriber = try await transcriptionCoordinator.getLoadedNemotron35Transcriber(language: streamingLanguage)
             } catch {
                 await MainActor.run {
                     self.handleNemotronStreamingRuntimeFailure(error: error, sessionID: sessionID)
@@ -14244,6 +14257,7 @@ public final class MuesliController: NSObject {
                 let sessionID = UUID()
                 isNemotron35Streaming = true
                 nemotron35StreamingSessionID = sessionID
+                streamingLanguage = config.resolvedNemotron35Language
                 previousStreamText = ""
                 dictationStartedAt = Date()
                 dictationCaptureSessionID = sessionID
@@ -14480,7 +14494,7 @@ public final class MuesliController: NSObject {
         let outputMode = currentDictationOutputMode
         fputs("[muesli-native] Nemotron streaming stop, got \(finalText.count) chars\n", stderr)
         // Preserve every recovered word; a failed session may end mid-phrase.
-        let recognized = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(finalText)
+        let recognized = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(ChineseTranscriptionOutput.apply(finalText, language: streamingLanguage.rawValue))
         let cleaned = (recoveredAfterFailure ? recognized : FillerWordFilter.apply(recognized))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldPersistTargetApp = DictationAttributionPolicy.shouldPersist(
@@ -14927,6 +14941,9 @@ public final class MuesliController: NSObject {
                                 SpeechTranscriptionResult(text: transcript, segments: [],
                                     bodhanMeasurement: liveContext?.session.bodhanMeasurement(for: transcript)),
                                 backend: transcriptionBackend,
+                                outputLanguage: TranscriptionCoordinator.chineseOutputLanguage(backend: transcriptionBackend,
+                                    whisper: whisperTranscriptionLanguage, qwen: self.config.resolvedQwen3AsrLanguage,
+                                    cohere: transcriptionLanguage, nemotron: self.config.resolvedNemotron35Language),
                                 enablePostProcessor: self.canRunTranscriptCleanup(option: ppOption),
                                 customWords: self.serializedCustomWords(),
                                 appContext: promptContext,

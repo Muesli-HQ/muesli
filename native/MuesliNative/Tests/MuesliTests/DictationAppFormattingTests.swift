@@ -87,6 +87,24 @@ struct DictationAppFormattingTests {
         return (directory, database, store, controller, board)
     }
 
+    @Test("Traditional cursor insertion waits for phrase context and matches saved text")
+    @MainActor
+    func traditionalStreamingCursor() throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        controller.updateConfig { $0.nemotron35Language = "zh-TW" }
+        var typed = ""
+        controller.dictationOutputTestHooks = .init(pasteboard: board, typeText: { typed += $0 })
+        let id = controller.startStreamingFormattingForTesting(bundleID: nil)
+        controller.receiveStreamingFormattingForTesting("头", sessionID: id)
+        #expect(typed.isEmpty)
+        controller.receiveStreamingFormattingForTesting("头发。", sessionID: id)
+        #expect(typed == "頭髮。")
+        controller.finishStreamingFormattingForTesting("头发。发展", sessionID: id)
+        #expect(typed == "頭髮。發展")
+        #expect(try database.recentDictations().first?.rawText == typed)
+    }
+
     @Test("Only the starting app controls buffering, even after focus or settings change", arguments: [true, false])
     @MainActor
     func streamingRouting(buffered: Bool) async throws {

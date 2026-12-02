@@ -153,7 +153,7 @@ actor Nemotron35StreamingTranscriber: NemotronStreamingTranscribing {
         try await inferenceGate.withReservation(onWait: onWait) {
             guard let models = self.models else { throw TranscriberError.notLoaded }
             return try await self.transcribeChunkReserved(samples: samples, state: &state,
-                models: models, config: self.config)
+                models: models, config: self.configuration(promptId: state.promptId))
         }
     }
 

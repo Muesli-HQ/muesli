@@ -513,11 +513,12 @@ final class MeetingSession {
                     return
                 }
 
+                let previewLanguage = self.finalTranscriptOutputLanguage()
                 let mic = MeetingStreamingPartialSession(engine: engines.mic, label: "You", startsAtSegmentBoundary: false)
-                mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", text) }
+                mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", Self.captionPreview(text, language: previewLanguage)) }
                 await mic.connect()
                 let system = MeetingStreamingPartialSession(engine: engines.system, label: "Others", startsAtSegmentBoundary: false)
-                system.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("Others", text) }
+                system.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("Others", Self.captionPreview(text, language: previewLanguage)) }
                 await system.connect()
 
                 let stillRecording = self.chunkRotationQueue.sync { self.isRecording }
@@ -585,6 +586,26 @@ final class MeetingSession {
         return [SpeechSegment(start: start, end: max(end, start + 0.1), text: text)]
     }
 
+    /// The UI receives only the uncommitted tail. Bound conversion even if no
+    /// segment has been committed for a long time; the final result retains it all.
+    static func captionPreview(_ tail: String, language: String?) -> String {
+        guard ChineseTranscriptionOutput.isTraditional(language) else { return tail }
+        return ChineseTranscriptionOutput.apply(String(tail.suffix(2_000)), language: language)
+    }
+
+    private func finalTranscriptOutputLanguage() -> String? {
+        if config.enableLiveStreamingPartials {
+            switch config.resolvedMeetingLiveCaptionBackend {
+            case .appleSpeech: return nil
+            case .nemotron35 where config.resolvedNemotron35Language == .chineseTraditional: return "zh-TW"
+            case .nemotron35, .parakeetRealtimeEOU, .selectedModelBuffered: break
+            }
+        }
+        return TranscriptionCoordinator.chineseOutputLanguage(backend: currentBackend(),
+            whisper: config.resolvedWhisperLanguage, qwen: config.resolvedQwen3AsrLanguage,
+            cohere: config.resolvedCohereLanguage, nemotron: config.resolvedNemotron35Language)
+    }
+
     private func appleStreamingText(session: MeetingStreamingPartialSession?, id: UUID) async -> String? {
         guard config.enableLiveStreamingPartials,
               config.resolvedMeetingLiveCaptionBackend == .appleSpeech else { return nil }
@@ -601,6 +622,13 @@ final class MeetingSession {
         if let text = await finalizedText() { return segmentsFromFinalizedText(text, timing: timing) }
         guard !Task.isCancelled else { return [] }
         return await recordedAudio()
+    }
+
+    static func liveDisplaySegments(_ segments: [SpeechSegment], language: String?) -> [SpeechSegment] {
+        SpeechTranscriptionResult(
+            text: "",
+            segments: segments
+        ).convertingChineseOutput(language: language).segments
     }
 
     static func segmentsFromFinalizedText(_ text: String, timing: MeetingChunkTimingSnapshot) -> [SpeechSegment] {
@@ -911,6 +939,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1024,12 +1054,17 @@ final class MeetingSession {
             : .catalog(provider: finalBackend.backend, model: finalBackend.model)
         let transcriptHadFailures = micChunkHealthTracker.snapshot().failedChunkCount > 0
             || systemChunkHealthTracker.snapshot().failedChunkCount > 0
-        let rawTranscript = TranscriptFormatter.merge(
-            micSegments: protectedTranscriptInputs.micSegments,
-            systemSegments: protectedTranscriptInputs.systemSegments,
-            diarizationSegments: protectedTranscriptInputs.diarizationSegments,
-            micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
-            meetingStart: meetingStart
+        let outputLanguage = finalTranscriptOutputLanguage()
+        let rawTranscript = ChineseTranscriptionOutput.apply(
+            TranscriptFormatter.merge(
+                micSegments: protectedTranscriptInputs.micSegments,
+                systemSegments: protectedTranscriptInputs.systemSegments,
+                diarizationSegments: protectedTranscriptInputs.diarizationSegments,
+                micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
+                meetingStart: meetingStart,
+                outputLanguage: outputLanguage
+            ),
+            language: outputLanguage
         )
 
         let titleManualNotes = await manualNotesProvider?()
@@ -1217,7 +1252,11 @@ final class MeetingSession {
                 guard self.micChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitMicPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "You")
+                let displaySegments = Self.liveDisplaySegments(
+                    resolvedSegments,
+                    language: self.finalTranscriptOutputLanguage()
+                )
+                self.onChunkTranscribed?(displaySegments, "You")
             }
         } else {
             task.cancel()
@@ -1270,6 +1309,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1310,7 +1351,11 @@ final class MeetingSession {
                 guard self.systemChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitSystemPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "Others")
+                let displaySegments = Self.liveDisplaySegments(
+                    resolvedSegments,
+                    language: self.finalTranscriptOutputLanguage()
+                )
+                self.onChunkTranscribed?(displaySegments, "Others")
             }
         } else {
             task.cancel()
@@ -1503,6 +1548,8 @@ final class MeetingSession {
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
+                qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                nemotronLanguage: config.resolvedNemotron35Language,
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )
@@ -1615,6 +1662,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1651,6 +1700,8 @@ final class MeetingSession {
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
+                qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                nemotronLanguage: config.resolvedNemotron35Language,
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )
