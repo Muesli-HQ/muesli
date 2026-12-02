@@ -1593,10 +1593,10 @@ struct PostProcessorOption: Identifiable, Equatable {
     static let finetunedV4 = PostProcessorOption(
         id: "qwen35-postproc-v4",
         label: "muesli Cleanup Lite",
-        sizeLabel: CleanupModelRelease.qwen08V14.artifact.downloadSizeLabel,
+        sizeLabel: CleanupModelRelease.qwen08V15.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.",
-        downloadURL: CleanupModelRelease.qwen08V14.artifact.files[0].remoteURL,
-        filename: CleanupModelRelease.qwen08V14.artifact.modelFilename,
+        downloadURL: CleanupModelRelease.qwen08V15.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.qwen08V15.artifact.modelFilename,
         inputFormat: .muesliTrainedV12Qwen08
     )
 
@@ -1611,10 +1611,10 @@ struct PostProcessorOption: Identifiable, Equatable {
     )
 
     static let lfmV12 = PostProcessorOption(
-        id: "lfm25-cleanup-v12", label: "muesli Pro Cleanup — LFM 2.5", sizeLabel: ManagedCleanupModel.lfm.sizeLabel,
-        description: "Fine-tuned from LFM2.5-1.2B. More capable cleanup with app and screen context. LFM Open License v1.0.",
-        downloadURL: ManagedCleanupModel.lfm.files[0].remoteURL,
-        filename: ManagedCleanupModel.lfm.modelFilename, inputFormat: .muesliTrainedV12LFM)
+        id: "lfm25-cleanup-v12", label: "muesli Pro Cleanup — LFM", sizeLabel: CleanupModelRelease.lfm3.artifact.downloadSizeLabel,
+        description: "Formats dictated emails, lists and numbers using app and screen context. LFM Open License v1.0.",
+        downloadURL: CleanupModelRelease.lfm3.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.lfm3.artifact.modelFilename, inputFormat: .muesliTrainedV12LFM)
     static let qwenV12 = PostProcessorOption(
         id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV14.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.",

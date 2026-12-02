@@ -41,7 +41,7 @@ struct CleanupHFTokenizerLoader: TokenizerLoader {
 
 /// Shared native cleanup engine; raw training prompts bypass chat templates.
 actor CleanupMLXEvaluation {
-    enum Model: String, Sendable { case lfm, gemma, qwen, qwen08
+    enum Model: String, Sendable { case lfm, lfm3, gemma, qwen, qwen08
         var stop: String { self == .gemma ? "<turn|>" : "<|im_end|>" }
         func prompt(_ text: String, context: String?) -> String {
             switch self {
@@ -49,6 +49,8 @@ actor CleanupMLXEvaluation {
                 return MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: .muesliTrainedV12LFM)
             case .qwen, .qwen08:
                 return MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: self == .qwen ? .muesliTrainedV12Qwen : .muesliTrainedV12Qwen08)
+            case .lfm3:
+                return MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: .muesliTrainedV12LFM) + "<think></think>"
             case .gemma:
                 // Gemma turn-start is token 105 (<|turn>), not the ordinary-text typo
                 // <|turn|> in the handoff table. Preserve the training user content.

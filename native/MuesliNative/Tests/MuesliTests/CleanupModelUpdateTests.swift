@@ -33,13 +33,13 @@ struct CleanupModelUpdateTests {
 
     private static let liteSlot = CleanupModelSlot.slot(id: CleanupModelSlot.liteID)!
 
-    @Test func bundledReleasesShipV14ForQwenSlots() {
+    @Test func bundledReleasesMatchExpectedSlots() {
         let latest = CleanupModelCatalog.bundledLatest
-        #expect(latest[CleanupModelSlot.liteID]?.version == "v14")
-        #expect(latest[CleanupModelSlot.liteID]?.revision == "11ad4d97beedb3b25cbbcc357185b7cc07945376")
+        #expect(latest[CleanupModelSlot.liteID]?.sequence == 15)
+        #expect(latest[CleanupModelSlot.liteID]?.revision == "a9f44b724f67ece8194be572c306ce00a60058cb")
         #expect(latest[CleanupModelSlot.proQwenID]?.version == "v14")
         #expect(latest[CleanupModelSlot.proQwenID]?.revision == "d627bb292c62c89a1e28bb25788e97f094c01064")
-        #expect(latest[CleanupModelSlot.proLFMID]?.version == "v12")
+        #expect(latest[CleanupModelSlot.proLFMID]?.runtime == .mlxLFM3)
         for slot in CleanupModelSlot.all where slot.runtime == .mlxQwen35 {
             #expect(slot.bundled.validationFailure(for: slot, appVersion: "0.0.1") == nil)
             #expect(slot.unmarkedLegacy.allSatisfy { $0.sequence < slot.bundled.sequence })
@@ -53,7 +53,7 @@ struct CleanupModelUpdateTests {
 
     @Test func signedCatalogOffersNewerRelease() throws {
         let key = Curve25519.Signing.PrivateKey()
-        let newer = Self.release(version: "v15", sequence: 15, contents: [("model.safetensors", "w15"), ("config.json", "{}")])
+        let newer = Self.release(version: "v16", sequence: 16, contents: [("model.safetensors", "w15"), ("config.json", "{}")])
         let data = try JSONEncoder().encode(CleanupModelCatalog.Document(schema: 1, releases: [newer]))
         let signature = Data(try key.signature(for: data).base64EncodedString().utf8)
         let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
@@ -110,7 +110,7 @@ struct CleanupModelUpdateTests {
         #expect(latest == CleanupModelCatalog.bundledLatest)
     }
 
-    @Test func publishedCatalogMatchesBundledV14() throws {
+    @Test func publishedCatalogMatchesBundledReleases() throws {
         let url = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -119,13 +119,41 @@ struct CleanupModelUpdateTests {
         let document = try JSONDecoder().decode(CleanupModelCatalog.Document.self, from: data)
         for release in document.releases {
             let slot = try #require(CleanupModelSlot.slot(id: release.slot))
-            #expect(release.validationFailure(for: slot, appVersion: AppIdentity.marketingVersion) == nil)
+            #expect(release.validationFailure(for: slot, appVersion: "0.8.7") == nil)
+            if release.slot == CleanupModelSlot.liteID {
+                #expect(release.version == "Cleanup Lite")
+            }
             if release.sequence == slot.bundled.sequence {
                 #expect(Set(release.files.map(\.path)) == Set(slot.bundled.files.map(\.path)))
                 #expect(release.revision == slot.bundled.revision)
                 #expect(release.files.map(\.sha256).sorted() == slot.bundled.files.map(\.sha256).sorted())
             }
         }
+    }
+
+    @Test func lfmRuntimeMigrationUsesCompleteInstalledReleaseUntilSwap() throws {
+        let root = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let live = root.appendingPathComponent("lfm")
+        let oldFiles = [("legacy.gguf", "gguf"), ("LICENSE", "old terms")]
+        let newFiles = [("model.safetensors", "mlx"), ("LICENSE", "new terms")]
+        let old = Self.release(slot: "lfm", version: "legacy", sequence: 12, runtime: .ggufLFM25, contents: oldFiles)
+        let new = Self.release(slot: "lfm", version: "current", sequence: 15, runtime: .mlxLFM3, contents: newFiles)
+        let slot = CleanupModelSlot(id: "lfm", runtime: .mlxLFM3, bundled: new, unmarkedLegacy: [old])
+        #expect(old.validationFailure(for: slot, appVersion: "1") != nil)
+        #expect(slot.runtimeModelURL(in: live).lastPathComponent == "model.safetensors")
+        try Self.write(oldFiles, to: live)
+        #expect(slot.runtimeModelURL(in: live).lastPathComponent == "legacy.gguf")
+        try JSONEncoder().encode(old).write(to: live.appendingPathComponent(CleanupModelInstallation.markerFilename))
+        let pending = try CleanupModelInstallation.prepareStaging(for: new, liveDirectory: live, installed: old)
+        try Self.write([newFiles[0]], to: pending)
+        #expect(throws: (any Error).self) { try CleanupModelInstallation.commit(new, staging: pending, liveDirectory: live) }
+        #expect(slot.runtimeModelURL(in: live).lastPathComponent == "legacy.gguf")
+        try Self.write(newFiles, to: pending)
+        try CleanupModelInstallation.commit(new, staging: pending, liveDirectory: live)
+        #expect(CleanupModelInstallation.installedRelease(for: slot, in: live) == new)
+        #expect(slot.runtimeModelURL(in: live).lastPathComponent == "model.safetensors")
+        #expect(!FileManager.default.fileExists(atPath: live.appendingPathComponent("legacy.gguf").path))
     }
 
     @Test func stagedUpdateReusesUnchangedFilesAndSwapsAtomically() throws {
@@ -220,21 +248,21 @@ struct CleanupModelUpdateTests {
         let library = ModelLibraryState()
         #expect(library.cleanupModelUpdates.isEmpty)
         library.installedCleanupReleases = [
-            CleanupModelSlot.liteID: .qwen08V12,
+            CleanupModelSlot.liteID: .qwen08V14,
             CleanupModelSlot.proQwenID: .qwen2BV14,
             CleanupModelSlot.proLFMID: .lfmV12,
         ]
-        #expect(Set(library.cleanupModelUpdates.keys) == [CleanupModelSlot.liteID])
-        #expect(library.cleanupModelUpdates[CleanupModelSlot.liteID] == .qwen08V14)
+        #expect(Set(library.cleanupModelUpdates.keys) == [CleanupModelSlot.liteID, CleanupModelSlot.proLFMID])
+        #expect(library.cleanupModelUpdates[CleanupModelSlot.liteID] == .qwen08V15)
     }
 
     @Test func catalogSkipsEntriesThisBuildCannotDecode() throws {
-        let newer = Self.release(version: "v15", sequence: 15, contents: [("model.safetensors", "w15"), ("config.json", "{}")])
+        let newer = Self.release(version: "v16", sequence: 16, contents: [("model.safetensors", "w15"), ("config.json", "{}")])
         var document = try JSONSerialization.jsonObject(
             with: JSONEncoder().encode(CleanupModelCatalog.Document(schema: 1, releases: [newer]))) as! [String: Any]
         let encoded = (document["releases"] as! [[String: Any]])[0]
         var future = encoded
-        future["runtime"] = "mlx-lfm3"
+        future["runtime"] = "future-engine"
         future["sequence"] = 16
         document["releases"] = [future, ["slot": 7], "not an object", NSNull(), 3, encoded]
         let data = try JSONSerialization.data(withJSONObject: document)
