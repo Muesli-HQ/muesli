@@ -370,6 +370,16 @@ struct CustomWordMatcherApplyTests {
         #expect(result == Array(repeating: "ha", count: 10_000).joined(separator: " "))
     }
 
+    @Test func partiallySpokenVocabularyExpansionReusesOnlyMatchingNeighbors() {
+        let city = CustomWord(word: "New York City", aliases: ["nyc"])
+        for input in ["New nyc", "nyc City", "New nyc City", "New York nyc", "nyc York City"] {
+            #expect(CustomWordMatcher.apply(text: input, customWords: [city]) == "New York City")
+        }
+        #expect(CustomWordMatcher.apply(text: "New. nyc City!", customWords: [city]) == "New. New York City!")
+        let shortcut = CustomWord(word: "nyc", replacement: "New York City", kind: .shortcut)
+        #expect(CustomWordMatcher.apply(text: "New nyc", customWords: [shortcut]) == "New New York City")
+    }
+
     @Test func neighboringVocabularyCorrectionsUseTheirActualOutput() {
         let city = CustomWord(word: "NYC City", aliases: ["city"])
         let abbreviation = CustomWord(word: "NYC", aliases: ["new york"])

@@ -230,30 +230,55 @@ public struct CustomWordMatcher {
         let allowsFollowing: Bool
 
         func reuseNeighbors(in output: inout [String], reusable: [Neighbor], omitted: inout Set<Int>) {
-            for before in stride(from: min(extra, range.lowerBound), through: 0, by: -1) {
-                let after = extra - before
-                guard (after == 0 || allowsFollowing), after <= output.count - range.upperBound else { continue }
-                let left = (range.lowerBound - before)..<range.lowerBound
-                let right = range.upperBound..<(range.upperBound + after)
-                let neighbors = Array(left) + Array(right)
-                guard left.allSatisfy({ reusable[$0] != .protected }),
-                      right.allSatisfy({ reusable[$0] == .spoken }),
-                      neighbors.allSatisfy({ !omitted.contains($0) }) else { continue }
-                let span = left.lowerBound..<right.upperBound
-                let parts = output[span].compactMap { tokenParts(for: $0[...]) }
-                guard parts.count == span.count, preservesPhraseBoundaryPunctuation(parts) else { continue }
-                let copied = Array(range.prefix(before)) + Array(range.suffix(after))
-                guard zip(neighbors, copied).allSatisfy({ neighbor, target in
-                    let original = parts[neighbor - span.lowerBound]
-                    return original.core.caseInsensitiveCompare(output[target]) == .orderedSame
-                }) else { continue }
+            let parts = output[range].compactMap { tokenParts(for: $0[...]) }
+            guard parts.count == range.count, preservesPhraseBoundaryPunctuation(parts) else { return }
 
-                // Keep the preferred spelling, and carry punctuation at the outer
-                // edge of a reused word onto the result (e.g. "nyc York!").
-                if before > 0 { output[range.lowerBound] = parts[0].prefix + output[range.lowerBound] }
-                if after > 0 { output[range.upperBound - 1] += parts[parts.count - 1].suffix }
-                omitted.formUnion(neighbors)
-                return
+            // Match the prefix and suffix independently: "New nyc" supplies
+            // only one of the two extra words in "New York City".
+            func matchingLengths(before: Bool, limit: Int) -> [Int] {
+                guard limit > 0 else { return [0] }
+                var lengths = [0]
+                for count in 1...limit {
+                    let neighbors = before ? (range.lowerBound - count)..<range.lowerBound
+                                           : range.upperBound..<(range.upperBound + count)
+                    let copied = before ? range.prefix(count) : range.suffix(count)
+                    let matches = zip(neighbors, copied).allSatisfy { neighbor, target in
+                        guard !omitted.contains(neighbor), reusable[neighbor] != .protected,
+                              before || reusable[neighbor] == .spoken,
+                              let part = tokenParts(for: output[neighbor][...]) else { return false }
+                        return (part.prefix.isEmpty || (before && neighbor == neighbors.lowerBound))
+                            && (part.suffix.isEmpty || (!before && neighbor == neighbors.upperBound - 1))
+                            && part.core.caseInsensitiveCompare(output[target]) == .orderedSame
+                    }
+                    if matches { lengths.append(count) }
+                }
+                return lengths
+            }
+
+            let leftLimit = parts[0].prefix.isEmpty ? min(extra, range.lowerBound) : 0
+            let rightLimit = allowsFollowing && parts[parts.count - 1].suffix.isEmpty
+                ? min(extra, output.count - range.upperBound) : 0
+            let left = matchingLengths(before: true, limit: leftLimit)
+            let right = matchingLengths(before: false, limit: rightLimit)
+            var best = (left: 0, right: 0)
+            var rightIndex = 0
+            for leftCount in left.reversed() {
+                while rightIndex + 1 < right.count && leftCount + right[rightIndex + 1] <= extra {
+                    rightIndex += 1
+                }
+                let rightCount = right[rightIndex]
+                if leftCount + rightCount > best.left + best.right { best = (leftCount, rightCount) }
+            }
+
+            if best.left > 0 {
+                let start = range.lowerBound - best.left
+                output[range.lowerBound] = (tokenParts(for: output[start][...])?.prefix ?? "") + output[range.lowerBound]
+                omitted.formUnion(start..<range.lowerBound)
+            }
+            if best.right > 0 {
+                let end = range.upperBound + best.right
+                output[range.upperBound - 1] += tokenParts(for: output[end - 1][...])?.suffix ?? ""
+                omitted.formUnion(range.upperBound..<end)
             }
         }
     }
