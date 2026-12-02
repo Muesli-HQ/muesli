@@ -1003,7 +1003,7 @@ struct SummaryModelPresetTests {
     @Test("OpenAI presets have valid model IDs")
     func openAIModels() {
         #expect(!SummaryModelPreset.openAIModels.isEmpty)
-        #expect(SummaryModelPreset.openAIModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.openAIModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-luna" })
@@ -1018,7 +1018,7 @@ struct SummaryModelPresetTests {
     @Test("ChatGPT presets include supported fast options")
     func chatGPTModels() {
         #expect(!SummaryModelPreset.chatGPTModels.isEmpty)
-        #expect(SummaryModelPreset.chatGPTModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.chatGPTModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-luna" })
@@ -1039,6 +1039,9 @@ struct SummaryModelPresetTests {
         #expect(presets.first?.id == "gpt-6-luna")
         #expect(presets.first?.label.contains("default") == true)
         #expect(Set(presets.map(\.id)) == Set([
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
             "gpt-6.1-sol",
             "gpt-6-astra",
             "gpt-6-sol",
@@ -1048,6 +1051,46 @@ struct SummaryModelPresetTests {
         let backend = TranscriptCleanupBackendOption.hosted(.chatGPT)
         #expect(TranscriptCleanupClient.defaultModel(for: backend) == "gpt-6-luna")
         #expect(TranscriptCleanupClient.configuredModel(for: backend, config: AppConfig()) == "gpt-6-luna")
+    }
+
+    @Test("Current GPT presets expose provider-specific context and supported reasoning")
+    func currentGPTModelCapabilities() throws {
+        for (id, accountContext) in [("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.1-terra", 500_000)] {
+            let api = try #require(SummaryModelPreset.openAIModels.first { $0.id == id })
+            #expect(api.contextWindowTokens == 1_050_000)
+            #expect(api.maximumInputTokens == 922_000)
+            let account = try #require(SummaryModelPreset.chatGPTModels.first { $0.id == id })
+            #expect(account.contextWindowTokens == accountContext)
+            #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == id })
+            let shared: [ReasoningEffort] = [.low, .medium, .high, .xhigh, .max]
+            let apiEfforts = id == "gpt-6.1-terra" ? [.off] + shared : shared
+            #expect(ReasoningEffortPolicy.openAI.selectableEfforts(for: id) == apiEfforts)
+            #expect(ReasoningEffortPolicy.chatGPT.selectableEfforts(for: id) == shared)
+            for effort in apiEfforts {
+                #expect(ReasoningEffortPolicy.openAI.apiValue(for: id, preferred: effort) == effort.rawValue)
+            }
+            #expect(ReasoningEffortPolicy.chatGPT.apiValue(for: id, preferred: .off) == "medium")
+            #expect(ReasoningEffortPolicy.openAI.apiValue(for: id) == "medium")
+        }
+    }
+
+    @Test("Saved OpenAI model choices survive a catalog update")
+    func savedOpenAIModels() throws {
+        var config = AppConfig()
+        config.openAIModel = "gpt-6.1-sol"
+        config.chatGPTModel = "gpt-6-astra"
+        config.postProcessorOpenAIModel = "gpt-6-sol"
+        config.postProcessorChatGPTModel = "gpt-6.1-sol"
+        config.computerUsePlannerModel = "gpt-6-luna"
+        var saved = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+
+        saved.meetingSummaryBackend = "openai"
+        #expect(MeetingTextGenerationClient.model(saved) == "gpt-6.1-sol")
+        saved.meetingSummaryBackend = "chatgpt"
+        #expect(MeetingTextGenerationClient.model(saved) == "gpt-6-astra")
+        #expect(TranscriptCleanupClient.configuredModel(for: .hosted(.openAI), config: saved) == "gpt-6-sol")
+        #expect(TranscriptCleanupClient.configuredModel(for: .hosted(.chatGPT), config: saved) == "gpt-6.1-sol")
+        #expect(ComputerUsePlannerClient.plannerModel(for: saved) == "gpt-6-luna")
     }
 
     @Test("Anthropic presets use current Claude API IDs")
@@ -1075,9 +1118,9 @@ struct SummaryModelPresetTests {
         #expect(TranscriptCleanupClient.configuredModel(for: backend, config: AppConfig()) == "openrouter/free")
     }
 
-    @Test("Computer use planner presets use GPT-6.1 Sol by default")
+    @Test("Computer use planner presets use GPT-6.2 Sol by default")
     func computerUsePlannerModels() {
-        #expect(SummaryModelPreset.computerUsePlannerModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.computerUsePlannerModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-luna" })
@@ -1090,40 +1133,40 @@ struct SummaryModelPresetTests {
 
     @Test("reasoning models expose only their supported efforts")
     func reasoningEffort() {
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6.1-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-luna") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-sol") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-terra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-luna") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-pro") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5-mini") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.5") == nil)
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6.1-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-luna") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-sol") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-terra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-luna") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-pro") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5-mini") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.5") == nil)
         #expect(
-            ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .xhigh)
+            ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .xhigh)
                 == "xhigh"
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-6-astra")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-6-astra")
                 == [.low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.4-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.4-mini")
                 == [.off, .low, .medium, .high, .xhigh]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.6-sol")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.6-sol")
                 == [.off, .low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5-mini")
                 == [.minimal, .low, .medium, .high]
         )
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
     }
 
     @Test("model menu includes custom configured model")
