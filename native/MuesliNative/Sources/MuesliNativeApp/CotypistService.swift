@@ -341,9 +341,9 @@ final class CotypistService {
             guard epoch == privacyEpoch, !ContentPrivacy.shared.isEnabled else { return }
             screenInFlight.remove(bundleID)
             let lines = captured.bundleID == bundleID ? captured.ocrLines : []
-            let title = DictationContextCapture.focusedWindowSnapshot(for: NSWorkspace.shared.frontmostApplication)?.title ?? ""
+            // The title read with the screenshot: reading it now could name a window the user switched to since.
             screenText[bundleID] = (lines, captured.focusedElementFrame, captured.caretFrame, Date(), captured.documentIdentifier,
-                                    Self.screenHeader(app: captured.appName, title: title))
+                                    Self.screenHeader(app: captured.appName, title: captured.windowTitle))
             let unsure = lines.filter { $0.confidence < Self.minimumOCRConfidence }.count
             log("OCR \(lines.count) lines, \(unsure) low confidence, caret \(captured.caretFrame == nil ? "unknown" : "known")")  // counts only, and no app: that's kept only for accepted suggestions
         }

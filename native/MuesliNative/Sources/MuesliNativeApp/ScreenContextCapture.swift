@@ -17,6 +17,8 @@ struct DictationContext {
     var ocrLines: [OCRLine] = []
     var focusedElementFrame: CGRect? = nil
     var caretFrame: CGRect? = nil
+    /// The focused window's title, read with the caret just before the screenshot (typeahead's header).
+    var windowTitle: String = ""
 }
 
 /// One line of screen OCR, its frame in global top-left screen coordinates, and Vision's
@@ -50,9 +52,11 @@ enum DictationContextCapture {
         let base = capture(allowTitleFallback: allowTitleFallback, maxDocumentChars: maxDocumentChars)
         guard includeScreenOCR, CGPreflightScreenCaptureAccess() else { return base }
         // Read just before the screenshot, so the caret matches what the OCR sees.
-        let focused = NSWorkspace.shared.frontmostApplication.flatMap { focusedUIElement(for: $0) }
+        let front = NSWorkspace.shared.frontmostApplication
+        let focused = front.flatMap { focusedUIElement(for: $0) }
         let focusedFrame = focused.flatMap { windowFrame($0) }
         let caret = focused.flatMap { caretFrame($0) }
+        let windowTitle = front?.bundleIdentifier == base.bundleID ? focusedWindowSnapshot(for: front)?.title ?? "" : ""
         let screenContext = await ScreenContextCapture.captureVisibleScreen(
             shouldCapture: shouldCaptureScreenOCR,
             allowTitleFallback: allowTitleFallback
@@ -72,7 +76,8 @@ enum DictationContextCapture {
             ocrText: ocrText,
             ocrLines: screenContext?.lines ?? [],
             focusedElementFrame: focusedFrame,
-            caretFrame: caret
+            caretFrame: caret,
+            windowTitle: windowTitle
         )
     }
 
