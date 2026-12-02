@@ -390,7 +390,7 @@ enum TranscriptCleanupClient {
             "input": userPrompt,
             "max_output_tokens": maxOutputTokens,
         ]
-        if let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning"] = ["effort": effort]
         }
         return body

@@ -1062,8 +1062,15 @@ struct SummaryModelPresetTests {
             let account = try #require(SummaryModelPreset.chatGPTModels.first { $0.id == id })
             #expect(account.contextWindowTokens == accountContext)
             #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == id })
-            #expect(ReasoningEffortPolicy.selectableEfforts(for: id) == [.low, .medium, .high, .xhigh, .max])
-            #expect(ReasoningEffortPolicy.apiValue(for: id, preferred: .off) == "medium")
+            let shared: [ReasoningEffort] = [.low, .medium, .high, .xhigh, .max]
+            let apiEfforts = id == "gpt-6.1-terra" ? [.off] + shared : shared
+            #expect(ReasoningEffortPolicy.openAI.selectableEfforts(for: id) == apiEfforts)
+            #expect(ReasoningEffortPolicy.chatGPT.selectableEfforts(for: id) == shared)
+            for effort in apiEfforts {
+                #expect(ReasoningEffortPolicy.openAI.apiValue(for: id, preferred: effort) == effort.rawValue)
+            }
+            #expect(ReasoningEffortPolicy.chatGPT.apiValue(for: id, preferred: .off) == "medium")
+            #expect(ReasoningEffortPolicy.openAI.apiValue(for: id) == "medium")
         }
     }
 
@@ -1126,40 +1133,40 @@ struct SummaryModelPresetTests {
 
     @Test("reasoning models expose only their supported efforts")
     func reasoningEffort() {
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6.1-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-luna") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-sol") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-terra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-luna") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-pro") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5-mini") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.5") == nil)
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6.1-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-luna") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-sol") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-terra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-luna") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-pro") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5-mini") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.5") == nil)
         #expect(
-            ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .xhigh)
+            ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .xhigh)
                 == "xhigh"
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-6-astra")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-6-astra")
                 == [.low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.4-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.4-mini")
                 == [.off, .low, .medium, .high, .xhigh]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.6-sol")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.6-sol")
                 == [.off, .low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5-mini")
                 == [.minimal, .low, .medium, .high]
         )
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
     }
 
     @Test("model menu includes custom configured model")

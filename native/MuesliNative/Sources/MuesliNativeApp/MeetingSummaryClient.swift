@@ -796,7 +796,7 @@ enum MeetingSummaryClient {
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) {
             body["max_output_tokens"] = limit
         }
-        if let effort = ReasoningEffortPolicy.apiValue(
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(
             for: model,
             preferred: config.meetingSummaryReasoningEffort
         ) {
@@ -1684,7 +1684,7 @@ enum MeetingSummaryClient {
             // OpenAI newer models require max_completion_tokens; OpenRouter uses max_tokens
             body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = maxTokens
         }
-        if isOpenAI, let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if isOpenAI, let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning_effort"] = effort
         }
 

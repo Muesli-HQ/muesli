@@ -225,7 +225,7 @@ enum ComputerUsePlannerClient {
                 ] as [String: Any],
             ],
         ]
-        if let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if let effort = ReasoningEffortPolicy.chatGPT.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning"] = ["effort": effort]
         }
         return body

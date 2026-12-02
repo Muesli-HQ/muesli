@@ -1439,7 +1439,7 @@ struct SettingsView: View {
                 settingsControl("cleanup_chatgpt_model")
             }
             let model = TranscriptCleanupClient.configuredModel(for: backend, config: appState.config)
-            if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+            if !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: model).isEmpty {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Thinking", controlWidth: meetingControlWidth) {
                     settingsControl("cleanup_thinking")
@@ -1461,7 +1461,7 @@ struct SettingsView: View {
                 settingsControl("cleanup_openai_model")
             }
             let model = TranscriptCleanupClient.configuredModel(for: backend, config: appState.config)
-            if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+            if !ReasoningEffortPolicy.openAI.selectableEfforts(for: model).isEmpty {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Thinking", controlWidth: meetingControlWidth) {
                     settingsControl("cleanup_thinking")
@@ -1640,7 +1640,7 @@ struct SettingsView: View {
                 let model = appState.config.chatGPTModel.isEmpty
                     ? (SummaryModelPreset.chatGPTModels.first?.id ?? "")
                     : appState.config.chatGPTModel
-                if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+                if !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: model).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("summary_thinking")
@@ -1663,7 +1663,7 @@ struct SettingsView: View {
                 let model = appState.config.openAIModel.isEmpty
                     ? (SummaryModelPreset.openAIModels.first?.id ?? "")
                     : appState.config.openAIModel
-                if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+                if !ReasoningEffortPolicy.openAI.selectableEfforts(for: model).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("summary_thinking")
@@ -2400,7 +2400,7 @@ struct SettingsView: View {
                             ? appState.settingsModelAvailability.localPlannerIDs
                             : Set(SummaryModelPreset.computerUsePlannerModels.map(\.id)))
                 }
-                if !isLocalPlanner, !ReasoningEffortPolicy.selectableEfforts(for: plannerModel).isEmpty {
+                if !isLocalPlanner, !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: plannerModel).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("cua_thinking")
