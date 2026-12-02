@@ -544,11 +544,12 @@ struct BackendOption: Equatable {
 /// Language selection for the Nemotron 3.5 multilingual backend. Maps to the
 /// model's `prompt_id` encoder input (from the FluidInference `metadata.json`
 /// `prompt_dictionary`). `auto` (101) lets the model detect the language.
-enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
+package enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
     case auto
     case arabic = "ar"
     case bulgarian = "bg"
     case chinese = "zh"
+    case chineseTraditional = "zh-TW"
     case croatian = "hr"
     case czech = "cs"
     case danish = "da"
@@ -579,17 +580,17 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
     case ukrainian = "uk"
     case vietnamese = "vi"
 
-    static let defaultLanguage: Self = .auto
+    package static let defaultLanguage: Self = .auto
 
     /// IDs from the multilingual/2240ms checkpoint's metadata.json, limited to NVIDIA's
     /// transcription-ready and broad-coverage locales. Reserved and adaptation-ready
     /// prompts need model changes, not just a picker entry. 101 = auto-detect.
-    var promptId: Int32 {
+    package var promptId: Int32 {
         switch self {
         case .auto: return 101
         case .arabic: return 7
         case .bulgarian: return 30
-        case .chinese: return 4
+        case .chinese, .chineseTraditional: return 4
         case .croatian: return 29
         case .czech: return 22
         case .danish: return 25
@@ -628,6 +629,7 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
         case .arabic: return "Arabic"
         case .bulgarian: return "Bulgarian"
         case .chinese: return "Chinese"
+        case .chineseTraditional: return "Chinese (Traditional)"
         case .croatian: return "Croatian"
         case .czech: return "Czech"
         case .danish: return "Danish"
@@ -661,6 +663,7 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
     }
 
     static func resolved(_ rawValue: String?) -> Self {
+        if ChineseTranscriptionOutput.isTraditional(rawValue) { return .chineseTraditional }
         guard let rawValue,
               let language = Self(rawValue: rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
             return defaultLanguage
@@ -678,17 +681,19 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
 /// language (the vendored manager maps them to its own prompt languages).
 enum Qwen3AsrLanguage: Hashable, Sendable {
     case auto
+    case chineseTraditional
     case pinned(MuesliQwen3AsrConfig.Language)
 
     static let defaultLanguage: Self = .auto
 
     static var allCases: [Qwen3AsrLanguage] {
-        [.auto] + MuesliQwen3AsrConfig.Language.allCases.map(Qwen3AsrLanguage.pinned)
+        [.auto, .chineseTraditional] + MuesliQwen3AsrConfig.Language.allCases.map(Qwen3AsrLanguage.pinned)
     }
 
     var label: String {
         switch self {
         case .auto: return "Auto-detect"
+        case .chineseTraditional: return "Chinese (Traditional)"
         case .pinned(let language): return language.englishName
         }
     }
@@ -696,6 +701,7 @@ enum Qwen3AsrLanguage: Hashable, Sendable {
     var rawValue: String {
         switch self {
         case .auto: return "auto"
+        case .chineseTraditional: return "zh-TW"
         case .pinned(let language): return language.rawValue
         }
     }
@@ -704,11 +710,13 @@ enum Qwen3AsrLanguage: Hashable, Sendable {
     var pinnedCode: String? {
         switch self {
         case .auto: return nil
+        case .chineseTraditional: return "zh"
         case .pinned(let language): return language.rawValue
         }
     }
 
     static func resolved(_ rawValue: String?) -> Self {
+        if ChineseTranscriptionOutput.isTraditional(rawValue) { return .chineseTraditional }
         let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let normalized, !normalized.isEmpty, normalized != "auto" else {
             return defaultLanguage
@@ -840,6 +848,7 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
     case cantonese = "yue"
     case catalan = "ca"
     case chinese = "zh"
+    case chineseTraditional = "zh-TW"
     case croatian = "hr"
     case czech = "cs"
     case danish = "da"
@@ -923,6 +932,8 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
     case yiddish = "yi"
     case yoruba = "yo"
 
+    var decoderCode: String { self == .chineseTraditional ? "zh" : rawValue }
+
     static let defaultLanguage: Self = .auto
 
     var label: String {
@@ -946,6 +957,7 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
         case .cantonese: return "Cantonese"
         case .catalan: return "Catalan"
         case .chinese: return "Chinese"
+        case .chineseTraditional: return "Chinese (Traditional)"
         case .croatian: return "Croatian"
         case .czech: return "Czech"
         case .danish: return "Danish"
@@ -1032,6 +1044,7 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
     }
 
     static func resolved(_ rawValue: String?) -> Self {
+        if ChineseTranscriptionOutput.isTraditional(rawValue) { return .chineseTraditional }
         guard let rawValue,
               let language = Self(rawValue: rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
             return defaultLanguage
@@ -1096,7 +1109,15 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    var producesFinalTranscript: Bool { self == .nemotron35 || self == .appleSpeech }
+    var finalTranscriptBackend: BackendOption? {
+        switch self {
+        case .appleSpeech: return .appleSpeechAnalyzer
+        case .nemotron35: return .nemotron35Multilingual
+        case .parakeetRealtimeEOU, .selectedModelBuffered: return nil
+        }
+    }
+
+    var producesFinalTranscript: Bool { finalTranscriptBackend != nil }
 
     var isDownloaded: Bool {
         switch self {
@@ -3122,6 +3143,11 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedMeetingLiveCaptionBackend: MeetingLiveCaptionBackend {
         MeetingLiveCaptionBackend.resolved(meetingLiveCaptionBackend)
+    }
+
+    func finalMeetingBackend(selected: BackendOption) -> BackendOption {
+        guard enableLiveStreamingPartials else { return selected }
+        return resolvedMeetingLiveCaptionBackend.finalTranscriptBackend ?? selected
     }
 
     var resolvedOnboardingUseCase: OnboardingUseCase {

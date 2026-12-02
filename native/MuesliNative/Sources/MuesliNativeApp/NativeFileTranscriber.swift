@@ -71,7 +71,8 @@ public enum NativeFileTranscriber {
         progress: @escaping (String) -> Void,
         medASRLicense: MedASRLicense = .shared,
         canaryPair: String = "en-en",
-        diarize: Bool = false
+        diarize: Bool = false,
+        language: String? = nil
     ) async throws -> String {
         try Task.checkCancellation()
         if let reason = model.unavailabilityReason() {
@@ -104,11 +105,12 @@ public enum NativeFileTranscriber {
                 throw NativeFileTranscriptionError.unavailable(AppleSpeechAnalyzerError.unavailable.localizedDescription)
             }
             let transcriber = AppleSpeechAnalyzerTranscriber.shared
-            _ = try await transcriber.prepare(progress: report)
+            let locale = language.map { Locale(identifier: $0 == "zh" ? "zh-CN" : $0) } ?? .current
+            _ = try await transcriber.prepare(requestedLocale: locale, progress: report)
             try Task.checkCancellation()
             // SpeechAnalyzer streams the file directly; don't impose the small
             // replay windows required by fixed-context transcription engines.
-            return try await transcriber.transcribe(wavURL: wavURL).text
+            return try await transcriber.transcribe(wavURL: wavURL, requestedLocale: locale).text
         case .medASR:
             let transcriber = MedASRTranscriber(license: medASRLicense)
             do {
@@ -126,7 +128,7 @@ public enum NativeFileTranscriber {
                 let transcriber = CohereTranscribeTranscriber()
                 try await transcriber.prepare(progress: report)
                 try Task.checkCancellation()
-                return try await transcriber.transcribe(wavURL: url).text
+                return try await transcriber.transcribe(wavURL: url, language: .resolved(language)).text
             }
         case .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8:
             guard #available(macOS 15, *) else { throw unsupported(model) }
