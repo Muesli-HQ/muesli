@@ -513,7 +513,7 @@ final class MeetingSession {
                     return
                 }
 
-                let previewLanguage = self.finalTranscriptOutputLanguage()
+                let previewLanguage = backend == .parakeetRealtimeEOU ? nil : Self.outputLanguage(for: selectedBackend, config: self.config)
                 let mic = MeetingStreamingPartialSession(engine: engines.mic, label: "You", startsAtSegmentBoundary: false)
                 mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", Self.captionPreview(text, language: previewLanguage)) }
                 await mic.connect()
@@ -594,14 +594,12 @@ final class MeetingSession {
     }
 
     private func finalTranscriptOutputLanguage() -> String? {
-        if config.enableLiveStreamingPartials {
-            switch config.resolvedMeetingLiveCaptionBackend {
-            case .appleSpeech: return nil
-            case .nemotron35 where config.resolvedNemotron35Language == .chineseTraditional: return "zh-TW"
-            case .nemotron35, .parakeetRealtimeEOU, .selectedModelBuffered: break
-            }
-        }
-        return TranscriptionCoordinator.chineseOutputLanguage(backend: currentBackend(),
+        Self.outputLanguage(for: currentBackend(), config: config)
+    }
+
+    static func outputLanguage(for meetingBackend: BackendOption, config: AppConfig) -> String? {
+        let producer = config.finalMeetingBackend(selected: meetingBackend)
+        return TranscriptionCoordinator.chineseOutputLanguage(backend: producer,
             whisper: config.resolvedWhisperLanguage, qwen: config.resolvedQwen3AsrLanguage,
             cohere: config.resolvedCohereLanguage, nemotron: config.resolvedNemotron35Language)
     }
@@ -811,8 +809,7 @@ final class MeetingSession {
 
     func stop(template: MeetingTemplateSnapshot? = nil, onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
-        let finalBackend: BackendOption = config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript
-            ? (config.resolvedMeetingLiveCaptionBackend == .appleSpeech ? .appleSpeechAnalyzer : .nemotron35Multilingual) : selected
+        let finalBackend = config.finalMeetingBackend(selected: selected)
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .live],
             model: .catalog(provider: finalBackend.backend, model: finalBackend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }

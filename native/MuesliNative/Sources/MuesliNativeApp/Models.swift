@@ -1109,7 +1109,15 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    var producesFinalTranscript: Bool { self == .nemotron35 || self == .appleSpeech }
+    var finalTranscriptBackend: BackendOption? {
+        switch self {
+        case .appleSpeech: return .appleSpeechAnalyzer
+        case .nemotron35: return .nemotron35Multilingual
+        case .parakeetRealtimeEOU, .selectedModelBuffered: return nil
+        }
+    }
+
+    var producesFinalTranscript: Bool { finalTranscriptBackend != nil }
 
     var isDownloaded: Bool {
         switch self {
@@ -3135,6 +3143,11 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedMeetingLiveCaptionBackend: MeetingLiveCaptionBackend {
         MeetingLiveCaptionBackend.resolved(meetingLiveCaptionBackend)
+    }
+
+    func finalMeetingBackend(selected: BackendOption) -> BackendOption {
+        guard enableLiveStreamingPartials else { return selected }
+        return resolvedMeetingLiveCaptionBackend.finalTranscriptBackend ?? selected
     }
 
     var resolvedOnboardingUseCase: OnboardingUseCase {
