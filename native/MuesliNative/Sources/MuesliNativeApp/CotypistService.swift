@@ -35,7 +35,7 @@ final class CotypistService {
     /// Screen OCR per app — its lines, placed on screen, and the focused field's frame — with the
     /// document it was read from, refreshed in the background through the dictation context
     /// plumbing. Used only while that document is still the focused one.
-    private var screenText: [String: (lines: [OCRLine], field: CGRect?, caret: CGRect?, at: Date, document: String?)] = [:]
+    private var screenText: [String: (lines: [OCRLine], field: CGRect?, caret: CGRect?, at: Date, document: String?, header: String)] = [:]
     private var screenInFlight: Set<String> = []
     /// The text before the caret for recent suggestions, keyed by the suggestion's ID (sent with the
     /// reply and returned with its outcome), so an outcome is recorded with the sentence it completed.
@@ -197,11 +197,12 @@ final class CotypistService {
             (fieldText, heal) = (split.before, split.heal)
         }
 
-        // Screen OCR, label-free ahead of the typed text: a base model reads it as earlier parts of
-        // the same document. Only when the field itself says little, and never where the context
-        // already carries the conversation (an agent prompt in a terminal).
+        // What's visible on screen around the field, ahead of the typed text, under the app and
+        // window name: a base model reads it as the page the text is written on. At any length of
+        // draft (names and figures being replied to stay on screen however long the reply gets),
+        // and never where the context already carries the conversation (an agent prompt in a terminal).
         var prompt = fieldText.trimmingCharacters(in: .whitespaces)
-        if config.cotypistUseScreenContext, prompt.count < 200, source != "agent-prompt" {
+        if config.cotypistUseScreenContext, source != "agent-prompt" {
             if document == nil { document = await Self.focused().documentIdentifier }
             // Only with a known document: without one, OCR from another tab or chat could slip in.
             if let document {
@@ -210,7 +211,7 @@ final class CotypistService {
                     let text = Self.promptReadyScreenText(screen.lines, field: screen.field, caret: screen.caret,
                                                          typed: textBeforeCaret)
                     if !text.isEmpty {
-                        prompt = text + "\n\n" + prompt
+                        prompt = (screen.header.isEmpty ? "" : screen.header + "\n\n") + text + "\n\n" + prompt
                         source += "+ocr"
                     }
                 }
@@ -340,7 +341,9 @@ final class CotypistService {
             guard epoch == privacyEpoch, !ContentPrivacy.shared.isEnabled else { return }
             screenInFlight.remove(bundleID)
             let lines = captured.bundleID == bundleID ? captured.ocrLines : []
-            screenText[bundleID] = (lines, captured.focusedElementFrame, captured.caretFrame, Date(), captured.documentIdentifier)
+            let title = DictationContextCapture.focusedWindowSnapshot(for: NSWorkspace.shared.frontmostApplication)?.title ?? ""
+            screenText[bundleID] = (lines, captured.focusedElementFrame, captured.caretFrame, Date(), captured.documentIdentifier,
+                                    Self.screenHeader(app: captured.appName, title: title))
             let unsure = lines.filter { $0.confidence < Self.minimumOCRConfidence }.count
             log("OCR \(lines.count) lines, \(unsure) low confidence, caret \(captured.caretFrame == nil ? "unknown" : "known")")  // counts only, and no app: that's kept only for accepted suggestions
         }
@@ -362,13 +365,21 @@ final class CotypistService {
     /// Vision's confidence below which an OCR line is too likely misread to show the model.
     static let minimumOCRConfidence: Float = 0.5
 
-    /// OCR comes back as a column of short lines (labels, buttons, chat rows); fed as-is, a base model
-    /// expects another short line and predicts a line break. Keeps the text around the field: lines
-    /// Vision read confidently, in the field's column and not below it (no sidebars, toolbars or
-    /// status bars), minus the user's draft, which the model would only copy, and other lines that
-    /// repeat the user's text. Of what's left, lines of 3+ words nearest the field, as flowing text.
+    /// The app and window the user is typing in, as a heading over the screen text ("Slack — #design").
+    static func screenHeader(app: String, title: String) -> String {
+        let title = String(title.prefix(120))
+        return [app, title].filter { !$0.isEmpty }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+            .joined(separator: " — ")
+    }
+
+    /// The text the user can see around the field, line by line as on screen: lines Vision read
+    /// confidently, in the field's column and not below it (no sidebars, toolbars or status bars),
+    /// minus the user's draft, which the model would only copy, and other lines that repeat the
+    /// user's text. Short lines stay: names, labels and figures are often the next word. Kept from
+    /// the field upwards, up to `maxCharacters` (a full window's worth). On a screen-context eval
+    /// (blend-v15 OCR rows), this beat 3+-word lines joined into one line, capped at 600 characters.
     static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, caret: CGRect? = nil, typed: String,
-                                      maxCharacters: Int = 600) -> String {
+                                      maxCharacters: Int = 2000) -> String {
         var lines = readingOrder(lines.filter { $0.confidence >= minimumOCRConfidence })
         // A field too small to stand for a pane (a one-line box in a toolbar) doesn't crop.
         if let field, field.width >= 120 {
@@ -385,12 +396,12 @@ final class CotypistService {
         var length = 0
         for line in lines.reversed() {
             let text = line.text.trimmingCharacters(in: .whitespaces)
-            guard text.split(separator: " ").count >= 3 else { continue }
+            guard !text.isEmpty else { continue }
             guard length + text.count <= maxCharacters else { break }
             kept.insert(text, at: 0)
             length += text.count + 1
         }
-        return kept.joined(separator: " ")
+        return kept.joined(separator: "\n")
     }
 
     /// The lines (in reading order) that show the user's draft, and only those: what's above and

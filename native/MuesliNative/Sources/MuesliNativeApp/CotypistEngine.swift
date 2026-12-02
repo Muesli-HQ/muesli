@@ -125,14 +125,16 @@ enum CotypistModel: String, Codable, CaseIterable, Identifiable, Sendable {
     func firstWordGate(_ frequency: CotypistFrequency, midWord: Bool) -> Double {
         // First calibrated per model on 600 cut points of real dictations
         // (CotypistModelComparisonTests), then raised by 0.5 across the board: in live use, about
-        // 9 in 10 suggestions shown below -1.0 went unaccepted.
+        // 9 in 10 suggestions shown below -1.0 went unaccepted. Raised by another 0.25 with the
+        // whole visible screen in the prompt: on a screen-context eval (600 cut points of blend-v15
+        // OCR rows) that holds wrong suggestions below the earlier prompt's while saving more characters.
         // A model that calibrates differently gets its own cases here.
         switch (frequency, midWord) {
-        case (.fewer, _): -0.5
-        case (.balanced, false): -1.0
-        case (.balanced, true): -1.5
-        case (.more, false): -2.0
-        case (.more, true): -2.5
+        case (.fewer, _): -0.25
+        case (.balanced, false): -0.75
+        case (.balanced, true): -1.25
+        case (.more, false): -1.75
+        case (.more, true): -2.25
         }
     }
 }
