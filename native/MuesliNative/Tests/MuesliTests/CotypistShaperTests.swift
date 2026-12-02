@@ -265,6 +265,29 @@ struct CotypistShaperTests {
             == "Agenda for Friday")
     }
 
+    @Test("a label beside a narrow field, a split row where the draft starts, and a one-word draft")
+    @MainActor
+    func screenTextDraftEdges() {
+        func piece(_ text: String, x: CGFloat, y: CGFloat = 100) -> OCRLine {
+            OCRLine(text: text, frame: CGRect(x: x, y: y, width: CGFloat(text.count) * 7, height: 16))
+        }
+        // A 60 pt field doesn't crop the pane; the label left of it on the caret's row still stays.
+        let narrow = CGRect(x: 400, y: 96, width: 60, height: 24)
+        let labelled = [piece("Recipient Alice", x: 280), piece("Hi", x: 405)]
+        #expect(CotypistService.promptReadyScreenText(labelled, field: narrow, caret: CGRect(x: 420, y: 102, width: 1, height: 14),
+                                                      typed: "Hi") == "Recipient Alice")
+        // The draft wraps, and Vision splits the row it starts on: "Sounds" goes with the rest.
+        let split = [piece("Agenda for Friday", x: 300, y: 80), piece("Sounds", x: 300), piece("good I will send", x: 350),
+                     piece("the deck tonight", x: 300, y: 120)]
+        #expect(CotypistService.promptReadyScreenText(split, field: nil, caret: CGRect(x: 415, y: 122, width: 1, height: 14),
+                                                      typed: "Sounds good I will send the deck tonight") == "Agenda for Friday")
+        // A one-word draft without the caret: found inside the field, while the same word elsewhere stays.
+        let field = CGRect(x: 290, y: 115, width: 400, height: 30)
+        let short = [piece("Thanks", x: 300, y: 60), piece("Can you review this?", x: 300, y: 80), piece("Thanks", x: 300, y: 120)]
+        #expect(CotypistService.promptReadyScreenText(short, field: field, typed: "Thanks")
+            == "Thanks\nCan you review this?")
+    }
+
     @Test("without the caret, the draft stops once it holds the typed words, before a line on the same topic")
     @MainActor
     func screenTextDraftStops() {
