@@ -135,7 +135,7 @@ struct SpeechTranscriptionResultTests {
         let result = SpeechTranscriptionResult(text: "头发", segments: words, words: words)
             .convertingChineseOutput(language: "zh-TW")
         #expect(result.words?.map(\.text) == ["頭", "髮"])
-        #expect(result.segments.allSatisfy(\.isCompleteWord))
+        #expect(result.segments.map(\.isCompleteWord) == [true, true])
         #expect(result.text == "頭髮")
         #expect(result.segments.map(\.text) == ["頭", "髮"])
         #expect(result.segments.map(\.start) == [1, 2])
