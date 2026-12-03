@@ -5,6 +5,22 @@ import MuesliCore
 
 @Suite("MeetingSummaryClient")
 struct MeetingSummaryClientTests {
+    @Test("meeting summaries correct exact vocabulary only in speech")
+    func vocabularyInSummaryTranscript() {
+        let words = [
+            CustomWord(word: "Rolf", aliases: ["Wolf"]),
+            CustomWord(word: "Jerry", replacement: "Jeri"),
+            CustomWord(word: "muesli", aliases: ["Musli"]),
+            CustomWord(word: "Internationalism"),
+            CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut),
+        ]
+        let transcript = "[10:34:56] Wolf: Wolf’s email is my email.\r\n\nJerry met ROLF in New Delhi.\nMusli, international trade, and Wolfpack."
+        let expected = "[10:34:56] Wolf: Rolf’s email is my email.\r\n\nJeri met Rolf in New Delhi.\nmuesli, international trade, and Wolfpack."
+        #expect(MeetingSummaryClient.transcriptForNotes(transcript, customWords: words) == expected)
+        #expect(MeetingSummaryClient.transcriptForNotes(transcript, customWords: []) == transcript)
+        #expect(MeetingSummaryClient.transcriptForNotes("my email", customWords: [words[4]]) == "my email")
+    }
+
     @Test("summary log categories exclude provider fields and nested private error details")
     func summaryLogCategoriesAreContentFree() {
         let secret = "Synthetic confidential meeting detail /private/meeting.txt"

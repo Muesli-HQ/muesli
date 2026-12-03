@@ -147,6 +147,17 @@ public struct CustomWordMatcher {
     public static func apply(text: String, customWords: [CustomWord]) -> String {
         guard !text.isEmpty, !customWords.isEmpty else { return text }
 
+        return correction(for: customWords, allowFuzzyMatches: true)(text)
+    }
+
+    /// Prepare exact vocabulary matches once for all the speaker turns in a meeting.
+    public static func exactVocabularyCorrection(for customWords: [CustomWord]) -> ((String) -> String)? {
+        let vocabulary = customWords.filter { $0.kind == .vocabulary }
+        guard !vocabulary.isEmpty else { return nil }
+        return correction(for: vocabulary, allowFuzzyMatches: false)
+    }
+
+    private static func correction(for customWords: [CustomWord], allowFuzzyMatches: Bool) -> (String) -> String {
         let wordsToMatch = customWords.map { $0.spellingCorrection ?? $0 }
         let primaryEntries = wordsToMatch.compactMap {
             Entry(word: $0.word, replacement: $0.targetWord, kind: $0.kind, matchingThreshold: $0.kind == .vocabulary ? $0.matchingThreshold : nil)
@@ -159,24 +170,27 @@ public struct CustomWordMatcher {
         // Explicit shortcut triggers win ties, followed by vocabulary words and aliases.
         let entries = primaryEntries.filter { $0.matchingThreshold == nil }
             + primaryEntries.filter { $0.matchingThreshold != nil } + aliases
-        guard !entries.isEmpty else { return text }
+        guard !entries.isEmpty else { return { $0 } }
 
         let entriesByTokenCount = Dictionary(grouping: entries, by: { $0.tokens.count })
         let tokenCounts = entriesByTokenCount.keys.sorted(by: >)
         let checkOverlap = entries.contains { $0.extraWords > 0 }
-        // Preserve layout outside each run, and never expand a phrase across a paragraph or tab.
-        var output = ""
-        var start = text.startIndex
-        for run in text.split(whereSeparator: { $0.isWhitespace && $0 != " " }) {
-            output += text[start..<run.startIndex]
-            output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount, checkOverlap: checkOverlap)
-            start = run.endIndex
+        return { text in
+            // Preserve layout outside each run, and never expand a phrase across a paragraph or tab.
+            var output = ""
+            var start = text.startIndex
+            for run in text.split(whereSeparator: { $0.isWhitespace && $0 != " " }) {
+                output += text[start..<run.startIndex]
+                output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount,
+                                checkOverlap: checkOverlap, allowFuzzyMatches: allowFuzzyMatches)
+                start = run.endIndex
+            }
+            output += text[start...]
+            return output
         }
-        output += text[start...]
-        return output
     }
 
-    private static func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]], checkOverlap: Bool) -> String {
+    private static func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]], checkOverlap: Bool, allowFuzzyMatches: Bool) -> String {
         let words = run.split(separator: " ", omittingEmptySubsequences: false)
         var output: [String] = []
         var reusable: [Neighbor] = []
@@ -184,7 +198,8 @@ public struct CustomWordMatcher {
         var index = 0
 
         while index < words.count {
-            guard let match = bestMatch(in: words, startingAt: index, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount) else {
+            guard let match = bestMatch(in: words, startingAt: index, tokenCounts: tokenCounts,
+                                        entriesByTokenCount: entriesByTokenCount, allowFuzzyMatches: allowFuzzyMatches) else {
                 output.append(String(words[index]))
                 if checkOverlap { reusable.append(.spoken) }
                 index += 1
@@ -302,7 +317,8 @@ public struct CustomWordMatcher {
         in words: [Substring],
         startingAt index: Int,
         tokenCounts: [Int],
-        entriesByTokenCount: [Int: [Entry]]
+        entriesByTokenCount: [Int: [Entry]],
+        allowFuzzyMatches: Bool
     ) -> Match? {
         var possessiveMatch: Match?
         var longestFuzzyMatch: Match?
@@ -323,7 +339,7 @@ public struct CustomWordMatcher {
                 }
             }
 
-            guard longestFuzzyMatch == nil, possessiveMatch == nil, preservesPhraseBoundaryPunctuation(parts) else { continue }
+            guard allowFuzzyMatches, longestFuzzyMatch == nil, possessiveMatch == nil, preservesPhraseBoundaryPunctuation(parts) else { continue }
             let candidateTokens = parts.map { $0.core.lowercased() }
             var baseTokens = candidateTokens
             if let ending { baseTokens[count - 1].removeLast(ending.count) }
