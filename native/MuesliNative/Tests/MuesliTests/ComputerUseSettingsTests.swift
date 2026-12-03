@@ -590,8 +590,8 @@ struct ComputerUseSettingsTests {
     @Test("running-app reads reuse the snapshot and unchanged refreshes do not invalidate views")
     func runningAppCache() {
         var scans = 0
-        var apps = [CotypistQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
-        let cache = CotypistRunningAppsCache(observeWorkspace: false) {
+        var apps = [AutoTypeQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
+        let cache = AutoTypeRunningAppsCache(observeWorkspace: false) {
             scans += 1
             return apps
         }

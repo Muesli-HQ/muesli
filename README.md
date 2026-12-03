@@ -63,7 +63,7 @@ Opt in under **Settings → Experimental**; availability depends on your build a
 - **[Time Turner](docs/visual-memory.md)** — Search local screen history by text, app, and date, generate source-linked daily recaps with your selected meeting model, and retrieve OCR and screenshots through `muesli-cli time-turner`.
 - **Computer Use voice commands** — Control apps, browsers, and supported muesli settings with on-device Gemma on macOS 15+ or a connected ChatGPT account; AI prompt settings remain manual-only.
 - **Quill voice writing** — Rewrite selected text, create text at the cursor, or ask a question using a local or hosted model.
-- **Cotypist typeahead** — Enable Cotypist in Settings for on-device inline writing suggestions through the muesli input source; Tab accepts a suggestion and ⌥→ accepts one word. Off by default. Accepted suggestions appear in your local Timeline with the preceding text and app name.
+- **AutoType typeahead** — Enable AutoType in Settings for on-device inline writing suggestions through the muesli input source; Tab accepts a suggestion and ⌥→ accepts one word. Off by default. Accepted suggestions appear in your local Timeline with the preceding text and app name.
 
 ---
 
@@ -182,13 +182,13 @@ Choose and download models in the **Models** tab. English defaults to Parakeet U
 | Gemma 4 E2B / E4B | On-device dictation, cleanup, Quill and Computer Use; macOS 15+ | 3.6 GB / 5.2 GB |
 | Muesli Cleanup Lite | Qwen 3.5 0.8B with extended fine-tuning and app and screen context; MLX 8-bit | 820 MB |
 | Muesli Pro Cleanup | Fine-tuned LFM3, Qwen 3.5 or Gemma 4 with app and screen context | 1.86 GB / 2.02 GB / 2.6 GB |
-| Cotypist | Qwen 3.5 0.8B base (default), Qwen 3.5 2B base, or Gemma 4 E2B base; MLX 4-bit | 424 MB / 1.06 GB / 3.6 GB |
+| AutoType | Qwen 3.5 0.8B base (default), Qwen 3.5 2B base, or Gemma 4 E2B base; MLX 4-bit | 424 MB / 1.06 GB / 3.6 GB |
 
 Download sizes are storage estimates, not RAM requirements. Gemma's optional MTP assistant adds about 190 MB per model family; E2B and Gemma Pro Cleanup share an assistant. Gemma cannot be selected for transcription and cleanup simultaneously.
 
 Gemma uses MLX Swift LM for generation and a native Swift/MLX audio encoder. Multi-token prediction (MTP) is on by default when verified assistant weights are available. If those weights cannot be downloaded or loaded, the main model remains usable with ordinary decoding. Computer Use keeps its tool-call grammar and validation in either mode. The app no longer packages LiteRT.
 
-Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Cleanup Lite, Qwen Pro Cleanup and LFM Pro Cleanup use MLX Swift LM with 8-bit weights. Cotypist uses 4-bit base models on the same runtime. S1-mini, general Qwen and existing LFM 2.5 installs use llama.cpp. Updating LFM replaces the installed GGUF file with the MLX model and preserves the user's selection.
+Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Cleanup Lite, Qwen Pro Cleanup and LFM Pro Cleanup use MLX Swift LM with 8-bit weights. AutoType uses 4-bit base models on the same runtime. S1-mini, general Qwen and existing LFM 2.5 installs use llama.cpp. Updating LFM replaces the installed GGUF file with the MLX model and preserves the user's selection.
 
 Live transcription is off by default. Apple Speech and Nemotron 3.5 Multilingual provide live and final transcripts; Parakeet Realtime EOU provides an English preview alongside a separate final meeting model. Enable it under **Settings → Meetings → Transcription**.
 

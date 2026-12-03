@@ -3,7 +3,7 @@ import Foundation
 /// One bounded summary after 60 seconds without a completed suggestion (or a
 /// model switch). No per-keystroke requests, application identity, text or timing.
 @MainActor
-final class CotypistAnalytics {
+final class AutoTypeAnalytics {
     private var shown = 0
     private var accepted = 0
     private var dismissed = 0
@@ -27,7 +27,7 @@ final class CotypistAnalytics {
     }
     func flush() {
         if shown > 0 {
-            ProductAnalytics.emitter.emit(.init(feature: .cotypist, kind: .session_finished,
+            ProductAnalytics.emitter.emit(.init(feature: .autoType, kind: .session_finished,
                 fields: [.shown: ProductAnalytics.bucket(shown), .accepted: ProductAnalytics.bucket(accepted),
                          .dismissed: ProductAnalytics.bucket(dismissed)], model: model), token: token)
         }

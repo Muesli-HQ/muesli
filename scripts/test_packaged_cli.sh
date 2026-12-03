@@ -47,10 +47,10 @@ fi
 
 # Exercise the default release identity: the optional feature must be available
 # in the distributed bundle even though users have not enabled its input source.
-if [[ "${MUESLI_INCLUDE_COTYPIST:-1}" == 1 ]]; then
-  COTYPIST_PATH="$APP_PATH/Contents/Library/Input Methods/MuesliCotypist.app"
-  if [[ ! -x "$COTYPIST_PATH/Contents/MacOS/MuesliCotypist" ]]; then
-    echo "Packaged app is missing the default Cotypist input method." >&2
+if [[ "${MUESLI_INCLUDE_AUTOTYPE:-1}" == 1 ]]; then
+  AUTOTYPE_PATH="$APP_PATH/Contents/Library/Input Methods/MuesliCotypist.app"
+  if [[ ! -x "$AUTOTYPE_PATH/Contents/MacOS/MuesliCotypist" ]]; then
+    echo "Packaged app is missing the default AutoType input method." >&2
     exit 1
   fi
 fi

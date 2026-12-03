@@ -227,7 +227,7 @@ sync with token or pattern changes.
   executable names, Application Support directories, database paths or keychain
   identities as part of copy cleanup.
 - Settings order is General, Dictations, Meetings, Appearance, Experimental.
-  iCloud Sync belongs in General; Computer Use, Quill and Cotypist belong in
+  iCloud Sync belongs in General; Computer Use, Quill and AutoType belong in
   Experimental. The meeting-chat sidebar destination is Chat.
 - Verify normal and narrow windows and all affected themes. Native text inserted
   by presets, dictation or restoration must use the same adaptive typography as

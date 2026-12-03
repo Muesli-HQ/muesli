@@ -1,6 +1,6 @@
 import Foundation
 
-/// Turns a raw continuation into what Cotypist shows, or a reason to stay quiet:
+/// Turns a raw continuation into what AutoType shows, or a reason to stay quiet:
 ///  - after a typed space the continuation must start a new word (its leading space is dropped);
 ///  - the first word's log-probability must clear the gate;
 ///  - later words are kept while their average token log-probability clears the trim threshold,
@@ -8,7 +8,7 @@ import Foundation
 ///  - a final word is kept only when known complete (the model moved on, or stopped by itself);
 ///  - with `heal`, the content starts with the half-typed word: tokens inside it were forced, so
 ///    their log-probabilities don't count, and the shown text is what follows it.
-enum CotypistShaper {
+enum AutoTypeShaper {
     struct Thresholds {
         var firstWord = -3.0
         var trim = -2.5
@@ -20,7 +20,7 @@ enum CotypistShaper {
         let firstWordLogProb: Double
     }
 
-    static func shape(_ completion: CotypistCompletion, afterSpace: Bool, heal: String?, maxTokens: Int,
+    static func shape(_ completion: AutoTypeCompletion, afterSpace: Bool, heal: String?, maxTokens: Int,
                       firstWordOnly: Bool, thresholds: Thresholds = .init()) -> Result<Shaped, Rejection> {
         let tokens = completion.tokens
         if completion.stop == .healFailed { return .failure(.healFailed) }

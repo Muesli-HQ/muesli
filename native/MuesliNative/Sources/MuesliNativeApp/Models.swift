@@ -2269,8 +2269,8 @@ enum AppAppearanceMode: String, CaseIterable {
     }
 }
 
-/// How much Cotypist suggests at once.
-enum CotypistSuggestionLength: String, Codable, CaseIterable {
+/// How much AutoType suggests at once.
+enum AutoTypeSuggestionLength: String, Codable, CaseIterable {
     case word, phrase, sentence
 
     var label: String {
@@ -2290,8 +2290,8 @@ enum CotypistSuggestionLength: String, Codable, CaseIterable {
     }
 }
 
-/// How sure the model must be before Cotypist shows anything.
-enum CotypistFrequency: String, Codable, CaseIterable {
+/// How sure the model must be before AutoType shows anything.
+enum AutoTypeFrequency: String, Codable, CaseIterable {
     case fewer, balanced, more
 
     var label: String {
@@ -2303,8 +2303,8 @@ enum CotypistFrequency: String, Codable, CaseIterable {
     }
 }
 
-/// How long a pause inside a word before Cotypist completes it.
-enum CotypistWordPause: String, Codable, CaseIterable {
+/// How long a pause inside a word before AutoType completes it.
+enum AutoTypeWordPause: String, Codable, CaseIterable {
     case fast, normal, relaxed
 
     var label: String {
@@ -2519,22 +2519,22 @@ struct AppConfig: Codable, Equatable {
     var recapIncludeDictations: Bool = false
     var recapIncludeCommands: Bool = false
     var recapIncludeQuill: Bool = false
-    var recapIncludeCotypist: Bool = false
+    var recapIncludeAutoType: Bool = false
     var recapIncludeChat: Bool = false
     var recapIncludeVidshots: Bool = false
     var timeTurnerExcludedApps: String = ""
     var timeTurnerExcludedDomains: [String] = []
     var enableScreenContext: Bool = false
     var enableDictationOCRContext: Bool = false
-    var cotypistSuggestionLength: CotypistSuggestionLength = .sentence
-    var cotypistFrequency: CotypistFrequency = .balanced
-    var cotypistCompleteWords: Bool = true
-    var cotypistWordPause: CotypistWordPause = .normal
-    /// Bundle IDs of apps where Cotypist stays quiet.
-    var cotypistDisabledApps: [String] = []
+    var autoTypeSuggestionLength: AutoTypeSuggestionLength = .sentence
+    var autoTypeFrequency: AutoTypeFrequency = .balanced
+    var autoTypeCompleteWords: Bool = true
+    var autoTypeWordPause: AutoTypeWordPause = .normal
+    /// Bundle IDs of apps where AutoType stays quiet.
+    var autoTypeDisabledApps: [String] = []
     /// Read on-screen text (OCR) as extra context when the field itself says little.
-    var cotypistUseScreenContext: Bool = true
-    var cotypistModel: CotypistModel = .defaultModel
+    var autoTypeUseScreenContext: Bool = true
+    var autoTypeModel: AutoTypeModel = .defaultModel
     var useCoreAudioTap: Bool = true
     /// Enables the explicitly selected live meeting transcription mode.
     var enableLiveStreamingPartials: Bool = false
@@ -2720,20 +2720,20 @@ struct AppConfig: Codable, Equatable {
         case recapIncludeDictations = "recap_include_dictations"
         case recapIncludeCommands = "recap_include_commands"
         case recapIncludeQuill = "recap_include_quill"
-        case recapIncludeCotypist = "recap_include_cotypist"
+        case recapIncludeAutoType = "recap_include_cotypist"
         case recapIncludeChat = "recap_include_chat"
         case recapIncludeVidshots = "recap_include_vidshots"
         case timeTurnerExcludedApps = "time_turner_excluded_apps"
         case timeTurnerExcludedDomains = "time_turner_excluded_domains"
         case enableScreenContext = "enable_screen_context"
         case enableDictationOCRContext = "enable_dictation_ocr_context"
-        case cotypistSuggestionLength = "cotypist_suggestion_length"
-        case cotypistFrequency = "cotypist_frequency"
-        case cotypistCompleteWords = "cotypist_complete_words"
-        case cotypistWordPause = "cotypist_word_pause"
-        case cotypistDisabledApps = "cotypist_disabled_apps"
-        case cotypistUseScreenContext = "cotypist_use_screen_context"
-        case cotypistModel = "cotypist_model"
+        case autoTypeSuggestionLength = "cotypist_suggestion_length"
+        case autoTypeFrequency = "cotypist_frequency"
+        case autoTypeCompleteWords = "cotypist_complete_words"
+        case autoTypeWordPause = "cotypist_word_pause"
+        case autoTypeDisabledApps = "cotypist_disabled_apps"
+        case autoTypeUseScreenContext = "cotypist_use_screen_context"
+        case autoTypeModel = "cotypist_model"
         case useCoreAudioTap = "use_core_audio_tap"
         case enableLiveStreamingPartials = "enable_live_streaming_partials"
         case meetingLiveCaptionBackend = "meeting_live_caption_backend"
@@ -3070,20 +3070,20 @@ struct AppConfig: Codable, Equatable {
         recapIncludeDictations = (try? c.decode(Bool.self, forKey: .recapIncludeDictations)) ?? false
         recapIncludeCommands = (try? c.decode(Bool.self, forKey: .recapIncludeCommands)) ?? false
         recapIncludeQuill = (try? c.decode(Bool.self, forKey: .recapIncludeQuill)) ?? false
-        recapIncludeCotypist = (try? c.decode(Bool.self, forKey: .recapIncludeCotypist)) ?? false
+        recapIncludeAutoType = (try? c.decode(Bool.self, forKey: .recapIncludeAutoType)) ?? false
         recapIncludeChat = (try? c.decode(Bool.self, forKey: .recapIncludeChat)) ?? false
         recapIncludeVidshots = (try? c.decode(Bool.self, forKey: .recapIncludeVidshots)) ?? false
         timeTurnerExcludedApps = (try? c.decode(String.self, forKey: .timeTurnerExcludedApps)) ?? ""
         timeTurnerExcludedDomains = try Self.decodeExcludedDomains(from: c)
         enableScreenContext = (try? c.decode(Bool.self, forKey: .enableScreenContext)) ?? defaults.enableScreenContext
         enableDictationOCRContext = (try? c.decode(Bool.self, forKey: .enableDictationOCRContext)) ?? defaults.enableDictationOCRContext
-        cotypistSuggestionLength = (try? c.decode(CotypistSuggestionLength.self, forKey: .cotypistSuggestionLength)) ?? defaults.cotypistSuggestionLength
-        cotypistFrequency = (try? c.decode(CotypistFrequency.self, forKey: .cotypistFrequency)) ?? defaults.cotypistFrequency
-        cotypistCompleteWords = (try? c.decode(Bool.self, forKey: .cotypistCompleteWords)) ?? defaults.cotypistCompleteWords
-        cotypistWordPause = (try? c.decode(CotypistWordPause.self, forKey: .cotypistWordPause)) ?? defaults.cotypistWordPause
-        cotypistDisabledApps = (try? c.decode([String].self, forKey: .cotypistDisabledApps)) ?? defaults.cotypistDisabledApps
-        cotypistUseScreenContext = (try? c.decode(Bool.self, forKey: .cotypistUseScreenContext)) ?? defaults.cotypistUseScreenContext
-        cotypistModel = (try? c.decode(CotypistModel.self, forKey: .cotypistModel)) ?? defaults.cotypistModel
+        autoTypeSuggestionLength = (try? c.decode(AutoTypeSuggestionLength.self, forKey: .autoTypeSuggestionLength)) ?? defaults.autoTypeSuggestionLength
+        autoTypeFrequency = (try? c.decode(AutoTypeFrequency.self, forKey: .autoTypeFrequency)) ?? defaults.autoTypeFrequency
+        autoTypeCompleteWords = (try? c.decode(Bool.self, forKey: .autoTypeCompleteWords)) ?? defaults.autoTypeCompleteWords
+        autoTypeWordPause = (try? c.decode(AutoTypeWordPause.self, forKey: .autoTypeWordPause)) ?? defaults.autoTypeWordPause
+        autoTypeDisabledApps = (try? c.decode([String].self, forKey: .autoTypeDisabledApps)) ?? defaults.autoTypeDisabledApps
+        autoTypeUseScreenContext = (try? c.decode(Bool.self, forKey: .autoTypeUseScreenContext)) ?? defaults.autoTypeUseScreenContext
+        autoTypeModel = (try? c.decode(AutoTypeModel.self, forKey: .autoTypeModel)) ?? defaults.autoTypeModel
         useCoreAudioTap = (try? c.decode(Bool.self, forKey: .useCoreAudioTap)) ?? defaults.useCoreAudioTap
         enableLiveStreamingPartials = (try? c.decode(Bool.self, forKey: .enableLiveStreamingPartials)) ?? defaults.enableLiveStreamingPartials
         meetingLiveCaptionBackend = MeetingLiveCaptionBackend

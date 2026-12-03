@@ -450,7 +450,7 @@ public final class MuesliController: NSObject {
     private var computerUsePrivacy = ContentPrivacy.shared.capture()
 
     private(set) var storedMeetingChatCoordinator: MeetingChatCoordinator?
-    private var cotypistTimelineRefresh: Task<Void, Never>?
+    private var autoTypeTimelineRefresh: Task<Void, Never>?
     var meetingChatCoordinator: MeetingChatCoordinator {
         get {
             if let existing = storedMeetingChatCoordinator { return existing }
@@ -1171,14 +1171,14 @@ public final class MuesliController: NSObject {
         hasStarted = true
         Task { await medASRTerms.refresh() }
         MuesliController.current = self
-        // Cotypist (experimental): serve the embedded typeahead input method when the build has one.
-        if CotypistSetup.isAvailable {
-            CotypistService.shared.isScreenCaptureAllowed = { [weak self] in self?.meetingCapture == nil }
-            CotypistService.shared.config = { [weak self] in self?.config ?? AppConfig() }
-            CotypistSetup.shared.selectedModel = { [weak self] in self?.config.cotypistModel ?? .defaultModel }
-            CotypistService.shared.store = dictationStore
-            CotypistService.shared.onAccepted = { [weak self] in self?.scheduleCotypistTimelineRefresh() }
-            CotypistService.shared.start()
+        // AutoType (experimental): serve the embedded typeahead input method when the build has one.
+        if AutoTypeSetup.isAvailable {
+            AutoTypeService.shared.isScreenCaptureAllowed = { [weak self] in self?.meetingCapture == nil }
+            AutoTypeService.shared.config = { [weak self] in self?.config ?? AppConfig() }
+            AutoTypeSetup.shared.selectedModel = { [weak self] in self?.config.autoTypeModel ?? .defaultModel }
+            AutoTypeService.shared.store = dictationStore
+            AutoTypeService.shared.onAccepted = { [weak self] in self?.scheduleAutoTypeTimelineRefresh() }
+            AutoTypeService.shared.start()
         }
         do {
             try dictationStore.migrateIfNeeded()
@@ -7999,17 +7999,17 @@ public final class MuesliController: NSObject {
     }
 
     /// Accepted suggestions arrive a few per sentence: refresh the timeline once they settle.
-    private func scheduleCotypistTimelineRefresh() {
-        cotypistTimelineRefresh?.cancel()
-        cotypistTimelineRefresh = Task { @MainActor [weak self] in
+    private func scheduleAutoTypeTimelineRefresh() {
+        autoTypeTimelineRefresh?.cancel()
+        autoTypeTimelineRefresh = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             self?.syncAppState()
         }
     }
 
-    func deleteCotypistSession(id: Int64) {
-        try? dictationStore.deleteCotypistSession(id: id)
+    func deleteAutoTypeSession(id: Int64) {
+        try? dictationStore.deleteAutoTypeSession(id: id)
         syncAppState()
     }
 
