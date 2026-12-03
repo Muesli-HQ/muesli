@@ -21,6 +21,18 @@ struct MeetingSummaryClientTests {
         #expect(MeetingSummaryClient.transcriptForNotes("my email", customWords: [words[4]]) == "my email")
     }
 
+    @Test("meeting vocabulary preserves Unicode delimiters and punctuation inside saved terms")
+    func unicodeVocabularyBoundaries() {
+        let words = [CustomWord(word: "muesli", aliases: ["Musli"]),
+                     CustomWord(word: "Example.org", aliases: ["eksample.org"]),
+                     CustomWord(word: "New York City", aliases: ["nyc"])]
+        let transcript = "「Musli」。 Musli… Musli’s！ （eksample.org） Musli.org Musli—work New nyc。"
+        let expected = "「muesli」。 muesli… muesli’s！ （Example.org） Musli.org Musli—work New York City。"
+        #expect(MeetingSummaryClient.transcriptForNotes(transcript, customWords: words) == expected)
+        let shortcut = CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut)
+        #expect(CustomWordMatcher.apply(text: "my email。", customWords: [shortcut]) == "my email。")
+    }
+
     @Test("summary log categories exclude provider fields and nested private error details")
     func summaryLogCategoriesAreContentFree() {
         let secret = "Synthetic confidential meeting detail /private/meeting.txt"
