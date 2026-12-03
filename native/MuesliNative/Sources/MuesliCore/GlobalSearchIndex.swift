@@ -5,7 +5,7 @@ public enum GlobalSearchError: Error { case changedSources, unavailableSources(S
 
 /// Source identities remain owned by their stores. Search never becomes a second history store.
 public enum GlobalSearchKind: String, CaseIterable, Codable, Sendable {
-    case dictation, meeting, command, quill, cotypist, screenHistory, chat, recap, vidshot
+    case dictation, meeting, command, quill, autoType = "cotypist", screenHistory, chat, recap, vidshot
 }
 
 public struct GlobalSearchQuery: Sendable {
@@ -388,7 +388,7 @@ public final class GlobalSearchIndex: @unchecked Sendable {
         .init(prefix: "cotypist", tables: ["cotypist_sessions","cotypist_suggestions"],
               watches: [("cotypist_sessions","id"),("cotypist_suggestions","session_id")], select: """
             SELECT 'cotypist:' || c.id AS identity,'cotypist' AS kind,CAST(c.id AS TEXT) AS source_id,
-                \(unix("c.timestamp")) AS timestamp,'Cotypist writing' AS title,
+                \(unix("c.timestamp")) AS timestamp,'AutoType writing' AS title,
                 coalesce((SELECT group_concat(accepted_text,char(10)) FROM cotypist_suggestions WHERE session_id=c.id AND accepted_text!=''),'') AS text,
                 c.target_app_name AS app_name,c.target_app_bundle_id AS bundle_id FROM cotypist_sessions c WHERE deleted_at IS NULL
             """),

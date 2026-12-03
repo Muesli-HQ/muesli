@@ -3,17 +3,17 @@ import Foundation
 import Testing
 @testable import MuesliNativeApp
 
-@Suite("Cotypist suggestion shaping")
-struct CotypistShaperTests {
-    private func completion(_ tokens: [(String, Double)], stop: CotypistCompletion.Stop = .endOfText) -> CotypistCompletion {
-        CotypistCompletion(tokens: tokens.map { CotypistToken(text: $0.0, logprob: $0.1) }, stop: stop,
+@Suite("AutoType suggestion shaping")
+struct AutoTypeShaperTests {
+    private func completion(_ tokens: [(String, Double)], stop: AutoTypeCompletion.Stop = .endOfText) -> AutoTypeCompletion {
+        AutoTypeCompletion(tokens: tokens.map { AutoTypeToken(text: $0.0, logprob: $0.1) }, stop: stop,
                            promptMs: 0, decodeMs: 0, reusedTokens: 0)
     }
 
     @Test("after a space, drops the leading space and keeps complete words")
     func afterSpace() throws {
         let raw = completion([(" file", -1.0), (" to", -0.5), (" you", -0.4), (" in", -0.3), (" a", -0.2), (" few", -0.2), (" mi", -0.1), ("nutes", -0.1), (".", -0.1), (" Thanks", -0.5)], stop: .limit)
-        let shaped = try CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false).get()
+        let shaped = try AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false).get()
         #expect(shaped.text == "file to you in a few")
         #expect(shaped.firstWordLogProb == -1.0)
     }
@@ -21,13 +21,13 @@ struct CotypistShaperTests {
     @Test("suggestion length and frequency settings set the word limit and the gate")
     func settings() throws {
         let raw = completion([(" file", -1.5), (" to", -0.5), (" you", -0.4), (" in", -0.3), (" a", -0.2)])
-        let phrase = CotypistShaper.Thresholds(firstWord: CotypistModel.gemma4E2B.firstWordGate(.more, midWord: false),
-                                               maxWords: CotypistSuggestionLength.phrase.maxWords)
-        #expect(try CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: phrase).get().text == "file to you")
-        let balanced = CotypistShaper.Thresholds(firstWord: CotypistModel.gemma4E2B.firstWordGate(.balanced, midWord: false))
-        #expect(CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: balanced) == .failure(.lowConfidence(-1.5)))
+        let phrase = AutoTypeShaper.Thresholds(firstWord: AutoTypeModel.gemma4E2B.firstWordGate(.more, midWord: false),
+                                               maxWords: AutoTypeSuggestionLength.phrase.maxWords)
+        #expect(try AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: phrase).get().text == "file to you")
+        let balanced = AutoTypeShaper.Thresholds(firstWord: AutoTypeModel.gemma4E2B.firstWordGate(.balanced, midWord: false))
+        #expect(AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false, thresholds: balanced) == .failure(.lowConfidence(-1.5)))
         // Completing a half-typed word allows a looser gate than starting a new one; Fewer is stricter than More.
-        for model in CotypistModel.allCases {
+        for model in AutoTypeModel.allCases {
             #expect(model.firstWordGate(.balanced, midWord: true) <= model.firstWordGate(.balanced, midWord: false))
             #expect(model.firstWordGate(.fewer, midWord: false) > model.firstWordGate(.more, midWord: false))
         }
@@ -35,64 +35,64 @@ struct CotypistShaperTests {
 
     @Test("every model has a pinned, hashed download with its weights first; one is recommended and the default")
     func modelCatalog() throws {
-        for model in CotypistModel.allCases {
+        for model in AutoTypeModel.allCases {
             let release = try #require(model.release, "\(model.label) has no download")
             #expect(release.revision == model.revision && release.revision.count == 40)
             #expect(release.modelFilename == "model.safetensors")
             #expect(release.files.allSatisfy { $0.sha256?.count == 64 && ($0.expectedByteCount ?? 0) > 0 })
             #expect(model.directory.path.hasSuffix("/" + model.revision))
         }
-        #expect(CotypistModel.allCases.filter(\.isRecommended) == [CotypistModel.defaultModel])
+        #expect(AutoTypeModel.allCases.filter(\.isRecommended) == [AutoTypeModel.defaultModel])
     }
 
     @Test("never shows a first word the token budget cut off")
     func truncatedFirstWord() {
         // One long word filling the whole budget: stage 1 asks for stage 2, which must not show it either.
         let raw = completion((0..<10).map { ($0 == 0 ? " anti" : "dis", -0.1) }, stop: .limit)
-        #expect(CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false) == .failure(.empty))
+        #expect(AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false) == .failure(.empty))
     }
 
     @Test("rejects a first word below the gate")
     func gate() {
         let raw = completion([(" payment", -3.5), (" now", -0.5)])
-        #expect(CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false) == .failure(.lowConfidence(-3.5)))
+        #expect(AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false) == .failure(.lowConfidence(-3.5)))
     }
 
     @Test("after a space, refuses to continue the previous word")
     func continuesPreviousWord() {
         let raw = completion([("ing", -0.2), (" now", -0.5)])
-        #expect(CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false) == .failure(.continuesPreviousWord))
+        #expect(AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false) == .failure(.continuesPreviousWord))
     }
 
     @Test("stops at a sentence end the model chose")
     func sentenceEnd() throws {
         let raw = completion([(" questions", -1.6), (".", -0.2)], stop: .endOfText)
-        let shaped = try CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false).get()
+        let shaped = try AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 10, firstWordOnly: false).get()
         #expect(shaped.text == "questions.")
     }
 
     @Test("first-word stage shows only a word known to be complete")
     func firstWordOnly() throws {
         let complete = completion([(" help", -2.0), (" me", -0.2), (" with", -0.4), (" this", -0.5)], stop: .limit)
-        #expect(try CotypistShaper.shape(complete, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: true).get().text == "help")
+        #expect(try AutoTypeShaper.shape(complete, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: true).get().text == "help")
         let cut = completion([(" rec", -1.0), ("eiv", -0.1), ("ab", -0.1), ("le", -0.1)], stop: .limit)
-        #expect(CotypistShaper.shape(cut, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: true) == .failure(.firstWordIncomplete))
+        #expect(AutoTypeShaper.shape(cut, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: true) == .failure(.firstWordIncomplete))
     }
 
     @Test("a character split across tokens doesn't make a cut-off word look complete")
     func groupedByteTokens() throws {
         // Four tokens generated, three pieces emitted ("é" took two byte tokens), budget exhausted.
         let raw = completion([(" ordered", -1.0), (" caf", -0.5), ("é", -0.2), ("t", -0.1)], stop: .limit)
-        #expect(try CotypistShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: false).get().text == "ordered")
+        #expect(try AutoTypeShaper.shape(raw, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: false).get().text == "ordered")
         let first = completion([(" caf", -0.5), ("é", -0.2), ("t", -0.1)], stop: .limit)
-        #expect(CotypistShaper.shape(first, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: true) == .failure(.firstWordIncomplete))
+        #expect(AutoTypeShaper.shape(first, afterSpace: true, heal: nil, maxTokens: 4, firstWordOnly: true) == .failure(.firstWordIncomplete))
     }
 
     @Test("healing shows the rest of the typed word and ignores forced tokens in the gate")
     func healing() throws {
         // " recei" was typed; " rece" + "i" were forced, "ve" and the rest were the model's choice.
         let raw = completion([(" rece", -6.0), ("i", -4.0), ("ve", -0.3), (" the", -0.4), (" file", -0.9), (".", -0.2)], stop: .endOfText)
-        let shaped = try CotypistShaper.shape(raw, afterSpace: false, heal: " recei", maxTokens: 10, firstWordOnly: false).get()
+        let shaped = try AutoTypeShaper.shape(raw, afterSpace: false, heal: " recei", maxTokens: 10, firstWordOnly: false).get()
         #expect(shaped.text == "ve the file.")
         #expect(shaped.firstWordLogProb == -0.3)
     }
@@ -100,7 +100,7 @@ struct CotypistShaperTests {
     @Test("healing a fully typed word suggests the following words")
     func healingCompleteWord() throws {
         let raw = completion([(" screen", -5.0), (" works", -1.2), ("?", -0.3)], stop: .endOfText)
-        let shaped = try CotypistShaper.shape(raw, afterSpace: false, heal: " screen", maxTokens: 10, firstWordOnly: false).get()
+        let shaped = try AutoTypeShaper.shape(raw, afterSpace: false, heal: " screen", maxTokens: 10, firstWordOnly: false).get()
         #expect(shaped.text == " works?")
     }
 
@@ -108,18 +108,18 @@ struct CotypistShaperTests {
     func agentPrompt() {
         let rule = String(repeating: "─", count: 40)
         let screen = ["⏺ Built the engine.", "", rule, "❯ check the CI and updated PR    ", "  reviews for the  ", rule, "  status line"].joined(separator: "\n")
-        #expect(CotypistAgentPrompt.context(screen: screen) == "⏺ Built the engine.\n\ncheck the CI and updated PR    reviews for the ")
-        #expect(CotypistAgentPrompt.context(screen: "$ ls\n❯ not a box") == nil)
+        #expect(AutoTypeAgentPrompt.context(screen: screen) == "⏺ Built the engine.\n\ncheck the CI and updated PR    reviews for the ")
+        #expect(AutoTypeAgentPrompt.context(screen: "$ ls\n❯ not a box") == nil)
     }
 
     @Test("splits the half-typed word after a space, at a line start, or at the start of the text")
     @MainActor
     func partialWord() {
-        #expect(CotypistService.splitPartialWord("Thanks for the quic")! == ("Thanks for the", " quic"))
-        #expect(CotypistService.splitPartialWord("Hi team,\nWe")! == ("Hi team,\n", "We"))
-        #expect(CotypistService.splitPartialWord("Thou")! == ("", "Thou"))
-        #expect(CotypistService.splitPartialWord("the q") == nil)
-        #expect(CotypistService.splitPartialWord("the ") == nil)
+        #expect(AutoTypeService.splitPartialWord("Thanks for the quic")! == ("Thanks for the", " quic"))
+        #expect(AutoTypeService.splitPartialWord("Hi team,\nWe")! == ("Hi team,\n", "We"))
+        #expect(AutoTypeService.splitPartialWord("Thou")! == ("", "Thou"))
+        #expect(AutoTypeService.splitPartialWord("the q") == nil)
+        #expect(AutoTypeService.splitPartialWord("the ") == nil)
     }
 
     /// OCR lines stacked 20 pt apart from y = 100, all starting at `x`.
@@ -132,19 +132,19 @@ struct CotypistShaperTests {
     func screenText() {
         let lines = ocrLines(["File", "Edit", "The quarterly numbers look right", "Send",
                               "Thanks, I will forward them to legal today", "OK"])
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: "")
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: "")
             == "File\nEdit\nThe quarterly numbers look right\nSend\nThanks, I will forward them to legal today\nOK")
-        #expect(CotypistService.promptReadyScreenText(lines.shuffled(), field: nil, typed: "", maxCharacters: 50)
+        #expect(AutoTypeService.promptReadyScreenText(lines.shuffled(), field: nil, typed: "", maxCharacters: 50)
             == "Send\nThanks, I will forward them to legal today\nOK")
     }
 
     @Test("the screen text's heading names the app and its window, once each")
     @MainActor
     func screenHeader() {
-        #expect(CotypistService.screenHeader(app: "Slack", title: "#design (Channel) - Muesli") == "Slack — #design (Channel) - Muesli")
-        #expect(CotypistService.screenHeader(app: "Notes", title: "") == "Notes")
-        #expect(CotypistService.screenHeader(app: "Mail", title: "Mail") == "Mail")
-        #expect(CotypistService.screenHeader(app: "", title: "") == "")
+        #expect(AutoTypeService.screenHeader(app: "Slack", title: "#design (Channel) - Muesli") == "Slack — #design (Channel) - Muesli")
+        #expect(AutoTypeService.screenHeader(app: "Notes", title: "") == "Notes")
+        #expect(AutoTypeService.screenHeader(app: "Mail", title: "Mail") == "Mail")
+        #expect(AutoTypeService.screenHeader(app: "", title: "") == "")
     }
 
     @Test("screen OCR pieces of one visual line read left to right, even when the right one sits higher")
@@ -153,7 +153,7 @@ struct CotypistShaperTests {
         let lines = [OCRLine(text: "(PID 19382).", frame: CGRect(x: 520, y: 98, width: 90, height: 16)),
                      OCRLine(text: "DevA is rebuilt and running again", frame: CGRect(x: 300, y: 101, width: 210, height: 16)),
                      OCRLine(text: "The prompt log is on", frame: CGRect(x: 300, y: 120, width: 150, height: 16))]
-        #expect(CotypistService.readingOrder(lines).map(\.text)
+        #expect(AutoTypeService.readingOrder(lines).map(\.text)
             == ["DevA is rebuilt and running again", "(PID 19382).", "The prompt log is on"])
     }
 
@@ -164,11 +164,11 @@ struct CotypistShaperTests {
         let lines = ocrLines(["Can you send the quarterly numbers", "Sure, they are attached here"])
             + [OCRLine(text: "Inbox Drafts Sent Archive", frame: CGRect(x: 0, y: 100, width: 200, height: 16)),
                OCRLine(text: "Connected to the sync server", frame: CGRect(x: 300, y: 400, width: 400, height: 16))]
-        #expect(CotypistService.promptReadyScreenText(lines, field: field, typed: "")
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: field, typed: "")
             == "Can you send the quarterly numbers\nSure, they are attached here")
         // A field too small to stand for a pane leaves the window's text as it is.
         let tiny = CGRect(x: 300, y: 100, width: 60, height: 20)
-        #expect(CotypistService.promptReadyScreenText(lines, field: tiny, typed: "").contains("Inbox Drafts"))
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: tiny, typed: "").contains("Inbox Drafts"))
     }
 
     @Test("screen OCR drops the user's draft, despite OCR misreads, and keeps what follows it")
@@ -179,12 +179,12 @@ struct CotypistShaperTests {
                               "Thanks for the numbers. I wi11 forward",  // the draft, misread and wrapped
                               "them to legal",
                               "and the board before Friday's call"])   // past the caret, in the same document
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: typed)
             == "Can you send the quarterly numbers\nand the board before Friday's call")
         // A dropped first word still lines up.
-        let typedWords = CotypistService.words(typed)
-        #expect(CotypistService.startsDraft(CotypistService.words("for the numbers. I will"), typed: typedWords))
-        #expect(!CotypistService.startsDraft(CotypistService.words("the numbers. I will forward"), typed: typedWords))
+        let typedWords = AutoTypeService.words(typed)
+        #expect(AutoTypeService.startsDraft(AutoTypeService.words("for the numbers. I will"), typed: typedWords))
+        #expect(!AutoTypeService.startsDraft(AutoTypeService.words("the numbers. I will forward"), typed: typedWords))
     }
 
     @Test("a line the user quotes, with the draft not yet on screen, doesn't cut the conversation below it")
@@ -195,12 +195,12 @@ struct CotypistShaperTests {
                               "Also loop in the legal team please",
                               "Legal wants the final draft by noon"])
         // The quoted line goes; the messages after it stay.
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: typed)
             == "Also loop in the legal team please\nLegal wants the final draft by noon")
         // With the draft on screen below them, the cut is at the draft.
         let withDraft = lines + ocrLines(["Thanks! On your question: can you send the", "quarterly numbers by Friday, yes I can"], x: 300)
             .map { OCRLine(text: $0.text, frame: $0.frame.offsetBy(dx: 0, dy: 100)) }
-        #expect(CotypistService.promptReadyScreenText(withDraft, field: nil, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(withDraft, field: nil, typed: typed)
             == "Also loop in the legal team please\nLegal wants the final draft by noon")
     }
 
@@ -210,11 +210,11 @@ struct CotypistShaperTests {
         let typed = "I think that we should ship it on Monday, let me know what works for you and I will set it up"
         let lines = ocrLines(["Ship it today?", "let me know", "I think that works for me",
                               "Sounds good, merging the PR now"])
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: typed)
             == "Ship it today?\nlet me know\nI think that works for me\nSounds good, merging the PR now")
-        #expect(!CotypistService.repeatsTypedText("I think that works for me", typed: typed))
-        #expect(!CotypistService.repeatsTypedText("let me know if that is ok", typed: typed))  // only filler in common
-        #expect(CotypistService.repeatsTypedText("ship it on Monday, let me know what works", typed: typed))
+        #expect(!AutoTypeService.repeatsTypedText("I think that works for me", typed: typed))
+        #expect(!AutoTypeService.repeatsTypedText("let me know if that is ok", typed: typed))  // only filler in common
+        #expect(AutoTypeService.repeatsTypedText("ship it on Monday, let me know what works", typed: typed))
     }
 
     @Test("a line repeating the user's text is dropped without using up the screen budget")
@@ -222,7 +222,7 @@ struct CotypistShaperTests {
     func screenTextRepeatOutsideBudget() {
         let typed = "I think that we should ship it on Monday, let me know what works for you and I will set it up"
         let lines = ocrLines(["Agenda for Monday", "ship it on Monday, let me know what works", "OK"])
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed, maxCharacters: 25)
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: typed, maxCharacters: 25)
             == "Agenda for Monday\nOK")
     }
 
@@ -232,19 +232,19 @@ struct CotypistShaperTests {
         let typed = "Sounds good, I will send the deck tonight"
         // Misread past what text matching can line up with the start of the draft.
         let misread = ocrLines(["Can you add the pricing slide too", "S0unds g00d, l wiII send the deck"])
-        #expect(CotypistService.promptReadyScreenText(misread, field: nil, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(misread, field: nil, typed: typed)
             == "Can you add the pricing slide too\nS0unds g00d, l wiII send the deck")
         let caret = CGRect(x: 520, y: 122, width: 1, height: 14)  // on the second line (y 120...136)
-        #expect(CotypistService.promptReadyScreenText(misread, field: nil, caret: caret, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(misread, field: nil, caret: caret, typed: typed)
             == "Can you add the pricing slide too")
         // Wrapped: the caret sits on the draft's last line; the lines above it that continue the draft go too.
         let wrapped = ocrLines(["Can you add the pricing slide too", "Sounds good, I will send the", "deck tonight after"])
         let caretOnThird = CGRect(x: 420, y: 142, width: 1, height: 14)
-        #expect(CotypistService.promptReadyScreenText(wrapped, field: nil, caret: caretOnThird, typed: typed)
+        #expect(AutoTypeService.promptReadyScreenText(wrapped, field: nil, caret: caretOnThird, typed: typed)
             == "Can you add the pricing slide too")
         // A caret off every OCR line (the screen changed since) falls back to text matching.
         let offScreen = CGRect(x: 420, y: 600, width: 1, height: 14)
-        #expect(CotypistService.draftLines(wrapped, caret: offScreen, typed: typed) == IndexSet(1...2))
+        #expect(AutoTypeService.draftLines(wrapped, caret: offScreen, typed: typed) == IndexSet(1...2))
     }
 
     @Test("on the caret's row, the draft is every piece up to the caret, and only those")
@@ -256,12 +256,12 @@ struct CotypistShaperTests {
         // Text to the right of the caret, on its row, stays.
         let beside = [piece("Can you send the numbers?", x: 300, y: 80), piece("Thanks", x: 300), piece("Project Atlas", x: 600)]
         let caret = CGRect(x: 351, y: 102, width: 1, height: 14)
-        #expect(CotypistService.promptReadyScreenText(beside, field: nil, caret: caret, typed: "Thanks")
+        #expect(AutoTypeService.promptReadyScreenText(beside, field: nil, caret: caret, typed: "Thanks")
             == "Can you send the numbers?\nProject Atlas")
         // Vision splits the row and misreads the first piece: both pieces up to the caret go.
         let split = [piece("Agenda for Friday", x: 300, y: 80), piece("S0unds g00d", x: 300), piece("I will send", x: 390)]
         let caretAfter = CGRect(x: 470, y: 102, width: 1, height: 14)
-        #expect(CotypistService.promptReadyScreenText(split, field: nil, caret: caretAfter, typed: "Sounds good I will send")
+        #expect(AutoTypeService.promptReadyScreenText(split, field: nil, caret: caretAfter, typed: "Sounds good I will send")
             == "Agenda for Friday")
     }
 
@@ -274,17 +274,17 @@ struct CotypistShaperTests {
         // A 60 pt field doesn't crop the pane; the label left of it on the caret's row still stays.
         let narrow = CGRect(x: 400, y: 96, width: 60, height: 24)
         let labelled = [piece("Recipient Alice", x: 280), piece("Hi", x: 405)]
-        #expect(CotypistService.promptReadyScreenText(labelled, field: narrow, caret: CGRect(x: 420, y: 102, width: 1, height: 14),
+        #expect(AutoTypeService.promptReadyScreenText(labelled, field: narrow, caret: CGRect(x: 420, y: 102, width: 1, height: 14),
                                                       typed: "Hi") == "Recipient Alice")
         // The draft wraps, and Vision splits the row it starts on: "Sounds" goes with the rest.
         let split = [piece("Agenda for Friday", x: 300, y: 80), piece("Sounds", x: 300), piece("good I will send", x: 350),
                      piece("the deck tonight", x: 300, y: 120)]
-        #expect(CotypistService.promptReadyScreenText(split, field: nil, caret: CGRect(x: 415, y: 122, width: 1, height: 14),
+        #expect(AutoTypeService.promptReadyScreenText(split, field: nil, caret: CGRect(x: 415, y: 122, width: 1, height: 14),
                                                       typed: "Sounds good I will send the deck tonight") == "Agenda for Friday")
         // A one-word draft without the caret: found inside the field, while the same word elsewhere stays.
         let field = CGRect(x: 290, y: 115, width: 400, height: 30)
         let short = [piece("Thanks", x: 300, y: 60), piece("Can you review this?", x: 300, y: 80), piece("Thanks", x: 300, y: 120)]
-        #expect(CotypistService.promptReadyScreenText(short, field: field, typed: "Thanks")
+        #expect(AutoTypeService.promptReadyScreenText(short, field: field, typed: "Thanks")
             == "Thanks\nCan you review this?")
     }
 
@@ -293,8 +293,8 @@ struct CotypistShaperTests {
     func screenTextDraftStops() {
         let typed = "I will send the quarterly numbers"
         let lines = ocrLines(["Agenda", "I will send the quarterly numbers", "The quarterly numbers will change?"])
-        #expect(CotypistService.draftLines(lines, caret: nil, typed: typed) == IndexSet(integer: 1))
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: typed)
+        #expect(AutoTypeService.draftLines(lines, caret: nil, typed: typed) == IndexSet(integer: 1))
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: typed)
             == "Agenda\nThe quarterly numbers will change?")
     }
 
@@ -303,6 +303,6 @@ struct CotypistShaperTests {
     func screenTextConfidence() {
         var lines = ocrLines(["Can you send the quarterly numbers", "Th3 b0ard rneets on Fr1day at noon"])
         lines[1].confidence = 0.3
-        #expect(CotypistService.promptReadyScreenText(lines, field: nil, typed: "") == "Can you send the quarterly numbers")
+        #expect(AutoTypeService.promptReadyScreenText(lines, field: nil, typed: "") == "Can you send the quarterly numbers")
     }
 }

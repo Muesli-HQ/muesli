@@ -87,7 +87,7 @@ can finish in the background. Turning the flag off never makes a private
 or revoked session saveable. No token enters telemetry, exports or CloudKit.
 
 Normal dictations, recovery retries, Quill turns/late previews, CUA commands and
-traces, and Cotypist suggestions refuse local content writes under this policy.
+traces, and AutoType suggestions refuse local content writes under this policy.
 Already-saved records from other devices sync normally, including iPhone dictations.
 Meeting records, notes and audio/video retain their existing
 storage behavior. Existing history is not deleted. Settings/preferences remain
@@ -101,7 +101,7 @@ in-memory workspace is isolated by privacy epoch and discarded on mode changes
 or process exit. Existing durable chat sessions are not copied into it. Chat
 source validation still applies; private answers must not reuse deleted evidence.
 
-Time Turner and Cotypist pause without changing their enablement preferences.
+Time Turner and AutoType pause without changing their enablement preferences.
 Pending captures recheck admission before file/database writes. Recaps can be
 generated and displayed but are not saved. Dictation and Quill recovery backups
 are suppressed; temporary working audio follows normal completion/cancellation
@@ -273,7 +273,7 @@ see [MedASR setup](docs/medasr.md).
   field.
 - People, folders, computer-use traces, live checkpoints, resume snapshots,
   media paths and video records, chat history and memory, import provenance,
-  destination-app attribution, Cotypist typeahead history, and Insights data are
+  destination-app attribution, AutoType typeahead history, and Insights data are
   local-only.
 - Global search uses the local FTS5 projections described below; legacy scoped
   searches may still use parameterized `LIKE` queries. Ask Meetings has a separate
@@ -634,10 +634,10 @@ optional run-length BLOB. It survives later text edits because it describes the
 original speech. Deletion removes it. Unlike the Insights token caches, it cannot
 be reconstructed from edited transcript text; older dictations are not backfilled.
 
-### Cotypist typeahead history
+### AutoType typeahead history
 
-Experimental, dev builds only. Written by `DictationStore.recordCotypistSuggestion`
-when the Cotypist input method reports what happened to a suggestion it showed.
+Experimental, dev builds only. Written by `DictationStore.recordAutoTypeSuggestion`
+when the AutoType input method reports what happened to a suggestion it showed.
 Local-only: neither table has sync identity or participates in iCloud sync.
 
 #### `cotypist_suggestions`
@@ -659,7 +659,7 @@ Local-only: neither table has sync identity or participates in iCloud sync.
 
 #### `cotypist_sessions`
 
-- A run of Cotypist use in one app, the timeline record. An accepted suggestion
+- A run of AutoType use in one app, the timeline record. An accepted suggestion
   joins the app's open session or starts one; a suggestion that wasn't taken only
   counts toward an open session. Ten minutes without a suggestion in that app
   (`last_activity_at`, Unix time) closes it.
@@ -1102,7 +1102,7 @@ Source snapshots include the source ID, title, date, excerpt, and either a typed
 capture snapshot (stable capture ID, original timestamp/OCR and media locator)
 or a revisioned `MeetingChatCitation` (meeting ID, source kind, offsets and
 revision). An optional `history` object adds enabled dictation, Computer Use command,
-Quill turn, accepted Cotypist text or saved Chat evidence, with `kind`, stable `id`,
+Quill turn, accepted AutoType text or saved Chat evidence, with `kind`, stable `id`,
 `parentID`, event `date`, `title`, bounded `text`, `textIsTruncated` and a SHA-256
 `revision` of the original content. Optional `includedInputs` records the generation
 preferences; absence decodes as the legacy Time Turner + Meetings selection. These logical references cross database boundaries; there are no
@@ -1122,7 +1122,7 @@ Indexes on `(kind, source_id, day_key)` and `(kind, parent_id, day_key)` let sou
 mutation triggers invalidate dependent recaps without scanning recap JSON.
 Recap insert/update triggers rebuild that row's projection; deletion clears it.
 The lazy writer migration atomically backfills existing bodies. Source edit and
-soft/hard-delete triggers cover dictations, Quill turns/conversations, Cotypist
+soft/hard-delete triggers cover dictations, Quill turns/conversations, AutoType
 suggestions/sessions and Chat turns/sessions. Publication takes an immediate
 main-database transaction around source revalidation and insert, so a concurrent
 source mutation either precedes validation or invalidates the inserted recap.
@@ -1137,7 +1137,7 @@ generations; saved recaps retain their evidence until regeneration or invalidati
 Optional classes are read off the main actor, sampled at most twice in each of
 six day buckets (12 per class), and interleaved with screen/meeting evidence under
 the shared model budget. History source text is capped at 16 KB; the revision
-covers full original text. CUA includes input only, never traces; Cotypist includes
+covers full original text. CUA includes input only, never traces; AutoType includes
 accepted text only. Quill uses each turn's timestamp. Chat has no per-message date:
 it uses the conversation update date, explicitly warns that messages may be older,
 and withholds conversations with invalid meeting evidence or file-derived turns
@@ -1215,9 +1215,9 @@ permission to rebuild. Unrecoverable corruption remains an explicit save error.
 
 Sources are dictations, CUA **input commands only**, meetings (title, transcript,
 manual/generated notes and active participant names and emails as one result),
-Quill conversations, accepted Cotypist text, Chat conversations, recap insight
+Quill conversations, accepted AutoType text, Chat conversations, recap insight
 text, and Vidshot narration and capture metadata. CUA traces/results, unaccepted
-Cotypist suggestions, chat drafts/provider fields, rolling model memory, and
+AutoType suggestions, chat drafts/provider fields, rolling model memory, and
 recap source snapshots are deliberately excluded.
 
 Source deletion/soft deletion updates the index in the same SQLite transaction.
@@ -1388,7 +1388,7 @@ identities and propagates them to subsequent turns using that conversation.
 Source changes and the capture deletion outbox invalidate derived turns.
 
 
-General Chat history discovery uses `global_search_documents`, its FTS index, and Time Turner's existing OCR index. The temporary result handles and cursors live only for a provider attempt. The existing `meeting_chat_history_dependencies` table also accepts `quillSession`, `cotypistSession`, and `recap` for whole-source reads. Recap reads include the underlying source dependencies. Source invalidation applies to the saved answer and dependent conversation history. The dependency-removal trigger computes the transitive chat dependency closure before clearing answers; it does not rely on SQLite recursive triggers being enabled. The transaction-local worklist `meeting_chat_history_invalidations` snapshots affected turn/session IDs before any mutation, restricts rolling-summary and generated-title cleanup to those sessions, and is emptied before the trigger returns; it stores no content and is not a retrieval source. Trigger replacement runs in a write transaction so concurrent source mutations cannot bypass invalidation during migration.
+General Chat history discovery uses `global_search_documents`, its FTS index, and Time Turner's existing OCR index. The temporary result handles and cursors live only for a provider attempt. The existing `meeting_chat_history_dependencies` table also accepts `quillSession`, `AutoTypeSession`, and `recap` for whole-source reads. Recap reads include the underlying source dependencies. Source invalidation applies to the saved answer and dependent conversation history. The dependency-removal trigger computes the transitive chat dependency closure before clearing answers; it does not rely on SQLite recursive triggers being enabled. The transaction-local worklist `meeting_chat_history_invalidations` snapshots affected turn/session IDs before any mutation, restricts rolling-summary and generated-title cleanup to those sessions, and is emptied before the trigger returns; it stores no content and is not a retrieval source. Trigger replacement runs in a write transaction so concurrent source mutations cannot bypass invalidation during migration.
 
 General Chat SQL materializes permitted columns into an ephemeral SQLite database. SQL meeting dependencies use kind `sqlMeeting`; edits or deletion invalidate dependent chat answers. No model-authored statement executes on a user database. Materialization, query execution and dependency publication share a ten-second work deadline and a 100,000-row projection ceiling (at most one extra row detects overflow); failed/cancelled dependency publication rolls back. The writer transaction has a two-second sub-budget and reuses its insert statement. These limits return an explicit query error, never partial aggregate results.
 

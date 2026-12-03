@@ -3,7 +3,7 @@ import CryptoKit
 import SQLite3
 
 /// A bounded, revisioned quote from an optional recap source. Raw CUA traces and
-/// unaccepted Cotypist suggestions are never part of this contract.
+/// unaccepted AutoType suggestions are never part of this contract.
 public struct MuesliHistorySource: Codable, Sendable, Equatable {
     public let kind: MuesliHistoryKind
     public let id: String
@@ -71,7 +71,7 @@ public final class MuesliHistoryReader {
                 FROM quill_conversation_turns t JOIN quill_conversations c ON c.id=t.conversation_id
                 WHERE c.deleted_at IS NULL AND json_valid(t.body)
                 """
-        case .cotypist:
+        case .autoType:
             guard try exists("cotypist_suggestions"), try exists("cotypist_sessions") else { return nil }
             return """
                 SELECT CAST(e.id AS TEXT) AS id,CAST(c.id AS TEXT) AS parent_id,\(unix("e.timestamp")) AS event_time,

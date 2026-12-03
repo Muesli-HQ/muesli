@@ -53,7 +53,7 @@ enum ModelsCategory: String, CaseIterable, Identifiable {
     case streaming
     case postProcessing
     case quill
-    case cotypist
+    case autoType = "cotypist"
 
     var id: String { rawValue }
 
@@ -63,15 +63,15 @@ enum ModelsCategory: String, CaseIterable, Identifiable {
         case .streaming: return "Meetings"
         case .postProcessing: return "Cleanup"
         case .quill: return "Quill"
-        case .cotypist: return "Cotypist"
+        case .autoType: return "AutoType"
         }
     }
 }
 
 extension ModelsCategory {
-    /// Categories shown in Models: Cotypist only in builds that bundle it.
+    /// Categories shown in Models: AutoType only in builds that bundle it.
     @MainActor static var visible: [ModelsCategory] {
-        allCases.filter { $0 != .cotypist || CotypistSetup.isAvailable }
+        allCases.filter { $0 != .autoType || AutoTypeSetup.isAvailable }
     }
 }
 
@@ -310,7 +310,7 @@ final class AppState {
     var dictationOriginFilter: RecordOriginFilter = .all
     var dictationApplicationFilter: DictationTargetApplication?
     var dictationTargetApplications: [DictationTargetApplication] = []
-    /// Dictation apps plus apps with Cotypist sessions.
+    /// Dictation apps plus apps with AutoType sessions.
     var timelineTargetApplications: [DictationTargetApplication] = []
     var hasMoreDictations: Bool = true
     var meetingOriginFilter: RecordOriginFilter = .all

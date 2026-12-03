@@ -5,7 +5,7 @@ import Foundation
 import MuesliCore
 import Security
 
-/// Cotypist (experimental): local typeahead delivered through an input method.
+/// AutoType (experimental): local typeahead delivered through an input method.
 ///
 /// The embedded input-method helper (`Contents/Library/Input Methods/MuesliCotypist.app`) owns
 /// keys, the inline ghost (marked text) and insertion, and needs no permissions. It asks this
@@ -14,24 +14,24 @@ import Security
 /// the base model and gates the result, and records what happened to every suggestion shown in
 /// the local database (accepted ones also appear in the timeline).
 @MainActor
-final class CotypistService {
-    static let shared = CotypistService()
+final class AutoTypeService {
+    static let shared = AutoTypeService()
 
     /// Set by MuesliController: screenshots conflict with meeting system-audio capture (SCStream).
     /// Closed until the controller says otherwise.
     var isScreenCaptureAllowed: () -> Bool = { false }
-    /// Set by MuesliController: the user's Cotypist settings, read on every request.
+    /// Set by MuesliController: the user's AutoType settings, read on every request.
     var config: () -> AppConfig = { AppConfig() }
     /// Set by MuesliController: where suggestion outcomes are recorded.
     var store: DictationStore?
     /// Called after an accepted suggestion is recorded, to refresh the timeline.
     var onAccepted: () -> Void = {}
 
-    private let analytics = CotypistAnalytics()
-    private var server: CotypistSocketServer?
-    private var engineTask: Task<CotypistEngine, Error>?
+    private let analytics = AutoTypeAnalytics()
+    private var server: AutoTypeSocketServer?
+    private var engineTask: Task<AutoTypeEngine, Error>?
     /// The model `engineTask` loads; another selection replaces the engine and frees the old one.
-    private var engineModel: CotypistModel?
+    private var engineModel: AutoTypeModel?
     /// Screen OCR per app — its lines, placed on screen, and the focused field's frame — with the
     /// document it was read from, refreshed in the background through the dictation context
     /// plumbing. Used only while that document is still the focused one.
@@ -39,8 +39,8 @@ final class CotypistService {
     private var screenInFlight: Set<String> = []
     /// The text before the caret for recent suggestions, keyed by the suggestion's ID (sent with the
     /// reply and returned with its outcome), so an outcome is recorded with the sentence it completed.
-    private var recentContexts: [(id: String, before: String, model: CotypistModel)] = []
-    private let requests = CotypistRequestLedger()
+    private var recentContexts: [(id: String, before: String, model: AutoTypeModel)] = []
+    private let requests = AutoTypeRequestLedger()
     private var privacyEpoch = UUID()
     func privacyChanged() {
         privacyEpoch = UUID()
@@ -54,7 +54,7 @@ final class CotypistService {
 
     func start() {
         guard server == nil else { return }
-        guard let helper = Self.helperRequirement(CotypistSetup.embeddedInputMethodURL) else {
+        guard let helper = Self.helperRequirement(AutoTypeSetup.embeddedInputMethodURL) else {
             log("socket server not started: no signed input method in this build")
             return
         }
@@ -62,12 +62,12 @@ final class CotypistService {
         retentionTimer?.invalidate()  // `start()` runs again if the socket failed last time
         retentionTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { _ in
             Task { @MainActor in
-                guard let store = CotypistService.shared.store else { return }
-                Task.detached(priority: .background) { try? store.pruneCotypistHistory() }
+                guard let store = AutoTypeService.shared.store else { return }
+                Task.detached(priority: .background) { try? store.pruneAutoTypeHistory() }
             }
         }
         do {
-            server = try CotypistSocketServer(path: Self.socketURL.path, peerRequirement: helper) { [weak self] request in
+            server = try AutoTypeSocketServer(path: Self.socketURL.path, peerRequirement: helper) { [weak self] request in
                 await self?.handle(request) ?? [:]
             }
             log("listening on \(Self.socketURL.path)")
@@ -88,12 +88,12 @@ final class CotypistService {
     /// Runs off the main actor: it copies a bundle and validates a code signature. Registering hops
     /// back to the main thread.
     nonisolated static func installInputSource() {
-        func log(_ message: String) { fputs("[cotypist] \(message)\n", stderr) }
+        func log(_ message: String) { fputs("[autotype] \(message)\n", stderr) }
         let fileManager = FileManager.default
-        let embedded = CotypistSetup.embeddedInputMethodURL
+        let embedded = AutoTypeSetup.embeddedInputMethodURL
         guard fileManager.fileExists(atPath: embedded.path) else { log("input method not bundled"); return }
         let folder = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods")
-        let installed = folder.appendingPathComponent("\(AppIdentity.displayName) Cotypist.app")
+        let installed = folder.appendingPathComponent("\(AppIdentity.displayName) AutoType.app")
         let executable = "Contents/MacOS/MuesliCotypist"
         let isSymlink = (try? fileManager.destinationOfSymbolicLink(atPath: installed.path)) != nil
         let upToDate = !isSymlink && [executable, "Contents/Info.plist", "Contents/_CodeSignature/CodeResources"].allSatisfy {
@@ -162,7 +162,7 @@ final class CotypistService {
     /// next suggestion: the pause before completing a word (0 when that's off).
     private func suggest(_ request: [String: Any]) async -> [String: Any] {
         let config = config()
-        let helperSettings: [String: Any] = ["midWordDelay": config.cotypistCompleteWords ? config.cotypistWordPause.seconds : 0]
+        let helperSettings: [String: Any] = ["midWordDelay": config.autoTypeCompleteWords ? config.autoTypeWordPause.seconds : 0]
         let epoch = privacyEpoch
         let privacy = ContentPrivacy.shared.capture()
         let result = await ContentPrivacy.$session.withValue(privacy) { await suggestion(request, config: config) }
@@ -176,14 +176,14 @@ final class CotypistService {
         let afterSpace = request["afterSpace"] as? Bool ?? false
         let firstWordOnly = request["firstWordOnly"] as? Bool ?? false
         let isCurrent = requests.note(client: request["client"] as? String, generation: (request["generation"] as? NSNumber)?.intValue)
-        if config.cotypistDisabledApps.contains(bundleID) { return ["rejection": "off in this app"] }
+        if config.autoTypeDisabledApps.contains(bundleID) { return ["rejection": "off in this app"] }
         // The app reported the caret at the very start: nothing comes before it to continue.
         if request["caretAtStart"] as? Bool == true { return ["rejection": "caret at start"] }
-        let model = config.cotypistModel
+        let model = config.autoTypeModel
         guard model.isDownloaded else { return ["rejection": "model not downloaded"] }
-        if midWord && !config.cotypistCompleteWords { return ["rejection": "completing words is off"] }
-        let thresholds = CotypistShaper.Thresholds(firstWord: model.firstWordGate(config.cotypistFrequency, midWord: midWord),
-                                                   maxWords: config.cotypistSuggestionLength.maxWords)
+        if midWord && !config.autoTypeCompleteWords { return ["rejection": "completing words is off"] }
+        let thresholds = AutoTypeShaper.Thresholds(firstWord: model.firstWordGate(config.autoTypeFrequency, midWord: midWord),
+                                                   maxWords: config.autoTypeSuggestionLength.maxWords)
 
         var (fieldText, source, document) = await context(bundleID: bundleID, field: request["field"] as? String,
                                                           typed: request["typed"] as? String ?? "")
@@ -202,7 +202,7 @@ final class CotypistService {
         // draft (names and figures being replied to stay on screen however long the reply gets),
         // and never where the context already carries the conversation (an agent prompt in a terminal).
         var prompt = fieldText.trimmingCharacters(in: .whitespaces)
-        if config.cotypistUseScreenContext, source != "agent-prompt" {
+        if config.autoTypeUseScreenContext, source != "agent-prompt" {
             if document == nil { document = await Self.focused().documentIdentifier }
             // Only with a known document: without one, OCR from another tab or chat could slip in.
             if let document {
@@ -224,7 +224,7 @@ final class CotypistService {
             let maxTokens = firstWordOnly ? 4 : 10
             let completion = try await engine.complete(prompt: prompt, maxTokens: maxTokens, heal: heal, isCurrent: isCurrent)
             let timing: [String: Any] = ["source": source, "modelMs": Int(completion.promptMs + completion.decodeMs)]
-            switch CotypistShaper.shape(completion, afterSpace: afterSpace, heal: heal, maxTokens: maxTokens,
+            switch AutoTypeShaper.shape(completion, afterSpace: afterSpace, heal: heal, maxTokens: maxTokens,
                                         firstWordOnly: firstWordOnly, thresholds: thresholds) {
             case .success(let shaped):
                 let id = UUID().uuidString
@@ -244,13 +244,13 @@ final class CotypistService {
         }
     }
 
-    private func loadEngine(_ model: CotypistModel) async throws -> CotypistEngine {
+    private func loadEngine(_ model: AutoTypeModel) async throws -> AutoTypeEngine {
         if let engineTask, engineModel == model { return try await engineTask.value }
         engineTask?.cancel()
         engineModel = model
-        let task = Task { () throws -> CotypistEngine in
+        let task = Task { () throws -> AutoTypeEngine in
             let start = Date()
-            let engine = try await CotypistEngine(directory: model.directory)
+            let engine = try await AutoTypeEngine(directory: model.directory)
             // Warm the kernels and the healing vocabulary so the first real suggestion isn't the slow one.
             _ = try await engine.complete(prompt: "Thanks for the", maxTokens: 2, heal: " qui")
             await MainActor.run { self.log(String(format: "engine ready (%@) in %.1fs", model.rawValue, Date().timeIntervalSince(start))) }
@@ -261,17 +261,17 @@ final class CotypistService {
     }
 
     /// After the user picks a model: load it now, while they're in Settings, not on their next keystroke.
-    /// Only while Cotypist is on; otherwise it loads when Cotypist is turned on.
+    /// Only while AutoType is on; otherwise it loads when AutoType is turned on.
     func modelChanged() {
-        let model = config().cotypistModel
-        guard CotypistSetup.isAvailable, CotypistSetup.shared.state == .on, server != nil,
+        let model = config().autoTypeModel
+        guard AutoTypeSetup.isAvailable, AutoTypeSetup.shared.state == .on, server != nil,
               model.isDownloaded, engineModel != model else { return }
         Task { _ = try? await loadEngine(model) }
     }
 
-    /// The model holds hundreds of megabytes to gigabytes. Turning Cotypist off frees it; turning it
+    /// The model holds hundreds of megabytes to gigabytes. Turning AutoType off frees it; turning it
     /// on loads it ahead of the first suggestion (or once the input source has been added).
-    func cotypistToggled(on: Bool) {
+    func autoTypeToggled(on: Bool) {
         on ? modelChanged() : unloadEngine()
     }
 
@@ -287,7 +287,7 @@ final class CotypistService {
             // A suggestion in flight finishes and lets go of the engine; then MLX's buffer cache, which
             // now holds the freed weights, goes back to the system.
             try? await Task.sleep(for: .seconds(1))
-            CotypistEngine.releaseCachedMemory()
+            AutoTypeEngine.releaseCachedMemory()
         }
     }
 
@@ -301,7 +301,7 @@ final class CotypistService {
         if let field, !field.isEmpty { return (field, "field", nil) }
         let captured = await Self.focused()
         let text = captured.bundleID == bundleID ? captured.documentContext : ""
-        if let prompt = CotypistAgentPrompt.context(screen: text) { return (prompt, "agent-prompt", captured.documentIdentifier) }
+        if let prompt = AutoTypeAgentPrompt.context(screen: text) { return (prompt, "agent-prompt", captured.documentIdentifier) }
         if !text.isEmpty { return (text, "accessibility", captured.documentIdentifier) }
         // The source is stored with every suggestion shown, so it names no app.
         return (typed, "keystrokes", captured.documentIdentifier)
@@ -569,19 +569,19 @@ final class CotypistService {
         Task.detached(priority: .utility) {
             do {
                 try ContentPrivacy.$session.withValue(privacy) {
-                    _ = try store.recordCotypistSuggestion(event)
+                    _ = try store.recordAutoTypeSuggestion(event)
                 }
-                if !event.acceptedText.isEmpty { await MainActor.run { CotypistService.shared.onAccepted() } }
+                if !event.acceptedText.isEmpty { await MainActor.run { AutoTypeService.shared.onAccepted() } }
             } catch ContentPrivacy.Failure.ephemeralContent {
                 return
             } catch {
-                fputs("[cotypist] could not record suggestion: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                fputs("[autotype] could not record suggestion: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             }
         }
     }
 
     /// The model is the one that made the suggestion, even if the user switches before the outcome.
-    private func remember(before: String, id: String, model: CotypistModel) {
+    private func remember(before: String, id: String, model: AutoTypeModel) {
         guard ContentPrivacy.shared.permits(ContentPrivacy.session) else { return }
         recentContexts.append((id, before, model))
         if recentContexts.count > 32 { recentContexts.removeFirst(recentContexts.count - 32) }
@@ -609,13 +609,13 @@ final class CotypistService {
         return "…" + tail[word...]
     }
 
-    static func event(from message: [String: Any], contextBefore: String = "", model: String = CotypistModel.defaultModel.rawValue,
-                      date: Date = Date()) -> CotypistSuggestionEvent? {
+    static func event(from message: [String: Any], contextBefore: String = "", model: String = AutoTypeModel.defaultModel.rawValue,
+                      date: Date = Date()) -> AutoTypeSuggestionEvent? {
         guard let text = message["text"] as? String, !text.isEmpty,
-              let outcome = CotypistSuggestionEvent.Outcome(rawValue: message["outcome"] as? String ?? "") else { return nil }
+              let outcome = AutoTypeSuggestionEvent.Outcome(rawValue: message["outcome"] as? String ?? "") else { return nil }
         let bundleID = message["app"] as? String ?? ""
         func int(_ key: String) -> Int? { (message[key] as? NSNumber)?.intValue }
-        return CotypistSuggestionEvent(
+        return AutoTypeSuggestionEvent(
             date: date,
             appBundleID: bundleID,
             appName: appName(bundleID: bundleID),
@@ -642,13 +642,13 @@ final class CotypistService {
     }
 
     private func log(_ message: String) {
-        fputs("[cotypist] \(message)\n", stderr)
+        fputs("[autotype] \(message)\n", stderr)
     }
 }
 
 /// Claude Code's input box in a terminal screen (`────` / `❯ text` / `────`), plus the
 /// conversation above it — the context for cmux, which gives input methods no text.
-enum CotypistAgentPrompt {
+enum AutoTypeAgentPrompt {
     static func context(screen: String) -> String? {
         let lines = screen.components(separatedBy: "\n").suffix(120).map { $0 }
         for i in stride(from: lines.count - 1, through: 1, by: -1) {
@@ -683,7 +683,7 @@ enum CotypistAgentPrompt {
 
 /// The newest keystroke generation seen from each helper client. Requests from a client carry its
 /// generation; once a newer one arrives, older requests still queued or running are superseded.
-final class CotypistRequestLedger: @unchecked Sendable {
+final class AutoTypeRequestLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: [String: Int] = [:]
     /// When each client last sent a request, for evicting the least recently active one.

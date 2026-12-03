@@ -11,7 +11,7 @@ struct TimeTurnerRecapSearch: Sendable {
     private var optionalKinds: [GlobalSearchKind: MuesliHistoryKind] {
         let mapping: [GlobalSearchKind: MuesliHistoryKind] = [
             .meeting: .meetings, .dictation: .dictations, .command: .commands,
-            .quill: .quill, .cotypist: .cotypist, .chat: .chat, .vidshot: .vidshots
+            .quill: .quill, .autoType: .autoType, .chat: .chat, .vidshot: .vidshots
         ]
         return mapping.filter { config[keyPath: $0.value.configKey] }
     }
@@ -69,9 +69,9 @@ struct TimeTurnerRecapSearch: Sendable {
             }
             captures = []
             passages = []
-        case .meeting, .quill, .cotypist:
+        case .meeting, .quill, .autoType:
             // Recap citations address individual passages, turns and accepted suggestions,
-            // whereas a global Quill or Cotypist search result addresses a whole session.
+            // whereas a global Quill or AutoType search result addresses a whole session.
             guard let kind else { throw MeetingChatHarnessError.toolProtocol }
             let scoped = MuesliHistoryAccess(databaseURL: access.databaseURL, screenRoot: nil)
             let matches = try scoped.sample(interval: interval, kinds: [kind], query: query.phrase, meetingScope: meetingScope)

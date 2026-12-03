@@ -4,7 +4,7 @@ import Foundation
 /// cannot be passed through this API. SDK work runs on a bounded utility queue.
 enum AnalyticsFeature: String, Sendable, CaseIterable {
     case onboarding, model_setup, dictation, meeting, meeting_transcription, meeting_summary
-    case chat, quill, computer_use, cotypist, time_turner, recap, search, workflow
+    case chat, quill, computer_use, autoType = "cotypist", time_turner, recap, search, workflow
     case cleanup, bridge, icloud_sync, vidshot, meeting_video, meeting_people, streaming_dictation
 }
 enum AnalyticsOutcome: String, Sendable { case success, cancelled, failed, blocked, discarded, partial }
@@ -34,13 +34,13 @@ struct AnalyticsModel: Sendable, Equatable {
 }
 /// These categories are the only Chat source metadata that can leave the app.
 enum ChatAnalyticsSource: String, Hashable, Sendable {
-    case meeting, dictation, command, quill, cotypist, screen_history, chat, recap, vidshot
+    case meeting, dictation, command, quill, autoType = "cotypist", screen_history, chat, recap, vidshot
     case image, pdf, markdown, text
 
     // Keys come from the validated SQL plan, never from raw model arguments.
     static let sqlTables: [String: Self] = [
         "meetings": .meeting, "dictations": .dictation, "commands": .command,
-        "quill": .quill, "cotypist": .cotypist, "screens": .screen_history,
+        "quill": .quill, "cotypist": .autoType, "screens": .screen_history,
         "chats": .chat, "recaps": .recap, "vidshots": .vidshot,
     ]
 }

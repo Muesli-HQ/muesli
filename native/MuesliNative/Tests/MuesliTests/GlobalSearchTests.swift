@@ -434,7 +434,7 @@ struct GlobalSearchTests {
         #expect(try index.search(.init(text: "orchid", until: end)).count == 2)
     }
 
-    @Test("Only accepted Cotypist text and saved Quill exchanges are searchable")
+    @Test("Only accepted AutoType text and saved Quill exchanges are searchable")
     func writingSources() throws {
         let f = try Fixture()
         let index = try GlobalSearchIndex(databaseURL: f.url)
