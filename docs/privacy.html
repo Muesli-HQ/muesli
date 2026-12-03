@@ -132,6 +132,7 @@
     <li><strong>Transcripts and meeting notes</strong> &mdash; stored in a local SQLite database</li>
     <li><strong>Configuration and preferences</strong> &mdash; stored in a local JSON file</li>
     <li><strong>Speech-to-text models</strong> &mdash; downloaded once from public model repositories (HuggingFace) and cached locally</li>
+    <li><strong>AutoType screen text</strong> &mdash; while AutoType is on, Muesli reads the text visible in the window you are typing in (with on-device OCR) and the window title, and gives it to the on-device AutoType model to suggest your next words. It is kept in memory only and is never saved or sent off your Mac. It is not read while a meeting records or while Privacy mode is on.</li>
   </ul>
 
   <h2>Optional Cloud Services</h2>
@@ -158,7 +159,7 @@
   <p>Muesli requests the following macOS permissions, each for a specific purpose:</p>
   <ul>
     <li><strong>Microphone</strong> &mdash; to capture your voice for dictation and meeting transcription</li>
-    <li><strong>Screen Recording</strong> &mdash; to capture system audio during meetings (via ScreenCaptureKit)</li>
+    <li><strong>Screen Recording</strong> &mdash; to capture system audio during meetings (via ScreenCaptureKit), and to read the text in the window you are typing in for dictation screen context and AutoType</li>
     <li><strong>Accessibility</strong> &mdash; to paste transcribed text into other applications</li>
     <li><strong>Input Monitoring</strong> &mdash; to detect the global dictation hotkey</li>
     <li><strong>Calendar</strong> &mdash; to read upcoming events from your local macOS calendar (EventKit)</li>

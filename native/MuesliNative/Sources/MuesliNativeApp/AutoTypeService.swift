@@ -419,24 +419,35 @@ final class AutoTypeService {
     static func draftLines(_ lines: [OCRLine], field: CGRect? = nil, caret: CGRect?, typed: String) -> IndexSet? {
         let typedWords = words(typed)
         let typedSet = Set(typedWords)
-        let starts = { (index: Int) in startsDraft(words(lines[index].text), typed: typedWords) }
-        // Words mostly from the draft: a wrapped line of it, perhaps misread.
-        let continues = { (index: Int) -> Bool in
-            let line = words(lines[index].text)
-            return !line.isEmpty && line.filter(typedSet.contains).count * 3 >= line.count * 2
-        }
         let inField = { (index: Int) -> Bool in
             guard let field else { return true }
             let midX = lines[index].frame.midX
             return field.minX - 4 <= midX && midX <= field.maxX + 4
         }
+        // Words mostly from the draft, inside the field: a wrapped line of it, perhaps misread.
+        let continues = { (index: Int) -> Bool in
+            let line = words(lines[index].text)
+            return inField(index) && !line.isEmpty && line.filter(typedSet.contains).count * 3 >= line.count * 2
+        }
         let sameRow = { (a: Int, b: Int) -> Bool in
             abs(lines[a].frame.midY - lines[b].frame.midY) < min(lines[a].frame.height, lines[b].frame.height) / 2
+        }
+        // `index` and the pieces right of it on its row that continue the draft: Vision can split
+        // one visual line of the draft into pieces too short to line up on their own.
+        let rowTail = { (index: Int) -> ClosedRange<Int> in
+            var end = index
+            while end + 1 < lines.count, sameRow(index, end + 1), continues(end + 1) { end += 1 }
+            return index...end
+        }
+        let tailWords = { (range: ClosedRange<Int>) in range.flatMap { words(lines[$0].text) } }
+        let starts = { (index: Int) in
+            startsDraft(words(lines[index].text), typed: typedWords)
+                || startsDraft(tailWords(rowTail(index)), typed: typedWords)
         }
         // Pieces of the draft left of `start` on its row (Vision splitting the row where it starts).
         let withRowStart = { (draft: IndexSet, start: Int) -> IndexSet in
             var draft = draft, start = start
-            while start > 0, sameRow(start - 1, start), inField(start - 1), continues(start - 1) {
+            while start > 0, sameRow(start - 1, start), continues(start - 1) {
                 start -= 1
                 draft.insert(start)
             }
@@ -462,14 +473,18 @@ final class AutoTypeService {
         if typedWords.count < 3 {
             // Too short to line up: the last line inside the field that reads as the draft so far.
             guard let field, !typedWords.isEmpty else { return nil }
-            return lines.indices.last(where: { index in
+            guard let start = lines.indices.last(where: { index in
                 let line = words(lines[index].text)
                 return inField(index) && lines[index].frame.intersects(field) && !line.isEmpty && typedWords.starts(with: line)
-            }).map { IndexSet(integer: $0) }
+            }) else { return nil }
+            // The rest of a split row, while it still reads as the draft so far.
+            var end = start
+            while rowTail(start).contains(end + 1), typedWords.starts(with: tailWords(start...(end + 1))) { end += 1 }
+            return IndexSet(start...end)
         }
         guard let start = lines.indices.last(where: { starts($0) && inField($0) }) else { return nil }
-        var end = start
-        var covered = words(lines[start].text).count
+        var end = rowTail(start).upperBound
+        var covered = tailWords(start...end).count
         while covered < typedWords.count, end + 1 < lines.count, continues(end + 1) {
             end += 1
             covered += words(lines[end].text).count

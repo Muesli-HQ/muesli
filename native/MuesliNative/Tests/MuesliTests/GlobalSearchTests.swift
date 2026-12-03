@@ -451,6 +451,34 @@ struct GlobalSearchTests {
         #expect(try index.search(.init(text: "orchid")).isEmpty)
     }
 
+    @Test("An existing Cotypist projection is replaced so results say AutoType")
+    func upgradeAutoTypeProjection() throws {
+        let f = try Fixture()
+        try f.sql("""
+            INSERT INTO cotypist_sessions VALUES(2,'2026-11-01T10:00:00Z','Editor','com.test.editor',NULL);
+            INSERT INTO cotypist_suggestions VALUES(2,2,'accepted orchid','');
+            """)
+        _ = try GlobalSearchIndex(databaseURL: f.url)
+        for table in ["cotypist_sessions", "cotypist_suggestions"] {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                try f.sql("DROP TRIGGER global_search_cotypist_v2_\(table)_\(event)")
+                try f.sql("CREATE TRIGGER global_search_cotypist_v1_\(table)_\(event) AFTER \(event) ON \(table) BEGIN SELECT 'Cotypist writing'; END")
+            }
+        }
+        try f.sql("""
+            DROP VIEW global_search_cotypist_v2;
+            CREATE VIEW global_search_cotypist_v1 AS SELECT 'Cotypist writing';
+            UPDATE global_search_documents SET title='Cotypist writing' WHERE kind='cotypist';
+            """)
+        let upgraded = try GlobalSearchIndex(databaseURL: f.url)
+        #expect(try upgraded.search(.init(text: "orchid")).map(\.title) == ["AutoType writing"])
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        #expect(sqlite3_prepare_v2(f.db, "SELECT count(*) FROM sqlite_master WHERE name GLOB 'global_search_cotypist_v1*'", -1, &statement, nil) == SQLITE_OK)
+        #expect(sqlite3_step(statement) == SQLITE_ROW)
+        #expect(sqlite3_column_int(statement, 0) == 0)
+    }
+
     @Test("Chat invalidation removes answers and excluded private model fields never enter index")
     func chatInvalidation() throws {
         let f = try Fixture()

@@ -333,7 +333,7 @@ public final class GlobalSearchIndex: @unchecked Sendable {
         let tables: [String]
         let watches: [(String, String)]
         let select: String
-        var version: Int { ["meeting", "quill", "chat", "recap"].contains(prefix) ? 2 : 1 }
+        var version: Int { ["meeting", "quill", "chat", "recap", "cotypist"].contains(prefix) ? 2 : 1 }
         var view: String { "global_search_\(prefix)_v\(version)" }
         var triggerNames: [String] {
             watches.flatMap { table, _ in ["INSERT", "UPDATE", "DELETE"].map { "\(view)_\(table)_\($0)" } }

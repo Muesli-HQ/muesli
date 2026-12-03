@@ -288,6 +288,26 @@ struct AutoTypeShaperTests {
             == "Thanks\nCan you review this?")
     }
 
+    @Test("the draft never grows past the field, and a split row still reads as the draft")
+    @MainActor
+    func screenTextDraftSplitAndField() {
+        func piece(_ text: String, x: CGFloat, y: CGFloat = 100) -> OCRLine {
+            OCRLine(text: text, frame: CGRect(x: x, y: y, width: CGFloat(text.count) * 7, height: 16))
+        }
+        // A misread draft in a narrow field doesn't line up; a "To" label outside the field stays.
+        let narrow = CGRect(x: 400, y: 76, width: 60, height: 44)
+        let label = [piece("To", x: 300, y: 80), piece("A1ice to Bob", x: 405)]
+        #expect(AutoTypeService.promptReadyScreenText(label, field: narrow, caret: CGRect(x: 450, y: 102, width: 1, height: 14),
+                                                      typed: "Alice to Bob") == "To")
+        // Without the caret, a row Vision split into pieces too short to line up is still the draft.
+        let split = [piece("Agenda for Friday", x: 300, y: 80), piece("Please send", x: 300), piece("the deck", x: 385)]
+        #expect(AutoTypeService.promptReadyScreenText(split, field: nil, typed: "Please send the deck") == "Agenda for Friday")
+        // The same for a draft of two words, inside the field.
+        let field = CGRect(x: 290, y: 115, width: 400, height: 30)
+        let short = [piece("Alice", x: 300, y: 60), piece("Hi", x: 300, y: 120), piece("Alice", x: 320, y: 120)]
+        #expect(AutoTypeService.promptReadyScreenText(short, field: field, typed: "Hi Alice") == "Alice")
+    }
+
     @Test("without the caret, the draft stops once it holds the typed words, before a line on the same topic")
     @MainActor
     func screenTextDraftStops() {
