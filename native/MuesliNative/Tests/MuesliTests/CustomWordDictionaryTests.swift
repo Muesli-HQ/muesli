@@ -157,4 +157,11 @@ struct CustomWordDictionaryTests {
         #expect(result.words[0].replacement == "")
         #expect(CustomWordMatcher.apply(text: "delete", customWords: result.words) == "")
     }
+
+    @Test("an empty shortcut only removes its literal trigger")
+    func emptyReplacementKeepsUnmatchedPossessive() {
+        let words = [CustomWord(word: "delete", replacement: "")]
+        #expect(CustomWordMatcher.apply(text: "delete's", customWords: words) == "delete's")
+        #expect(CustomWordMatcher.apply(text: "delete\u{2019}s", customWords: words) == "delete\u{2019}s")
+    }
 }

@@ -103,15 +103,28 @@ public struct CustomWordMatcher {
         let tokens: [String]
         let normalizedPhrase: String
 
+        let kind: CustomWord.Kind
+        let extraWords: Int
+        let hasPossessive: Bool
         let hasBoundaryPunctuation: Bool
 
-        init?(word: String, replacement: String, matchingThreshold: Double?) {
+        init?(word: String, replacement: String, kind: CustomWord.Kind, matchingThreshold: Double?) {
             let phrase = word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let first = phrase.first, let last = phrase.last else { return nil }
+            self.kind = kind
             self.replacement = replacement
             self.matchingThreshold = matchingThreshold
             normalizedPhrase = phrase.lowercased()
             tokens = normalizedPhrase.components(separatedBy: " ")
+            hasPossessive = CustomWordMatcher.possessiveSuffix(of: normalizedPhrase) != nil
+            let outputWords = replacement.components(separatedBy: " ")
+            // Reuse only plain vocabulary phrases. Formatted expansions are literal.
+            if kind == .vocabulary, outputWords.count > tokens.count,
+               outputWords.allSatisfy({ !$0.isEmpty && !$0.contains(where: \.isWhitespace) }) {
+                extraWords = outputWords.count - tokens.count
+            } else {
+                extraWords = 0
+            }
             hasBoundaryPunctuation = CustomWordMatcher.isBoundaryPunctuation(first)
                 || CustomWordMatcher.isBoundaryPunctuation(last)
         }
@@ -136,11 +149,11 @@ public struct CustomWordMatcher {
 
         let wordsToMatch = customWords.map { $0.spellingCorrection ?? $0 }
         let primaryEntries = wordsToMatch.compactMap {
-            Entry(word: $0.word, replacement: $0.targetWord, matchingThreshold: $0.kind == .vocabulary ? $0.matchingThreshold : nil)
+            Entry(word: $0.word, replacement: $0.targetWord, kind: $0.kind, matchingThreshold: $0.kind == .vocabulary ? $0.matchingThreshold : nil)
         }
         let aliases = wordsToMatch.flatMap { word in
             word.aliases.compactMap { alias in
-                Entry(word: alias, replacement: word.targetWord, matchingThreshold: nil)
+                Entry(word: alias, replacement: word.targetWord, kind: word.kind, matchingThreshold: nil)
             }
         }
         // Explicit shortcut triggers win ties, followed by vocabulary words and aliases.
@@ -150,35 +163,124 @@ public struct CustomWordMatcher {
 
         let entriesByTokenCount = Dictionary(grouping: entries, by: { $0.tokens.count })
         let tokenCounts = entriesByTokenCount.keys.sorted(by: >)
+        let checkOverlap = entries.contains { $0.extraWords > 0 }
         // Preserve layout outside each run, and never expand a phrase across a paragraph or tab.
         var output = ""
         var start = text.startIndex
         for run in text.split(whereSeparator: { $0.isWhitespace && $0 != " " }) {
             output += text[start..<run.startIndex]
-            output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount)
+            output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount, checkOverlap: checkOverlap)
             start = run.endIndex
         }
         output += text[start...]
         return output
     }
 
-    private static func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]]) -> String {
+    private static func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]], checkOverlap: Bool) -> String {
         let words = run.split(separator: " ", omittingEmptySubsequences: false)
-        var result: [String] = []
+        var output: [String] = []
+        var reusable: [Neighbor] = []
+        var expansions: [Expansion] = []
         var index = 0
 
         while index < words.count {
             guard let match = bestMatch(in: words, startingAt: index, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount) else {
-                result.append(String(words[index]))
+                output.append(String(words[index]))
+                if checkOverlap { reusable.append(.spoken) }
                 index += 1
                 continue
             }
 
-            result.append(match.text)
+            if checkOverlap {
+                let source = run[words[index].startIndex..<words[index + match.consumed - 1].endIndex]
+                let spoken = match.entry.kind == .vocabulary && source.caseInsensitiveCompare(match.text) == .orderedSame
+                let start = output.count
+                let rendered = match.text.components(separatedBy: " ")
+                output.append(contentsOf: rendered)
+                let neighbor: Neighbor
+                if spoken { neighbor = .spoken }
+                else if match.entry.kind == .vocabulary && rendered.count <= match.consumed { neighbor = .corrected }
+                else { neighbor = .protected }
+                reusable.append(contentsOf: repeatElement(neighbor, count: rendered.count))
+                if match.entry.extraWords > 0 {
+                    expansions.append(Expansion(range: start..<output.count, extra: match.entry.extraWords,
+                                                allowsFollowing: !match.possessive))
+                }
+            } else {
+                output.append(match.text)
+            }
             index += match.consumed
         }
 
-        return result.joined(separator: " ")
+        guard !expansions.isEmpty else { return output.joined(separator: " ") }
+        var omitted = Set<Int>()
+        for expansion in expansions {
+            expansion.reuseNeighbors(in: &output, reusable: reusable, omitted: &omitted)
+        }
+        return output.indices.filter { !omitted.contains($0) }.map { output[$0] }.joined(separator: " ")
+    }
+
+    private enum Neighbor { case spoken, corrected, protected }
+
+    /// Compare the actual results of neighboring matches, so shortcuts and words that
+    /// will be rewritten can never be swallowed by a vocabulary expansion.
+    private struct Expansion {
+        let range: Range<Int>
+        let extra: Int
+        let allowsFollowing: Bool
+
+        func reuseNeighbors(in output: inout [String], reusable: [Neighbor], omitted: inout Set<Int>) {
+            let parts = output[range].compactMap { tokenParts(for: $0[...]) }
+            guard parts.count == range.count, preservesPhraseBoundaryPunctuation(parts) else { return }
+
+            // Match the prefix and suffix independently: "New nyc" supplies
+            // only one of the two extra words in "New York City".
+            func matchingLengths(before: Bool, limit: Int) -> [Int] {
+                guard limit > 0 else { return [0] }
+                var lengths = [0]
+                for count in 1...limit {
+                    let neighbors = before ? (range.lowerBound - count)..<range.lowerBound
+                                           : range.upperBound..<(range.upperBound + count)
+                    let copied = before ? range.prefix(count) : range.suffix(count)
+                    let matches = zip(neighbors, copied).allSatisfy { neighbor, target in
+                        guard !omitted.contains(neighbor), reusable[neighbor] != .protected,
+                              before || reusable[neighbor] == .spoken,
+                              let part = tokenParts(for: output[neighbor][...]) else { return false }
+                        return (part.prefix.isEmpty || (before && neighbor == neighbors.lowerBound))
+                            && (part.suffix.isEmpty || (!before && neighbor == neighbors.upperBound - 1))
+                            && part.core.caseInsensitiveCompare(output[target]) == .orderedSame
+                    }
+                    if matches { lengths.append(count) }
+                }
+                return lengths
+            }
+
+            let leftLimit = parts[0].prefix.isEmpty ? min(extra, range.lowerBound) : 0
+            let rightLimit = allowsFollowing && parts[parts.count - 1].suffix.isEmpty
+                ? min(extra, output.count - range.upperBound) : 0
+            let left = matchingLengths(before: true, limit: leftLimit)
+            let right = matchingLengths(before: false, limit: rightLimit)
+            var best = (left: 0, right: 0)
+            var rightIndex = 0
+            for leftCount in left.reversed() {
+                while rightIndex + 1 < right.count && leftCount + right[rightIndex + 1] <= extra {
+                    rightIndex += 1
+                }
+                let rightCount = right[rightIndex]
+                if leftCount + rightCount > best.left + best.right { best = (leftCount, rightCount) }
+            }
+
+            if best.left > 0 {
+                let start = range.lowerBound - best.left
+                output[range.lowerBound] = (tokenParts(for: output[start][...])?.prefix ?? "") + output[range.lowerBound]
+                omitted.formUnion(start..<range.lowerBound)
+            }
+            if best.right > 0 {
+                let end = range.upperBound + best.right
+                output[range.upperBound - 1] += tokenParts(for: output[end - 1][...])?.suffix ?? ""
+                omitted.formUnion(range.upperBound..<end)
+            }
+        }
     }
 
     private struct TokenParts {
@@ -190,6 +292,8 @@ public struct CustomWordMatcher {
     private struct Match {
         let text: String
         let consumed: Int
+        let entry: Entry
+        var possessive = false
     }
 
     private static let boundaryPunctuation = CharacterSet(charactersIn: ".,!?;:\"'()[]{}")
@@ -200,38 +304,34 @@ public struct CustomWordMatcher {
         tokenCounts: [Int],
         entriesByTokenCount: [Int: [Entry]]
     ) -> Match? {
+        var possessiveMatch: Match?
         var longestFuzzyMatch: Match?
         for count in tokenCounts {
             guard count > 0, index + count <= words.count, let entries = entriesByTokenCount[count] else { continue }
             let window = Array(words[index..<(index + count)])
             let phrase = words[index].base[words[index].startIndex..<words[index + count - 1].endIndex]
-            let corePhrase = phrase.trimmingCharacters(in: boundaryPunctuation).lowercased()
-            var exactMatch: Match?
-            for entry in entries {
-                guard entry.hasBoundaryPunctuation || entry.normalizedPhrase == corePhrase else { continue }
-                guard let range = phrase.range(of: entry.normalizedPhrase, options: .caseInsensitive),
-                      phrase[..<range.lowerBound].allSatisfy(isBoundaryPunctuation),
-                      phrase[range.upperBound...].allSatisfy(isBoundaryPunctuation) else { continue }
-                // Shortcuts come first. Among case variants of a vocabulary term,
-                // prefer its existing literal spelling (e.g. distinct URL paths).
-                if entry.matchingThreshold != nil && entry.alreadyPresent(at: phrase[range]) {
-                    return Match(text: String(phrase), consumed: count)
-                }
-                if exactMatch == nil {
-                    exactMatch = Match(text: phrase.replacingCharacters(in: range, with: entry.replacement), consumed: count)
-                    if entry.matchingThreshold == nil { return exactMatch }
+            if let exact = exactMatch(in: phrase, entries: entries, count: count) { return exact }
+
+            let parts = window.compactMap(tokenParts)
+            guard parts.count == count else { continue }
+            let ending = possessiveSuffix(of: parts[count - 1].core)
+            if possessiveMatch == nil, let ending {
+                let trailing = parts[count - 1].suffix
+                let base = phrase.dropLast(ending.count + trailing.count)
+                if let baseMatch = exactMatch(in: base, entries: entries, count: count, vocabularyOnly: true) {
+                    possessiveMatch = withPossessive(baseMatch, ending: ending, trailing: trailing)
                 }
             }
-            if let exactMatch { return exactMatch }
 
-            guard longestFuzzyMatch == nil else { continue }
-            let parts = window.compactMap(tokenParts)
-            guard parts.count == count, preservesPhraseBoundaryPunctuation(parts) else { continue }
+            guard longestFuzzyMatch == nil, possessiveMatch == nil, preservesPhraseBoundaryPunctuation(parts) else { continue }
             let candidateTokens = parts.map { $0.core.lowercased() }
+            var baseTokens = candidateTokens
+            if let ending { baseTokens[count - 1].removeLast(ending.count) }
             var bestEntry: Entry?
             var bestScore = 0.0
             for entry in entries {
-                guard let score = similarity(candidateTokens: candidateTokens, entry: entry) else { continue }
+                let tokens = entry.hasPossessive ? candidateTokens : baseTokens
+                guard let score = similarity(candidateTokens: tokens, entry: entry) else { continue }
                 if score > bestScore {
                     bestScore = score
                     bestEntry = entry
@@ -239,14 +339,56 @@ public struct CustomWordMatcher {
             }
 
             if let bestEntry {
-                longestFuzzyMatch = Match(
-                    text: parts[0].prefix + bestEntry.replacement + parts[count - 1].suffix,
-                    consumed: count
-                )
+                let base = Match(text: parts[0].prefix + bestEntry.replacement, consumed: count, entry: bestEntry)
+                longestFuzzyMatch = withPossessive(base, ending: bestEntry.hasPossessive ? nil : ending,
+                                                    trailing: parts[count - 1].suffix)
             }
         }
 
-        return longestFuzzyMatch
+        return possessiveMatch ?? longestFuzzyMatch
+    }
+
+    private static func exactMatch(in phrase: Substring, entries: [Entry], count: Int, vocabularyOnly: Bool = false) -> Match? {
+        let corePhrase = phrase.trimmingCharacters(in: boundaryPunctuation).lowercased()
+        var exactMatch: Match?
+        for entry in entries {
+            if vocabularyOnly && entry.kind != .vocabulary { continue }
+            guard entry.hasBoundaryPunctuation || entry.normalizedPhrase == corePhrase else { continue }
+            guard let range = phrase.range(of: entry.normalizedPhrase, options: .caseInsensitive),
+                  phrase[..<range.lowerBound].allSatisfy(isBoundaryPunctuation),
+                  phrase[range.upperBound...].allSatisfy(isBoundaryPunctuation) else { continue }
+            // Shortcuts come first. Among case variants of a vocabulary term,
+            // prefer its existing literal spelling (e.g. distinct URL paths).
+            if entry.matchingThreshold != nil && entry.alreadyPresent(at: phrase[range]) {
+                return Match(text: String(phrase), consumed: count, entry: entry)
+            }
+            if exactMatch == nil {
+                exactMatch = Match(text: phrase.replacingCharacters(in: range, with: entry.replacement), consumed: count, entry: entry)
+                if entry.matchingThreshold == nil { return exactMatch }
+            }
+        }
+        return exactMatch
+    }
+
+    private static func possessiveSuffix(of word: String) -> Substring? {
+        let suffix = word.suffix(2)
+        guard word.count > 2, suffix.lowercased() == "'s" || suffix.lowercased() == "’s" else { return nil }
+        return suffix
+    }
+
+    private static func withPossessive(_ base: Match, ending: Substring?, trailing: String) -> Match {
+        var text = base.text
+        if let ending {
+            // Put the suffix on the final word, inside saved punctuation or whitespace.
+            let end = text.lastIndex { !$0.isWhitespace && !isBoundaryPunctuation($0) }
+            if let end {
+                let insertion = text.index(after: end)
+                if possessiveSuffix(of: String(text[..<insertion])) == nil {
+                    text.insert(contentsOf: ending, at: insertion)
+                }
+            }
+        }
+        return Match(text: text + trailing, consumed: base.consumed, entry: base.entry, possessive: ending != nil)
     }
 
     private static func preservesPhraseBoundaryPunctuation(_ parts: [TokenParts]) -> Bool {
