@@ -14,7 +14,7 @@ extension MuesliController {
         appState.privateMode = enabled
         configureRecapClock()
         visualMemory.configureAmbient(config, audioFallbackActive: isMeetingRecording() && !config.useCoreAudioTap)
-        CotypistService.shared.privacyChanged()
+        AutoTypeService.shared.privacyChanged()
     }
 
     func privateModeDefinition() -> MuesliSetting {
@@ -518,61 +518,61 @@ extension MuesliController {
             if !self.config.enableScreenContext { return "Enable app context first." }
             return CGPreflightScreenCaptureAccess() ? nil : "Grant Screen Recording in System Settings to enable screen OCR context."
         })
-        // Cotypist (experimental): its Settings section and input method exist only in builds that bundle it.
-        // Builds without it refuse every Cotypist change, so nothing (a model download included) runs there.
-        let cotypistMissing: String? = (availability?.cotypistAvailable ?? CotypistSetup.isAvailable) ? nil : "Cotypist isn't included in this build."
-        // On only once the Cotypist input source is selected. Turning it on before the user has added
+        // AutoType (experimental): its Settings section and input method exist only in builds that bundle it.
+        // Builds without it refuse every AutoType change, so nothing (a model download included) runs there.
+        let autoTypeMissing: String? = (availability?.autoTypeAvailable ?? AutoTypeSetup.isAvailable) ? nil : "AutoType isn't included in this build."
+        // On only once the AutoType input source is selected. Turning it on before the user has added
         // the input source opens Keyboard settings with a guide, and says so instead of claiming "On".
-        add("cotypist_enabled", "Cotypist typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
-            read: { _ in CotypistSetup.shared.state == .on ? "on" : "off" },
-            unavailable: { $0 == "on" ? cotypistMissing : nil }) { value in
-            CotypistSetup.shared.setOn(value == "on")
-            if value == "on", CotypistSetup.shared.state == .addingInputSource {
+        add("cotypist_enabled", "AutoType typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in AutoTypeSetup.shared.state == .on ? "on" : "off" },
+            unavailable: { $0 == "on" ? autoTypeMissing : nil }) { value in
+            AutoTypeSetup.shared.setOn(value == "on")
+            if value == "on", AutoTypeSetup.shared.state == .addingInputSource {
                 throw MuesliSettings.Failure.rejected(
-                    "Add \(CotypistSetup.displayName) in Keyboard settings to finish turning Cotypist on. It turns on as soon as it's added.")
+                    "Add \(AutoTypeSetup.displayName) in Keyboard settings to finish turning AutoType on. It turns on as soon as it's added.")
             }
         }
-        for app in CotypistQuietApps.candidates(quiet: config.cotypistDisabledApps) {
-            add(CotypistQuietApps.settingID(app.bundleID), "Cotypist quiet in \(app.name)",
+        for app in AutoTypeQuietApps.candidates(quiet: config.autoTypeDisabledApps) {
+            add(AutoTypeQuietApps.settingID(app.bundleID), "AutoType quiet in \(app.name)",
                 [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
-                read: { $0.cotypistDisabledApps.contains(app.bundleID) ? "on" : "off" },
+                read: { $0.autoTypeDisabledApps.contains(app.bundleID) ? "on" : "off" },
                 // App names and bundle IDs are private: voice sees one group until it inspects it.
-                discovery: .init(id: "cotypist_quiet_apps", label: "Keep Cotypist quiet in an app"),
-                unavailable: { _ in cotypistMissing }) { value in
+                discovery: .init(id: "cotypist_quiet_apps", label: "Keep AutoType quiet in an app"),
+                unavailable: { _ in autoTypeMissing }) { value in
                 self.updateConfig { config in
-                    config.cotypistDisabledApps.removeAll { $0 == app.bundleID }
-                    if value == "on" { config.cotypistDisabledApps.append(app.bundleID) }
+                    config.autoTypeDisabledApps.removeAll { $0 == app.bundleID }
+                    if value == "on" { config.autoTypeDisabledApps.append(app.bundleID) }
                 }
             }
         }
-        add("cotypist_model", "Cotypist model", CotypistModel.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
-            read: { $0.cotypistModel.rawValue },
+        add("cotypist_model", "AutoType model", AutoTypeModel.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+            read: { $0.autoTypeModel.rawValue },
             unavailable: { value in
-                if let cotypistMissing { return cotypistMissing }
-                guard let model = CotypistModel(rawValue: value) else { return "Unknown Cotypist model." }
-                return CotypistSetup.shared.state(of: model) == .unavailable ? "\(model.label) isn't available to download yet." : nil
+                if let autoTypeMissing { return autoTypeMissing }
+                guard let model = AutoTypeModel(rawValue: value) else { return "Unknown AutoType model." }
+                return AutoTypeSetup.shared.state(of: model) == .unavailable ? "\(model.label) isn't available to download yet." : nil
             }) { value in
-            guard let model = CotypistModel(rawValue: value) else { return }
-            self.updateConfig { $0.cotypistModel = model }
-            CotypistSetup.shared.download(model)
-            CotypistService.shared.modelChanged()
+            guard let model = AutoTypeModel(rawValue: value) else { return }
+            self.updateConfig { $0.autoTypeModel = model }
+            AutoTypeSetup.shared.download(model)
+            AutoTypeService.shared.modelChanged()
         }
-        menu("cotypist_length", "Cotypist suggestion length", CotypistSuggestionLength.allCases,
-             \.cotypistSuggestionLength, title: \.label, unavailable: { _ in cotypistMissing })
-        add("cotypist_frequency", "Cotypist suggestion frequency",
-            CotypistFrequency.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
-            read: { $0.cotypistFrequency.rawValue }, presentation: .discreteSlider,
-            unavailable: { _ in cotypistMissing }) { value in
-            guard let frequency = CotypistFrequency(rawValue: value) else { return }
-            self.updateConfig { $0.cotypistFrequency = frequency }
+        menu("cotypist_length", "AutoType suggestion length", AutoTypeSuggestionLength.allCases,
+             \.autoTypeSuggestionLength, title: \.label, unavailable: { _ in autoTypeMissing })
+        add("cotypist_frequency", "AutoType suggestion frequency",
+            AutoTypeFrequency.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+            read: { $0.autoTypeFrequency.rawValue }, presentation: .discreteSlider,
+            unavailable: { _ in autoTypeMissing }) { value in
+            guard let frequency = AutoTypeFrequency(rawValue: value) else { return }
+            self.updateConfig { $0.autoTypeFrequency = frequency }
         }
-        toggle("cotypist_complete_words", "Cotypist finishes half-typed words", \.cotypistCompleteWords,
-               unavailable: { _ in cotypistMissing })
-        menu("cotypist_word_pause", "Cotypist pause before completing a word", CotypistWordPause.allCases,
-             \.cotypistWordPause, title: \.label, unavailable: { _ in cotypistMissing })
-        toggle("cotypist_screen_context", "Cotypist uses on-screen text", \.cotypistUseScreenContext,
+        toggle("cotypist_complete_words", "AutoType finishes half-typed words", \.autoTypeCompleteWords,
+               unavailable: { _ in autoTypeMissing })
+        menu("cotypist_word_pause", "AutoType pause before completing a word", AutoTypeWordPause.allCases,
+             \.autoTypeWordPause, title: \.label, unavailable: { _ in autoTypeMissing })
+        toggle("cotypist_screen_context", "AutoType uses on-screen text", \.autoTypeUseScreenContext,
                requestPermission: self.showPermissionsSettings,
-               unavailable: { cotypistMissing ?? ($0 && !CGPreflightScreenCaptureAccess() ? "Grant Screen Recording in System Settings so Cotypist can read on-screen text." : nil) })
+               unavailable: { autoTypeMissing ?? ($0 && !CGPreflightScreenCaptureAccess() ? "Grant Screen Recording in System Settings so AutoType can read on-screen text." : nil) })
 
         add("dictation_provider", "Dictation provider", DictationProvider.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.dictationProvider }) { value in

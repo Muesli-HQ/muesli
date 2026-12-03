@@ -19,7 +19,7 @@ compatibility providers use this capability. Recap source validity is checked
 before and after inference and before persistence. No screenshots are uploaded.
 
 The Recap page's Sources menu persists optional Meetings, Dictations, Computer Use
-commands, Quill, accepted Cotypist text, saved Chat and Vidshot preferences. Time Turner is
+commands, Quill, accepted AutoType text, saved Chat and Vidshot preferences. Time Turner is
 always selected. Meetings default on; newly supported inputs require opt-in.
 Generation snapshots preferences, queries only enabled classes in the selected
 half-open day interval and preserves typed source references. Changing preferences
@@ -55,7 +55,7 @@ Time Turner cursor commands remain the exhaustive screen-history interface.
 
 `MuesliHistoryReader` provides read-only current text and content revisions for
 optional sources. The app and CLI share exclusion of deleted records, stale chat
-evidence, file-derived chats and unaccepted Cotypist suggestions. Selected-source
+evidence, file-derived chats and unaccepted AutoType suggestions. Selected-source
 read failures stop task generation with an error; they are not reported as an empty
 day. Shared validation checks OCR identity/content, full optional-text revisions,
 and meeting dependencies before publishing; individual media expiry does not
@@ -73,7 +73,7 @@ conversation memory.
 
 ## Searching saved user history
 
-Fresh general chats can search all nine classes of saved user content. Meetings use their existing citation and passage tools. For dictations, Computer Use command inputs, Quill conversations, accepted Cotypist text, saved Chat, Time Turner OCR, daily recaps, and Vidshot narration, the model uses three shared operations on native and compatibility transports:
+Fresh general chats can search all nine classes of saved user content. Meetings use their existing citation and passage tools. For dictations, Computer Use command inputs, Quill conversations, accepted AutoType text, saved Chat, Time Turner OCR, daily recaps, and Vidshot narration, the model uses three shared operations on native and compatibility transports:
 
 - `search_history(kind, query, from, until, app, cursor)` returns up to five recent, verified text previews. Null query browses the chosen class. The date interval uses inclusive start and exclusive end in local civil time. App filtering applies where app metadata exists.
   A continuation uses the same tool with the issued cursor. Consecutive pages share one activity row. An empty page with a cursor can occur when derived records fail validation.
