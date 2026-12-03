@@ -433,10 +433,15 @@ final class AutoTypeService {
             abs(lines[a].frame.midY - lines[b].frame.midY) < min(lines[a].frame.height, lines[b].frame.height) / 2
         }
         // `index` and the pieces right of it on its row that continue the draft: Vision can split
-        // one visual line of the draft into pieces too short to line up on their own.
+        // one visual line of the draft into pieces too short to line up on their own. It stops once
+        // the pieces hold as many words as `typed`, so a label further along the row stays.
         let rowTail = { (index: Int) -> ClosedRange<Int> in
             var end = index
-            while end + 1 < lines.count, sameRow(index, end + 1), continues(end + 1) { end += 1 }
+            var count = words(lines[index].text).count
+            while count < typedWords.count, end + 1 < lines.count, sameRow(index, end + 1), continues(end + 1) {
+                end += 1
+                count += words(lines[end].text).count
+            }
             return index...end
         }
         let tailWords = { (range: ClosedRange<Int>) in range.flatMap { words(lines[$0].text) } }

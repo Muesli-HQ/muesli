@@ -302,6 +302,9 @@ struct AutoTypeShaperTests {
         // Without the caret, a row Vision split into pieces too short to line up is still the draft.
         let split = [piece("Agenda for Friday", x: 300, y: 80), piece("Please send", x: 300), piece("the deck", x: 385)]
         #expect(AutoTypeService.promptReadyScreenText(split, field: nil, typed: "Please send the deck") == "Agenda for Friday")
+        // A label further along that row stays once the pieces hold the typed words.
+        let labelled = split + [piece("Send", x: 460)]
+        #expect(AutoTypeService.promptReadyScreenText(labelled, field: nil, typed: "Please send the deck") == "Agenda for Friday\nSend")
         // The same for a draft of two words, inside the field.
         let field = CGRect(x: 290, y: 115, width: 400, height: 30)
         let short = [piece("Alice", x: 300, y: 60), piece("Hi", x: 300, y: 120), piece("Alice", x: 320, y: 120)]
