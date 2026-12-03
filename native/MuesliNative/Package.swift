@@ -19,9 +19,9 @@ let package = Package(
     dependencies: [
         .package(path: "../AIElementsSwift"),
         .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.20"),
-        .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.32.3"),
-        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.3.2"),
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.32.3"),
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.33.0"),
+        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.4.0"),
+        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.33.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
         .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
         // Fork owner: salmonumbrella; Muesli maintainers own the pin and review fork-only

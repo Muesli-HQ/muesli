@@ -70,6 +70,7 @@ struct ModelsView: View {
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
     @State private var showExperimental: Bool
+    @State private var showLegacyCleanupModels = false
     @State private var showUnavailableDownloads = false
     @State private var appleSpeechLanguageOptions: [AppleSpeechLanguageOption] = [.system]
     private var isLiveCaptionModelDownloaded: Bool {
@@ -885,22 +886,34 @@ struct ModelsView: View {
             .id(FeatureTourTarget.cleanupModels.rawValue)
             .featureTourTarget(.cleanupModels)
 
-            // Installed models with an update come first, so the action is easy to find.
-            let updatable = PostProcessorOption.all.filter {
-                downloadedPostProcModels.contains($0.id) && appState.modelLibrary.cleanupModelUpdates[$0.id] != nil
-            }
+            let updates = appState.modelLibrary.cleanupModelUpdates
+            let managed = PostProcessorOption.all.filter { $0.cleanupSlot != nil }
+            let gemma = Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }
             VStack(spacing: MuesliTheme.spacing12) {
-                ForEach(updatable) { option in
-                    postProcModelCard(option)
-                }
-
-                ForEach(Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }) { model in
+                let ordered = managed.filter { updates[$0.id] != nil } + managed.filter { updates[$0.id] == nil }
+                ForEach(ordered) { option in postProcModelCard(option) }
+                ForEach(gemma.filter(\.isCleanupOnly)) { model in
                     gemmaCleanupModelCard(model)
                 }
 
-                ForEach(PostProcessorOption.all.filter { !updatable.contains($0) }) { option in
-                    postProcModelCard(option)
+                DisclosureGroup(isExpanded: $showLegacyCleanupModels) {
+                    VStack(spacing: MuesliTheme.spacing12) {
+                        ForEach(PostProcessorOption.all.filter { $0.cleanupSlot == nil }) { option in
+                            postProcModelCard(option)
+                        }
+                        ForEach(gemma.filter { !$0.isCleanupOnly }) { model in
+                            gemmaCleanupModelCard(model)
+                        }
+                    }
+                    .padding(.top, MuesliTheme.spacing12)
+                } label: {
+                    Text("Legacy and other models")
+                        .font(MuesliTheme.headline())
+                        .foregroundStyle(MuesliTheme.textPrimary)
                 }
+                .padding(MuesliTheme.spacing16)
+                .background(MuesliTheme.backgroundRaised)
+                .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
             }
         }
     }
