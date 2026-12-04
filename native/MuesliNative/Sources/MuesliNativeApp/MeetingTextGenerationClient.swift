@@ -8,6 +8,7 @@ struct MeetingTextGenerationRequest {
     var maxOutputTokens: Int = 1_500
     var sessionID: UUID = UUID()
     var onReasoningSummary: (@Sendable (String) async -> Void)? = nil
+    var onAnswerPreview: MeetingChatAnswerStream.Receiver? = nil
     var outputTokenLimit: Int? = nil
     var images: [ChatImageInput] = []
     // Summary images may use vision-capable local/custom endpoints. Chat's
@@ -129,6 +130,10 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         headerOnly.images = []
         var urlRequest = try Self.makeRequest(headerOnly, credential: credential)
         if provider == .openRouter { urlRequest.url = URL(string: "https://openrouter.ai/api/v1/responses")! }
+        if request.base.onAnswerPreview != nil {
+            urlRequest.httpBody = try ChatFileReader.requestData(MeetingNativeToolTransport.requestBody(request, stream: true))
+            return try await ChatGPTResponsesClient.streamNative(request, urlRequest: urlRequest)
+        }
         urlRequest.httpBody = try ChatFileReader.requestData(MeetingNativeToolTransport.requestBody(request, stream: false))
         let (data, response) = try await load(urlRequest)
         try Task.checkCancellation()

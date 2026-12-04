@@ -167,7 +167,7 @@ public struct MeetingChatStore: Sendable {
     private func fingerprints(_ turns: [MeetingChatTurn]) throws -> [String: String] {
         var result: [String: String] = [:]
         for turn in turns {
-            let payload = try JSONEncoder().encode([turn.id.uuidString, String(turn.ordinal), turn.attemptID?.uuidString ?? "", turn.question, turn.originalAnswer ?? ""])
+            let payload = try JSONEncoder().encode([turn.id.uuidString, String(turn.ordinal), turn.attemptID?.uuidString ?? "", turn.questionWithSteering, turn.originalAnswer ?? ""])
             result[turn.id.uuidString] = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         }
         return result
@@ -277,6 +277,9 @@ public struct MeetingChatStore: Sendable {
             try saveTurn(turn, db: db)
         } }
     }
+    public func currentTurn(_ id: UUID) throws -> MeetingChatTurn? {
+        try connection { db in try turn(id, db: db) }
+    }
     public func dependencies(turnID: UUID) throws -> [MeetingChatDependency] {
         try connection { db in try MeetingChatSQL.rows("SELECT meeting_id,revision FROM meeting_chat_dependencies WHERE turn_id=?", [.text(turnID.uuidString)], db: db) {
             MeetingChatDependency(meetingID: sqlite3_column_int64($0, 0), revision: MeetingChatSQL.text($0, 1))
@@ -285,7 +288,7 @@ public struct MeetingChatStore: Sendable {
     public func dependenciesAreCurrent(_ dependencies: [MeetingChatDependency]) throws -> Bool {
         try connection { db in try sourcesMatch(dependencies, db: db) }
     }
-    public func finishTurn(turnID: UUID, answer: String, citations: [MeetingChatCitation], dependencies: [MeetingChatDependency], coverage: MeetingChatCoverage? = nil, isDraft: Bool = false, attemptID: UUID? = nil, documentCoverage: [ChatDocumentCoverage]? = nil) throws -> Bool {
+    public func finishTurn(turnID: UUID, steeringMessages: [String]? = nil, answer: String, citations: [MeetingChatCitation], dependencies: [MeetingChatDependency], coverage: MeetingChatCoverage? = nil, isDraft: Bool = false, attemptID: UUID? = nil, documentCoverage: [ChatDocumentCoverage]? = nil) throws -> Bool {
         try connection { db in try MeetingChatSQL.transaction(db: db) {
             guard var turn = try turn(turnID, db: db), turn.state.isPending,
                   attemptID == nil || turn.attemptID == attemptID,
@@ -304,6 +307,7 @@ public struct MeetingChatStore: Sendable {
             for dependency in allDependencies {
                 try MeetingChatSQL.execute("INSERT OR REPLACE INTO meeting_chat_dependencies VALUES(?,?,?)", [.text(turnID.uuidString), .integer(dependency.meetingID), .text(dependency.revision)], db: db)
             }
+            turn.steeringMessages = steeringMessages
             turn.state = .completed; turn.originalAnswer = answer; turn.citations = citations; turn.error = nil
             turn.documentCoverage = documentCoverage
             turn.coverage = coverage; turn.isDraft = isDraft
@@ -371,7 +375,14 @@ public struct MeetingChatStore: Sendable {
         } }
     }
     public func deleteSession(id: UUID) throws {
-        try connection { db in try MeetingChatSQL.execute("DELETE FROM meeting_chat_sessions WHERE id=?", [.text(id.uuidString)], db: db) }
+        try deleteSessions(ids: [id])
+    }
+    public func deleteSessions(ids: Set<UUID>) throws {
+        guard !ids.isEmpty else { return }
+        let targets = try MeetingChatSQL.encode(ids.map(\.uuidString))
+        try connection { db in
+            try MeetingChatSQL.execute("DELETE FROM meeting_chat_sessions WHERE id IN (SELECT value FROM json_each(?))", [.text(targets)], db: db)
+        }
     }
     public func interruptPendingTurns() throws {
         try connection { db in try MeetingChatSQL.execute("UPDATE meeting_chat_turns SET state='interrupted',body=json_set(body,'$.state','interrupted') WHERE state IN ('finding','writing')", db: db) }

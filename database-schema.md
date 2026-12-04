@@ -503,6 +503,11 @@ There are no new SQLite columns, sync fields, telemetry or exported tool payload
 
 ### Chat threads, memory, and retrieval
 
+Completed turns may include ordered `steeringMessages` in their JSON body.
+Older bodies decode with no updates. Retry and rolling memory include the
+original question and its accepted updates. Live activity and working
+checkpoints are attempt-local and are not serialized.
+
 A thread is independent of a meeting: one meeting can have multiple chats, and a
 chat can use multiple meetings. All chat tables are local-only. The full harness
 and context-budget policy is documented in [meeting chat architecture](docs/meeting-chat-architecture.md).

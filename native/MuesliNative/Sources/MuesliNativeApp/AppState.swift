@@ -387,6 +387,7 @@ final class AppState {
     }
     var insightsInitialSection: InsightsSection = .words
     var selectedSettingsPane: SettingsPane = .general
+    var requestsMCPSettings = false
     var requestsPermissionsSettings = false
     var requestsTimeTurnerSetup = false
     var requestsTimeTurnerPermissionSetup = false

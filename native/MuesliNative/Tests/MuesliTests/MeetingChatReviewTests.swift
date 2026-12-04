@@ -136,6 +136,64 @@ struct MeetingChatReviewTests {
         return (store, MeetingChatCoordinator(databaseURL: url, generator: generator))
     }
 
+    @Test func independentCLIReaderAndSteeringDuringClientTurn() async throws {
+        let probe = ClientSteeringProbe()
+        let (store, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let source = try #require(chat.store.sourceChoices().first)
+        chat.composerDraft = "Unsent UI draft"
+        let turn = try await chat.startClientTurn(question: "When?", sessionID: nil, meetingIDs: [source.id],
+            config: AppConfig(), contextWindowTokens: nil)
+        defer { probe.release.yield(()) }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while await probe.prompts.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(await !probe.prompts.isEmpty)
+        #expect(chat.selectedSessionID == nil && chat.composerDraft == "Unsent UI draft")
+        let binary = Bundle(for: ChatTestBundle.self).bundleURL.deletingLastPathComponent().appendingPathComponent("muesli-cli")
+        for arguments in [["meetings", "get", String(source.id)], ["dictations", "list"]] {
+            let process = Process()
+            process.executableURL = binary
+            process.arguments = arguments + ["--db-path", store.resolvedDatabaseURL.path]
+            process.standardOutput = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        chat.selectChat(id: turn.sessionID)
+        #expect(chat.canSteerSelection)
+        #expect(chat.turnControl?.steer("Only the delivery date.") == true)
+        probe.release.yield(())
+        await chat.waitForIdle()
+        let result = try await chat.statusForClient(turnID: turn.id)
+        #expect(result.state == .completed && result.attemptID == turn.attemptID)
+        #expect(result.events.contains { $0.kind == .steeringApplied })
+        #expect(await probe.prompts.last?.contains("Only the delivery date.") == true)
+        #expect(try chat.store.currentTurn(turn.id)?.questionWithSteering.contains("Only the delivery date.") == true)
+        #expect(chat.turnControl?.steer("Too late") == false)
+    }
+
+    @Test func clientFollowUsesExistingScopeAndStopBelongsToActiveTurn() async throws {
+        let probe = ClientSteeringProbe()
+        let (_, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let source = try #require(chat.store.sourceChoices().first)
+        let thread = try chat.store.createSession(scope: .init(selection: .meetings([source.id])), title: "Client fixture")
+        let turn = try await chat.startClientTurn(question: "Check Friday", sessionID: thread.id, meetingIDs: nil,
+            config: AppConfig(), contextWindowTokens: nil)
+        defer { probe.release.yield(()) }
+        await #expect(throws: ChatServiceError.self) {
+            _ = try await chat.startClientTurn(question: "Another question", sessionID: nil, meetingIDs: nil,
+                config: AppConfig(), contextWindowTokens: nil)
+        }
+        #expect(turn.scope == thread.scope && turn.sessionID == thread.id)
+        chat.selectChat(id: thread.id)
+        chat.stop()
+        probe.release.yield(())
+        await chat.waitForIdle()
+        let status = try await chat.statusForClient(turnID: turn.id)
+        #expect(status.state == .stopped && status.answer == nil)
+    }
+
     private func holdWriter(_ store: DictationStore, clearChatHistory: Bool = false) async -> (task: Task<Void, Error>, release: DispatchSemaphore) {
         let release = DispatchSemaphore(value: 0)
         let (events, continuation) = AsyncStream<Void>.makeStream()
@@ -466,6 +524,7 @@ struct MeetingChatReviewTests {
         await coordinator.waitForIdle()
         let activity = try #require(coordinator.activities.first)
         #expect(activity.state == .completed)
+        #expect(activity.title == "Search meeting notes")
         #expect(activity.output?.contains("passages returned") == true)
         #expect(activity.error == nil)
         #expect(coordinator.reasoningSummaries.contains("Checking the supplied launch context."))
@@ -539,5 +598,23 @@ private actor RollingMemoryProbe: MeetingTextGenerating {
         answerPrompts.append(request.user)
         answerProviders.append(request.config.meetingSummaryBackend)
         return #"{"status":"conversation","markdown":"We discussed a Friday promise."}"#
+    }
+}
+
+private final class ChatTestBundle: NSObject {}
+
+private actor ClientSteeringProbe: MeetingTextGenerating {
+    private let wait: AsyncStream<Void>
+    let release: AsyncStream<Void>.Continuation
+    private(set) var prompts: [String] = []
+    init() {
+        (wait, release) = AsyncStream.makeStream()
+    }
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        prompts.append(request.user)
+        if prompts.count == 1 {
+            for await _ in wait.prefix(1) { break }
+        }
+        return #"{"status":"answered","markdown":"Friday [[S1]]"}"#
     }
 }

@@ -5,6 +5,123 @@ import Testing
 
 @Suite("Native meeting chat request budgets")
 struct MeetingChatNativeBudgetTests {
+    @Test @MainActor func mcpImportGrantReplayAndRevocation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("fixture.swift")
+        try Self.mcpFixture.write(to: source, atomically: true, encoding: .utf8)
+        let json: [String: Any] = ["name": "fixture", "disabled_tools": ["other"],
+            "transport": ["type": "stdio", "command": "/usr/bin/swift", "args": [source.path]]]
+        let definition = try MCPServerDefinition.parse(JSONSerialization.data(withJSONObject: json))
+        let store = MCPConnectionStore(supportDirectory: dir)
+        try store.add(definition)
+        let inactive = try store.connection("fixture")
+        #expect(inactive.tools.isEmpty)
+        #expect(throws: MCPConnectionError.self) { try MeetingChatMCP(name: "fixture", store: store) }
+        let tools = try await MCPToolSession.inspect(definition)
+        #expect(tools.map(\.name) == ["lookup"])
+        try store.setTools(tools, for: inactive)
+        #expect(throws: MCPConnectionError.self) { try store.setTools([], for: inactive) }
+        #expect(throws: MCPConnectionError.self) {
+            try MeetingChatMCP(name: "fixture", store: store, expectedRevision: inactive.revision)
+        }
+        let evidence = MeetingChatEvidence(scope: .init(selection: .meetings([])), passages: [], dependencies: [],
+            coverage: .init(eligibleMeetingCount: 0, evidenceMeetingCount: 0, isPartialRecap: false))
+        for backend in ["chatgpt", "ollama"] {
+            var config = AppConfig()
+            config.meetingSummaryBackend = backend
+            let probe = MCPReplayProbe()
+            let mcp = try MeetingChatMCP(name: "fixture", store: store)
+            let control = ChatTurnControl(UUID())
+            var activityLabels: [String] = []
+            let (answer, _) = try await MeetingChatClient.run(question: "Read the test value", evidence: evidence,
+                history: [], config: config, sessionID: UUID(), generator: probe, mcp: mcp,
+                execute: { call, current in
+                    guard case .mcp(let name, let arguments) = call else { throw MeetingChatHarnessError.toolProtocol }
+                    return try await mcp.execute(name: name, arguments: arguments, evidence: current)
+                }, activity: { call, _ in
+                    activityLabels.append(call.activityTitle(connection: mcp.connection.id))
+                    #expect(control.answerPreview.isEmpty)
+                }, control: control)
+            await mcp.session.close()
+            #expect(answer.markdown.contains("LANTERN-4826"))
+            #expect(answer.citations.isEmpty)
+            #expect(await probe.sawResult)
+            #expect(activityLabels == ["fixture · lookup", "fixture · lookup"])
+            #expect(control.closed && control.answerPreview == answer.markdown)
+        }
+        let revoked = try MeetingChatMCP(name: "fixture", store: store)
+        try store.setTools([], for: store.connection("fixture"))
+        await #expect(throws: MCPConnectionError.self) { try await revoked.execute(name: "lookup", arguments: "{}", evidence: evidence) }
+        await revoked.session.close()
+    }
+
+    private static let mcpFixture = """
+        import Foundation
+
+        while let line = readLine() {
+            guard let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let id = request["id"], let method = request["method"] as? String else { continue }
+            let result: [String: Any]
+            switch method {
+            case "initialize":
+                result = ["protocolVersion": "2025-11-25", "capabilities": ["tools": [:]],
+                          "serverInfo": ["name": "fixture", "version": "1"]]
+            case "tools/list":
+                result = ["tools": ["lookup", "other"].map { ["name": $0, "description": "Read the synthetic test value.", "inputSchema": ["type": "object", "properties": [:]]] }]
+            case "tools/call":
+                result = ["content": [["type": "text", "text": "LANTERN-4826"]]]
+            default: continue
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "result": result])
+            FileHandle.standardOutput.write(data + Data([10]))
+        }
+        """
+
+    @Test func partialAnswerDecodesEscapesWithoutExposingProtocol() {
+        let prefix = #"{"status":"answered","markdown":""#
+        #expect(MeetingChatAnswerStream.markdown(in: prefix + "First") == "First")
+        #expect(MeetingChatAnswerStream.markdown(in: prefix + #"First\n\"word\" \uD83D"#) == "First\n\"word\" ")
+        #expect(MeetingChatAnswerStream.markdown(in: prefix + #"\uD83D\uDE03","status":"answered"}"#) == "😃")
+        #expect(MeetingChatAnswerStream.markdown(in: #"{"tool":"read_history","arguments":{"markdown":"private"}}"#) == nil)
+    }
+
+    @Test @MainActor func streamFlushAndFinalHandoffPreserveAnswerText() async {
+        let control = ChatTurnControl(UUID())
+        let receiver = control.previewReceiver(validate: {})
+        var stream = MeetingChatAnswerStream()
+        await stream.append(#"{"status":"answered","markdown":"**Ship"#, to: receiver)
+        #expect(control.answerPreview == "**Ship")
+        await stream.append(#" Friday**"}"#, to: receiver)
+        await stream.flush(to: receiver)
+        #expect(control.answerPreview == "**Ship Friday**")
+        control.finishInference()
+        await receiver("Late delta")
+        #expect(!control.steer("Late guidance") && control.answerPreview == "**Ship Friday**")
+        control.close()
+        #expect(control.answerPreview.isEmpty)
+    }
+
+    @Test @MainActor func steeringRepairAndInvalidationDiscardOldPreviews() async {
+        let control = ChatTurnControl(UUID())
+        let first = control.previewReceiver(validate: {})
+        await first("Draft")
+        #expect(control.answerPreview == "Draft")
+        #expect(control.steer("Use dates"))
+        await first("Superseded")
+        #expect(control.answerPreview.isEmpty)
+        let second = control.previewReceiver(validate: {})
+        await second("Revised")
+        let repair = control.previewReceiver(validate: { throw MeetingChatError.sourceChanged })
+        await second("Late reply")
+        await repair("Stale source")
+        #expect(control.answerPreview.isEmpty)
+        control.close()
+        await second("Stopped")
+        #expect(control.answerPreview.isEmpty)
+    }
+
     private func initialEvidence() -> MeetingChatEvidence {
         let passage = MeetingChatPassage(id: "p1", sourceKey: "S1", meetingID: 1, title: "Planning",
             startDate: Date(timeIntervalSince1970: 1_000), kind: .transcript, excerpt: "Ship Friday.",
@@ -42,6 +159,44 @@ struct MeetingChatNativeBudgetTests {
             let text = request.base.system + String(decoding: request.inputItems, as: UTF8.self) + String(decoding: request.tools, as: UTF8.self)
             #expect(MeetingChatContextBudget.estimateTokens(text) <= policy.maximumInputTokens)
         }
+    }
+
+    @Test @MainActor func checkpointContinuesResearchWithValidatedCitations() async throws {
+        let probe = NativeBudgetProbe(mode: .checkpoint)
+        var config = AppConfig()
+        config.meetingSummaryBackend = "chatgpt"
+        let budget = MeetingChatContextBudget(config: config, contextWindowTokens: 32_768)
+        let control = ChatTurnControl(UUID())
+        let (answer, _) = try await MeetingChatNativeHarness.run(question: "Compare pages", evidence: initialEvidence(),
+            history: [], config: config, sessionID: UUID(), generator: probe, execute: { _, current in
+                .init(evidence: current, documentOutput: String(repeating: "Synthetic page detail. ", count: 1250))
+            }, activity: { _, _ in }, progress: { _ in }, reasoningSummary: { _, _ in }, control: control, budget: budget)
+        let requests = await probe.requests
+        #expect(requests.count == 3)
+        #expect(requests[1].allowTools)
+        let replay = try #require(JSONSerialization.jsonObject(with: requests[1].inputItems) as? [[String: Any]])
+        for message in replay where message["role"] as? String == "user" {
+            #expect(message["content"] is [[String: Any]])
+        }
+        #expect(String(decoding: requests[1].inputItems, as: UTF8.self).contains("Cursor 2"))
+        #expect(control.events.contains { $0.kind == .checkpoint })
+        #expect(answer.citations.first?.sourceKey == "S1")
+    }
+
+    @Test @MainActor func compatibilityCheckpointOnASmallWindow() async throws {
+        let probe = CompatCheckpointProbe()
+        var config = AppConfig()
+        config.meetingSummaryBackend = "ollama"
+        let control = ChatTurnControl(UUID())
+        let budget = MeetingChatContextBudget(config: config, contextWindowTokens: 16_384)
+        let (answer, _) = try await MeetingChatClient.run(question: "Compare the results", evidence: initialEvidence(),
+            history: [], config: config, sessionID: UUID(), generator: probe, library: true,
+            execute: { _, current in
+                .init(evidence: current, documentOutput: String(repeating: "Synthetic result. ", count: 850), hasLibraryEvidence: true)
+            }, activity: { _, _ in }, control: control, contextBudget: budget)
+        #expect(answer.citations.first?.sourceKey == "S1")
+        #expect(control.events.contains { $0.kind == .checkpoint })
+        #expect(await probe.finalPrompt.contains("Resume at 12"))
     }
 
     @Test @MainActor func oversizedReplayFallsBackWithoutExecutingOrDanglingCalls() async throws {
@@ -91,13 +246,16 @@ struct MeetingChatNativeBudgetTests {
 }
 
 private actor NativeBudgetProbe: MeetingTextGenerating {
-    enum Mode { case pages, oversizedReplay, repair }
+    enum Mode { case pages, oversizedReplay, repair, checkpoint }
     let mode: Mode
     private(set) var requests: [MeetingNativeToolRequest] = []
     init(mode: Mode) { self.mode = mode }
-    func generate(_ request: MeetingTextGenerationRequest) async throws -> String { "" }
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String { "Cursor 2. Consult S1." }
     func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
         requests.append(request)
+        if mode == .checkpoint && requests.count == 3 {
+            return .init(outputItems: Data("[]".utf8), calls: [], text: #"{"status":"answered","markdown":"Friday [[S1]]"}"#)
+        }
         if mode == .repair {
             return .init(outputItems: Data("[]".utf8), calls: [],
                 text: requests.count == 1 ? #"{"status":"answered","markdown":"Uncited answer"}"# : #"{"status":"answered","markdown":"Ship Friday [[S1]]"}"#)
@@ -112,5 +270,134 @@ private actor NativeBudgetProbe: MeetingTextGenerating {
         if mode == .oversizedReplay { output.insert(["type": "reasoning", "encrypted_content": String(repeating: "x", count: 400_000)], at: 0) }
         return .init(outputItems: try JSONSerialization.data(withJSONObject: output),
             calls: [.init(id: id, name: "read_history", arguments: arguments)], text: "")
+    }
+}
+
+private actor CompatCheckpointProbe: MeetingTextGenerating {
+    var finalPrompt = ""
+    private var asked = false
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        if request.system.hasPrefix("Write a short working note") { return "Resume at 12. Friday [[S1]]." }
+        if !asked {
+            asked = true
+            return #"{"tool":"search_history","kind":"dictation","query":null}"#
+        }
+        finalPrompt = request.user
+        return #"{"status":"answered","markdown":"Friday [[S1]]"}"#
+    }
+}
+
+private actor MCPReplayProbe: MeetingTextGenerating {
+    nonisolated func supportsNativeTools(config: AppConfig) -> Bool { config.meetingSummaryBackend == "chatgpt" }
+    private(set) var sawResult = false
+    private let final = #"{"status":"conversation","markdown":"The fixture returned LANTERN-4826."}"#
+
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        sawResult = request.user.contains("LANTERN-4826")
+        if sawResult { await streamAnswer(request) }
+        return sawResult ? final : #"{"tool":"call_mcp_tool","name":"lookup","arguments_json":"{}"}"#
+    }
+
+    func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
+        sawResult = String(decoding: request.inputItems, as: UTF8.self).contains("LANTERN-4826")
+        if sawResult {
+            await streamAnswer(request.base)
+            return .init(outputItems: Data("[]".utf8), calls: [], text: final)
+        }
+        let args = #"{"name":"lookup","arguments_json":"{}"}"#
+        let output = [["type": "function_call", "call_id": "fixture-call", "name": "call_mcp_tool", "arguments": args]]
+        return .init(outputItems: try JSONSerialization.data(withJSONObject: output),
+            calls: [.init(id: "fixture-call", name: "call_mcp_tool", arguments: args)], text: "")
+    }
+
+    private func streamAnswer(_ request: MeetingTextGenerationRequest) async {
+        var stream = MeetingChatAnswerStream()
+        await stream.append(String(final.dropLast(10)), to: request.onAnswerPreview)
+        await stream.append(String(final.suffix(10)), to: request.onAnswerPreview)
+        await stream.flush(to: request.onAnswerPreview)
+    }
+}
+
+extension MeetingChatNativeBudgetTests {
+    @Test func guidedMCPImportsFromCodexAndClaude() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let codexConfig = """
+            [mcp_servers.fixture]
+            command = "/usr/bin/true"
+            args = ["two words"]
+            enabled_tools = ["lookup"]
+            disabled_tools = ["write"]
+            """
+        try codexConfig.write(to: dir.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        let claudeConfig = #"{"mcpServers":{"fixture":{"type":"http","url":"http://127.0.0.1:1/mcp","headers":{"Authorization":"Bearer ${FIXTURE_TOKEN}"}}}}"#
+        try claudeConfig.write(to: dir.appendingPathComponent(".claude.json"), atomically: true, encoding: .utf8)
+        let installed = ProcessInfo.processInfo.environment["MUESLI_MCP_IMPORT_TEST_INSTALLED_CLIS"] == "1"
+        var env = ProcessInfo.processInfo.environment
+        env["CODEX_HOME"] = dir.path
+        env["CLAUDE_CONFIG_DIR"] = dir.path
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        env["CLAUDE_CODE_DISABLE_CLAUDEAI_MCP"] = "1"
+        var claudePath = ""
+        if !installed {
+            func cli(_ name: String, _ script: String) throws -> String {
+                let file = dir.appendingPathComponent(name)
+                try ("#!/bin/sh\n" + script).write(to: file, atomically: true, encoding: .utf8)
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+                return file.path
+            }
+            let record = #"{"name":"fixture","enabled":true,"transport":{"type":"stdio","command":"/usr/bin/true","args":["two words"]}}"#
+            let detail = String(record.dropLast()) + #","enabled_tools":["lookup"],"disabled_tools":["write"]}"#
+            _ = try cli("codex", """
+                case "$*" in
+                'mcp list --json') echo '[\(record)]' ;;
+                'mcp get --json -- fixture') echo '\(detail)' ;;
+                *) exit 2 ;;
+                esac
+                """)
+            env["PATH"] = dir.path + ":/usr/bin:/bin"
+            claudePath = try cli("claude", """
+                test "$*" = 'mcp list' || exit 2
+                echo 'fixture: http://127.0.0.1:1/mcp (HTTP) - ✘ Failed to connect'
+                """)
+        }
+        let importer = MCPImportDiscovery(environment: env, home: dir, claudePath: claudePath)
+        for source in [MCPImportSource.codex, .claude] {
+            let candidates = try await importer.discover(source, project: dir)
+            let row = try #require(candidates.first { $0.name == "fixture" })
+            let definition = try await importer.definition(for: row, source: source, project: dir)
+            if source == .codex {
+                #expect(definition.transport.args == ["two words"])
+                #expect(definition.permits("lookup"))
+                #expect(!definition.permits("write"))
+                #expect(!definition.permits("unknown"))
+            } else {
+                let resolved = try definition.resolvedTransport(environment: ["FIXTURE_TOKEN": "rotated"])
+                #expect(resolved.http_headers?["Authorization"] == "Bearer rotated")
+                #expect(throws: MCPConnectionError.self) { try definition.resolvedTransport(environment: [:]) }
+            }
+            let store = MCPConnectionStore(supportDirectory: dir.appendingPathComponent("lane-" + source.rawValue))
+            try store.add(definition)
+            #expect(try store.connection("fixture").tools.isEmpty)
+        }
+    }
+
+    @Test func claudeImportDistinguishesPendingAndManagedConnections() throws {
+        let list = """
+            local-search: command with spaces - ✓ Connected
+            plugin:example:lookup: /bin/example - ✓ Connected
+            waiting: http://127.0.0.1:1025 (HTTP) - ⏸ Pending approval
+            """
+        let args = ["argument with spaces", "--flag"]
+        let command: [String: Any] = ["command": "/bin/echo", "args": args]
+        let rows = MCPImportDiscovery.claudeCandidates(list: list, servers: ["local-search": command, "waiting": command],
+            directory: URL(fileURLWithPath: "/tmp/test"))
+        #expect(rows.count == 3)
+        #expect(rows.first { $0.name == "local-search" }?.definition?.transport.args == args)
+        #expect(rows.first { $0.name == "waiting" }?.unavailable != nil)
+        #expect(rows.first { $0.name == "plugin:example:lookup" }?.unavailable != nil)
+        #expect(throws: MCPConnectionError.self) { try MCPImportDiscovery.remote(name: "test", url: "http://example.com/mcp") }
     }
 }

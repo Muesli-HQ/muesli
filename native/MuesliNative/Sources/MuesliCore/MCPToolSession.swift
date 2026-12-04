@@ -1,0 +1,168 @@
+import Darwin
+import Foundation
+import MCP
+import System
+
+/// One connection per inspection or chat attempt. No child process or server
+/// instructions are shared between unrelated conversations.
+public actor MCPToolSession {
+    private let definition: MCPServerDefinition
+    private let client = Client(name: "muesli", version: "1")
+    private var process: Process?
+    private var handles: [FileHandle] = []
+    private var connected = false
+    private var closed = false
+
+    public init(_ definition: MCPServerDefinition) { self.definition = definition }
+
+    public static func inspect(_ definition: MCPServerDefinition) async throws -> [MCPToolInfo] {
+        let session = MCPToolSession(definition)
+        do {
+            let tools = try await session.discover()
+            await session.close()
+            return tools
+        } catch {
+            await session.close()
+            throw error
+        }
+    }
+
+    private func discover() async throws -> [MCPToolInfo] {
+        try await bounded {
+            var result: [MCPToolInfo] = []
+            var cursor: String?
+            var seen = Set<String>()
+            var names = Set<String>()
+            repeat {
+                let page = try await self.client.listTools(cursor: cursor)
+                for tool in page.tools where self.definition.permits(tool.name) {
+                    let schema = try JSONEncoder().encode(tool.inputSchema)
+                    guard schema.count <= 32_000, !tool.name.isEmpty, tool.name.utf8.count <= 128 else { continue }
+                    guard names.insert(tool.name).inserted else { throw MCPConnectionError("The MCP catalog contains duplicate tool names.") }
+                    result.append(.init(name: tool.name, description: String((tool.description ?? "").prefix(500)), schema: String(decoding: schema, as: UTF8.self)))
+                }
+                cursor = page.nextCursor
+                if let cursor, !seen.insert(cursor).inserted { throw MCPConnectionError("MCP server repeated a tool page.") }
+                guard result.count <= 1024, seen.count <= 64 else { throw MCPConnectionError("The MCP tool catalog is too large.") }
+            } while cursor != nil
+            return result.sorted { $0.name < $1.name }
+        }
+    }
+
+    public func call(_ name: String, arguments: String, authorized: @Sendable () throws -> Void) async throws -> String {
+        guard arguments.utf8.count <= 4096, let values = try? JSONDecoder().decode([String: Value].self, from: Data(arguments.utf8)) else {
+            throw MCPConnectionError("Tool arguments must be a JSON object.")
+        }
+        try authorized()
+        return try await bounded {
+            try authorized()
+            let result = try await self.client.callTool(name: name, arguments: values)
+            try authorized()
+            guard result.isError != true else { throw MCPConnectionError("The MCP tool returned an error.") }
+            let texts = result.content.compactMap { item -> String? in
+                if case .text(let text, _, _) = item { return text }
+                return nil
+            }
+            guard !texts.isEmpty else { throw MCPConnectionError("The MCP tool returned no text content.") }
+            let text = texts.joined(separator: "\n")
+            guard text.utf8.count <= 24_000 else { throw MCPConnectionError("The MCP result exceeds the chat limit. Narrow the tool request.") }
+            return text
+        }
+    }
+
+    private func bounded<T>(_ operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(30))
+            await close()
+        }
+        defer { deadline.cancel() }
+        return try await withTaskCancellationHandler {
+            do {
+                guard !closed else { throw MCPConnectionError("The MCP connection has closed.") }
+                if !connected {
+                    let transport = try makeTransport()
+                    let info = try await client.connect(transport: transport)
+                    guard info.capabilities.tools != nil else { throw MCPConnectionError("This MCP server does not offer tools.") }
+                    connected = true
+                }
+                try Task.checkCancellation()
+                return try await operation()
+            } catch {
+                try Task.checkCancellation()
+                if let error = error as? MCPConnectionError { throw error }
+                throw MCPConnectionError(closed ? "MCP connection timed out or closed." : "MCP request failed. Check the server, its credentials, and its tool arguments.")
+            }
+        } onCancel: {
+            Task { await self.close() }
+        }
+    }
+
+    private func makeTransport() throws -> any Transport {
+        let environment = ProcessInfo.processInfo.environment
+        let t = try definition.resolvedTransport(environment: environment)
+        func variable(_ key: String) throws -> String {
+            guard let value = environment[key], !value.isEmpty else {
+                throw MCPConnectionError("The MCP server requires environment variable " + key + " in the process opening it.")
+            }
+            return value
+        }
+        if t.type == "streamable_http", let raw = t.url, let url = URL(string: raw) {
+            var headers = t.http_headers ?? [:]
+            for (header, key) in t.env_http_headers ?? [:] { headers[header] = try variable(key) }
+            if let key = t.bearer_token_env_var { headers["Authorization"] = "Bearer " + (try variable(key)) }
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.urlCredentialStorage = nil
+            config.timeoutIntervalForResource = 30
+            return HTTPClientTransport(endpoint: url, configuration: config, requestModifier: { request in
+                var request = request
+                for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+                return request
+            })
+        }
+        guard let command = t.command else { throw MCPConnectionError("Missing MCP server command.") }
+        var env = environment.filter { ["PATH","HOME","USER","TMPDIR","LANG"].contains($0.key) }
+        let paths = [env["PATH"] ?? "", "/opt/homebrew/bin", "/usr/local/bin", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path]
+        env["PATH"] = paths.joined(separator: ":")
+        for key in t.env_vars ?? [] { env[key] = try variable(key) }
+        env.merge(t.env ?? [:]) { _, imported in imported }
+        let cwd = t.cwd.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.homeDirectoryForCurrentUser
+        let executable: URL?
+        if command.contains("/") {
+            executable = URL(fileURLWithPath: command, relativeTo: cwd).absoluteURL
+        } else {
+            executable = (env["PATH"] ?? "").split(separator: ":").filter { $0.hasPrefix("/") }
+                .map { URL(fileURLWithPath: String($0)).appendingPathComponent(command) }
+                .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        }
+        guard let executable, FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw MCPConnectionError("MCP executable unavailable. Import an absolute executable path.")
+        }
+        let child = Process(), input = Pipe(), output = Pipe()
+        child.executableURL = executable
+        child.currentDirectoryURL = cwd
+        child.arguments = t.args ?? []
+        child.environment = env
+        child.standardInput = input
+        child.standardOutput = output
+        child.standardError = FileHandle.nullDevice
+        let writer = input.fileHandleForWriting, reader = output.fileHandleForReading
+        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try child.run()
+        self.process = child
+        self.handles = [reader, writer]
+        return StdioTransport(input: FileDescriptor(rawValue: reader.fileDescriptor), output: FileDescriptor(rawValue: writer.fileDescriptor))
+    }
+
+    public func close() async {
+        guard !closed else { return }
+        closed = true
+        if let child = process, child.isRunning { child.terminate() }
+        await client.disconnect()
+        for handle in handles { try? handle.close() }
+        handles.removeAll()
+        if let child = process, child.isRunning { kill(child.processIdentifier, SIGKILL) }
+        process = nil
+    }
+}

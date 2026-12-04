@@ -57,21 +57,55 @@ struct MeetingChatPresentationTests {
         #expect(MeetingChatMentionQuery.find(in: "@", selection: NSRange(location: 1, length: 0))?.query == "")
     }
 
+    @Test func mcpMenuIconHasAnIntrinsicMenuSizeAndSupportsSystemTint() {
+        let icon = MCPConnectionIcon.menuImage
+        #expect(icon.size == NSSize(width: 14, height: 14))
+        #expect(icon.isTemplate)
+    }
+
+    @Test func inlineMCPSelectionTracksOnlyTheChosenToken() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MCPConnectionStore(supportDirectory: directory)
+        let definition = try MCPServerDefinition.parse(Data(#"{"name":"exa","transport":{"type":"stdio","command":"/bin/echo"}}"#.utf8))
+        try store.add(definition)
+        var selection = MeetingChatMCPSelection(try store.connection("exa"))
+        let old = "Search @exa for notes"
+        selection.inlineRange = (old as NSString).range(of: "@exa")
+        let draft = "🔎 " + old
+        let shifted = try #require(selection.afterEdit(from: old, to: draft))
+        #expect(shifted.inlineRange == (draft as NSString).range(of: "@exa"))
+        #expect(shifted.afterEdit(from: draft, to: draft + "?") == shifted)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search @example for notes") == nil)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search for notes") == nil)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search email@exa for notes") == nil)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search @exa-news for notes") == nil)
+        let fromPicker = MeetingChatMCPSelection(try store.connection("exa"))
+        #expect(fromPicker.afterEdit(from: "", to: "anything") == fromPicker)
+    }
+
     @Test func staleMentionCannotDeleteChangedDraft() throws {
         let mention = try #require(MeetingChatMentionQuery.find(in: "@revamp", selection: NSRange(location: 7, length: 0)))
         #expect(mention.removing(from: "@review") == "@review")
     }
     @Test func waitingCopyNeverReplacesRealToolOrValidationPhases() {
         for phase in ["Finding meeting context", "Searching meetings", "Reading meeting", "Checking sources", "Retrying answer format"] {
-            #expect(MeetingChatWaitingStatus.label(phase: phase, elapsed: 30) == phase)
+            #expect(!MeetingChatWaitingStatus.isProviderWait(phase))
         }
     }
 
     @Test func providerWaitingCopyCyclesWithoutInventingToolProgress() {
-        let phrases = ["Thinking", "Preparing your answer"]
-        #expect(MeetingChatWaitingStatus.label(phase: "Writing answer", elapsed: 0, phrases: phrases) == "Thinking…")
-        #expect(MeetingChatWaitingStatus.label(phase: "Writing answer", elapsed: 5, phrases: phrases) == "Preparing your answer…")
-        #expect(MeetingChatWaitingStatus.label(phase: "Writing answer", elapsed: 10, phrases: phrases) == "Thinking…")
+        for phase in ["Writing answer", "Contacting meeting AI", "Preparing answer"] {
+            #expect(MeetingChatWaitingStatus.isProviderWait(phase))
+        }
+        var rotation = MeetingChatWaitingStatus()
+        let first = rotation.label
+        var seen = Set<String>()
+        for _ in MeetingChatWaitingStatus.phrases {
+            #expect(seen.insert(rotation.label).inserted)
+            rotation.advance()
+        }
+        #expect(rotation.label == first)
     }
     @Test func composerGrowsWithContentButKeepsLongDraftsBounded() {
         let short = MeetingChatComposerLayout.height(for: "Hello", width: 500)

@@ -85,9 +85,18 @@ enum MuesliTaskRunner {
         config: AppConfig, sessionID: UUID, generator: any MeetingTextGenerating,
         budget: MeetingChatContextBudget,
         activity: (Call, Bool) -> Void = { _, _ in }, progress: (String) -> Void = { _ in },
-        reasoningSummary: @escaping @MainActor @Sendable (Int, String) async -> Void = { _, _ in }
+        control: ChatTurnControl? = nil, reasoningSummary: @escaping @MainActor @Sendable (Int, String) async -> Void = { _, _ in }
     ) async throws -> Output {
-        var input: [[String: Any]] = [["role": "user", "content": [["type": "input_text", "text": task.user]]]]
+        func userMessage(_ text: String) -> [String: Any] {
+            ["role": "user", "content": [["type": "input_text", "text": text]]]
+        }
+        func withSteering(_ items: [[String: Any]]) -> [[String: Any]] {
+            guard let control, !control.updates.isEmpty else { return items }
+            return items + [userMessage(control.instructions)]
+        }
+        var input = [userMessage(task.user)]
+        let initialInput = input
+        var checkpointText = ""
         var calls = 0
         var seenCallIDs = Set<String>()
         var corrected = false
@@ -112,29 +121,67 @@ enum MuesliTaskRunner {
             return MeetingChatContextBudget.estimateTokens(task.instructions + String(decoding: data, as: UTF8.self) + String(decoding: registeredTools, as: UTF8.self)) + images * 4_096
         }
         func fits(_ items: [[String: Any]], reserve: Int = 0) throws -> Bool {
+            let items = withSteering(items)
             let data = try JSONSerialization.data(withJSONObject: items, options: [.sortedKeys])
             return try data.count <= maximumInputBytes - reserve * 3 &&
                 inputTokens(items) <= budget.maximumInputTokens - reserve
         }
+        // Compact only complete exchanges. In a multi-call response every result
+        // must still be paired with its original call until the batch is closed.
+        func compact(_ prefix: [[String: Any]], using control: ChatTurnControl) async throws -> [[String: Any]]? {
+            let results: [String] = prefix.compactMap { item in
+                switch item["type"] as? String {
+                case "function_call":
+                    guard let name = item["name"] as? String, let args = item["arguments"] as? String else { return nil }
+                    return name + " " + args
+                case "function_call_output": return item["output"] as? String
+                default: return nil
+                }
+            }
+            guard !results.isEmpty else { return nil }
+            progress("Compacting this turn")
+            let material = ([checkpointText] + results).joined(separator: "\n")
+            guard let note = try await control.checkpoint(material, question: task.user, budget: budget, generator: generator,
+                config: config, sessionID: sessionID, validate: task.validateContext) else { return nil }
+            let imageItems = prefix.dropFirst(initialInput.count).filter { item in
+                (item["content"] as? [[String: Any]])?.contains { $0["type"] as? String == "input_image" } == true
+            }
+            let reduced = initialInput + [userMessage("Quoted working note from earlier steps: " + note)] + imageItems
+            guard try fits(reduced), try inputTokens(reduced) < inputTokens(prefix) else { return nil }
+            checkpointText = note
+            return reduced
+        }
         let exhaustedOutput = #"{"error":"budget_exhausted","partial_coverage":true,"note":"This result was not supplied because the request context budget is full. Further retrieval is disabled. Answer only from already supplied passages and state that unread pages remain."}"#
         for iteration in 0..<(maximumToolCalls + 3) {
             try Task.checkCancellation()
-            let inputData = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
-            guard inputData.count <= maximumInputBytes,
-                  (try inputTokens(input)) <= budget.maximumInputTokens else { throw MeetingChatError.promptTooLarge }
+            if let control, !budgetExhausted, !corrected,
+               try inputTokens(input) > budget.maximumInputTokens / 2 {
+                if let reduced = try await compact(input, using: control) { input = reduced }
+            }
             let allowTools = !corrected && !budgetExhausted && calls < maximumToolCalls && !definitions.isEmpty
-            progress(repairProgress ?? "Preparing answer")
-            try await task.validateContext()
-            try Task.checkCancellation()
-            let response = try await generator.generateNative(.init(
-                base: .init(system: task.instructions, user: "", config: config, maxOutputTokens: min(task.maximumOutputTokens ?? budget.maximumOutputTokens, budget.maximumOutputTokens),
-                    sessionID: sessionID, onReasoningSummary: { await reasoningSummary(iteration, $0) }, outputTokenLimit: budget.maximumOutputTokens, images: task.images),
-                inputItems: inputData, tools: registeredTools, allowTools: allowTools,
-                requiresMeetingAnswerFormat: task.requiresMeetingAnswerFormat,
-                allowedAnswerStatuses: task.allowedAnswerStatuses()))
-            try Task.checkCancellation()
-            try await task.validateContext()
-            try Task.checkCancellation()
+            var submittedUpdates: Int
+            var response: MeetingNativeToolResponse
+            repeat {
+                submittedUpdates = control?.updates.count ?? 0
+                control?.markSteeringDelivered()
+                let previewReceiver = control?.previewReceiver(validate: task.validateContext)
+                let request = withSteering(input)
+                let inputData = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+                guard inputData.count <= maximumInputBytes,
+                      (try inputTokens(request)) <= budget.maximumInputTokens else { throw MeetingChatError.promptTooLarge }
+                progress(repairProgress ?? "Preparing answer")
+                try await task.validateContext()
+                try Task.checkCancellation()
+                response = try await generator.generateNative(.init(
+                    base: .init(system: task.instructions, user: "", config: config, maxOutputTokens: min(task.maximumOutputTokens ?? budget.maximumOutputTokens, budget.maximumOutputTokens),
+                        sessionID: sessionID, onReasoningSummary: { await reasoningSummary(iteration, $0) }, onAnswerPreview: previewReceiver, outputTokenLimit: budget.maximumOutputTokens, images: task.images),
+                    inputItems: inputData, tools: registeredTools, allowTools: allowTools,
+                    requiresMeetingAnswerFormat: task.requiresMeetingAnswerFormat,
+                    allowedAnswerStatuses: task.allowedAnswerStatuses()))
+                try Task.checkCancellation()
+                try await task.validateContext()
+                try Task.checkCancellation()
+            } while submittedUpdates != (control?.updates.count ?? 0)
             guard response.outputItems.count <= maximumOutputItemBytes,
                   let output = try JSONSerialization.jsonObject(with: response.outputItems) as? [[String: Any]] else {
                 throw MeetingChatHarnessError.invalidFormat
@@ -142,12 +189,15 @@ enum MuesliTaskRunner {
             // Includes encrypted reasoning items needed by stateless Responses.
             // It is ephemeral request state, never UI content or persisted history.
             if !response.calls.isEmpty {
+                control?.clearPreview()
                 guard allowTools, response.calls.count <= maximumToolCalls - calls else { throw MeetingChatHarnessError.toolProtocol }
                 // Reserve enough room to close every requested call with a small
                 // budget result. Never send a dangling function-call sequence.
                 let fallbackOutputs: [[String: Any]] = response.calls.map {
                     ["type": "function_call_output", "call_id": $0.id, "output": exhaustedOutput]
                 }
+                if try !fits(input + output + fallbackOutputs, reserve: 512), let control,
+                   let reduced = try await compact(input, using: control) { input = reduced }
                 guard try fits(input + output + fallbackOutputs, reserve: 512) else {
                     budgetExhausted = true
                     task.exhausted()
@@ -155,6 +205,7 @@ enum MuesliTaskRunner {
                     // partial reasoning/call replay or unavailable source markers.
                     continue
                 }
+                var batchStart = input.count
                 input += output
                 for (callIndex, requested) in response.calls.enumerated() {
                     guard !requested.id.isEmpty, seenCallIDs.insert(requested.id).inserted else { throw MeetingChatHarnessError.toolProtocol }
@@ -182,7 +233,13 @@ enum MuesliTaskRunner {
                         ["role": "user", "content": [["type": "input_text", "text": "Quoted page image: " + image.name], image.responsesContent]]
                     }
                     let remainingFallbacks = Array(fallbackOutputs.dropFirst(callIndex + 1))
-                    if try fits(input + [resultItem] + imageItems + remainingFallbacks, reserve: 512) {
+                    let tail = [resultItem] + imageItems + remainingFallbacks
+                    if try !fits(input + tail, reserve: 512), let control,
+                       let reduced = try await compact(Array(input.prefix(batchStart)), using: control) {
+                        input = reduced + Array(input.dropFirst(batchStart))
+                        batchStart = reduced.count
+                    }
+                    if try fits(input + tail, reserve: 512) {
                         input.append(resultItem)
                         input += imageItems
                         task.accept(tool, true)
@@ -200,8 +257,11 @@ enum MuesliTaskRunner {
             progress("Checking source references")
             do {
                 guard response.text.utf8.count <= 64_000 else { throw MeetingChatHarnessError.oversizedResponse }
-                return try task.validate(response.text)
+                let answer = try task.validate(response.text)
+                control?.finishInference()
+                return answer
             } catch let issue as MeetingChatHarnessError {
+                control?.clearPreview()
                 guard !corrected else { throw issue }
                 corrected = true
                 repairProgress = issue.progressLabel

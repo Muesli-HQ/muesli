@@ -327,12 +327,23 @@ those destinations; navigation must preserve draft text, selection, undo and
 explicit meeting scope. Context remains visible and meeting-only. Sidebar Chat
 shows history above the same slim input; New chat opens a fresh draft in place.
 Answers can expand above the persistent input without replacing it.
+In the dock, skill and meeting suggestions float above the input. Filtering
+suggestions keeps the editor, caret and send controls in place.
+The left **+** menu groups Attach files, Meeting context and MCP connections. Typing **@** opens inline meeting and connection mentions. The model picker and Send/Stop stay on the right.
+Suggested prompts appear on the Chat index.
 
 The composer, including on the Chat index, spans the available content width with 24pt side margins.
 At rest it is a single slim input: 4pt vertical inset around the native editor.
 Focus, a nonempty draft, a running response or an open context/model picker
 reveals its controls and normal padding. Empty, unfocused input contracts again.
 The same editor stays mounted in both densities; never replace it with a button.
+
+During an active Chat turn, the selected thread's composer accepts additional
+guidance with Return or Steer. Stop remains available beside it. Opening a turn
+started by the bundled CLI uses the same activity and citation presentation. In full Chat and the meeting dock, the active tool name shimmers in its disclosure.
+Reduce Motion keeps it static. Incoming answer text uses the final Markdown layout
+in the same assistant row. The disclosure then shows the step count. Citations
+become interactive after validation.
 
 ## Official brand assets
 
@@ -491,8 +502,9 @@ The composer uses “Choose meetings” when no meeting is selected. The scope p
 keeps All saved meetings, Folder and Specific meetings; general new drafts open
 on Specific meetings with no checked rows. Individual selections can be cleared
 without broadening to the archive. Optional date fields stay within saved history
-through today. An unused draft in a meeting document/folder shows that local
-context; explicit choices, typed drafts and existing chats remain stable.
+through today. Chat in an open meeting uses that note as context. The composer
+shows chips for other selected meetings and the scope picker shows the full
+selection. Folder context, explicit choices and existing chats retain their scope.
 
 Attachment originals stay in place. The selected provider receives images and
 only the document pages requested through tools; on-device Gemma reads document

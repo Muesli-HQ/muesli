@@ -104,6 +104,18 @@ struct DashboardRootView: View {
                                 .id(appState.privateMode)
                         }
                     }
+                    .overlayPreferenceValue(DockedChatSuggestions.self) { popup in
+                        if let popup {
+                            GeometryReader { proxy in
+                                let input = proxy[popup.anchor]
+                                let bottom = max(0, min(input.minY - 6, proxy.size.height))
+                                popup.content
+                                    .frame(width: input.width, height: bottom, alignment: .bottomLeading)
+                                    .clipped()
+                                    .offset(x: input.minX)
+                            }
+                        }
+                    }
             }
         }
         .tint(MuesliTheme.accent)

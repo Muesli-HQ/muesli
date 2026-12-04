@@ -449,8 +449,10 @@ public final class MuesliController: NSObject {
     private var quillPrivacy = ContentPrivacy.shared.capture()
     private var computerUsePrivacy = ContentPrivacy.shared.capture()
 
+    var chatSocketServer: AutoTypeSocketServer?
     private(set) var storedMeetingChatCoordinator: MeetingChatCoordinator?
     private var autoTypeTimelineRefresh: Task<Void, Never>?
+    var mcpConnectionStore: MCPConnectionStore { .init(supportDirectory: dictationStore.resolvedDatabaseURL.deletingLastPathComponent()) }
     var meetingChatCoordinator: MeetingChatCoordinator {
         get {
             if let existing = storedMeetingChatCoordinator { return existing }
@@ -1171,6 +1173,7 @@ public final class MuesliController: NSObject {
         hasStarted = true
         Task { await medASRTerms.refresh() }
         MuesliController.current = self
+        startChatService()
         // AutoType (experimental): serve the embedded typeahead input method when the build has one.
         if AutoTypeSetup.isAvailable {
             AutoTypeService.shared.isScreenCaptureAllowed = { [weak self] in self?.meetingCapture == nil }

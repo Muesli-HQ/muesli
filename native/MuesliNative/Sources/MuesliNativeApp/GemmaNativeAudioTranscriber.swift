@@ -279,6 +279,7 @@ actor GemmaNativeAudioTranscriber {
             modelConfiguration: modelConfiguration, tokenizer: context.tokenizer, iterator: iterator,
             tools: specs, toolCallPolicy: parameters.toolCallPolicy)
         var text = ""; var calls: [ToolCall] = []; var completion: GenerateCompletionInfo?
+        var preview = MeetingChatAnswerStream()
         var rejected = false; var timedOut = false
         let deadline = Date().addingTimeInterval(180)
         await withTaskCancellationHandler {
@@ -287,7 +288,10 @@ actor GemmaNativeAudioTranscriber {
                 if Date() >= deadline { timedOut = true; producer.cancel() }
                 switch event {
                 case .chunk(let chunk):
-                    if text.utf8.count + chunk.utf8.count <= 64_000 { text += chunk }
+                    if text.utf8.count + chunk.utf8.count <= 64_000 {
+                        text += chunk
+                        await preview.append(chunk, to: request.base.onAnswerPreview)
+                    }
                     else { rejected = true; producer.cancel() }
                 case .toolCall(let call):
                     if calls.count < MeetingChatNativeHarness.maximumToolCalls { calls.append(call) }
@@ -302,7 +306,9 @@ actor GemmaNativeAudioTranscriber {
         try Task.checkCancellation()
         if timedOut { throw GemmaMeetingChatError.timedOut }
         guard !rejected, processor?.failure == nil, processor?.terminated ?? true, completion?.stopReason == .stop else { throw GemmaNativeAudioError.invalidResponse }
-        return try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        let result = try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        if result.calls.isEmpty { await preview.flush(to: request.base.onAnswerPreview) }
+        return result
     }
 
     func transcribe(wavURL: URL, model: Gemma4LiteRTModel, mtpBlockOverride: Int? = nil, systemPrompt: String? = nil, userPrompt: String? = nil, maxOutputTokens: Int = Int(Gemma4LiteRTTranscriber.maxOutputTokens), toolsJSON: String? = nil) async throws -> Result {
