@@ -125,9 +125,18 @@ private enum MeetingVocabularyMatcher {
         }
     }
 
+    // A list comma ends the word even without a space. Look past surrounding
+    // quotes or brackets, but keep a period inside an unspaced token.
+    private static func hasWordBoundary(_ neighbors: some Sequence<Character>) -> Bool {
+        for character in neighbors {
+            if character == "," || character.isWhitespace || isHan(character) { return true }
+            if !isDelimiter(character) { return false }
+        }
+        return true
+    }
+
     private static func hasTrailingBoundary(after source: Substring) -> Bool {
-        let neighbor = source.base[source.endIndex...].drop(while: isDelimiter).first
-        return neighbor.map { $0.isWhitespace || isHan($0) } ?? true
+        hasWordBoundary(source.base[source.endIndex...])
     }
 
     private static func hasBoundaries(_ source: Substring, possessive: Substring?) -> Bool {
@@ -135,8 +144,7 @@ private enum MeetingVocabularyMatcher {
         // word, including when it is the Latin half of a mixed-script name.
         let text = source.base
         if let first = source.first, !isHan(first) {
-            let before = text[..<source.startIndex].reversed().drop(while: isDelimiter)
-            if let neighbor = before.first, !neighbor.isWhitespace && !isHan(neighbor) { return false }
+            guard hasWordBoundary(text[..<source.startIndex].reversed()) else { return false }
         }
         return source.last.map(isHan) == true || possessive != nil || hasTrailingBoundary(after: source)
     }

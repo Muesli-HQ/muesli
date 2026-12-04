@@ -28,6 +28,15 @@ struct TranscriptFormatterTests {
         #expect(TranscriptFormatter.applyingVocabulary(to: "my email", words: config.meetingTranscriptVocabulary) == "my email")
     }
 
+    @Test("a comma separates exact aliases while URLs, emails and embedded words stay intact")
+    func commaSeparatedVocabulary() {
+        let words = [CustomWord(word: "Rolf", aliases: ["Wolf"]),
+                     CustomWord(word: "Jerry", aliases: ["Jeri"])]
+        let text = #"Wolf,Jeri Wolf’s,"Jeri" Wolfpack,JeriCode https://example.org/Wolf,Jeri "Wolf,Jeri"@example.org Wolf.test"#
+        let expected = #"Rolf,Jerry Rolf’s,"Jerry" Wolfpack,JeriCode https://example.org/Wolf,Jeri "Wolf,Jeri"@example.org Wolf.test"#
+        #expect(TranscriptFormatter.applyingVocabulary(to: text, words: words) == expected)
+    }
+
     @Test("meeting vocabulary preserves Unicode delimiters and punctuation inside saved terms")
     func unicodeVocabularyBoundaries() {
         let words = [CustomWord(word: "muesli", aliases: ["Musli"]),
