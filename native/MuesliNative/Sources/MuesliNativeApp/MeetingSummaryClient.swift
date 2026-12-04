@@ -247,13 +247,12 @@ enum MeetingSummaryClient {
         let analytics = AnalyticsAttempt(.meeting_summary, model: .summary(config))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
         let isClaudeCode = config.meetingSummaryBackend.lowercased() == MeetingSummaryBackendOption.claudeCode.backend
-        let summaryTranscript = transcriptForNotes(transcript, config: config)
         let result = try await withSummaryRetries(
             maxRetries: config.meetingSummaryRetryCount,
             timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
         ) { remainingTime in
             try await summarizeOnce(
-                transcript: summaryTranscript,
+                transcript: transcript,
                 meetingTitle: meetingTitle,
                 config: config,
                 template: template,
@@ -269,23 +268,6 @@ enum MeetingSummaryClient {
         }
         analytics.finish(.success)
         return result
-    }
-
-    /// Apply saved spellings to speech while preserving TranscriptFormatter's timestamp and speaker.
-    static func transcriptForNotes(_ transcript: String, config: AppConfig) -> String {
-        guard config.useVocabularyInMeetingNotes,
-              let correct = CustomWordMatcher.exactVocabularyCorrection(for: config.customWords) else { return transcript }
-        var output = ""
-        var start = transcript.startIndex
-        for line in transcript.split(whereSeparator: \.isNewline) {
-            let prefix = line.range(of: #"^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] [^:\r\n]+: "#, options: .regularExpression)
-            let speechStart = prefix?.upperBound ?? line.startIndex
-            output += transcript[start..<speechStart]
-            output += correct(String(line[speechStart...]))
-            start = line.endIndex
-        }
-        output += transcript[start...]
-        return output
     }
 
     static func withSummaryRetries(

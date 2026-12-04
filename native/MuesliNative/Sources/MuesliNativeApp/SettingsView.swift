@@ -2440,7 +2440,7 @@ struct SettingsView: View {
             meetingSummarySettingsSection
 
             settingsSection("Meeting Notes") {
-                settingsCompactRow("Use vocabulary in meeting notes", description: "Apply saved spellings and aliases when generating notes.") {
+                settingsCompactRow("Use vocabulary in meeting transcripts and notes", description: "Apply saved spellings and aliases when transcribing or re-transcribing a meeting.") {
                     settingsControl("use_vocabulary_in_meeting_notes")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)

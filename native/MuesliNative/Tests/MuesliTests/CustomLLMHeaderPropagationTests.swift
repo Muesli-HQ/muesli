@@ -114,6 +114,25 @@ struct CustomLLMHeaderPropagationTests {
         #expect(result == "OK")
     }
 
+    @Test("regenerating notes sends the saved transcript even after vocabulary changes")
+    func regenerationUsesSavedTranscript() async throws {
+        let savedTranscript = "[10:34:56] You: Wolf visited New Delhi."
+        CustomLLMHeaderPropagationURLProtocol.install { request in
+            let body = String(decoding: CustomLLMHeaderPropagationURLProtocol.bodyData(for: request), as: UTF8.self)
+            #expect(body.contains(savedTranscript))
+            #expect(!body.contains("Rolf visited"))
+            return .init(data: Data(#"{"choices":[{"message":{"content":"Meeting notes"}}]}"#.utf8))
+        }
+        defer { CustomLLMHeaderPropagationURLProtocol.uninstall() }
+        var config = customConfig()
+        config.useVocabularyInMeetingTranscripts = true
+        config.customWords = [CustomWord(word: "Rolf", aliases: ["Wolf"])]
+        let result = try await MeetingSummaryClient.summarize(
+            transcript: savedTranscript, meetingTitle: "Test", config: config, existingNotes: "Earlier notes"
+        )
+        #expect(result == "Meeting notes")
+    }
+
     @Test("app and CLI summaries omit default caps and honor explicit limits", arguments: ["custom_llm", "custom_anthropic", "lmstudio", "ollama"], [0, 5_000])
     func summaryOutputLimits(backend: String, cap: Int) async throws {
         let limit: Int? = cap == 0 ? nil : cap

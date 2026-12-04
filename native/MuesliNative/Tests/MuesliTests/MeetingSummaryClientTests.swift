@@ -5,43 +5,6 @@ import MuesliCore
 
 @Suite("MeetingSummaryClient")
 struct MeetingSummaryClientTests {
-    @Test("meeting summaries correct exact vocabulary only in speech")
-    func vocabularyInSummaryTranscript() {
-        let words = [
-            CustomWord(word: "Rolf", aliases: ["Wolf"]),
-            CustomWord(word: "Jerry", replacement: "Jeri"),
-            CustomWord(word: "muesli", aliases: ["Musli"]),
-            CustomWord(word: "Internationalism"),
-            CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut),
-        ]
-        let transcript = "[10:34:56] Wolf: Wolf’s email is my email.\r\n\nJerry met ROLF in New Delhi.\nMusli, international trade, and Wolfpack."
-        let expected = "[10:34:56] Wolf: Rolf’s email is my email.\r\n\nJeri met Rolf in New Delhi.\nmuesli, international trade, and Wolfpack."
-        var config = AppConfig()
-        config.customWords = words
-        #expect(MeetingSummaryClient.transcriptForNotes(transcript, config: config) == transcript)
-        config.useVocabularyInMeetingNotes = true
-        #expect(MeetingSummaryClient.transcriptForNotes(transcript, config: config) == expected)
-        config.customWords = []
-        #expect(MeetingSummaryClient.transcriptForNotes(transcript, config: config) == transcript)
-        config.customWords = [words[4]]
-        #expect(MeetingSummaryClient.transcriptForNotes("my email", config: config) == "my email")
-    }
-
-    @Test("meeting vocabulary preserves Unicode delimiters and punctuation inside saved terms")
-    func unicodeVocabularyBoundaries() {
-        let words = [CustomWord(word: "muesli", aliases: ["Musli"]),
-                     CustomWord(word: "Example.org", aliases: ["eksample.org"]),
-                     CustomWord(word: "New York City", aliases: ["nyc"])]
-        let transcript = "「Musli」。 Musli… Musli’s！ （eksample.org） Musli.org Musli—work New nyc。"
-        let expected = "「muesli」。 muesli… muesli’s！ （Example.org） Musli.org Musli—work New York City。"
-        var config = AppConfig()
-        config.customWords = words
-        config.useVocabularyInMeetingNotes = true
-        #expect(MeetingSummaryClient.transcriptForNotes(transcript, config: config) == expected)
-        let shortcut = CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut)
-        #expect(CustomWordMatcher.apply(text: "my email。", customWords: [shortcut]) == "my email。")
-    }
-
     @Test("summary log categories exclude provider fields and nested private error details")
     func summaryLogCategoriesAreContentFree() {
         let secret = "Synthetic confidential meeting detail /private/meeting.txt"
