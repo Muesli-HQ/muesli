@@ -418,7 +418,7 @@ and deletion remain user-owned state throughout publication.
 The running app owns Chat execution for its lane. Its bundled CLI connects over
 an owner-only Unix socket. Both ends verify the peer's code signature. Run
 `muesli-cli chat ask "Which dates were promised?" --meeting 42 --jsonl` with
-the CLI inside the desired app bundle. The first line identifies the thread,
+the CLI inside the desired app bundle. A new CLI thread and its first question commit together only if the source version captured at registration still matches. Clearing history invalidates an older queued registration. Status replies read the saved turn after file validation and the handoff from the app coordinator, so a committed source deletion removes the answer and citations from the reply. The first line identifies the thread,
 turn and attempt. Without `--jsonl`, ask and follow return after registration.
 Use `chat active` to discover the active turn started from either client. Use
 `chat follow <thread> <question>`, `chat watch <turn>`, or

@@ -13,8 +13,11 @@ extension MuesliController {
                 do {
                     let request = try JSONDecoder().decode(ChatServiceRequest.self, from: JSONSerialization.data(withJSONObject: object))
                     guard let self else { throw CancellationError() }
-                    let status = try await self.handleChatRequest(request)
-                    return ["status": try JSONSerialization.jsonObject(with: JSONEncoder().encode(status))]
+                    let epoch = ContentPrivacy.shared.capture()
+                    let readStatus = try await self.handleChatRequest(request, epoch: epoch)
+                    let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(readStatus()))
+                    guard ContentPrivacy.shared.permits(epoch) else { throw CancellationError() }
+                    return ["status": object]
                 } catch {
                     return ["error": error.localizedDescription]
                 }
@@ -22,12 +25,10 @@ extension MuesliController {
         } catch { fputs("[chat] Could not start local CLI service.\n", stderr) }
     }
 
-    @MainActor private func handleChatRequest(_ request: ChatServiceRequest) async throws -> ChatTurnStatus {
+    @MainActor private func handleChatRequest(_ request: ChatServiceRequest, epoch: ContentPrivacy.Session) async throws -> @Sendable () throws -> ChatTurnStatus {
         guard request.version == 1 else { throw ChatServiceError("Unsupported chat protocol.") }
-        let epoch = ContentPrivacy.shared.capture()
         guard ContentPrivacy.shared.permits(epoch) else { throw ChatServiceError("CLI chat is unavailable during private sessions.") }
         let coordinator = meetingChatCoordinator
-        let status: ChatTurnStatus
         switch request.action {
         case .ask, .follow:
             guard let message = request.message, (request.action == .follow) == (request.threadID != nil),
@@ -38,7 +39,8 @@ extension MuesliController {
             let window = backend == .openRouter ? appState.openRouterSummaryModels.first { $0.id == config.openRouterModel }?.contextWindowTokens : nil
             let turn = try await coordinator.startClientTurn(question: message, sessionID: request.threadID,
                 meetingIDs: request.meetingIDs, config: config, contextWindowTokens: window, mcpServer: request.mcpServer)
-            status = ChatTurnStatus(turn)
+            let registered = ChatTurnStatus(turn)
+            return { registered }
         case .status, .stop, .steer:
             let target = request.turnID ?? (request.action == .status ? coordinator.activeTurnID : nil)
             guard let id = target else { throw ChatServiceError("No active chat turn.") }
@@ -52,9 +54,7 @@ extension MuesliController {
                     }
                 }
             }
-            status = try await coordinator.statusForClient(turnID: id)
+            return try await coordinator.prepareStatusForClient(turnID: id)
         }
-        guard ContentPrivacy.shared.permits(epoch) else { throw CancellationError() }
-        return status
     }
 }

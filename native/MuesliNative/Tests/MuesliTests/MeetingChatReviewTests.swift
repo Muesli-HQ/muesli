@@ -177,7 +177,7 @@ struct MeetingChatReviewTests {
         #expect(chat.turnControl?.steer("Only the delivery date.") == true)
         probe.release.yield(())
         await chat.waitForIdle()
-        let result = try await chat.statusForClient(turnID: turn.id)
+        let result = try await chat.prepareStatusForClient(turnID: turn.id)()
         #expect(result.state == .completed && result.attemptID == turn.attemptID)
         #expect(result.events.contains { $0.kind == .steeringApplied })
         #expect(await probe.prompts.last?.contains("Only the delivery date.") == true)
@@ -206,7 +206,7 @@ struct MeetingChatReviewTests {
         chat.stop()
         probe.release.yield(())
         await chat.waitForIdle()
-        let status = try await chat.statusForClient(turnID: turn.id)
+        let status = try await chat.prepareStatusForClient(turnID: turn.id)()
         #expect(status.state == .stopped && status.answer == nil)
     }
 
@@ -403,6 +403,44 @@ struct MeetingChatReviewTests {
         #expect(coordinator.composerDraft == "Keep my unsent question")
         coordinator.selectChat(id: registered.id)
         #expect(coordinator.composerDraft.isEmpty)
+    }
+
+    @Test func queuedCLIQuestionCannotRecreateClearedHistory() async throws {
+        let probe = ReviewReplyProbe()
+        let (store, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let writer = await holdWriter(store, clearChatHistory: true)
+        let request = Task {
+            try await chat.startClientTurn(question: "Queued before clear", sessionID: nil,
+                meetingIDs: nil, config: AppConfig(), contextWindowTokens: nil)
+        }
+        // isBusy is set after capturing the version, before awaiting registration.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !chat.isBusy && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(chat.isBusy)
+        writer.release.signal()
+        try await writer.task.value
+        await #expect(throws: MeetingChatError.sourceChanged) { try await request.value }
+        #expect(try chat.store.sessions().isEmpty)
+        #expect(!chat.isBusy)
+        #expect(await probe.calls == 0)
+    }
+
+    @Test func deletionBetweenCLIStatusPreparationAndPublicationWithholdsAnswer() async throws {
+        let (store, chat) = try fixture()
+        await chat.waitForIdle()
+        let meeting = try #require(try chat.store.sourceChoices().first)
+        let turn = try await chat.startClientTurn(question: "When is launch?", sessionID: nil,
+            meetingIDs: [meeting.id], config: AppConfig(), contextWindowTokens: nil)
+        await chat.waitForIdle()
+        let readStatus = try await chat.prepareStatusForClient(turnID: turn.id)
+        let before = try readStatus()
+        #expect(before.state == .completed && before.answer != nil && !before.citations.isEmpty)
+        try store.deleteMeeting(id: meeting.id)
+        let published = try readStatus()
+        #expect(published.state == .sourceDeleted)
+        #expect(published.answer == nil && published.citations.isEmpty)
+        #expect(published.partialAnswer == nil && published.events.isEmpty)
     }
 
     @Test func queuedImplicitCreationCannotRecreateWipedHistory() async throws {

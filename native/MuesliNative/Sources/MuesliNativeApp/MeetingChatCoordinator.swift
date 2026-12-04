@@ -13,11 +13,11 @@ actor MeetingChatWorker {
     func interruptPendingTurns() throws { try store.interruptPendingTurns() }
     func createChat(scope: MeetingChatScope, expectedSourceVersion: Int64? = nil, implicit: Bool = false) throws -> MeetingChatSession { try store.createSession(scope: scope, title: "New chat", expectedSourceVersion: expectedSourceVersion, allowsRequestedMeetingDiscovery: implicit) }
     func updateSession(id: UUID, title: String? = nil, scope: MeetingChatScope? = nil) throws { try store.updateSession(id: id, title: title, scope: scope) }
-    func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, config: AppConfig, attemptID: UUID, files: [ChatFileReference] = [], skillTitle: String? = nil, recentScope: MeetingChatScope? = nil, implicitNewSession: Bool = false) throws -> MeetingChatTurn {
+    func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, config: AppConfig, attemptID: UUID, files: [ChatFileReference] = [], skillTitle: String? = nil, recentScope: MeetingChatScope? = nil, implicitNewSession: Bool = false, expectedSourceVersion: Int64? = nil) throws -> MeetingChatTurn {
         if let sessionID { try validateFileSources(sessionID: sessionID) }
         return try store.beginTurn(sessionID: sessionID, question: question, scope: scope,
             provider: MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label,
-            model: MeetingTextGenerationClient.model(config), attemptID: attemptID, fileAttachments: files, skillTitle: skillTitle, skillRecentMeetingScope: recentScope, implicitNewSession: implicitNewSession)
+            model: MeetingTextGenerationClient.model(config), attemptID: attemptID, fileAttachments: files, skillTitle: skillTitle, skillRecentMeetingScope: recentScope, implicitNewSession: implicitNewSession, expectedSourceVersion: expectedSourceVersion)
     }
     func fileReferences(urls: [URL], existing: [ChatFileReference]) throws -> [ChatFileReference] {
         try ChatFileReader.references(urls: urls, existing: existing)
@@ -101,10 +101,10 @@ actor MeetingChatWorker {
             .map { try store.turns(sessionID: $0) } ?? []
         return .init(sessions: sessions, hasChatHistory: hasChatHistory, turns: turns)
     }
-    func currentTurn(_ id: UUID) throws -> MeetingChatTurn? {
-        guard let turn = try store.currentTurn(id) else { return nil }
+    func validateClientTurnFiles(_ id: UUID) throws -> UUID? {
+        guard let turn = try store.currentTurn(id) else { throw MeetingChatError.missingSession }
         try validateFileSources(sessionID: turn.sessionID)
-        return try store.currentTurn(id)
+        return turn.attemptID
     }
     func hasCompletedAnswer(sessionID: UUID) throws -> Bool {
         try store.turns(sessionID: sessionID).contains { $0.state == .completed && $0.originalAnswer != nil }
@@ -912,6 +912,7 @@ final class MeetingChatCoordinator {
         guard !isBusy, !isUpdatingChat else { throw ChatServiceError("A turn is already running.") }
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 2_000 else { throw MeetingChatError.questionTooLong }
+        let expectedSourceVersion = sessionID == nil ? try store.sourceMutationVersion() : nil
         let request = UUID()
         activeRequestID = request
         defer { if activeRequestID == request && tasks[request] == nil { activeRequestID = nil } }
@@ -937,7 +938,7 @@ final class MeetingChatCoordinator {
         guard activeRequestID == request else { throw CancellationError() }
         let turn = try await worker.beginTurn(sessionID: sessionID, question: text, scope: scope, config: config,
             attemptID: request, skillTitle: skill?.skill.title, recentScope: discovery ? .init(selection: .all) : scope,
-            implicitNewSession: implicit)
+            implicitNewSession: implicit, expectedSourceVersion: expectedSourceVersion)
         guard activeRequestID == request else {
             try await worker.setTurnState(id: turn.id, state: .stopped, attemptID: request)
             throw CancellationError()
@@ -947,12 +948,23 @@ final class MeetingChatCoordinator {
         return turn
     }
 
-    func statusForClient(turnID: UUID) async throws -> ChatTurnStatus {
-        guard let turn = try await worker.currentTurn(turnID) else { throw MeetingChatError.missingSession }
-        let live = turn.state.isPending && activeRequestID == turn.attemptID && activeTurnID == turnID
+    func prepareStatusForClient(turnID: UUID) async throws -> @Sendable () throws -> ChatTurnStatus {
+        let attempt = try await worker.validateClientTurnFiles(turnID)
+        let live = activeRequestID == attempt && activeTurnID == turnID
+        let phase = live ? self.phase : nil
         let control = turnControl
-        let events = control?.attemptID == turn.attemptID && turn.state != .sourceDeleted ? control?.events ?? [] : []
-        return ChatTurnStatus(turn, phase: live ? phase : nil, events: events, partialAnswer: live && control?.answerPreview.isEmpty == false ? control?.answerPreview : nil)
+        let events = control?.attemptID == attempt ? control?.events ?? [] : []
+        let preview = live && control?.attemptID == attempt && control?.answerPreview.isEmpty == false ? control?.answerPreview : nil
+
+        // Resolve the persisted answer in the socket handler after the last actor hop.
+        // Deletion can commit while file validation or the coordinator handoff is suspended.
+        return { [store] in
+            guard let turn = try store.currentTurn(turnID) else { throw MeetingChatError.missingSession }
+            guard turn.attemptID == attempt else { throw ChatServiceError("This attempt was replaced.") }
+            return ChatTurnStatus(turn, phase: turn.state.isPending ? phase : nil,
+                events: turn.state == .sourceDeleted ? [] : events,
+                partialAnswer: turn.state.isPending ? preview : nil)
+        }
     }
 
     private func launch(_ turn: MeetingChatTurn, config: AppConfig, isDraft: Bool, contextWindowTokens: Int? = nil, preparedAttachments: PreparedChatFiles? = nil, attemptKind: AnalyticsValue = .initial, mcp: MeetingChatMCP? = nil) {

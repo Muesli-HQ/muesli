@@ -239,11 +239,11 @@ public struct MeetingChatStore: Sendable {
         } }
     }
 
-    public func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, provider: String, model: String, attemptID: UUID = UUID(), fileAttachments: [ChatFileReference] = [], skillTitle: String? = nil, skillRecentMeetingScope: MeetingChatScope? = nil, implicitNewSession: Bool = false) throws -> MeetingChatTurn {
+    public func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, provider: String, model: String, attemptID: UUID = UUID(), fileAttachments: [ChatFileReference] = [], skillTitle: String? = nil, skillRecentMeetingScope: MeetingChatScope? = nil, implicitNewSession: Bool = false, expectedSourceVersion: Int64? = nil) throws -> MeetingChatTurn {
         try connection { db in try MeetingChatSQL.transaction(db: db) {
             var session: MeetingChatSession
             if let sessionID { session = try self.session(sessionID, db: db) }
-            else { session = try insertSession(scope: scope, title: "New chat", allowsRequestedMeetingDiscovery: implicitNewSession, db: db) }
+            else { session = try insertSession(scope: scope, title: "New chat", expectedSourceVersion: expectedSourceVersion, allowsRequestedMeetingDiscovery: implicitNewSession, db: db) }
             let sessionID = session.id
             var turn = MeetingChatTurn(id: UUID(), sessionID: sessionID, ordinal: try nextOrdinal(sessionID: sessionID, db: db), question: question,
                 scope: scope, state: .finding, citations: [], provider: provider, model: model,
