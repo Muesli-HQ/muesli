@@ -165,10 +165,15 @@ The PR check is named **macOS build and tests (M5)**. The dispatcher reads
 the merge SHA from its verification step and runs the private `pr-macos.yml`
 workflow. It publishes **M5 runner result** on the tested merge commit with
 a link to the public run attempt. The waiting job checks that link and the
-status author so a previous attempt cannot satisfy the current gate. Deploy that private workflow before
-merging public routing changes. Earlier PR revisions continue to use
-`pr-tests.yml` and their original status, so a tests-only result cannot satisfy
-the expanded macOS gate. Draft PRs skip release compilation in both routes.
+status author so a previous attempt cannot satisfy the current gate. The
+dispatcher also recognizes the previous M5 job names for open PRs.
+
+The private workflow prepares the Swift test products and Metal library once
+in the M5's persistent debug scratch directory. Core, dictation/transcription,
+and meetings each run the shared shard script with `--reuse-build`, including
+its test coverage audit. A preparation failure skips all three shards. A test
+failure still allows the remaining shards to run. Draft PRs skip release
+compilation in both routes.
 Cache roots live under the runner account's Library/Caches directory and remain
 on the Mac. Architecture/toolchain changes select a new root. LocalVQE uses a
 build-script fingerprint and validates the complete runtime before reuse.
