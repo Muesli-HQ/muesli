@@ -423,7 +423,9 @@ turn and attempt. Without `--jsonl`, ask and follow return after registration.
 Use `chat active` to discover the active turn started from either client. Use
 `chat follow <thread> <question>`, `chat watch <turn>`, or
 `chat steer <turn> --attempt <attempt> <message>`. Stop uses the same pair of
-IDs. Each CLI reply has a 30-second deadline, including partial replies. Watching a responsive app can continue for the full turn. Closing the terminal detaches the observer. A new CLI turn leaves the
+IDs. Stop cancels generation immediately and awaits the SQLite state change before
+replying. A turn that already finished keeps its saved result, and a retry with a
+new attempt ID cannot be acknowledged by the earlier stop. Each CLI reply has a 30-second deadline, including partial replies. Watching a responsive app can continue for the full turn. Closing the terminal detaches the observer. A new CLI turn leaves the
 app's selected thread and composer draft alone. Only one attempt executes per
 lane. Private Chat stays inside the app. Independent history and meeting CLI
 commands continue to use their existing stores while Chat runs.

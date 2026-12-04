@@ -41,17 +41,19 @@ extension MuesliController {
                 meetingIDs: request.meetingIDs, config: config, contextWindowTokens: window, mcpServer: request.mcpServer)
             let registered = ChatTurnStatus(turn)
             return { registered }
-        case .status, .stop, .steer:
+        case .stop:
+            guard let turnID = request.turnID, let attemptID = request.attemptID else {
+                throw ChatServiceError("Stopping a turn requires its turn and attempt IDs.")
+            }
+            return try await coordinator.stopForClient(turnID: turnID, attemptID: attemptID)
+        case .status, .steer:
             let target = request.turnID ?? (request.action == .status ? coordinator.activeTurnID : nil)
             guard let id = target else { throw ChatServiceError("No active chat turn.") }
-            if request.action != .status {
+            if request.action == .steer {
                 guard let attempt = request.attemptID, coordinator.activeTurnID == id,
                       coordinator.activeRequestID == attempt else { throw ChatServiceError("The requested attempt is no longer active.") }
-                if request.action == .stop { coordinator.stop() }
-                else {
-                    guard let value = request.message, coordinator.turnControl?.steer(value) == true else {
-                        throw ChatServiceError("The turn could not accept this steering message.")
-                    }
+                guard let value = request.message, coordinator.turnControl?.steer(value) == true else {
+                    throw ChatServiceError("The turn could not accept this steering message.")
                 }
             }
             return try await coordinator.prepareStatusForClient(turnID: id)

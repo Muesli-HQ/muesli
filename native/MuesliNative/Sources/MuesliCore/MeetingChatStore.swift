@@ -327,7 +327,8 @@ public struct MeetingChatStore: Sendable {
         try connection { db in try MeetingChatSQL.transaction(db: db) {
             guard var turn = try turn(id, db: db), turn.state != .sourceDeleted else { return }
             guard attemptID == nil || turn.attemptID == attemptID else { return }
-            guard state != .writing || turn.state.isPending else { return }
+            // A completion that committed before cancellation owns the terminal state and answer.
+            if state == .writing || state == .stopped, !turn.state.isPending { return }
             turn.state = state; turn.error = error
             if state != .completed { turn.originalAnswer = nil; turn.editableDraft = nil; turn.citations = []; turn.documentCoverage = nil }
             try saveTurn(turn, db: db)

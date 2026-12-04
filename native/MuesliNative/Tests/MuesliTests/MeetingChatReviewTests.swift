@@ -190,7 +190,7 @@ struct MeetingChatReviewTests {
 
     @Test func clientFollowUsesExistingScopeAndStopBelongsToActiveTurn() async throws {
         let probe = ClientSteeringProbe()
-        let (_, chat) = try fixture(generator: probe)
+        let (store, chat) = try fixture(generator: probe)
         await chat.waitForIdle()
         let source = try #require(chat.store.sourceChoices().first)
         let thread = try chat.store.createSession(scope: .init(selection: .meetings([source.id])), title: "Client fixture")
@@ -203,11 +203,55 @@ struct MeetingChatReviewTests {
         }
         #expect(turn.scope == thread.scope && turn.sessionID == thread.id)
         chat.selectChat(id: thread.id)
-        chat.stop()
-        probe.release.yield(())
+        let attempt = try #require(turn.attemptID)
+        await #expect(throws: ChatServiceError.self) {
+            _ = try await chat.stopForClient(turnID: turn.id, attemptID: UUID())
+        }
+        #expect(chat.activeRequestID == attempt)
+        let writer = await holdWriter(store)
+        var replyReady = false
+        let stop = Task {
+            let reply = try await chat.stopForClient(turnID: turn.id, attemptID: attempt)
+            replyReady = true
+            return reply
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while chat.activeRequestID == attempt, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(chat.activeRequestID == nil && !replyReady)
+        writer.release.signal()
+        try await writer.task.value
+        let readReply = try await stop.value
+        // The CLI consumes its reply immediately, without waiting for other coordinator tasks.
+        let status = try readReply()
+        #expect(status.state == .stopped && status.attemptID == attempt && status.answer == nil)
+        #expect(try chat.store.currentTurn(turn.id)?.state == .stopped)
+        _ = try chat.store.restartTurn(id: turn.id, provider: "test", model: "test")
+        #expect(throws: ChatServiceError.self) { try readReply() }
+    }
+
+    @Test func clientStopSurfacesUncommittedWrite() async throws {
+        let probe = ClientSteeringProbe()
+        let (store, chat) = try fixture(generator: probe)
         await chat.waitForIdle()
-        let status = try await chat.prepareStatusForClient(turnID: turn.id)()
-        #expect(status.state == .stopped && status.answer == nil)
+        let source = try #require(chat.store.sourceChoices().first)
+        let turn = try await chat.startClientTurn(question: "When?", sessionID: nil, meetingIDs: [source.id],
+            config: AppConfig(), contextWindowTokens: nil)
+        defer { probe.release.finish() }
+        let attempt = try #require(turn.attemptID)
+        try store.withChatDatabase { db in
+            try MeetingChatSQL.execute("""
+                CREATE TRIGGER reject_stop BEFORE UPDATE OF state ON meeting_chat_turns
+                WHEN NEW.state = 'stopped' BEGIN SELECT RAISE(ABORT, 'stop write refused'); END
+                """, db: db)
+        }
+        do {
+            _ = try await chat.stopForClient(turnID: turn.id, attemptID: attempt)
+            Issue.record("Stop returned a reply after its write failed")
+        } catch {
+            #expect((error as NSError).domain == "MeetingChatDB")
+            #expect((error as NSError).code & 0xff == Int(SQLITE_CONSTRAINT))
+        }
+        #expect(try chat.store.currentTurn(turn.id)?.state.isPending == true)
     }
 
     private func holdWriter(_ store: DictationStore, clearChatHistory: Bool = false) async -> (task: Task<Void, Error>, release: DispatchSemaphore) {

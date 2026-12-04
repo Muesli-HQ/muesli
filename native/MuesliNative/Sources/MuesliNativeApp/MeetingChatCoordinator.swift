@@ -948,8 +948,19 @@ final class MeetingChatCoordinator {
         return turn
     }
 
-    func prepareStatusForClient(turnID: UUID) async throws -> @Sendable () throws -> ChatTurnStatus {
+    func stopForClient(turnID: UUID, attemptID: UUID) async throws -> @Sendable () throws -> ChatTurnStatus {
+        guard activeTurnID == turnID, activeRequestID == attemptID else {
+            throw ChatServiceError("The requested attempt is no longer active.")
+        }
+        cancelActiveTurn()
+        defer { scheduleHistoryReload() }
+        try await worker.setTurnState(id: turnID, state: .stopped, attemptID: attemptID)
+        return try await prepareStatusForClient(turnID: turnID, expectedAttemptID: attemptID)
+    }
+
+    func prepareStatusForClient(turnID: UUID, expectedAttemptID: UUID? = nil) async throws -> @Sendable () throws -> ChatTurnStatus {
         let attempt = try await worker.validateClientTurnFiles(turnID)
+        if let expectedAttemptID, attempt != expectedAttemptID { throw ChatServiceError("This attempt was replaced.") }
         let live = activeRequestID == attempt && activeTurnID == turnID
         let phase = live ? self.phase : nil
         let control = turnControl
@@ -1221,6 +1232,17 @@ final class MeetingChatCoordinator {
     }
 
     func stop() {
+        let turnID = activeTurnID, attemptID = activeRequestID
+        cancelActiveTurn()
+        guard let turnID, let attemptID else { return }
+        let cleanupID = UUID()
+        tasks[cleanupID] = Task {
+            defer { tasks.removeValue(forKey: cleanupID); scheduleHistoryReload() }
+            try? await worker.setTurnState(id: turnID, state: .stopped, attemptID: attemptID)
+        }
+    }
+
+    private func cancelActiveTurn() {
         turnControl?.close()
         submittedFileDraft = nil
         filePreparation?.task.cancel(); filePreparation = nil
@@ -1228,13 +1250,8 @@ final class MeetingChatCoordinator {
         reasoningSummaries = []; activityTurnID = nil
         guard let id = activeRequestID else { return }
         tasks[id]?.cancel()
-        if let turnID = activeTurnID {
-            let cleanupID = UUID(); let worker = worker
-            tasks[cleanupID] = Task {
-                defer { tasks.removeValue(forKey: cleanupID); scheduleHistoryReload() }
-                try? await worker.setTurnState(id: turnID, state: .stopped, attemptID: id)
-            }
-            if let index = turns.firstIndex(where: { $0.id == turnID && $0.state.isPending }) { turns[index].state = .stopped }
+        if let turnID = activeTurnID, let index = turns.firstIndex(where: { $0.id == turnID && $0.state.isPending }) {
+            turns[index].state = .stopped
         }
         activeRequestID = nil; activeTurnID = nil; activeSessionID = nil; phase = ""
     }
