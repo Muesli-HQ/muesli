@@ -182,6 +182,9 @@ public struct CustomWordMatcher {
         // A saved transcript must retain speech on either side of a matched alias.
         let checkOverlap = mode == .dictation && entries.contains { $0.extraWords > 0 }
         let hanEntries = mode == .meetingVocabulary ? Self.embeddedHanEntries(entries) : [:]
+        let preferredHanTerms = hanEntries.isEmpty ? [] : primaryEntries.map(\.replacement).filter {
+            $0.unicodeScalars.contains { $0.properties.isIdeographic }
+        }
         return { text in
             // Preserve layout outside each run, and never expand a phrase across a paragraph or tab.
             var output = ""
@@ -189,7 +192,7 @@ public struct CustomWordMatcher {
             for run in text.split(whereSeparator: { $0.isWhitespace && $0 != " " }) {
                 output += text[start..<run.startIndex]
                 output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount,
-                                checkOverlap: checkOverlap, hanEntries: hanEntries)
+                                checkOverlap: checkOverlap, hanEntries: hanEntries, preferredHanTerms: preferredHanTerms)
                 start = run.endIndex
             }
             output += text[start...]
@@ -204,6 +207,34 @@ public struct CustomWordMatcher {
             entry.normalizedPhrase.allSatisfy { $0.unicodeScalars.first?.properties.isIdeographic == true }
         }.sorted { $0.normalizedPhrase.count > $1.normalizedPhrase.count }
         return Dictionary(grouping: terms, by: { $0.normalizedPhrase.first! })
+    }
+
+    private static let links = try! NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    // NSDataDetector can recognize just the domain of an internationalized email address.
+    private static let email = try! NSRegularExpression(
+        pattern: #"(?:"(?:[^"\\]|\\.)*"|[\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]+)@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*"#
+    )
+
+    /// Index the original speech so an embedded alias cannot rewrite a preferred
+    /// spelling, URL, or email. Offsets stay valid when earlier replacements grow.
+    private static func protectedHanRanges(in run: Substring, preferred: [String]) -> [Range<String.Index>] {
+        guard run.unicodeScalars.contains(where: { $0.properties.isIdeographic }) else { return [] }
+        var ranges: [Range<String.Index>] = []
+        for term in preferred where !term.isEmpty {
+            var start = run.startIndex
+            while let range = run.range(of: term, options: .caseInsensitive, range: start..<run.endIndex) {
+                ranges.append(range)
+                start = range.upperBound
+            }
+        }
+        let extent = NSRange(run.startIndex..<run.endIndex, in: run)
+        let text = String(run)
+        for detector in [links as NSRegularExpression, email] {
+            for match in detector.matches(in: text, range: extent) {
+                if let range = Range(match.range, in: run) { ranges.append(range) }
+            }
+        }
+        return ranges.sorted { $0.lowerBound < $1.lowerBound }
     }
 
     private func correctingEmbeddedHan(in token: Substring, entries: [Character: [Entry]]) -> String {
@@ -223,18 +254,46 @@ public struct CustomWordMatcher {
         return result
     }
 
+    private func correctingEmbeddedHan(in word: Substring, entries: [Character: [Entry]],
+                                       preserving protected: ArraySlice<Range<String.Index>>) -> String {
+        guard let first = protected.first, first.lowerBound < word.endIndex else {
+            return correctingEmbeddedHan(in: word, entries: entries)
+        }
+        var start = word.startIndex
+        var result = ""
+        for range in protected.prefix(while: { $0.lowerBound < word.endIndex }) where range.upperBound > start {
+            let lower = max(start, range.lowerBound)
+            result += correctingEmbeddedHan(in: word[start..<lower], entries: entries)
+            start = min(word.endIndex, range.upperBound)
+            result += word[lower..<start]
+        }
+        return result + correctingEmbeddedHan(in: word[start...], entries: entries)
+    }
+
+    // An explicitly matched whole address can still be corrected. A match
+    // covering only part of a protected multiword spelling must leave it intact.
+    private func splitsProtectedRange(_ span: Range<String.Index>, in protected: ArraySlice<Range<String.Index>>) -> Bool {
+        protected.prefix(while: { $0.lowerBound < span.upperBound }).contains { range in
+            range.overlaps(span) && (range.lowerBound < span.lowerBound || range.upperBound > span.upperBound)
+        }
+    }
+
     private func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]],
-                       checkOverlap: Bool, hanEntries: [Character: [Entry]]) -> String {
+                       checkOverlap: Bool, hanEntries: [Character: [Entry]], preferredHanTerms: [String]) -> String {
         let words = run.split(separator: " ", omittingEmptySubsequences: false)
         var output: [String] = []
         var reusable: [Neighbor] = []
         var expansions: [Expansion] = []
         var index = 0
 
+        var protected = (hanEntries.isEmpty ? [] : Self.protectedHanRanges(in: run, preferred: preferredHanTerms))[...]
         while index < words.count {
+            let word = words[index]
+            while let first = protected.first, first.upperBound <= word.startIndex { protected.removeFirst() }
             guard let match = bestMatch(in: words, startingAt: index, tokenCounts: tokenCounts,
-                                        entriesByTokenCount: entriesByTokenCount) else {
-                output.append(correctingEmbeddedHan(in: words[index], entries: hanEntries))
+                                        entriesByTokenCount: entriesByTokenCount),
+                  !splitsProtectedRange(word.startIndex..<words[index + match.consumed - 1].endIndex, in: protected) else {
+                output.append(correctingEmbeddedHan(in: word, entries: hanEntries, preserving: protected))
                 if checkOverlap { reusable.append(.spoken) }
                 index += 1
                 continue

@@ -88,6 +88,28 @@ struct TranscriptFormatterTests {
                 == "[10:34:56] 王小明: 我昨天跟王曉明開會。王曉明和王曉明都來了。 Musli.org Muslipack")
     }
 
+    @Test("embedded Han aliases preserve complete mixed-script preferred names")
+    func mixedScriptVocabulary() {
+        let words = [CustomWord(word: "VS代码", aliases: ["代码"]),
+                     CustomWord(word: "Studio 设计", aliases: ["设计"])]
+        let input = "👋 我用VS代码，也用代码；我用Studio 设计"
+        let expected = "👋 我用VS代码，也用VS代码；我用Studio 设计"
+        let corrected = TranscriptFormatter.applyingVocabulary(to: input, words: words)
+        #expect(corrected == expected)
+        #expect(TranscriptFormatter.applyingVocabulary(to: corrected, words: words) == expected)
+    }
+
+    @Test("embedded corrections preserve links and email addresses while correcting adjacent speech")
+    func addressesInHanSpeech() {
+        let words = [CustomWord(word: "王曉明", aliases: ["王小明"])]
+        let input = "王小明：（https://example.org/王小明），王小明。 王小明@example.org developer+王小明@example.org example.org/王小明"
+        let expected = "王曉明：（https://example.org/王小明），王曉明。 王小明@example.org developer+王小明@example.org example.org/王小明"
+        #expect(TranscriptFormatter.applyingVocabulary(to: input, words: words) == expected)
+        let explicit = CustomWord(word: "https://example.org/王曉明", aliases: ["https://example.org/王小明"])
+        #expect(TranscriptFormatter.applyingVocabulary(to: "https://example.org/王小明", words: words + [explicit])
+                == "https://example.org/王曉明")
+    }
+
     @Test("merges mic and system segments sorted by time")
     func mergesSortedByTime() {
         let meetingStart = Date(timeIntervalSince1970: 0)
