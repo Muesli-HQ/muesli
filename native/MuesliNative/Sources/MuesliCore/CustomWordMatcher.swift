@@ -155,7 +155,9 @@ public struct CustomWordMatcher {
 
     /// Prepare exact vocabulary matches once for all the speaker turns in a meeting.
     public static func exactVocabularyCorrection(for customWords: [CustomWord]) -> ((String) -> String)? {
-        let vocabulary = customWords.filter { $0.kind == .vocabulary }
+        // Meeting storage binds text as a null-terminated string. A malformed imported
+        // spelling must never discard the rest of the transcript.
+        let vocabulary = customWords.filter { $0.kind == .vocabulary && !$0.targetWord.utf8.contains(0) }
         guard !vocabulary.isEmpty else { return nil }
         return Self(mode: .meetingVocabulary).correction(for: vocabulary)
     }
@@ -177,7 +179,9 @@ public struct CustomWordMatcher {
 
         let entriesByTokenCount = Dictionary(grouping: entries, by: { $0.tokens.count })
         let tokenCounts = entriesByTokenCount.keys.sorted(by: >)
-        let checkOverlap = entries.contains { $0.extraWords > 0 }
+        // A saved transcript must retain speech on either side of a matched alias.
+        let checkOverlap = mode == .dictation && entries.contains { $0.extraWords > 0 }
+        let hanEntries = mode == .meetingVocabulary ? Self.embeddedHanEntries(entries) : [:]
         return { text in
             // Preserve layout outside each run, and never expand a phrase across a paragraph or tab.
             var output = ""
@@ -185,7 +189,7 @@ public struct CustomWordMatcher {
             for run in text.split(whereSeparator: { $0.isWhitespace && $0 != " " }) {
                 output += text[start..<run.startIndex]
                 output += apply(in: run, tokenCounts: tokenCounts, entriesByTokenCount: entriesByTokenCount,
-                                checkOverlap: checkOverlap)
+                                checkOverlap: checkOverlap, hanEntries: hanEntries)
                 start = run.endIndex
             }
             output += text[start...]
@@ -193,7 +197,34 @@ public struct CustomWordMatcher {
         }
     }
 
-    private func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]], checkOverlap: Bool) -> String {
+    /// Han terms can appear without word separators. Prefer the longest saved term at
+    /// each position, retaining the ordinary preferred-word priority for equal terms.
+    private static func embeddedHanEntries(_ entries: [Entry]) -> [Character: [Entry]] {
+        let terms = entries.filter { entry in
+            entry.normalizedPhrase.allSatisfy { $0.unicodeScalars.first?.properties.isIdeographic == true }
+        }.sorted { $0.normalizedPhrase.count > $1.normalizedPhrase.count }
+        return Dictionary(grouping: terms, by: { $0.normalizedPhrase.first! })
+    }
+
+    private func correctingEmbeddedHan(in token: Substring, entries: [Character: [Entry]]) -> String {
+        guard !entries.isEmpty else { return String(token) }
+        var result = ""
+        var remaining = token
+        while let first = remaining.first {
+            if let match = entries[first]?.first(where: { remaining.hasPrefix($0.normalizedPhrase) }) {
+                let source = remaining.prefix(match.normalizedPhrase.count)
+                result += match.alreadyPresent(at: source) ? String(source) : match.replacement
+                remaining = remaining[source.endIndex...]
+            } else {
+                result.append(first)
+                remaining = remaining.dropFirst()
+            }
+        }
+        return result
+    }
+
+    private func apply(in run: Substring, tokenCounts: [Int], entriesByTokenCount: [Int: [Entry]],
+                       checkOverlap: Bool, hanEntries: [Character: [Entry]]) -> String {
         let words = run.split(separator: " ", omittingEmptySubsequences: false)
         var output: [String] = []
         var reusable: [Neighbor] = []
@@ -203,7 +234,7 @@ public struct CustomWordMatcher {
         while index < words.count {
             guard let match = bestMatch(in: words, startingAt: index, tokenCounts: tokenCounts,
                                         entriesByTokenCount: entriesByTokenCount) else {
-                output.append(String(words[index]))
+                output.append(correctingEmbeddedHan(in: words[index], entries: hanEntries))
                 if checkOverlap { reusable.append(.spoken) }
                 index += 1
                 continue

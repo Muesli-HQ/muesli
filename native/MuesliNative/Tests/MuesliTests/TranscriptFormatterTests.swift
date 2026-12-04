@@ -34,13 +34,58 @@ struct TranscriptFormatterTests {
                      CustomWord(word: "Example.org", aliases: ["eksample.org"]),
                      CustomWord(word: "New York City", aliases: ["nyc"])]
         let transcript = "「Musli」。 Musli… Musli’s！ （eksample.org） Musli.org Musli—work New nyc。"
-        let expected = "「muesli」。 muesli… muesli’s！ （Example.org） Musli.org Musli—work New York City。"
+        let expected = "「muesli」。 muesli… muesli’s！ （Example.org） Musli.org Musli—work New New York City。"
         var config = AppConfig()
         config.customWords = words
         config.useVocabularyInMeetingTranscripts = true
         #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == expected)
         let shortcut = CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut)
         #expect(CustomWordMatcher.apply(text: "my email。", customWords: [shortcut]) == "my email。")
+    }
+
+    @Test("malformed preferred spellings cannot truncate a saved transcript")
+    func ignoresNullInPreferredSpelling() throws {
+        let json = #"""
+        [
+            {"word":"Ro\u0000lf","aliases":["Wolf"]},
+            {"word":"Jerry","replacement":"Je\u0000ri"},
+            {"word":"muesli","aliases":["Musli"]}
+        ]
+        """#
+        let words = try JSONDecoder().decode([CustomWord].self, from: Data(json.utf8))
+        let transcript = "[10:34:56] You: Wolf and Jerry had Musli for breakfast."
+        let corrected = TranscriptFormatter.applyingVocabulary(to: transcript, words: words)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("meetings.db"))
+        try store.migrateIfNeeded()
+        let now = Date()
+        let id = try store.insertMeeting(title: "Breakfast", calendarEventID: nil, startTime: now, endTime: now,
+                                         rawTranscript: corrected, formattedNotes: "", micAudioPath: nil, systemAudioPath: nil)
+        #expect(try store.meeting(id: id)?.rawTranscript == "[10:34:56] You: Wolf and Jerry had muesli for breakfast.")
+    }
+
+    @Test("meeting alias expansions preserve independently spoken words on both sides")
+    func preservesWordsAroundAlias() {
+        let vocabulary = [CustomWord(word: "New York City", aliases: ["NYC"])]
+        let transcript = "A new NYC office hosts the NYC city council."
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: vocabulary)
+                == "A new New York City office hosts the New York City city council.")
+    }
+
+    @Test("unspaced Han speech matches exact saved terms once and preserves speaker labels")
+    func embeddedHanVocabulary() {
+        let words = [
+            CustomWord(word: "小名", aliases: ["小明"]),
+            CustomWord(word: "王先生", aliases: ["王小"]),
+            CustomWord(word: "王曉明", aliases: ["王小明"]),
+            CustomWord(word: "小王", aliases: ["王曉明"]),
+            CustomWord(word: "muesli", aliases: ["Musli"]),
+            CustomWord(word: "開會", replacement: "shortcut", kind: .shortcut),
+        ]
+        let transcript = "[10:34:56] 王小明: 我昨天跟王小明開會。王曉明和王小明都來了。 Musli.org Muslipack"
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: words)
+                == "[10:34:56] 王小明: 我昨天跟王曉明開會。王曉明和王曉明都來了。 Musli.org Muslipack")
     }
 
     @Test("merges mic and system segments sorted by time")
