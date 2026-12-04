@@ -2162,6 +2162,17 @@ struct HotkeyConfig: Codable, Equatable {
         return !modifiers.subtracting(.shift).isEmpty
     }
 
+    /// F13-F20 are absent from most keyboards and commonly emitted by dedicated
+    /// hardware or remappers, so a lone press is safe for press-to-toggle.
+    static let standaloneDictationKeyCodes: Set<UInt16> = [105, 107, 113, 106, 64, 79, 80, 90]
+
+    var isStandaloneDictationKey: Bool {
+        guard combinationModifiers == 0, let combinationKeyCode else { return false }
+        return Self.standaloneDictationKeyCodes.contains(combinationKeyCode)
+    }
+
+    var isValidDictationShortcut: Bool { isValidVoiceShortcut || isStandaloneDictationKey }
+
     static let `default` = HotkeyConfig()
     static let quilDefault = HotkeyConfig(keyCode: 63, label: "Fn")
     static let computerUseDefault = HotkeyConfig(keyCode: 54, label: "Right Cmd")
@@ -2455,7 +2466,7 @@ struct AppConfig: Codable, Equatable {
     /// Only applies when the dictation shortcut is a key combination.
     var dictationCombinationActivation: HotkeyMonitor.CombinationActivation = .pushToTalk
     var isDictationCombinationToggle: Bool {
-        dictationHotkey.isCombination && dictationHotkey.isValidVoiceShortcut
+        dictationHotkey.isCombination && dictationHotkey.isValidDictationShortcut
             && dictationCombinationActivation == .toggle
     }
 
@@ -2843,7 +2854,7 @@ struct AppConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AppConfig()
         dictationHotkey = (try? c.decode(HotkeyConfig.self, forKey: .dictationHotkey))
-            .flatMap { $0.isValidVoiceShortcut ? $0 : nil } ?? defaults.dictationHotkey
+            .flatMap { $0.isValidDictationShortcut ? $0 : nil } ?? defaults.dictationHotkey
         let decodedEnablePushToTalk = try? c.decode(Bool.self, forKey: .enablePushToTalk)
         feedbackCaptureHotkey = (try? c.decode(HotkeyConfig.self, forKey: .feedbackCaptureHotkey)) ?? defaults.feedbackCaptureHotkey
         feedbackCaptureDrawModifier = (try? c.decode(FeedbackCaptureDrawModifier.self, forKey: .feedbackCaptureDrawModifier)) ?? .shift
@@ -2949,6 +2960,9 @@ struct AppConfig: Codable, Equatable {
             HotkeyMonitor.CombinationActivation.self,
             forKey: .dictationCombinationActivation
         )) ?? defaults.dictationCombinationActivation
+        if dictationHotkey.isStandaloneDictationKey && dictationCombinationActivation != .toggle {
+            dictationHotkey = defaults.dictationHotkey
+        }
         if !dictationHotkey.isCombination {
             dictationCombinationActivation = .pushToTalk
         }

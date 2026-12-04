@@ -52,7 +52,7 @@ enum ShortcutAssignment: String, CaseIterable {
         return .init(modifiers: Self.modifiers.map(\.name), keys: availableKeyTokens.sorted(),
                      maximumModifiers: Self.modifiers.count,
                      valueFormat: usesVoiceShortcutRules
-                        ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side."
+                        ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side." + (self == .dictation ? " In Press to toggle, f13 through f20 also work alone." : "")
                         : "Join modifiers in listed order and one key from the supplied list with +, e.g. control+k. Do not infer left/right for single modifier keys.")
     }
 
@@ -107,7 +107,8 @@ enum ShortcutAssignment: String, CaseIterable {
 
     var formatHint: String {
         switch self {
-        case .dictation, .computerUse, .quil: ShortcutHotkeyPolicy.voiceShortcutMessage
+        case .dictation: ShortcutHotkeyPolicy.voiceShortcutMessage + " In Press to toggle, F13–F20 also work alone."
+        case .computerUse, .quil: ShortcutHotkeyPolicy.voiceShortcutMessage
         case .meetingRecording: "Use a single modifier, or hold one or more of ⌘, ⌃, ⌥, ⇧ and press \(Self.letterDigitFunctionKeyRange)."
         case .feedbackCapture: "Hold one or more of ⌘, ⌃, ⌥, ⇧ and press a letter (A–Z)."
         }
@@ -123,6 +124,11 @@ enum ShortcutAssignment: String, CaseIterable {
 
     func hotkey(for value: String) -> HotkeyConfig? {
         if let key = assignableSingleKeys.first(where: { Self.value(for: $0) == value }) { return key }
+        if self == .dictation,
+           let code = Self.codeByToken[value],
+           HotkeyConfig.standaloneDictationKeyCodes.contains(code) {
+            return HotkeyConfig.combination(modifiers: [], keyCode: code)
+        }
         let parts = value.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 2, parts.count - 1 <= Self.modifiers.count,
               let name = parts.last, let code = Self.codeByToken[name] else { return nil }

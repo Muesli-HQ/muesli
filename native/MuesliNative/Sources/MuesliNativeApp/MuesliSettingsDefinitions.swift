@@ -110,8 +110,8 @@ extension MuesliController {
                 switch Mode(rawValue: selection) {
                 case .toggle:
                     let candidate = capturedShortcut ?? self.config.dictationHotkey
-                    return candidate.isCombination ? nil : "Choose a modifier + key before enabling Press to toggle."
-                case .pushToTalk: return nil
+                    return candidate.isCombination ? nil : "Choose a combination or F13–F20 before enabling Press to toggle."
+                case .pushToTalk: return self.config.dictationHotkey.isStandaloneDictationKey ? ShortcutHotkeyPolicy.standaloneKeyModeMessage : nil
                 case nil: return "Unknown dictation recording mode."
                 }
             },

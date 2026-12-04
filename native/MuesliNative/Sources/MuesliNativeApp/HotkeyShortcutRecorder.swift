@@ -6,13 +6,15 @@ import Observation
 struct HotkeyShortcutCaptureState {
     let target: ShortcutAssignment
     let requiresCombination: Bool
+    let allowsStandaloneDictationKey: Bool
     private(set) var completed: HotkeyConfig?
     private(set) var rejectedChord = false
     private var bareModifierKeyCode: UInt16?
     private var pendingCombination: HotkeyConfig?
     private var combinationKeyIsDown = false
 
-    init(target: ShortcutAssignment, requiresCombination: Bool = false) {
+    init(target: ShortcutAssignment, requiresCombination: Bool = false, dictationIsToggle: Bool = false) {
+        self.allowsStandaloneDictationKey = target == .dictation && (requiresCombination || dictationIsToggle)
         self.target = target
         self.requiresCombination = requiresCombination || target == .feedbackCapture
     }
@@ -24,7 +26,8 @@ struct HotkeyShortcutCaptureState {
         guard pendingCombination == nil, !isRepeat else { return }
         let modifiers = HotkeyConfig.supportedCombinationModifiers(from: flags)
         let candidate = HotkeyConfig.combination(modifiers: modifiers, keyCode: keyCode)
-        guard ShortcutHotkeyPolicy.allowsCombination(candidate, action: target) else {
+        guard (allowsStandaloneDictationKey && candidate.isStandaloneDictationKey)
+                || ShortcutHotkeyPolicy.allowsCombination(candidate, action: target) else {
             rejectedChord = true
             return
         }
@@ -131,6 +134,7 @@ final class HotkeyShortcutRecorder {
     func start(
         _ target: ShortcutAssignment,
         requiresCombination: Bool = false,
+        dictationIsToggle: Bool = false,
         acquire: () -> Bool,
         release: @escaping () -> Void,
         commit: @escaping (HotkeyConfig) -> Void
@@ -139,7 +143,7 @@ final class HotkeyShortcutRecorder {
         guard acquire() else { return Self.busyMessage }
         self.release = release
         self.target = target
-        let capture = HotkeyShortcutCaptureState(target: target, requiresCombination: requiresCombination)
+        let capture = HotkeyShortcutCaptureState(target: target, requiresCombination: requiresCombination, dictationIsToggle: dictationIsToggle)
         self.requiresCombination = capture.requiresCombination
         window = keyWindow()
         state = capture

@@ -1740,6 +1740,30 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("Dedicated dictation keys persist only in Toggle mode and respect shortcut conflicts")
+    func dedicatedToggleKeys() async throws {
+        try await withShortcutSettings { controller, store in
+            let f20 = try #require(ShortcutAssignment.dictation.hotkey(for: "f20"))
+            await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("dictation_hotkey", value: "f20") }
+            for other in ShortcutAssignment.allCases where other != .dictation {
+                #expect(other.hotkey(for: "f20") == nil)
+            }
+            try await controller.applySetting("dictation_activation", value: "toggle", dictationToggleShortcut: f20)
+            #expect(store.load().dictationHotkey == f20)
+            #expect(store.load().isDictationCombinationToggle)
+            #expect(!controller.updateMeetingRecordingHotkey(.combination(modifiers: .control, keyCode: 90)).didUpdate)
+            await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("dictation_activation", value: "push_to_talk") }
+            #expect(store.load().isDictationCombinationToggle)
+            try await controller.applySetting("dictation_hotkey", value: "f13")
+            #expect(store.load().dictationHotkey.label == "F13")
+            try await controller.applySetting("dictation_hotkey", value: "control+f12")
+            #expect(store.load().isDictationCombinationToggle)
+            #expect(store.load().dictationHotkey.combinationKeyCode == 111)
+            try await controller.applySetting("dictation_activation", value: "push_to_talk")
+            #expect(!store.load().isDictationCombinationToggle)
+        }
+    }
+
     @Test("recording mode uses the same guarded, verified settings transaction for UI and voice", arguments: [false, true])
     func recordingModeTransactions(manual: Bool) async throws {
         try await withShortcutSettings { controller, store in

@@ -5666,7 +5666,10 @@ public final class MuesliController: NSObject {
         return result
     }
 
-    private func validateDictationHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
+    private func validateDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation? = nil) -> ShortcutHotkeyUpdateResult {
+        if hotkey.isStandaloneDictationKey && (activation ?? config.dictationCombinationActivation) != .toggle {
+            return .conflict(message: ShortcutHotkeyPolicy.standaloneKeyModeMessage)
+        }
         if let conflict = vidshotOrPasteConflict(for: hotkey) { return conflict }
         if config.enableQuilMode, ShortcutHotkeyPolicy.hotkeysConflict(hotkey, config.quilHotkey) {
             return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Quill", hotkey: config.quilHotkey))
@@ -5704,14 +5707,17 @@ public final class MuesliController: NSObject {
             throw MuesliSettings.Failure.rejected(reason)
         }
         let hotkey = shortcut ?? config.dictationHotkey
+        if activation == .pushToTalk && hotkey.isStandaloneDictationKey {
+            throw MuesliSettings.Failure.rejected(ShortcutHotkeyPolicy.standaloneKeyModeMessage)
+        }
         if activation == .toggle && !hotkey.isCombination {
-            throw MuesliSettings.Failure.rejected("Toggle activation needs a dictation key combination. Assign one first.")
+            throw MuesliSettings.Failure.rejected("Choose a combination or F13–F20 before enabling Press to toggle.")
         }
         if let shortcut {
             guard activation == .toggle else {
                 throw MuesliSettings.Failure.rejected("Shortcut setup requires Toggle mode.")
             }
-            let result = validateDictationHotkey(shortcut)
+            let result = validateDictationHotkey(shortcut, activation: activation)
             guard result.didUpdate else {
                 throw MuesliSettings.Failure.rejected(result.message ?? "Choose another shortcut.")
             }

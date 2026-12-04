@@ -60,7 +60,8 @@ struct ShortcutHotkeyPolicy {
     static let pasteConflictMessage = "muesli uses this shortcut to paste. Choose a different shortcut."
     private static let voiceChordFormat = "Hold Control, Option, or Command–Shift with a letter, digit, punctuation key, Space, arrow, or F1–F20. With Command alone, use a digit, Space, arrow, or F1–F20."
     static let voiceShortcutMessage = "Press a single modifier, or use a combination. " + voiceChordFormat
-    static let toggleShortcutMessage = "Press to toggle needs a combination. " + voiceChordFormat
+    static let standaloneKeyModeMessage = "Standalone F13–F20 keys require Press to toggle. Choose a modifier or a combination for Hold to talk."
+    static let toggleShortcutMessage = "Press F13–F20 alone or use a combination. " + voiceChordFormat
 
     // The previous Quill policy allowed any single chord modifier.
     // Keep an existing assignment usable when re-enabling the feature.
@@ -155,7 +156,7 @@ struct ShortcutHotkeyPolicy {
         meetingRecordingHotkey: HotkeyConfig = .meetingRecordingDefault,
         isMeetingRecordingEnabled: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
-        guard hotkey.isValidVoiceShortcut else {
+        guard hotkey.isValidDictationShortcut else {
             return .conflict(message: voiceShortcutMessage)
         }
         if isComputerUseEnabled && hotkeysConflict(hotkey, computerUseHotkey) {
