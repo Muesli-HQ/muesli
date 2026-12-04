@@ -172,7 +172,7 @@ private final class ModelDownloadTestURLProtocol: URLProtocol {
         }
 
         response.tracker?.started()
-        defer { response.tracker?.finished() }
+
         var headers = response.headers
         if headers["Content-Length"] == nil {
             headers["Content-Length"] = String(response.data.count)
@@ -186,6 +186,7 @@ private final class ModelDownloadTestURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
 
         guard response.statusCode != 416 else {
+            response.tracker?.finished()
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -198,6 +199,8 @@ private final class ModelDownloadTestURLProtocol: URLProtocol {
             offset = end
             if response.delay > 0 { Thread.sleep(forTimeInterval: response.delay) }
         }
+        // The client may start the next file immediately upon completion.
+        response.tracker?.finished()
         if !stopped {
             client?.urlProtocolDidFinishLoading(self)
         }
@@ -1200,7 +1203,8 @@ struct ModelDownloadCoordinatorTests {
                 coordinator: coordinator
             )
         }
-        try #require(await modelTracker.waitUntilRequestStarts())
+        let started = await modelTracker.waitUntilRequestStarts()
+        if !started { first.cancel() }
 
         await ManagedASRModelDownloader.cancelAndWait(
             modelID: plan.modelID,
@@ -1209,6 +1213,8 @@ struct ModelDownloadCoordinatorTests {
         await #expect(throws: CancellationError.self) {
             _ = try await first.value
         }
+
+        try #require(started)
 
         let directory = try await ManagedASRModelDownloader.downloadIfNeeded(
             plan,

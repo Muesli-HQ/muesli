@@ -49,7 +49,7 @@ privacy and prerequisites. Put optional setup instructions in disclosures.
 Never reduce body/helper sizes to conceal overflow.
 
 Order tabs General, Dictations, Meetings, Appearance, Experimental. iCloud Sync
-lives in General; Computer Use, Quill and Cotypist live in Experimental. The
+lives in General; Computer Use, Quill and AutoType live in Experimental. The
 meeting-chat destination is labeled Chat.
 
 ### Progressive Settings detail
@@ -63,6 +63,9 @@ Time Turner shows only its Screen history description and Set up action while
 disabled. Capture, exclusions, storage/retention controls and their status details
 appear once enabled. Hiding these controls does not change saved options or the
 retention lifecycle. The explicit setup flow still explains capture before enablement.
+Website exclusions use the same settings rows: a domain field with an accessible
+Add icon and removable host rows. Host matching includes subdomains. A short note
+distinguishes new capture exclusion from history deletion.
 
 ### Permission recovery
 
@@ -362,7 +365,7 @@ Verify registration and actual pointer drops in the installed app, not only orde
 
 ### What's New tour
 
-The 0.8.6 tour introduces Chat, Time Turner, live dictation, Quill, Cotypist,
+The 0.8.6 tour introduces Chat, Time Turner, live dictation, Quill, AutoType,
 app formatting, meeting screen recording, global search, new ASR models, and
 cleanup model updates. Failure recovery stays out of the promotional tour.
 Use Quill's bundled feather and Time Turner's orbital hourglass; other cards use
@@ -478,7 +481,7 @@ automatic issue-reporting prompts or optional hosted AI features.
 Place a compact, labelled Privacy switch with an eye-slash symbol at the trailing
 edge of the filter row below Timeline search. Use the canonical `private_mode`
 setting and shared switch accent; narrow layouts move trailing controls below the
-origin/app filters. When on, show a wrapping 12pt note: only meetings and their recordings are retained from new activity on this Mac, while Time Turner and Cotypist are paused. The help text
+origin/app filters. When on, show a wrapping 12pt note: only meetings and their recordings are retained from new activity on this Mac, while Time Turner and AutoType are paused. The help text
 explains that history from other devices still syncs and
 anonymous events use the separate analytics preference. Default off; local only.
 
@@ -504,7 +507,7 @@ as needed for 4.5:1 white-text contrast, including Ultra Dark. It has no shadow,
 animation or hit target; the parent control retains its normal click behavior.
 Badges disappear independently after feature interaction and stay dismissed across
 relaunches. Scrolling, rendering and the guided tour do not dismiss them. The
-0.8.6 introductions are Chat, Time Turner, Granola import, Cotypist, live dictation
+0.8.6 introductions are Chat, Time Turner, Granola import, AutoType, live dictation
 and App Formatting. Quill predates this release and does not receive a New badge.
 
 ### Timeline presentation

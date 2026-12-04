@@ -19,7 +19,7 @@ compatibility providers use this capability. Recap source validity is checked
 before and after inference and before persistence. No screenshots are uploaded.
 
 The Recap page's Sources menu persists optional Meetings, Dictations, Computer Use
-commands, Quill, accepted Cotypist text, saved Chat and Vidshot preferences. Time Turner is
+commands, Quill, accepted AutoType text, saved Chat and Vidshot preferences. Time Turner is
 always selected. Meetings default on; newly supported inputs require opt-in.
 Generation snapshots preferences, queries only enabled classes in the selected
 half-open day interval and preserves typed source references. Changing preferences
@@ -55,7 +55,7 @@ Time Turner cursor commands remain the exhaustive screen-history interface.
 
 `MuesliHistoryReader` provides read-only current text and content revisions for
 optional sources. The app and CLI share exclusion of deleted records, stale chat
-evidence, file-derived chats and unaccepted Cotypist suggestions. Selected-source
+evidence, file-derived chats and unaccepted AutoType suggestions. Selected-source
 read failures stop task generation with an error; they are not reported as an empty
 day. Shared validation checks OCR identity/content, full optional-text revisions,
 and meeting dependencies before publishing; individual media expiry does not
@@ -73,7 +73,7 @@ conversation memory.
 
 ## Searching saved user history
 
-Fresh general chats can search all nine classes of saved user content. Meetings use their existing citation and passage tools. For dictations, Computer Use command inputs, Quill conversations, accepted Cotypist text, saved Chat, Time Turner OCR, daily recaps, and Vidshot narration, the model uses three shared operations on native and compatibility transports:
+Fresh general chats can search all nine classes of saved user content. Meetings use their existing citation and passage tools. For dictations, Computer Use command inputs, Quill conversations, accepted AutoType text, saved Chat, Time Turner OCR, daily recaps, and Vidshot narration, the model uses three shared operations on native and compatibility transports:
 
 - `search_history(kind, query, from, until, app, cursor)` returns up to five recent, verified text previews. Null query browses the chosen class. The date interval uses inclusive start and exclusive end in local civil time. App filtering applies where app metadata exists.
   A continuation uses the same tool with the issued cursor. Consecutive pages share one activity row. An empty page with a cursor can occur when derived records fail validation.
@@ -97,6 +97,10 @@ Each inference includes the user question, bounded prior conversation, the curre
 Conversation memory retains complete raw exchanges locally. A contiguous suffix of recent exchanges is supplied verbatim; older exchanges are compacted by the selected provider/model into a rolling summary stored on the session. The summary has exact covered-turn fingerprints and inherited source revisions; pending-attempt checks protect saves. Source edits, soft/hard deletion, participant changes, and covered-turn changes scrub the summary. Every compaction call revalidates source dependencies before and after inference. Failed compaction preserves existing history and reports a recoverable error instead of silently omitting it.
 
 Budgeting uses selected OpenRouter catalog context sizes and verified direct-model presets where available, with conservative operational defaults for unknown models (64K for native transports, 32K other cloud transports, 8K local/custom). These defaults are not claims about advertised model capacity. Input uses the selected model context minus output/reasoning reservation and any provider-specific input ceiling. Recent history remains bounded at 8K and rolling memory at 2K; history-compaction batches remain bounded separately at 32K. Token estimates use ASCII bytes/3 plus non-ASCII UTF-8 bytes and envelope overhead, not an exact provider tokenizer. Small local/custom windows can return a bounded context error for large evidence packets. Compaction is bounded to 16 batches and one size-repair per batch. Provider switches rebuild context from this portable memory and current exchanges; opaque provider state is not treated as portable memory.
+
+For GPT-6.2 Sol, GPT-6.2 Astra and GPT-6.1 Terra, the direct OpenAI API presets use a 1,050,000-token context window and a 922,000-token input ceiling. The signed-in ChatGPT presets use the default context windows from the Codex catalog, with 500,000 for Sol and Terra, and 272,000 for Astra. [OpenAI model catalog](https://developers.openai.com/api/docs/models) · [Codex models](https://developers.openai.com/codex/models)
+
+On GPT-6.1 Terra, the OpenAI API connection offers None and sends `reasoning.effort` as `none` when selected. The signed-in ChatGPT connection starts at Low. An unset preference defaults to Medium on both connections. Switching connections preserves the saved preference. [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra)
 
 The persistent “Partial recap” footer is removed. Source disclosures remain; coverage limitations belong in the answer only when material to the question, such as unfinished reads or incomplete requested comparisons.
 

@@ -63,7 +63,7 @@ Opt in under **Settings → Experimental**; availability depends on your build a
 - **[Time Turner](docs/visual-memory.md)** — Search local screen history by text, app, and date, generate source-linked daily recaps with your selected meeting model, and retrieve OCR and screenshots through `muesli-cli time-turner`.
 - **Computer Use voice commands** — Control apps, browsers, and supported muesli settings with on-device Gemma on macOS 15+ or a connected ChatGPT account; AI prompt settings remain manual-only.
 - **Quill voice writing** — Rewrite selected text, create text at the cursor, or ask a question using a local or hosted model.
-- **Cotypist typeahead** — Enable Cotypist in Settings for on-device inline writing suggestions through the muesli input source; Tab accepts a suggestion and ⌥→ accepts one word. Off by default. Accepted suggestions appear in your local Timeline with the preceding text and app name.
+- **AutoType typeahead** — Enable AutoType in Settings for on-device inline writing suggestions through the muesli input source; Tab accepts a suggestion and ⌥→ accepts one word. Off by default. Accepted suggestions appear in your local Timeline with the preceding text and app name.
 
 ---
 
@@ -130,7 +130,7 @@ muesli-cli meetings get 42 # Replace 42 with an ID from the list
 muesli-cli transcribe interview.m4a --format json
 ```
 
-All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `cohere-transcribe`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to English, and Bodhan defaults to Hindi. Gemma retains its experimental status.
+All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `cohere-transcribe`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). The FluidAudio catalog also exposes `fluid-speech-pro`, `nemotron-unified`, `nemotron-3.5-transcribe-lite`, `bark-3.0-clean`, `canary-1b-v2`, `lfm3-audio-2b`. Use `--canary-pair cs-en` with Canary for Czech-to-English translation, or `--diarize` with Transcribe Lite for speaker labels. Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to English, and Bodhan defaults to Hindi. Gemma retains its experimental status.
 
 Data commands return JSON; file transcription returns plain text unless another format is requested. The `meetings update-notes` command replaces formatted notes while preserving the raw transcript. Use `spec` to check commands supported by your installed version.
 
@@ -138,17 +138,22 @@ See the [CLI quickstart](https://muesli.works/docs/), [coding agent guide](https
 
 ### Custom vocabulary and dictionary
 
-Use the app's **Dictionary** tab to add custom words and replacement phrases, or import and export entries as JSON. Imports merge by match word, update changed definitions, and append new entries. The same file can be used for CLI transcription:
+In **Vocabulary → Words**, add a preferred spelling or accept a suggested correction to save its mishearing as an alias. muesli skips a suggested alias when that spoken form is already a preferred word. In **Shortcuts**, add a spoken phrase and its expansion. Choose **+ Add alias**, enter one mishearing or alternate phrase, and click the checkmark. **Save** keeps the entry and its aliases. On a shortcut row, the left arrow (**Move to Words**) uses its expansion as the preferred spelling and its spoken phrase as an alias. Import and Export include both tabs. Imports merge words by preferred spelling and shortcuts by spoken trigger. The same file can be used for CLI transcription:
 
 ```bash
 muesli-cli transcribe interview.m4a --dictionary dictionary.json
 ```
 
-Each entry specifies a word, its replacement, and a matching threshold:
+After an upgrade, **Vocabulary → Words** offers a one-time review of older mappings that insert a phrase, email address, URL, or bare domain. Choose **Add to Shortcuts** for a deliberate expansion or **Add to Words** to keep the spoken form as a spelling alias.
+
+Vocabulary words correct close spellings. Each token must pass the saved similarity threshold for both Jaro–Winkler similarity and edit agreement (one minus the number of spelling edits divided by the combined length of both words). An adjacent transposition counts as one edit. Optional aliases match a listed mishearing exactly. Shortcuts expand their exact spoken phrase, ignoring capitalization and preserving surrounding punctuation. For older spelling pairs, the replacement becomes the preferred word and the original spelling becomes an exact alias. Choose **Add shortcut** for a deliberate expansion. Legacy empty replacements still remove the exact phrase.
+
+When the same phrase is saved in more than one place, its use as a shortcut’s primary spoken phrase takes priority, followed by a preferred word, then an alias. For example, with the preferred word `Mail` and the shortcut `my email → person@example.org`, adding `mail` as an alternate phrase still leaves “mail” as `Mail`. Say “my email” to expand the address.
 
 ```json
 [
-  { "word": "museli", "replacement": "muesli", "matching_threshold": 0.85 }
+  { "word": "TypeScript", "kind": "vocabulary", "aliases": ["type script"] },
+  { "word": "my email", "kind": "shortcut", "replacement": "person@example.org" }
 ]
 ```
 
@@ -162,7 +167,13 @@ Choose and download models in the **Models** tab. English defaults to Parakeet U
 |---|---|---|
 | Apple Speech | System-managed dictation and live meeting transcription; macOS 26+ | Managed by macOS |
 | Parakeet | Unified, v2, v3, Redux, and Realtime EOU | 220–565 MB |
-| Nemotron 3.5 | Multilingual live and final transcripts | 665 MB |
+| Nemotron 3.5 Multilingual | Multilingual live and final transcripts | 665 MB |
+| Nemotron Unified | Dictation and meetings in 25 European languages | 626 MB |
+| Nemotron 3.5 Transcribe Lite | Meeting transcripts with speaker labels | 1.57 GB |
+| Fluid Speech Pro (Clean) | Dictation in 25 languages with fewer fillers and repetitions | 806 MB |
+| Bark 3.0 Clean | English dictation with fewer fillers and false starts | 447 MB |
+| Canary 1B v2 | Transcription in 25 languages and translation to and from English | 570 MB |
+| LFM3 Audio 2B | Dictation with punctuation | 2.62 GB |
 | Cohere Transcribe 2B | Multilingual transcription | 3.8 GB |
 | SenseVoice Small | Multilingual transcription | 240 MB |
 | Qwen3 ASR | Multilingual transcription | 1.3 GB |
@@ -170,16 +181,16 @@ Choose and download models in the **Models** tab. English defaults to Parakeet U
 | Whisper | Tiny and Small in English or multilingual variants, Medium English, Large Turbo Multilingual | 153 MB–1.5 GB |
 | Gemma 4 E2B / E4B | On-device dictation, cleanup, Quill and Computer Use; macOS 15+ | 3.6 GB / 5.2 GB |
 | Muesli Cleanup Lite | Qwen 3.5 0.8B with extended fine-tuning and app and screen context; MLX 8-bit | 820 MB |
-| Muesli Pro Cleanup | Fine-tuned LFM 2.5, Qwen 3.5 or Gemma 4 with app and screen context | 731 MB–2.6 GB |
-| Cotypist | Qwen 3.5 0.8B base (default), Qwen 3.5 2B base, or Gemma 4 E2B base; MLX 4-bit | 424 MB / 1.06 GB / 3.6 GB |
+| Muesli Pro Cleanup | Fine-tuned LFM3, Qwen 3.5 or Gemma 4 with app and screen context | 1.86 GB / 2.02 GB / 2.6 GB |
+| AutoType | Qwen 3.5 0.8B base (default), Qwen 3.5 2B base, or Gemma 4 E2B base; MLX 4-bit | 424 MB / 1.06 GB / 3.6 GB |
 
 Download sizes are storage estimates, not RAM requirements. Gemma's optional MTP assistant adds about 190 MB per model family; E2B and Gemma Pro Cleanup share an assistant. Gemma cannot be selected for transcription and cleanup simultaneously.
 
 Gemma uses MLX Swift LM for generation and a native Swift/MLX audio encoder. Multi-token prediction (MTP) is on by default when verified assistant weights are available. If those weights cannot be downloaded or loaded, the main model remains usable with ordinary decoding. Computer Use keeps its tool-call grammar and validation in either mode. The app no longer packages LiteRT.
 
-Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Cleanup Lite and Qwen Pro Cleanup use the same native MLX-Swift-LM integration with 8-bit weights, as do Cotypist's base models (4-bit, no new runtime). LFM and S1-mini retain LLM.swift's llama.cpp runtime.
+Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Cleanup Lite, Qwen Pro Cleanup and LFM Pro Cleanup use MLX Swift LM with 8-bit weights. AutoType uses 4-bit base models on the same runtime. S1-mini, general Qwen and existing LFM 2.5 installs use llama.cpp. Updating LFM replaces the installed GGUF file with the MLX model and preserves the user's selection.
 
-Live transcription is off by default. Apple Speech and Nemotron provide live and final transcripts; Parakeet Realtime EOU provides an English preview alongside a separate final meeting model. Enable it under **Settings → Meetings → Transcription**.
+Live transcription is off by default. Apple Speech and Nemotron 3.5 Multilingual provide live and final transcripts; Parakeet Realtime EOU provides an English preview alongside a separate final meeting model. Enable it under **Settings → Meetings → Transcription**.
 
 For background on the local runtimes, see [Apple Neural Engine speech-to-text on Mac](https://muesli.works/apple-neural-engine-speech-to-text-mac) and the [speech-to-text glossary](https://muesli.works/local-speech-to-text-glossary).
 
@@ -267,7 +278,7 @@ Muesli has been possible because of the generosity of companies such as:
 - [MLX Swift](https://github.com/ml-explore/mlx-swift) — native Apple-silicon inference for Gemma and the Bodhan Pro/Lite hybrid runtimes
 - [MLX Swift LM](https://github.com/ml-explore/mlx-swift-lm) — Gemma language-model inference and speculative decoding in native Swift
 - [Hugging Face Swift Transformers](https://github.com/huggingface/swift-transformers) — native Swift tokenization for the MLX models
-- [LLM.swift](https://github.com/obra/LLM.swift) and [llama.cpp](https://github.com/ggml-org/llama.cpp) — local GGUF inference for LFM and S1-mini
+- [LLM.swift](https://github.com/obra/LLM.swift) and [llama.cpp](https://github.com/ggml-org/llama.cpp) — local GGUF inference for S1-mini, general Qwen and legacy LFM installs
 - [Gemma 4 E2B](https://huggingface.co/mlx-community/gemma-4-e2b-it-4bit) and [E4B](https://huggingface.co/mlx-community/gemma-4-e4b-it-4bit) — MLX Community conversions used for on-device audio and text tasks
 - [pyannote](https://github.com/pyannote/pyannote-audio) — Speaker diarization (via FluidAudio CoreML conversion)
 

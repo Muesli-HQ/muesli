@@ -1551,7 +1551,7 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
-    private func warningPillSize(message: String, icon: String, font: NSFont, screen: NSRect) -> NSSize {
+    func warningPillSize(message: String, icon: String, font: NSFont, screen: NSRect) -> NSSize {
         let horizontalPadding: CGFloat = 18
         let hasIcon = !icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let iconWidth = hasIcon
@@ -1664,7 +1664,7 @@ final class FloatingIndicatorController: NSObject {
         panel.orderFrontRegardless()
     }
 
-    private func loadingPillSize(message: String, screen: NSRect) -> NSSize {
+    func loadingPillSize(message: String, screen: NSRect) -> NSSize {
         let font = AppFonts.font(size: 11, weight: .medium)
         let spinnerSize: CGFloat = 16
         let gap: CGFloat = 8

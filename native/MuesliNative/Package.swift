@@ -19,11 +19,11 @@ let package = Package(
     dependencies: [
         .package(path: "../AIElementsSwift"),
         .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.20"),
-        .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.32.3"),
-        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.3.2"),
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.32.3"),
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.33.0"),
+        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.4.0"),
+        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.33.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.3"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
         // Fork owner: salmonumbrella; Muesli maintainers own the pin and review fork-only
         // changes against argmaxinc/WhisperKit before advancing its exact revision.
         .package(url: "https://github.com/salmonumbrella/WhisperKit.git", revision: "b0495d85f2e2cdc5b86ce58b0d1b814f01f2c0ca"), // Producer-owned local-only model/tokenizer loading.
@@ -147,7 +147,7 @@ let package = Package(
             name: "MuesliTests",
             dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "AudioGraphExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
             path: "Tests/MuesliTests",
-            sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "CotypistModelComparisonTests.swift"] : nil,
+            sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
             ]

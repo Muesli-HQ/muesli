@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 
 /// Spoken input languages, not translation targets or general text capabilities.
@@ -15,6 +16,15 @@ extension BackendOption {
     /// Apple coverage is supplied separately from SpeechTranscriber's supported locales.
     /// Gemma lists published ASR evaluation coverage, not its text-language count.
     var inputLanguages: [ModelInputLanguage] {
+        if let entry = FluidCatalogModel(rawValue: model) {
+            let codes: [String]
+            switch entry {
+            case .speechPro, .unified: codes = NemotronUnifiedLanguage.allCases.filter { $0 != .auto }.map(\.rawValue)
+            case .canary: codes = CanaryLanguage.allCases.map(\.rawValue)
+            case .barkClean, .lfm, .lite: codes = ["en"]
+            }
+            return codes.map { .init(id: $0, name: Locale(identifier: "en").localizedString(forLanguageCode: $0) ?? $0) }
+        }
         switch backend {
         case "parakeet-unified", "medasr":
             return [.init(id: "en", name: "English")]
@@ -30,13 +40,13 @@ extension BackendOption {
                 .map { .init(id: $0.rawValue, name: $0.label) }
         case "whisper":
             if WhisperKitLanguage.isEnglishOnlyModel(model) { return [.init(id: "en", name: "English")] }
-            return WhisperKitLanguage.choices(for: model).filter { $0 != .auto }.map { .init(id: $0.rawValue, name: $0.label) }
+            return WhisperKitLanguage.choices(for: model).filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "nemotron35":
-            return Nemotron35Language.allCases.filter { $0 != .auto }.map { .init(id: $0.rawValue, name: $0.label) }
+            return Nemotron35Language.allCases.filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "qwen":
-            return Qwen3AsrLanguage.allCases.filter { $0 != .auto }.map { .init(id: $0.rawValue, name: $0.label) }
+            return Qwen3AsrLanguage.allCases.filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "cohere":
-            return CohereTranscribeLanguage.allCases.map { .init(id: $0.rawValue, name: $0.label) }
+            return CohereTranscribeLanguage.allCases.filter { $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "bodhan":
             return BodhanLanguage.choices(for: model).filter { $0 != .automatic }.map { .init(id: $0.rawValue, name: $0.label) }
         case "gemma4-litert":

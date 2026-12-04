@@ -3,15 +3,15 @@ import Carbon
 import Foundation
 import MuesliCore
 
-/// Turning Cotypist on and off. "On" means the Cotypist input source is the active one.
+/// Turning AutoType on and off. "On" means the AutoType input source is the active one.
 ///
 /// macOS won't let an app add an input source to the user's list: enabling from code isn't
 /// persisted, and selecting a source that hasn't been added fails. Once the user has added it,
 /// selecting it from code works. So turning on tries to select it; if that fails, Muesli opens
 /// Keyboard settings with a guide and keeps retrying, which succeeds the moment it's been added.
 @MainActor
-final class CotypistSetup: ObservableObject {
-    static let shared = CotypistSetup()
+final class AutoTypeSetup: ObservableObject {
+    static let shared = AutoTypeSetup()
 
     enum State: Equatable {
         case off
@@ -24,7 +24,7 @@ final class CotypistSetup: ObservableObject {
     /// Guidance that took long enough to suggest the input-source cache needs a re-login.
     @Published private(set) var suggestsRelogin = false
 
-    /// A typeahead model on this Mac. Turning Cotypist on downloads the selected one when it's
+    /// A typeahead model on this Mac. Turning AutoType on downloads the selected one when it's
     /// missing; the Models tab downloads, selects and deletes any of them.
     enum ModelState: Equatable {
         case ready
@@ -35,24 +35,24 @@ final class CotypistSetup: ObservableObject {
         case failed(String)
     }
     /// Set by MuesliController: the model the user selected.
-    var selectedModel: () -> CotypistModel = { .defaultModel }
-    @Published private(set) var modelStates: [CotypistModel: ModelState] = Dictionary(
-        uniqueKeysWithValues: CotypistModel.allCases.map { ($0, CotypistSetup.diskState($0)) })
-    private var modelDownloads: [CotypistModel: Task<Void, Never>] = [:]
+    var selectedModel: () -> AutoTypeModel = { .defaultModel }
+    @Published private(set) var modelStates: [AutoTypeModel: ModelState] = Dictionary(
+        uniqueKeysWithValues: AutoTypeModel.allCases.map { ($0, AutoTypeSetup.diskState($0)) })
+    private var modelDownloads: [AutoTypeModel: Task<Void, Never>] = [:]
     /// The shared downloader's latest progress per model (phase, file, speed, time left), for the
     /// same progress view the other model cards use.
-    @Published private(set) var downloadSnapshots: [CotypistModel: ModelDownloadProgress] = [:]
+    @Published private(set) var downloadSnapshots: [AutoTypeModel: ModelDownloadProgress] = [:]
 
     /// The selected model's state, for Settings.
     var modelState: ModelState { state(of: selectedModel()) }
 
-    func state(of model: CotypistModel) -> ModelState { modelStates[model] ?? Self.diskState(model) }
+    func state(of model: AutoTypeModel) -> ModelState { modelStates[model] ?? Self.diskState(model) }
 
-    private static func diskState(_ model: CotypistModel) -> ModelState {
+    private static func diskState(_ model: AutoTypeModel) -> ModelState {
         model.isDownloaded ? .ready : (model.release == nil ? .unavailable : .missing)
     }
 
-    /// The build includes the input method (bundled by default; see `MUESLI_INCLUDE_COTYPIST` in
+    /// The build includes the input method (bundled by default; see `MUESLI_INCLUDE_AUTOTYPE` in
     /// build_native_app.sh). Availability does not select or enable the input source.
     static var isAvailable: Bool { FileManager.default.fileExists(atPath: embeddedInputMethodURL.path) }
     nonisolated static var embeddedInputMethodURL: URL {
@@ -60,7 +60,7 @@ final class CotypistSetup: ObservableObject {
     }
 
     static var inputModeID: String { (Bundle.main.bundleIdentifier ?? "com.muesli.app") + ".inputmethod.Cotypist.en" }
-    static var displayName: String { "\(AppIdentity.displayName) Cotypist" }
+    static var displayName: String { "\(AppIdentity.displayName) AutoType" }
 
     private static let previousSourceKey = "cotypistPreviousInputSourceID"
     private static let keyboardSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!
@@ -68,7 +68,7 @@ final class CotypistSetup: ObservableObject {
     private static let reloginHintAfter: TimeInterval = 60
     private static let giveUpAfter: TimeInterval = 300
 
-    private let guide = CotypistSetupGuideController()
+    private let guide = AutoTypeSetupGuideController()
     private var retryTimer: Timer?
     private var guidanceStartedAt: Date?
     private var selectionObserver: NSObjectProtocol?
@@ -89,13 +89,13 @@ final class CotypistSetup: ObservableObject {
     /// is switched: a quick switch away and back keeps suggestions instant.
     func setOn(_ on: Bool) {
         on ? turnOn() : turnOff()
-        CotypistService.shared.cotypistToggled(on: on)
+        AutoTypeService.shared.autoTypeToggled(on: on)
     }
 
     func turnOn() {
         downloadModelIfNeeded()
         rememberPreviousSource()
-        if Self.selectCotypist() {
+        if Self.selectAutoType() {
             finishGuidance()
             state = .on
             return
@@ -139,7 +139,7 @@ final class CotypistSetup: ObservableObject {
     func downloadModelIfNeeded() { download(selectedModel()) }
 
     /// Downloads a model through the shared, resumable, SHA-256-verified downloader.
-    func download(_ model: CotypistModel) {
+    func download(_ model: AutoTypeModel) {
         guard Self.isAvailable, modelDownloads[model] == nil else { return }
         guard !model.isDownloaded else { modelStates[model] = .ready; return }
         guard let release = model.release else { modelStates[model] = .unavailable; return }
@@ -172,12 +172,12 @@ final class CotypistSetup: ObservableObject {
         }
     }
 
-    func cancelDownload(_ model: CotypistModel) {
+    func cancelDownload(_ model: AutoTypeModel) {
         modelDownloads[model]?.cancel()
     }
 
-    /// Removes a model's files. The selected model stays: Cotypist would have nothing to run.
-    func delete(_ model: CotypistModel) {
+    /// Removes a model's files. The selected model stays: AutoType would have nothing to run.
+    func delete(_ model: AutoTypeModel) {
         guard model != selectedModel(), modelDownloads[model] == nil else { return }
         try? FileManager.default.removeItem(at: model.directory)
         modelStates[model] = Self.diskState(model)
@@ -203,7 +203,7 @@ final class CotypistSetup: ObservableObject {
     /// Selecting fails until the input source has been added; the first success completes setup.
     private func retrySelection() {
         guard state == .addingInputSource, let startedAt = guidanceStartedAt else { return }
-        if Self.selectCotypist() {
+        if Self.selectAutoType() {
             finishGuidance()
             state = .on
             return
@@ -239,7 +239,7 @@ final class CotypistSetup: ObservableObject {
         UserDefaults.standard.set(current, forKey: Self.previousSourceKey)
     }
 
-    private static func selectCotypist() -> Bool { select(inputModeID) }
+    private static func selectAutoType() -> Bool { select(inputModeID) }
 
     @discardableResult
     private static func select(_ sourceID: String) -> Bool {

@@ -195,10 +195,8 @@ enum MeetingSummaryClient {
     private static let openRouterURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
     private static let defaultOllamaBaseURL = URL(string: "http://localhost:11434")!
     private static let defaultLMStudioBaseURL = URL(string: "http://localhost:1234")!
-    private static let defaultOpenAIModel = "gpt-6.1-sol"
     private static let defaultAnthropicModel = "claude-sonnet-5-5"
     private static let defaultOpenRouterModel = "openrouter/free"
-    private static let defaultChatGPTModel = "gpt-6.1-sol"
     private static let defaultOllamaModel = "qwen3.5"
     private static let participantPromptNameCharacterLimit = 200
     private static let participantPromptCharacterLimit = 4_000
@@ -249,12 +247,13 @@ enum MeetingSummaryClient {
         let analytics = AnalyticsAttempt(.meeting_summary, model: .summary(config))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
         let isClaudeCode = config.meetingSummaryBackend.lowercased() == MeetingSummaryBackendOption.claudeCode.backend
+        let summaryTranscript = transcriptForNotes(transcript, config: config)
         let result = try await withSummaryRetries(
             maxRetries: config.meetingSummaryRetryCount,
             timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
         ) { remainingTime in
             try await summarizeOnce(
-                transcript: transcript,
+                transcript: summaryTranscript,
                 meetingTitle: meetingTitle,
                 config: config,
                 template: template,
@@ -270,6 +269,23 @@ enum MeetingSummaryClient {
         }
         analytics.finish(.success)
         return result
+    }
+
+    /// Apply saved spellings to speech while preserving TranscriptFormatter's timestamp and speaker.
+    static func transcriptForNotes(_ transcript: String, config: AppConfig) -> String {
+        guard config.useVocabularyInMeetingNotes,
+              let correct = CustomWordMatcher.exactVocabularyCorrection(for: config.customWords) else { return transcript }
+        var output = ""
+        var start = transcript.startIndex
+        for line in transcript.split(whereSeparator: \.isNewline) {
+            let prefix = line.range(of: #"^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] [^:\r\n]+: "#, options: .regularExpression)
+            let speechStart = prefix?.upperBound ?? line.startIndex
+            output += transcript[start..<speechStart]
+            output += correct(String(line[speechStart...]))
+            start = line.endIndex
+        }
+        output += transcript[start...]
+        return output
     }
 
     static func withSummaryRetries(
@@ -786,7 +802,7 @@ enum MeetingSummaryClient {
             visualContext: visualContext,
             previousMeetingNotes: previousMeetingNotes
         )
-        let model = config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel
+        let model = config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel
         var body: [String: Any] = [
             "model": model,
             "input": [
@@ -798,7 +814,7 @@ enum MeetingSummaryClient {
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) {
             body["max_output_tokens"] = limit
         }
-        if let effort = ReasoningEffortPolicy.apiValue(
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(
             for: model,
             preferred: config.meetingSummaryReasoningEffort
         ) {
@@ -922,7 +938,7 @@ enum MeetingSummaryClient {
                     visualContext: visualContext,
                     previousMeetingNotes: previousMeetingNotes
                 ),
-                model: config.chatGPTModel.isEmpty ? defaultChatGPTModel : config.chatGPTModel,
+                model: config.chatGPTModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.chatGPTModel,
                 reasoningEffort: config.meetingSummaryReasoningEffort,
                 logCategory: "summary"
             )
@@ -1612,7 +1628,7 @@ enum MeetingSummaryClient {
 
         let apiKey = resolvedOpenAIAPIKey(config: config)
         guard !apiKey.isEmpty else { return nil }
-        let model = config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel
+        let model = config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel
         return await callChatCompletions(
             url: URL(string: "https://api.openai.com/v1/chat/completions")!,
             apiKey: apiKey,
@@ -1686,7 +1702,7 @@ enum MeetingSummaryClient {
             // OpenAI newer models require max_completion_tokens; OpenRouter uses max_tokens
             body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = maxTokens
         }
-        if isOpenAI, let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if isOpenAI, let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning_effort"] = effort
         }
 
@@ -1782,7 +1798,7 @@ enum MeetingSummaryClient {
 
     private static func generateTitleWithChatGPT(transcript: String, config: AppConfig) async -> String? {
         do {
-            let model = config.chatGPTModel.isEmpty ? defaultChatGPTModel : config.chatGPTModel
+            let model = config.chatGPTModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.chatGPTModel
             let result = try await ChatGPTResponsesClient.respond(
                 systemPrompt: titleInstructions,
                 userPrompt: transcript,

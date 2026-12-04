@@ -292,6 +292,7 @@ actor GemmaNativeAudioTranscriber {
                 case .toolCall(let call):
                     if calls.count < MeetingChatNativeHarness.maximumToolCalls { calls.append(call) }
                     else { rejected = true; producer.cancel() }
+                case .reasoning, .steering: break
                 case .rejectedToolCall: rejected = true; producer.cancel()
                 case .info(let info): completion = info
                 }
@@ -643,6 +644,10 @@ final class GemmaGrammarDrafter: Module, MTPDrafterModel {
     let processor: GemmaToolGrammarProcessor
     private(set) var skippedBlocks = 0
     var maximumBlockSize: Int? { base.maximumBlockSize }
+    func validateCompatibility(with target: any LanguageModel) throws {
+        try base.validateCompatibility(with: target)
+    }
+
     init(base: any MTPDrafterModel, processor: GemmaToolGrammarProcessor) {
         self.base = base; self.processor = processor
     }

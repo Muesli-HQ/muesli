@@ -330,7 +330,7 @@ struct TimeTurnerRecapSourceTests {
         #expect(TimeTurnerRecapInput.selected(config) == [.meetings])
         for kind in TimeTurnerRecapInput.allCases { config[keyPath: kind.configKey].toggle() }
         let decoded = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
-        #expect(TimeTurnerRecapInput.selected(decoded) == [.dictations, .commands, .quill, .cotypist, .chat, .vidshots])
+        #expect(TimeTurnerRecapInput.selected(decoded) == [.dictations, .commands, .quill, .autoType, .chat, .vidshots])
     }
     @Test func packetHonorsOptInAndAlwaysIncludesScreenEvidence() throws {
         var config = AppConfig(); config.recapIncludeMeetings = false
@@ -418,22 +418,22 @@ struct TimeTurnerRecapSourceTests {
         try chats.deleteSession(id: session.id)
         #expect(try TimeTurnerRecapStore(databaseURL: db).load(key: recap.key) == nil)
     }
-    @Test func cotypistIncludesOnlyAcceptedTextAndHonorsDeletion() throws {
+    @Test func autoTypeIncludesOnlyAcceptedTextAndHonorsDeletion() throws {
         let (root, db, store) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
-        func event(_ accepted: String, offset: Double) -> CotypistSuggestionEvent {
+        func event(_ accepted: String, offset: Double) -> AutoTypeSuggestionEvent {
             .init(date: day.addingTimeInterval(offset), appBundleID: "test.notes", appName: "Notes", trigger: "boundary",
                 suggestionText: "Full proposed sentence", acceptedText: accepted, contextBefore: "Private context",
                 outcome: accepted.isEmpty ? .ignored : .partial, firstWordLogProb: nil,
                 firstMs: 1, fullMs: 2, contextSource: "field", model: "test")
         }
-        let session = try #require(try store.recordCotypistSuggestion(event("Full", offset: 0)))
-        _ = try store.recordCotypistSuggestion(event("", offset: 5))
+        let session = try #require(try store.recordAutoTypeSuggestion(event("Full", offset: 0)))
+        _ = try store.recordAutoTypeSuggestion(event("", offset: 5))
         let reader = try TimeTurnerRecapHistory(databaseURL: db)
-        let samples = try reader.samples(kind: .cotypist, interval: .init(start: day, duration: 86400))
+        let samples = try reader.samples(kind: .autoType, interval: .init(start: day, duration: 86400))
         #expect(samples.map(\.text) == ["Full"])
         let recap = saved(try #require(samples.first))
         try TimeTurnerRetention.save(recap, root: nil, databaseURL: db)
-        try store.deleteCotypistSession(id: session)
+        try store.deleteAutoTypeSession(id: session)
         #expect(try TimeTurnerRecapStore(databaseURL: db).load(key: recap.key) == nil)
     }
     @Test func replacingRecapReplacesItsDependencyProjection() throws {

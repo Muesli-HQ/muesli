@@ -4,8 +4,8 @@ import SQLite3
 import Testing
 @testable import MuesliNativeApp
 
-@Suite("Cotypist history", .serialized)
-struct CotypistHistoryTests {
+@Suite("AutoType history", .serialized)
+struct AutoTypeHistoryTests {
     private func makeStore() throws -> DictationStore {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-cotypist-test-\(UUID().uuidString).db")
         let store = DictationStore(databaseURL: url)
@@ -13,9 +13,9 @@ struct CotypistHistoryTests {
         return store
     }
 
-    private func event(_ text: String, accepted: String = "", before: String = "", outcome: CotypistSuggestionEvent.Outcome,
-                       app: String = "com.apple.Notes", at seconds: TimeInterval) -> CotypistSuggestionEvent {
-        CotypistSuggestionEvent(date: Date(timeIntervalSince1970: 1_790_000_000 + seconds), appBundleID: app,
+    private func event(_ text: String, accepted: String = "", before: String = "", outcome: AutoTypeSuggestionEvent.Outcome,
+                       app: String = "com.apple.Notes", at seconds: TimeInterval) -> AutoTypeSuggestionEvent {
+        AutoTypeSuggestionEvent(date: Date(timeIntervalSince1970: 1_790_000_000 + seconds), appBundleID: app,
                                 appName: app == "com.apple.Notes" ? "Notes" : "Codex", trigger: "boundary",
                                 suggestionText: text, acceptedText: accepted, contextBefore: before, outcome: outcome, firstWordLogProb: -1.2,
                                 firstMs: 80, fullMs: 120, contextSource: "field", model: "test")
@@ -25,20 +25,20 @@ struct CotypistHistoryTests {
     func sessions() throws {
         let store = try makeStore()
         // Not taken, and no session open yet: recorded but not in the timeline.
-        #expect(try store.recordCotypistSuggestion(event("maybe", outcome: .ignored, at: 0)) == nil)
-        let first = try #require(try store.recordCotypistSuggestion(event("the next word", accepted: "the next word", before: "It can predict ", outcome: .accepted, at: 10)))
-        #expect(try store.recordCotypistSuggestion(event("later", outcome: .ignored, at: 20)) == first)
-        #expect(try store.recordCotypistSuggestion(event("of a word.", accepted: "of", before: "stuck in the middle ", outcome: .partial, at: 30)) == first)
-        let codex = try store.recordCotypistSuggestion(event("tests", accepted: "tests", outcome: .accepted, app: "com.openai.codex", at: 40))
+        #expect(try store.recordAutoTypeSuggestion(event("maybe", outcome: .ignored, at: 0)) == nil)
+        let first = try #require(try store.recordAutoTypeSuggestion(event("the next word", accepted: "the next word", before: "It can predict ", outcome: .accepted, at: 10)))
+        #expect(try store.recordAutoTypeSuggestion(event("later", outcome: .ignored, at: 20)) == first)
+        #expect(try store.recordAutoTypeSuggestion(event("of a word.", accepted: "of", before: "stuck in the middle ", outcome: .partial, at: 30)) == first)
+        let codex = try store.recordAutoTypeSuggestion(event("tests", accepted: "tests", outcome: .accepted, app: "com.openai.codex", at: 40))
         #expect(codex != first)
-        let afterGap = try store.recordCotypistSuggestion(event("again", accepted: "again", outcome: .accepted,
-                                                                at: 30 + DictationStore.cotypistSessionGap + 1))
+        let afterGap = try store.recordAutoTypeSuggestion(event("again", accepted: "again", outcome: .accepted,
+                                                                at: 30 + DictationStore.autoTypeSessionGap + 1))
         #expect(afterGap != first)
 
-        let session = try #require(try store.cotypistSession(id: first))
+        let session = try #require(try store.autoTypeSession(id: first))
         #expect(session.targetAppName == "Notes")
-        #expect(session.acceptances == [CotypistAcceptance(contextBefore: "It can predict ", text: "the next word"),
-                                        CotypistAcceptance(contextBefore: "stuck in the middle ", text: "of")])
+        #expect(session.acceptances == [AutoTypeAcceptance(contextBefore: "It can predict ", text: "the next word"),
+                                        AutoTypeAcceptance(contextBefore: "stuck in the middle ", text: "of")])
         #expect(session.wordsAccepted == 4)
         #expect(session.suggestionsShown == 3)
         #expect(session.suggestionsAccepted == 2)
@@ -47,7 +47,7 @@ struct CotypistHistoryTests {
     @Test("sessions appear in the timeline, follow the app filter, and can be removed")
     func timeline() throws {
         let store = try makeStore()
-        let id = try #require(try store.recordCotypistSuggestion(event("the next word", accepted: "the next word", outcome: .accepted, at: 0)))
+        let id = try #require(try store.recordAutoTypeSuggestion(event("the next word", accepted: "the next word", outcome: .accepted, at: 0)))
         _ = try store.insertDictation(text: "dictated", durationSeconds: 1, targetAppName: "Codex", targetAppBundleID: "com.openai.codex",
                                       startedAt: Date(timeIntervalSince1970: 1_790_000_100), endedAt: Date(timeIntervalSince1970: 1_790_000_101))
 
@@ -56,11 +56,11 @@ struct CotypistHistoryTests {
         let notes = try store.timelineEntries(limit: 10, targetApplication: DictationTargetApplication(name: "Notes", bundleID: "com.apple.Notes"))
         #expect(notes.map(\.id) == ["cotypist:\(id)"])
         #expect(try store.timelineEntries(limit: 10, origin: .fromIPhone).isEmpty)
-        // Notes has only Cotypist history: a timeline filter choice, not a dictation one.
+        // Notes has only AutoType history: a timeline filter choice, not a dictation one.
         #expect(try store.dictationTargetApplications().map(\.name) == ["Codex"])
         #expect(try store.timelineTargetApplications().map(\.name) == ["Codex", "Notes"])
 
-        try store.deleteCotypistSession(id: id)
+        try store.deleteAutoTypeSession(id: id)
         #expect(try store.timelineEntries(limit: 10).map(\.id) == ["dictation:1"])
     }
 
@@ -70,12 +70,12 @@ struct CotypistHistoryTests {
         let store = DictationStore(databaseURL: url)
         try store.migrateIfNeeded()
         // Old enough to fall outside retention, and not taken: pruned by the next write.
-        _ = try store.recordCotypistSuggestion(event("stale", before: "private draft ", outcome: .ignored,
-                                                     at: -DictationStore.cotypistUnacceptedRetention - 60))
-        let id = try #require(try store.recordCotypistSuggestion(event("the next word", accepted: "the next word",
+        _ = try store.recordAutoTypeSuggestion(event("stale", before: "private draft ", outcome: .ignored,
+                                                     at: -DictationStore.autoTypeUnacceptedRetention - 60))
+        let id = try #require(try store.recordAutoTypeSuggestion(event("the next word", accepted: "the next word",
                                                                        before: "It can predict ", outcome: .accepted, at: 0)))
-        _ = try store.recordCotypistSuggestion(event("maybe", before: "a sentence I typed ", outcome: .ignored, at: 5))
-        let otherApp = try #require(try store.recordCotypistSuggestion(event("elsewhere", accepted: "elsewhere", before: "In Codex ",
+        _ = try store.recordAutoTypeSuggestion(event("maybe", before: "a sentence I typed ", outcome: .ignored, at: 5))
+        let otherApp = try #require(try store.recordAutoTypeSuggestion(event("elsewhere", accepted: "elsewhere", before: "In Codex ",
                                                                              outcome: .accepted, app: "com.openai.codex", at: 6)))
 
         func rows() throws -> [(String, String, String)] {
@@ -98,10 +98,10 @@ struct CotypistHistoryTests {
         #expect(try rows().map(\.2) == ["com.apple.NotesNotes", "", "com.openai.codexCodex"])
 
         // Removing one session removes its rows and text, and nothing from another app's session.
-        try store.deleteCotypistSession(id: id)
+        try store.deleteAutoTypeSession(id: id)
         #expect(try rows().map(\.0) == ["elsewhere"])
-        #expect(try store.cotypistSession(id: id) == nil)
-        #expect(try store.cotypistSession(id: otherApp)?.acceptances.map(\.text) == ["elsewhere"])
+        #expect(try store.autoTypeSession(id: id) == nil)
+        #expect(try store.autoTypeSession(id: otherApp)?.acceptances.map(\.text) == ["elsewhere"])
     }
 
     @Test("an upgraded database forgets the app of suggestions that weren't taken")
@@ -109,7 +109,7 @@ struct CotypistHistoryTests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-cotypist-test-\(UUID().uuidString).db")
         let store = DictationStore(databaseURL: url)
         try store.migrateIfNeeded()
-        _ = try store.recordCotypistSuggestion(event("kept", accepted: "kept", outcome: .accepted, at: 0))
+        _ = try store.recordAutoTypeSuggestion(event("kept", accepted: "kept", outcome: .accepted, at: 0))
         var db: OpaquePointer?
         sqlite3_open(url.path, &db)
         // As an older build wrote it: an untaken suggestion with its app.
@@ -136,16 +136,16 @@ struct CotypistHistoryTests {
         #expect(!sources[1].contains("signal"))
     }
 
-    @Test("Insights sums what Cotypist wrote and how often a suggestion was taken")
+    @Test("Insights sums what AutoType wrote and how often a suggestion was taken")
     func insightsTotals() throws {
         let store = try makeStore()
         let now = Date(timeIntervalSince1970: 1_790_000_000 + 100)
-        #expect(try store.insightsSnapshot(range: .thirtyDays, now: now).cotypist == nil)
-        _ = try store.recordCotypistSuggestion(event("maybe", outcome: .ignored, at: 0))
-        _ = try store.recordCotypistSuggestion(event("the next word", accepted: "the next word", outcome: .accepted, at: 10))
-        _ = try store.recordCotypistSuggestion(event("so it goes", accepted: "so", outcome: .partial, at: 20))
-        _ = try store.recordCotypistSuggestion(event("later", outcome: .dismissed, at: 30))
-        let totals = try #require(try store.insightsSnapshot(range: .thirtyDays, now: now).cotypist)
+        #expect(try store.insightsSnapshot(range: .thirtyDays, now: now).autoType == nil)
+        _ = try store.recordAutoTypeSuggestion(event("maybe", outcome: .ignored, at: 0))
+        _ = try store.recordAutoTypeSuggestion(event("the next word", accepted: "the next word", outcome: .accepted, at: 10))
+        _ = try store.recordAutoTypeSuggestion(event("so it goes", accepted: "so", outcome: .partial, at: 20))
+        _ = try store.recordAutoTypeSuggestion(event("later", outcome: .dismissed, at: 30))
+        let totals = try #require(try store.insightsSnapshot(range: .thirtyDays, now: now).autoType)
         #expect(totals.wordsAccepted == 4)
         #expect(totals.suggestionsAccepted == 2)
         #expect(totals.acceptanceRate == 0.5)
@@ -156,36 +156,36 @@ struct CotypistHistoryTests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-cotypist-test-\(UUID().uuidString).db")
         let store = DictationStore(databaseURL: url)
         try store.migrateIfNeeded()
-        _ = try store.recordCotypistSuggestion(event("before", accepted: "before", outcome: .accepted, at: 5))
-        _ = try store.recordCotypistSuggestion(event("after", accepted: "after", outcome: .accepted, at: 30))
+        _ = try store.recordAutoTypeSuggestion(event("before", accepted: "before", outcome: .accepted, at: 5))
+        _ = try store.recordAutoTypeSuggestion(event("after", accepted: "after", outcome: .accepted, at: 30))
         // The most untaken suggestions kept: anything older than these was pruned.
         var db: OpaquePointer?
         sqlite3_open(url.path, &db)
         let inserted = sqlite3_exec(db, """
-            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(DictationStore.cotypistUnacceptedLimit))
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < \(DictationStore.autoTypeUnacceptedLimit))
             INSERT INTO cotypist_suggestions (timestamp, trigger, suggestion_text, outcome)
             SELECT '2026-09-21T14:13:40Z', 'boundary', 'later', 'ignored' FROM n
             """, nil, nil, nil)
         sqlite3_close(db)
         #expect(inserted == SQLITE_OK)
-        let totals = try #require(try store.insightsSnapshot(range: .thirtyDays, now: Date(timeIntervalSince1970: 1_790_000_100)).cotypist)
+        let totals = try #require(try store.insightsSnapshot(range: .thirtyDays, now: Date(timeIntervalSince1970: 1_790_000_100)).autoType)
         #expect(totals.suggestionsAccepted == 2)
-        #expect(totals.acceptanceRate == 1.0 / Double(DictationStore.cotypistUnacceptedLimit + 1))
+        #expect(totals.acceptanceRate == 1.0 / Double(DictationStore.autoTypeUnacceptedLimit + 1))
     }
 
     @Test("prunes old untaken suggestions without waiting for a new one")
     func pruneWithoutWrites() throws {
         let store = try makeStore()
-        _ = try store.recordCotypistSuggestion(event("stale", outcome: .ignored, at: 0))
-        let session = try #require(try store.recordCotypistSuggestion(event("kept", accepted: "kept", outcome: .accepted, at: 1)))
-        try store.pruneCotypistHistory(now: Date(timeIntervalSince1970: 1_790_000_000 + DictationStore.cotypistUnacceptedRetention + 60))
+        _ = try store.recordAutoTypeSuggestion(event("stale", outcome: .ignored, at: 0))
+        let session = try #require(try store.recordAutoTypeSuggestion(event("kept", accepted: "kept", outcome: .accepted, at: 1)))
+        try store.pruneAutoTypeHistory(now: Date(timeIntervalSince1970: 1_790_000_000 + DictationStore.autoTypeUnacceptedRetention + 60))
         // The untaken suggestion is gone; the accepted one stays with its session.
-        #expect(try store.cotypistSession(id: session)?.suggestionsShown == 1)
+        #expect(try store.autoTypeSession(id: session)?.suggestionsShown == 1)
     }
 
     @Test("a newer request from the same helper supersedes older ones; other helpers are unaffected")
     func supersededRequests() {
-        let ledger = CotypistRequestLedger()
+        let ledger = AutoTypeRequestLedger()
         let first = ledger.note(client: "notes", generation: 4)
         let other = ledger.note(client: "codex", generation: 1)
         #expect(first())
@@ -198,7 +198,7 @@ struct CotypistHistoryTests {
 
     @Test("with many helpers, forgets the least recently active one, not the others")
     func ledgerEviction() {
-        let ledger = CotypistRequestLedger()
+        let ledger = AutoTypeRequestLedger()
         let first = ledger.note(client: "notes", generation: 4)
         for index in 0..<63 { _ = ledger.note(client: "app\(index)", generation: 1) }
         _ = ledger.note(client: "notes", generation: 5)
@@ -206,10 +206,10 @@ struct CotypistHistoryTests {
         #expect(!first())
     }
 
-    @Test("a build without the input method refuses every Cotypist setting and downloads nothing")
+    @Test("a build without the input method refuses every AutoType setting and downloads nothing")
     @MainActor
     func settingsNeedTheBundledHelper() async throws {
-        #expect(!CotypistSetup.isAvailable)  // the test runner bundles no helper
+        #expect(!AutoTypeSetup.isAvailable)  // the test runner bundles no helper
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -218,32 +218,32 @@ struct CotypistHistoryTests {
         let controller = MuesliController(
             runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: store, configStore: makeTestConfigStore(supportDirectory: directory))
-        let changes = ["cotypist_enabled": "on", "cotypist_model": CotypistModel.qwen35_2b.rawValue,
-                       "cotypist_length": CotypistSuggestionLength.allCases.last!.rawValue,
-                       "cotypist_frequency": CotypistFrequency.allCases.last!.rawValue,
-                       "cotypist_complete_words": controller.config.cotypistCompleteWords ? "off" : "on",
-                       "cotypist_word_pause": CotypistWordPause.allCases.last!.rawValue,
-                       "cotypist_screen_context": controller.config.cotypistUseScreenContext ? "off" : "on"]
+        let changes = ["cotypist_enabled": "on", "cotypist_model": AutoTypeModel.qwen35_2b.rawValue,
+                       "cotypist_length": AutoTypeSuggestionLength.allCases.last!.rawValue,
+                       "cotypist_frequency": AutoTypeFrequency.allCases.last!.rawValue,
+                       "cotypist_complete_words": controller.config.autoTypeCompleteWords ? "off" : "on",
+                       "cotypist_word_pause": AutoTypeWordPause.allCases.last!.rawValue,
+                       "cotypist_screen_context": controller.config.autoTypeUseScreenContext ? "off" : "on"]
         let before = controller.config
         for (id, value) in changes {
             await #expect(throws: (any Error).self, "\(id)") { try await controller.applySetting(id, value: value) }
         }
-        #expect(controller.config.cotypistModel == before.cotypistModel)
-        #expect(controller.config.cotypistCompleteWords == before.cotypistCompleteWords)
-        CotypistSetup.shared.download(.qwen35_2b)
-        if case .downloading = CotypistSetup.shared.state(of: .qwen35_2b) { Issue.record("started a download") }
+        #expect(controller.config.autoTypeModel == before.autoTypeModel)
+        #expect(controller.config.autoTypeCompleteWords == before.autoTypeCompleteWords)
+        AutoTypeSetup.shared.download(.qwen35_2b)
+        if case .downloading = AutoTypeSetup.shared.state(of: .qwen35_2b) { Issue.record("started a download") }
     }
 
     @Test("keeps the sentence being written, up to the caret")
     @MainActor
     func sentenceContext() {
-        #expect(CotypistService.sentence(endingAt: "Hi team.\nThanks for the notes. Let me know if you have any quest")
+        #expect(AutoTypeService.sentence(endingAt: "Hi team.\nThanks for the notes. Let me know if you have any quest")
                 == "Let me know if you have any quest")
         // A sentence only just started reaches back one more.
-        #expect(CotypistService.sentence(endingAt: "The numbers look right. I will ") == "The numbers look right. I will ")
-        #expect(CotypistService.sentence(endingAt: "word " + String(repeating: "more words ", count: 20), maxCharacters: 30)
+        #expect(AutoTypeService.sentence(endingAt: "The numbers look right. I will ") == "The numbers look right. I will ")
+        #expect(AutoTypeService.sentence(endingAt: "word " + String(repeating: "more words ", count: 20), maxCharacters: 30)
                 == "…words more words more words ")
-        #expect(CotypistService.sentence(endingAt: "") == "")
+        #expect(AutoTypeService.sentence(endingAt: "") == "")
     }
 
     @Test("reads the helper's outcome message")
@@ -252,12 +252,12 @@ struct CotypistHistoryTests {
         let message: [String: Any] = ["type": "outcome", "app": "com.example.none", "trigger": "mid-word", "text": "dle of a word.",
                                       "accepted": "dle", "outcome": "partial", "first_ms": 90, "full_ms": 140,
                                       "first_word_logprob": -0.4, "source": "field"]
-        let event = try #require(CotypistService.event(from: message))
+        let event = try #require(AutoTypeService.event(from: message))
         #expect(event.outcome == .partial)
         #expect(event.acceptedText == "dle")
         #expect(event.trigger == "mid-word")
         #expect(event.firstMs == 90)
         #expect(event.appName == "")
-        #expect(CotypistService.event(from: ["text": "x", "outcome": "bogus"]) == nil)
+        #expect(AutoTypeService.event(from: ["text": "x", "outcome": "bogus"]) == nil)
     }
 }
