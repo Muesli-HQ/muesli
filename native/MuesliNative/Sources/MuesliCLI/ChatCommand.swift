@@ -106,6 +106,8 @@ private struct ChatConnection {
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
               SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: withUnsafeBytes(of: &token) { Data($0) }] as CFDictionary, [], &peer) == errSecSuccess,
               let peer, SecCodeCheckValidity(peer, [], hostRequirement) == errSecSuccess else { throw CLIError.invalidInput("Chat host signature does not match this app.") }
+        var sendTimeout = timeval(tv_sec: 30, tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw POSIXError(.EIO) }
         let data = try JSONEncoder().encode(request) + Data([10])
         try data.withUnsafeBytes { bytes in
             var offset = 0
@@ -116,14 +118,11 @@ private struct ChatConnection {
                 offset += count
             }
         }
-        var response = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        while response.last != 10 {
-            let count = read(fd, &buffer, buffer.count)
-            if count < 0 && errno == EINTR { continue }
-            guard count > 0, response.count + count <= 2_000_000 else { throw CLIError.invalidInput("Chat service disconnected or returned an oversized response.") }
-            response.append(contentsOf: buffer.prefix(count))
-        }
+        let response: Data
+        do { response = try ChatServiceReplyReader.read(from: fd) }
+        catch let error as POSIXError where error.code == .ETIMEDOUT {
+            throw CLIError.invalidInput("The muesli app didn’t reply within 30 seconds. Check the turn in the app before retrying.")
+        } catch { throw CLIError.invalidInput("Chat service disconnected or returned an oversized response.") }
         struct Reply: Decodable { let status: ChatTurnStatus?; let error: String? }
         let reply = try JSONDecoder().decode(Reply.self, from: response)
         guard let status = reply.status else { throw CLIError.invalidInput(reply.error ?? "Invalid chat reply.") }

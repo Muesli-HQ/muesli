@@ -37,9 +37,8 @@ public struct MCPServerDefinition: Codable, Equatable, Sendable {
 
     public static func parse(_ data: Data) throws -> Self {
         guard data.count <= 256_000, let server = try? JSONDecoder().decode(Self.self, from: data),
-              !server.name.isEmpty, server.name.utf8.count <= 100,
-              server.name.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45,95].contains($0) })
-        else { throw MCPConnectionError("Import the JSON from codex mcp get NAME --json.") }
+              validName(server.name)
+        else { throw MCPConnectionError("Use a server definition with a valid connection name and transport.") }
         let t = server.transport
         switch t.type {
         case "stdio":
@@ -53,6 +52,12 @@ public struct MCPServerDefinition: Codable, Equatable, Sendable {
         default: throw MCPConnectionError("Supported MCP transports are stdio and streamable_http.")
         }
         return server
+    }
+
+    fileprivate static func validName(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 100 && name.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45,95].contains($0)
+        }
     }
 
     private static func validEndpoint(_ raw: String) -> Bool {
@@ -116,22 +121,52 @@ public struct MCPConnectionStore: Sendable {
     }
 
     public func list() throws -> [MCPConnection] {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }.compactMap { file in
-                do { return try JSONDecoder().decode(MCPConnection.self, from: Data(contentsOf: file)) }
-                catch CocoaError.fileReadNoSuchFile { return nil }
-            }.sorted { $0.id < $1.id }
+        try inventory().connections
     }
 
-    public func connection(_ name: String) throws -> MCPConnection {
-        guard let item = try list().first(where: { $0.id == name }) else { throw MCPConnectionError("Unknown MCP connection.") }
+    public func inventory() throws -> (connections: [MCPConnection], unreadable: [String]) {
+        var connections = [MCPConnection](), unreadable = [String]()
+        let files: [URL]
+        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+        catch CocoaError.fileReadNoSuchFile { return ([], []) }
+        for url in files where url.pathExtension == "json" {
+            let name = url.deletingPathExtension().lastPathComponent
+            guard MCPServerDefinition.validName(name) else { continue }
+            do { connections.append(try read(name)) }
+            catch CocoaError.fileReadNoSuchFile { continue }
+            catch { unreadable.append(name) }
+        }
+        return (connections.sorted { $0.id < $1.id }, unreadable.sorted())
+    }
+
+    private func read(_ name: String) throws -> MCPConnection {
+        let item = try JSONDecoder().decode(MCPConnection.self, from: Data(contentsOf: file(name)))
+        guard item.id == name else { throw MCPConnectionError("The saved connection name does not match its file.") }
         return item
     }
 
-    public func add(_ definition: MCPServerDefinition) throws {
+    public func connection(_ name: String) throws -> MCPConnection {
+        guard MCPServerDefinition.validName(name) else { throw MCPConnectionError("Unknown MCP connection.") }
+        do { return try read(name) }
+        catch CocoaError.fileReadNoSuchFile { throw MCPConnectionError("Unknown MCP connection.") }
+        catch { throw MCPConnectionError("Couldn’t read this connection. Remove it and import it again.") }
+    }
+
+    public func removeUnreadable(_ name: String) throws {
         try locked {
-            guard !(try list()).contains(where: { $0.id.caseInsensitiveCompare(definition.name) == .orderedSame }) else {
+            guard MCPServerDefinition.validName(name), try inventory().unreadable.contains(name) else {
+                throw MCPConnectionError("The connection changed. Refresh and try again.")
+            }
+            // Manifests are individual files. Never recursively remove a directory at this path.
+            guard unlink(file(name).path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+    }
+
+    public func add(_ definition: MCPServerDefinition) throws {
+        guard MCPServerDefinition.validName(definition.name) else { throw MCPConnectionError("Invalid MCP connection name.") }
+        try locked {
+            let saved = try inventory()
+            guard !(saved.connections.map(\.id) + saved.unreadable).contains(where: { $0.caseInsensitiveCompare(definition.name) == .orderedSame }) else {
                 throw MCPConnectionError("This connection already exists. Remove it before importing a replacement.")
             }
             try write(.init(server: definition, revision: UUID(), tools: []))

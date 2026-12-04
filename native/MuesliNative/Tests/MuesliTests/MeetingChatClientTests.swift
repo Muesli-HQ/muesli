@@ -594,6 +594,21 @@ struct MeetingChatClientTests {
             try MeetingChatClient.validateResponse(#"{"status":"answered","markdown":"Friday"}"#, evidence: evidence())
         }
     }
+    @Test func externalResultsPreserveMeetingCitationRequirements() throws {
+        let sources = evidence()
+        func answer(_ status: String, _ markdown: String, external: Bool = true) throws -> MeetingChatAnswer {
+            let raw = try JSONEncoder().encode(["status": status, "markdown": markdown])
+            return try MeetingChatClient.validateResponse(String(decoding: raw, as: UTF8.self), evidence: sources,
+                hasExternalEvidence: external)
+        }
+        #expect(throws: MeetingChatError.self) { try answer("external", "Lookup result", external: false) }
+        #expect(throws: MeetingChatError.self) { try answer("conversation", "We ship Friday.") }
+        #expect(throws: MeetingChatError.self) { try answer("external", "We ship Friday. [[S1]]") }
+        #expect(throws: MeetingChatError.self) { try answer("answered", "We ship Friday.") }
+        #expect(try answer("external", "The directory lists Example Inc.").citations.isEmpty)
+        #expect(try answer("answered", "We ship Friday [[S1]]. The directory lists Example Inc.").citations.count == 1)
+    }
+
     @Test func acceptsExplicitInsufficientEvidence() throws {
         let answer = try MeetingChatClient.validateResponse(#"{"status":"insufficient_evidence","markdown":"The saved meetings do not say."}"#, evidence: evidence())
         #expect(answer.insufficientEvidence)

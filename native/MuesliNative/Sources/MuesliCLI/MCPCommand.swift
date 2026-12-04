@@ -22,7 +22,11 @@ struct MCPCommand: AsyncParsableCommand {
         @OptionGroup fileprivate var directory: MCPDirectory
         func run() throws {
             struct Summary: Encodable { let name, transport, destination: String; let enabledTools: [String] }
-            let items = try directory.store.list().map {
+            let saved = try directory.store.inventory()
+            for name in saved.unreadable {
+                FileHandle.standardError.write(Data("Couldn’t read MCP connection '\(name)'. Remove and import it again.\n".utf8))
+            }
+            let items = saved.connections.map {
                 Summary(name: $0.id, transport: $0.server.transport.type, destination: $0.server.destination, enabledTools: $0.tools.map(\.name))
             }
             try MCPCommand.printJSON(items)
@@ -84,7 +88,11 @@ struct MCPCommand: AsyncParsableCommand {
         @Argument var name: String
         func run() throws {
             let store = directory.store
-            try store.remove(store.connection(name))
+            if try store.inventory().unreadable.contains(name) {
+                try store.removeUnreadable(name)
+            } else {
+                try store.remove(store.connection(name))
+            }
             try MCPCommand.printJSON(["removed": name])
         }
     }

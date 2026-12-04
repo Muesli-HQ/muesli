@@ -9,7 +9,7 @@ struct MeetingChatAnswerStream {
     private var emittedText = ""
     private var oversized = false
     private static let header = try! NSRegularExpression(pattern:
-        #"^\s*\{\s*(?:"status"\s*:\s*"(?:answered|conversation|insufficient_evidence)"\s*,\s*)?"markdown"\s*:\s*""#)
+        #"^\s*\{\s*(?:"status"\s*:\s*"(?:answered|conversation|external|insufficient_evidence)"\s*,\s*)?"markdown"\s*:\s*""#)
 
     mutating func append(_ delta: String, to receiver: Receiver?) async {
         guard let receiver, !oversized else { return }

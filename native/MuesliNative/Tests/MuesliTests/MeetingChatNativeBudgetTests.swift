@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MuesliCore
@@ -11,6 +12,66 @@ struct MeetingChatNativeBudgetTests {
         for other in ["https://another.example/mcp", "https://fixture.example:444/mcp", "http://fixture.example/mcp", "https://user@fixture.example/mcp"] {
             #expect(!MCPOriginBoundHTTP.permitsRedirect(from: origin, to: URL(string: other)))
         }
+    }
+
+    @Test func damagedConnectionIsIsolatedAndRecoverable() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MCPConnectionStore(supportDirectory: directory)
+        let healthy = try MCPImportDiscovery.remote(name: "healthy", url: "https://example.com/mcp")
+        let damaged = try MCPImportDiscovery.remote(name: "damaged", url: "https://example.com/mcp")
+        try store.add(healthy)
+        try store.add(damaged)
+        let file = directory.appendingPathComponent("MCP/damaged.json")
+        let saved = try Data(contentsOf: file)
+        try Data("incomplete".utf8).write(to: file)
+        #expect(try store.list().map(\.id) == ["healthy"])
+        #expect(try store.inventory().unreadable == ["damaged"])
+        #expect(throws: MCPConnectionError.self) { try store.add(damaged) }
+        try store.setTools([], for: store.connection("healthy"))
+        try saved.write(to: file)
+        #expect(throws: MCPConnectionError.self) { try store.removeUnreadable("damaged") }
+        try Data("incomplete".utf8).write(to: file)
+        try store.removeUnreadable("damaged")
+        try store.add(damaged)
+        #expect(try store.list().map(\.id) == ["damaged", "healthy"])
+    }
+
+    @Test func failedMCPStartupReapsChildAndClosesAttempt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("fixture.swift"), log = dir.appendingPathComponent("pid")
+        let fixture = """
+            import Foundation
+            let log = FileHandle(forWritingAtPath: CommandLine.arguments[1])!
+            log.seekToEndOfFile()
+            log.write(Data((String(ProcessInfo.processInfo.processIdentifier) + "\\n").utf8))
+            """ + "\n" + Self.mcpFixture.replacingOccurrences(of: #""capabilities": ["tools": [:]]"#, with: #""capabilities": [:]"#)
+        try Data().write(to: log)
+        try fixture.write(to: script, atomically: true, encoding: .utf8)
+        let json: [String: Any] = ["name": "startup", "transport": ["type": "stdio", "command": "/usr/bin/swift", "args": [script.path, log.path]]]
+        let session = MCPToolSession(try MCPServerDefinition.parse(JSONSerialization.data(withJSONObject: json)))
+        for message in ["This MCP server does not offer tools.", "The MCP connection has closed."] {
+            do { _ = try await session.call("unused", arguments: "{}", authorized: {}); Issue.record("Unexpected tool success") }
+            catch { #expect(error.localizedDescription == message) }
+        }
+        let logText = try String(contentsOf: log, encoding: .utf8)
+        let pid = try #require(Int32(logText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        for _ in 0..<100 where kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
+        await session.close()
+    }
+
+    @Test func chatReplyTimeoutIncludesPartialFrames() throws {
+        var pair = [Int32](repeating: -1, count: 2)
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { close(pair[0]); close(pair[1]) }
+        let writer = FileHandle(fileDescriptor: pair[1], closeOnDealloc: false)
+        try writer.write(contentsOf: Data("partial".utf8))
+        #expect(throws: POSIXError(.ETIMEDOUT)) { try ChatServiceReplyReader.read(from: pair[0], timeout: 0.05) }
+        try writer.write(contentsOf: Data("done\n".utf8))
+        #expect(try ChatServiceReplyReader.read(from: pair[0], timeout: 1) == Data("done\n".utf8))
     }
 
     @Test @MainActor func mcpImportGrantReplayAndRevocation() async throws {
@@ -376,7 +437,7 @@ private actor CompatCheckpointProbe: MeetingTextGenerating {
 private actor MCPReplayProbe: MeetingTextGenerating {
     nonisolated func supportsNativeTools(config: AppConfig) -> Bool { config.meetingSummaryBackend == "chatgpt" }
     private(set) var sawResult = false
-    private let final = #"{"status":"conversation","markdown":"The fixture returned LANTERN-4826."}"#
+    private let final = #"{"status":"external","markdown":"The fixture returned LANTERN-4826."}"#
 
     func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
         sawResult = request.user.contains("LANTERN-4826")
@@ -386,6 +447,8 @@ private actor MCPReplayProbe: MeetingTextGenerating {
 
     func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
         sawResult = String(decoding: request.inputItems, as: UTF8.self).contains("LANTERN-4826")
+        #expect(request.allowedAnswerStatuses.contains("external") == sawResult)
+        #expect(!request.allowedAnswerStatuses.contains("conversation"))
         if sawResult {
             await streamAnswer(request.base)
             return .init(outputItems: Data("[]".utf8), calls: [], text: final)
@@ -474,13 +537,16 @@ extension MeetingChatNativeBudgetTests {
         let list = """
             local-search: command with spaces - ✓ Connected
             plugin:example:lookup: /bin/example - ✓ Connected
+            locked: https://example.com (HTTP) - ⚠ Needs authentication
             waiting: http://127.0.0.1:1025 (HTTP) - ⏸ Pending approval
             """
         let args = ["argument with spaces", "--flag"]
         let command: [String: Any] = ["command": "/bin/echo", "args": args]
-        let rows = MCPImportDiscovery.claudeCandidates(list: list, servers: ["local-search": command, "waiting": command],
+        let rows = MCPImportDiscovery.claudeCandidates(list: list, servers: ["local-search": command, "waiting": command, "locked": command],
             directory: URL(fileURLWithPath: "/tmp/test"))
-        #expect(rows.count == 3)
+        #expect(rows.count == 4)
+        let locked = try #require(rows.first { $0.name == "locked" })
+        #expect(locked.unavailable?.contains("sign-in") == true && locked.definition == nil)
         #expect(rows.first { $0.name == "local-search" }?.definition?.transport.args == args)
         #expect(rows.first { $0.name == "waiting" }?.unavailable != nil)
         #expect(rows.first { $0.name == "plugin:example:lookup" }?.unavailable != nil)

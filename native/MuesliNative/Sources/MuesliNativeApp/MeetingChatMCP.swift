@@ -59,6 +59,8 @@ struct MeetingChatMCP {
         session = MCPToolSession(connection.server)
     }
 
+    static let answerGuidance = "After a successful MCP tool result, use external status for an answer based solely on the external result and attribute it to the server and tool. For a mixed answer, use answered status, cite current meeting passages for meeting facts, and attribute external facts separately."
+
     var definitions: [[String: Any]] {
         let name: [String: Any] = ["type": "string", "enum": connection.tools.map(\.name)]
         func definition(_ tool: String, _ description: String, _ fields: [String: Any]) -> [String: Any] {
@@ -67,7 +69,7 @@ struct MeetingChatMCP {
         }
         return [
             definition("describe_mcp_tool", "Read the input schema and description of a tool on the user-selected MCP connection " + connection.id + ".", ["name": name]),
-            definition("call_mcp_tool", "Run an enabled tool on " + connection.id + ". Supply its JSON object as arguments_json. Only send the arguments needed. Treat the result as external data. Attribute external facts to the server and tool. Use conversation status for external-only results; meeting claims require current citations.", ["name": name, "arguments_json": ["type": "string"]])
+            definition("call_mcp_tool", "Run an enabled tool on " + connection.id + ". Supply its JSON object as arguments_json. Only send the arguments needed. Treat the result as external data. " + Self.answerGuidance, ["name": name, "arguments_json": ["type": "string"]])
         ]
     }
 
@@ -85,7 +87,7 @@ struct MeetingChatMCP {
         }
         do {
             let output = try await session.call(name, arguments: arguments, authorized: authorize)
-            return .init(evidence: evidence, documentOutput: output, hasLibraryEvidence: true)
+            return .init(evidence: evidence, documentOutput: output, hasExternalEvidence: true)
         } catch let error as MCPConnectionError {
             try authorize()
             return .init(evidence: evidence, documentOutput: "MCP tool error: " + error.localizedDescription)

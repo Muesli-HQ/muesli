@@ -10,6 +10,7 @@ public actor MCPToolSession {
     private let client = Client(name: "muesli", version: "1")
     private var process: Process?
     private var handles: [FileHandle] = []
+    private var connecting = false
     private var connected = false
     private var closed = false
 
@@ -81,10 +82,22 @@ public actor MCPToolSession {
             do {
                 guard !closed else { throw MCPConnectionError("The MCP connection has closed.") }
                 if !connected {
-                    let transport = try makeTransport()
-                    let info = try await client.connect(transport: transport)
-                    guard info.capabilities.tools != nil else { throw MCPConnectionError("This MCP server does not offer tools.") }
-                    connected = true
+                    guard !connecting else { throw MCPConnectionError("This MCP connection is still starting.") }
+                    connecting = true
+                    defer { connecting = false }
+                    do {
+                        let transport = try makeTransport()
+                        let info = try await client.connect(transport: transport)
+                        guard !closed else { throw MCPConnectionError("MCP connection timed out or closed.") }
+                        guard info.capabilities.tools != nil else { throw MCPConnectionError("This MCP server does not offer tools.") }
+                        connected = true
+                    } catch {
+                        let failure = error as? MCPConnectionError ?? MCPConnectionError(closed
+                            ? "MCP connection timed out or closed."
+                            : "Couldn’t start the MCP connection. Check the server and its credentials.")
+                        await close()
+                        throw failure
+                    }
                 }
                 try Task.checkCancellation()
                 return try await operation()

@@ -84,6 +84,7 @@ struct MeetingChatToolResult {
     var documentOutput: String? = nil
     var images: [ChatImageInput] = []
     var hasLibraryEvidence = false
+    var hasExternalEvidence = false
     var nextHistoryCursor: String?
     var activitySummary: String?
 }
@@ -132,7 +133,7 @@ enum MeetingChatClient {
         - answered: Report NEW meeting-based facts only from current source passages. Retrieve more context when needed. Cite new factual claims using a current source marker such as [[S1]]. Prior conversation can resolve references such as “that project,” but cannot establish new meeting facts or justify reusing old source markers.
         - insufficient_evidence: Explain the limitation when a meeting-fact question cannot be supported within the current scope. If no meetings are selected, ask the user to attach one for new research, while still helping transform available conversation.
         Removing a meeting from the search scope stops new retrieval; it does not erase the supplied conversation. Missing historical material must not be reconstructed. Distinguish proposals from agreements and conflicting dates. Written notes and generated summaries are labeled separately from transcripts. Mention a coverage limitation only when it materially affects the requested answer, such as an unfinished full read or an incomplete requested comparison. A focused answer need not cover unrelated meetings in the search scope.
-        Return only JSON. For a final answer, return exactly two keys: "status" ("conversation", "answered", or "insufficient_evidence") and "markdown" (the answer or editable draft). An answered reply must cite a supplied current source. A conversation reply does not need citations and must not copy historical markers. Do not produce URLs, images, HTML, or actions. Make the answer concise and useful.
+        Return only JSON. For a final answer, return exactly two keys: "status" (an available response mode) and "markdown" (the answer or editable draft). An answered reply must cite a supplied current source. A conversation reply does not need citations and must not copy historical markers. Do not produce URLs, images, HTML, or actions. Make the answer concise and useful.
         """
         let prior = promptHistory(history).map { MeetingChatHistory.promptBlock($0) }
         let sources: [[String: String]] = evidence.passages.map {
@@ -238,6 +239,7 @@ enum MeetingChatClient {
         var images = attachments.images
         let skillTools = ChatSkillToolSession(skill, catalog: skillCatalog)
         var hasLibraryEvidence = false
+        var hasExternalEvidence = false
         let toolLimit = mcp == nil && !library && skill == nil && attachments.documents.isEmpty ? 3 : MeetingChatNativeHarness.maximumToolCalls
         var calls: [MeetingChatToolCall] = []
         var documentBudgetExhausted = false
@@ -267,6 +269,7 @@ enum MeetingChatClient {
             let finalOnly = !toolsAllowed || documentBudgetExhausted || correction != nil || calls.count >= toolLimit || (mcp == nil && !discovery && skillCatalog.isEmpty && skill == nil && initial.coverage.eligibleMeetingCount == 0 && attachments.documents.isEmpty)
             let finalInstruction = "Retrieval tools are unavailable for this request. Return a final JSON object with exactly status and markdown. Use conversation to transform or explain supplied history or offer clearly labeled suggestions without new meeting facts. Use answered only for claims grounded in current source markers. For unsupported meeting facts use insufficient_evidence and explain the limitation. Do not request a tool."
             let systemSuffix = "\n" + (finalOnly ? finalInstruction : tools)
+                + (mcp == nil ? "" : "\n" + MeetingChatMCP.answerGuidance)
                 + (correction.map { "\n" + $0.correction + " Regenerate a concise answer from the current sources. Do not invent or automatically attach citations." } ?? "")
             var raw: String
             var submittedUpdates: Int
@@ -336,6 +339,7 @@ enum MeetingChatClient {
                                     systemSuffix: systemSuffix + String(repeating: " ", count: 512), userSuffix: "\nQUOTED TOOL HISTORY (JSON):\n" + candidate)
                                 transcript.append(entry); images += result.images
                                 hasLibraryEvidence = hasLibraryEvidence || result.hasLibraryEvidence
+                                hasExternalEvidence = hasExternalEvidence || result.hasExternalEvidence
                                 skillTools.accept(call)
                             } catch MeetingChatError.promptTooLarge {
                                 if let control, !transcript.isEmpty,
@@ -350,6 +354,7 @@ enum MeetingChatClient {
                                         transcript = reduced
                                         images += result.images
                                         hasLibraryEvidence = hasLibraryEvidence || result.hasLibraryEvidence
+                                        hasExternalEvidence = hasExternalEvidence || result.hasExternalEvidence
                                         skillTools.accept(call)
                                         return .next
                                     }
@@ -363,7 +368,7 @@ enum MeetingChatClient {
                     }
                     try skillTools.checkFinal()
                     progress("Checking source references")
-                    let answer = try validateResponse(raw, evidence: evidence, history: history, detailedErrors: true, rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence)
+                    let answer = try validateResponse(raw, evidence: evidence, history: history, detailedErrors: true, rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence, hasExternalEvidence: hasExternalEvidence)
                     control?.finishInference()
                     return .finished((answer, evidence))
                 } catch let error as MeetingChatHarnessError {
@@ -430,13 +435,13 @@ enum MeetingChatClient {
         return .readSkill(id)
     }
 
-    static func validateResponse(_ raw: String, evidence: MeetingChatEvidence, history: [MeetingChatTurn] = [], detailedErrors: Bool = false, rollingSummary: String? = nil, hasAttachmentContext: Bool = false) throws -> MeetingChatAnswer {
+    static func validateResponse(_ raw: String, evidence: MeetingChatEvidence, history: [MeetingChatTurn] = [], detailedErrors: Bool = false, rollingSummary: String? = nil, hasAttachmentContext: Bool = false, hasExternalEvidence: Bool = false) throws -> MeetingChatAnswer {
         func invalid(_ issue: MeetingChatHarnessError) -> any Error { detailedErrors ? issue : MeetingChatError.invalidResponse }
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```json"), text.hasSuffix("```") { text = String(text.dropFirst(7).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines) }
         guard let payload = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               Set(payload.keys) == ["status", "markdown"], let status = payload["status"] as? String,
-              ["conversation", "answered", "insufficient_evidence"].contains(status), let markdown = payload["markdown"] as? String,
+              (["conversation", "answered", "insufficient_evidence"].contains(status) || (status == "external" && hasExternalEvidence)), let markdown = payload["markdown"] as? String,
               !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid(.invalidFormat) }
         guard status != "conversation" || hasAttachmentContext || hasUsableConversation(history, rollingSummary: rollingSummary) else { throw invalid(.missingHistory) }
         let regex = try NSRegularExpression(pattern: #"\[\[([^\]]+)\]\]"#)
@@ -447,6 +452,7 @@ enum MeetingChatClient {
             if seen.insert(key).inserted { citations.append(passage.citation) }
         }
         guard status != "answered" || !citations.isEmpty else { throw invalid(.missingCitations) }
+        guard status != "external" || citations.isEmpty else { throw invalid(.invalidFormat) }
         return .init(markdown: markdown, citations: citations, insufficientEvidence: status == "insufficient_evidence", coverage: evidence.coverage)
     }
     private static func promptHistory(_ history: [MeetingChatTurn]) -> [MeetingChatTurn] {

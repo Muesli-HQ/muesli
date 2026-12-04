@@ -26,9 +26,9 @@ enum MCPConnectionIcon {
 }
 
 private extension MCPConnectionStore {
-    @concurrent func loadConnections() async throws -> [MCPConnection] {
+    @concurrent func loadConnections() async throws -> (connections: [MCPConnection], unreadable: [String]) {
         try Task.checkCancellation()
-        return try list()
+        return try inventory()
     }
 }
 
@@ -38,6 +38,7 @@ struct MCPConnectionsSettings: View {
     @State private var refreshID = UUID()
     @State private var source: MCPImportSource?
     @State private var items: [MCPConnection] = []
+    @State private var unreadable: [String] = []
     @State private var inspected: (id: String, revision: UUID, tools: [MCPToolInfo])?
     @State private var importing = false
     @State private var error: String?
@@ -88,6 +89,18 @@ struct MCPConnectionsSettings: View {
                     }
                 }
             }
+            ForEach(unreadable, id: \.self) { name in
+                Divider()
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(name).font(MuesliTheme.headline())
+                        Text("Couldn’t read this connection. Remove it to import it again.")
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                    }
+                    Spacer()
+                    Button("Remove") { mutate { try store.removeUnreadable(name) } }
+                }
+            }
             if busy { ProgressView().controlSize(.small) }
             if let error { Text(error).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary) }
         }
@@ -97,7 +110,8 @@ struct MCPConnectionsSettings: View {
             do {
                 let connections = try await store.loadConnections()
                 try Task.checkCancellation()
-                items = connections
+                items = connections.connections
+                unreadable = connections.unreadable
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
@@ -105,7 +119,7 @@ struct MCPConnectionsSettings: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .sheet(item: $source) { source in
             MCPImportSheet(source: source, store: store, discovery: .init(claudePath: claudePath),
-                existing: Set(items.map { $0.id.lowercased() })) {
+                existing: Set((items.map(\.id) + unreadable).map { $0.lowercased() })) {
                 self.source = nil
                 refresh()
             }
@@ -181,7 +195,7 @@ struct MeetingChatMCPPicker: View {
                 do {
                     let connections = try await store.loadConnections()
                     try Task.checkCancellation()
-                    items = connections.filter { !$0.tools.isEmpty }
+                    items = connections.connections.filter { !$0.tools.isEmpty }
                     if items.isEmpty && selected == nil && !Task.isCancelled { manage() }
                 }
                 catch { if !Task.isCancelled { self.error = error.localizedDescription } }
@@ -189,7 +203,7 @@ struct MeetingChatMCPPicker: View {
     }
 }
 
-private struct MCPImportSheet: View {
+struct MCPImportSheet: View {
     let source: MCPImportSource
     let store: MCPConnectionStore
     let discovery: MCPImportDiscovery
@@ -244,9 +258,12 @@ private struct MCPImportSheet: View {
                                             .foregroundStyle(MuesliTheme.textSecondary)
                                     }
                                     Spacer()
-                                    if existing.contains(row.name.lowercased()) { Text("Already added") }
+                                    if selected?.id == row.id {
+                                        ProgressView("Importing…").controlSize(.small)
+                                            .accessibilityLabel("Importing " + row.name)
+                                    } else if existing.contains(row.name.lowercased()) { Text("Already added") }
                                     else if row.unavailable == nil {
-                                        Button("Import") { selected = row }
+                                        Button("Import") { error = nil; selected = row }
                                             .accessibilityLabel("Import " + row.name)
                                     }
                                 }

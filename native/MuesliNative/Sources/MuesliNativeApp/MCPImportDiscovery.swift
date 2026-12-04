@@ -60,13 +60,15 @@ struct MCPImportDiscovery {
     static func claudeCandidates(list: String, servers: [String: Any], directory: URL) -> [MCPImportCandidate] {
         var candidates: [String: MCPImportCandidate] = [:]
         for line in list.components(separatedBy: .newlines) {
-            guard let statusSeparator = line.range(of: " - "),
+            guard let statusSeparator = line.range(of: " - ", options: .backwards),
                   let separator = line[..<statusSeparator.lowerBound].range(of: ": ") else { continue }
             let name = String(line[..<separator.lowerBound])
             let status = line[statusSeparator.upperBound...].lowercased()
             var candidate = MCPImportCandidate(name: name, detail: "")
             if status.contains("pending approval") || status.contains("disabled") {
                 candidate.unavailable = "Approve or enable this server in Claude Code first."
+            } else if status.contains("needs authentication") || status.contains("authentication required") {
+                candidate.unavailable = "Requires a separate sign-in. Claude Code credentials cannot be imported."
             } else if let fields = servers[name] as? [String: Any] {
                 do {
                     let definition = try Self.claudeDefinition(name: name, fields: fields, directory: directory)

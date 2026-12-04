@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import Testing
 @testable import MuesliCore
 @testable import MuesliNativeApp
@@ -55,6 +56,48 @@ struct MeetingChatPresentationTests {
         }
         #expect(MeetingChatMentionQuery.find(in: "@revamp", selection: NSRange(location: 0, length: 7)) == nil)
         #expect(MeetingChatMentionQuery.find(in: "@", selection: NSRange(location: 1, length: 0))?.query == "")
+    }
+
+    @Test func importSheetShowsProgressUntilSelectedConnectionIsSaved() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("codex")
+        let record = #"{"name":"fixture","transport":{"type":"stdio","command":"/usr/bin/true"}}"#
+        let script = """
+            #!/bin/sh
+            if [ "$2" = list ]; then echo '[\(record)]'; exit 0; fi
+            while [ ! -f release ]; do /bin/sleep 0.05; done
+            echo '\(record)'
+            """
+        try script.write(to: cli, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let store = MCPConnectionStore(supportDirectory: dir)
+        let discovery = MCPImportDiscovery(environment: ["PATH": dir.path], home: dir)
+        _ = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(attribute)
+        NSApp.accessibilitySetValue(true, forAttribute: attribute)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+        let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        var completed = false
+        let host = NSHostingView(rootView: MCPImportSheet(source: .codex, store: store, discovery: discovery, existing: []) { completed = true })
+        panel.contentView = host
+        defer { panel.contentView = nil; panel.close() }
+        func element(_ label: String) -> FeedbackCapturePillTests.PillAccessibility? {
+            FeedbackCapturePillTests().accessibilityElements(host).first { $0.accessibilityLabel() == label }
+        }
+        for _ in 0..<200 where element("Import fixture") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let button = try #require(element("Import fixture"))
+        #expect(button.accessibilityPerformPress())
+        for _ in 0..<200 where element("Importing fixture") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(element("Importing fixture") != nil && !completed)
+        try Data().write(to: dir.appendingPathComponent("release"))
+        for _ in 0..<200 where !completed { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(completed)
+        #expect(try store.connection("fixture").tools.isEmpty)
     }
 
     @Test func mcpMenuIconHasAnIntrinsicMenuSizeAndSupportsSystemTint() {

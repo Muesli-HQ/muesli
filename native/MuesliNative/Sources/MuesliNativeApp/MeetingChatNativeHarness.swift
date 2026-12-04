@@ -75,6 +75,8 @@ enum MeetingChatNativeHarness {
         let vision = [.chatGPT, .openAI, .openRouter, .anthropic].contains(MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend))
         let skillTools = ChatSkillToolSession(skill, catalog: skillCatalog)
         var hasLibraryEvidence = false
+        var hasExternalEvidence = false
+        if mcp != nil { instructions += "\n" + MeetingChatMCP.answerGuidance }
         instructions += skillTools.guidance
         if library { instructions += "\n" + ChatLibraryCall.guidance }
         let meetings = (library || discovery || initial.coverage.eligibleMeetingCount > 0)
@@ -84,6 +86,7 @@ enum MeetingChatNativeHarness {
             allowedAnswerStatuses: {
                 ["insufficient_evidence"]
                     + ((hasLibraryEvidence || !attachments.isEmpty || MeetingChatClient.hasUsableConversation(history, rollingSummary: rollingSummary)) ? ["conversation"] : [])
+                    + (hasExternalEvidence ? ["external"] : [])
                     + (evidence.passages.isEmpty ? [] : ["answered"])
             }, parse: { name, arguments in
                 let tool = try call(name: name, arguments: arguments)
@@ -114,6 +117,7 @@ enum MeetingChatNativeHarness {
                 pending = nil
                 if accepted {
                     hasLibraryEvidence = hasLibraryEvidence || result.hasLibraryEvidence
+                    hasExternalEvidence = hasExternalEvidence || result.hasExternalEvidence
                     skillTools.accept(tool)
                     evidence = result.evidence
                     if case .readMeeting(let id, let page) = tool {
@@ -127,7 +131,7 @@ enum MeetingChatNativeHarness {
             }, exhausted: { evidence.coverage.isPartialRecap = true }, validate: { raw in
                 try skillTools.checkFinal()
                 return (try MeetingChatClient.validateResponse(raw, evidence: evidence, history: history, detailedErrors: true,
-                    rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence), evidence)
+                    rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence, hasExternalEvidence: hasExternalEvidence), evidence)
             }, validateContext: validateContext)
         return try await MuesliTaskRunner.runNative(task, config: config, sessionID: sessionID,
             generator: generator, budget: budget, activity: activity, progress: progress, control: control, reasoningSummary: reasoningSummary)
