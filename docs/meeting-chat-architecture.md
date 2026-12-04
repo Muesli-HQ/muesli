@@ -455,6 +455,10 @@ codex mcp get NAME --json | "$cli" mcp import -
 "$cli" mcp remove NAME
 ```
 
+Settings changes to MCP grants use the manual settings executor. The app writes manifests off the main actor, checks the inspected revision under the CLI’s shared lock, and reads the saved grant back from disk. Voice commands cannot change these permissions.
+
+The client limits each HTTP response (including streamed SSE bytes) and each newline-delimited stdio frame before SDK decoding. Inspection allows 36 MiB per catalog page. Chat allows 256 KiB per wire response and 24,000 bytes of decoded tool text. Exceeding the wire budget closes the connection.
+
 The Swift MCP client supports stdio and Streamable HTTP with text tool results. A stdio server uses its own installed executable, arguments, working directory, and configured environment. HTTP redirects must stay on the configured scheme, host and effective port. HTTP servers can use static headers, environment-backed headers, or a bearer-token environment variable. Referenced variables need to be available to the process making the connection (the app for chat). Codex-managed OAuth sessions and host-specific plugin UI or hooks are outside the export. Imported literal credentials are held in the lane’s user-private MCP configuration files. CLI list output omits them.
 
 The native and compatibility model adapters share tool grants and execution. Imported connections start with zero grants, and the importer honors the export’s tool allowlist and denylist. Settings lists unreadable manifests separately so they can be removed and imported again. The CLI reports their names on stderr and supports the same recovery with `mcp remove`. A failed handshake closes the session and its local server process. The client opens lazily, checks the grant revision on use, and closes at turn completion or cancellation. A later message or retry requires a fresh selection to use an external connection. Select the server in the same thread before clicking **Try again**.

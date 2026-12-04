@@ -2367,7 +2367,7 @@ struct SettingsView: View {
                     .disabled(!appState.config.enableFeedbackCapture)
             }
             settingsSection("MCP connections", icon: MCPConnectionIcon.image) {
-                MCPConnectionsSettings(store: controller.mcpConnectionStore, claudePath: appState.config.claudeCodeExecutablePath)
+                MCPConnectionsSettings(controller: controller, claudePath: appState.config.claudeCodeExecutablePath)
             }.id("settings.mcpConnections")
             TimeTurnerSettingsView(controller: controller, appState: appState)
             computerUseSettingsPane

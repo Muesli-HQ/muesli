@@ -14,6 +14,114 @@ struct MeetingChatNativeBudgetTests {
         }
     }
 
+    @Test(arguments: ["application/json", "text/event-stream"])
+    func httpBudgetRejectsDeclaredAndStreamedOverflow(contentType: String) throws {
+        let url = URL(string: "https://fixture.invalid")!
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        for length in [nil, "8", "9"] as [String?] {
+            let exceeded = DispatchSemaphore(value: 0)
+            let request = MCPHTTPResponsePolicy(limit: 8) { exceeded.signal() }.attach(to: URLRequest(url: url))
+            let client = MCPHTTPTestClient()
+            let loader = MCPOriginBoundHTTP(request: request, cachedResponse: nil, client: client)
+            let task = session.dataTask(with: request)
+            var headers = ["Content-Type": contentType]
+            headers["Content-Length"] = length
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers))
+            loader.urlSession(session, dataTask: task, didReceive: response) { disposition in
+                #expect(disposition == (length == "9" ? .cancel : .allow))
+            }
+            for size in [3, 5, 1, 1] {
+                loader.urlSession(session, dataTask: task, didReceive: Data(repeating: 65, count: size))
+            }
+            loader.urlSession(session, task: task, didCompleteWithError: URLError(.cancelled))
+            #expect(exceeded.wait(timeout: .now()) == .success)
+            #expect(exceeded.wait(timeout: .now()) == .timedOut)
+            #expect(client.bytes == (length == "9" ? 0 : 8))
+            #expect(client.failures == [.dataLengthExceedsMaximum])
+        }
+        #expect(MCPToolSession.catalogWireLimit > MCPToolSession.toolWireLimit)
+    }
+
+    @Test func stdioRejectsUnterminatedFrameAndClosesSession() async throws {
+        let json: [String: Any] = ["name": "frame", "transport": ["type": "stdio", "command": "/bin/sh",
+            "args": ["-c", "read -r init; printf '123456789'; read -r more"]]]
+        let definition = try MCPServerDefinition.parse(JSONSerialization.data(withJSONObject: json))
+        let session = MCPToolSession(definition, wireLimit: 8)
+        defer { Task { await session.close() } }
+        for message in ["The MCP response exceeded the connection limit.", "The MCP connection has closed."] {
+            do {
+                _ = try await session.call("unused", arguments: "{}", authorized: {})
+                Issue.record("Unexpected tool success")
+            } catch { #expect(error.localizedDescription == message) }
+        }
+    }
+
+    @Test @MainActor func manualGrantVerifiesManifestAndRejectsStaleOrVoiceChanges() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MCPConnectionStore(supportDirectory: directory)
+        try store.add(MCPImportDiscovery.remote(name: "fixture", url: "https://example.com/mcp"))
+        var item = try store.connection("fixture")
+        let tool = MCPToolInfo(name: "lookup", description: "Fixture", schema: "{}")
+        var replaceAfterSave = false
+        func definition() -> MuesliSetting {
+            MuesliController.mcpGrantDefinition(store: store, item: item, tool: tool,
+                current: { item }, didSave: { saved in
+                    item = saved
+                    if replaceAfterSave { _ = try? store.setTools([], for: saved) }
+                }, refresh: {})
+        }
+        func change(_ setting: MuesliSetting, _ value: String, source: MuesliSettings.ApplySource) async throws {
+            let config = AppConfig()
+            _ = try await MuesliSettings.apply(.init(setting: setting.id, value: value), settings: [setting],
+                snapshots: [setting.snapshot(config: config, source: source)], source: source, config: { config },
+                persistedConfig: { Issue.record("Grant verification must read the manifest"); return config })
+        }
+        let first = definition()
+        #expect(first.discovery.id == "mcp_tool_grants")
+        for source in [MuesliSettings.ApplySource.voice, .confirmedPreference] {
+            await #expect(throws: MuesliSettings.Failure.self) { try await change(first, "on", source: source) }
+        }
+        #expect(try store.connection(item.id).revision == item.revision)
+        try await change(first, "on", source: .manualUI)
+        #expect(try store.connection(item.id).tools == [tool])
+        try await change(definition(), "off", source: .manualUI)
+        #expect(try store.connection(item.id).tools.isEmpty)
+        let stale = definition()
+        try store.setTools([], for: item)
+        await #expect(throws: MCPConnectionError.self) { try await change(stale, "on", source: .manualUI) }
+        item = try store.connection(item.id)
+        replaceAfterSave = true
+        await #expect(throws: MuesliSettings.Failure.self) { try await change(definition(), "on", source: .manualUI) }
+        #expect(try store.connection(item.id).tools.isEmpty)
+    }
+
+    @Test @MainActor func settingsStoreWriteAllowsMainActorToRunWhileCLIHoldsLock() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MCPConnectionStore(supportDirectory: directory)
+        try store.add(MCPImportDiscovery.remote(name: "fixture", url: "https://example.com/mcp"))
+        let item = try store.connection("fixture")
+        let fd = open(directory.appendingPathComponent("MCP/.lock").path, O_RDWR)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        try #require(flock(fd, LOCK_EX) == 0)
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let write = Task {
+            try await store.perform { store in
+                signal.yield()
+                signal.finish()
+                // Fail before blocking if a regression moves this operation onto the UI thread.
+                try #require(pthread_main_np() == 0)
+                try store.remove(item)
+            }
+        }
+        for await _ in started { try #require(flock(fd, LOCK_UN) == 0) }
+        try await write.value
+        #expect(try store.list().isEmpty)
+    }
+
     @Test func damagedConnectionIsIsolatedAndRecoverable() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -552,4 +660,19 @@ extension MeetingChatNativeBudgetTests {
         #expect(rows.first { $0.name == "plugin:example:lookup" }?.unavailable != nil)
         #expect(throws: MCPConnectionError.self) { try MCPImportDiscovery.remote(name: "test", url: "http://example.com/mcp") }
     }
+}
+
+private final class MCPHTTPTestClient: NSObject, URLProtocolClient, @unchecked Sendable {
+    var bytes = 0
+    var failures: [URLError.Code] = []
+    func urlProtocol(_ p: URLProtocol, didLoad data: Data) { bytes += data.count }
+    func urlProtocol(_ p: URLProtocol, didFailWithError error: Error) {
+        if let error = error as? URLError { failures.append(error.code) }
+    }
+    func urlProtocol(_ p: URLProtocol, didReceive response: URLResponse, cacheStoragePolicy policy: URLCache.StoragePolicy) {}
+    func urlProtocolDidFinishLoading(_ p: URLProtocol) { Issue.record("Unexpected completion after rejection") }
+    func urlProtocol(_ p: URLProtocol, wasRedirectedTo request: URLRequest, redirectResponse: URLResponse) {}
+    func urlProtocol(_ p: URLProtocol, cachedResponseIsValid response: CachedURLResponse) {}
+    func urlProtocol(_ p: URLProtocol, didReceive challenge: URLAuthenticationChallenge) {}
+    func urlProtocol(_ p: URLProtocol, didCancel challenge: URLAuthenticationChallenge) {}
 }

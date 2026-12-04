@@ -25,7 +25,11 @@ enum MCPConnectionIcon {
     }()
 }
 
-private extension MCPConnectionStore {
+extension MCPConnectionStore {
+    @concurrent func perform<T: Sendable>(_ operation: @Sendable (Self) throws -> T) async throws -> T {
+        try operation(self)
+    }
+
     @concurrent func loadConnections() async throws -> (connections: [MCPConnection], unreadable: [String]) {
         try Task.checkCancellation()
         return try inventory()
@@ -33,7 +37,8 @@ private extension MCPConnectionStore {
 }
 
 struct MCPConnectionsSettings: View {
-    let store: MCPConnectionStore
+    let controller: MuesliController
+    private var store: MCPConnectionStore { controller.mcpConnectionStore }
     let claudePath: String
     @State private var refreshID = UUID()
     @State private var source: MCPImportSource?
@@ -61,7 +66,7 @@ struct MCPConnectionsSettings: View {
                     }
                     Spacer()
                     Button("Inspect tools") { inspect(item) }
-                    Button("Remove") { mutate { try store.remove(item) } }
+                    Button("Remove") { mutate { try $0.remove(item) } }
                 }
                 if let args = item.server.transport.args, !args.isEmpty {
                     DisclosureGroup("Command arguments") {
@@ -77,15 +82,14 @@ struct MCPConnectionsSettings: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 ForEach(tools) { tool in
-                    let enabled = item.tools.contains { $0.name == tool.name }
-                    Toggle(isOn: Binding(get: { enabled }, set: { selected in
-                        mutate {
-                            let updated = item.tools.filter { $0.name != tool.name } + (selected ? [tool] : [])
-                            let saved = try store.setTools(updated, for: item)
-                            if let catalog { inspected = (item.id, saved.revision, catalog) }
-                        }
-                    })) {
+                    let setting = MuesliController.mcpGrantDefinition(store: store, item: item, tool: tool,
+                        current: { items.first { $0.id == item.id } }, didSave: { saved in
+                            if let index = items.firstIndex(where: { $0.id == saved.id }) { items[index] = saved }
+                            if let catalog { inspected = (saved.id, saved.revision, catalog) }
+                        }, refresh: refresh)
+                    HStack {
                         Text(tool.name).help(tool.description)
+                        MuesliSettingControl(controller: controller, id: setting.id, scopedDefinition: setting)
                     }
                 }
             }
@@ -98,7 +102,7 @@ struct MCPConnectionsSettings: View {
                             .foregroundStyle(MuesliTheme.textSecondary)
                     }
                     Spacer()
-                    Button("Remove") { mutate { try store.removeUnreadable(name) } }
+                    Button("Remove") { mutate { try $0.removeUnreadable(name) } }
                 }
             }
             if busy { ProgressView().controlSize(.small) }
@@ -125,7 +129,7 @@ struct MCPConnectionsSettings: View {
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-            mutate {
+            mutate { store in
                 let url = try result.get()
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -149,10 +153,15 @@ struct MCPConnectionsSettings: View {
         refreshID = UUID()
     }
 
-    private func mutate(_ action: () throws -> Void) {
-        do { try action(); error = nil }
-        catch { self.error = error.localizedDescription }
-        refresh()
+    private func mutate(_ action: @escaping @Sendable (MCPConnectionStore) throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false; refresh() }
+            do { try await store.perform(action) }
+            catch { self.error = error.localizedDescription }
+        }
     }
 
     private func inspect(_ item: MCPConnection) {
@@ -218,6 +227,7 @@ struct MCPImportSheet: View {
     @State private var name = ""
     @State private var endpoint = ""
     @State private var bearer = ""
+    @State private var addingRemote = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -228,11 +238,9 @@ struct MCPImportSheet: View {
                 TextField("MCP endpoint URL", text: $endpoint)
                 TextField("Bearer token environment variable (optional)", text: $bearer)
                 Button("Add connection") {
-                    do {
-                        try store.add(MCPImportDiscovery.remote(name: name, url: endpoint, bearerVariable: bearer))
-                        done()
-                    } catch { self.error = error.localizedDescription }
-                }.disabled(name.isEmpty || endpoint.isEmpty)
+                    addingRemote = true
+                }.disabled(name.isEmpty || endpoint.isEmpty || addingRemote)
+                if addingRemote { ProgressView("Adding connection…").controlSize(.small) }
             } else {
                 HStack {
                     Text(project?.path ?? "User configuration").lineLimit(1).truncationMode(.middle)
@@ -289,12 +297,23 @@ struct MCPImportSheet: View {
                 }
                 loading = false
             }
+            .task(id: addingRemote) {
+                guard addingRemote else { return }
+                defer { addingRemote = false }
+                do {
+                    let definition = try MCPImportDiscovery.remote(name: name, url: endpoint, bearerVariable: bearer)
+                    try await store.perform { try $0.add(definition) }
+                    try Task.checkCancellation()
+                    done()
+                } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+            }
             .task(id: selected?.id) {
                 guard let selected else { return }
                 do {
                     let definition = try await discovery.definition(for: selected, source: source, project: project)
                     try Task.checkCancellation()
-                    try store.add(definition)
+                    try await store.perform { try $0.add(definition) }
+                    try Task.checkCancellation()
                     done()
                 } catch {
                     guard !Task.isCancelled else { return }

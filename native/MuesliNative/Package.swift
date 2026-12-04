@@ -19,6 +19,7 @@ let package = Package(
     dependencies: [
         .package(path: "../AIElementsSwift"),
         .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "0.12.1"),
+        .package(url: "https://github.com/apple/swift-log.git", exact: "1.17.2"),
         .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.20"),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.33.0"),
         .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.4.0"),
@@ -48,7 +49,11 @@ let package = Package(
 
         .target(
             name: "MuesliCore",
-            dependencies: [.product(name: "ZIPFoundation", package: "ZIPFoundation"), .product(name: "MCP", package: "swift-sdk")],
+            dependencies: [
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+                .product(name: "MCP", package: "swift-sdk"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
             path: "Sources/MuesliCore",
             resources: [.copy("Resources/ZIPFoundation-LICENSE.txt"), .copy("Resources/MedASR"), .copy("Resources/Skills")],
             linkerSettings: [

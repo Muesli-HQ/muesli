@@ -3734,7 +3734,7 @@ public final class MuesliController: NSObject {
     }
 
     func applySetting(_ id: String, value: String, dictationToggleShortcut: HotkeyConfig? = nil,
-                      selectedDisplays: [String: String]? = nil) async throws {
+                      selectedDisplays: [String: String]? = nil, scopedDefinition: MuesliSetting? = nil) async throws {
         if let feature = NewFeature.setting(id) {
             NewFeatureDiscovery.shared.markUsed(feature)
         }
@@ -3745,7 +3745,7 @@ public final class MuesliController: NSObject {
         if selectedDisplays != nil, id != "time_turner_capture_scope" || value != TimeTurnerCaptureScope.selected.rawValue {
             throw MuesliSettings.Failure.rejected("Monitor selection requires Selected displays.")
         }
-        let definitions = settingsDefinitions(dictationToggleShortcut: dictationToggleShortcut,
+        let definitions = scopedDefinition.map { [$0] } ?? settingsDefinitions(dictationToggleShortcut: dictationToggleShortcut,
             manualRecordingMinutes: id == "dictation_audio_threshold_minutes" ? Int(value) : nil,
             selectedDisplays: selectedDisplays)
         _ = try await MuesliSettings.apply(.init(setting: id, value: value), settings: definitions,

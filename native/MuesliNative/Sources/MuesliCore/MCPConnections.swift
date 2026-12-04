@@ -207,6 +207,7 @@ public struct MCPConnectionStore: Sendable {
         guard fd >= 0 else { throw POSIXError(.EACCES) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(.EAGAIN) }
+        try Task.checkCancellation()
         return try body()
     }
 }

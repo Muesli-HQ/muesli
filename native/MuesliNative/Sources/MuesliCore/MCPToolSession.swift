@@ -14,10 +14,24 @@ public actor MCPToolSession {
     private var connected = false
     private var closed = false
 
-    public init(_ definition: MCPServerDefinition) { self.definition = definition }
+    // Allow JSON escaping and protocol metadata in addition to the decoded text.
+    static let toolWireLimit = 256 * 1024
+    static let catalogWireLimit = 36 * 1024 * 1024
+    private let wireLimit: Int
+    private var transportFailure: MCPConnectionError?
+
+    public init(_ definition: MCPServerDefinition) {
+        self.definition = definition
+        self.wireLimit = Self.toolWireLimit
+    }
+
+    init(_ definition: MCPServerDefinition, wireLimit: Int) {
+        self.definition = definition
+        self.wireLimit = wireLimit
+    }
 
     public static func inspect(_ definition: MCPServerDefinition) async throws -> [MCPToolInfo] {
-        let session = MCPToolSession(definition)
+        let session = MCPToolSession(definition, wireLimit: catalogWireLimit)
         do {
             let tools = try await session.discover()
             await session.close()
@@ -73,6 +87,7 @@ public actor MCPToolSession {
 
     private func bounded<T>(_ operation: () async throws -> T) async throws -> T {
         try Task.checkCancellation()
+        guard !closed else { throw MCPConnectionError("The MCP connection has closed.") }
         let deadline = Task {
             try await Task.sleep(for: .seconds(30))
             await close()
@@ -80,7 +95,6 @@ public actor MCPToolSession {
         defer { deadline.cancel() }
         return try await withTaskCancellationHandler {
             do {
-                guard !closed else { throw MCPConnectionError("The MCP connection has closed.") }
                 if !connected {
                     guard !connecting else { throw MCPConnectionError("This MCP connection is still starting.") }
                     connecting = true
@@ -92,7 +106,7 @@ public actor MCPToolSession {
                         guard info.capabilities.tools != nil else { throw MCPConnectionError("This MCP server does not offer tools.") }
                         connected = true
                     } catch {
-                        let failure = error as? MCPConnectionError ?? MCPConnectionError(closed
+                        let failure = transportFailure ?? error as? MCPConnectionError ?? MCPConnectionError(closed
                             ? "MCP connection timed out or closed."
                             : "Couldn’t start the MCP connection. Check the server and its credentials.")
                         await close()
@@ -103,6 +117,7 @@ public actor MCPToolSession {
                 return try await operation()
             } catch {
                 try Task.checkCancellation()
+                if let transportFailure { throw transportFailure }
                 if let error = error as? MCPConnectionError { throw error }
                 throw MCPConnectionError(closed ? "MCP connection timed out or closed." : "MCP request failed. Check the server, its credentials, and its tool arguments.")
             }
@@ -129,10 +144,13 @@ public actor MCPToolSession {
             config.httpShouldSetCookies = false
             config.urlCredentialStorage = nil
             config.timeoutIntervalForResource = 30
+            let policy = MCPHTTPResponsePolicy(limit: wireLimit) { [weak self] in
+                Task { await self?.transportDidFail(URLError(.dataLengthExceedsMaximum)) }
+            }
             return HTTPClientTransport(endpoint: url, configuration: config, requestModifier: { request in
                 var request = request
                 for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-                return request
+                return policy.attach(to: request)
             })
         }
         guard let command = t.command else { throw MCPConnectionError("Missing MCP server command.") }
@@ -166,7 +184,18 @@ public actor MCPToolSession {
         try child.run()
         self.process = child
         self.handles = [reader, writer]
-        return StdioTransport(input: FileDescriptor(rawValue: reader.fileDescriptor), output: FileDescriptor(rawValue: writer.fileDescriptor))
+        return MCPBoundedStdio(input: FileDescriptor(rawValue: reader.fileDescriptor),
+            output: FileDescriptor(rawValue: writer.fileDescriptor), limit: wireLimit) { [weak self] error in
+            Task { await self?.transportDidFail(error) }
+        }
+    }
+
+    private func transportDidFail(_ error: Error) async {
+        guard !closed else { return }
+        transportFailure = (error as? URLError)?.code == .dataLengthExceedsMaximum
+            ? MCPConnectionError("The MCP response exceeded the connection limit.")
+            : MCPConnectionError("The MCP server closed its output.")
+        await close()
     }
 
     public func close() async {
@@ -181,10 +210,36 @@ public actor MCPToolSession {
     }
 }
 
+/// URLProtocol properties stay local to URL loading and survive URLSession request copies.
+final class MCPHTTPResponsePolicy: NSObject, Sendable {
+    private static let key = "muesli.mcp.responsePolicy"
+    let limit: Int
+    let exceeded: @Sendable () -> Void
+
+    init(limit: Int, exceeded: @escaping @Sendable () -> Void) {
+        self.limit = limit
+        self.exceeded = exceeded
+    }
+
+    func attach(to request: URLRequest) -> URLRequest {
+        let copy = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+        URLProtocol.setProperty(self, forKey: Self.key, in: copy)
+        return copy as URLRequest
+    }
+
+    static func from(_ request: URLRequest) -> MCPHTTPResponsePolicy? {
+        URLProtocol.property(forKey: key, in: request) as? MCPHTTPResponsePolicy
+    }
+}
+
 /// The SDK accepts a URLSessionConfiguration but owns its session and delegate.
 /// Forward only that session's HTTP traffic, including incremental SSE data,
 /// through a session whose redirect delegate enforces the configured origin.
 final class MCPOriginBoundHTTP: URLProtocol, URLSessionDataDelegate, @unchecked Sendable {
+    private lazy var policy = MCPHTTPResponsePolicy.from(request)
+    private var responseLimit: Int { policy?.limit ?? MCPToolSession.toolWireLimit }
+    private var received = 0
+    private var rejected = false
     private var forwardingTask: URLSessionDataTask?
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -246,15 +301,31 @@ final class MCPOriginBoundHTTP: URLProtocol, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard response.expectedContentLength <= Int64(responseLimit) else {
+            reject(dataTask)
+            completionHandler(.cancel)
+            return
+        }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !rejected else { return }
+        guard data.count <= responseLimit - received else { reject(dataTask); return }
+        received += data.count
         client?.urlProtocol(self, didLoad: data)
     }
 
+    private func reject(_ task: URLSessionTask) {
+        rejected = true
+        task.cancel()
+        policy?.exceeded()
+        client?.urlProtocol(self, didFailWithError: URLError(.dataLengthExceedsMaximum))
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !rejected else { return }
         if let error { client?.urlProtocol(self, didFailWithError: error) }
         else { client?.urlProtocolDidFinishLoading(self) }
     }
