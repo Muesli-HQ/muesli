@@ -63,7 +63,7 @@ public struct MCPServerDefinition: Codable, Equatable, Sendable {
     private static func validEndpoint(_ raw: String) -> Bool {
         guard let url = URL(string: raw), let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil else { return false }
-        return url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(host))
+        return url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host))
     }
 
     /// Claude substitutes environment references in the server configuration. Keep references on disk

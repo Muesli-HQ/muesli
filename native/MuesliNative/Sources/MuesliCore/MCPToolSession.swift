@@ -147,7 +147,9 @@ public actor MCPToolSession {
             let policy = MCPHTTPResponsePolicy(limit: wireLimit) { [weak self] in
                 Task { await self?.transportDidFail(URLError(.dataLengthExceedsMaximum)) }
             }
-            return HTTPClientTransport(endpoint: url, configuration: config, requestModifier: { request in
+            // Chat and catalog inspection consume request-scoped POST replies (JSON or SSE).
+            // They have no consumer for unsolicited events from a long-lived GET listener.
+            return HTTPClientTransport(endpoint: url, configuration: config, streaming: false, requestModifier: { request in
                 var request = request
                 for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
                 return policy.attach(to: request)

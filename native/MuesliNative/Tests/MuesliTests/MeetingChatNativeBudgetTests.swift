@@ -6,6 +6,15 @@ import Testing
 
 @Suite("Native meeting chat request budgets")
 struct MeetingChatNativeBudgetTests {
+    @Test func plainHTTPAllowsIPv6Loopback() throws {
+        let endpoint = "http://[::1]:8080/mcp"
+        let definition = try MCPImportDiscovery.remote(name: "local", url: endpoint)
+        #expect(try definition.resolvedTransport(environment: [:]).url == endpoint)
+        #expect(throws: MCPConnectionError.self) {
+            try MCPImportDiscovery.remote(name: "remote", url: "http://[2001:db8::1]:8080/mcp")
+        }
+    }
+
     @Test func httpRedirectsStayWithinTheConfiguredMCPOrigin() {
         let origin = URL(string: "https://fixture.example/mcp")
         #expect(MCPOriginBoundHTTP.permitsRedirect(from: origin, to: URL(string: "https://FIXTURE.example:443/other")))
