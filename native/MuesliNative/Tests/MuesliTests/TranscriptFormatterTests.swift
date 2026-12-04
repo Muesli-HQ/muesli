@@ -99,6 +99,48 @@ struct TranscriptFormatterTests {
         #expect(TranscriptFormatter.applyingVocabulary(to: corrected, words: words) == expected)
     }
 
+    @Test("the longest overlapping saved term wins in the original speech")
+    func longestMeetingVocabularyMatch() {
+        let words = [CustomWord(word: "小明"),
+                     CustomWord(word: "王曉明", aliases: ["王小明"]),
+                     CustomWord(word: "早安", aliases: ["早王"]),
+                     CustomWord(word: "HQ", aliases: ["York City office"]),
+                     CustomWord(word: "NY", aliases: ["New York"])]
+        for vocabulary in [words, Array(words.reversed())] {
+            // The longest match starts after an earlier candidate in both scripts.
+            let input = "我跟王小明開會。早王小明，小明。 New York City office"
+            #expect(TranscriptFormatter.applyingVocabulary(to: input, words: vocabulary)
+                    == "我跟王曉明開會。早王曉明，小明。 New HQ")
+        }
+    }
+
+    @Test("a mixed-script preferred name competes even with only a Latin alias")
+    func mixedScriptNameWithLatinAlias() {
+        let words = [CustomWord(word: "Studio 设计", aliases: ["Studio"])]
+        let input = "我用 Studio 设计工具。 今天用 Studio。 StudioPlan"
+        #expect(TranscriptFormatter.applyingVocabulary(to: input, words: words)
+                == "我用 Studio 设计工具。 今天用 Studio 设计。 StudioPlan")
+    }
+
+    @Test("a spoken possessive stays inside the saved spelling and an explicit possessive alias wins")
+    func meetingVocabularyPossessives() {
+        let padded = CustomWord(word: " Rolf ", aliases: ["Wolf"])
+        let explicit = CustomWord(word: "Team", aliases: ["Wolf’s"])
+        #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf’s plan", words: [padded]) == " Rolf’s  plan")
+        #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf’s plan", words: [padded, explicit]) == "Team plan")
+    }
+
+    @Test("literal preferred spellings win ties and replacements are never rescanned")
+    func meetingVocabularyTies() {
+        let words = [CustomWord(word: "Alpha", aliases: ["ALPHA", "start"]),
+                     CustomWord(word: "ALPHA", aliases: ["Alpha"]),
+                     CustomWord(word: "Finish", aliases: ["Alpha"])]
+        for vocabulary in [words, Array(words.reversed())] {
+            #expect(TranscriptFormatter.applyingVocabulary(to: "ALPHA Alpha start", words: vocabulary)
+                    == "ALPHA Alpha Alpha")
+        }
+    }
+
     @Test("embedded corrections preserve links and email addresses while correcting adjacent speech")
     func addressesInHanSpeech() {
         let words = [CustomWord(word: "王曉明", aliases: ["王小明"])]
