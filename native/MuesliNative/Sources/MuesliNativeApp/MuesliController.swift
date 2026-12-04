@@ -9867,7 +9867,9 @@ public final class MuesliController: NSObject {
                     self.pendingCalendarRecordingSwitch?.visualCaptureStopped = true
                     self.finishCalendarRecordingSwitch(owner: ObjectIdentifier(sessionToStop))
                 }
-                let stopped = try await sessionToStop.stop(template: selectedTemplate, summaryVocabulary: { self.config.customWords }) { url, error in
+                let stopped = try await sessionToStop.stop(template: selectedTemplate, summaryVocabulary: {
+                    (self.config.useVocabularyInMeetingNotes, self.config.customWords)
+                }) { url, error in
                     let title = liveMeetingID.flatMap { self.liveMeetingTitle(id: $0) } ?? "Meeting"
                     deferredRetentionDecision = forSystemSuspension && retentionPolicy == .prompt
                         && !hasScreenRecording && url != nil && error == nil

@@ -533,7 +533,7 @@ struct MeetingMicrophoneDeliveryTests {
             reads.withLock { $0 += 1 }
             let current = vocabulary.withLock { $0 }
             #expect(current == [savedWord])
-            return current
+            return (true, current)
         })
         #expect(reads.withLock { $0 } == 1)
         defer {

@@ -807,7 +807,7 @@ final class MeetingSession {
         fputs("[meeting] recording discarded\n", stderr)
     }
 
-    func stop(template: MeetingTemplateSnapshot? = nil, summaryVocabulary: @MainActor () -> [CustomWord],
+    func stop(template: MeetingTemplateSnapshot? = nil, summaryVocabulary: @MainActor () -> (enabled: Bool, words: [CustomWord]),
               onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
         let finalBackend = config.finalMeetingBackend(selected: selected)
@@ -1095,7 +1095,7 @@ final class MeetingSession {
         // must participate in this request, not the earlier title snapshot.
         let manualNotes = await manualNotesProvider?()
         var summaryConfig = config
-        summaryConfig.customWords = await summaryVocabulary()
+        (summaryConfig.useVocabularyInMeetingNotes, summaryConfig.customWords) = await summaryVocabulary()
         let formattedNotes: String
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)

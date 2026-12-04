@@ -247,7 +247,7 @@ enum MeetingSummaryClient {
         let analytics = AnalyticsAttempt(.meeting_summary, model: .summary(config))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
         let isClaudeCode = config.meetingSummaryBackend.lowercased() == MeetingSummaryBackendOption.claudeCode.backend
-        let summaryTranscript = transcriptForNotes(transcript, customWords: config.customWords)
+        let summaryTranscript = transcriptForNotes(transcript, config: config)
         let result = try await withSummaryRetries(
             maxRetries: config.meetingSummaryRetryCount,
             timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
@@ -272,8 +272,9 @@ enum MeetingSummaryClient {
     }
 
     /// Apply saved spellings to speech while preserving TranscriptFormatter's timestamp and speaker.
-    static func transcriptForNotes(_ transcript: String, customWords: [CustomWord]) -> String {
-        guard let correct = CustomWordMatcher.exactVocabularyCorrection(for: customWords) else { return transcript }
+    static func transcriptForNotes(_ transcript: String, config: AppConfig) -> String {
+        guard config.useVocabularyInMeetingNotes,
+              let correct = CustomWordMatcher.exactVocabularyCorrection(for: config.customWords) else { return transcript }
         var output = ""
         var start = transcript.startIndex
         for line in transcript.split(whereSeparator: \.isNewline) {
