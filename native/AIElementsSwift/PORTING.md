@@ -54,7 +54,7 @@ Model selector, discrete thinking slider, native Markdown responses, tool cards,
 reasoning request states, and shimmer are now available. This remains partial
 upstream parity: Markdown does not yet offer syntax highlighting, math layout,
 or a full CommonMark parser. Tool details are supplied text, not a JSON inspector.
-Shimmer respects Reduce Motion and does not convey fabricated progress.
+AIDisclosure can shimmer its label while a host-reported operation runs. Shimmer respects Reduce Motion.
 
 ### Host typography
 

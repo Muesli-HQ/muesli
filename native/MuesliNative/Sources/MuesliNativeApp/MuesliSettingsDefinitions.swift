@@ -6,6 +6,37 @@ import MuesliCore
 /// once; MuesliSettingControl renders it and CUA discovers it automatically.
 @MainActor
 extension MuesliController {
+    /// This permission belongs to the connection manifest shared with the CLI.
+    /// Construct definitions only for the tools displayed in the manual inspector.
+    static func mcpGrantDefinition(store: MCPConnectionStore, item: MCPConnection, tool: MCPToolInfo,
+                                   current: @escaping () -> MCPConnection?,
+                                   didSave: @escaping (MCPConnection) -> Void,
+                                   refresh: @escaping () -> Void) -> MuesliSetting {
+        func value(in connection: MCPConnection?) -> String {
+            connection?.tools.contains(where: { $0.name == tool.name }) == true ? "on" : "off"
+        }
+        return MuesliSetting(publicDiscovery: .init(id: "mcp_tool_grants", label: "MCP tool permissions"),
+            id: "mcp_grant:\(item.id):\(tool.name)", label: tool.name,
+            choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in value(in: current()) }, unavailable: { _ in nil },
+            apply: { choice in
+                do {
+                    let saved = try await store.perform { store in
+                        let tools = item.tools.filter { $0.name != tool.name } + (choice == "on" ? [tool] : [])
+                        return try store.setTools(tools, for: item)
+                    }
+                    didSave(saved)
+                } catch {
+                    refresh()
+                    throw error
+                }
+            }, readPersisted: {
+                defer { refresh() }
+                let saved = try await store.perform { try $0.connection(item.id) }
+                return value(in: saved)
+            }, voiceRestriction: "Change MCP tool permissions manually in Settings.")
+    }
+
     func setPrivateMode(_ enabled: Bool) {
         guard ContentPrivacy.shared.isEnabled != enabled else { return }
         ContentPrivacy.shared.setEnabled(enabled)

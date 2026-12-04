@@ -449,8 +449,10 @@ public final class MuesliController: NSObject {
     private var quillPrivacy = ContentPrivacy.shared.capture()
     private var computerUsePrivacy = ContentPrivacy.shared.capture()
 
+    var chatSocketServer: AutoTypeSocketServer?
     private(set) var storedMeetingChatCoordinator: MeetingChatCoordinator?
     private var autoTypeTimelineRefresh: Task<Void, Never>?
+    var mcpConnectionStore: MCPConnectionStore { .init(supportDirectory: dictationStore.resolvedDatabaseURL.deletingLastPathComponent()) }
     var meetingChatCoordinator: MeetingChatCoordinator {
         get {
             if let existing = storedMeetingChatCoordinator { return existing }
@@ -1171,6 +1173,7 @@ public final class MuesliController: NSObject {
         hasStarted = true
         Task { await medASRTerms.refresh() }
         MuesliController.current = self
+        startChatService()
         // AutoType (experimental): serve the embedded typeahead input method when the build has one.
         if AutoTypeSetup.isAvailable {
             AutoTypeService.shared.isScreenCaptureAllowed = { [weak self] in self?.meetingCapture == nil }
@@ -3731,7 +3734,7 @@ public final class MuesliController: NSObject {
     }
 
     func applySetting(_ id: String, value: String, dictationToggleShortcut: HotkeyConfig? = nil,
-                      selectedDisplays: [String: String]? = nil) async throws {
+                      selectedDisplays: [String: String]? = nil, scopedDefinition: MuesliSetting? = nil) async throws {
         if let feature = NewFeature.setting(id) {
             NewFeatureDiscovery.shared.markUsed(feature)
         }
@@ -3742,7 +3745,7 @@ public final class MuesliController: NSObject {
         if selectedDisplays != nil, id != "time_turner_capture_scope" || value != TimeTurnerCaptureScope.selected.rawValue {
             throw MuesliSettings.Failure.rejected("Monitor selection requires Selected displays.")
         }
-        let definitions = settingsDefinitions(dictationToggleShortcut: dictationToggleShortcut,
+        let definitions = scopedDefinition.map { [$0] } ?? settingsDefinitions(dictationToggleShortcut: dictationToggleShortcut,
             manualRecordingMinutes: id == "dictation_audio_threshold_minutes" ? Int(value) : nil,
             selectedDisplays: selectedDisplays)
         _ = try await MuesliSettings.apply(.init(setting: id, value: value), settings: definitions,

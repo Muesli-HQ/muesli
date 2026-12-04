@@ -94,7 +94,7 @@ public final class MuesliHistoryReader {
                 SELECT c.id AS id,c.id AS parent_id,c.updated_at AS event_time,
                 coalesce(json_extract(c.body,'$.title'),'Chat') AS title,
                 coalesce((SELECT group_concat(quote,char(10)) FROM (
-                    SELECT coalesce(json_extract(t.body,'$.question'),'') || char(10) ||
+                    SELECT \(MeetingChatSQL.searchableQuestion) || char(10) ||
                         coalesce(json_extract(t.body,'$.originalAnswer'),'') AS quote
                     FROM meeting_chat_turns t WHERE t.session_id=c.id AND t.state='completed' AND json_valid(t.body)
                     ORDER BY t.ordinal
