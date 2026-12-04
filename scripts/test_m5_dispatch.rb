@@ -28,13 +28,22 @@ class M5DispatchTest < Minitest::Test
   end
 
   GITHUB_FIXTURE = <<~'BASH'
+    created=false
     sleep() { exit 81; } # One poll is sufficient for a static fixture.
     gh() {
       case "$1 $2" in
         "run list")
           [[ "$3 $4 $5 $6" == "-R Muesli-HQ/muesli-private-ci --workflow $EXPECTED_WORKFLOW" ]] || return 90
+          if [[ "${FRESH_RUN:-}" == 1 && "$created" == false ]]; then echo '[]'; return; fi
           jq -nc --arg title "M5 $RUN-$GITHUB_RUN_ATTEMPT $GITHUB_SHA" '[{databaseId:18, displayTitle:$title}]'; return ;;
-        "run view") echo "$PRIVATE_RESULT"; return ;;
+        "workflow run")
+          [[ "${FRESH_RUN:-}" == 1 && "$created" == false ]] || return 90
+          shift 2
+          jq -nc --args '{dispatch:$ARGS.positional}' -- "$@" >&3 || return
+          created=true; return ;;
+        "run view")
+          [[ "$3" == 18 ]] || return 90
+          echo "$PRIVATE_RESULT"; return ;;
         "api --paginate")
           [[ "$3" == "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" ]] || return 90
           echo "$STATUSES"; return ;;
@@ -107,6 +116,17 @@ class M5DispatchTest < Minitest::Test
       end
       poll(records, result == "success" ? 0 : 1)
     end
+  end
+
+  def test_fresh_dispatch_creates_and_reports_the_requested_run
+    records = dispatch(0, "FRESH_RUN" => "1")
+    assert_equal 3, records.size
+    pending, request, completed = records
+    assert_equal ["pr-macos.yml", "-R", "Muesli-HQ/muesli-private-ci", "--ref", "main",
+                  "-f", "pr=810", "-f", "revision=#{MERGE}", "-f", "request=#{RUN}-#{ATTEMPT}"],
+                 request.fetch("dispatch")
+    assert_equal %w[pending success], [pending, completed].map { |row| row.fetch("state") }
+    poll([pending, completed], 0)
   end
 
   def test_gate_ignores_other_revisions_attempts_contexts_and_authors
