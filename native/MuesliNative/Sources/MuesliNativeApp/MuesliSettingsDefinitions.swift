@@ -687,7 +687,7 @@ extension MuesliController {
             voiceRestriction: "Prompt settings can only be changed manually in Settings.") { self.selectTranscriptCleanupPrompt(id: $0) }
         settings.append(contentsOf: cleanupModelDefinitions(availability: availability))
 
-        toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting notes", \.useVocabularyInMeetingNotes)
+        toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting transcripts and notes", \.useVocabularyInMeetingTranscripts)
         toggle("meeting_hover_transcript", "Show meeting transcript on hover", \.showMeetingTranscriptOnIndicatorHover)
         toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings)
         toggle("auto_export_meetings", "Auto-export meetings", \.autoExportMarkdownEnabled)

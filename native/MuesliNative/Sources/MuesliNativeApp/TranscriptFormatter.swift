@@ -3,6 +3,22 @@ import Foundation
 import MuesliCore
 
 enum TranscriptFormatter {
+    /// Apply saved spellings to speech while preserving TranscriptFormatter's timestamp and speaker.
+    static func applyingVocabulary(to transcript: String, words: [CustomWord]) -> String {
+        guard let correct = CustomWordMatcher.exactVocabularyCorrection(for: words) else { return transcript }
+        var output = ""
+        var start = transcript.startIndex
+        for line in transcript.split(whereSeparator: \.isNewline) {
+            let prefix = line.range(of: #"^\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] [^:\r\n]+: "#, options: .regularExpression)
+            let speechStart = prefix?.upperBound ?? line.startIndex
+            output += transcript[start..<speechStart]
+            output += correct(String(line[speechStart...]))
+            start = line.endIndex
+        }
+        output += transcript[start...]
+        return output
+    }
+
     /// Backward-compatible merge without diarization.
     static func merge(micSegments: [SpeechSegment], systemSegments: [SpeechSegment], meetingStart: Date) -> String {
         merge(micSegments: micSegments, systemSegments: systemSegments, diarizationSegments: nil, meetingStart: meetingStart)

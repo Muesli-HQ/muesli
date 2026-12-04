@@ -7257,8 +7257,7 @@ public final class MuesliController: NSObject {
                     }
                 )
                 try Task.checkCancellation()
-                var rawTranscript = transcription.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !rawTranscript.isEmpty else {
+                guard !transcription.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw MeetingRetranscriptionError.emptyTranscript
                 }
 
@@ -7279,7 +7278,10 @@ public final class MuesliController: NSObject {
                     )
                 }
                 try Task.checkCancellation()
-                rawTranscript = diarization.transcript
+                let rawTranscript = await Task.detached(priority: .userInitiated) {
+                    TranscriptFormatter.applyingVocabulary(to: diarization.transcript, words: snapshot.meetingTranscriptVocabulary)
+                }.value
+                try Task.checkCancellation()
                 self.appState.meetingRetranscriptions[meeting.id]?.warning = diarization.warning
 
                 let templateSnapshot = self.meetingTemplateSnapshot(for: meeting)
@@ -9867,8 +9869,8 @@ public final class MuesliController: NSObject {
                     self.pendingCalendarRecordingSwitch?.visualCaptureStopped = true
                     self.finishCalendarRecordingSwitch(owner: ObjectIdentifier(sessionToStop))
                 }
-                let stopped = try await sessionToStop.stop(template: selectedTemplate, summaryVocabulary: {
-                    (self.config.useVocabularyInMeetingNotes, self.config.customWords)
+                let stopped = try await sessionToStop.stop(template: selectedTemplate, finalVocabulary: {
+                    self.config.meetingTranscriptVocabulary
                 }) { url, error in
                     let title = liveMeetingID.flatMap { self.liveMeetingTitle(id: $0) } ?? "Meeting"
                     deferredRetentionDecision = forSystemSuspension && retentionPolicy == .prompt

@@ -10,13 +10,13 @@ import Testing
 @Suite("Computer use settings")
 @MainActor
 struct ComputerUseSettingsTests {
-    @Test("Meeting notes vocabulary can be enabled and disabled from Settings")
-    func meetingNotesVocabularyToggle() async throws {
+    @Test("Meeting transcript vocabulary can be enabled and disabled from Settings")
+    func meetingTranscriptVocabularyToggle() async throws {
         try await withShortcutSettings { controller, store in
             controller.updateConfig { $0.customWords = [CustomWord(word: "Rolf", aliases: ["Wolf"])] }
             for (value, expected) in [("on", "Rolf"), ("off", "Wolf")] {
                 try await controller.applySetting("use_vocabulary_in_meeting_notes", value: value)
-                #expect(MeetingSummaryClient.transcriptForNotes("Wolf", config: store.load()) == expected)
+                #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf", words: store.load().meetingTranscriptVocabulary) == expected)
             }
         }
     }

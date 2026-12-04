@@ -2435,7 +2435,8 @@ struct AppConfig: Codable, Equatable {
     var claudeCodeExecutablePath: String = ""
     var meetingSummaryReasoningEffort: ReasoningEffort?
     var meetingSummaryMaxOutputTokens: Int? = nil
-    var useVocabularyInMeetingNotes = false
+    var useVocabularyInMeetingTranscripts = false
+    var meetingTranscriptVocabulary: [CustomWord] { useVocabularyInMeetingTranscripts ? customWords : [] }
     var meetingSummaryRetryCount: Int = MeetingSummaryRetryPolicy.defaultRetryCount
     var ollamaURL: String = "http://localhost:11434"
     var ollamaModel: String = "qwen3.5"
@@ -2645,7 +2646,7 @@ struct AppConfig: Codable, Equatable {
         case claudeCodeExecutablePath = "claude_code_executable_path"
         case meetingSummaryReasoningEffort = "meeting_summary_reasoning_effort"
         case meetingSummaryMaxOutputTokens = "meeting_summary_max_output_tokens"
-        case useVocabularyInMeetingNotes = "use_vocabulary_in_meeting_notes"
+        case useVocabularyInMeetingTranscripts = "use_vocabulary_in_meeting_notes"
         case meetingSummaryRetryCount = "meeting_summary_retry_count"
         case ollamaURL = "ollama_url"
         case ollamaModel = "ollama_model"
@@ -2943,7 +2944,7 @@ struct AppConfig: Codable, Equatable {
         meetingSummaryMaxOutputTokens = MeetingSummaryOutputPolicy.normalizedLimit(
             try? c.decode(Int.self, forKey: .meetingSummaryMaxOutputTokens)
         )
-        useVocabularyInMeetingNotes = (try? c.decode(Bool.self, forKey: .useVocabularyInMeetingNotes)) ?? defaults.useVocabularyInMeetingNotes
+        useVocabularyInMeetingTranscripts = (try? c.decode(Bool.self, forKey: .useVocabularyInMeetingTranscripts)) ?? defaults.useVocabularyInMeetingTranscripts
         meetingSummaryRetryCount = MeetingSummaryRetryPolicy.clampedRetryCount(
             (try? c.decode(Int.self, forKey: .meetingSummaryRetryCount)) ?? defaults.meetingSummaryRetryCount
         )

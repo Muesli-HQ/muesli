@@ -6,6 +6,42 @@ import MuesliCore
 
 @Suite("TranscriptFormatter")
 struct TranscriptFormatterTests {
+    @Test("finalized transcripts correct exact vocabulary only in speech")
+    func vocabularyInFinalTranscript() {
+        let words = [
+            CustomWord(word: "Rolf", aliases: ["Wolf"]),
+            CustomWord(word: "Jerry", replacement: "Jeri"),
+            CustomWord(word: "muesli", aliases: ["Musli"]),
+            CustomWord(word: "Internationalism"),
+            CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut),
+        ]
+        let transcript = "[10:34:56] Wolf: Wolf’s email is my email.\r\n\nJerry met ROLF in New Delhi.\nMusli, international trade, and Wolfpack."
+        let expected = "[10:34:56] Wolf: Rolf’s email is my email.\r\n\nJeri met Rolf in New Delhi.\nmuesli, international trade, and Wolfpack."
+        var config = AppConfig()
+        config.customWords = words
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == transcript)
+        config.useVocabularyInMeetingTranscripts = true
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == expected)
+        config.customWords = []
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == transcript)
+        config.customWords = [words[4]]
+        #expect(TranscriptFormatter.applyingVocabulary(to: "my email", words: config.meetingTranscriptVocabulary) == "my email")
+    }
+
+    @Test("meeting vocabulary preserves Unicode delimiters and punctuation inside saved terms")
+    func unicodeVocabularyBoundaries() {
+        let words = [CustomWord(word: "muesli", aliases: ["Musli"]),
+                     CustomWord(word: "Example.org", aliases: ["eksample.org"]),
+                     CustomWord(word: "New York City", aliases: ["nyc"])]
+        let transcript = "「Musli」。 Musli… Musli’s！ （eksample.org） Musli.org Musli—work New nyc。"
+        let expected = "「muesli」。 muesli… muesli’s！ （Example.org） Musli.org Musli—work New York City。"
+        var config = AppConfig()
+        config.customWords = words
+        config.useVocabularyInMeetingTranscripts = true
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == expected)
+        let shortcut = CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut)
+        #expect(CustomWordMatcher.apply(text: "my email。", customWords: [shortcut]) == "my email。")
+    }
 
     @Test("merges mic and system segments sorted by time")
     func mergesSortedByTime() {
