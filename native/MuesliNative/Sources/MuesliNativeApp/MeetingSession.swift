@@ -807,7 +807,7 @@ final class MeetingSession {
         fputs("[meeting] recording discarded\n", stderr)
     }
 
-    func stop(template: MeetingTemplateSnapshot? = nil, summaryVocabulary: @MainActor () -> (enabled: Bool, words: [CustomWord]),
+    func stop(template: MeetingTemplateSnapshot? = nil, finalVocabulary: @MainActor () -> [CustomWord],
               onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
         let finalBackend = config.finalMeetingBackend(selected: selected)
@@ -1053,7 +1053,7 @@ final class MeetingSession {
         let transcriptHadFailures = micChunkHealthTracker.snapshot().failedChunkCount > 0
             || systemChunkHealthTracker.snapshot().failedChunkCount > 0
         let outputLanguage = finalTranscriptOutputLanguage()
-        let rawTranscript = ChineseTranscriptionOutput.apply(
+        let mergedTranscript = ChineseTranscriptionOutput.apply(
             TranscriptFormatter.merge(
                 micSegments: protectedTranscriptInputs.micSegments,
                 systemSegments: protectedTranscriptInputs.systemSegments,
@@ -1064,6 +1064,8 @@ final class MeetingSession {
             ),
             language: outputLanguage
         )
+
+        let rawTranscript = TranscriptFormatter.applyingVocabulary(to: mergedTranscript, words: await finalVocabulary())
 
         let titleManualNotes = await manualNotesProvider?()
         let generatedTitle: String
@@ -1094,15 +1096,13 @@ final class MeetingSession {
         // Read notes last: edits made during title generation or screen-context drain
         // must participate in this request, not the earlier title snapshot.
         let manualNotes = await manualNotesProvider?()
-        var summaryConfig = config
-        (summaryConfig.useVocabularyInMeetingNotes, summaryConfig.customWords) = await summaryVocabulary()
         let formattedNotes: String
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)
             formattedNotes = try await MeetingSummaryClient.summarize(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
-                config: summaryConfig,
+                config: config,
                 template: templateSnapshot,
                 existingNotes: nil,
                 manualNotesToRetain: manualNotes,
