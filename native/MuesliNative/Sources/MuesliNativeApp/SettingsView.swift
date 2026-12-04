@@ -2440,6 +2440,10 @@ struct SettingsView: View {
             meetingSummarySettingsSection
 
             settingsSection("Meeting Notes") {
+                settingsCompactRow("Use vocabulary in meeting notes", description: "Apply saved spellings and aliases when generating notes.") {
+                    settingsControl("use_vocabulary_in_meeting_notes")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Default template", controlWidth: meetingControlWidth) {
                     settingsControl("meeting_template")
                 }

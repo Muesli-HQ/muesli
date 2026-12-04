@@ -807,7 +807,8 @@ final class MeetingSession {
         fputs("[meeting] recording discarded\n", stderr)
     }
 
-    func stop(template: MeetingTemplateSnapshot? = nil, onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
+    func stop(template: MeetingTemplateSnapshot? = nil, summaryVocabulary: @MainActor () -> (enabled: Bool, words: [CustomWord]),
+              onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
         let finalBackend = config.finalMeetingBackend(selected: selected)
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .live],
@@ -1093,13 +1094,15 @@ final class MeetingSession {
         // Read notes last: edits made during title generation or screen-context drain
         // must participate in this request, not the earlier title snapshot.
         let manualNotes = await manualNotesProvider?()
+        var summaryConfig = config
+        (summaryConfig.useVocabularyInMeetingNotes, summaryConfig.customWords) = await summaryVocabulary()
         let formattedNotes: String
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)
             formattedNotes = try await MeetingSummaryClient.summarize(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
-                config: config,
+                config: summaryConfig,
                 template: templateSnapshot,
                 existingNotes: nil,
                 manualNotesToRetain: manualNotes,

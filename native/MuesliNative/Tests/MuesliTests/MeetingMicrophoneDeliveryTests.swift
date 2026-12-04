@@ -521,7 +521,21 @@ struct MeetingMicrophoneDeliveryTests {
             systemAudioCapture: ContractSystemAudio(), aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor(output: 0.5)))
         try await session.testingStartCapture()
         try producer.emit([1, 2, 3], at: 100) // Partial AEC frame must be cleaned before production Stop finalizes the writer.
-        let result = try await session.stop(template: selected)
+        let vocabulary = OSAllocatedUnfairLock(initialState: [CustomWord]())
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let savedWord = CustomWord(word: "Rolf", aliases: ["Wolf"])
+        session.onProgress = { stage in
+            if case .summarizingNotes = stage {
+                vocabulary.withLock { $0 = [savedWord] }
+            }
+        }
+        let result = try await session.stop(template: selected, summaryVocabulary: {
+            reads.withLock { $0 += 1 }
+            let current = vocabulary.withLock { $0 }
+            #expect(current == [savedWord])
+            return (true, current)
+        })
+        #expect(reads.withLock { $0 } == 1)
         defer {
             for url in [result.retainedRecordingURL, result.systemRecordingURL].compactMap({ $0 }) {
                 try? FileManager.default.removeItem(at: url)
