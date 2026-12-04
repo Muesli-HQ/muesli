@@ -151,10 +151,13 @@ Deployment: install the PR tests workflow in Muesli-HQ/muesli-private-ci on
 main. Create a public-repo environment named m5-dispatch restricted to the
 main branch; store M5_DISPATCH_TOKEN there (a fine-grained token restricted
 to the private repository, Actions read/write). Never put this credential
-in public repository secrets or a PR job. Log in to the macOS desktop as `githubci`
-and start the runner in Terminal with `cd ~/actions-runner && caffeinate -i ./run.sh` for the desired work period.
-The native UI tests use AppKit’s pasteboard service. An SSH-only login can
-accept jobs while lacking that service.
+in public repository secrets or a PR job. Log in to the macOS desktop as
+`githubci` so the runner's LaunchAgent starts and the native UI tests have
+access to AppKit's pasteboard service. The desktop can stay locked.
+The LaunchAgent uses `caffeinate -i` to keep the Mac available for jobs.
+The private workflow runs the core and dictation/transcription shards under
+`caffeinate -du` to wake the display and hold it awake until each shard exits.
+Between those steps the display can sleep normally.
 Only after configuration, enable the repository variable M5_CI_ENABLED=true.
 An offline runner can queue work; removal of the label replaces the public
 check, and already-running private tests can be cancelled in private Actions.
