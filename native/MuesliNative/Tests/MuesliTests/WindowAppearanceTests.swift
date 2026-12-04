@@ -10,6 +10,39 @@ import TelemetryDeck
 @Suite("WindowAppearance", .serialized)
 struct WindowAppearanceTests {
 
+    @Test("Status refreshes preserve tracked submenu items until the next opening", arguments: [true, false])
+    func statusMenuTracking(updateBeforeOpen: Bool) throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let controller = MuesliController(runtime: runtime, dictationStore: store,
+                                         configStore: makeTestConfigStore(supportDirectory: directory))
+        let menu = NSMenu()
+        let status = StatusBarController(controller: controller, runtime: runtime, menu: menu)
+        if updateBeforeOpen { status.menuNeedsUpdate(menu) }
+        status.menuWillOpen(menu)
+        if !updateBeforeOpen { status.menuNeedsUpdate(menu) }
+        let parent = try #require(menu.item(withTitle: "Time Turner"))
+        let submenu = try #require(parent.submenu)
+        let settings = try #require(submenu.item(withTitle: "Time Turner Settings…"))
+        for _ in 0..<3 {
+            status.refresh()
+            status.menuNeedsUpdate(menu)
+        }
+        #expect(menu.item(withTitle: "Time Turner") === parent)
+        #expect(parent.submenu?.item(withTitle: "Time Turner Settings…") === settings)
+        status.menuDidClose(menu)
+        status.menuWillOpen(menu)
+        status.menuNeedsUpdate(menu)
+        let reopened = try #require(menu.item(withTitle: "Time Turner"))
+        #expect(reopened !== parent)
+        status.menuDidClose(menu)
+    }
+
     @Test("Sidebar order restores defaults, removes unknown/duplicate IDs and appends new tabs")
     func sidebarOrderRecovery() {
         #expect(SidebarOrder.tabs(from: "") == SidebarOrder.defaults)
@@ -368,6 +401,35 @@ struct WindowAppearanceTests {
         }
         #expect(editors(in: host).first === original)
         #expect(original.string.isEmpty)
+
+        // At minimum window height a picker must not consume another row in the dock.
+        window.setContentSize(NSSize(width: 850, height: DashboardWindowLayout.minimumContentHeight))
+        window.makeFirstResponder(original)
+        func editorRect() async throws -> CGRect {
+            try await Task.sleep(for: .milliseconds(75))
+            host.layoutSubtreeIfNeeded()
+            return original.convert(original.visibleRect, to: host)
+        }
+        original.insertText("x", replacementRange: original.selectedRange())
+        let beforeSuggestions = try await editorRect()
+        original.insertText("/", replacementRange: NSRange(location: 0, length: 1))
+        let withSuggestions = try await editorRect()
+        #expect(withSuggestions.height > 0 && host.bounds.contains(withSuggestions))
+        #expect(abs(withSuggestions.minY - beforeSuggestions.minY) < 1)
+        let point = NSPoint(x: withSuggestions.midX, y: withSuggestions.midY)
+        let pointerTarget = host.hitTest(host.convert(point, to: host.superview))
+        #expect(pointerTarget === original || pointerTarget?.isDescendant(of: original) == true)
+        #expect(window.firstResponder === original)
+        original.insertText("project", replacementRange: original.selectedRange())
+        _ = try await editorRect()
+        let tabKey = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48))
+        original.keyDown(with: tabKey)
+        _ = try await editorRect()
+        #expect(coordinator.composerDraft.hasPrefix("$project-brief "))
+        #expect(window.firstResponder === original)
+        coordinator.composerDraft = ""
         controller.appState.selectedTab = .meetingChat
         for _ in 0..<5 {
             await Task.yield()

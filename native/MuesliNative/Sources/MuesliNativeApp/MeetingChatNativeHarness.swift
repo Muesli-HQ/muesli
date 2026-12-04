@@ -46,13 +46,13 @@ enum MeetingChatNativeHarness {
 
     @MainActor static func run(question: String, evidence initial: MeetingChatEvidence,
         history: [MeetingChatTurn], config: AppConfig, sessionID: UUID,
-        generator: any MeetingTextGenerating, skill: MuesliHistoryTask? = nil, skillCatalog: [MuesliHistoryTask] = [], discovery: Bool = false, library: Bool = false,
+        generator: any MeetingTextGenerating, skill: MuesliHistoryTask? = nil, skillCatalog: [MuesliHistoryTask] = [], discovery: Bool = false, library: Bool = false, mcp: MeetingChatMCP? = nil,
         validateContext: @escaping () async throws -> Void = {},
         execute: @escaping (MeetingChatToolCall, MeetingChatEvidence) async throws -> MeetingChatToolResult,
         activity: (MeetingChatToolCall, Bool) -> Void,
         progress: (String) -> Void,
         reasoningSummary: @escaping @MainActor @Sendable (Int, String) async -> Void,
-        rollingSummary: String? = nil, budget: MeetingChatContextBudget? = nil, attachments: PreparedChatFiles = .empty
+        control: ChatTurnControl? = nil, rollingSummary: String? = nil, budget: MeetingChatContextBudget? = nil, attachments: PreparedChatFiles = .empty
     ) async throws -> (MeetingChatAnswer, MeetingChatEvidence) {
         let budget = budget ?? MeetingChatContextBudget(config: config)
         let prompt = try MeetingChatClient.makePrompt(question: question, evidence: initial, history: history, rollingSummary: rollingSummary, budget: budget, attachmentContext: attachments.context)
@@ -75,18 +75,22 @@ enum MeetingChatNativeHarness {
         let vision = [.chatGPT, .openAI, .openRouter, .anthropic].contains(MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend))
         let skillTools = ChatSkillToolSession(skill, catalog: skillCatalog)
         var hasLibraryEvidence = false
+        var hasExternalEvidence = false
+        if mcp != nil { instructions += "\n" + MeetingChatMCP.answerGuidance }
         instructions += skillTools.guidance
         if library { instructions += "\n" + ChatLibraryCall.guidance }
         let meetings = (library || discovery || initial.coverage.eligibleMeetingCount > 0)
-        let definitions = definitions(library: library, meetings: meetings, skills: skillTools, documents: !attachments.documents.isEmpty, vision: vision)
+        let definitions = definitions(library: library, meetings: meetings, skills: skillTools, documents: !attachments.documents.isEmpty, vision: vision) + (mcp?.definitions ?? [])
         let task = MuesliNativeTask<MeetingChatToolCall, (MeetingChatAnswer, MeetingChatEvidence)>(
             instructions: instructions, user: user, tools: definitions, images: attachments.images,
             allowedAnswerStatuses: {
                 ["insufficient_evidence"]
                     + ((hasLibraryEvidence || !attachments.isEmpty || MeetingChatClient.hasUsableConversation(history, rollingSummary: rollingSummary)) ? ["conversation"] : [])
+                    + (hasExternalEvidence ? ["external"] : [])
                     + (evidence.passages.isEmpty ? [] : ["answered"])
             }, parse: { name, arguments in
                 let tool = try call(name: name, arguments: arguments)
+                if case .mcp(let name, _) = tool, mcp?.connection.tools.contains(where: { $0.name == name }) != true { throw MeetingChatHarnessError.toolProtocol }
                 try tool.checkAccess(library: library, meetings: meetings)
                 try skillTools.check(tool)
                 if case .read(let marker) = tool, !evidence.passages.contains(where: { $0.sourceKey == marker }) {
@@ -113,6 +117,7 @@ enum MeetingChatNativeHarness {
                 pending = nil
                 if accepted {
                     hasLibraryEvidence = hasLibraryEvidence || result.hasLibraryEvidence
+                    hasExternalEvidence = hasExternalEvidence || result.hasExternalEvidence
                     skillTools.accept(tool)
                     evidence = result.evidence
                     if case .readMeeting(let id, let page) = tool {
@@ -126,10 +131,10 @@ enum MeetingChatNativeHarness {
             }, exhausted: { evidence.coverage.isPartialRecap = true }, validate: { raw in
                 try skillTools.checkFinal()
                 return (try MeetingChatClient.validateResponse(raw, evidence: evidence, history: history, detailedErrors: true,
-                    rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence), evidence)
+                    rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence, hasExternalEvidence: hasExternalEvidence), evidence)
             }, validateContext: validateContext)
         return try await MuesliTaskRunner.runNative(task, config: config, sessionID: sessionID,
-            generator: generator, budget: budget, activity: activity, progress: progress, reasoningSummary: reasoningSummary)
+            generator: generator, budget: budget, activity: activity, progress: progress, control: control, reasoningSummary: reasoningSummary)
 
     }
 }

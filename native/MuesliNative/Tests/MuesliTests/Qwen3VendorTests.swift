@@ -4,6 +4,13 @@ import Foundation
 @testable import MuesliNativeApp
 
 struct Qwen3VendorTests {
+    @available(macOS 15, *)
+    @Test func ignoresControlIDsAndPreservesTheSameSpellingFromSpeechTokens() {
+        let vocabulary = [12: "language", 13: "<", 14: "asr_text", 15: ">", 151676: "<|audio_pad|>"]
+        let ids = [12, 151704, 13, 14, 15, 151676, 151645]
+        #expect(MuesliQwen3AsrManager.decodeTokens(ids, vocabulary: vocabulary) == "<asr_text>")
+    }
+
 
     @available(macOS 15, *)
     @Test("default int8 cache directory matches the managed plan's install directory")
@@ -63,7 +70,7 @@ struct Qwen3LanguageSelectionTests {
         #expect(Qwen3AsrLanguage.auto.label == "Auto-detect")
         #expect(Qwen3AsrLanguage.pinned(.english).pinnedCode == "en")
         #expect(Qwen3AsrLanguage.pinned(.english).label == "English")
-        #expect(Qwen3AsrLanguage.allCases.count == MuesliQwen3AsrConfig.Language.allCases.count + 1)
+        #expect(Qwen3AsrLanguage.allCases.count == MuesliQwen3AsrConfig.Language.allCases.count + 2)
     }
 
     @available(macOS 15, *)

@@ -508,7 +508,7 @@ struct MuesliTaskRunnerTests {
         try store.migrateIfNeeded()
         let now = Date()
         try store.appendQuillTurn(sessionID:UUID(),turn:.init(id:UUID(),question:"orchid input",answer:"quill answer",timestamp:now.ISO8601Format(),backend:"fixture",model:"fixture"))
-        _ = try store.recordCotypistSuggestion(.init(date:now,appBundleID:"fixture.editor",appName:"Editor",trigger:"boundary",suggestionText:"private rejected suffix",acceptedText:"orchid accepted",outcome:.partial,firstWordLogProb:nil,firstMs:nil,fullMs:nil,contextSource:"field",model:"fixture"))
+        _ = try store.recordAutoTypeSuggestion(.init(date:now,appBundleID:"fixture.editor",appName:"Editor",trigger:"boundary",suggestionText:"private rejected suffix",acceptedText:"orchid accepted",outcome:.partial,firstWordLogProb:nil,firstMs:nil,fullMs:nil,contextSource:"field",model:"fixture"))
         let capture = VisualMemoryItem(id:"capture",kind:.moment,capturedAt:now,source:"Editor",bundleID:"fixture.editor",text:"orchid OCR",path:"missing.png")
         try VisualMemoryStore(root:root.appendingPathComponent("visual-memory")).save([capture])
         let recaps = try TimeTurnerRecapStore(databaseURL:db)
@@ -523,7 +523,7 @@ struct MuesliTaskRunnerTests {
         let turn = try chats.beginTurn(sessionID:chat.id,question:"search history",scope:empty,provider:"fixture",model:"test")
         let tools = ChatLibraryTools(turn:turn,databaseURL:db)
         let evidence = MeetingChatEvidence(scope:empty,passages:[],dependencies:[],coverage:.init(eligibleMeetingCount:0,evidenceMeetingCount:0,isPartialRecap:false))
-        for (kind,expected): (GlobalSearchKind,String) in [(.quill,"quill answer"),(.cotypist,"orchid accepted"),(.screenHistory,"orchid OCR"),(.chat,"orchid saved answer"),(.recap,"orchid recap")] {
+        for (kind,expected): (GlobalSearchKind,String) in [(.quill,"quill answer"),(.autoType,"orchid accepted"),(.screenHistory,"orchid OCR"),(.chat,"orchid saved answer"),(.recap,"orchid recap")] {
             let result = try await tools.execute(.search(.init(kind:kind,phrase:"orchid",app:nil,from:.distantPast,until:.distantFuture)),evidence:evidence)
             let data = Data((result.documentOutput ?? "").utf8)
             let rows = try #require((JSONSerialization.jsonObject(with:data) as? [String:Any])?["results"] as? [[String:Any]])

@@ -19,7 +19,7 @@ compatibility providers use this capability. Recap source validity is checked
 before and after inference and before persistence. No screenshots are uploaded.
 
 The Recap page's Sources menu persists optional Meetings, Dictations, Computer Use
-commands, Quill, accepted Cotypist text, saved Chat and Vidshot preferences. Time Turner is
+commands, Quill, accepted AutoType text, saved Chat and Vidshot preferences. Time Turner is
 always selected. Meetings default on; newly supported inputs require opt-in.
 Generation snapshots preferences, queries only enabled classes in the selected
 half-open day interval and preserves typed source references. Changing preferences
@@ -36,7 +36,7 @@ constrained decoding format. Provider failures never trigger a protocol fallback
 
 ## History skill and task templates
 
-Chat → **Skills** is an explicit skill picker. The built-in
+Typing `/` in the Chat composer opens the skill picker. The built-in
 `MuesliHistoryTask` registry offers `daily-recap`, `resume-work`, `project-brief`, `follow-ups`, and `find-meetings`, each with a stable ID and version. `MuesliHistorySkill` provides
 one trusted history-access instruction set. The project brief additionally takes
 a user-entered topic; it is quoted as user data, never appended to system instructions.
@@ -55,7 +55,7 @@ Time Turner cursor commands remain the exhaustive screen-history interface.
 
 `MuesliHistoryReader` provides read-only current text and content revisions for
 optional sources. The app and CLI share exclusion of deleted records, stale chat
-evidence, file-derived chats and unaccepted Cotypist suggestions. Selected-source
+evidence, file-derived chats and unaccepted AutoType suggestions. Selected-source
 read failures stop task generation with an error; they are not reported as an empty
 day. Shared validation checks OCR identity/content, full optional-text revisions,
 and meeting dependencies before publishing; individual media expiry does not
@@ -73,7 +73,7 @@ conversation memory.
 
 ## Searching saved user history
 
-Fresh general chats can search all nine classes of saved user content. Meetings use their existing citation and passage tools. For dictations, Computer Use command inputs, Quill conversations, accepted Cotypist text, saved Chat, Time Turner OCR, daily recaps, and Vidshot narration, the model uses three shared operations on native and compatibility transports:
+Fresh general chats can search all nine classes of saved user content. Meetings use their existing citation and passage tools. For dictations, Computer Use command inputs, Quill conversations, accepted AutoType text, saved Chat, Time Turner OCR, daily recaps, and Vidshot narration, the model uses three shared operations on native and compatibility transports:
 
 - `search_history(kind, query, from, until, app, cursor)` returns up to five recent, verified text previews. Null query browses the chosen class. The date interval uses inclusive start and exclusive end in local civil time. App filtering applies where app metadata exists.
   A continuation uses the same tool with the issued cursor. Consecutive pages share one activity row. An empty page with a cursor can occur when derived records fail validation.
@@ -98,6 +98,10 @@ Conversation memory retains complete raw exchanges locally. A contiguous suffix 
 
 Budgeting uses selected OpenRouter catalog context sizes and verified direct-model presets where available, with conservative operational defaults for unknown models (64K for native transports, 32K other cloud transports, 8K local/custom). These defaults are not claims about advertised model capacity. Input uses the selected model context minus output/reasoning reservation and any provider-specific input ceiling. Recent history remains bounded at 8K and rolling memory at 2K; history-compaction batches remain bounded separately at 32K. Token estimates use ASCII bytes/3 plus non-ASCII UTF-8 bytes and envelope overhead, not an exact provider tokenizer. Small local/custom windows can return a bounded context error for large evidence packets. Compaction is bounded to 16 batches and one size-repair per batch. Provider switches rebuild context from this portable memory and current exchanges; opaque provider state is not treated as portable memory.
 
+For GPT-6.2 Sol, GPT-6.2 Astra and GPT-6.1 Terra, the direct OpenAI API presets use a 1,050,000-token context window and a 922,000-token input ceiling. The signed-in ChatGPT presets use the default context windows from the Codex catalog, with 500,000 for Sol and Terra, and 272,000 for Astra. [OpenAI model catalog](https://developers.openai.com/api/docs/models) · [Codex models](https://developers.openai.com/codex/models)
+
+On GPT-6.1 Terra, the OpenAI API connection offers None and sends `reasoning.effort` as `none` when selected. The signed-in ChatGPT connection starts at Low. An unset preference defaults to Medium on both connections. Switching connections preserves the saved preference. [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra)
+
 The persistent “Partial recap” footer is removed. Source disclosures remain; coverage limitations belong in the answer only when material to the question, such as unfinished reads or incomplete requested comparisons.
 
 Provider capability selects the transport each turn. ChatGPT OAuth, OpenAI, and OpenRouter OpenAI GPT/o-series models register strict native function schemas in Responses `tools`, consume function-call events, and send results through `function_call_output`. Final answers use a native strict JSON response schema for status and Markdown; tool requests are never parsed from answer prose on this path. Gemma 4 (on-device) uses native MLX tool events after checkpoint capability detection. Ollama, LM Studio and OpenAI-compatible custom endpoints register native function tools when the selected endpoint/model advertises support or passes a synthetic API probe. Anthropic, Claude Code, other OpenRouter models, custom Anthropic-format endpoints and local models without native capability retain the JSON compatibility loop. There is no silent downgrade after a native-provider error. See the [official Responses function-calling guide](https://developers.openai.com/api/docs/guides/function-calling). ChatGPT reuses `ChatGPTAuthManager`, `ChatGPTResponsesClient`, and a stable session UUID. No new credential store, shell, arbitrary file reader, or web tool is required to answer questions over the local meeting archive. ChatGPT streams use an ephemeral session with a 120-second inactivity timeout and an absolute 180-second resource deadline; cancellation and bounded response accumulation also apply to stream events and HTTP error bodies.
@@ -106,7 +110,7 @@ The composer exposes the configured provider's model catalog and supported think
 
 The design follows the repeated model/tool cycle and explicit context management described in [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) and the separation of tool specification and runtime dispatch in [Codex's tool registry](https://github.com/openai/codex/blob/5d1fbf26c43abc65a203928b2e31561cb039e06d/codex-rs/core/src/tools/spec_plan.rs).
 
-Current limits: lexical retrieval can miss paraphrases; results arrive as complete validated answers rather than streamed tokens; tool activity is transient rather than persisted; native adapters cover ChatGPT, OpenAI, OpenRouter OpenAI GPT/o-series models, on-device Gemma and capability-selected local HTTP endpoints. ChatGPT can stream provider-designated reasoning summaries into a transient disclosure when supplied; other providers currently show operational progress only. A future streaming implementation should preserve attempt ownership and deletion invalidation before exposing partial output.
+Current limits: lexical retrieval can miss paraphrases; the signed-in ChatGPT, native OpenAI/OpenRouter Responses, and native MLX Gemma paths preview the answer as text arrives; tool activity is transient rather than persisted; native adapters cover ChatGPT, OpenAI, OpenRouter OpenAI GPT/o-series models, on-device Gemma and capability-selected local HTTP endpoints. ChatGPT can stream provider-designated reasoning summaries into a transient disclosure when supplied; other providers currently show operational progress only. Partial answer text is attempt-local and source-checked before display. Steering, repair, cancellation and invalidation clear it. Only the complete validated answer enters SQLite, export and citation navigation. Other transports display their completed answer. CLI watch exposes the same provisional text in `partialAnswer`.
 
 ## Threads and meeting relationships
 
@@ -120,7 +124,7 @@ Threads are first-class records, separate from meetings. They belong in their ow
 | `meeting_chat_dependencies` | Every source revision disclosed to a turn, including inherited history and uncited evidence |
 | `meeting_chat_passages` and index tables | Rebuildable local retrieval data |
 
-The anchor records where a conversation started; it is independent of the current set of selected meetings. Timeline, Dictations and Meetings share one dashboard-level composer. General Chat, Timeline and Dictations start new drafts with no meetings selected. An unused new draft shown in a meeting document starts scoped to that meeting; one shown in a meeting folder starts scoped to that folder only. The all-meetings browser never implies archive-wide access. Context suggestions follow only an empty, implicit draft: explicit selections (including empty), typed text, attached files and established conversations keep their scope, editor and undo identity during navigation. Users can select individual meetings through the default Specific meetings picker or `@` attachments; All saved meetings and Folder remain explicit options. Clearing every individual selection is valid and never widens to all meetings. Date filters are optional, the picker is bounded by saved-history dates through today, and future/reversed ranges are refused before scope changes or provider requests. Legacy serialized scopes retain their original meaning; an invalid legacy range must be corrected before another send. Meeting retrieval stays scoped to saved meetings; user-selected files have a separate document capability, including on the Dictations page.
+The anchor records where a conversation started; it is independent of the current set of selected meetings. Timeline, Dictations and Meetings share one dashboard-level composer. General Chat, Timeline and Dictations start new drafts with no meetings selected. An unused new draft shown in a meeting document starts scoped to that meeting; one shown in a meeting folder starts scoped to that folder only. A docked composer omits the open document from its attachment chips. The scope picker still includes it, and first input captures the page context before the draft is pinned. The all-meetings browser never implies archive-wide access. Context suggestions follow only an empty, implicit draft: explicit selections (including empty), typed text, attached files and established conversations keep their scope, editor and undo identity during navigation. Users can select individual meetings through the default Specific meetings picker or `@` attachments; All saved meetings and Folder remain explicit options. Clearing every individual selection is valid and never widens to all meetings. Date filters are optional, the picker is bounded by saved-history dates through today, and future/reversed ranges are refused before scope changes or provider requests. Legacy serialized scopes retain their original meaning; an invalid legacy range must be corrected before another send. Meeting retrieval stays scoped to saved meetings; user-selected files have a separate document capability, including on the Dictations page.
 
 The separate controller method `showMeetingChat(meetingID:)` can resume the newest anchored conversation that still explicitly includes the requested meeting, or prepare a draft when none exists. This method refuses meeting-specific entry while a response or chat update is active; it is not the ordinary saved-meeting selection path. Archive-wide chats which merely cited a meeting are not selected by this anchor lookup.
 
@@ -138,7 +142,7 @@ Chat storage is local SQLite. These records are not yet part of CloudKit synchro
 
 The interface uses SwiftUI and the existing Muesli theme: differentiated user messages, readable answer width, block Markdown, context selection, conversation history, actual tool activity, source disclosures, and copy/export actions. Sidebar Chat shows previous threads with the same persistent composer beneath them; choosing a thread opens its conversation. New chat clears the current draft in place. The persistent composer occupies one bottom safe-area inset across Timeline, Dictations and Meetings, keeping the last content rows reachable. It is a real editable input, not a collapsed launcher. The idle dock uses a slim single-line density across the available width with 24-point side margins. Focus or draft text reveals the footer and attachments without remounting the native editor; empty, unfocused input contracts again. “What’s on your mind?” is a non-hit-testing placeholder shown only for an empty draft, including after typing, paste or dictation. Sending opens an inline conversation above the composer; hiding the conversation leaves the editor mounted. The composer grows with its content from 34 to 144 points. Citations group by meeting while retaining each original numbered passage, source type, timestamp when present, and an excerpt preview that opens the exact passage. The local `AIElementsSwift` package supplies chat components and generated Lucide icons, including brain/chevron reasoning disclosures and wrench/status tool cards. Apache-2.0 and ISC/MIT licenses and notices are retained in the package and repository NOTICE.
 
-[AI Elements tools](https://elements.ai-sdk.dev/components/tool) and [sources](https://elements.ai-sdk.dev/components/sources) provide useful interaction patterns, rather than code that can be directly ported from React. The UI shows operations actually executed. During provider waits, neutral status phrases rotate every five seconds; real retrieval, validation, and repair states keep their specific labels. The [reasoning disclosure](https://elements.ai-sdk.dev/components/reasoning) displays only provider-supplied ChatGPT reasoning-summary events, never raw reasoning or encrypted content. The request opts into `summary: auto` for supported reasoning models, consuming the dedicated [Responses reasoning-summary events](https://developers.openai.com/api/reference/resources/responses/streaming-events/). Availability depends on the provider/model; an accepted request can return no summary. Summaries and tool activity are transient, associated with the latest run, and cleared on stop, retry, or source invalidation. They are not saved in chat history. Event callbacks verify the persisted attempt and source validity before publishing; source validation runs off the main actor and caches against source mutation version.
+[AI Elements tools](https://elements.ai-sdk.dev/components/tool) and [sources](https://elements.ai-sdk.dev/components/sources) provide useful interaction patterns, rather than code that can be directly ported from React. Both chat surfaces show the running tool in an expandable row. Its label shimmers during execution, and MCP rows identify the selected connection and tool. The validated answer occupies the same Markdown view as its source-checked stream preview. The activity disclosure shows the step count above the answer, and only final citations are interactive. During provider waits, Chat cycles through 20 shuffled status phrases at five-second intervals. A highlight sweeps across the label independently of that rotation. Reduce Motion keeps the text static between wording changes. Retrieval, validation, and repair keep their specific labels. The [reasoning disclosure](https://elements.ai-sdk.dev/components/reasoning) displays only provider-supplied ChatGPT reasoning-summary events, never raw reasoning or encrypted content. The request opts into `summary: auto` for supported reasoning models, consuming the dedicated [Responses reasoning-summary events](https://developers.openai.com/api/reference/resources/responses/streaming-events/). Availability depends on the provider/model; an accepted request can return no summary. Summaries and tool activity are transient, associated with the latest run, and cleared on stop, retry, or source invalidation. They are not saved in chat history. Event callbacks verify the persisted attempt and source validity before publishing; source validation runs off the main actor and caches against source mutation version.
 
 Meeting choices load from saved metadata without waiting for the passage index. The composer supports caret-aware `@` searches across saved meeting titles, with dated results, keyboard navigation, and removable context chips. It uses an AppKit `NSTextView` bridge for caret and IME handling on macOS 14. Attaching a meeting switches archive/folder context to explicit meetings and clears date filters; subsequent attachments accumulate. Removing the final attachment preserves an empty scope. Prior Ask Meetings chats are not selectable sources.
 
@@ -179,8 +183,7 @@ history when the switch is turned off.
 
 ## Original-file attachments
 
-The paperclip sits on the right of the bottom controls row, immediately before
-Send/Stop, and accepts images, PDFs, Markdown (`.md`/`.markdown`) and plain text
+Choose **+ → Attach files…** on the left of either composer to attach images, PDFs, Markdown (`.md`/`.markdown`) and plain text
 (`.txt`). The controls expand when the composer is focused or has a draft.
 muesli stores original-file bookmarks (security scoped in sandboxed hosts;
 ordinary bookmarks in the unsandboxed app),
@@ -409,3 +412,55 @@ requests through the same prepared model. Every batch includes the instruction a
 protocol budget; older and completed tasks are not silently omitted. Task mutations
 can retry reconciliation independently of recap generation. Completion, reminders
 and deletion remain user-owned state throughout publication.
+
+## Local Chat clients
+
+The running app owns Chat execution for its lane. Its bundled CLI connects over
+an owner-only Unix socket. Both ends verify the peer's code signature. Run
+`muesli-cli chat ask "Which dates were promised?" --meeting 42 --jsonl` with
+the CLI inside the desired app bundle. A new CLI thread and its first question commit together only if the source version captured at registration still matches. Clearing history invalidates an older queued registration. Status replies read the saved turn after file validation and the handoff from the app coordinator, so a committed source deletion removes the answer and citations from the reply. The first line identifies the thread,
+turn and attempt. Without `--jsonl`, ask and follow return after registration.
+Use `chat active` to discover the active turn started from either client. Use
+`chat follow <thread> <question>`, `chat watch <turn>`, or
+`chat steer <turn> --attempt <attempt> <message>`. Stop uses the same pair of
+IDs. Stop cancels generation immediately and awaits the SQLite state change before
+replying. A turn that already finished keeps its saved result, and a retry with a
+new attempt ID cannot be acknowledged by the earlier stop. Each CLI reply has a 30-second deadline, including partial replies. Watching a responsive app can continue for the full turn. Closing the terminal detaches the observer. A new CLI turn leaves the
+app's selected thread and composer draft alone. Only one attempt executes per
+lane. Private Chat stays inside the app. Independent history and meeting CLI
+commands continue to use their existing stores while Chat runs.
+
+Turn snapshots carry ordered activity events. The composer can submit guidance
+on the selected active thread. The next inference incorporates the user's
+update. Undispatched tools from a superseded plan are skipped, including when steering arrives during compaction. A response that was in flight before steering is superseded before tool
+dispatch or publication. A successful answer retains the additional user input
+with its question. Under context pressure the active model can summarize quoted
+tool results into attempt-local working notes. Continued reads use the same tool
+scope, issued handles, citation registry and cumulative call limit. Incomplete
+native call batches and opaque reasoning never enter working notes. A single
+result that cannot fit still uses the bounded partial-answer path.
+
+### External MCP tools
+
+Type `@` and choose an enabled MCP server by name to insert an inline mention. Return, Tab or a click selects the server for that message. In a fresh meeting-note chat, the open note supplies the meeting context alongside the connection. Clearing an unsent general draft allows it to pick up the next open note. Editing or deleting the selected server name releases its grant. Plain text alone grants no access.
+
+The composer’s **+ → MCP connections…** action opens Settings → Experimental → MCP connections directly when no tools are enabled. When tools are enabled, the picker also offers **Manage connections**. In Settings, **Import from Codex** and **Import from Claude Code** discover configured servers using the installed CLI. Choose a project folder for project-scoped connections. Select **Import** next to a server to save a lane-local copy. Codex discovery uses `mcp list --json` and fetches the selected server with `mcp get --json` to preserve its tool filters. Claude Code’s `mcp list` checks server health. muesli uses the corresponding user, project or local JSON definition for exact arguments and headers, and resolves Claude environment references when opening the connection. Servers requiring a separate Claude sign-in and host-managed connectors that lack a portable configuration are identified in the list. **Add connection → From server URL** accepts a Streamable HTTP endpoint and an optional bearer-token environment variable. Manual Codex JSON import remains available. Inspect tools connects to the endpoint or launches the configured executable. Enable individual tools, then use **+ → MCP connections…** to select the server for one message. The model chooses whether to inspect a tool’s schema or call it. Arguments can include meeting content. Tool output goes to the selected chat model. Successful external results enable the external-only answer status. Mixed meeting and external answers use the answered status and require current meeting citations.
+
+The bundled CLI manages the same connections. For Dev B, set `cli=/Applications/MuesliDevB.app/Contents/MacOS/muesli-cli`, then use:
+
+```sh
+codex mcp get NAME --json | "$cli" mcp import -
+"$cli" mcp tools NAME
+"$cli" mcp enable NAME TOOL
+"$cli" chat ask "Use TOOL to answer my question" --mcp NAME --jsonl
+"$cli" mcp disable NAME TOOL
+"$cli" mcp remove NAME
+```
+
+Settings changes to MCP grants use the manual settings executor. The app writes manifests off the main actor, checks the inspected revision under the CLI’s shared lock, and reads the saved grant back from disk. Voice commands cannot change these permissions.
+
+The client uses POST for HTTP requests and accepts JSON and SSE replies. It does not subscribe to unsolicited server events. It limits each HTTP response (including streamed SSE bytes) and each newline-delimited stdio frame before SDK decoding. Inspection allows 36 MiB per catalog page. Chat allows 256 KiB per wire response and 24,000 bytes of decoded tool text. Exceeding the wire budget closes the connection.
+
+The Swift MCP client supports stdio and Streamable HTTP with text tool results. A stdio server uses its own installed executable, arguments, working directory, and configured environment. HTTP redirects must stay on the configured scheme, host and effective port. HTTP servers can use static headers, environment-backed headers, or a bearer-token environment variable. Referenced variables need to be available to the process making the connection (the app for chat). Codex-managed OAuth sessions and host-specific plugin UI or hooks are outside the export. Imported literal credentials are held in the lane’s user-private MCP configuration files. CLI list output omits them.
+
+The native and compatibility model adapters share tool grants and execution. Imported connections start with zero grants, and the importer honors the export’s tool allowlist and denylist. Settings lists unreadable manifests separately so they can be removed and imported again. The CLI reports their names on stderr and supports the same recovery with `mcp remove`. A failed handshake closes the session and its local server process. The client opens lazily, checks the grant revision on use, and closes at turn completion or cancellation. A later message or retry requires a fresh selection to use an external connection. Select the server in the same thread before clicking **Try again**.

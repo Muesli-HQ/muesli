@@ -10,6 +10,20 @@ Retrieval initializes its FTS index lazily, and `importGranola` creates import
 provenance on demand. `TimeTurnerRecapStore` lazily creates the local daily-recap
 table when the Recap tab is first used. Update this guide whenever these schemas change.
 
+The onboarding workflow selection lives in app configuration and the local
+onboarding-progress JSON. The legacy value `everything` means Voice Notes,
+Dictation, and Meetings. New selections serialize their capability IDs in order,
+joined by `_and_`, including `time_turner` when explicitly selected. The
+Time Turner capture switch is a separate preference.
+
+Personal dictionary entries live in the app configuration under `custom_words`. The boolean `use_vocabulary_in_meeting_notes` defaults to false, including for older configurations. The existing key also controls vocabulary in finalized meeting transcripts. When enabled, recording finalization, audio import, and explicit re-transcription apply exact vocabulary spellings and aliases to the speech saved in `meetings.raw_transcript`. Notes are generated from that saved text. Re-generating notes uses the existing transcript as stored. Upgrading does not rewrite historical meetings.
+The optional `aliases` string array lists additional spoken forms for an entry.
+Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
+word itself, while an explicit replacement (including an empty string) retains
+its existing meaning. Portable dictionary JSON uses the same fields without IDs.
+
+The app scans legacy pairs without `kind` once, before grouping, for replacements containing whitespace, email addresses, URLs with a host, or bare domains (including ones with a path). The replacement alone determines eligibility, so a domain-to-domain spelling correction is also offered for review. Pairs stay in Words until the user chooses Add to Shortcuts. `shortcut_upgrade_suggestions` in local config holds the pending trigger, expansion, vocabulary entry ID, and whether grouping created that entry. Malformed review items are skipped individually. An empty array records completion. Each decision saves the remaining queue and dictionary together. Portable dictionary exports contain only entries. Later imports and newly saved aliases do not start an upgrade review.
+
 ## Where the database lives
 
 The database filename is `muesli.db` inside the active app's Application
@@ -73,7 +87,7 @@ can finish in the background. Turning the flag off never makes a private
 or revoked session saveable. No token enters telemetry, exports or CloudKit.
 
 Normal dictations, recovery retries, Quill turns/late previews, CUA commands and
-traces, and Cotypist suggestions refuse local content writes under this policy.
+traces, and AutoType suggestions refuse local content writes under this policy.
 Already-saved records from other devices sync normally, including iPhone dictations.
 Meeting records, notes and audio/video retain their existing
 storage behavior. Existing history is not deleted. Settings/preferences remain
@@ -87,7 +101,7 @@ in-memory workspace is isolated by privacy epoch and discarded on mode changes
 or process exit. Existing durable chat sessions are not copied into it. Chat
 source validation still applies; private answers must not reuse deleted evidence.
 
-Time Turner and Cotypist pause without changing their enablement preferences.
+Time Turner and AutoType pause without changing their enablement preferences.
 Pending captures recheck admission before file/database writes. Recaps can be
 generated and displayed but are not saved. Dictation and Quill recovery backups
 are suppressed; temporary working audio follows normal completion/cancellation
@@ -95,6 +109,23 @@ cleanup. Content-bearing debug logs stay suppressed for the rest of a process
 that has entered Privacy mode. Anonymous finite lifecycle events remain governed
 by the separate analytics switch; unsaved private dictations do not contribute
 to the saved-word baseline or daily word counts.
+
+### Retained long dictations
+
+When enabled in Settings → Dictations, a completed recording longer than the
+chosen threshold (minimum one minute) can be replayed or retranscribed from its
+history row. `dictation_audio(dictation_id PRIMARY KEY, wav BLOB NOT NULL)`
+links the row to the local file `<database filename> Recordings/Dictation-<id>.wav`
+beside the database. An empty blob denotes file storage. Older nonempty blobs
+are promoted atomically on first access. Finder, playback and retranscription use
+the same WAV. History queries project existence without reading the audio. The local `dictation_waveforms(dictation_id PRIMARY KEY, preview BLOB NOT NULL)`
+table caches the meeting player’s compact peak and duration format. Its foreign key
+cascades on audio deletion. Older recordings populate this cache on first display.
+Local and synced tombstones delete the attachment row through a trigger. The store removes orphaned WAVs after deletion and at startup. WAV data
+and its availability are excluded from text sync and serialized history records.
+A local retranscription updates text, word count, model identity and sync state
+on the existing live row after successful recognition. Failed-recording recovery
+continues to use its independent archive regardless of this preference.
 
 ### Local word analytics checkpoint outside SQLite
 
@@ -143,6 +174,13 @@ Observer reads cannot hydrate the owner's save baseline. The standalone CLI
 reads OpenRouter credentials without migrating or deleting legacy files; migration
 requires the app or its bundled CLI. Rotated ChatGPT tokens remain only in memory
 if Keychain persistence fails, with a retry on their next use.
+
+### Canary dictation language pair
+
+Local `AppConfig` JSON stores the Canary source and target language codes in
+`canary_language_pair`, for example `de-en`. Matching codes select transcription.
+Translation requires English on one side. When the field is missing, malformed,
+or unsupported, decoding uses `en-en` and preserves the remaining settings.
 
 ### App formatting preferences outside SQLite
 
@@ -235,7 +273,7 @@ see [MedASR setup](docs/medasr.md).
   field.
 - People, folders, computer-use traces, live checkpoints, resume snapshots,
   media paths and video records, chat history and memory, import provenance,
-  destination-app attribution, Cotypist typeahead history, and Insights data are
+  destination-app attribution, AutoType typeahead history, and Insights data are
   local-only.
 - Global search uses the local FTS5 projections described below; legacy scoped
   searches may still use parameterized `LIKE` queries. Ask Meetings has a separate
@@ -249,6 +287,7 @@ see [MedASR setup](docs/medasr.md).
 
 ```mermaid
 erDiagram
+    dictations ||--o| dictation_audio : "locally retained WAV"
     dictations ||--o| computer_use_traces : "has optional trace"
 
     meeting_folders ||--o{ meeting_folders : "contains child folders"
@@ -333,6 +372,48 @@ meeting, or iPhone meeting record.
   `follow_up_to_record_name` across devices
 - Sync/tombstone bookkeeping: `updated_at`, `deleted_at`, `cloud_*`,
   `last_synced_at`, `sync_dirty`
+
+
+New locally created meetings use `notes_layout_version = 1`: `manual_notes`
+is the editable user document (including inline image references), and
+`formatted_notes` is independently editable generated output. Summary requests
+read current user notes plus the transcript; they never reconstruct user notes
+from generated output or feed a previous summary back into a new-layout request.
+Saving a summary must not modify user notes. Completed meetings expose Summary,
+Your notes, and Transcript; full exports include both note documents.
+
+The layout column defaults to 0. Installing the update or opening an existing
+meeting does not rewrite either document. On the first replacement summary,
+the same SQLite update saves the new summary and switches the row to layout 1.
+For an ordinary completed legacy record, the old visible combined document
+becomes editable Saved notes; the historical manual document is retained
+verbatim in nullable `previous_notes`. When finishing a recording/resume or
+regenerating a Granola import, the live/imported manual document remains the
+editable source and the old formatted document becomes Previous notes. Neither
+path attempts to infer authorship. Later generations never append or replace
+Previous notes; it is available in the summary disclosure and full export,
+but is not provider input. Template selection alone does not convert a record.
+
+Missing layout metadata defaults to legacy. Sync carries `notesLayoutVersion`
+and the optional `previousNotes` text; older clients omitting these fields
+must not downgrade the layout or erase the preserved document. Tombstones
+clear note text, including the previous document. Image bytes stay local.
+
+Meeting notes may contain `![Image](muesli-note-image:<UUID>)` references,
+optionally with `?width=<points>` for the displayed size. The width does not
+change the image sent to a summary provider. Summary requests use a temporary,
+bounded JPEG representation for unsupported formats or large images; the
+stored original remains unchanged. Original image files are stored locally under `Meeting Note Images/`
+in the active Application Support directory. Image bytes do not enter SQLite,
+CloudKit, retrieval indexes, or telemetry. Synced note text can therefore refer
+to an image unavailable on another device; views show an unavailable image and
+summary generation fails visibly instead of silently omitting that context.
+Markdown export copies available referenced files into a sibling assets folder
+and marks unavailable images in the exported document. Image
+references are opaque identifiers, not paths or permission to read arbitrary files.
+Unreferenced image files are retained for now, including after an image or its
+meeting is deleted; undo and shared Markdown references must be accounted for
+before introducing garbage collection.
 
 Calendar IDs are lookup metadata, not unique meeting identities. A calendar
 occurrence can be recorded more than once.
@@ -421,6 +502,11 @@ with existing chat answers and original-file dependencies persisted as before.
 There are no new SQLite columns, sync fields, telemetry or exported tool payloads.
 
 ### Chat threads, memory, and retrieval
+
+Completed turns may include ordered `steeringMessages` in their JSON body. Global search and the saved-chat history reader include these messages after the original question.
+Older bodies decode with no updates. Retry and rolling memory include the
+original question and its accepted updates. Live activity and working
+checkpoints are attempt-local and are not serialized.
 
 A thread is independent of a meeting: one meeting can have multiple chats, and a
 chat can use multiple meetings. All chat tables are local-only. The full harness
@@ -553,10 +639,10 @@ optional run-length BLOB. It survives later text edits because it describes the
 original speech. Deletion removes it. Unlike the Insights token caches, it cannot
 be reconstructed from edited transcript text; older dictations are not backfilled.
 
-### Cotypist typeahead history
+### AutoType typeahead history
 
-Experimental, dev builds only. Written by `DictationStore.recordCotypistSuggestion`
-when the Cotypist input method reports what happened to a suggestion it showed.
+Experimental, dev builds only. Written by `DictationStore.recordAutoTypeSuggestion`
+when the AutoType input method reports what happened to a suggestion it showed.
 Local-only: neither table has sync identity or participates in iCloud sync.
 
 #### `cotypist_suggestions`
@@ -578,7 +664,7 @@ Local-only: neither table has sync identity or participates in iCloud sync.
 
 #### `cotypist_sessions`
 
-- A run of Cotypist use in one app, the timeline record. An accepted suggestion
+- A run of AutoType use in one app, the timeline record. An accepted suggestion
   joins the app's open session or starts one; a suggestion that wasn't taken only
   counts toward an open session. Ten minutes without a suggestion in that app
   (`last_activity_at`, Unix time) closes it.
@@ -797,7 +883,7 @@ AppConfig, SQLite, CloudKit, exports or CLI output.
 ### Time Turner observations (agent retrieval)
 
 The device-local catalog is `visual-memory/catalog.sqlite` under the selected
-app's Application Support directory. Schema version **2** adds independent screenshot retirement and durable cleanup queues.
+app's Application Support directory. Schema version **4** adds display identity and a normalized capture/app relation. Version 3 aligns FTS row IDs; version 2 adds independent screenshot retirement and durable cleanup queues.
 The existing `time_turner_captures` table remains the chronological observation contract;
 no activity or inferred-insight table is introduced.
 
@@ -807,10 +893,83 @@ no activity or inferred-insight table is introduced.
 | `captured_at_unix`, `captured_at_utc` | Capture request time: fractional Unix seconds are authoritative; UTC text is millisecond display precision. |
 | `capture_completed_at_unix` | Completion of screenshot acquisition; nullable for older captures. |
 | `bundle_id`, `app_name`, `window_title`, `source` | Observed app/window identity and display label. Legacy app names are best-effort; missing window titles stay NULL. |
+| `display_uuid`, `display_name`, `display_id` | Optional whole-display identity. UUID identifies the display across sessions; numeric ID is session-local. Focused-window/older observations have NULLs. |
 | `ocr_text` | Recognized visible text. Untrusted evidence, not instructions or inferred user intent. |
 | `media_relative_path`, `archive_frame_index` | Optional-to-consume evidence locator. A non-null path does not guarantee a file exists; frame index is an archive offset, not wall-clock time. |
 | `media_deleted_at_unix` | Nullable screenshot retirement time (Unix seconds); non-null means OCR-only history. The locator is historical and must not be used to retrieve media. |
 | `pixel_width`, `pixel_height`, `media_bytes` | Media metadata; bytes belong to the shared file and must not be summed per archived frame. |
+
+`time_turner_capture_apps(capture_id, bundle_id, app_name)` associates one observation
+with its included apps, with a `(capture_id, bundle_id)` primary key and indexed
+bundle/name lookups. Focused captures have one app row; a display can have several.
+Whole-display observations leave the singular `bundle_id` empty and `appName`
+unset rather than assigning all OCR to the frontmost app. App-filtered searches
+match any included app and return the screenshot once; they do not assert which
+app produced a particular word. Fully occluded windows can be present in the
+included-window metadata, so this is not a measure of attention or app usage time.
+The JSON compatibility record adds optional `display: {id, uuid, name}` and
+`includedApps: [{bundleID, name}]`; older records decode with both absent.
+Version 4 backfills focused capture apps and maintains display/app projections
+through triggers on every store write, including compaction and retention. During
+upgrade, malformed optional app entries are removed from the stored observation;
+valid app entries, focused-window attribution and OCR remain available.
+Screenshot expiry keeps app rows; history/explicit deletion removes them.
+CLI history/search/get expose these optional fields. The internal chat `screens`
+projection lists included app names in `app` and the display in `title`.
+
+Settings stores `time_turner_capture_scope` as `focused` (the compatible default)
+or `all_displays`, plus `selected_displays` for an explicit monitor selection.
+`time_turner_selected_displays` is a local config dictionary of stable CoreGraphics
+display UUIDs to last-known display names, decoding to an empty dictionary in older
+configs. Setup restores the saved scope. Selected displays previews connected monitors
+and saves an explicitly edited selection at Finish;
+settings offers the same picker. Disconnected selections persist across restarts.
+New monitors are not implicitly selected; an empty or disconnected selection never
+falls back to another monitor. Selection changes invalidate in-flight capture.
+Permission recovery preserves the existing capture scope and monitor selection.
+`time_turner_excluded_domains` is a local AppConfig string array, absent in older
+configurations (defaults to empty). Settings accepts HTTP(S) URLs or hostnames
+and saves canonical lower-case ASCII/IDNA hosts only, without paths, queries or
+credentials. A host excludes itself and its subdomains, with DNS label boundaries.
+Malformed stored rules block website capture until repaired. If an array contains
+non-string entries, Settings shows one invalid rule for them. Removing it preserves
+the other domain rules. These preferences and
+transient inspected URLs are not added to SQLite, CloudKit, telemetry, exports
+or CLI history. Existing history is not retroactively deleted.
+
+Website exclusions participate in capture-generation invalidation. When configured,
+the existing bounded AX inspection validates window documents and web-area URLs
+both before screenshots and again before OCR/encoding. Browser identity uses the
+app's HTTP(S) URL-scheme **and HTML document** registration. HTTP(S) deep-link
+registration alone does not make native apps such as Codex browsers. Native
+web views without a website address (including app-local URLs) remain eligible;
+their exposed HTTP(S) documents still undergo domain matching. This is not a
+guarantee for opaque embedded browsing surfaces; exclude their host app when needed.
+Each recognized browser window needs its own verified document. Missing/opaque
+browser URLs, unreadable browser roots, expired inspection budgets and excluded domains reject the app's
+candidate group for that cycle, including windows on secondary displays. Window
+titles, address-bar text, and ordinary hyperlink targets are not URL evidence.
+When either check detects a blocked website or cannot verify a recognized browser
+window, Time Turner discards the affected sample before OCR or storage. That sample
+contributes nothing to recaps, search indexes or CLI retrieval. A page can change
+between the accessibility checks and screenshot acquisition, so excluded content
+can go undetected. For unsupported browsing surfaces, exclude the app or pause capture.
+
+Before writing a new screenshot the store records its path in
+`pending_media_deletions`. The observation, OCR index and removal of that
+cleanup entry commit together after the final capture authorization check.
+Cancellation or a failed write leaves the capture unpublished. Maintenance
+retries removal of unreferenced media, including after restart.
+Preview images are transient and never saved to the history catalog.
+All displays captures each non-mirrored connected display
+separately and sequentially, with its actual acquisition timestamp and pixel size.
+It includes eligible normal app windows only, omitting desktop, Dock, menu bar,
+notifications, excluded apps and detected private/secure apps. This is best-effort
+private-content detection, not pixel redaction. Each display has independent
+change detection. Display enumeration is refreshed each interval; disconnection
+or changing window identity during acquisition discards that display's sample.
+Pause, lock, inactivity, meeting recording and privacy gates apply to all displays.
+Storage budgets remain shared; estimates scale with selected display count (or connected count in All displays mode).
 
 The additive local `time_turner_lifecycle` table has one row (`id=1`) with
 `capture_ready_at` as fractional Unix seconds. It is set once when Time Turner is
@@ -948,7 +1107,7 @@ Source snapshots include the source ID, title, date, excerpt, and either a typed
 capture snapshot (stable capture ID, original timestamp/OCR and media locator)
 or a revisioned `MeetingChatCitation` (meeting ID, source kind, offsets and
 revision). An optional `history` object adds enabled dictation, Computer Use command,
-Quill turn, accepted Cotypist text or saved Chat evidence, with `kind`, stable `id`,
+Quill turn, accepted AutoType text or saved Chat evidence, with `kind`, stable `id`,
 `parentID`, event `date`, `title`, bounded `text`, `textIsTruncated` and a SHA-256
 `revision` of the original content. Optional `includedInputs` records the generation
 preferences; absence decodes as the legacy Time Turner + Meetings selection. These logical references cross database boundaries; there are no
@@ -968,7 +1127,7 @@ Indexes on `(kind, source_id, day_key)` and `(kind, parent_id, day_key)` let sou
 mutation triggers invalidate dependent recaps without scanning recap JSON.
 Recap insert/update triggers rebuild that row's projection; deletion clears it.
 The lazy writer migration atomically backfills existing bodies. Source edit and
-soft/hard-delete triggers cover dictations, Quill turns/conversations, Cotypist
+soft/hard-delete triggers cover dictations, Quill turns/conversations, AutoType
 suggestions/sessions and Chat turns/sessions. Publication takes an immediate
 main-database transaction around source revalidation and insert, so a concurrent
 source mutation either precedes validation or invalidates the inserted recap.
@@ -983,7 +1142,7 @@ generations; saved recaps retain their evidence until regeneration or invalidati
 Optional classes are read off the main actor, sampled at most twice in each of
 six day buckets (12 per class), and interleaved with screen/meeting evidence under
 the shared model budget. History source text is capped at 16 KB; the revision
-covers full original text. CUA includes input only, never traces; Cotypist includes
+covers full original text. CUA includes input only, never traces; AutoType includes
 accepted text only. Quill uses each turn's timestamp. Chat has no per-message date:
 it uses the conversation update date, explicitly warns that messages may be older,
 and withholds conversations with invalid meeting evidence or file-derived turns
@@ -1036,7 +1195,7 @@ CloudKit serialization, exports, or meeting-agent retrieval scope.
   history APIs. Source IDs are used to navigate back to the authoritative store.
 - `global_search_fts`: external-content FTS5 over title/text, maintained by
   insert/update/delete triggers on `global_search_documents`.
-- `global_search_<source>_v1` (or `_v2` for meetings, Quill, Chat and recap): versioned
+- `global_search_<source>_v1` (or `_v2` for meetings, Quill, recap and AutoType, and `_v3` for Chat): versioned
   projection views and source-table triggers. Each available source is backfilled transactionally once. Subsequent
   writes refresh only the affected parent document. Schema-version checks discover
   Chat and Recap tables created after first search without reindexing all history.
@@ -1061,9 +1220,9 @@ permission to rebuild. Unrecoverable corruption remains an explicit save error.
 
 Sources are dictations, CUA **input commands only**, meetings (title, transcript,
 manual/generated notes and active participant names and emails as one result),
-Quill conversations, accepted Cotypist text, Chat conversations, recap insight
+Quill conversations, accepted AutoType text, Chat conversations, recap insight
 text, and Vidshot narration and capture metadata. CUA traces/results, unaccepted
-Cotypist suggestions, chat drafts/provider fields, rolling model memory, and
+AutoType suggestions, chat drafts/provider fields, rolling model memory, and
 recap source snapshots are deliberately excluded.
 
 Source deletion/soft deletion updates the index in the same SQLite transaction.

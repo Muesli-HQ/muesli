@@ -186,6 +186,113 @@ struct MeetingChatClientTests {
         await blockedWriter.value
     }
 
+    @Test @MainActor func firstEditInMeetingNoteSendsWithThatMeetingWithoutTagging() async throws {
+        let probe = ChatPromptProbe()
+        let (store, chat, meeting) = try coordinatorFixture(generator: probe)
+        let other = try store.insertMeeting(title: "Other note", calendarEventID: nil, startTime: Date(), endTime: Date(),
+            rawTranscript: "Unrelated synthetic passage", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil)
+        let note = MeetingChatScope(selection: .meetings([meeting]))
+        let nextNote = MeetingChatScope(selection: .meetings([other]))
+        chat.editComposerDraft("When is launch?", pageScope: note)
+        chat.prepareContextualDraft(scope: nextNote)
+        await chat.send(question: chat.composerDraft, config: AppConfig())
+        await chat.waitForIdle()
+        let turn = try #require(chat.turns.first)
+        #expect(turn.state == .completed && turn.scope == note)
+        #expect(turn.skillRecentMeetingScope == note)
+        #expect(turn.citations.map(\.meetingID) == [meeting])
+        let request = try #require(await probe.requests.first)
+        #expect(request.user.contains("Launch Friday"))
+        #expect(!request.user.contains("Unrelated synthetic passage"))
+
+        chat.showIndex()
+        chat.editComposerDraft("What changed?", pageScope: nextNote)
+        #expect(chat.scope == nextNote)
+        #expect(chat.scopeForRecentMeetingRequest == nextNote)
+    }
+
+    @Test @MainActor func retryUsesOnlyAFreshGrantInTheOriginalThread() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.db")
+        try DictationStore(databaseURL: url).migrateIfNeeded()
+        let probe = ChatScriptedReplies(replies: [#"{"status":"insufficient_evidence","markdown":"No result."}"#])
+        let chat = MeetingChatCoordinator(databaseURL: url, generator: probe)
+        await chat.waitForIdle()
+        let scope = MeetingChatScopePolicy.empty
+        let turn = try chat.store.beginTurn(sessionID: nil, question: "Check the external source", scope: scope, provider: "test", model: "test")
+        try chat.store.setTurnState(id: turn.id, state: .failed)
+        chat.selectChat(id: turn.sessionID)
+        await chat.waitForIdle()
+        await chat.retry(turnID: turn.id, config: AppConfig())
+        #expect(await probe.requests.isEmpty)
+        let definition = try MCPServerDefinition.parse(Data(#"{"name":"fixture","transport":{"type":"stdio","command":"/usr/bin/false"}}"#.utf8))
+        try chat.mcpStore.add(definition)
+        let selected = try chat.mcpStore.setTools([.init(name: "lookup", description: "", schema: "{}")],
+                                                  for: chat.mcpStore.connection("fixture"))
+        chat.composerMCPSelection = MeetingChatMCPSelection(selected)
+        await chat.retry(turnID: turn.id, config: AppConfig())
+        await chat.waitForIdle()
+        #expect(await probe.requests.first?.system.contains("call_mcp_tool") == true)
+        #expect(chat.composerMCPSelection == nil)
+        #expect(try chat.store.currentTurn(turn.id)?.state == .completed)
+    }
+
+    @Test @MainActor func clearedGeneralDraftCanUseAnInlineConnectionWithTheOpenNote() async throws {
+        let probe = ChatPromptProbe()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.db")
+        let store = DictationStore(databaseURL: url)
+        try store.migrateIfNeeded()
+        let id = try store.insertMeeting(title: "Launch", calendarEventID: nil, startTime: Date(), endTime: Date(),
+            rawTranscript: "Launch Friday", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil)
+        let chat = MeetingChatCoordinator(databaseURL: url, generator: probe)
+        let note = MeetingChatScope(selection: .meetings([id]))
+        let general = MeetingChatScopePolicy.empty
+        chat.editComposerDraft("@ex", pageScope: general)
+        chat.prepareContextualDraft(scope: note)
+        #expect(chat.scope == general)
+        chat.editComposerDraft("", pageScope: general)
+
+        let server = try MCPServerDefinition.parse(Data(#"{"name":"exa","transport":{"type":"stdio","command":"/usr/bin/false"}}"#.utf8))
+        try chat.mcpStore.add(server)
+        let connection = try chat.mcpStore.setTools([.init(name: "lookup", description: "Synthetic lookup", schema: "{}")],
+                                                    for: chat.mcpStore.connection("exa"))
+        chat.editComposerDraft("@ex", pageScope: note)
+        chat.composerDraft = "@exa "
+        var selection = MeetingChatMCPSelection(connection)
+        selection.inlineRange = NSRange(location: 0, length: 4)
+        chat.composerMCPSelection = selection
+        chat.editComposerDraft("@exa when is launch?", pageScope: note)
+        await chat.send(question: chat.composerDraft, config: AppConfig(), mcpSelection: chat.composerMCPSelection)
+        await chat.waitForIdle()
+        let turn = try #require(chat.turns.first)
+        #expect(turn.state == .completed && turn.scope == note && turn.skillRecentMeetingScope == note)
+        #expect(turn.citations.map(\.meetingID) == [id])
+        let request = try #require(await probe.requests.first)
+        #expect(request.user.contains("Launch Friday") && request.system.contains("call_mcp_tool"))
+    }
+
+    @Test @MainActor func typingInANoteRespectsAClearedSelectionUntilUserChoosesTheNote() async throws {
+        let (_, chat, meeting) = try coordinatorFixture(generator: ChatPromptProbe())
+        let note = MeetingChatScope(selection: .meetings([meeting]))
+        chat.prepareContextualDraft(scope: note)
+        #expect(await chat.removeMeetingFromScope(id: meeting))
+        let thread = try #require(chat.selectedSessionID)
+        chat.editComposerDraft("When is launch?", pageScope: note)
+        await chat.send(question: chat.composerDraft, config: AppConfig())
+        #expect(chat.needsMeetingSelection && chat.scope == MeetingChatScopePolicy.empty)
+        #expect(try chat.store.turns(sessionID: thread).isEmpty)
+        #expect(await chat.addMeetingToScope(id: meeting))
+        await chat.send(question: chat.composerDraft, config: AppConfig())
+        await chat.waitForIdle()
+        #expect(chat.turns.first?.state == .completed)
+        #expect(chat.turns.first?.sessionID == thread && chat.turns.first?.scope == note)
+    }
+
     @Test func chatGPTStreamHasAbsoluteResourceDeadline() {
         let configuration = ChatGPTResponsesTransport.sessionConfiguration()
         #expect(configuration.timeoutIntervalForResource == 180)
@@ -487,6 +594,21 @@ struct MeetingChatClientTests {
             try MeetingChatClient.validateResponse(#"{"status":"answered","markdown":"Friday"}"#, evidence: evidence())
         }
     }
+    @Test func externalResultsPreserveMeetingCitationRequirements() throws {
+        let sources = evidence()
+        func answer(_ status: String, _ markdown: String, external: Bool = true) throws -> MeetingChatAnswer {
+            let raw = try JSONEncoder().encode(["status": status, "markdown": markdown])
+            return try MeetingChatClient.validateResponse(String(decoding: raw, as: UTF8.self), evidence: sources,
+                hasExternalEvidence: external)
+        }
+        #expect(throws: MeetingChatError.self) { try answer("external", "Lookup result", external: false) }
+        #expect(throws: MeetingChatError.self) { try answer("conversation", "We ship Friday.") }
+        #expect(throws: MeetingChatError.self) { try answer("external", "We ship Friday. [[S1]]") }
+        #expect(throws: MeetingChatError.self) { try answer("answered", "We ship Friday.") }
+        #expect(try answer("external", "The directory lists Example Inc.").citations.isEmpty)
+        #expect(try answer("answered", "We ship Friday [[S1]]. The directory lists Example Inc.").citations.count == 1)
+    }
+
     @Test func acceptsExplicitInsufficientEvidence() throws {
         let answer = try MeetingChatClient.validateResponse(#"{"status":"insufficient_evidence","markdown":"The saved meetings do not say."}"#, evidence: evidence())
         #expect(answer.insufficientEvidence)
@@ -521,6 +643,90 @@ struct MeetingChatClientTests {
         #expect(body["model"] as? String == "test-model")
         #expect(request.httpMethod == "POST")
         if backend == "openai" { #expect(body["store"] as? Bool == false) }
+    }
+
+    @Test(arguments: ["anthropic", "custom_llm"], [false, true])
+    func imageSummaryPreservesAnthropicOutputPolicy(backend: String, capped: Bool) async throws {
+        var config = AppConfig()
+        config.meetingSummaryBackend = backend
+        config.anthropicModel = "claude-haiku-4-5"
+        config.customLLMModel = "claude-haiku-4-5"
+        config.customLLMFormat = "anthropic"
+        config.customLLMURL = "https://example.invalid/v1/messages"
+        config.meetingSummaryMaxOutputTokens = capped ? 5_000 : nil
+        let image = ChatImageInput(name: "synthetic", data: Data([1, 2, 3]))
+        for truncated in [false, true] {
+            let client = MeetingTextGenerationClient(credentialResolver: { _ in "synthetic" }, load: { request in
+                let data = try #require(request.httpBody)
+                let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                #expect(body["max_tokens"] as? Int == (capped ? 5_000 : 64_000))
+                #expect(body["stream"] as? Bool == !capped)
+                let messages = try #require(body["messages"] as? [[String: Any]])
+                let content = try #require(messages.first?["content"] as? [[String: Any]])
+                #expect(content.contains { $0["type"] as? String == "image" })
+                let reason = truncated ? "max_tokens" : "end_turn"
+                let payload = capped
+                    ? #"{"stop_reason":"\#(reason)","content":[{"type":"text","text":"Notes"}]}"#
+                    : [
+                        #"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Notes"}}"#,
+                        #"{"type":"message_delta","delta":{"stop_reason":"\#(reason)"}}"#,
+                        #"{"type":"message_stop"}"#
+                    ].map { "data: " + $0 + "\n\n" }.joined()
+                return (Data(payload.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+            do {
+                let text = try await client.generate(.init(system: "S", user: "U", config: config,
+                    images: [image], allowSummaryImageEndpoints: true))
+                #expect(!truncated)
+                #expect(text == "Notes")
+            } catch MeetingSummaryOutputPolicy.OutputError.outputLimitReached {
+                #expect(truncated)
+            }
+        }
+    }
+
+    @Test(arguments: ["openai", "openrouter", "ollama", "lmstudio", "custom_llm"], [false, true])
+    func imageSummaryHonorsOptionalOutputCap(backend: String, capped: Bool) throws {
+        var config = AppConfig()
+        config.meetingSummaryBackend = backend
+        config.openAIModel = "gpt-5.4-mini"
+        config.lmStudioModel = "test"; config.customLLMModel = "test"
+        config.meetingSummaryMaxOutputTokens = capped ? 5_000 : nil
+        let input = MeetingTextGenerationRequest(system: "S", user: "U", config: config,
+            images: [ChatImageInput(name: "synthetic", data: Data([1]))], allowSummaryImageEndpoints: true)
+        let request = try MeetingTextGenerationClient.makeRequest(input, credential: "synthetic")
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let limit = backend == "ollama" ? (body["options"] as? [String: Any])?["num_predict"] as? Int
+            : (body["max_output_tokens"] ?? body["max_completion_tokens"] ?? body["max_tokens"]) as? Int
+        #expect(limit == (capped ? 5_000 : nil))
+    }
+
+    @Test(arguments: ["ollama", "lmstudio", "custom_openai", "custom_anthropic"])
+    func summaryImagesUseEndpointVisionFormat(endpoint: String) throws {
+        var config = AppConfig()
+        config.meetingSummaryBackend = endpoint.hasPrefix("custom_") ? "custom_llm" : endpoint
+        config.ollamaModel = "vision-test"; config.lmStudioModel = "vision-test"
+        config.customLLMModel = "vision-test"; config.customLLMURL = "http://localhost:1234"
+        config.customLLMFormat = endpoint == "custom_anthropic" ? "anthropic" : "openai"
+        let image = ChatImageInput(name: "synthetic", data: Data([1, 2, 3]))
+        let input = MeetingTextGenerationRequest(system: "System", user: "User", config: config,
+            images: [image], allowSummaryImageEndpoints: true)
+        let request = try MeetingTextGenerationClient.makeRequest(input, credential: "synthetic")
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let user = try #require(messages.last)
+        if endpoint == "ollama" {
+            #expect((user["images"] as? [String]) == [image.data.base64EncodedString()])
+        } else {
+            let blocks = try #require(user["content"] as? [[String: Any]])
+            #expect(blocks.count == 2)
+            #expect(blocks.last?["type"] as? String == (endpoint == "custom_anthropic" ? "image" : "image_url"))
+        }
+        var chatInput = input
+        chatInput.allowSummaryImageEndpoints = false
+        #expect(throws: ChatFileError.self) { try MeetingTextGenerationClient.makeRequest(chatInput, credential: "synthetic") }
     }
     @Test(arguments: [ReasoningEffort.off, .low, .high])
     func openAIReasoningBudgetIncludesVisibleAnswer(effort: ReasoningEffort) throws {

@@ -13,11 +13,11 @@ actor MeetingChatWorker {
     func interruptPendingTurns() throws { try store.interruptPendingTurns() }
     func createChat(scope: MeetingChatScope, expectedSourceVersion: Int64? = nil, implicit: Bool = false) throws -> MeetingChatSession { try store.createSession(scope: scope, title: "New chat", expectedSourceVersion: expectedSourceVersion, allowsRequestedMeetingDiscovery: implicit) }
     func updateSession(id: UUID, title: String? = nil, scope: MeetingChatScope? = nil) throws { try store.updateSession(id: id, title: title, scope: scope) }
-    func beginTurn(sessionID: UUID, question: String, scope: MeetingChatScope, config: AppConfig, attemptID: UUID, files: [ChatFileReference] = [], skillTitle: String? = nil, recentScope: MeetingChatScope? = nil) throws -> MeetingChatTurn {
-        try validateFileSources(sessionID: sessionID)
+    func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, config: AppConfig, attemptID: UUID, files: [ChatFileReference] = [], skillTitle: String? = nil, recentScope: MeetingChatScope? = nil, implicitNewSession: Bool = false, expectedSourceVersion: Int64? = nil) throws -> MeetingChatTurn {
+        if let sessionID { try validateFileSources(sessionID: sessionID) }
         return try store.beginTurn(sessionID: sessionID, question: question, scope: scope,
             provider: MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label,
-            model: MeetingTextGenerationClient.model(config), attemptID: attemptID, fileAttachments: files, skillTitle: skillTitle, skillRecentMeetingScope: recentScope)
+            model: MeetingTextGenerationClient.model(config), attemptID: attemptID, fileAttachments: files, skillTitle: skillTitle, skillRecentMeetingScope: recentScope, implicitNewSession: implicitNewSession, expectedSourceVersion: expectedSourceVersion)
     }
     func fileReferences(urls: [URL], existing: [ChatFileReference]) throws -> [ChatFileReference] {
         try ChatFileReader.references(urls: urls, existing: existing)
@@ -91,7 +91,7 @@ actor MeetingChatWorker {
     func setTurnState(id: UUID, state: MeetingChatTurnState, error: String? = nil, attemptID: UUID?) throws {
         try store.setTurnState(id: id, state: state, error: error, attemptID: attemptID)
     }
-    func deleteChat(id: UUID) throws { try store.deleteSession(id: id) }
+    func deleteChats(ids: Set<UUID>) throws { try store.deleteSessions(ids: ids) }
     /// History for the sidebar/index plus the requested conversation, read off the main actor.
     func history(selecting sessionID: UUID?) throws -> MeetingChatHistorySnapshot {
         if let sessionID { try validateFileSources(sessionID: sessionID) }
@@ -100,6 +100,11 @@ actor MeetingChatWorker {
         let turns = try sessionID.flatMap { id in sessions.contains { $0.id == id } ? id : nil }
             .map { try store.turns(sessionID: $0) } ?? []
         return .init(sessions: sessions, hasChatHistory: hasChatHistory, turns: turns)
+    }
+    func validateClientTurnFiles(_ id: UUID) throws -> UUID? {
+        guard let turn = try store.currentTurn(id) else { throw MeetingChatError.missingSession }
+        try validateFileSources(sessionID: turn.sessionID)
+        return turn.attemptID
     }
     func hasCompletedAnswer(sessionID: UUID) throws -> Bool {
         try store.turns(sessionID: sessionID).contains { $0.state == .completed && $0.originalAnswer != nil }
@@ -158,7 +163,7 @@ actor MeetingChatWorker {
         var incomingIsPartialRecap = false
         var nextPage: Int?
         switch call {
-        case .library, .readSkill: throw MeetingChatError.invalidResponse
+        case .library, .readSkill, .mcp: throw MeetingChatError.invalidResponse
         case .findMeetings(let query):
             guard let scope = query.intersecting(turn.skillRecentMeetingScope ?? turn.scope) else {
                 return (evidence, nextSourceKey, 0, nil)
@@ -298,9 +303,11 @@ actor MeetingChatWorker {
         guard let attemptID = turn.attemptID else { return false }
         return try store.updateTitleIfAutomatic(turnID: turn.id, attemptID: attemptID, title: title)
     }
-    func finish(turn: MeetingChatTurn, answer: MeetingChatAnswer, dependencies: [MeetingChatDependency], isDraft: Bool, documentCoverage: [ChatDocumentCoverage] = []) throws -> Bool {
+    func finish(turn: MeetingChatTurn, answer: MeetingChatAnswer, dependencies: [MeetingChatDependency], isDraft: Bool, documentCoverage: [ChatDocumentCoverage] = []) throws -> MeetingChatTurn? {
         try validateFileSources(sessionID: turn.sessionID, force: true)
-        return try store.finishTurn(turnID: turn.id, answer: answer.markdown, citations: answer.citations, dependencies: dependencies, coverage: answer.coverage, isDraft: isDraft, attemptID: turn.attemptID, documentCoverage: documentCoverage.isEmpty ? nil : documentCoverage)
+        guard try store.finishTurn(turnID: turn.id, steeringMessages: turn.steeringMessages, answer: answer.markdown, citations: answer.citations, dependencies: dependencies, coverage: answer.coverage, isDraft: isDraft, attemptID: turn.attemptID, documentCoverage: documentCoverage.isEmpty ? nil : documentCoverage),
+              let saved = try store.currentTurn(turn.id), saved.state == .completed, saved.attemptID == turn.attemptID else { return nil }
+        return saved
     }
 }
 
@@ -343,8 +350,18 @@ final class MeetingChatCoordinator {
     @ObservationIgnored private var privacyGeneration = 0
     private(set) var activeRequestID: UUID?
     private(set) var activeTurnID: UUID?
-    private var activeSessionID: UUID?
-    private(set) var phase = ""
+    private(set) var activeSessionID: UUID?
+    private(set) var turnControl: ChatTurnControl?
+    var canSteerSelection: Bool {
+        activeTurnID != nil && activeSessionID == selectedSessionID && turnControl?.closed == false
+    }
+    private(set) var phase = "" {
+        didSet {
+            if !phase.isEmpty, oldValue != phase, turnControl?.attemptID == activeRequestID {
+                turnControl?.record(.phase, phase)
+            }
+        }
+    }
     private(set) var activities: [MeetingChatActivity] = []
     private(set) var reasoningIsStreaming = false
     private(set) var reasoningSummaries: [String] = []
@@ -370,7 +387,7 @@ final class MeetingChatCoordinator {
             if let key { try await worker.setFiles(sessionID: key, files: files) }
             guard key == selectedSessionID, version == selectionVersion, !Task.isCancelled else { return }
             fileDrafts[key] = files
-            if key == nil, !files.isEmpty { draftScopeWasChosen = true }
+            if key == nil, !files.isEmpty, draftScope != MeetingChatScopePolicy.empty { draftScopeWasChosen = true }
             errorMessage = nil
         } catch {
             if key == selectedSessionID, version == selectionVersion { errorMessage = error.localizedDescription }
@@ -394,19 +411,32 @@ final class MeetingChatCoordinator {
     private var composerEditVersion = UUID()
     private var untitledComposerUndoIdentity = UUID()
     private var composerUndoIdentities: [UUID: UUID] = [:]
+    private var mcpDrafts: [UUID: MeetingChatMCPSelection] = [:]
+    var composerMCPSelection: MeetingChatMCPSelection? {
+        get { mcpDrafts[composerUndoIdentity] }
+        set { mcpDrafts[composerUndoIdentity] = newValue }
+    }
     var composerUndoIdentity: UUID {
         guard let id = selectedSessionID else { return untitledComposerUndoIdentity }
         return composerUndoIdentities[id] ?? id
     }
-    private func transferUntitledComposerUndoIdentity(to sessionID: UUID) {
+    private func finishUntitledDraftTransfer(to sessionID: UUID) {
         composerUndoIdentities[sessionID] = untitledComposerUndoIdentity
         untitledComposerUndoIdentity = UUID()
+        draftScope = MeetingChatScopePolicy.empty
+        draftScopeWasChosen = false
+        draftHadExplicitScope = false
     }
     var composerDraft: String {
         get { composerDrafts[selectedSessionID] ?? "" }
         set {
+            if let selection = composerMCPSelection, selection.inlineRange != nil {
+                composerMCPSelection = selection.afterEdit(from: composerDraft, to: newValue)
+            }
             composerDrafts[selectedSessionID] = newValue; composerEditVersion = UUID()
-            if selectedSessionID == nil, !newValue.isEmpty { draftScopeWasChosen = true }
+            // A nonempty general draft is protected by prepareContextualDraft's content
+            // guards. Once cleared, it should follow the next note like a fresh draft.
+            if selectedSessionID == nil, !newValue.isEmpty, draftScope != MeetingChatScopePolicy.empty { draftScopeWasChosen = true }
         }
     }
     /// Text drafts in other conversations are still in memory. Existing-chat
@@ -454,6 +484,7 @@ final class MeetingChatCoordinator {
         draftScopeWasChosen = scope != nil
         fileDrafts[nil] = []
         composerDraft = ""
+        mcpDrafts[untitledComposerUndoIdentity] = nil
         untitledComposerUndoIdentity = UUID()
         errorMessage = nil
     }
@@ -470,6 +501,12 @@ final class MeetingChatCoordinator {
         guard selectedSessionID == nil, !draftScopeWasChosen, composerDraft.isEmpty,
               composerFiles.isEmpty, !isBusy, !isUpdatingChat else { return }
         draftScope = scope
+    }
+
+    func editComposerDraft(_ text: String, pageScope: MeetingChatScope) {
+        // A native edit can arrive before SwiftUI delivers the page-change callback.
+        if composerDraft.isEmpty && !text.isEmpty { prepareContextualDraft(scope: pageScope) }
+        composerDraft = text
     }
     var isBusy: Bool { activeRequestID != nil }
     private(set) var isUpdatingChat = false
@@ -649,7 +686,7 @@ final class MeetingChatCoordinator {
                         try await worker.setFiles(sessionID: session.id, files: files)
                     }
                     guard selectionVersion == version, !Task.isCancelled else { return false }
-                    transferUntitledComposerUndoIdentity(to: session.id)
+                    finishUntitledDraftTransfer(to: session.id)
                     showCreatedSession(session.id)
                 }
             }
@@ -686,8 +723,14 @@ final class MeetingChatCoordinator {
     private static let historyReadError = "Could not load meeting chat history."
     private static let previousAnswersReadError = "Could not read this chat’s previous answers. Please retry. Your question is still in the composer."
     private static let emptyScopeMessage = "Attach a meeting or choose All saved meetings before sending. Your question is still in the composer."
-    func send(question: String, config: AppConfig, isDraft: Bool = false, contextWindowTokens: Int? = nil) async {
+    var needsMeetingSelection: Bool { errorMessage == Self.emptyScopeMessage }
+    var mcpStore: MCPConnectionStore { .init(supportDirectory: store.databaseURL.deletingLastPathComponent()) }
+
+    func send(question: String, config: AppConfig, isDraft: Bool = false, contextWindowTokens: Int? = nil, mcpSelection: MeetingChatMCPSelection? = nil) async {
         guard !isBusy, !isUpdatingChat, !isPreparingFiles else { return }
+        let mcp: MeetingChatMCP?
+        do { mcp = try mcpSelection.map { try MeetingChatMCP(name: $0.name, store: mcpStore, expectedRevision: $0.revision) } }
+        catch { errorMessage = error.localizedDescription; return }
         let files = composerFiles
         let entered = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let question = entered.isEmpty && !files.isEmpty ? "Describe the attached files." : entered
@@ -706,7 +749,7 @@ final class MeetingChatCoordinator {
         // Turns decide whether an empty selection is a valid follow-up. When they have not
         // loaded yet, the worker answers below after the request is reserved.
         let historyLoaded = turnsSessionID == selectedSessionID && (selectedSessionID == nil || !historyReadFailed)
-        if recentScope == MeetingChatScopePolicy.empty, invocation == nil, files.isEmpty, explicitlyEmpty, historyLoaded,
+        if mcp == nil, recentScope == MeetingChatScopePolicy.empty, invocation == nil, files.isEmpty, explicitlyEmpty, historyLoaded,
            !turns.contains(where: { $0.state == .completed && $0.originalAnswer != nil }) {
             errorMessage = Self.emptyScopeMessage
             return
@@ -723,7 +766,7 @@ final class MeetingChatCoordinator {
                 activeRequestID = nil; activeTurnID = nil; activeSessionID = nil; phase = ""
             }
         }
-        if recentScope == MeetingChatScopePolicy.empty, invocation == nil, files.isEmpty, explicitlyEmpty, !historyLoaded, let draftKey {
+        if mcp == nil, recentScope == MeetingChatScopePolicy.empty, invocation == nil, files.isEmpty, explicitlyEmpty, !historyLoaded, let draftKey {
             do {
                 let answered = try await worker.hasCompletedAnswer(sessionID: draftKey)
                 guard activeRequestID == requestID, !Task.isCancelled else { return }
@@ -792,11 +835,12 @@ final class MeetingChatCoordinator {
                 await refreshHistory(); return
             }
             // An accepted send is an undo boundary even if the user started a new draft while saving.
+            mcpDrafts[composerUndoIdentities[id] ?? id] = nil
             composerUndoIdentities[id] = UUID()
             if composerDrafts[submittedDraftKey] == submittedDraft, submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines) == question { composerDrafts[submittedDraftKey] = nil }
             fileDrafts[id] = []
             // Launch takes request ownership before the history read yields.
-            errorMessage = nil; launch(turn, config: requestConfig, isDraft: isDraft, contextWindowTokens: contextWindowTokens, preparedAttachments: prepared)
+            errorMessage = nil; launch(turn, config: requestConfig, isDraft: isDraft, contextWindowTokens: contextWindowTokens, preparedAttachments: prepared, mcp: mcp)
             // Persistence and immutable turn references are separate: follow-ups
             // retain valid history without resending or reprocessing this file.
             do { try await worker.consumeFiles(sessionID: id, matching: files) }
@@ -822,12 +866,18 @@ final class MeetingChatCoordinator {
         composerDrafts[sessionID] = composerDrafts[nil]
         composerDrafts[nil] = nil
         if let files = fileDrafts.removeValue(forKey: nil) { fileDrafts[sessionID] = files }
-        transferUntitledComposerUndoIdentity(to: sessionID)
+        finishUntitledDraftTransfer(to: sessionID)
         if submittedFileDraft?.requestID == activeRequestID { submittedFileDraft?.sessionID = sessionID }
     }
     func retry(turnID: UUID, config: AppConfig, contextWindowTokens: Int? = nil) async {
         guard !isBusy, !isUpdatingChat else { return }
-        if let previous = turns.first(where: { $0.id == turnID }), previous.skillTitle == nil, (previous.skillRecentMeetingScope ?? previous.scope) == MeetingChatScopePolicy.empty, previous.fileAttachments?.isEmpty != false, case .meetings(let ids) = previous.scope.selection, ids.isEmpty,
+        guard let previous = turns.first(where: { $0.id == turnID }), previous.sessionID == selectedSessionID else { return }
+        let draftID = composerUndoIdentity
+        let selection = composerMCPSelection
+        let mcp: MeetingChatMCP?
+        do { mcp = try selection.map { try MeetingChatMCP(name: $0.name, store: mcpStore, expectedRevision: $0.revision) } }
+        catch { errorMessage = error.localizedDescription; return }
+        if mcp == nil, previous.skillTitle == nil, (previous.skillRecentMeetingScope ?? previous.scope) == MeetingChatScopePolicy.empty, previous.fileAttachments?.isEmpty != false, case .meetings(let ids) = previous.scope.selection, ids.isEmpty,
            !turns.contains(where: { $0.ordinal < previous.ordinal && $0.state == .completed && $0.originalAnswer != nil }) {
             errorMessage = "This question had no meetings attached. Attach a meeting or choose All saved meetings, then send the question again."
             return
@@ -847,15 +897,92 @@ final class MeetingChatCoordinator {
                 try? await worker.setTurnState(id: turn.id, state: .stopped, attemptID: turn.attemptID)
                 await refreshHistory(); return
             }
-            launch(turn, config: requestConfig, isDraft: turn.isDraft, contextWindowTokens: contextWindowTokens, attemptKind: .retry)
+            if mcpDrafts[draftID] == selection { mcpDrafts[draftID] = nil }
+            errorMessage = nil
+            launch(turn, config: requestConfig, isDraft: turn.isDraft, contextWindowTokens: contextWindowTokens, attemptKind: .retry, mcp: mcp)
             await refreshHistory()
         } catch {
             if activeRequestID == reservation { activeRequestID = nil; phase = ""; errorMessage = error.localizedDescription }
         }
     }
-    private func launch(_ turn: MeetingChatTurn, config: AppConfig, isDraft: Bool, contextWindowTokens: Int? = nil, preparedAttachments: PreparedChatFiles? = nil, attemptKind: AnalyticsValue = .initial) {
+    /// Start from an explicit client request without selecting a thread or touching a UI draft.
+    func startClientTurn(question: String, sessionID: UUID?, meetingIDs: [Int64]?, config: AppConfig,
+                         contextWindowTokens: Int?, mcpServer: String? = nil) async throws -> MeetingChatTurn {
+        let mcp = try mcpServer.map { try MeetingChatMCP(name: $0, store: mcpStore) }
+        guard !isBusy, !isUpdatingChat else { throw ChatServiceError("A turn is already running.") }
+        let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 2_000 else { throw MeetingChatError.questionTooLong }
+        let expectedSourceVersion = sessionID == nil ? try store.sourceMutationVersion() : nil
+        let request = UUID()
+        activeRequestID = request
+        defer { if activeRequestID == request && tasks[request] == nil { activeRequestID = nil } }
+        await initialization?.value
+        guard activeRequestID == request else { throw CancellationError() }
+        let skill = MuesliSkillInvocation(draft: text, catalog: MuesliHistoryTask.catalog(custom: config.customMeetingTemplates))
+        guard skill?.skill.requiresQuery != true || skill?.prompt.isEmpty == false else { throw ChatServiceError("Add a topic after the skill tag.") }
+        let scope: MeetingChatScope
+        let implicit: Bool
+        if let sessionID {
+            guard meetingIDs == nil, let thread = try await worker.history(selecting: sessionID).sessions.first(where: { $0.id == sessionID }) else { throw MeetingChatError.missingSession }
+            scope = thread.scope
+            implicit = thread.allowsRequestedMeetingDiscovery == true
+        } else {
+            scope = .init(selection: .meetings(meetingIDs ?? []))
+            implicit = meetingIDs == nil
+        }
+        guard MeetingChatScopePolicy.validDates(scope) else { throw ChatServiceError(MeetingChatScopePolicy.invalidDatesMessage) }
+        let discovery = scope == MeetingChatScopePolicy.empty && implicit
+        if mcp == nil, !discovery, scope == MeetingChatScopePolicy.empty {
+            guard let sessionID, try await worker.hasCompletedAnswer(sessionID: sessionID) else { throw ChatServiceError(Self.emptyScopeMessage) }
+        }
+        guard activeRequestID == request else { throw CancellationError() }
+        let turn = try await worker.beginTurn(sessionID: sessionID, question: text, scope: scope, config: config,
+            attemptID: request, skillTitle: skill?.skill.title, recentScope: discovery ? .init(selection: .all) : scope,
+            implicitNewSession: implicit, expectedSourceVersion: expectedSourceVersion)
+        guard activeRequestID == request else {
+            try await worker.setTurnState(id: turn.id, state: .stopped, attemptID: request)
+            throw CancellationError()
+        }
+        launch(turn, config: config, isDraft: false, contextWindowTokens: contextWindowTokens, mcp: mcp)
+        scheduleHistoryReload()
+        return turn
+    }
+
+    func stopForClient(turnID: UUID, attemptID: UUID) async throws -> @Sendable () throws -> ChatTurnStatus {
+        guard activeTurnID == turnID, activeRequestID == attemptID else {
+            throw ChatServiceError("The requested attempt is no longer active.")
+        }
+        cancelActiveTurn()
+        defer { scheduleHistoryReload() }
+        try await worker.setTurnState(id: turnID, state: .stopped, attemptID: attemptID)
+        return try await prepareStatusForClient(turnID: turnID, expectedAttemptID: attemptID)
+    }
+
+    func prepareStatusForClient(turnID: UUID, expectedAttemptID: UUID? = nil) async throws -> @Sendable () throws -> ChatTurnStatus {
+        let attempt = try await worker.validateClientTurnFiles(turnID)
+        if let expectedAttemptID, attempt != expectedAttemptID { throw ChatServiceError("This attempt was replaced.") }
+        let live = activeRequestID == attempt && activeTurnID == turnID
+        let phase = live ? self.phase : nil
+        let control = turnControl
+        let events = control?.attemptID == attempt ? control?.events ?? [] : []
+        let preview = live && control?.attemptID == attempt && control?.answerPreview.isEmpty == false ? control?.answerPreview : nil
+
+        // Resolve the persisted answer in the socket handler after the last actor hop.
+        // Deletion can commit while file validation or the coordinator handoff is suspended.
+        return { [store] in
+            guard let turn = try store.currentTurn(turnID) else { throw MeetingChatError.missingSession }
+            guard turn.attemptID == attempt else { throw ChatServiceError("This attempt was replaced.") }
+            return ChatTurnStatus(turn, phase: turn.state.isPending ? phase : nil,
+                events: turn.state == .sourceDeleted ? [] : events,
+                partialAnswer: turn.state.isPending ? preview : nil)
+        }
+    }
+
+    private func launch(_ turn: MeetingChatTurn, config: AppConfig, isDraft: Bool, contextWindowTokens: Int? = nil, preparedAttachments: PreparedChatFiles? = nil, attemptKind: AnalyticsValue = .initial, mcp: MeetingChatMCP? = nil) {
         cancelTitle(sessionID: turn.sessionID)
         let requestID = turn.attemptID ?? UUID(); activeRequestID = requestID; activeTurnID = turn.id; activeSessionID = turn.sessionID; phase = "Finding meeting context"
+        let control = ChatTurnControl(requestID, updates: turn.steeringMessages ?? [])
+        turnControl = control
         activities = []; reasoningSummaries = []; reasoningIsStreaming = false; activityTurnID = turn.id; activitySessionID = turn.sessionID
         let worker = worker; let unpreparedGenerator = generator
         let scope: AnalyticsValue
@@ -865,10 +992,13 @@ final class MeetingChatCoordinator {
         case .meetings(let ids): scope = ids.isEmpty ? .none : .selected
         }
         let analytics = AnalyticsAttempt(.chat, fields: [.scope: scope, .attempt_kind: attemptKind], model: .summary(config))
+        for file in turn.fileAttachments ?? [] { analytics.usedChatSource(.init(file.kind)) }
         tasks[requestID] = Task {
             var analyticsOutcome: AnalyticsOutcome = .cancelled
             defer { analytics.finish(analyticsOutcome) }
             defer {
+                if let mcp { Task { await mcp.session.close() } }
+                control.close()
                 tasks.removeValue(forKey: requestID)
                 if activeRequestID == requestID { activeRequestID = nil; activeTurnID = nil; activeSessionID = nil; phase = ""; reasoningIsStreaming = false }
                 scheduleHistoryReload()
@@ -895,8 +1025,9 @@ final class MeetingChatCoordinator {
                 attachments = try await worker.inheritedDocuments(attachments, turn: turn)
                 let documentTools = ChatDocumentTools(files: attachments.documents,
                     supportsVision: [.chatGPT, .openAI, .openRouter, .anthropic].contains(MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend)),
-                    maximumTextBytes: min(256_000, max(256, budget.maximumInputTokens * 3 / 4)))
+                    maximumTextBytes: min(256_000, max(256, budget.maximumInputTokens * 3 / 4)), analytics: analytics)
                 let (evidence, history) = try await worker.evidence(for: turn)
+                if !evidence.passages.isEmpty { analytics.usedChatSource(.meeting) }
                 let savedSummary = try await worker.rollingSummary(for: turn)
                 let plan = budget.plan(history: history, existingSummaryThroughOrdinal: savedSummary?.throughOrdinal)
                 var rollingSummary = savedSummary?.text
@@ -920,17 +1051,21 @@ final class MeetingChatCoordinator {
                 var nextSourceKey = (evidence.passages.compactMap { Int($0.sourceKey.dropFirst()) }.max() ?? 0) + 1
                 let candidate = turn.scope == MeetingChatScopePolicy.empty && turn.skillRecentMeetingScope?.selection == .all
                 let generalChat = candidate ? try await worker.permitsLibrary(sessionID: turn.sessionID) : false
-                let library = generalChat ? ChatLibraryTools(turn: turn, databaseURL: worker.store.databaseURL) : nil
+                let library = generalChat ? ChatLibraryTools(turn: turn, databaseURL: worker.store.databaseURL, analytics: analytics) : nil
                 var lastHistoryCursor: String?
                 var historyPages = 0
                 let (answer, finalEvidence) = try await MeetingChatClient.run(question: turn.question,
                     evidence: evidence, history: plan.recentTurns, config: config, sessionID: turn.sessionID, generator: generator, skill: skill,
                     skillCatalog: MuesliHistoryTask.catalog(custom: config.customMeetingTemplates),
-                    discovery: (turn.skillRecentMeetingScope ?? turn.scope) != MeetingChatScopePolicy.empty, library: generalChat,
+                    discovery: (turn.skillRecentMeetingScope ?? turn.scope) != MeetingChatScopePolicy.empty, library: generalChat, mcp: mcp,
                     validateContext: {
                         guard try await worker.canPublishSummary(turn: turn) else { throw MeetingChatError.sourceChanged }
                     }, execute: { call, current in
                         try Task.checkCancellation()
+                        if case .mcp(let name, let arguments) = call {
+                            guard let mcp, self.activeRequestID == requestID, try await worker.canPublishSummary(turn: turn) else { throw MeetingChatError.sourceChanged }
+                            return try await mcp.execute(name: name, arguments: arguments, evidence: current)
+                        }
                         if case .library(let operation) = call {
                             guard let library else { throw MeetingChatHarnessError.toolProtocol }
                             let result = try await library.execute(operation, evidence: current)
@@ -953,6 +1088,7 @@ final class MeetingChatCoordinator {
                             }
                             return MeetingChatToolResult(evidence: current, documentOutput: result.output, images: result.images)
                         }
+                        analytics.usedChatSource(.meeting)
                         let (result, next, count, nextPage) = try await worker.execute(call, turn: turn, evidence: current, nextSourceKey: nextSourceKey, native: generator.supportsNativeTools(config: config))
                         nextSourceKey = next
                         if self.activeRequestID == requestID, let index = self.activities.indices.last {
@@ -962,6 +1098,8 @@ final class MeetingChatCoordinator {
                     }, activity: { call, completed in
                         guard self.activeRequestID == requestID else { return }
                         self.reasoningIsStreaming = false
+                        let title = call.activityTitle(connection: mcp?.connection.id)
+                        control.record(completed ? .toolFinished : .toolStarted, title)
                         if completed {
                             if let index = self.activities.indices.last { self.activities[index].state = .completed }
                             self.phase = "Writing answer"
@@ -976,16 +1114,16 @@ final class MeetingChatCoordinator {
                                 self.activities[index].state = .running
                             } else {
                                 historyPages = 1
-                                self.activities.append(.init(title: call.title, detail: detail, state: .running))
+                                self.activities.append(.init(title: title, detail: detail, state: .running))
                             }
                             lastHistoryCursor = nil
-                            self.phase = call.title
+                            self.phase = title
                         }
                     }, progress: { phase in
                         guard self.activeRequestID == requestID else { return }
                         self.reasoningIsStreaming = false
                         self.phase = phase
-                    }, rollingSummary: rollingSummary, contextBudget: budget, attachments: attachments, reasoningSummary: { [weak self] iteration, summary in
+                    }, control: control, rollingSummary: rollingSummary, contextBudget: budget, attachments: attachments, reasoningSummary: { [weak self] iteration, summary in
                         guard let self, self.activeRequestID == requestID, !Task.isCancelled else { return }
                         // Summaries contain meeting data too. Check persisted invalidation before
                         // displaying a delta, even when the UI has not yet refreshed after deletion.
@@ -999,11 +1137,17 @@ final class MeetingChatCoordinator {
                     })
                 try Task.checkCancellation()
                 guard activeRequestID == requestID else { return }
-                guard try await worker.finish(turn: turn, answer: answer, dependencies: finalEvidence.dependencies, isDraft: isDraft, documentCoverage: attachments.documentCoverage) else { throw MeetingChatError.sourceChanged }
+                var completed = turn
+                completed.steeringMessages = control.updates.isEmpty ? nil : control.updates
+                guard let saved = try await worker.finish(turn: completed, answer: answer, dependencies: finalEvidence.dependencies, isDraft: isDraft, documentCoverage: attachments.documentCoverage) else { throw MeetingChatError.sourceChanged }
                 guard activeRequestID == requestID, !Task.isCancelled else { return }
+                if selectedSessionID == saved.sessionID, let index = turns.firstIndex(where: { $0.id == saved.id && $0.state.isPending }) {
+                    turns[index] = saved
+                }
                 analyticsOutcome = answer.insufficientEvidence ? .partial : .success
-                if !answer.insufficientEvidence { scheduleTitle(turn: turn, config: config) }
+                if !answer.insufficientEvidence { scheduleTitle(turn: completed, config: config) }
             } catch {
+                control.clearPreview()
                 analyticsOutcome = Task.isCancelled || error is CancellationError ? .cancelled : .failed
                 guard activeRequestID == requestID else { return }
                 let stopped = Task.isCancelled || error is CancellationError
@@ -1070,6 +1214,9 @@ final class MeetingChatCoordinator {
         return "Meeting AI request failed. Please retry or check your connection settings."
     }
     func discardForPrivacyTransition() {
+        turnControl?.close()
+        turnControl = nil
+        mcpDrafts.removeAll()
         privacyGeneration &+= 1
         activeRequestID = nil
         activeTurnID = nil
@@ -1085,33 +1232,54 @@ final class MeetingChatCoordinator {
     }
 
     func stop() {
+        let turnID = activeTurnID, attemptID = activeRequestID
+        cancelActiveTurn()
+        guard let turnID, let attemptID else { return }
+        let cleanupID = UUID()
+        tasks[cleanupID] = Task {
+            defer { tasks.removeValue(forKey: cleanupID); scheduleHistoryReload() }
+            try? await worker.setTurnState(id: turnID, state: .stopped, attemptID: attemptID)
+        }
+    }
+
+    private func cancelActiveTurn() {
+        turnControl?.close()
         submittedFileDraft = nil
         filePreparation?.task.cancel(); filePreparation = nil
         reasoningIsStreaming = false
         reasoningSummaries = []; activityTurnID = nil
         guard let id = activeRequestID else { return }
         tasks[id]?.cancel()
-        if let turnID = activeTurnID {
-            let cleanupID = UUID(); let worker = worker
-            tasks[cleanupID] = Task {
-                defer { tasks.removeValue(forKey: cleanupID); scheduleHistoryReload() }
-                try? await worker.setTurnState(id: turnID, state: .stopped, attemptID: id)
-            }
-            if let index = turns.firstIndex(where: { $0.id == turnID && $0.state.isPending }) { turns[index].state = .stopped }
+        if let turnID = activeTurnID, let index = turns.firstIndex(where: { $0.id == turnID && $0.state.isPending }) {
+            turns[index].state = .stopped
         }
         activeRequestID = nil; activeTurnID = nil; activeSessionID = nil; phase = ""
     }
     func deleteChat(id: UUID) async {
-        guard pendingChatMutations[id] == nil else { return }
-        pendingChatMutations[id] = .deleting
-        defer { pendingChatMutations[id] = nil }
-        cancelTitle(sessionID: id)
-        // Transient tool/reasoning output belongs to the run that produced it.
-        if activityTurnID != nil, activitySessionID == id {
+        await deleteChats(ids: [id])
+    }
+    func deleteChats(ids: Set<UUID>) async {
+        guard !ids.isEmpty, ids.allSatisfy({ pendingChatMutations[$0] == nil }) else { return }
+        for id in ids {
+            pendingChatMutations[id] = .deleting
+            cancelTitle(sessionID: id)
+        }
+        defer { for id in ids { pendingChatMutations[id] = nil } }
+        if let activitySessionID, ids.contains(activitySessionID) {
             reasoningSummaries = []; activityTurnID = nil
         }
-        if activeSessionID == id { stop() }
-        do { try await worker.deleteChat(id: id); composerDrafts[id] = nil; fileDrafts[id] = nil; composerUndoIdentities[id] = nil; await refreshHistory() } catch { errorMessage = error.localizedDescription }
+        if let activeSessionID, ids.contains(activeSessionID) { stop() }
+        do {
+            try await worker.deleteChats(ids: ids)
+            for id in ids {
+                composerDrafts[id] = nil
+                fileDrafts[id] = nil
+                mcpDrafts[composerUndoIdentities[id] ?? id] = nil
+                composerUndoIdentities[id] = nil
+                scrollAnchors[id] = nil
+            }
+            await refreshHistory()
+        } catch { errorMessage = error.localizedDescription }
     }
     func saveDraft(turnID: UUID, text: String) async {
         do { try await worker.saveDraft(turnID: turnID, text: text); await refreshHistory() } catch { errorMessage = error.localizedDescription }
@@ -1125,6 +1293,7 @@ final class MeetingChatCoordinator {
     }
     func refreshForSourceChanges() {
         guard let version = try? store.sourceMutationVersion(), version != sourceMutationVersion else { return }
+        turnControl?.clearPreview()
         sourceMutationVersion = version
         // Invalidate setup ownership too: there may not be a turn/session ID yet.
         selectionVersion = UUID()

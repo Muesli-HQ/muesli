@@ -53,25 +53,25 @@ enum ModelsCategory: String, CaseIterable, Identifiable {
     case streaming
     case postProcessing
     case quill
-    case cotypist
+    case autoType = "cotypist"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .dictation: return "Dictation"
-        case .streaming: return "Live Meetings"
+        case .streaming: return "Meetings"
         case .postProcessing: return "Cleanup"
         case .quill: return "Quill"
-        case .cotypist: return "Cotypist"
+        case .autoType: return "AutoType"
         }
     }
 }
 
 extension ModelsCategory {
-    /// Categories shown in Models: Cotypist only in builds that bundle it.
+    /// Categories shown in Models: AutoType only in builds that bundle it.
     @MainActor static var visible: [ModelsCategory] {
-        allCases.filter { $0 != .cotypist || CotypistSetup.isAvailable }
+        allCases.filter { $0 != .autoType || AutoTypeSetup.isAvailable }
     }
 }
 
@@ -175,6 +175,7 @@ final class AppState {
         didSet { timelineHistoryRevision &+= 1 }
     }
     var dictationRows: [DictationRecord] = []
+    var retranscribingHistoryID: Int64?
     var failedDictations: [FailedDictation] = []
     var recoveringDictationID: UUID?
     var meetingRows: [MeetingRecord] = []
@@ -316,7 +317,7 @@ final class AppState {
     var dictationOriginFilter: RecordOriginFilter = .all
     var dictationApplicationFilter: DictationTargetApplication?
     var dictationTargetApplications: [DictationTargetApplication] = []
-    /// Dictation apps plus apps with Cotypist sessions.
+    /// Dictation apps plus apps with AutoType sessions.
     var timelineTargetApplications: [DictationTargetApplication] = []
     var hasMoreDictations: Bool = true
     var meetingOriginFilter: RecordOriginFilter = .all
@@ -393,6 +394,7 @@ final class AppState {
     }
     var insightsInitialSection: InsightsSection = .words
     var selectedSettingsPane: SettingsPane = .general
+    var requestsMCPSettings = false
     var requestsPermissionsSettings = false
     var requestsTimeTurnerSetup = false
     var requestsTimeTurnerPermissionSetup = false

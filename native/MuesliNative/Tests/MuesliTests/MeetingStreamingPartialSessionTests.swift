@@ -7,6 +7,72 @@ import Testing
 
 @Suite("Meeting streaming partial session")
 struct MeetingStreamingPartialSessionTests {
+    @Test("Nemotron owns its meeting language for every selection", arguments: Nemotron35Language.allCases)
+    func nemotronMeetingLanguage(language: Nemotron35Language) {
+        var config = AppConfig()
+        config.enableLiveStreamingPartials = true
+        config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.nemotron35.rawValue
+        config.whisperLanguage = "zh-TW"
+        config.nemotron35Language = language.rawValue
+        #expect(MeetingSession.outputLanguage(for: .whisperSmall, config: config) == language.rawValue)
+    }
+
+    @Test("Final text follows the model that produced it", arguments: MeetingLiveCaptionBackend.allCases)
+    func finalMeetingLanguage(captions: MeetingLiveCaptionBackend) {
+        var config = AppConfig()
+        config.whisperLanguage = "ja"
+        config.qwen3AsrLanguage = "zh-TW"
+        config.cohereLanguage = "fr"
+        config.nemotron35Language = "de"
+        config.meetingLiveCaptionBackend = captions.rawValue
+        let models: [(BackendOption, String?)] = [
+            (.whisperSmall, "ja"), (.qwen3Asr, "zh-TW"), (.cohereTranscribe, "fr"), (.appleSpeechAnalyzer, nil)
+        ]
+        for (model, modelLanguage) in models {
+            config.enableLiveStreamingPartials = false
+            #expect(MeetingSession.outputLanguage(for: model, config: config) == modelLanguage)
+            config.enableLiveStreamingPartials = true
+            let expected: String?
+            switch captions {
+            case .nemotron35: expected = "de"
+            case .appleSpeech: expected = nil // Apple handles its own locale.
+            case .selectedModelBuffered, .parakeetRealtimeEOU: expected = modelLanguage
+            }
+            #expect(MeetingSession.outputLanguage(for: model, config: config) == expected)
+        }
+    }
+
+    @Test func eouTextFallbackRequiresAnUnambiguousVocabulary() {
+        var vocab = [0: "<unk>", 1024: "<EOU>", 1025: "<EOB>", 5: "applause"]
+        #expect(Set(ParakeetEOUMeetingPartialEngine.unambiguousControls(in: vocab)) == ["<unk>", "<EOU>", "<EOB>"])
+        vocab[8] = "<"
+        #expect(ParakeetEOUMeetingPartialEngine.unambiguousControls(in: vocab).isEmpty)
+    }
+
+    @Test("Traditional live meeting chunks display converted copies and retain raw text")
+    func traditionalLiveChunkDisplayCopy() {
+        let raw = [
+            SpeechSegment(start: 1, end: 2, text: "头"),
+            SpeechSegment(start: 2, end: 3, text: "发"),
+        ]
+
+        let display = MeetingSession.liveDisplaySegments(raw, language: "zh-TW")
+
+        #expect(display.map(\.text) == ["頭", "髮"])
+        #expect(raw.map(\.text) == ["头", "发"])
+        #expect(display.map(\.start) == [1, 2])
+        #expect(display.map(\.end) == [2, 3])
+    }
+
+    @Test("Traditional captions convert the visible tail without changing raw recognition")
+    func traditionalCaptionPreview() {
+        let raw = String(repeating: "开", count: 2_000) + "头发"
+        let preview = MeetingSession.captionPreview(raw, language: "zh-TW")
+        #expect(preview.count == 2_000)
+        #expect(preview.hasSuffix("頭髮"))
+        #expect(MeetingSession.captionPreview(raw, language: nil) == raw)
+    }
+
     @Test("successful streaming text and silence never invoke recorded-audio transcription")
     func streamingSuccessSkipsBatch() async {
         let timing = MeetingChunkTimingSnapshot(startSampleIndex: 0, sampleCount: 16_000)

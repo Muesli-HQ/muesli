@@ -12,6 +12,11 @@ enum TranscribeOutputFormat: String, CaseIterable, ExpressibleByArgument {
     case markdown
 }
 
+enum TranscribeLanguage: String, CaseIterable, ExpressibleByArgument, Sendable {
+    case chinese = "zh"
+    case chineseTraditional = "zh-TW"
+}
+
 enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case parakeetV3 = "parakeet-v3"
     case parakeetV2 = "parakeet-v2"
@@ -22,6 +27,12 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case senseVoice = "sensevoice"
     case qwen3Asr = "qwen3-asr"
     case nemotron35 = "nemotron35"
+    case fluidSpeechPro = "fluid-speech-pro"
+    case nemotronUnified = "nemotron-unified"
+    case nemotronLite = "nemotron-3.5-transcribe-lite"
+    case barkClean = "bark-3.0-clean"
+    case canary = "canary-1b-v2"
+    case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
@@ -38,6 +49,13 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case whisperMediumEnglish = "whisper-medium-english"
     case whisperLargeTurbo = "whisper-large-turbo"
 
+    var supportsChineseLanguage: Bool {
+        switch self {
+        case .appleSpeech, .cohere, .qwen3Asr, .nemotron35, .whisperTiny, .whisperSmall, .whisperLargeTurbo: return true
+        default: return false
+        }
+    }
+
     /// `nil` for models that don't go through `FluidAudioCLITranscriber`'s
     /// batch `AsrManager` path (streaming, or a different FluidAudio manager).
     var asrModelVersion: AsrModelVersion? {
@@ -45,7 +63,8 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .parakeetV3, .phonon25: return .v3
         case .parakeetV2: return .v2
         case .parakeetRedux: return .redux
-        case .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
+             .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .whisperTiny, .whisperTinyEnglish,
              .whisperSmall, .whisperSmallEnglish, .whisperMediumEnglish,
@@ -63,7 +82,8 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .whisperSmallEnglish: return "small.en"
         case .whisperMediumEnglish: return "medium.en"
         case .whisperLargeTurbo: return "large-v3-v20240930_626MB"
-        case .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
+             .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25, .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35:
             return nil
         }
@@ -133,6 +153,12 @@ struct TranscribeCommand: AsyncParsableCommand {
     var format: TranscribeOutputFormat = .text
     @Option(name: .long, help: ArgumentHelp(TranscribeModel.modelHelp))
     var model: TranscribeModel = .parakeetUnified
+    @Option(name: .long, help: "Chinese output: zh (Chinese) or zh-TW (Traditional). Supported by Apple Speech, Cohere, multilingual Whisper, Qwen3-ASR and Nemotron 3.5. Omit for automatic detection.")
+    var language: TranscribeLanguage?
+    @Option(name: .long, help: "Canary source and target language codes, for example cs-en. Defaults to en-en.")
+    var canaryPair: String?
+    @Flag(name: .long, help: "Add speaker labels with Nemotron 3.5 Transcribe Lite.")
+    var diarize = false
     @Flag(name: .long, help: "Generate meeting notes using the configured muesli summary backend when available.")
     var summarize = false
     @Flag(name: .long, help: "Save the transcript as an imported muesli meeting.")
@@ -141,10 +167,19 @@ struct TranscribeCommand: AsyncParsableCommand {
     var title: String?
     @Option(name: .long, help: "Write command output to a file instead of stdout.")
     var output: String?
-    @Option(name: .long, help: "Path to a portable dictionary JSON array ({word, replacement, matching_threshold}), or an app config JSON object with custom_words, to apply to the transcript.")
+    @Option(name: .long, help: "Path to a dictionary JSON array or an app config containing custom_words. Entries can be vocabulary words or spoken shortcuts.")
     var dictionary: String?
 
     mutating func validate() throws {
+        if let canaryPair, model != .canary || !NativeFileTranscriptionModel.supportsCanaryPair(canaryPair) {
+            throw ValidationError("--canary-pair requires the Canary model and a supported language pair such as cs-en.")
+        }
+        if diarize && model != .nemotronLite {
+            throw ValidationError("--diarize requires --model nemotron-3.5-transcribe-lite.")
+        }
+        if language != nil && !model.supportsChineseLanguage {
+            throw ValidationError("--language requires apple-speech, cohere-transcribe, multilingual Whisper, qwen3-asr, or nemotron35.")
+        }
         let url = URL(fileURLWithPath: file)
         guard MuesliAudioFilePreparer.isSupportedFileURL(url) else {
             throw ValidationError("Unsupported audio file extension. Supported extensions: mp3, mp4, m4a, wav.")
@@ -158,7 +193,8 @@ struct TranscribeCommand: AsyncParsableCommand {
             throw CLIError.notFound("Audio file does not exist: \(sourceURL.path)", fix: "Pass a local .mp3, .mp4, .m4a, or .wav file path.")
         }
 
-        let pipeline = MuesliAudioTranscriptionPipeline()
+        let native = NativeModelsCLITranscriber(canaryPair: canaryPair ?? "en-en", diarize: diarize)
+        let pipeline = MuesliAudioTranscriptionPipeline(transcriber: RoutingAudioTranscriber(native: native))
         let result = try await pipeline.run(
             request: MuesliAudioTranscriptionRequest(
                 sourceURL: sourceURL,
@@ -166,7 +202,8 @@ struct TranscribeCommand: AsyncParsableCommand {
                 title: title,
                 summarize: summarize,
                 saveMeeting: saveMeeting,
-                dictionaryURL: dictionary.map { URL(fileURLWithPath: $0) }
+                dictionaryURL: dictionary.map { URL(fileURLWithPath: $0) },
+                language: language
             ),
             context: context
         )
@@ -240,6 +277,7 @@ struct MuesliAudioTranscriptionRequest {
     /// correction step Muesli applies to dictations, so this measures "what if the
     /// dictionary were enabled" against exactly the shipped implementation.
     var dictionaryURL: URL? = nil
+    var language: TranscribeLanguage? = nil
 }
 
 struct MuesliAudioTranscriptionResult {
@@ -277,7 +315,13 @@ protocol AudioPreparing {
 }
 
 protocol AudioTranscribing {
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage?, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription
+}
+
+extension AudioTranscribing {
+    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+        try await transcribe(wavURL: wavURL, model: model, language: nil, progress: progress)
+    }
 }
 
 protocol MeetingSummarizing {
@@ -308,6 +352,9 @@ struct MuesliAudioTranscriptionPipeline {
     }
 
     func run(request: MuesliAudioTranscriptionRequest, context: CLIContext) async throws -> MuesliAudioTranscriptionResult {
+        guard request.language == nil || request.model.supportsChineseLanguage else {
+            throw CLIError.invalidInput("This model does not support --language.", fix: "Choose multilingual Whisper, qwen3-asr, or nemotron35.")
+        }
         let customWords: [CustomWord]?
         if let dictionaryURL = request.dictionaryURL {
             customWords = try Self.loadCustomWords(from: dictionaryURL)
@@ -327,11 +374,12 @@ struct MuesliAudioTranscriptionPipeline {
         let transcription = try await transcriber.transcribe(
             wavURL: prepared.wavURL,
             model: request.model,
+            language: request.language,
             progress: { message in
                 fputs("[muesli-cli] \(message)\n", stderr)
             }
         )
-        var transcript = transcription.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var transcript = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(transcription.text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.hasMeaningfulSpeech(transcript) else {
             throw CLIError.invalidInput("No speech was transcribed from the selected audio file.", fix: "Check that the file contains audible speech and try again.")
         }
@@ -341,6 +389,10 @@ struct MuesliAudioTranscriptionPipeline {
             guard Self.hasMeaningfulSpeech(transcript) else {
                 throw CLIError.invalidInput("No speech remains after applying the selected dictionary.", fix: "Remove dictionary entries that replace all recognized speech with empty text.")
             }
+        }
+
+        if request.model != .appleSpeech {
+            transcript = ChineseTranscriptionOutput.apply(transcript, language: request.language?.rawValue)
         }
 
         var warnings: [String] = []
@@ -435,7 +487,7 @@ struct MuesliAudioTranscriptionPipeline {
     /// dictionary can be pointed at directly).
     static func loadCustomWords(from url: URL) throws -> [CustomWord] {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw CLIError.notFound("Dictionary file does not exist: \(url.path)", fix: "Pass a JSON array of {word, replacement, matching_threshold} entries.")
+            throw CLIError.notFound("Dictionary file does not exist: \(url.path)", fix: "Pass a JSON array of dictionary entries with a word field.")
         }
 
         let data: Data
@@ -444,7 +496,7 @@ struct MuesliAudioTranscriptionPipeline {
         } catch {
             throw CLIError.invalidInput(
                 "Could not read dictionary file \(url.path): \(error.localizedDescription)",
-                fix: "Check that the path is a readable file and pass a JSON array of {word, replacement, matching_threshold} entries."
+                fix: "Check that the path is a readable file and pass a JSON array of dictionary entries with a word field."
             )
         }
         do {
@@ -452,7 +504,7 @@ struct MuesliAudioTranscriptionPipeline {
         } catch {
             throw CLIError.invalidInput(
                 "Could not parse \(url.path) as a dictionary.",
-                fix: "Provide a JSON array of {\"word\": ..., \"replacement\": ..., \"matching_threshold\": ...} objects, or an object with a \"custom_words\" key in that shape."
+                fix: "Provide a JSON array of dictionary entries, optionally wrapped in a custom_words object."
             )
         }
     }
@@ -647,10 +699,11 @@ struct RoutingAudioTranscriber: AudioTranscribing {
     var whisper: AudioTranscribing = WhisperCLITranscriber()
     var native: AudioTranscribing = NativeModelsCLITranscriber()
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         let transcriber: AudioTranscribing
         switch model {
-        case .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
+             .appleSpeech, .medASR, .cohere, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
             transcriber = native
         case .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25: transcriber = batch
         case .parakeetUnified: transcriber = parakeetUnified
@@ -663,24 +716,33 @@ struct RoutingAudioTranscriber: AudioTranscribing {
              .whisperLargeTurbo:
             transcriber = whisper
         }
-        return try await transcriber.transcribe(wavURL: wavURL, model: model, progress: progress)
+        return try await transcriber.transcribe(wavURL: wavURL, model: model, language: language, progress: progress)
     }
 }
 
 /// Uses the app's shipping implementations rather than duplicating their model
 /// downloads, Apple asset reservations, CoreML/MLX policy or bounded file replay.
 struct NativeModelsCLITranscriber: AudioTranscribing {
-    var transcribeFile: (URL, NativeFileTranscriptionModel, @escaping (String) -> Void) async throws -> String = {
-        try await NativeFileTranscriber.transcribe(wavURL: $0, model: $1, progress: $2)
+    var transcribeFile: (URL, NativeFileTranscriptionModel, String?, @escaping (String) -> Void) async throws -> String
+
+    init(canaryPair: String = "en-en", diarize: Bool = false) {
+        transcribeFile = {
+            try await NativeFileTranscriber.transcribe(wavURL: $0, model: $1, progress: $3,
+                canaryPair: canaryPair, diarize: diarize, language: $2)
+        }
     }
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    init(transcribeFile: @escaping (URL, NativeFileTranscriptionModel, @escaping (String) -> Void) async throws -> String) {
+        self.transcribeFile = { url, model, _, progress in try await transcribeFile(url, model, progress) }
+    }
+
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         guard let nativeModel = model.nativeModel else {
             throw CLIError.invalidInput("\(model.rawValue) is not an app-native transcription model.")
         }
         let text: String
         do {
-            text = try await transcribeFile(wavURL, nativeModel, progress)
+            text = try await transcribeFile(wavURL, nativeModel, language?.rawValue, progress)
         } catch let error as MedASRLicenseError {
             throw CLIError.invalidInput(error.localizedDescription,
                 fix: "Run muesli-cli model-terms medasr, then repeat with --accept.")
@@ -697,7 +759,7 @@ actor FluidAudioCLITranscriber: AudioTranscribing {
     private var asrManager: AsrManager?
     private var loadedModel: TranscribeModel?
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         try await load(model: model, progress: progress)
         guard let asrManager else {
             throw CLIError.invalidInput("FluidAudio model was not loaded.", fix: "Run the command again after the model finishes downloading.")
@@ -769,7 +831,7 @@ actor SenseVoiceCLITranscriber: AudioTranscribing {
     private var manager: SenseVoiceManager?
     private static let precision: SenseVoiceEncoderPrecision = .int8
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         if manager == nil {
             progress("loading sensevoice")
             let plan = ManagedASRModelPlans.senseVoice()
@@ -800,15 +862,15 @@ actor SenseVoiceCLITranscriber: AudioTranscribing {
 /// default model cache. Requires macOS 15+ for CoreML stateful decoder support,
 /// same constraint the vendored manager itself carries.
 actor Qwen3AsrCLITranscriber: AudioTranscribing {
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         guard #available(macOS 15, *) else {
             throw CLIError.invalidInput("qwen3-asr requires macOS 15 or later.", fix: "Run on macOS 15+, or choose a different --model.")
         }
-        return try await transcribeOnSupportedOS(wavURL: wavURL, progress: progress)
+        return try await transcribeOnSupportedOS(wavURL: wavURL, language: language, progress: progress)
     }
 
     @available(macOS 15, *)
-    private func transcribeOnSupportedOS(wavURL: URL, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    private func transcribeOnSupportedOS(wavURL: URL, language: TranscribeLanguage?, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         if manager == nil {
             progress("loading qwen3-asr")
             let plan = ManagedASRModelPlans.qwen3ASRInt8()
@@ -833,7 +895,7 @@ actor Qwen3AsrCLITranscriber: AudioTranscribing {
         guard let qwen3Manager = manager as? MuesliQwen3AsrManager else {
             throw CLIError.invalidInput("Qwen3 ASR model was not loaded.", fix: "Run the command again after the model finishes downloading.")
         }
-        let text = try await qwen3Manager.transcribe(audioSamples: samples)
+        let text = try await qwen3Manager.transcribe(audioSamples: samples, language: language == nil ? nil : "zh")
         progress("transcription complete in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - start))s")
         return HeadlessTranscription(text: text, durationSeconds: nil)
     }
@@ -850,7 +912,7 @@ actor Qwen3AsrCLITranscriber: AudioTranscribing {
 actor ParakeetUnifiedCLITranscriber: AudioTranscribing {
     private var manager: UnifiedAsrManager?
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         if manager == nil {
             progress("loading parakeet-unified")
             let plan = ManagedASRModelPlans.parakeetUnified()
@@ -882,20 +944,58 @@ actor ParakeetUnifiedCLITranscriber: AudioTranscribing {
 /// model directory maintained by the app's native Nemotron RNNT backend. The
 /// shared store prevents the app and CLI from downloading separate copies.
 actor Nemotron35CLITranscriber: AudioTranscribing {
+    static let trailingSilenceSampleCount = 35_840
+
     private var manager: StreamingNemotronMultilingualAsrManager?
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         let manager = try await loadedManager(progress: progress)
+        guard let promptId = Self.resolvedPromptId(for: language) else {
+            throw CLIError.invalidInput(
+                "Nemotron has no prompt mapping for the selected language.",
+                fix: "Choose a language supported by Nemotron."
+            )
+        }
+        await manager.setPromptId(Int(promptId))
         let start = CFAbsoluteTimeGetCurrent()
         let samples = try AudioConverter().resampleAudioFile(wavURL)
-        _ = try await manager.process(samples: samples)
-        let text = try await manager.finish()
-        await manager.reset()
+        let chunkSampleCount = await manager.config.chunkSamples
+        let text = try await Self.transcribeSamples(
+            samples,
+            chunkSampleCount: chunkSampleCount,
+            process: { try await manager.process(samples: $0) },
+            finish: { try await manager.finish() },
+            reset: { await manager.reset() }
+        )
         progress("transcription complete in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - start))s")
         return HeadlessTranscription(
             text: text,
             durationSeconds: Double(samples.count) / Double(CLIWavWriter.sampleRate)
         )
+    }
+
+    static func transcribeSamples(
+        _ samples: [Float],
+        chunkSampleCount: Int = trailingSilenceSampleCount,
+        process: @Sendable ([Float]) async throws -> String,
+        finish: @Sendable () async throws -> String,
+        reset: @Sendable () async -> Void
+    ) async throws -> String {
+        guard !samples.isEmpty else { return "" }
+        _ = try await process(samples)
+        if chunkSampleCount > 0 {
+            // Nemotron's streaming encoder buffers trailing context; append one full chunk of
+            // silence so the final word is flushed before finish().
+            _ = try await process(Array(repeating: Float(0), count: chunkSampleCount))
+        }
+        do {
+            let text = try await finish()
+            await reset()
+            return text
+        } catch {
+            await reset()
+            throw error
+        }
     }
 
     private func loadedManager(progress: @escaping (String) -> Void) async throws -> StreamingNemotronMultilingualAsrManager {
@@ -915,6 +1015,11 @@ actor Nemotron35CLITranscriber: AudioTranscribing {
         progress("model ready")
         return newManager
     }
+
+    static func resolvedPromptId(for language: TranscribeLanguage?) -> Int32? {
+        guard let language else { return Nemotron35Language.defaultLanguage.promptId }
+        return Nemotron35Language(rawValue: language.rawValue)?.promptId
+    }
 }
 
 /// Wraps the same WhisperKit API and model cache used by the app's Whisper backend.
@@ -922,7 +1027,7 @@ actor WhisperCLITranscriber: AudioTranscribing {
     private var whisperKit: WhisperKit?
     private var loadedModel: String?
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         guard let modelName = model.whisperKitModelName else {
             throw CLIError.invalidInput(
                 "\(model.rawValue) is not a Whisper model.",
@@ -934,18 +1039,23 @@ actor WhisperCLITranscriber: AudioTranscribing {
             throw CLIError.invalidInput("WhisperKit model was not loaded.", fix: "Run the command again after the model finishes downloading.")
         }
         let start = CFAbsoluteTimeGetCurrent()
-        // English-only `.en` checkpoints have no multilingual tokens — keep default English language decoding.
-        // Multilingual variants need detectLanguage; WhisperKit defaults otherwise force English.
-        let decodeOptions: DecodingOptions
-        if modelName.hasSuffix(".en") {
-            decodeOptions = DecodingOptions(skipSpecialTokens: true)
-        } else {
-            decodeOptions = DecodingOptions(detectLanguage: true, skipSpecialTokens: true)
-        }
+        let promptTokens = language == .chineseTraditional
+            ? whisperKit.tokenizer?.encode(text: ChineseTranscriptionOutput.whisperPrompt) : nil
+        let decodeOptions = Self.makeDecodeOptions(modelName: modelName, language: language, promptTokens: promptTokens)
         let results = try await whisperKit.transcribe(audioPath: wavURL.path, decodeOptions: decodeOptions)
         let text = results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         progress("transcription complete in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - start))s")
         return HeadlessTranscription(text: text, durationSeconds: nil)
+    }
+
+    nonisolated static func makeDecodeOptions(
+        modelName: String, language: TranscribeLanguage?, promptTokens: [Int]? = nil
+    ) -> DecodingOptions {
+        if modelName.hasSuffix(".en") { return DecodingOptions(skipSpecialTokens: true) }
+        guard let language else { return DecodingOptions(detectLanguage: true, skipSpecialTokens: true) }
+        var options = DecodingOptions(language: "zh", skipSpecialTokens: true)
+        if language == .chineseTraditional { options.promptTokens = promptTokens }
+        return options
     }
 
     private func load(modelName: String, progress: @escaping (String) -> Void) async throws {
@@ -987,7 +1097,7 @@ actor StreamingEouCLITranscriber: AudioTranscribing {
 
     private var manager: StreamingEouAsrManager?
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         let manager = try await loadedManager(progress: progress)
         let samples = try CLIWavReader.readMonoFloatSamples(url: wavURL)
         guard !samples.isEmpty else {
@@ -1158,6 +1268,7 @@ struct ConfiguredCLIMeetingSummarizer: MeetingSummarizing {
 }
 
 struct CLISummaryConfig: Decodable {
+    var meetingSummaryReasoningEffort: ReasoningEffort?
     var meetingSummaryBackend = "chatgpt"
     var meetingSummaryMaxOutputTokens: Int? = nil
     var openAIAPIKey = ""
@@ -1180,6 +1291,7 @@ struct CLISummaryConfig: Decodable {
     var claudeCodeExecutablePath = ""
 
     enum CodingKeys: String, CodingKey {
+        case meetingSummaryReasoningEffort = "meeting_summary_reasoning_effort"
         case meetingSummaryBackend = "meeting_summary_backend"
         case meetingSummaryMaxOutputTokens = "meeting_summary_max_output_tokens"
         case openAIAPIKey = "openai_api_key"
@@ -1206,6 +1318,7 @@ struct CLISummaryConfig: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        meetingSummaryReasoningEffort = try? container.decode(ReasoningEffort.self, forKey: .meetingSummaryReasoningEffort)
         meetingSummaryBackend = try container.decodeIfPresent(String.self, forKey: .meetingSummaryBackend) ?? meetingSummaryBackend
         meetingSummaryMaxOutputTokens = MeetingSummaryOutputPolicy.normalizedLimit(
             try? container.decode(Int.self, forKey: .meetingSummaryMaxOutputTokens)
@@ -1284,7 +1397,6 @@ enum CLISummaryError: LocalizedError {
 }
 
 enum CLISummaryClient {
-    private static let defaultOpenAIModel = "gpt-6.1-sol"
     private static let defaultAnthropicModel = "claude-sonnet-5-5"
     private static let defaultOpenRouterModel = "openrouter/free"
 
@@ -1314,7 +1426,8 @@ enum CLISummaryClient {
                 backend: "OpenAI",
                 url: URL(string: "https://api.openai.com/v1/responses")!,
                 apiKey: key,
-                model: config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel,
+                model: config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel,
+                reasoningEffort: config.meetingSummaryReasoningEffort,
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens
@@ -1454,16 +1567,18 @@ enum CLISummaryClient {
         "Meeting title: \(title)\n\nRaw transcript:\n\(transcript)"
     }
 
-    private static func responsesSummary(backend: String, url: URL, apiKey: String, model: String, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
+    private static func responsesSummary(backend: String, url: URL, apiKey: String, model: String, reasoningEffort: ReasoningEffort?, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
         var body: [String: Any] = [
             "model": model,
             "input": [
                 ["role": "system", "content": systemPrompt()],
                 ["role": "user", "content": userPrompt(transcript: transcript, title: title)],
             ],
-            "reasoning": ["effort": "low"],
             "text": ["verbosity": "low"],
         ]
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
+            body["reasoning"] = ["effort": effort]
+        }
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(maxOutputTokens) { body["max_output_tokens"] = limit }
         let data = try await postJSON(url: url, apiKey: apiKey, body: body, backend: backend)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],

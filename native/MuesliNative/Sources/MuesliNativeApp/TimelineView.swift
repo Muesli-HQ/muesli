@@ -80,7 +80,7 @@ struct TimelineView: View {
             HStack {
                 TextField("Search activity…", text: $search).textFieldStyle(.roundedBorder)
                 Picker("Activity", selection: $contentFilter) {
-                    ForEach(["All activity", "Meetings", "Dictations", "Cotypist", "Quill", "Vidshots"], id: \.self) { Text($0) }
+                    ForEach(["All activity", "Meetings", "Dictations", "AutoType", "Quill", "Vidshots"], id: \.self) { Text($0) }
                 }
                 .labelsHidden()
                 .accessibilityLabel("Activity")
@@ -148,7 +148,7 @@ struct TimelineView: View {
                 }
             }
             if appState.privateMode {
-                Text("Of new activity on this Mac, only meetings and their recordings are saved. Time Turner and Cotypist are paused.")
+                Text("Of new activity on this Mac, only meetings and their recordings are saved. Time Turner and AutoType are paused.")
                     .font(MuesliTheme.font(size: 12))
                     .foregroundStyle(MuesliTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -265,7 +265,7 @@ struct TimelineView: View {
                             .foregroundStyle(MuesliTheme.textTertiary)
                             .padding(.leading, MuesliTheme.spacing4)
 
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(group.entries) { entry in
                                 timelineRow(entry).id(entry.id)
                             }
@@ -299,7 +299,8 @@ struct TimelineView: View {
                 onCopyTrace: record.computerUseTrace == nil ? nil : {
                     controller.copyToClipboard(ComputerUseTraceFormatter.debugText(for: record))
                 },
-                onDelete: { controller.deleteDictation(id: record.id) }
+                onDelete: { controller.deleteDictation(id: record.id) },
+                recordingController: controller
             )
         case .meeting(let record):
             TimelineMeetingRow(record: record) {
@@ -307,11 +308,11 @@ struct TimelineView: View {
             }
         case .quill(let record):
             TimelineQuillRow(record: record, loadConversation: { await controller.loadQuillConversation(id: record.id) }, onDelete: { controller.deleteQuillConversation(record) })
-        case .cotypist(let record):
-            TimelineCotypistRow(
+        case .autoType(let record):
+            TimelineAutoTypeRow(
                 record: record,
                 onCopy: { controller.copyToClipboard(record.acceptances.map { $0.contextBefore + $0.text }.joined(separator: "\n")) },
-                onDelete: { controller.deleteCotypistSession(id: record.id) }
+                onDelete: { controller.deleteAutoTypeSession(id: record.id) }
             )
         case .vidshot(let record):
             TimelineVidshotRow(record: record, store: controller.feedbackCapture.store,
@@ -746,14 +747,14 @@ private struct TimelineMeetingRow: View {
 
 }
 
-/// A run of Cotypist typeahead in one app, styled like a dictation row: each accepted suggestion
+/// A run of AutoType typeahead in one app, styled like a dictation row: each accepted suggestion
 /// in the sentence it completed, with the app's icon on the right.
-private struct TimelineCotypistRow: View {
+private struct TimelineAutoTypeRow: View {
     private enum RowAction: Hashable {
         case copy, delete
     }
 
-    let record: CotypistSessionRecord
+    let record: AutoTypeSessionRecord
     let onCopy: () -> Void
     let onDelete: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -792,7 +793,7 @@ private struct TimelineCotypistRow: View {
             }
 
             HStack(spacing: 2) {
-                TimelineRowActionButton(symbol: "doc.on.doc", label: "Copy Cotypist sentences",
+                TimelineRowActionButton(symbol: "doc.on.doc", label: "Copy AutoType sentences",
                                         help: "Copy the sentences with the accepted text", color: MuesliTheme.textTertiary,
                                         action: onCopy)
                     .focused($focusedAction, equals: .copy)
@@ -820,14 +821,14 @@ private struct TimelineCotypistRow: View {
 
     private static let maxShown = 3
 
-    private var shown: ArraySlice<CotypistAcceptance> { record.acceptances.prefix(Self.maxShown) }
+    private var shown: ArraySlice<AutoTypeAcceptance> { record.acceptances.prefix(Self.maxShown) }
     private var hidden: Int { max(record.acceptances.count - Self.maxShown, 0) }
 
     private var badge: some View {
         HStack(spacing: 3) {
             Image(systemName: "text.cursor")
                 .font(.system(size: 9, weight: .bold))
-            Text("COTYPIST")
+            Text("AUTOTYPE")
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
         }
         .foregroundStyle(MuesliTheme.accentText)
@@ -838,7 +839,7 @@ private struct TimelineCotypistRow: View {
     }
 
     /// What the user had written, dimmed, then the accepted suggestion in full colour.
-    private func sentence(_ acceptance: CotypistAcceptance) -> some View {
+    private func sentence(_ acceptance: AutoTypeAcceptance) -> some View {
         (Text(acceptance.contextBefore).foregroundStyle(MuesliTheme.textTertiary)
             + Text(acceptance.text).foregroundStyle(MuesliTheme.textPrimary).fontWeight(.semibold))
             .font(MuesliTheme.reading())

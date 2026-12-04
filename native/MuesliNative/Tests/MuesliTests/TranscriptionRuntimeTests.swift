@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import FluidAudio
 import MuesliCore
 @testable import MuesliNativeApp
 
@@ -31,6 +32,123 @@ struct SpeechTranscriptionResultTests {
         #expect(result.segments.count == 2)
     }
 
+    @Test("Traditional output preserves native glyphs and converts mixed ASR phrases")
+    func traditionalChineseOutput() {
+        for (input, expected) in [
+            ("头发发展，后台软件，干杯。", "頭髮發展，後台軟件，乾杯。"),
+            ("頭发", "頭髮"), ("头髮", "頭髮"), ("發展软件", "發展軟件"),
+            ("剃髮", "剃髮"), ("他們了解這件事", "他們了解這件事"),
+            ("Hello, world. 日本語の発表です。", "Hello, world. 日本語の発表です。"),
+            ("  开会\nOK ✅", "  開會\nOK ✅"), ("", ""),
+        ] {
+            let output = ChineseTranscriptionOutput.apply(input, language: "zh-TW")
+            #expect(output == expected)
+            #expect(ChineseTranscriptionOutput.apply(output, language: "zh-TW") == output)
+        }
+    }
+
+    @Test("mixed Han probes preserve native Traditional glyphs across a contextual run")
+    func mixedHanRunPreservesTraditionalGlyphs() {
+        #expect(ChineseTranscriptionOutput.apply("了解头发", language: "zh-TW") == "了解頭髮")
+        #expect(ChineseTranscriptionOutput.apply("頭发剃髮發展软件", language: "zh-TW") == "頭髮剃髮發展軟件")
+        #expect(ChineseTranscriptionOutput.apply("他們了解這件事头发剃髮", language: "zh-TW") == "他們了解這件事頭髮剃髮")
+    }
+
+    @Test("output conversion is opt-in for every generated Unicode string")
+    func otherLanguagesAreIdentity() {
+        // Deterministic generated coverage across the Unicode scalar domain; no new dependency.
+        var seed: UInt64 = 0x17_10_2026
+        for _ in 0..<256 {
+            var input = ""
+            for _ in 0..<32 {
+                seed = seed &* 6364136223846793005 &+ 1
+                if let scalar = Unicode.Scalar(UInt32(seed % 0x110000)) { input.unicodeScalars.append(scalar) }
+            }
+            let codes: [String?] = [nil, "auto", "zh", "en", "ja", "zh-CN"]
+            for code in codes {
+                #expect(ChineseTranscriptionOutput.apply(input, language: code) == input)
+            }
+        }
+    }
+
+    @Test("foreign words do not disable conversion of separate Chinese phrases")
+    func mixedChineseAndForeignWords() {
+        for suffix in ["カ", "한글", "日本語の発表です", "👩🏽‍💻", "e\u{301}", "\0", "\u{20000}"] {
+            let input = "头发，" + suffix
+            #expect(ChineseTranscriptionOutput.apply(input, language: "zh-TW") == "頭髮，" + suffix)
+        }
+    }
+
+    @Test("Traditional replay joins an adjacent Han boundary without spaces")
+    func joinsHanBoundary() {
+        #expect(ChineseTranscriptionOutput.joinsHanBoundary(previous: "头", next: "发"))
+        #expect(!ChineseTranscriptionOutput.joinsHanBoundary(previous: "Hello", next: "world"))
+        #expect(!ChineseTranscriptionOutput.joinsHanBoundary(previous: "头", next: "かな"))
+    }
+
+    @Test("generated mixed Chinese phrases are stable after one conversion")
+    func generatedChineseIdempotence() {
+        let phrases = ["头发", "頭髮", "發展软件", "後臺", "剃髮", "他們了解這件事", "，", " ", "OK"]
+        var seed: UInt64 = 771
+        for _ in 0..<128 {
+            let input = (0..<12).map { _ in
+                seed = seed &* 6364136223846793005 &+ 1
+                return phrases[Int(seed % UInt64(phrases.count))]
+            }.joined()
+            let once = ChineseTranscriptionOutput.apply(input, language: "zh-TW")
+            #expect(ChineseTranscriptionOutput.apply(once, language: "zh-TW") == once)
+        }
+    }
+
+    @Test("segment partitioning does not change contextual conversion")
+    func allSegmentPartitions() {
+        let text = "头发，頭发 OK ✅"
+        let scalars = Array(text.unicodeScalars)
+        for split in 0...scalars.count {
+            let left = String(String.UnicodeScalarView(scalars[..<split]))
+            let right = String(String.UnicodeScalarView(scalars[split...]))
+            let result = SpeechTranscriptionResult(text: text, segments: [
+                SpeechSegment(start: -0.0, end: 2, text: left),
+                SpeechSegment(start: 2, end: 3, text: right),
+            ]).convertingChineseOutput(language: "zh-TW")
+            #expect(result.segments.map(\.text).joined() == result.text)
+            #expect(result.segments[0].start.bitPattern == (-0.0 as Double).bitPattern)
+        }
+    }
+
+    @Test("Traditional output preserves artifact cleanup spacing and paste spacing")
+    func traditionalFiltersAndSpacing() {
+        let cleaned = FillerWordFilter.apply(TranscriptionEngineArtifactsFilter.apply("头发 [music] 发展。"))
+        let output = ChineseTranscriptionOutput.apply(cleaned, language: "zh-TW")
+        #expect(cleaned == "头发 发展。")
+        #expect(output == "頭髮 發展。")
+        #expect(DictationPasteSpacing.trailingSeparator(after: output) == "")
+        #expect(ChineseTranscriptionOutput.apply(cleaned, language: "zh") == "头发 发展。")
+    }
+
+    @Test("Traditional conversion uses context across segments and retains timing")
+    func traditionalSegments() {
+        let words = [
+            SpeechSegment(start: 1, end: 2, text: "头", isCompleteWord: true),
+            SpeechSegment(start: 2, end: 3, text: "发", isCompleteWord: true),
+        ]
+        let result = SpeechTranscriptionResult(text: "头发", segments: words, words: words)
+            .convertingChineseOutput(language: "zh-TW")
+        #expect(result.words?.map(\.text) == ["頭", "髮"])
+        #expect(result.segments.map(\.isCompleteWord) == [true, true])
+        #expect(result.text == "頭髮")
+        #expect(result.segments.map(\.text) == ["頭", "髮"])
+        #expect(result.segments.map(\.start) == [1, 2])
+        #expect(result.segments.map(\.end) == [2, 3])
+
+        let repairedBoundary = SpeechTranscriptionResult(text: "发型", segments: [
+            SpeechSegment(start: 3, end: 4, text: "发"),
+            SpeechSegment(start: 4, end: 5, text: "型"),
+        ]).convertingChineseOutput(language: "zh-TW")
+        #expect(repairedBoundary.text == "髮型")
+        #expect(repairedBoundary.segments.map(\.text) == ["髮", "型"])
+    }
+
     @Test("empty result")
     func emptyResult() {
         let result = SpeechTranscriptionResult(text: "", segments: [])
@@ -53,12 +171,12 @@ struct InferenceGateTests {
             return true
         }
 
-        try await Task.sleep(for: .milliseconds(10))
-        #expect(await gate.queuedWaiterCount() == 1)
+        // Poll instead of fixed sleeps: on a loaded runner a waiter can take
+        // longer than 10 ms to enqueue, and cancellation removes it asynchronously.
+        try await waitForQueuedWaiters(1, in: gate)
 
         cancelled.cancel()
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(await gate.queuedWaiterCount() == 0)
+        try await waitForQueuedWaiters(0, in: gate)
 
         let next = Task {
             try await gate.acquire()
@@ -66,7 +184,8 @@ struct InferenceGateTests {
             return true
         }
 
-        try await Task.sleep(for: .milliseconds(10))
+        // Release only once `next` is queued so the hand-off path is exercised.
+        try await waitForQueuedWaiters(1, in: gate)
         await gate.release()
         #expect(try await next.value)
 
@@ -78,6 +197,14 @@ struct InferenceGateTests {
         } catch {
             Issue.record("Cancelled waiter failed with unexpected error: \(error)")
         }
+    }
+
+    private func waitForQueuedWaiters(_ count: Int, in gate: InferenceGate) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await gate.queuedWaiterCount() != count, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await gate.queuedWaiterCount() == count)
     }
 }
 
@@ -170,6 +297,34 @@ struct TranscriptionCoordinatorTests {
         var backends = Set(BackendOption.all.map(\.backend))
         backends.insert(BackendOption.appleSpeechAnalyzer.backend)
         #expect(backends == TranscriptionCoordinator.explicitlyRoutedBackendIdentifiers.union(["fluidaudio"]))
+    }
+
+    @Test("Chinese output conversion uses the request language selection")
+    func chineseOutputLanguageUsesExplicitSelections() {
+        let qwen = BackendOption.all.first { $0.backend == "qwen" }!
+        let nemotron = BackendOption.all.first { $0.backend == "nemotron35" }!
+
+        #expect(TranscriptionCoordinator.chineseOutputLanguage(
+            backend: qwen,
+            whisper: .defaultLanguage,
+            qwen: .chineseTraditional,
+            cohere: .defaultLanguage,
+            nemotron: .chinese
+        ) == "zh-TW")
+        #expect(TranscriptionCoordinator.chineseOutputLanguage(
+            backend: nemotron,
+            whisper: .defaultLanguage,
+            qwen: .auto,
+            cohere: .defaultLanguage,
+            nemotron: .chineseTraditional
+        ) == "zh-TW")
+        #expect(TranscriptionCoordinator.chineseOutputLanguage(
+            backend: nemotron,
+            whisper: .defaultLanguage,
+            qwen: .auto,
+            cohere: .defaultLanguage,
+            nemotron: .chinese
+        ) == "zh")
     }
 
     @Test("Apple Speech cleanup waits for an active use")
@@ -410,16 +565,27 @@ struct CohereTranscribeUtilsTests {
         #expect(result == "The Model Works well on device")
     }
 
-    @Test("cleanTranscript strips endoftext token")
-    func stripsEndOfText() {
-        let result = CohereTranscribeUtils.cleanTranscript("Hello world<|endoftext|>garbage after")
-        #expect(result == "Hello world")
+    @Test func cohereDistinguishesModelIDsFromSpelledControls() throws {
+        // A minimal SentencePiece ModelProto with the shipped control boundary.
+        var data = Data()
+        var pieces = Array(repeating: "<unk>", count: 255)
+        pieces[254] = "<|spltoken33|>"
+        pieces += ["<|", "spltoken33", "|>", "▁applause"]
+        for piece in pieces {
+            let bytes = Array(piece.utf8)
+            data.append(contentsOf: [10, UInt8(bytes.count + 2), 10, UInt8(bytes.count)])
+            data.append(contentsOf: bytes)
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try data.write(to: url)
+        let decoder = try CohereSentencePieceDecoder(modelURL: url)
+        #expect(decoder.decode(tokenIds: [254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
     }
 
-    @Test("cleanTranscript strips special tokens")
-    func stripsSpecialTokens() {
-        let result = CohereTranscribeUtils.cleanTranscript("Hello<|nospeech|> world<|pnc|>")
-        #expect(result == "Hello world")
+    @Test func coherePreservesSpelledControlsAfterDecoding() {
+        let text = "Hello <|endoftext|> and <|pnc|> world"
+        #expect(CohereTranscribeUtils.cleanTranscript(text) == text)
     }
 
     @Test("cleanTranscript trims repeated suffix")
@@ -440,9 +606,32 @@ struct CohereTranscribeUtilsTests {
 
 @Suite("TranscriptionEngineArtifactsFilter")
 struct TranscriptionEngineArtifactsFilterTests {
+    @Test func reportedBodhanArtifactsAreRemovedFromTimestampedSpeech() {
+        let loop = Array(repeating: "ji haan", count: 22).joined(separator: " ")
+        let expected = Array(repeating: "ji haan", count: 8).joined(separator: " ")
+        let segments = TranscriptionEngineArtifactsFilter.apply(to: [
+            SpeechSegment(start: 0, end: 1, text: "REDACTED REDACTED."),
+            SpeechSegment(start: 2, end: 4, text: "हाँ REDACTED \(loop), done.")
+        ])
+        #expect(segments.map(\.text) == ["हाँ \(expected), done."])
+        #expect(segments.map(\.start) == [2])
+        #expect(segments.map(\.end) == [4])
+        #expect(TranscriptionEngineArtifactsFilter.stableRecognitionPrefix(expected + " ji") == expected)
+        #expect(TranscriptionEngineArtifactsFilter.apply(Array(repeating: "accha", count: 94).joined(separator: " "))
+                == Array(repeating: "accha", count: 8).joined(separator: " "))
+    }
+
+    @Test func preservesOrdinaryWordsAndLiteralTags() {
+        let literal = "Redacted, redacted, UNREDACTED, REDACTED_ID, [REDACTED], <REDACTED>, <|user_tag|>, yes yes yes."
+        #expect(TranscriptionEngineArtifactsFilter.apply(literal) == literal)
+        #expect(TranscriptionEngineArtifactsFilter.applyPreservingLayout(literal) == literal)
+        #expect(TranscriptionEngineArtifactsFilter.applyPreservingLayout("REDACTED") == "REDACTED")
+        #expect(TranscriptionEngineArtifactsFilter.apply("<|0.02|>hi <|30.00|><|30.02|>") == "<|0.02|>hi <|30.00|><|30.02|>")
+    }
+
 
     @Test(arguments: ["*crickets*", "*cheers*", "**APPLAUSE**", "[Cheering]", "(laughter)",
-                      "<music>", "[background_music]", "*crickets chirping*", "(audience laughing)",
+                      "[background_music]", "*crickets chirping*", "(audience laughing)",
                       "* cheers and applause! *"])
     func removesDecoratedSoundCues(cue: String) {
         #expect(TranscriptionEngineArtifactsFilter.apply(cue).isEmpty)
@@ -455,7 +644,7 @@ struct TranscriptionEngineArtifactsFilterTests {
         #expect(segments.map(\.start) == [1])
     }
 
-    @Test(arguments: ["Cheers, everyone!", "I heard crickets and cheers.", "Thank you.",
+    @Test(arguments: ["<music>", "applause", "Cheers, everyone!", "I heard crickets and cheers.", "Thank you.",
                       "We study music and laughter.", "*music theory*", "(cheers from my friends)",
                       "[a useful note]", "a * b", "a < b > c"])
     func preservesSpokenWordsAndUnrelatedMarkup(text: String) {
@@ -524,12 +713,22 @@ struct TranscriptionEngineArtifactsFilterTests {
         #expect(TranscriptionEngineArtifactsFilter.apply(">> Hello") == ">> Hello")
     }
 
-    @Test("strips model control tokens and non-speech annotations")
-    func controlTokens() {
-        #expect(
-            TranscriptionEngineArtifactsFilter.apply("<EOU> Hello <EOB> [silence]") ==
-                "Hello"
-        )
+    @Test func decoderIDsDistinguishControlsFromLiteralSpeech() {
+        let tokens = [(1, "<|nospeech|>"), (500, "<|"), (501, "nospeech"), (502, "|>"), (234, "!")]
+        let timings = tokens.map { TokenTiming(token: $0.1, tokenId: $0.0, startTime: 0, endTime: 1, confidence: 1) }
+        let result = ASRResult(text: tokens.map { $0.1 }.joined(), confidence: 1, duration: 2, processingTime: 1, tokenTimings: timings)
+        for model in [BackendOption.parakeetRedux, .phonon25, .parakeetMultilingual] {
+            let speech = FluidAudioTranscriber.speechResult(result, modelID: model.model)
+            #expect(speech.text == "<|nospeech|>!")
+            #expect(speech.tokenTimings?.map(\.tokenId) == [500, 501, 502, 234])
+        }
+        #expect(FluidAudioTranscriber.speechResult(result, modelID: BackendOption.parakeetEnglish.model).text == result.text)
+        let pieces = [(24885, "<|en|>"), (400, "<"), (401, "|en|> &lt; applause")]
+        let joined = pieces.map { SenseVoiceTranscriber.decoderPiece(id: $0.0, piece: $0.1) }.joined()
+        #expect(!joined.contains("<"))
+        #expect(SenseVoiceTranscriber.restoreLiteralText(joined) == "<|en|> &lt; applause")
+        #expect(nemotronDecodeTokens([2947, 500, 501], tokenizer: [2947: "<en-US>", 500: "<en-", 501: "US>"],
+            stripAngleBracketTags: true, trim: true) == "<en-US>")
     }
 
     @Test("strips foreign-language placeholders without removing ordinary sentences")
@@ -547,23 +746,23 @@ struct TranscriptionEngineArtifactsFilterTests {
         )
     }
 
-    @Test("strips any Whisper control token such as nocaptions")
-    func whisperControlTokens() {
-        #expect(TranscriptionEngineArtifactsFilter.apply("<|nocaptions|>") == "")
-        #expect(TranscriptionEngineArtifactsFilter.apply("Det er <|nocaptions|> viktig") == "Det er viktig")
-        #expect(TranscriptionEngineArtifactsFilter.apply("<|no|><|transcribe|>Hei") == "Hei")
-        #expect(TranscriptionEngineArtifactsFilter.apply("a < b | c > d") == "a < b | c > d")
+    @Test func textOnlyStagesPreserveLiteralControlSpellings() {
+        let text = "<EOU> <|no|> <|nocaptions|> <unk> <applause> applause"
+        #expect(TranscriptionEngineArtifactsFilter.apply(text) == text)
+        #expect(TranscriptionEngineArtifactsFilter.applyToPartialText(text) == text)
+        #expect(TranscriptionEngineArtifactsFilter.applyToCommittedText(text) == text)
+        #expect(TranscriptionEngineArtifactsFilter.applyPreservingLayout(text) == text)
     }
 
     @Test("cleans segment text and drops segments left empty")
     func cleansSegments() {
         let segments = [
-            SpeechSegment(start: 0, end: 1, text: "<|nocaptions|>"),
+            SpeechSegment(start: 0, end: 1, text: "[silence]"),
             SpeechSegment(start: 1, end: 2, text: "Hei <|nospeech|> alle"),
             SpeechSegment(start: 2, end: 3, text: "Det er bra"),
         ]
         let cleaned = TranscriptionEngineArtifactsFilter.apply(to: segments)
-        #expect(cleaned.map(\.text) == ["Hei alle", "Det er bra"])
+        #expect(cleaned.map(\.text) == ["Hei <|nospeech|> alle", "Det er bra"])
         #expect(cleaned.map(\.start) == [1, 2])
         #expect(cleaned.map(\.end) == [2, 3])
         #expect(TranscriptionEngineArtifactsFilter.apply(to: [segments[0]]).isEmpty)

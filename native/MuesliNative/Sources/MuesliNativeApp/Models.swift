@@ -121,7 +121,7 @@ struct BackendOption: Equatable {
         model: "FluidInference/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b-CoreML",
         label: "Nemotron 3.5 Multilingual",
         sizeLabel: "~665 MB",
-        description: "Live text appears as you speak in more than 100 locales, including Hindi, Chinese, and Japanese, with language auto-detection and punctuation. It works for hold-to-talk, hands-free dictation, and meetings, but it only appends words—it does not go back to correct earlier text.",
+        description: "Live text appears as you speak in 32 supported locales, including Hindi, Chinese, and Japanese, with language auto-detection and punctuation. It works for hold-to-talk, hands-free dictation, and meetings, but it only appends words—it does not go back to correct earlier text.",
         recommended: false
     )
 
@@ -169,7 +169,7 @@ struct BackendOption: Equatable {
         model: "FluidInference/sensevoice-small-coreml",
         label: "SenseVoice Small",
         sizeLabel: SenseVoiceTranscriber.downloadedModelSizeLabel,
-        description: "A compact option covering more than 50 languages, with punctuation included in the result. Quality varies by language and accent, so try it with your own voice before relying on it.",
+        description: "A compact option for Mandarin, Cantonese, English, Japanese, and Korean, with punctuation included in the result. Quality varies by language and accent, so try it with your own voice before relying on it.",
         recommended: false
     )
 
@@ -229,11 +229,15 @@ struct BackendOption: Equatable {
         model: "FluidInference/qwen3-asr-0.6b-coreml",
         label: "Qwen3 ASR",
         sizeLabel: "~1.3 GB",
-        description: "Experimental multilingual transcription across 52 languages. Accuracy can vary noticeably for accented English, so try it with your own voice before relying on it. Expect a short 2–3 second wait compared with Parakeet, and about 30 seconds of one-time preparation the first time it runs.",
+        description: "Experimental multilingual transcription across 30 languages and 22 Chinese dialects. Accuracy can vary noticeably for accented English, so try it with your own voice before relying on it. Expect a short 2–3 second wait compared with Parakeet, and about 30 seconds of one-time preparation the first time it runs.",
         recommended: false
     )
 
+    static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
+    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
+
     static let experimental: [BackendOption] = [
+        FluidCatalogModel.canary.option,
         .senseVoiceSmall, .gemma4E2BLiteRT, .gemma4E4BLiteRT, .qwen3Asr,
     ]
 
@@ -249,6 +253,8 @@ struct BackendOption: Equatable {
         let all = systemManaged
             + parakeetFamily
             + whisperFamily
+            + nemotronFamily
+            + standaloneFluidModels
             + [.phonon25, .medASR, .cohereTranscribe]
             + streaming
             + bodhanFamily
@@ -332,6 +338,7 @@ struct BackendOption: Equatable {
     }
 
     static func resolve(backend: String, model: String) -> BackendOption? {
+        if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
         // Compatibility for saved selections from the retired Indic backend.
@@ -350,8 +357,10 @@ struct BackendOption: Equatable {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self)
     }
 
+    var supportsDictation: Bool { self != FluidCatalogModel.lite.option }
+
     var supportsHostedDictationFallback: Bool {
-        !isStreamingDictationBackend
+        supportsDictation && !isStreamingDictationBackend
     }
 
     static func resolveHostedDictationFallback(
@@ -365,7 +374,7 @@ struct BackendOption: Equatable {
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
-            || self == .nemotron35Multilingual
+            || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 
     var isSystemManaged: Bool {
@@ -379,7 +388,7 @@ struct BackendOption: Equatable {
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         }
         switch backend {
-        case "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
+        case "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         case "apple-speech":
             return OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
@@ -461,13 +470,13 @@ struct BackendOption: Equatable {
     ) -> Bool {
         let dictation = resolve(backend: config.sttBackend, model: config.sttModel)
         let meeting = resolve(backend: config.meetingTranscriptionBackend, model: config.meetingTranscriptionModel)
-        let unsupportedDictation = dictation?.isCompatible(currentOSVersion: currentOSVersion) == false
+        let unsupportedDictation = dictation?.supportsDictation == false || dictation?.isCompatible(currentOSVersion: currentOSVersion) == false
         let unsupportedMeeting = meeting?.isCompatible(currentOSVersion: currentOSVersion) == false
         guard unsupportedDictation || unsupportedMeeting else { return false }
         let available = compatibleOptions(downloadedOptions(), currentOSVersion: currentOSVersion)
         var changed = false
         if unsupportedDictation {
-            let replacement = available.first ?? .whisper
+            let replacement = available.first(where: \.supportsDictation) ?? .whisper
             config.sttBackend = replacement.backend
             config.sttModel = replacement.model
             changed = true
@@ -491,13 +500,14 @@ struct BackendOption: Equatable {
     static func feedbackCaptureBackend(preferred: BackendOption?, installed: [BackendOption]) -> BackendOption? {
         // Measured families first, then the remaining local catalog in catalog order.
         let ordered = parakeetFamily.filter { $0.backend == "fluidaudio" } + whisperFamily + [appleSpeechAnalyzer] + all
-        let candidates = ordered.filter { installed.contains($0) }
+        let candidates = ordered.filter { $0.supportsDictation && installed.contains($0) }
         return resolveDownloaded(backend: preferred?.backend ?? "", model: preferred?.model ?? "",
             fallback: nil, downloadedOptions: candidates)
     }
 
     var isDownloaded: Bool {
         let fm = FileManager.default
+        if let entry = FluidCatalogModel(rawValue: model) { return entry.plans.allSatisfy { $0.isAvailableLocally(fileManager: fm) } }
         switch backend {
         case "whisper":
             return WhisperKitTranscriber.isModelDownloaded(model)
@@ -534,11 +544,12 @@ struct BackendOption: Equatable {
 /// Language selection for the Nemotron 3.5 multilingual backend. Maps to the
 /// model's `prompt_id` encoder input (from the FluidInference `metadata.json`
 /// `prompt_dictionary`). `auto` (101) lets the model detect the language.
-enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
+package enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
     case auto
     case arabic = "ar"
     case bulgarian = "bg"
     case chinese = "zh"
+    case chineseTraditional = "zh-TW"
     case croatian = "hr"
     case czech = "cs"
     case danish = "da"
@@ -569,17 +580,17 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
     case ukrainian = "uk"
     case vietnamese = "vi"
 
-    static let defaultLanguage: Self = .auto
+    package static let defaultLanguage: Self = .auto
 
     /// IDs from the multilingual/2240ms checkpoint's metadata.json, limited to NVIDIA's
     /// transcription-ready and broad-coverage locales. Reserved and adaptation-ready
     /// prompts need model changes, not just a picker entry. 101 = auto-detect.
-    var promptId: Int32 {
+    package var promptId: Int32 {
         switch self {
         case .auto: return 101
         case .arabic: return 7
         case .bulgarian: return 30
-        case .chinese: return 4
+        case .chinese, .chineseTraditional: return 4
         case .croatian: return 29
         case .czech: return 22
         case .danish: return 25
@@ -618,6 +629,7 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
         case .arabic: return "Arabic"
         case .bulgarian: return "Bulgarian"
         case .chinese: return "Chinese"
+        case .chineseTraditional: return "Chinese (Traditional)"
         case .croatian: return "Croatian"
         case .czech: return "Czech"
         case .danish: return "Danish"
@@ -651,6 +663,7 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
     }
 
     static func resolved(_ rawValue: String?) -> Self {
+        if ChineseTranscriptionOutput.isTraditional(rawValue) { return .chineseTraditional }
         guard let rawValue,
               let language = Self(rawValue: rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
             return defaultLanguage
@@ -668,17 +681,19 @@ enum Nemotron35Language: String, CaseIterable, Codable, Sendable {
 /// language (the vendored manager maps them to its own prompt languages).
 enum Qwen3AsrLanguage: Hashable, Sendable {
     case auto
+    case chineseTraditional
     case pinned(MuesliQwen3AsrConfig.Language)
 
     static let defaultLanguage: Self = .auto
 
     static var allCases: [Qwen3AsrLanguage] {
-        [.auto] + MuesliQwen3AsrConfig.Language.allCases.map(Qwen3AsrLanguage.pinned)
+        [.auto, .chineseTraditional] + MuesliQwen3AsrConfig.Language.allCases.map(Qwen3AsrLanguage.pinned)
     }
 
     var label: String {
         switch self {
         case .auto: return "Auto-detect"
+        case .chineseTraditional: return "Chinese (Traditional)"
         case .pinned(let language): return language.englishName
         }
     }
@@ -686,6 +701,7 @@ enum Qwen3AsrLanguage: Hashable, Sendable {
     var rawValue: String {
         switch self {
         case .auto: return "auto"
+        case .chineseTraditional: return "zh-TW"
         case .pinned(let language): return language.rawValue
         }
     }
@@ -694,11 +710,13 @@ enum Qwen3AsrLanguage: Hashable, Sendable {
     var pinnedCode: String? {
         switch self {
         case .auto: return nil
+        case .chineseTraditional: return "zh"
         case .pinned(let language): return language.rawValue
         }
     }
 
     static func resolved(_ rawValue: String?) -> Self {
+        if ChineseTranscriptionOutput.isTraditional(rawValue) { return .chineseTraditional }
         let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let normalized, !normalized.isEmpty, normalized != "auto" else {
             return defaultLanguage
@@ -830,6 +848,7 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
     case cantonese = "yue"
     case catalan = "ca"
     case chinese = "zh"
+    case chineseTraditional = "zh-TW"
     case croatian = "hr"
     case czech = "cs"
     case danish = "da"
@@ -913,6 +932,8 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
     case yiddish = "yi"
     case yoruba = "yo"
 
+    var decoderCode: String { self == .chineseTraditional ? "zh" : rawValue }
+
     static let defaultLanguage: Self = .auto
 
     var label: String {
@@ -936,6 +957,7 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
         case .cantonese: return "Cantonese"
         case .catalan: return "Catalan"
         case .chinese: return "Chinese"
+        case .chineseTraditional: return "Chinese (Traditional)"
         case .croatian: return "Croatian"
         case .czech: return "Czech"
         case .danish: return "Danish"
@@ -1022,6 +1044,7 @@ enum WhisperKitLanguage: String, CaseIterable, Codable, Sendable {
     }
 
     static func resolved(_ rawValue: String?) -> Self {
+        if ChineseTranscriptionOutput.isTraditional(rawValue) { return .chineseTraditional }
         guard let rawValue,
               let language = Self(rawValue: rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
             return defaultLanguage
@@ -1073,7 +1096,7 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         case .parakeetRealtimeEOU: return MeetingLiveCaptionModelStore.label
         case .appleSpeech: return BackendOption.appleSpeechAnalyzer.label
         case .nemotron35: return BackendOption.nemotron35Multilingual.label
-        case .selectedModelBuffered: return "Selected final model"
+        case .selectedModelBuffered: return "Use meeting model"
         }
     }
 
@@ -1082,11 +1105,19 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
         case .parakeetRealtimeEOU: return "\(label) (live preview only)"
         case .appleSpeech: return "\(label) (live + final)"
         case .nemotron35: return "\(label) (live + final)"
-        case .selectedModelBuffered: return "\(label) (experimental preview)"
+        case .selectedModelBuffered: return label
         }
     }
 
-    var producesFinalTranscript: Bool { self == .nemotron35 || self == .appleSpeech }
+    var finalTranscriptBackend: BackendOption? {
+        switch self {
+        case .appleSpeech: return .appleSpeechAnalyzer
+        case .nemotron35: return .nemotron35Multilingual
+        case .parakeetRealtimeEOU, .selectedModelBuffered: return nil
+        }
+    }
+
+    var producesFinalTranscript: Bool { finalTranscriptBackend != nil }
 
     var isDownloaded: Bool {
         switch self {
@@ -1112,97 +1143,6 @@ enum MeetingLiveCaptionBackend: String, CaseIterable, Codable, Sendable {
     }
 }
 
-enum ReasoningEffort: String, CaseIterable, Codable, Sendable {
-    case off = "none"
-    case minimal
-    case low
-    case medium
-    case high
-    case xhigh
-    case max
-
-    var label: String {
-        switch self {
-        case .off: return "None"
-        case .minimal: return "Minimal"
-        case .low: return "Low"
-        case .medium: return "Medium"
-        case .high: return "High"
-        case .xhigh: return "Extra High"
-        case .max: return "Maximum"
-        }
-    }
-}
-
-/// Centralizes the reasoning capabilities shared by OpenAI API and ChatGPT
-/// account-backed requests. Unsupported preferences fall back to the selected
-/// model's default rather than sending an invalid API value.
-enum ReasoningEffortPolicy {
-    private struct Capabilities {
-        let efforts: [ReasoningEffort]
-        let defaultEffort: ReasoningEffort
-    }
-
-    static func selectableEfforts(for model: String) -> [ReasoningEffort] {
-        capabilities(for: model)?.efforts ?? []
-    }
-
-    static func defaultEffort(for model: String) -> ReasoningEffort? {
-        capabilities(for: model)?.defaultEffort
-    }
-
-    static func resolvedEffort(
-        for model: String,
-        preferred: ReasoningEffort?
-    ) -> ReasoningEffort? {
-        guard let capabilities = capabilities(for: model) else { return nil }
-        if let preferred, capabilities.efforts.contains(preferred) {
-            return preferred
-        }
-        return capabilities.defaultEffort
-    }
-
-    static func apiValue(for model: String, preferred: ReasoningEffort? = nil) -> String? {
-        resolvedEffort(for: model, preferred: preferred)?.rawValue
-    }
-
-    private static func capabilities(for model: String) -> Capabilities? {
-        switch model.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "gpt-5.4-mini", "gpt-5.4", "gpt-5.4-nano", "gpt-5.2":
-            return Capabilities(
-                efforts: [.off, .low, .medium, .high, .xhigh],
-                defaultEffort: .off
-            )
-        case "gpt-5.4-pro":
-            return Capabilities(efforts: [.medium, .high, .xhigh], defaultEffort: .medium)
-        case "gpt-6-astra":
-            return Capabilities(
-                efforts: [.low, .medium, .high, .xhigh, .max],
-                defaultEffort: .high
-            )
-        case "gpt-6.1-sol":
-            return Capabilities(
-                efforts: [.low, .medium, .high, .xhigh, .max],
-                defaultEffort: .medium
-            )
-        case "gpt-6-sol", "gpt-6-luna":
-            return Capabilities(
-                efforts: [.off, .low, .medium, .high, .xhigh, .max],
-                defaultEffort: .medium
-            )
-        case "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna":
-            return Capabilities(
-                efforts: [.off, .low, .medium, .high, .xhigh, .max],
-                defaultEffort: .high
-            )
-        case "gpt-5-mini":
-            return Capabilities(efforts: [.minimal, .low, .medium, .high], defaultEffort: .medium)
-        default:
-            return nil
-        }
-    }
-}
-
 struct SummaryModelPreset {
     let id: String
     let label: String
@@ -1211,7 +1151,10 @@ struct SummaryModelPreset {
 
     // Verified model metadata; see docs/meeting-chat-architecture.md.
     static let openAIModels: [SummaryModelPreset] = [
-        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol (default)", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
@@ -1219,7 +1162,10 @@ struct SummaryModelPreset {
     ]
 
     static let chatGPTModels: [SummaryModelPreset] = [
-        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol (default)", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 272_000),
+        SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 500_000),
         SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra"),
         SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol"),
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna"),
@@ -1240,6 +1186,9 @@ struct SummaryModelPreset {
 
     static let chatGPTTranscriptCleanupModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna (default)"),
+        SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol"),
+        SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra"),
+        SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
         SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra"),
         SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol"),
@@ -1250,12 +1199,7 @@ struct SummaryModelPreset {
         "gpt-5.4-nano",
     ]
 
-    static let computerUsePlannerModels: [SummaryModelPreset] = [
-        SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol (default)"),
-        SummaryModelPreset(id: "gpt-6-astra", label: "GPT-6 Astra"),
-        SummaryModelPreset(id: "gpt-6-sol", label: "GPT-6 Sol"),
-        SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna"),
-    ]
+    static let computerUsePlannerModels = chatGPTModels
 
     static let openRouterModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "openrouter/free", label: "OpenRouter Free (default)"),
@@ -1649,10 +1593,10 @@ struct PostProcessorOption: Identifiable, Equatable {
     static let finetunedV4 = PostProcessorOption(
         id: "qwen35-postproc-v4",
         label: "muesli Cleanup Lite",
-        sizeLabel: CleanupModelRelease.qwen08V14.artifact.downloadSizeLabel,
+        sizeLabel: CleanupModelRelease.qwen08V15.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.",
-        downloadURL: CleanupModelRelease.qwen08V14.artifact.files[0].remoteURL,
-        filename: CleanupModelRelease.qwen08V14.artifact.modelFilename,
+        downloadURL: CleanupModelRelease.qwen08V15.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.qwen08V15.artifact.modelFilename,
         inputFormat: .muesliTrainedV12Qwen08
     )
 
@@ -1667,10 +1611,10 @@ struct PostProcessorOption: Identifiable, Equatable {
     )
 
     static let lfmV12 = PostProcessorOption(
-        id: "lfm25-cleanup-v12", label: "muesli Pro Cleanup — LFM 2.5", sizeLabel: ManagedCleanupModel.lfm.sizeLabel,
-        description: "Fine-tuned from LFM2.5-1.2B. More capable cleanup with app and screen context. LFM Open License v1.0.",
-        downloadURL: ManagedCleanupModel.lfm.files[0].remoteURL,
-        filename: ManagedCleanupModel.lfm.modelFilename, inputFormat: .muesliTrainedV12LFM)
+        id: "lfm25-cleanup-v12", label: "muesli Pro Cleanup — LFM", sizeLabel: CleanupModelRelease.lfm3.artifact.downloadSizeLabel,
+        description: "Formats dictated emails, lists and numbers using app and screen context. LFM Open License v1.0.",
+        downloadURL: CleanupModelRelease.lfm3.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.lfm3.artifact.modelFilename, inputFormat: .muesliTrainedV12LFM)
     static let qwenV12 = PostProcessorOption(
         id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV14.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.",
@@ -1849,10 +1793,21 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
         Self.key(observed: observed, replacement: replacement)
     }
 
-    var customWord: CustomWord {
-        // Auto-learned corrections come from one observed edit pair, so keep
-        // them stricter than manually configured words to avoid broad rewrites.
-        CustomWord(word: observed, replacement: replacement, matchingThreshold: 0.92)
+    // Dismissals already on disk use the original case-insensitive key.
+    var dismissalKey: String { "\(Self.normalize(observed))->\(Self.normalize(replacement))" }
+
+    func conflictsWithPreferredWord(in entries: [CustomWord]) -> Bool {
+        let trigger = Self.normalize(observed)
+        return entries.contains { $0.kind == .vocabulary && Self.normalize($0.targetWord) == trigger }
+    }
+
+    func isCovered(by entries: [CustomWord]) -> Bool {
+        let target = CustomWordDictionaryCodec.vocabularyKey(replacement)
+        let trigger = Self.normalize(observed)
+        return entries.contains { entry in
+            CustomWordDictionaryCodec.vocabularyKey(entry.targetWord) == target
+                && (Self.normalize(entry.word) == trigger || entry.aliases.contains { Self.normalize($0) == trigger })
+        }
     }
 
     var appDisplayName: String {
@@ -1865,7 +1820,8 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
     }
 
     static func key(observed: String, replacement: String) -> String {
-        "\(normalize(observed))->\(normalize(replacement))"
+        let target = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(normalize(observed))->\(CustomWordDictionaryCodec.vocabularyKey(target))"
     }
 
     static func timestamp() -> String {
@@ -1883,6 +1839,120 @@ struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .lowercased()
+    }
+}
+
+/// Inspect the old on-disk shape before the dictionary codec groups spelling pairs.
+private struct StoredDictionaryEntry: Decodable {
+    let entry: CustomWord
+    let hasKind: Bool
+
+    private enum CodingKeys: String, CodingKey { case kind }
+
+    init(from decoder: Decoder) throws {
+        entry = try CustomWord(from: decoder)
+        hasKind = try decoder.container(keyedBy: CodingKeys.self).contains(.kind)
+    }
+}
+
+struct ShortcutUpgradeSuggestion: Codable, Equatable, Hashable {
+    let wordID: UUID
+    let trigger: String
+    let expansion: String
+    let createdFromPair: Bool
+
+    fileprivate static func candidates(from stored: [StoredDictionaryEntry], words: [CustomWord]) -> [Self] {
+        let preferredWords = words.filter { $0.kind == .vocabulary }
+        let bySpelling = Dictionary(preferredWords.map { (CustomWordDictionaryCodec.vocabularyKey($0.targetWord), $0) },
+                                    uniquingKeysWith: { first, _ in first })
+        let explicitWords = Set(stored.compactMap { row -> UUID? in
+            let entry = row.entry
+            return row.hasKind || entry.word.caseInsensitiveCompare(entry.targetWord) == .orderedSame ? entry.id : nil
+        })
+        var seen = Set<Self>()
+        return stored.compactMap { row in
+            guard !row.hasKind, let replacement = row.entry.replacement else { return nil }
+            let expansion = replacement
+            let trigger = row.entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trigger.isEmpty, trigger.caseInsensitiveCompare(expansion) != .orderedSame,
+                  CustomWordDictionaryCodec.isShortcutReviewCandidate(expansion),
+                  let word = bySpelling[CustomWordDictionaryCodec.vocabularyKey(expansion)],
+                  let alias = word.aliases.first(where: { $0.caseInsensitiveCompare(trigger) == .orderedSame }) else { return nil }
+            let suggestion = Self(wordID: word.id, trigger: alias, expansion: word.targetWord,
+                                  createdFromPair: !explicitWords.contains(word.id))
+            return seen.insert(suggestion).inserted ? suggestion : nil
+        }
+    }
+}
+
+extension AppConfig {
+    mutating func pruneShortcutUpgradeSuggestions() {
+        guard !shortcutUpgradeSuggestions.isEmpty else { return }
+        let byID = Dictionary(customWords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let shortcutTriggers = Set(customWords.filter { $0.kind == .shortcut }
+            .flatMap { [$0.word] + $0.aliases }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        shortcutUpgradeSuggestions.removeAll { suggestion in
+            guard let word = byID[suggestion.wordID], word.kind == .vocabulary,
+                  word.targetWord == suggestion.expansion, word.aliases.contains(suggestion.trigger) else { return true }
+            return shortcutTriggers.contains(suggestion.trigger.lowercased())
+        }
+    }
+
+    mutating func resolveShortcutUpgradeSuggestion(_ suggestion: ShortcutUpgradeSuggestion, addShortcut: Bool) {
+        pruneShortcutUpgradeSuggestions()
+        guard shortcutUpgradeSuggestions.contains(suggestion) else { return }
+        shortcutUpgradeSuggestions.removeAll { $0 == suggestion }
+        guard addShortcut, let index = customWords.firstIndex(where: { $0.id == suggestion.wordID }) else { return }
+        customWords[index].aliases.removeAll { $0 == suggestion.trigger }
+        if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
+            customWords.remove(at: index)
+        }
+        customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
+        pruneShortcutUpgradeSuggestions()
+    }
+}
+
+extension AppConfig {
+    mutating func pruneConflictingVocabularySuggestions() {
+        let words = customWords
+        dictionarySuggestions.removeAll { $0.conflictsWithPreferredWord(in: words) }
+    }
+
+    mutating func acceptVocabularySuggestion(_ suggestion: DictionarySuggestion) {
+        let key = suggestion.key
+        dictionarySuggestions.removeAll { $0.key == key }
+        guard !suggestion.conflictsWithPreferredWord(in: customWords) else { return }
+
+        // An accepted spelling owns this alias. Other aliases and explicit shortcuts keep their bindings.
+        let target = CustomWordDictionaryCodec.vocabularyKey(suggestion.replacement)
+        for index in customWords.indices where customWords[index].kind == .vocabulary
+            && CustomWordDictionaryCodec.vocabularyKey(customWords[index].targetWord) != target {
+            customWords[index].aliases.removeAll { $0.caseInsensitiveCompare(suggestion.observed) == .orderedSame }
+        }
+        if !suggestion.isCovered(by: customWords) {
+            saveVocabularyWord(suggestion.replacement, aliases: [suggestion.observed])
+        }
+        dismissedDictionarySuggestionKeys.removeAll { $0 == suggestion.dismissalKey }
+    }
+
+    mutating func moveShortcutToWords(id: UUID) {
+        guard let index = customWords.firstIndex(where: { $0.id == id && $0.kind == .shortcut }),
+              !customWords[index].targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let shortcut = customWords.remove(at: index)
+        saveVocabularyWord(shortcut.targetWord, aliases: [shortcut.word] + shortcut.aliases,
+                           id: shortcut.id, threshold: shortcut.matchingThreshold)
+    }
+
+    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+        let key = CustomWordDictionaryCodec.vocabularyKey(spelling)
+        let index = customWords.firstIndex {
+            $0.kind == .vocabulary && CustomWordDictionaryCodec.vocabularyKey($0.targetWord) == key
+        } ?? customWords.endIndex
+        if index == customWords.endIndex {
+            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
+        }
+        customWords[index].addAliases(aliases)
     }
 }
 
@@ -2076,37 +2146,45 @@ enum OnboardingCapability: String, Codable, CaseIterable, Hashable {
     case voiceNotes = "voice_notes"
     case dictation
     case meetings
+    case timeTurner = "time_turner"
 }
 
-enum OnboardingUseCase: String, Codable, CaseIterable {
-    case voiceNotes = "voice_notes"
-    case dictation = "dictation"
-    case meetings = "meetings"
-    case voiceNotesAndDictation = "voice_notes_and_dictation"
-    case voiceNotesAndMeetings = "voice_notes_and_meetings"
-    case dictationAndMeetings = "dictation_and_meetings"
-    case everything = "everything"
+struct OnboardingUseCase: RawRepresentable, Codable, Hashable {
+    let capabilities: Set<OnboardingCapability>
 
     static let allCapabilities = Set(OnboardingCapability.allCases)
+    static let voiceNotes = Self(capabilities: [.voiceNotes])
+    static let dictation = Self(capabilities: [.dictation])
+    static let meetings = Self(capabilities: [.meetings])
+    static let timeTurner = Self(capabilities: [.timeTurner])
+    static let voiceNotesAndDictation = Self(capabilities: [.voiceNotes, .dictation])
+    static let voiceNotesAndMeetings = Self(capabilities: [.voiceNotes, .meetings])
+    static let dictationAndMeetings = Self(capabilities: [.dictation, .meetings])
+    static let everything = Self(capabilities: allCapabilities)
 
-    var capabilities: Set<OnboardingCapability> {
-        switch self {
-        case .voiceNotes:
-            [.voiceNotes]
-        case .dictation:
-            [.dictation]
-        case .meetings:
-            [.meetings]
-        case .voiceNotesAndDictation:
-            [.voiceNotes, .dictation]
-        case .voiceNotesAndMeetings:
-            [.voiceNotes, .meetings]
-        case .dictationAndMeetings:
-            [.dictation, .meetings]
-        case .everything:
-            Self.allCapabilities
-        }
+    private init(capabilities: Set<OnboardingCapability>) {
+        self.capabilities = capabilities.isEmpty ? [.dictation] : capabilities
     }
+
+    // Earlier builds wrote "everything" for the three original audio workflows.
+    // Preserve that choice on resume, including the permissions it authorized.
+    var rawValue: String {
+        if capabilities == [.voiceNotes, .dictation, .meetings] { return "everything" }
+        return OnboardingCapability.allCases.filter(capabilities.contains).map(\.rawValue).joined(separator: "_and_")
+    }
+
+    init?(rawValue: String) {
+        if rawValue == "everything" {
+            self.init(capabilities: [.voiceNotes, .dictation, .meetings])
+            return
+        }
+        let parts = rawValue.components(separatedBy: "_and_")
+        let capabilities = Set(parts.compactMap(OnboardingCapability.init(rawValue:)))
+        guard capabilities.count == parts.count else { return nil }
+        self.init(capabilities: capabilities)
+    }
+
+    var includesTimeTurner: Bool { capabilities.contains(.timeTurner) }
 
     var includesDictation: Bool {
         capabilities.contains(.dictation)
@@ -2125,7 +2203,7 @@ enum OnboardingUseCase: String, Codable, CaseIterable {
     }
 
     var canSwitchToVoiceNotesOnly: Bool {
-        includesDictation && !includesVoiceNotes
+        includesDictation && !includesVoiceNotes && !includesTimeTurner
     }
 
     func toggling(_ capability: OnboardingCapability) -> OnboardingUseCase {
@@ -2147,14 +2225,7 @@ enum OnboardingUseCase: String, Codable, CaseIterable {
     }
 
     static func from(capabilities: Set<OnboardingCapability>) -> OnboardingUseCase {
-        let normalized = capabilities.isEmpty ? Set([OnboardingCapability.dictation]) : capabilities
-        if normalized == [.voiceNotes] { return .voiceNotes }
-        if normalized == [.dictation] { return .dictation }
-        if normalized == [.meetings] { return .meetings }
-        if normalized == [.voiceNotes, .dictation] { return .voiceNotesAndDictation }
-        if normalized == [.voiceNotes, .meetings] { return .voiceNotesAndMeetings }
-        if normalized == [.dictation, .meetings] { return .dictationAndMeetings }
-        return .everything
+        Self(capabilities: capabilities)
     }
 
     static func resolved(_ rawValue: String?) -> OnboardingUseCase {
@@ -2198,8 +2269,8 @@ enum AppAppearanceMode: String, CaseIterable {
     }
 }
 
-/// How much Cotypist suggests at once.
-enum CotypistSuggestionLength: String, Codable, CaseIterable {
+/// How much AutoType suggests at once.
+enum AutoTypeSuggestionLength: String, Codable, CaseIterable {
     case word, phrase, sentence
 
     var label: String {
@@ -2219,8 +2290,8 @@ enum CotypistSuggestionLength: String, Codable, CaseIterable {
     }
 }
 
-/// How sure the model must be before Cotypist shows anything.
-enum CotypistFrequency: String, Codable, CaseIterable {
+/// How sure the model must be before AutoType shows anything.
+enum AutoTypeFrequency: String, Codable, CaseIterable {
     case fewer, balanced, more
 
     var label: String {
@@ -2232,8 +2303,8 @@ enum CotypistFrequency: String, Codable, CaseIterable {
     }
 }
 
-/// How long a pause inside a word before Cotypist completes it.
-enum CotypistWordPause: String, Codable, CaseIterable {
+/// How long a pause inside a word before AutoType completes it.
+enum AutoTypeWordPause: String, Codable, CaseIterable {
     case fast, normal, relaxed
 
     var label: String {
@@ -2287,6 +2358,7 @@ struct AppConfig: Codable, Equatable {
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
     var whisperLanguage: String = WhisperKitLanguage.defaultLanguage.rawValue
     var qwen3AsrLanguage: String = Qwen3AsrLanguage.defaultLanguage.rawValue
+    var canaryPair: String = "en-en"
     var parakeetLanguage: String = ParakeetLanguage.defaultLanguage.rawValue
     var appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier
     var meetingTranscriptionBackend: String = BackendOption.whisper.backend
@@ -2363,6 +2435,8 @@ struct AppConfig: Codable, Equatable {
     var claudeCodeExecutablePath: String = ""
     var meetingSummaryReasoningEffort: ReasoningEffort?
     var meetingSummaryMaxOutputTokens: Int? = nil
+    var useVocabularyInMeetingTranscripts = false
+    var meetingTranscriptVocabulary: [CustomWord] { useVocabularyInMeetingTranscripts ? customWords : [] }
     var meetingSummaryRetryCount: Int = MeetingSummaryRetryPolicy.defaultRetryCount
     var ollamaURL: String = "http://localhost:11434"
     var ollamaModel: String = "qwen3.5"
@@ -2383,8 +2457,16 @@ struct AppConfig: Codable, Equatable {
     var customWords: [CustomWord] = [
         CustomWord(word: "muesli", replacement: "muesli"),
     ]
+    var shortcutUpgradeSuggestions: [ShortcutUpgradeSuggestion] = []
     var dictionarySuggestions: [DictionarySuggestion] = []
     var dismissedDictionarySuggestionKeys: [String] = []
+    var retainLongDictationAudio = false
+    var dictationAudioThresholdMinutes = 1
+
+    func shouldRetainDictationAudio(duration: Double) -> Bool {
+        retainLongDictationAudio && duration > Double(max(1, dictationAudioThresholdMinutes)) * 60
+    }
+
     var enableDictionaryCorrectionPrompts: Bool = false
     var enableAutomaticDiagnosticIssuePrompts: Bool = false
     var folderOrder: [Int64] = []
@@ -2427,6 +2509,9 @@ struct AppConfig: Codable, Equatable {
     var postProcessorSystemPrompt: String = PostProcessorOption.defaultSystemPrompt
     var timeTurnerEnabled: Bool = false
     var timeTurnerPauseOnInactivity: Bool = true
+    var timeTurnerCaptureScope: String = "focused"
+    /// Stable display UUID → last known name; absent monitors remain selected.
+    var timeTurnerSelectedDisplays: [String: String] = [:]
     var timeTurnerInterval: String = "10"
     var timeTurnerBudget: String = "10"
     var timeTurnerScreenshotRetention: String = "7"
@@ -2438,21 +2523,22 @@ struct AppConfig: Codable, Equatable {
     var recapIncludeDictations: Bool = false
     var recapIncludeCommands: Bool = false
     var recapIncludeQuill: Bool = false
-    var recapIncludeCotypist: Bool = false
+    var recapIncludeAutoType: Bool = false
     var recapIncludeChat: Bool = false
     var recapIncludeVidshots: Bool = false
     var timeTurnerExcludedApps: String = ""
+    var timeTurnerExcludedDomains: [String] = []
     var enableScreenContext: Bool = false
     var enableDictationOCRContext: Bool = false
-    var cotypistSuggestionLength: CotypistSuggestionLength = .sentence
-    var cotypistFrequency: CotypistFrequency = .balanced
-    var cotypistCompleteWords: Bool = true
-    var cotypistWordPause: CotypistWordPause = .normal
-    /// Bundle IDs of apps where Cotypist stays quiet.
-    var cotypistDisabledApps: [String] = []
+    var autoTypeSuggestionLength: AutoTypeSuggestionLength = .sentence
+    var autoTypeFrequency: AutoTypeFrequency = .balanced
+    var autoTypeCompleteWords: Bool = true
+    var autoTypeWordPause: AutoTypeWordPause = .normal
+    /// Bundle IDs of apps where AutoType stays quiet.
+    var autoTypeDisabledApps: [String] = []
     /// Read on-screen text (OCR) as extra context when the field itself says little.
-    var cotypistUseScreenContext: Bool = true
-    var cotypistModel: CotypistModel = .defaultModel
+    var autoTypeUseScreenContext: Bool = true
+    var autoTypeModel: AutoTypeModel = .defaultModel
     var useCoreAudioTap: Bool = true
     /// Enables the explicitly selected live meeting transcription mode.
     var enableLiveStreamingPartials: Bool = false
@@ -2507,6 +2593,7 @@ struct AppConfig: Codable, Equatable {
         case nemotron35Language = "nemotron35_language"
         case whisperLanguage = "whisper_language"
         case qwen3AsrLanguage = "qwen3_asr_language"
+        case canaryPair = "canary_language_pair"
         case parakeetLanguage = "parakeet_language"
         case appleSpeechLanguage = "apple_speech_language"
         case meetingTranscriptionBackend = "meeting_transcription_backend"
@@ -2561,6 +2648,7 @@ struct AppConfig: Codable, Equatable {
         case claudeCodeExecutablePath = "claude_code_executable_path"
         case meetingSummaryReasoningEffort = "meeting_summary_reasoning_effort"
         case meetingSummaryMaxOutputTokens = "meeting_summary_max_output_tokens"
+        case useVocabularyInMeetingTranscripts = "use_vocabulary_in_meeting_notes"
         case meetingSummaryRetryCount = "meeting_summary_retry_count"
         case ollamaURL = "ollama_url"
         case ollamaModel = "ollama_model"
@@ -2579,8 +2667,11 @@ struct AppConfig: Codable, Equatable {
         case userName = "user_name"
         case customMeetingTemplates = "custom_meeting_templates"
         case customWords = "custom_words"
+        case shortcutUpgradeSuggestions = "shortcut_upgrade_suggestions"
         case dictionarySuggestions = "dictionary_suggestions"
         case dismissedDictionarySuggestionKeys = "dismissed_dictionary_suggestion_keys"
+        case retainLongDictationAudio = "retain_long_dictation_audio"
+        case dictationAudioThresholdMinutes = "dictation_audio_threshold_minutes"
         case enableDictionaryCorrectionPrompts = "enable_dictionary_correction_prompts"
         case enableAutomaticDiagnosticIssuePrompts = "enable_automatic_diagnostic_issue_prompts"
         case folderOrder = "folder_order"
@@ -2623,6 +2714,8 @@ struct AppConfig: Codable, Equatable {
         case postProcessorSystemPrompt = "post_processor_system_prompt"
         case timeTurnerEnabled = "time_turner_enabled"
         case timeTurnerPauseOnInactivity = "time_turner_pause_on_inactivity"
+        case timeTurnerCaptureScope = "time_turner_capture_scope"
+        case timeTurnerSelectedDisplays = "time_turner_selected_displays"
         case timeTurnerInterval = "time_turner_interval"
         case timeTurnerBudget = "time_turner_budget"
         case timeTurnerScreenshotRetention = "time_turner_screenshot_retention"
@@ -2634,19 +2727,20 @@ struct AppConfig: Codable, Equatable {
         case recapIncludeDictations = "recap_include_dictations"
         case recapIncludeCommands = "recap_include_commands"
         case recapIncludeQuill = "recap_include_quill"
-        case recapIncludeCotypist = "recap_include_cotypist"
+        case recapIncludeAutoType = "recap_include_cotypist"
         case recapIncludeChat = "recap_include_chat"
         case recapIncludeVidshots = "recap_include_vidshots"
         case timeTurnerExcludedApps = "time_turner_excluded_apps"
+        case timeTurnerExcludedDomains = "time_turner_excluded_domains"
         case enableScreenContext = "enable_screen_context"
         case enableDictationOCRContext = "enable_dictation_ocr_context"
-        case cotypistSuggestionLength = "cotypist_suggestion_length"
-        case cotypistFrequency = "cotypist_frequency"
-        case cotypistCompleteWords = "cotypist_complete_words"
-        case cotypistWordPause = "cotypist_word_pause"
-        case cotypistDisabledApps = "cotypist_disabled_apps"
-        case cotypistUseScreenContext = "cotypist_use_screen_context"
-        case cotypistModel = "cotypist_model"
+        case autoTypeSuggestionLength = "cotypist_suggestion_length"
+        case autoTypeFrequency = "cotypist_frequency"
+        case autoTypeCompleteWords = "cotypist_complete_words"
+        case autoTypeWordPause = "cotypist_word_pause"
+        case autoTypeDisabledApps = "cotypist_disabled_apps"
+        case autoTypeUseScreenContext = "cotypist_use_screen_context"
+        case autoTypeModel = "cotypist_model"
         case useCoreAudioTap = "use_core_audio_tap"
         case enableLiveStreamingPartials = "enable_live_streaming_partials"
         case meetingLiveCaptionBackend = "meeting_live_caption_backend"
@@ -2669,6 +2763,25 @@ struct AppConfig: Codable, Equatable {
     }
 
     init() {}
+
+    private static func decodeExcludedDomains(from config: KeyedDecodingContainer<CodingKeys>) throws -> [String] {
+        guard config.contains(.timeTurnerExcludedDomains) else { return [] }
+        guard var entries = try? config.nestedUnkeyedContainer(forKey: .timeTurnerExcludedDomains) else { return [""] }
+
+        var domains: [String] = []
+        var hasUnreadableEntry = false
+        while !entries.isAtEnd {
+            let entry = try entries.superDecoder()
+            if let domain = try? String(from: entry) {
+                domains.append(domain)
+            } else {
+                hasUnreadableEntry = true
+            }
+        }
+        // Settings exposes the empty rule for repair. Keep every intact rule alongside it.
+        if hasUnreadableEntry && !domains.contains("") { domains.append("") }
+        return domains
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2701,6 +2814,9 @@ struct AppConfig: Codable, Equatable {
         computerUseTimeoutSeconds = (try? c.decode(Int.self, forKey: .computerUseTimeoutSeconds)) ?? defaults.computerUseTimeoutSeconds
         sttBackend = (try? c.decode(String.self, forKey: .sttBackend)) ?? defaults.sttBackend
         sttModel = (try? c.decode(String.self, forKey: .sttModel)) ?? defaults.sttModel
+        if sttBackend == "fluid-catalog", sttModel == "FluidInference/bark-3.0-coreml/bark-3.0" {
+            sttModel = FluidCatalogModel.barkClean.rawValue
+        }
         dictationProvider = DictationProvider.resolved(try? c.decode(String.self, forKey: .dictationProvider)).rawValue
         openaiDictationModel = (try? c.decode(String.self, forKey: .openaiDictationModel)) ?? defaults.openaiDictationModel
         openRouterDictationModel = (try? c.decode(String.self, forKey: .openRouterDictationModel))
@@ -2713,6 +2829,9 @@ struct AppConfig: Codable, Equatable {
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
         whisperLanguage = WhisperKitLanguage.resolvedCode(try? c.decode(String.self, forKey: .whisperLanguage))
         qwen3AsrLanguage = Qwen3AsrLanguage.resolvedCode(try? c.decode(String.self, forKey: .qwen3AsrLanguage))
+        if let pair = try? c.decode(String.self, forKey: .canaryPair), CanaryLanguagePair.parse(pair) != nil {
+            canaryPair = pair
+        }
         parakeetLanguage = ParakeetLanguage.resolvedCode(try? c.decode(String.self, forKey: .parakeetLanguage))
         appleSpeechLanguage = AppleSpeechLanguageOption.normalize(try? c.decode(String.self, forKey: .appleSpeechLanguage))
         meetingTranscriptionBackend = (try? c.decode(String.self, forKey: .meetingTranscriptionBackend)) ?? sttBackend
@@ -2829,6 +2948,7 @@ struct AppConfig: Codable, Equatable {
         meetingSummaryMaxOutputTokens = MeetingSummaryOutputPolicy.normalizedLimit(
             try? c.decode(Int.self, forKey: .meetingSummaryMaxOutputTokens)
         )
+        useVocabularyInMeetingTranscripts = (try? c.decode(Bool.self, forKey: .useVocabularyInMeetingTranscripts)) ?? defaults.useVocabularyInMeetingTranscripts
         meetingSummaryRetryCount = MeetingSummaryRetryPolicy.clampedRetryCount(
             (try? c.decode(Int.self, forKey: .meetingSummaryRetryCount)) ?? defaults.meetingSummaryRetryCount
         )
@@ -2861,9 +2981,19 @@ struct AppConfig: Codable, Equatable {
             ?? OnboardingUseCase.resolved(onboardingUseCase).includesPushToTalk
         userName = (try? c.decode(String.self, forKey: .userName)) ?? defaults.userName
         customMeetingTemplates = (try? c.decode([CustomMeetingTemplate].self, forKey: .customMeetingTemplates)) ?? defaults.customMeetingTemplates
-        customWords = (try? c.decode([CustomWord].self, forKey: .customWords)) ?? defaults.customWords
+        let storedWords = try? c.decode(LossyConfigEntries<StoredDictionaryEntry>.self, forKey: .customWords).values
+        customWords = storedWords.map { CustomWordDictionaryCodec.normalizeSpellingPairs($0.map(\.entry)) } ?? defaults.customWords
+        if c.contains(.shortcutUpgradeSuggestions) {
+            shortcutUpgradeSuggestions = (try? c.decode(LossyConfigEntries<ShortcutUpgradeSuggestion>.self, forKey: .shortcutUpgradeSuggestions).values) ?? []
+        } else if let storedWords {
+            shortcutUpgradeSuggestions = ShortcutUpgradeSuggestion.candidates(from: storedWords, words: customWords)
+        }
+        pruneShortcutUpgradeSuggestions()
         dictionarySuggestions = (try? c.decode([DictionarySuggestion].self, forKey: .dictionarySuggestions)) ?? defaults.dictionarySuggestions
+        pruneConflictingVocabularySuggestions()
         dismissedDictionarySuggestionKeys = (try? c.decode([String].self, forKey: .dismissedDictionarySuggestionKeys)) ?? defaults.dismissedDictionarySuggestionKeys
+        retainLongDictationAudio = (try? c.decode(Bool.self, forKey: .retainLongDictationAudio)) ?? false
+        dictationAudioThresholdMinutes = max(1, (try? c.decode(Int.self, forKey: .dictationAudioThresholdMinutes)) ?? 1)
         enableDictionaryCorrectionPrompts = (try? c.decode(Bool.self, forKey: .enableDictionaryCorrectionPrompts)) ?? defaults.enableDictionaryCorrectionPrompts
         enableAutomaticDiagnosticIssuePrompts = (try? c.decode(Bool.self, forKey: .enableAutomaticDiagnosticIssuePrompts)) ?? defaults.enableAutomaticDiagnosticIssuePrompts
         folderOrder = (try? c.decode([Int64].self, forKey: .folderOrder)) ?? defaults.folderOrder
@@ -2925,8 +3055,8 @@ struct AppConfig: Codable, Equatable {
         postProcessorOllamaModel = (try? c.decode(String.self, forKey: .postProcessorOllamaModel)) ?? defaults.postProcessorOllamaModel
         postProcessorLMStudioModel = (try? c.decode(String.self, forKey: .postProcessorLMStudioModel)) ?? defaults.postProcessorLMStudioModel
         postProcessorCustomLLMModel = (try? c.decode(String.self, forKey: .postProcessorCustomLLMModel)) ?? defaults.postProcessorCustomLLMModel
-        dictationAppFormattingRules = (try? c.decode(DictationFormattingEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
-        dictationFormattingTemplates = (try? c.decode(DictationFormattingEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
+        dictationAppFormattingRules = (try? c.decode(LossyConfigEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
+        dictationFormattingTemplates = (try? c.decode(LossyConfigEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
         dictationFormattingSetupDismissed = (try? c.decode(Bool.self, forKey: .dictationFormattingSetupDismissed)) ?? false
         customTranscriptCleanupPrompts = (try? c.decode([CustomTranscriptCleanupPrompt].self, forKey: .customTranscriptCleanupPrompts)) ?? defaults.customTranscriptCleanupPrompts
         activeTranscriptCleanupPromptId = (try? c.decode(String.self, forKey: .activeTranscriptCleanupPromptId)) ?? defaults.activeTranscriptCleanupPromptId
@@ -2937,6 +3067,8 @@ struct AppConfig: Codable, Equatable {
         }
         timeTurnerPauseOnInactivity = (try? c.decode(Bool.self, forKey: .timeTurnerPauseOnInactivity)) ?? true
         timeTurnerEnabled = (try? c.decode(Bool.self, forKey: .timeTurnerEnabled)) ?? false
+        timeTurnerCaptureScope = (try? c.decode(String.self, forKey: .timeTurnerCaptureScope)) ?? "focused"
+        timeTurnerSelectedDisplays = (try? c.decode([String: String].self, forKey: .timeTurnerSelectedDisplays)) ?? [:]
         timeTurnerInterval = (try? c.decode(String.self, forKey: .timeTurnerInterval)) ?? "10"
         timeTurnerBudget = (try? c.decode(String.self, forKey: .timeTurnerBudget)) ?? "10"
         timeTurnerScreenshotRetention = (try? c.decode(String.self, forKey: .timeTurnerScreenshotRetention)) ?? "7"
@@ -2948,19 +3080,20 @@ struct AppConfig: Codable, Equatable {
         recapIncludeDictations = (try? c.decode(Bool.self, forKey: .recapIncludeDictations)) ?? false
         recapIncludeCommands = (try? c.decode(Bool.self, forKey: .recapIncludeCommands)) ?? false
         recapIncludeQuill = (try? c.decode(Bool.self, forKey: .recapIncludeQuill)) ?? false
-        recapIncludeCotypist = (try? c.decode(Bool.self, forKey: .recapIncludeCotypist)) ?? false
+        recapIncludeAutoType = (try? c.decode(Bool.self, forKey: .recapIncludeAutoType)) ?? false
         recapIncludeChat = (try? c.decode(Bool.self, forKey: .recapIncludeChat)) ?? false
         recapIncludeVidshots = (try? c.decode(Bool.self, forKey: .recapIncludeVidshots)) ?? false
         timeTurnerExcludedApps = (try? c.decode(String.self, forKey: .timeTurnerExcludedApps)) ?? ""
+        timeTurnerExcludedDomains = try Self.decodeExcludedDomains(from: c)
         enableScreenContext = (try? c.decode(Bool.self, forKey: .enableScreenContext)) ?? defaults.enableScreenContext
         enableDictationOCRContext = (try? c.decode(Bool.self, forKey: .enableDictationOCRContext)) ?? defaults.enableDictationOCRContext
-        cotypistSuggestionLength = (try? c.decode(CotypistSuggestionLength.self, forKey: .cotypistSuggestionLength)) ?? defaults.cotypistSuggestionLength
-        cotypistFrequency = (try? c.decode(CotypistFrequency.self, forKey: .cotypistFrequency)) ?? defaults.cotypistFrequency
-        cotypistCompleteWords = (try? c.decode(Bool.self, forKey: .cotypistCompleteWords)) ?? defaults.cotypistCompleteWords
-        cotypistWordPause = (try? c.decode(CotypistWordPause.self, forKey: .cotypistWordPause)) ?? defaults.cotypistWordPause
-        cotypistDisabledApps = (try? c.decode([String].self, forKey: .cotypistDisabledApps)) ?? defaults.cotypistDisabledApps
-        cotypistUseScreenContext = (try? c.decode(Bool.self, forKey: .cotypistUseScreenContext)) ?? defaults.cotypistUseScreenContext
-        cotypistModel = (try? c.decode(CotypistModel.self, forKey: .cotypistModel)) ?? defaults.cotypistModel
+        autoTypeSuggestionLength = (try? c.decode(AutoTypeSuggestionLength.self, forKey: .autoTypeSuggestionLength)) ?? defaults.autoTypeSuggestionLength
+        autoTypeFrequency = (try? c.decode(AutoTypeFrequency.self, forKey: .autoTypeFrequency)) ?? defaults.autoTypeFrequency
+        autoTypeCompleteWords = (try? c.decode(Bool.self, forKey: .autoTypeCompleteWords)) ?? defaults.autoTypeCompleteWords
+        autoTypeWordPause = (try? c.decode(AutoTypeWordPause.self, forKey: .autoTypeWordPause)) ?? defaults.autoTypeWordPause
+        autoTypeDisabledApps = (try? c.decode([String].self, forKey: .autoTypeDisabledApps)) ?? defaults.autoTypeDisabledApps
+        autoTypeUseScreenContext = (try? c.decode(Bool.self, forKey: .autoTypeUseScreenContext)) ?? defaults.autoTypeUseScreenContext
+        autoTypeModel = (try? c.decode(AutoTypeModel.self, forKey: .autoTypeModel)) ?? defaults.autoTypeModel
         useCoreAudioTap = (try? c.decode(Bool.self, forKey: .useCoreAudioTap)) ?? defaults.useCoreAudioTap
         enableLiveStreamingPartials = (try? c.decode(Bool.self, forKey: .enableLiveStreamingPartials)) ?? defaults.enableLiveStreamingPartials
         meetingLiveCaptionBackend = MeetingLiveCaptionBackend
@@ -3020,6 +3153,11 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedMeetingLiveCaptionBackend: MeetingLiveCaptionBackend {
         MeetingLiveCaptionBackend.resolved(meetingLiveCaptionBackend)
+    }
+
+    func finalMeetingBackend(selected: BackendOption) -> BackendOption {
+        guard enableLiveStreamingPartials else { return selected }
+        return resolvedMeetingLiveCaptionBackend.finalTranscriptBackend ?? selected
     }
 
     var resolvedOnboardingUseCase: OnboardingUseCase {

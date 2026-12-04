@@ -33,9 +33,19 @@ enum GemmaNativeAudioPolicy {
         return samples.allSatisfy { abs($0) <= 0.0000001 }
     }
 
+    // Reject a structured response as a whole: deleting delimiters alone could
+    // publish reasoning or tool arguments as speech.
+    static func speechTokens(_ tokens: [Int]) throws -> [Int] {
+        if tokens.contains(where: { (46...51).contains($0) || [98, 100, 101, 105, 106].contains($0) }) {
+            throw GemmaNativeAudioError.invalidResponse
+        }
+        let nonSpeech: Set<Int> = [0, 1, 2, 3, 4, 52, 255999, 256000, 258880, 258881, 258882, 258883, 258884]
+        return tokens.filter { !nonSpeech.contains($0) }
+    }
+
     @available(macOS 15, *)
     static func validatedOutput(_ raw: String, completed: Bool) throws -> String {
-        guard completed, !raw.contains("<|"), !raw.contains("<turn|>"), !raw.contains("<channel|>"), !raw.contains("<eos>") else {
+        guard completed else {
             throw GemmaNativeAudioError.invalidResponse
         }
         let text = Gemma4LiteRTTranscriber.cleanTranscript(raw)
@@ -269,6 +279,7 @@ actor GemmaNativeAudioTranscriber {
             modelConfiguration: modelConfiguration, tokenizer: context.tokenizer, iterator: iterator,
             tools: specs, toolCallPolicy: parameters.toolCallPolicy)
         var text = ""; var calls: [ToolCall] = []; var completion: GenerateCompletionInfo?
+        var preview = MeetingChatAnswerStream()
         var rejected = false; var timedOut = false
         let deadline = Date().addingTimeInterval(180)
         await withTaskCancellationHandler {
@@ -277,11 +288,15 @@ actor GemmaNativeAudioTranscriber {
                 if Date() >= deadline { timedOut = true; producer.cancel() }
                 switch event {
                 case .chunk(let chunk):
-                    if text.utf8.count + chunk.utf8.count <= 64_000 { text += chunk }
+                    if text.utf8.count + chunk.utf8.count <= 64_000 {
+                        text += chunk
+                        await preview.append(chunk, to: request.base.onAnswerPreview)
+                    }
                     else { rejected = true; producer.cancel() }
                 case .toolCall(let call):
                     if calls.count < MeetingChatNativeHarness.maximumToolCalls { calls.append(call) }
                     else { rejected = true; producer.cancel() }
+                case .reasoning, .steering: break
                 case .rejectedToolCall: rejected = true; producer.cancel()
                 case .info(let info): completion = info
                 }
@@ -291,7 +306,9 @@ actor GemmaNativeAudioTranscriber {
         try Task.checkCancellation()
         if timedOut { throw GemmaMeetingChatError.timedOut }
         guard !rejected, processor?.failure == nil, processor?.terminated ?? true, completion?.stopReason == .stop else { throw GemmaNativeAudioError.invalidResponse }
-        return try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        let result = try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        if result.calls.isEmpty { await preview.flush(to: request.base.onAnswerPreview) }
+        return result
     }
 
     func transcribe(wavURL: URL, model: Gemma4LiteRTModel, mtpBlockOverride: Int? = nil, systemPrompt: String? = nil, userPrompt: String? = nil, maxOutputTokens: Int = Int(Gemma4LiteRTTranscriber.maxOutputTokens), toolsJSON: String? = nil) async throws -> Result {
@@ -351,7 +368,7 @@ actor GemmaNativeAudioTranscriber {
                 decodeSeconds: Date().timeIntervalSince(generationStart), vadSeconds: vadSeconds, skippedSilence: false)
         }
         let block = try await effectiveBlock(model: model, requested: mtpBlockOverride ?? mtpBlock)
-        let (raw, info, tokenCount) = try await generateRaw(input: input, model: model, context: state.context, block: block, maxTokens: maxOutputTokens)
+        let (raw, info, tokenCount) = try await generateRaw(input: input, model: model, context: state.context, block: block, maxTokens: maxOutputTokens, speechOnly: systemPrompt == nil)
         let text: String
         do {
             if systemPrompt != nil {
@@ -383,7 +400,7 @@ actor GemmaNativeAudioTranscriber {
         }
     }
     private func generateRaw(input: LMInput, cache: [KVCache]? = nil, model: Gemma4LiteRTModel, context: ModelContext,
-                             block: Int, maxTokens: Int) async throws -> (String, GenerateCompletionInfo, Int) {
+                             block: Int, maxTokens: Int, speechOnly: Bool = false) async throws -> (String, GenerateCompletionInfo, Int) {
         let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: 2048, chunking: .remainder))
         let stream: AsyncStream<TokenGeneration>
         let generationTask: Task<Void, Never>?
@@ -414,7 +431,8 @@ actor GemmaNativeAudioTranscriber {
         } onCancel: { generationTask?.cancel() }
         try Task.checkCancellation()
         guard let info = completion else { throw GemmaNativeAudioError.invalidResponse }
-        let raw = context.tokenizer.decode(tokenIds: tokens, skipSpecialTokens: false)
+        let decodedIDs = speechOnly ? try GemmaNativeAudioPolicy.speechTokens(tokens) : tokens
+        let raw = context.tokenizer.decode(tokenIds: decodedIDs, skipSpecialTokens: false)
         return (raw, info, tokens.count)
 
     }
@@ -632,6 +650,10 @@ final class GemmaGrammarDrafter: Module, MTPDrafterModel {
     let processor: GemmaToolGrammarProcessor
     private(set) var skippedBlocks = 0
     var maximumBlockSize: Int? { base.maximumBlockSize }
+    func validateCompatibility(with target: any LanguageModel) throws {
+        try base.validateCompatibility(with: target)
+    }
+
     init(base: any MTPDrafterModel, processor: GemmaToolGrammarProcessor) {
         self.base = base; self.processor = processor
     }

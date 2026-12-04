@@ -17,7 +17,8 @@ struct CalendarMenuActionTests {
             dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
             configStore: makeTestConfigStore(supportDirectory: directory))
         let titleResolver = CalendarDocumentTitleResolver(fetch: { _ in "Quarterly plan" })
-        let status = StatusBarController(controller: controller, runtime: runtime, documentTitles: titleResolver)
+        let menu = NSMenu()
+        let status = StatusBarController(controller: controller, runtime: runtime, menu: menu, documentTitles: titleResolver)
         let now = Date()
         var event = UnifiedCalendarEvent(id: "fixture", title: "Design review", startDate: now,
                                          endDate: now.addingTimeInterval(1800), isAllDay: false, source: .eventKit,
@@ -51,8 +52,8 @@ struct CalendarMenuActionTests {
         #expect(!status.meetingActions(event).items.contains { $0.title == "Design brief" })
         controller.updateConfig { $0.showInviteDocuments = true }
         controller.appState.upcomingCalendarEvents = [genericEvent]
-        status.refresh()
-        let featuredDocument = try #require(status.menu.items.first { $0.title == "Quarterly plan" })
+        status.menuNeedsUpdate(menu)
+        let featuredDocument = try #require(menu.items.first { $0.title == "Quarterly plan" })
         #expect(featuredDocument.image != nil)
         #expect(featuredDocument.indentationLevel == 0)
         // Opt-in native visual fixture: never starts the controller, queries calendars,
@@ -65,9 +66,9 @@ struct CalendarMenuActionTests {
                 endDate: now.addingTimeInterval(5400), isAllDay: false, source: .eventKit,
                 meetingURL: event.meetingURL, documents: event.documents)
             controller.appState.upcomingCalendarEvents = [event, later]
-            status.refresh()
-            status.menu.delegate = nil
-            captureMenu(status.menu, output: output, prefix: "menu")
+            status.menuNeedsUpdate(menu)
+            menu.delegate = nil
+            captureMenu(menu, output: output, prefix: "menu")
             captureMenu(status.meetingActions(later), output: output, prefix: "agenda-submenu")
             controller.appState.selectedSettingsPane = .appearance
             let view = NSHostingView(rootView: SettingsView(appState: controller.appState, controller: controller))

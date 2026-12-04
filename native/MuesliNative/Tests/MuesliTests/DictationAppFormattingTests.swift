@@ -47,6 +47,14 @@ struct DictationAppFormattingTests {
             [.init(bundleID: "unchanged", appName: "Unchanged")]))
     }
 
+    @MainActor
+    private func makePasteboard() throws -> NSPasteboard {
+        // AppKit can return nil for this nonoptional Objective-C initializer
+        // when the runner has no pasteboard service in its login session.
+        let board: NSPasteboard? = NSPasteboard(name: .init("muesli-formatting-\(UUID())"))
+        return try #require(board, "These tests require a macOS login session with a working pasteboard.")
+    }
+
     #if DEBUG
     @MainActor
     private static let disabledTelemetry: Void = {
@@ -59,6 +67,7 @@ struct DictationAppFormattingTests {
 
     @MainActor
     private func streamingFixture() throws -> (URL, DictationStore, ConfigStore, MuesliController, NSPasteboard) {
+        let board = try makePasteboard()
         _ = Self.disabledTelemetry
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -74,9 +83,26 @@ struct DictationAppFormattingTests {
         store.save(config)
         let controller = MuesliController(runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: database, configStore: store)
-        let board = NSPasteboard(name: .init("muesli-streaming-\(UUID())"))
-        board.setString("original clipboard", forType: .string)
+        try #require(board.setString("original clipboard", forType: .string))
         return (directory, database, store, controller, board)
+    }
+
+    @Test("Traditional cursor insertion waits for phrase context and matches saved text")
+    @MainActor
+    func traditionalStreamingCursor() throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        controller.updateConfig { $0.nemotron35Language = "zh-TW" }
+        var typed = ""
+        controller.dictationOutputTestHooks = .init(pasteboard: board, typeText: { typed += $0 })
+        let id = controller.startStreamingFormattingForTesting(bundleID: nil)
+        controller.receiveStreamingFormattingForTesting("头", sessionID: id)
+        #expect(typed.isEmpty)
+        controller.receiveStreamingFormattingForTesting("头发。", sessionID: id)
+        #expect(typed == "頭髮。")
+        controller.finishStreamingFormattingForTesting("头发。发展", sessionID: id)
+        #expect(typed == "頭髮。發展")
+        #expect(try database.recentDictations().first?.rawText == typed)
     }
 
     @Test("Only the starting app controls buffering, even after focus or settings change", arguments: [true, false])
@@ -160,6 +186,123 @@ struct DictationAppFormattingTests {
         #expect(deliveries == (outcome == "ownership" ? 0 : 1))
         #expect(controller.appState.pendingDiagnosticIncident == nil)
         #expect(board.string(forType: .string) == (outcome == "ownership" ? "new copy" : "original clipboard"))
+    }
+
+    @Test("Empty streaming recovery owns the save and only alerts its originating session", arguments: [false, true])
+    @MainActor
+    func emptyStreamingRecordingRecovery(newerDictation: Bool) async throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("stream.wav")
+        let wav = WavWriter.header(dataSize: 64) + Data(repeating: 0, count: 64)
+        try wav.write(to: url)
+        var alerts: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, presentedAlert: { alerts.append($0) })
+        let id = controller.startStreamingFormattingForTesting(bundleID: "start.app")
+        controller.finishStreamingFormattingForTesting("REDACTED", sessionID: id, stoppedWAV: url)
+        #expect(controller.appState.activeAudioImportCount == 1)
+        #expect(controller.clearDictationHistory() == nil)
+        #expect(alerts == ["Dictation is in progress"])
+        alerts.removeAll()
+        if newerDictation {
+            let newer = controller.startStreamingFormattingForTesting(bundleID: "new.app")
+            controller.finishStreamingFormattingForTesting("", sessionID: newer)
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.appState.activeAudioImportCount > 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let recovery = try #require(controller.appState.failedDictations.first)
+        #expect(try Data(contentsOf: controller.failedDictationAudioURL(recovery)) == wav)
+        #expect(alerts == (newerDictation ? [] : ["dictation recovery"]))
+        let clear = try #require(controller.clearDictationHistory())
+        await clear.value
+        #expect(controller.appState.failedDictations.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: controller.failedDictationAudioURL(recovery).path))
+        #expect(try database.recentDictations().isEmpty)
+    }
+
+    @Test("Chinese and Japanese stream before stop including a trailing partial word", arguments: ["你好世界。", "こんにちは、"])
+    @MainActor
+    func streamingWithoutSpaces(sentence: String) throws {
+        let (directory, _, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        var typed = ""
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { typed += $0 }, dispatchPaste: { _ in false }, warning: { _ in })
+        let id = controller.startStreamingFormattingForTesting(bundleID: nil)
+        controller.receiveStreamingFormattingForTesting(sentence + "REDAC", sessionID: id)
+        #expect(typed == sentence)
+    }
+
+    @Test("Long WAV follows the finished paste to its original history row")
+    @MainActor
+    func retainedAudioAfterClipboardSettles() async throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        try await controller.applySetting("retain_long_dictation_audio", value: "on")
+        try await controller.applySetting("dictation_audio_threshold_minutes", value: "7")
+        #expect(controller.appState.config.dictationAudioThresholdMinutes == 7)
+        try await controller.applySetting("dictation_audio_threshold_minutes", value: "1")
+        let url = directory.appendingPathComponent("long.wav")
+        let samples = Data(repeating: 0, count: 61 * 16_000 * 2)
+        let wav = WavWriter.header(dataSize: UInt32(samples.count)) + samples
+        try wav.write(to: url)
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { _ in }, dispatchPaste: { _ in true }, warning: { _ in })
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Long recording.", duration: 61,
+                recording: DictationRecordingFile(stoppedWAV: url))
+        }
+        let id = try #require(database.recentDictations().first?.id)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while FileManager.default.fileExists(atPath: url.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(try database.dictationAudio(id: id) == wav)
+        #expect(try database.dictation(id: id)?.waveformPreview == nil)
+        _ = try await controller.dictationWaveform(id: id)
+        #expect(try database.dictation(id: id)?.waveformPreview != nil)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("Retranscribe a retained WAV with another installed model",
+          .enabled(if: ProcessInfo.processInfo.environment["MUESLI_RETAINED_AUDIO_FIXTURE"] != nil))
+    @MainActor
+    func retranscribeRetainedAudioWithLocalModel() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["MUESLI_RETAINED_AUDIO_FIXTURE"])
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        let audio = try Data(contentsOf: URL(fileURLWithPath: path))
+        let original = "Original synthetic transcript."
+        let id = try database.insertDictation(text: original, durationSeconds: 65, startedAt: Date(), endedAt: Date())
+        try database.saveDictationAudio(audio, id: id)
+        let recording = try #require(try database.dictation(id: id))
+        let defaultBackend = controller.selectedBackend
+        let backend: BackendOption
+        if ProcessInfo.processInfo.environment["MUESLI_RETAINED_AUDIO_QWEN"] == "1" {
+            backend = .qwen3Asr
+        } else {
+            backend = try #require([BackendOption.parakeetUnified, .parakeetMultilingual].first { $0 != defaultBackend && $0.isDownloaded })
+        }
+        controller.updateConfig { $0.enablePostProcessor = false }
+        controller.retranscribeDictation(recording, with: backend)
+        #expect(controller.appState.retranscribingHistoryID == id)
+        let deadline = ContinuousClock.now + .seconds(120)
+        while controller.appState.retranscribingHistoryID != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(controller.appState.retranscribingHistoryID == nil)
+        let updated = try #require(try database.dictation(id: id))
+        #expect(!updated.rawText.isEmpty && updated.rawText != original)
+        if backend == .qwen3Asr {
+            #expect(updated.rawText.localizedCaseInsensitiveContains("lighthouse"))
+            #expect(updated.rawText.localizedCaseInsensitiveContains("apples"))
+        }
+        #expect(controller.selectedBackend == defaultBackend)
+        #expect(try database.dictationAudio(id: id) == audio)
+        #expect(try database.recentDictations().count == 1)
     }
 
     @Test("Privacy keeps paste functional without saving history or monitoring corrections", arguments: [true, false])
@@ -447,8 +590,8 @@ struct DictationAppFormattingTests {
 
     @Test("Output formatting uses the dispatch target and preserves clipboard restoration")
     @MainActor
-    func pasteIntegration() async {
-        let board = NSPasteboard(name: .init("muesli-app-format-\(UUID())"))
+    func pasteIntegration() async throws {
+        let board = try makePasteboard()
         defer { board.releaseGlobally() }
         board.setString("previous clipboard", forType: .string)
         var delivered = ""
@@ -475,8 +618,8 @@ struct DictationAppFormattingTests {
 
     @Test("Formatting never overwrites a newer clipboard owner")
     @MainActor
-    func clipboardOwnership() async {
-        let board = NSPasteboard(name: .init("muesli-format-owner-\(UUID())"))
+    func clipboardOwnership() async throws {
+        let board = try makePasteboard()
         defer { board.releaseGlobally() }
         var formatted = false
         var dispatched = false

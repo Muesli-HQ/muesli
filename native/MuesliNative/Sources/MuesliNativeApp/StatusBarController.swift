@@ -37,8 +37,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     private let controller: MuesliController
     private let runtime: RuntimePaths
     private let statusItem: NSStatusItem
-    let menu = NSMenu()
+    private let menu: NSMenu
+    private var isTrackingMenu = false
+    private var needsPresentationUpdate = true
     private var countdownOverride: String?
+    private var documentMenuItems: [(item: NSMenuItem, document: CalendarInviteDocument)] = []
     private let documentTitles: CalendarDocumentTitleResolver
     private var documentTitleTask: Task<Void, Never>?
     private let captureDot = NSView(frame: .zero)
@@ -56,11 +59,12 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         if let clockObserver { NotificationCenter.default.removeObserver(clockObserver) }
     }
 
-    init(controller: MuesliController, runtime: RuntimePaths,
+    init(controller: MuesliController, runtime: RuntimePaths, menu: NSMenu = NSMenu(),
          documentTitles: CalendarDocumentTitleResolver? = nil) {
         self.documentTitles = documentTitles ?? CalendarDocumentTitleResolver()
         self.controller = controller
         self.runtime = runtime
+        self.menu = menu
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         menu.delegate = self
@@ -69,30 +73,26 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshCalendarAfterWake() }
+            Task { @MainActor in self?.refreshCalendarPresentation() }
         }
         clockObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name.NSSystemClockDidChange, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshCalendarAfterWake() }
+            Task { @MainActor in self?.refreshCalendarPresentation() }
         }
     }
 
     func setStatus(_ text: String) {}
 
     func refresh() {
-        rebuildMenu()
+        if !isTrackingMenu { needsPresentationUpdate = true }
         updateMenuBarTitle()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        refresh()
-        resolveInviteDocumentTitles()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.refreshUpcomingCalendarEvents()
-            self.refresh()
-        }
+        guard menu === self.menu, !isTrackingMenu || needsPresentationUpdate else { return }
+        needsPresentationUpdate = false
+        rebuildMenu()
     }
 
     private func resolveInviteDocumentTitles() {
@@ -104,11 +104,14 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         documentTitleTask = Task { [weak self] in
             guard let self else { return }
             defer { self.documentTitleTask = nil }
-            if await self.documentTitles.resolve(documents), !Task.isCancelled { self.rebuildMenu() }
+            guard await self.documentTitles.resolve(documents), !Task.isCancelled else { return }
+            for (item, document) in self.documentMenuItems {
+                item.title = self.documentTitles.title(for: document)
+            }
         }
     }
 
-    private func refreshCalendarAfterWake() {
+    private func refreshCalendarPresentation() {
         refresh()
         Task { [weak self] in
             guard let self else { return }
@@ -122,13 +125,32 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             activeOccurrenceKey: controller.activeLiveMeetingRecord()?.calendarOccurrence?.identityKey)
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        // AppKit tracks the actual item objects down the whole submenu chain.
+        // Replacing them while the pointer is moving dismisses the open submenu.
+        isTrackingMenu = true
+        resolveInviteDocumentTitles()
+        refreshCalendarPresentation()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isTrackingMenu = false
+        needsPresentationUpdate = true
+    }
+
     func setCountdownOverride(_ text: String?) {
         countdownOverride = text
         updateMenuBarTitle()
     }
 
+    private var statusIcon: NSImage? {
+        MenuBarIconRenderer.make(choice: controller.config.menuBarIcon)
+    }
+
     func refreshIcon() {
-        statusItem.button?.image = MenuBarIconRenderer.make(choice: controller.config.menuBarIcon)
+        statusItem.button?.image = statusIcon
         updateMenuBarTitle()
     }
 
@@ -147,7 +169,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         statusItem.button?.attributedTitle = MenuBarIconRenderer.statusTitle(
             hotkey: controller.config.dictationHotkey,
             showsHotkey: controller.config.showHotkeyInMenuBar,
-            detail: detail
+            detail: detail,
+            badge: AppIdentity.buildBadgeShort
         )
         calendarTitleTimer?.invalidate()
         let deadline = CalendarMenuPresentation.nextRefresh(controller.appState.visibleMenuBarCalendarEvents, now: Date())
@@ -160,7 +183,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     private func build() {
         if let button = statusItem.button {
-            button.image = MenuBarIconRenderer.make(choice: controller.config.menuBarIcon)
+            button.image = statusIcon
             button.imageScaling = .scaleProportionallyDown
             button.toolTip = AppIdentity.displayName
         }
@@ -211,6 +234,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     }
 
     private func rebuildMenu() {
+        documentMenuItems.removeAll()
         menu.removeAllItems()
 
         // Upcoming calendar events
@@ -224,7 +248,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         if controller.isMeetingRecording() {
             let pauseTitle = controller.isMeetingRecordingPaused() ? "Resume Meeting Recording" : "Pause Meeting Recording"
             menu.addItem(actionItem(title: pauseTitle, action: #selector(MuesliController.toggleMeetingRecordingPause)))
-            menu.addItem(actionItem(title: "Stop Meeting Recording", action: #selector(MuesliController.toggleMeetingRecording)))
+            if let sessionID = controller.activeMeetingRecordingSessionID {
+                let stop = actionItem(title: "Stop Meeting Recording", action: #selector(MuesliController.stopMeetingRecordingFromMenuBar(_:)))
+                stop.representedObject = sessionID
+                menu.addItem(stop)
+            }
             if controller.visualMemory.recordingMeetingID != nil {
                 menu.addItem(actionItem(title: controller.visualMemory.pauseState.userPaused ? "Resume Screen Recording" : "Pause Screen Recording", action: #selector(MuesliController.toggleMeetingScreenPause)))
                 menu.addItem(actionItem(title: "Stop Screen Recording", action: #selector(MuesliController.stopMeetingScreenRecording)))
@@ -263,7 +291,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         let dictationModelItem = NSMenuItem(title: "Dictation Model", action: nil, keyEquivalent: "")
         let dictationModelMenu = NSMenu()
         dictationModelMenu.addItem(.sectionHeader(title: "Local"))
-        for option in BackendOption.downloaded {
+        for option in BackendOption.downloaded where option.supportsDictation {
             let isSelected = controller.selectedDictationProvider == .local
                 && controller.selectedBackend == option
             let prefix = isSelected ? "✓ " : ""
@@ -579,6 +607,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
                 let item = NSMenuItem(title: documentTitles.title(for: document), action: #selector(openInviteDocument(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = document.url
+                documentMenuItems.append((item, document))
                 item.toolTip = document.url.absoluteString
                 item.image = NSImage(systemSymbolName: document.symbol, accessibilityDescription: "Document")
                 actions.addItem(item)
@@ -631,14 +660,32 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         let parent = NSMenuItem(title: "Time Turner", action: nil, keyEquivalent: "")
         parent.image = TimeTurnerIcon.image()
         let submenu = NSMenu(title: "Time Turner")
-        @discardableResult func add(_ title: String, _ action: Selector) -> NSMenuItem {
+        @discardableResult func add(_ title: String, _ action: Selector, to destination: NSMenu? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
-            submenu.addItem(item)
+            (destination ?? submenu).addItem(item)
             return item
         }
         if controller.config.timeTurnerEnabled {
-            add(controller.visualMemory.ambientPaused ? "Resume Capture" : "Pause Capture", #selector(toggleTimeTurnerPause))
+            let captureTitle = controller.visualMemory.ambientPaused ? "Resume Capture" : "Pause Capture"
+            let displays = TimeTurnerDisplayIdentity.connected.filter { controller.visualMemory.allowsDisplayPause(uuid: $0.uuid) }
+            if displays.isEmpty {
+                add(captureTitle, #selector(toggleTimeTurnerPause))
+            } else {
+                let captureMenu = NSMenu(title: captureTitle)
+                let captureItem = NSMenuItem(title: captureTitle, action: nil, keyEquivalent: "")
+                captureItem.submenu = captureMenu
+                submenu.addItem(captureItem)
+                add(controller.visualMemory.ambientPaused ? "Resume Capture Globally" : "Pause Capture Globally",
+                    #selector(toggleTimeTurnerPause), to: captureMenu)
+                captureMenu.addItem(.separator())
+                for display in displays {
+                    let paused = controller.visualMemory.pausedDisplays.contains(display.uuid)
+                    let item = add("\(paused ? "Resume" : "Pause") \(display.name)", #selector(toggleTimeTurnerDisplay(_:)), to: captureMenu)
+                    item.representedObject = display.uuid
+                    item.toolTip = controller.visualMemory.displayStatuses[display.uuid]
+                }
+            }
             add("Turn Off Time Turner", #selector(disableTimeTurner))
             if let app = NSWorkspace.shared.frontmostApplication,
                let bundle = app.bundleIdentifier, bundle != Bundle.main.bundleIdentifier {
@@ -658,6 +705,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     }
 
     @objc private func toggleTimeTurnerPause() { controller.visualMemory.toggleAmbientPause(); refresh() }
+    @objc private func toggleTimeTurnerDisplay(_ sender: NSMenuItem) {
+        guard let uuid = sender.representedObject as? String else { return }
+        controller.visualMemory.toggleDisplayPause(uuid: uuid)
+        refresh()
+    }
     @objc private func disableTimeTurner() { controller.setSettingFromUI("time_turner_enabled", value: "off") }
     @objc private func setupTimeTurner() {
         controller.appState.requestsTimeTurnerSetup = true

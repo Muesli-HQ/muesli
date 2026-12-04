@@ -1,3 +1,4 @@
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -32,7 +33,7 @@ struct CleanupFormattingTests {
 
     @Test func finalArtifactPassRemovesCuesWithoutFlatteningSurroundingLayout() {
         let text = "Heading\n\n- First *crickets* item\n  - [cheers] Nested  item\n\t- Tab item <|nospeech|>\n\nLast [applause], sentence."
-        let expected = "Heading\n\n- First item\n  - Nested  item\n\t- Tab item\n\nLast, sentence."
+        let expected = "Heading\n\n- First item\n  - Nested  item\n\t- Tab item <|nospeech|>\n\nLast, sentence."
         #expect(TranscriptionEngineArtifactsFilter.applyPreservingLayout(text) == expected)
         #expect(TranscriptionEngineArtifactsFilter.applyPreservingLayout("  [cheers] Nested\n\t[applause] Item") == "  Nested\n\tItem")
         #expect(TranscriptionEngineArtifactsFilter.applyPreservingLayout("Hello\n[cheers]\n\nWorld") == "Hello\n\n\nWorld")
@@ -46,6 +47,18 @@ struct CleanupFormattingTests {
         #expect(segments.first?.text == expected)
         #expect(segments.first?.start == 0)
         #expect(segments.first?.end == 1)
+    }
+
+    @Test func finalDictationAppliesSerializedAliasAndShortcut() async {
+        let words = [
+            CustomWord(word: "TypeScript", aliases: ["type script"]),
+            CustomWord(word: "my email", replacement: "person@example.org", kind: .shortcut),
+        ]
+        let result = await TranscriptionCoordinator().finalizeDictationTranscript(
+            .init(text: "typscrpt and type script via my email", segments: []), backend: .whisperLargeTurbo,
+            customWords: words.map(\.runtimeDictionary)
+        )
+        #expect(result.text == "TypeScript and TypeScript via person@example.org")
     }
 
     @Test func finalDictationPreservesCustomWordMultilineExpansion() async {

@@ -76,6 +76,19 @@ struct MuesliCLITests {
         }
     }
 
+    @Test("translation and diarization options require compatible file models")
+    func fluidModelOptions() throws {
+        let canary = try TranscribeCommand.parse(["test.wav", "--model", "canary-1b-v2", "--canary-pair", "cs-en"])
+        #expect(canary.canaryPair == "cs-en")
+        let lite = try TranscribeCommand.parse(["test.wav", "--model", "nemotron-3.5-transcribe-lite", "--diarize"])
+        #expect(lite.diarize)
+        for args in [["--model", "lfm3-audio-2b", "--canary-pair", "cs-en"],
+                     ["--model", "canary-1b-v2", "--canary-pair", "cs-fr"],
+                     ["--model", "nemotron-unified", "--diarize"]] {
+            #expect(throws: (any Error).self) { try TranscribeCommand.parse(["test.wav"] + args) }
+        }
+    }
+
     @Test("native CLI routing preserves model identity, audio URL, progress and raw text")
     func nativeModelRouting() async throws {
         let wavURL = URL(fileURLWithPath: "/tmp/native-model-routing.wav")
@@ -552,6 +565,22 @@ struct MuesliCLITests {
         #expect(detailPayload.selectedTemplatePrompt == "## Weekly Overview")
     }
 
+    @Test("meeting discovery omits private content while detail includes the selected notes")
+    func meetingListPrivacy() throws {
+        let record = MeetingRecord(
+            id: 42, title: "Weekly Sync", startTime: "2026-03-22T10:00:00Z",
+            durationSeconds: 60, rawTranscript: "Private transcript", formattedNotes: "Private summary",
+            wordCount: 2, folderID: nil, manualNotes: "Private handwritten notes"
+        )
+        let list = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(MeetingListRow(record))) as? [String: Any])
+        let detail = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(MeetingDetailPayload(record))) as? [String: Any])
+        #expect(list["id"] as? Int == 42)
+        #expect(list["manualNotes"] == nil)
+        #expect(list["rawTranscript"] == nil)
+        #expect(list["formattedNotes"] == nil)
+        #expect(detail["manualNotes"] as? String == record.manualNotes)
+    }
+
     @Test("dictation CLI payloads do not expose local target app metadata")
     func dictationPayloadExcludesTargetAppMetadata() throws {
         let record = DictationRecord(
@@ -619,6 +648,77 @@ struct MuesliCLITests {
         #expect(TranscribeOutputFormat(argument: "xml") == nil)
     }
 
+    @Test("Traditional Chinese CLI choice validates model capability")
+    func traditionalLanguageOption() throws {
+        let command = try TranscribeCommand.parse(["recording.wav", "--model", "whisper-small", "--language", "zh-TW"])
+        #expect(command.language == .chineseTraditional)
+        for model in TranscribeModel.allCases {
+            let accepts = [TranscribeModel.qwen3Asr, .cohere, .appleSpeech, .nemotron35, .whisperTiny, .whisperSmall, .whisperLargeTurbo].contains(model)
+            #expect(model.supportsChineseLanguage == accepts)
+            if !accepts {
+                #expect(throws: (any Error).self) {
+                    try TranscribeCommand.parse(["recording.wav", "--model", model.rawValue, "--language", "zh-TW"])
+                }
+            }
+        }
+    }
+
+    @Test("Nemotron CLI prompt IDs follow the shared language catalog")
+    func nemotronPromptUsesLanguageCatalog() {
+        #expect(Nemotron35CLITranscriber.resolvedPromptId(for: nil) == Nemotron35Language.auto.promptId)
+        #expect(Nemotron35CLITranscriber.resolvedPromptId(for: .chinese) == Nemotron35Language.chinese.promptId)
+        #expect(Nemotron35CLITranscriber.resolvedPromptId(for: .chineseTraditional) == Nemotron35Language.chineseTraditional.promptId)
+    }
+
+    @Test("Traditional CLI output converts dictionary results before saving and formatting")
+    func traditionalPipelineOutput() async throws {
+        let fixture = try TranscribeFixture()
+        let dictionary = fixture.directory.appendingPathComponent("dictionary.json")
+        try Data(#"[{"word":"demo","replacement":"头发发展"}]"#.utf8).write(to: dictionary)
+        let pipeline = MuesliAudioTranscriptionPipeline(
+            audioPreparer: FakeAudioPreparer(wavURL: fixture.wavURL, durationSeconds: 3),
+            transcriber: FakeTranscriber(text: "demo"),
+            summarizer: SuccessfulSummarizer(notes: "unused"), dataChangePoster: {}
+        )
+        let result = try await pipeline.run(request: MuesliAudioTranscriptionRequest(
+            sourceURL: fixture.sourceURL, model: .whisperSmall, title: "Traditional",
+            summarize: false, saveMeeting: true, dictionaryURL: dictionary, language: .chineseTraditional
+        ), context: fixture.context)
+        #expect(result.transcript == "頭髮發展")
+        #expect(result.textOutput == "頭髮發展\n")
+        #expect(result.markdownOutput.contains("頭髮發展"))
+        #expect(TranscribeJSONPayload(result).transcript == "頭髮發展")
+        let id = try #require(result.savedMeetingID)
+        #expect(try fixture.context.store.meeting(id: id)?.rawTranscript == "頭髮發展")
+    }
+
+    @Test("CLI routes explicit Chinese hints to each capable model family")
+    func routesChineseLanguage() async throws {
+        let spy = LanguageSpyTranscriber()
+        var router = RoutingAudioTranscriber()
+        router.native = spy
+        router.qwen3Asr = spy
+        router.nemotron35 = spy
+        router.whisper = spy
+        for model in TranscribeModel.allCases.filter(\.supportsChineseLanguage) {
+            for language in TranscribeLanguage.allCases {
+                _ = try await router.transcribe(wavURL: URL(fileURLWithPath: "/unused.wav"), model: model, language: language, progress: { _ in })
+                #expect(await spy.lastLanguage == language)
+            }
+        }
+    }
+
+    @Test("CLI Whisper uses Chinese tokens with a Traditional conditioning prompt")
+    func cliTraditionalWhisperPrompt() {
+        let options = WhisperCLITranscriber.makeDecodeOptions(modelName: "small", language: .chineseTraditional, promptTokens: [11, 22])
+        #expect(options.language == "zh")
+        #expect(options.promptTokens == [11, 22])
+        #expect(!options.detectLanguage)
+        #expect(options.skipSpecialTokens)
+        #expect(WhisperCLITranscriber.makeDecodeOptions(modelName: "small", language: nil).detectLanguage)
+        #expect(WhisperCLITranscriber.makeDecodeOptions(modelName: "tiny.en", language: nil).language == nil)
+    }
+
     @Test("--dictionary parses into the request")
     func dictionaryOptionParses() throws {
         let command = try TranscribeCommand.parse(["recording.wav", "--dictionary", "/tmp/dictionary.json"])
@@ -629,13 +729,15 @@ struct MuesliCLITests {
     func loadCustomWordsAcceptsPlainArray() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-dictionary-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         try Data("""
         [{"word": "museli", "replacement": "muesli", "matching_threshold": 0.85}]
         """.utf8).write(to: url)
 
         let words = try MuesliAudioTranscriptionPipeline.loadCustomWords(from: url)
         #expect(words.count == 1)
-        #expect(words[0].word == "museli")
+        #expect(words[0].word == "muesli")
+        #expect(words[0].aliases == ["museli"])
         #expect(words[0].targetWord == "muesli")
     }
 
@@ -643,6 +745,7 @@ struct MuesliCLITests {
     func loadCustomWordsAcceptsConfigShape() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-dictionary-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         try Data("""
         {"custom_words": [{"word": "kubernete", "replacement": "Kubernetes"}], "other_config_key": true}
         """.utf8).write(to: url)
@@ -714,7 +817,7 @@ struct MuesliCLITests {
 
         let pipeline = MuesliAudioTranscriptionPipeline(
             audioPreparer: FakeAudioPreparer(wavURL: fixture.wavURL, durationSeconds: 3),
-            transcriber: FakeTranscriber(text: "I love museli"),
+            transcriber: FakeTranscriber(text: "I love REDACTED museli"),
             summarizer: SuccessfulSummarizer(notes: "unused"),
             dataChangePoster: {}
         )
@@ -964,6 +1067,56 @@ struct MuesliCLITests {
 
         #expect(try String(contentsOf: outputURL, encoding: .utf8) == "plain transcript\n")
     }
+
+    @Test("nemotron35 CLI helper flushes one chunk of trailing silence before finish")
+    func nemotron35CLIFlushesTrailingSilence() async throws {
+        let probe = NemotronCLIProbe()
+        let speech = Array(repeating: Float(0.25), count: 16_000)
+        let transcript = try await Nemotron35CLITranscriber.transcribeSamples(
+            speech,
+            chunkSampleCount: Nemotron35CLITranscriber.trailingSilenceSampleCount,
+            process: { samples in
+                await probe.recordProcess(samples)
+                return ""
+            },
+            finish: {
+                await probe.recordFinish()
+                return "final word"
+            },
+            reset: {
+                await probe.recordReset()
+            }
+        )
+
+        #expect(transcript == "final word")
+        let processedChunks = await probe.processedChunks
+        #expect(processedChunks.count == 2)
+        #expect(processedChunks[0] == speech)
+        #expect(processedChunks[1] == Array(repeating: Float(0), count: 35_840))
+        #expect(await probe.finishCalls == 1)
+        #expect(await probe.resetCalls == 1)
+
+        await probe.clear()
+        let empty = try await Nemotron35CLITranscriber.transcribeSamples(
+            [],
+            chunkSampleCount: Nemotron35CLITranscriber.trailingSilenceSampleCount,
+            process: { samples in
+                await probe.recordProcess(samples)
+                return ""
+            },
+            finish: {
+                await probe.recordFinish()
+                return "unexpected"
+            },
+            reset: {
+                await probe.recordReset()
+            }
+        )
+        #expect(empty.isEmpty)
+        #expect(await probe.processedChunks.isEmpty)
+        #expect(await probe.finishCalls == 0)
+        #expect(await probe.resetCalls == 0)
+    }
 }
 
 private struct TranscribeFixture {
@@ -1000,14 +1153,14 @@ private struct FakeAudioPreparer: AudioPreparing {
 private struct FakeTranscriber: AudioTranscribing {
     let text: String
 
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         progress("fake")
         return HeadlessTranscription(text: text, durationSeconds: nil)
     }
 }
 
 private struct FailingTranscriber: AudioTranscribing {
-    func transcribe(wavURL: URL, model: TranscribeModel, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         throw CLIError.invalidInput("Transcription should not run when dictionary validation fails.")
     }
 }
@@ -1031,5 +1184,37 @@ private actor NativeReplayProbe {
     func record(_ url: URL) -> Int {
         urls.append(url)
         return urls.count
+    }
+}
+
+private actor NemotronCLIProbe {
+    private(set) var processedChunks: [[Float]] = []
+    private(set) var finishCalls = 0
+    private(set) var resetCalls = 0
+
+    func recordProcess(_ samples: [Float]) {
+        processedChunks.append(samples)
+    }
+
+    func recordFinish() {
+        finishCalls += 1
+    }
+
+    func recordReset() {
+        resetCalls += 1
+    }
+
+    func clear() {
+        processedChunks.removeAll()
+        finishCalls = 0
+        resetCalls = 0
+    }
+}
+
+private actor LanguageSpyTranscriber: AudioTranscribing {
+    var lastLanguage: TranscribeLanguage?
+    func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
+        lastLanguage = language
+        return HeadlessTranscription(text: "unused", durationSeconds: nil)
     }
 }

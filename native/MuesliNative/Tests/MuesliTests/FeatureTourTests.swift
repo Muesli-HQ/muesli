@@ -28,7 +28,7 @@ struct FeatureTourTests {
         #expect(NewFeature.sidebar(.vidshots) == .vidshots)
         #expect(NewFeature.sidebar(.settings) == nil)
         #expect(NewFeature.setting("buffered_live_dictation") == .liveDictation)
-        #expect(NewFeature.setting("cotypist_enabled") == .cotypist)
+        #expect(NewFeature.setting("cotypist_enabled") == .autoType)
         #expect(NewFeature.setting("dictation_format_preset_com.example") == .appFormatting)
         #expect(NewFeature.setting("quill_enabled") == nil)
     }
@@ -41,7 +41,7 @@ struct FeatureTourTests {
         #expect(SettingsTourScrollRequest(target: .insightsEntry, pane: .general).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: nil, pane: .meetings).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: .appFormatting, pane: .dictation).scrollTarget == .appFormatting)
-        #expect(SettingsTourScrollRequest(target: .cotypistSettings, pane: .dictation).scrollTarget == nil)
+        #expect(SettingsTourScrollRequest(target: .autoTypeSettings, pane: .dictation).scrollTarget == nil)
     }
 
     @Test("marketing versions compare numeric components and ignore prerelease suffixes")
@@ -250,7 +250,7 @@ struct FeatureTourTests {
         #expect(Set(tour.steps.map(\.id)).count == tour.steps.count)
         #expect(tour.steps.map(\.target) == [
             .granolaImport, .vidshotsSidebar, .chatSidebar, .timeTurnerSidebar, .liveDictation, .quillSettings,
-            .cotypistSettings, .appFormatting, .meetingsSidebar, .searchSidebar,
+            .autoTypeSettings, .appFormatting, .meetingsSidebar, .searchSidebar,
             .modelLibrary, .cleanupModels,
         ])
         #expect(tour.steps.first?.id == "granola-import")
@@ -297,7 +297,7 @@ struct FeatureTourTests {
         #expect(FeatureTourTarget.cloudCleanupSetting.navigationRoute == .settings(.dictation))
         #expect(FeatureTourTarget.liveDictation.navigationRoute == .settings(.dictation))
         #expect(FeatureTourTarget.appFormatting.navigationRoute == .settings(.dictation))
-        #expect(FeatureTourTarget.cotypistSettings.navigationRoute == .settings(.experimental))
+        #expect(FeatureTourTarget.autoTypeSettings.navigationRoute == .settings(.experimental))
     }
 
     @Test("model feature-tour targets resolve routes without UI state")
