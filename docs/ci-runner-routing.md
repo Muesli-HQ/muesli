@@ -161,8 +161,11 @@ check, and already-running private tests can be cancelled in private Actions.
 The gate requires success for the current attempt and merge SHA. Use the
 ordinary hosted run if a self-hosted test fails; investigate the discrepancy.
 
-The all-macOS protocol uses the private `pr-macos.yml` workflow and a
-`m5-macos/<run>/<attempt>/<merge>` status. Deploy that private workflow before
+The PR check is named **macOS build and tests (M5)**. The dispatcher reads
+the merge SHA from its verification step and runs the private `pr-macos.yml`
+workflow. It publishes **M5 runner result** on the tested merge commit with
+a link to the public run attempt. The waiting job checks that link and the
+status author so a previous attempt cannot satisfy the current gate. Deploy that private workflow before
 merging public routing changes. Earlier PR revisions continue to use
 `pr-tests.yml` and their original status, so a tests-only result cannot satisfy
 the expanded macOS gate. Draft PRs skip release compilation in both routes.

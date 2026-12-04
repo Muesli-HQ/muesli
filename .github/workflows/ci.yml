@@ -460,7 +460,7 @@ jobs:
         run: bash ./scripts/run_ci_test_shard.sh --reuse-build meetings
 
   m5-tests:
-    name: m5-macos ${{ github.sha }}
+    name: macOS build and tests (M5)
     needs: changes
     if: needs.changes.outputs.self_host == 'true' && needs.changes.outputs.native_or_packaging == 'true'
     runs-on: ubuntu-latest
@@ -468,15 +468,15 @@ jobs:
     permissions:
       statuses: read
     steps:
-      - name: Wait for private runner result for this CI attempt
+      - name: Verify merge ${{ github.sha }}
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          context="m5-macos/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$GITHUB_SHA"
+          attempt_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
           for ((i=0; i<300; i++)); do
-            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses?per_page=100" |
-              jq -r --arg context "$context" 'map(select(.context == $context and .creator.login == "github-actions[bot]")) | first.state // "pending"')
+            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" |
+              jq -sr --arg url "$attempt_url" 'first(.[][] | select(.context == "M5 runner result" and
+                .target_url == $url and .creator.login == "github-actions[bot]") | .state) // "pending"')
             case "$state" in
               success) exit 0 ;;
               failure|error) echo "::error::Private M5 test job failed"; exit 1 ;;
