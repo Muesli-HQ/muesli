@@ -5,6 +5,14 @@ import Testing
 
 @Suite("Native meeting chat request budgets")
 struct MeetingChatNativeBudgetTests {
+    @Test func httpRedirectsStayWithinTheConfiguredMCPOrigin() {
+        let origin = URL(string: "https://fixture.example/mcp")
+        #expect(MCPOriginBoundHTTP.permitsRedirect(from: origin, to: URL(string: "https://FIXTURE.example:443/other")))
+        for other in ["https://another.example/mcp", "https://fixture.example:444/mcp", "http://fixture.example/mcp", "https://user@fixture.example/mcp"] {
+            #expect(!MCPOriginBoundHTTP.permitsRedirect(from: origin, to: URL(string: other)))
+        }
+    }
+
     @Test @MainActor func mcpImportGrantReplayAndRevocation() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -161,8 +169,8 @@ struct MeetingChatNativeBudgetTests {
         }
     }
 
-    @Test @MainActor func checkpointContinuesResearchWithValidatedCitations() async throws {
-        let probe = NativeBudgetProbe(mode: .checkpoint)
+    @Test(arguments: [false, true]) @MainActor func checkpointContinuesResearchWithValidatedCitations(_ failCheckpoint: Bool) async throws {
+        let probe = NativeBudgetProbe(mode: .checkpoint, failCheckpoint: failCheckpoint)
         var config = AppConfig()
         config.meetingSummaryBackend = "chatgpt"
         let budget = MeetingChatContextBudget(config: config, contextWindowTokens: 32_768)
@@ -178,9 +186,44 @@ struct MeetingChatNativeBudgetTests {
         for message in replay where message["role"] as? String == "user" {
             #expect(message["content"] is [[String: Any]])
         }
-        #expect(String(decoding: requests[1].inputItems, as: UTF8.self).contains("Cursor 2"))
-        #expect(control.events.contains { $0.kind == .checkpoint })
+        #expect(String(decoding: requests[1].inputItems, as: UTF8.self).contains(failCheckpoint ? "Synthetic page detail" : "Cursor 2"))
+        #expect(control.events.contains { $0.kind == .checkpoint } == !failCheckpoint)
         #expect(answer.citations.first?.sourceKey == "S1")
+    }
+
+    @Test @MainActor func steeringDuringPreDispatchCheckpointDiscardsTheOldToolPlan() async throws {
+        let control = ChatTurnControl(UUID())
+        let probe = PreDispatchSteeringProbe(control: control)
+        var executions = [String]()
+        let task = MuesliNativeTask<String, String>(instructions: "Use the available tools.", user: "Complete the task.",
+            tools: [["type": "function", "name": "read"], ["type": "function", "name": "write"]],
+            parse: { name, _ in name }, execute: { name in
+                executions.append(name)
+                return .init(text: String(repeating: "r", count: 4000))
+            }, validate: { $0 })
+        let config = AppConfig()
+        let result = try await MuesliTaskRunner.runNative(task, config: config, sessionID: UUID(), generator: probe,
+            budget: .init(config: config, contextWindowTokens: 8192), control: control)
+        #expect(result == "Revised answer")
+        #expect(executions == ["read"])
+        #expect(control.events.contains { $0.kind == .steeringApplied })
+    }
+
+    @Test @MainActor func steeredCompatibilityRetryMustStillFitTheWholePendingPage() async throws {
+        let control = ChatTurnControl(UUID())
+        let probe = CompatibilityPageSteeringProbe(control: control)
+        var config = AppConfig()
+        config.meetingSummaryBackend = "ollama"
+        let budget = MeetingChatContextBudget(config: config, contextWindowTokens: 8000)
+        await #expect(throws: MeetingChatError.promptTooLarge) {
+            _ = try await MeetingChatClient.run(question: "Read the meeting", evidence: initialEvidence(),
+                history: [], config: config, sessionID: UUID(), generator: probe, execute: { _, current in
+                    var page = current
+                    page.passages[0].excerpt = String(repeating: "page ", count: 750)
+                    return .init(evidence: page, matchedPassageCount: 1, nextPage: 1)
+                }, activity: { _, _ in }, control: control, contextBudget: budget)
+        }
+        #expect(await probe.requests == 2)
     }
 
     @Test @MainActor func compatibilityCheckpointOnASmallWindow() async throws {
@@ -249,8 +292,12 @@ private actor NativeBudgetProbe: MeetingTextGenerating {
     enum Mode { case pages, oversizedReplay, repair, checkpoint }
     let mode: Mode
     private(set) var requests: [MeetingNativeToolRequest] = []
-    init(mode: Mode) { self.mode = mode }
-    func generate(_ request: MeetingTextGenerationRequest) async throws -> String { "Cursor 2. Consult S1." }
+    let failCheckpoint: Bool
+    init(mode: Mode, failCheckpoint: Bool = false) { self.mode = mode; self.failCheckpoint = failCheckpoint }
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        if failCheckpoint { throw URLError(.timedOut) }
+        return "Cursor 2. Consult S1."
+    }
     func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
         requests.append(request)
         if mode == .checkpoint && requests.count == 3 {
@@ -270,6 +317,45 @@ private actor NativeBudgetProbe: MeetingTextGenerating {
         if mode == .oversizedReplay { output.insert(["type": "reasoning", "encrypted_content": String(repeating: "x", count: 400_000)], at: 0) }
         return .init(outputItems: try JSONSerialization.data(withJSONObject: output),
             calls: [.init(id: id, name: "read_history", arguments: arguments)], text: "")
+    }
+}
+
+private actor PreDispatchSteeringProbe: MeetingTextGenerating {
+    let control: ChatTurnControl
+    var generation = 0
+    init(control: ChatTurnControl) { self.control = control }
+
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        _ = await control.steer("Do not write. Just reply.")
+        return "Read complete."
+    }
+
+    func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
+        generation += 1
+        if generation > 2 {
+            let payload = String(decoding: request.inputItems, as: UTF8.self)
+            return .init(outputItems: Data("[]".utf8), calls: [], text: payload.contains("Do not write") ? "Revised answer" : "Old answer")
+        }
+        let name = generation == 1 ? "read" : "write"
+        let id = "call-" + name
+        var items: [[String: Any]] = [["type": "function_call", "name": name, "arguments": "{}", "call_id": id]]
+        if generation == 2 {
+            items.insert(["type": "reasoning", "encrypted_content": String(repeating: "x", count: 8000)], at: 0)
+        }
+        return .init(outputItems: try JSONSerialization.data(withJSONObject: items),
+                     calls: [.init(id: id, name: name, arguments: "{}")], text: "")
+    }
+}
+
+private actor CompatibilityPageSteeringProbe: MeetingTextGenerating {
+    let control: ChatTurnControl
+    var requests = 0
+    init(control: ChatTurnControl) { self.control = control }
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        requests += 1
+        if requests == 1 { return #"{"tool":"read_history","handle":"meeting:1","offset":0}"# }
+        if requests == 2 { _ = await control.steer(String(repeating: "é", count: 1450)) }
+        return #"{"status":"insufficient_evidence","markdown":"Page read."}"#
     }
 }
 

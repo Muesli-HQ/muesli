@@ -430,7 +430,7 @@ commands continue to use their existing stores while Chat runs.
 
 Turn snapshots carry ordered activity events. The composer can submit guidance
 on the selected active thread. The next inference incorporates the user's
-update. A response that was in flight before steering is superseded before tool
+update. Undispatched tools from a superseded plan are skipped, including when steering arrives during compaction. A response that was in flight before steering is superseded before tool
 dispatch or publication. A successful answer retains the additional user input
 with its question. Under context pressure the active model can summarize quoted
 tool results into attempt-local working notes. Continued reads use the same tool
@@ -455,6 +455,6 @@ codex mcp get NAME --json | "$cli" mcp import -
 "$cli" mcp remove NAME
 ```
 
-The Swift MCP client supports stdio and Streamable HTTP with text tool results. A stdio server uses its own installed executable, arguments, working directory, and configured environment. HTTP servers can use static headers, environment-backed headers, or a bearer-token environment variable. Referenced variables need to be available to the process making the connection (the app for chat). Codex-managed OAuth sessions and host-specific plugin UI or hooks are outside the export. Imported literal credentials are held in the lane’s user-private MCP configuration files. CLI list output omits them.
+The Swift MCP client supports stdio and Streamable HTTP with text tool results. A stdio server uses its own installed executable, arguments, working directory, and configured environment. HTTP redirects must stay on the configured scheme, host and effective port. HTTP servers can use static headers, environment-backed headers, or a bearer-token environment variable. Referenced variables need to be available to the process making the connection (the app for chat). Codex-managed OAuth sessions and host-specific plugin UI or hooks are outside the export. Imported literal credentials are held in the lane’s user-private MCP configuration files. CLI list output omits them.
 
-The native and compatibility model adapters share tool grants and execution. Imported connections start with zero grants, and the importer honors the export’s tool allowlist and denylist. The client opens lazily, checks the grant revision on use, and closes at turn completion or cancellation. A later message or retry requires a fresh selection to use an external connection.
+The native and compatibility model adapters share tool grants and execution. Imported connections start with zero grants, and the importer honors the export’s tool allowlist and denylist. The client opens lazily, checks the grant revision on use, and closes at turn completion or cancellation. A later message or retry requires a fresh selection to use an external connection. Select the server in the same thread before clicking **Try again**.

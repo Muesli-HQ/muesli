@@ -198,6 +198,8 @@ enum MuesliTaskRunner {
                 }
                 if try !fits(input + output + fallbackOutputs, reserve: 512), let control,
                    let reduced = try await compact(input, using: control) { input = reduced }
+                try Task.checkCancellation()
+                guard submittedUpdates == (control?.updates.count ?? 0) else { continue }
                 guard try fits(input + output + fallbackOutputs, reserve: 512) else {
                     budgetExhausted = true
                     task.exhausted()
@@ -209,6 +211,12 @@ enum MuesliTaskRunner {
                 input += output
                 for (callIndex, requested) in response.calls.enumerated() {
                     guard !requested.id.isEmpty, seenCallIDs.insert(requested.id).inserted else { throw MeetingChatHarnessError.toolProtocol }
+                    // Close the provider's batch without running outstanding calls from a superseded reply.
+                    if submittedUpdates != (control?.updates.count ?? 0) {
+                        input.append(["type": "function_call_output", "call_id": requested.id,
+                                      "output": #"{"skipped":"The user supplied new guidance before this call started."}"#])
+                        continue
+                    }
                     calls += 1
                     if budgetExhausted {
                         input.append(fallbackOutputs[callIndex])

@@ -68,9 +68,18 @@ final class ChatTurnControl {
         let user = question + instructions + "\nQuoted work so far:\n" + material
         guard MeetingChatContextBudget.estimateTokens(system + user) < budget.maximumInputTokens else { return nil }
         try await validate()
-        let result = try await generator.generate(.init(system: system, user: user, config: config,
-            maxOutputTokens: min(budget.summaryTokens, budget.maximumOutputTokens), sessionID: sessionID,
-            outputTokenLimit: budget.maximumOutputTokens))
+        let result: String
+        do {
+            result = try await generator.generate(.init(system: system, user: user, config: config,
+                maxOutputTokens: min(budget.summaryTokens, budget.maximumOutputTokens), sessionID: sessionID,
+                outputTokenLimit: budget.maximumOutputTokens))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            try await validate()
+            return nil
+        }
         try Task.checkCancellation()
         try await validate()
         guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

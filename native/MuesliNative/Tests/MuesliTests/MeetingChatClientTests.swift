@@ -211,6 +211,34 @@ struct MeetingChatClientTests {
         #expect(chat.scopeForRecentMeetingRequest == nextNote)
     }
 
+    @Test @MainActor func retryUsesOnlyAFreshGrantInTheOriginalThread() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.db")
+        try DictationStore(databaseURL: url).migrateIfNeeded()
+        let probe = ChatScriptedReplies(replies: [#"{"status":"insufficient_evidence","markdown":"No result."}"#])
+        let chat = MeetingChatCoordinator(databaseURL: url, generator: probe)
+        await chat.waitForIdle()
+        let scope = MeetingChatScopePolicy.empty
+        let turn = try chat.store.beginTurn(sessionID: nil, question: "Check the external source", scope: scope, provider: "test", model: "test")
+        try chat.store.setTurnState(id: turn.id, state: .failed)
+        chat.selectChat(id: turn.sessionID)
+        await chat.waitForIdle()
+        await chat.retry(turnID: turn.id, config: AppConfig())
+        #expect(await probe.requests.isEmpty)
+        let definition = try MCPServerDefinition.parse(Data(#"{"name":"fixture","transport":{"type":"stdio","command":"/usr/bin/false"}}"#.utf8))
+        try chat.mcpStore.add(definition)
+        let selected = try chat.mcpStore.setTools([.init(name: "lookup", description: "", schema: "{}")],
+                                                  for: chat.mcpStore.connection("fixture"))
+        chat.composerMCPSelection = MeetingChatMCPSelection(selected)
+        await chat.retry(turnID: turn.id, config: AppConfig())
+        await chat.waitForIdle()
+        #expect(await probe.requests.first?.system.contains("call_mcp_tool") == true)
+        #expect(chat.composerMCPSelection == nil)
+        #expect(try chat.store.currentTurn(turn.id)?.state == .completed)
+    }
+
     @Test @MainActor func clearedGeneralDraftCanUseAnInlineConnectionWithTheOpenNote() async throws {
         let probe = ChatPromptProbe()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

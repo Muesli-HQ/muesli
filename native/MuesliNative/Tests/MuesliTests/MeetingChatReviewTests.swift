@@ -136,6 +136,19 @@ struct MeetingChatReviewTests {
         return (store, MeetingChatCoordinator(databaseURL: url, generator: generator))
     }
 
+    @Test func rejectedCLIRequestsDoNotPublishEmptyThreads() async throws {
+        let (_, chat) = try fixture()
+        await chat.waitForIdle()
+        let before = try chat.store.sessions().map(\.id)
+        for (question, ids) in [("$project-brief", nil as [Int64]?), ("Ask", [])] {
+            await #expect(throws: ChatServiceError.self) {
+                _ = try await chat.startClientTurn(question: question, sessionID: nil, meetingIDs: ids,
+                    config: AppConfig(), contextWindowTokens: nil)
+            }
+        }
+        #expect(try chat.store.sessions().map(\.id) == before)
+    }
+
     @Test func independentCLIReaderAndSteeringDuringClientTurn() async throws {
         let probe = ClientSteeringProbe()
         let (store, chat) = try fixture(generator: probe)
@@ -169,6 +182,9 @@ struct MeetingChatReviewTests {
         #expect(result.events.contains { $0.kind == .steeringApplied })
         #expect(await probe.prompts.last?.contains("Only the delivery date.") == true)
         #expect(try chat.store.currentTurn(turn.id)?.questionWithSteering.contains("Only the delivery date.") == true)
+        let reader = try MuesliHistoryReader(databaseURL: store.resolvedDatabaseURL)
+        let saved = try #require(try reader.read(kind: .chat, id: turn.sessionID.uuidString, fullText: true))
+        #expect(saved.text.contains("Only the delivery date."))
         #expect(chat.turnControl?.steer("Too late") == false)
     }
 

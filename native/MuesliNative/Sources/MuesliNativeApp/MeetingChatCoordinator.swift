@@ -13,11 +13,11 @@ actor MeetingChatWorker {
     func interruptPendingTurns() throws { try store.interruptPendingTurns() }
     func createChat(scope: MeetingChatScope, expectedSourceVersion: Int64? = nil, implicit: Bool = false) throws -> MeetingChatSession { try store.createSession(scope: scope, title: "New chat", expectedSourceVersion: expectedSourceVersion, allowsRequestedMeetingDiscovery: implicit) }
     func updateSession(id: UUID, title: String? = nil, scope: MeetingChatScope? = nil) throws { try store.updateSession(id: id, title: title, scope: scope) }
-    func beginTurn(sessionID: UUID, question: String, scope: MeetingChatScope, config: AppConfig, attemptID: UUID, files: [ChatFileReference] = [], skillTitle: String? = nil, recentScope: MeetingChatScope? = nil) throws -> MeetingChatTurn {
-        try validateFileSources(sessionID: sessionID)
+    func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, config: AppConfig, attemptID: UUID, files: [ChatFileReference] = [], skillTitle: String? = nil, recentScope: MeetingChatScope? = nil, implicitNewSession: Bool = false) throws -> MeetingChatTurn {
+        if let sessionID { try validateFileSources(sessionID: sessionID) }
         return try store.beginTurn(sessionID: sessionID, question: question, scope: scope,
             provider: MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label,
-            model: MeetingTextGenerationClient.model(config), attemptID: attemptID, fileAttachments: files, skillTitle: skillTitle, skillRecentMeetingScope: recentScope)
+            model: MeetingTextGenerationClient.model(config), attemptID: attemptID, fileAttachments: files, skillTitle: skillTitle, skillRecentMeetingScope: recentScope, implicitNewSession: implicitNewSession)
     }
     func fileReferences(urls: [URL], existing: [ChatFileReference]) throws -> [ChatFileReference] {
         try ChatFileReader.references(urls: urls, existing: existing)
@@ -871,7 +871,13 @@ final class MeetingChatCoordinator {
     }
     func retry(turnID: UUID, config: AppConfig, contextWindowTokens: Int? = nil) async {
         guard !isBusy, !isUpdatingChat else { return }
-        if let previous = turns.first(where: { $0.id == turnID }), previous.skillTitle == nil, (previous.skillRecentMeetingScope ?? previous.scope) == MeetingChatScopePolicy.empty, previous.fileAttachments?.isEmpty != false, case .meetings(let ids) = previous.scope.selection, ids.isEmpty,
+        guard let previous = turns.first(where: { $0.id == turnID }), previous.sessionID == selectedSessionID else { return }
+        let draftID = composerUndoIdentity
+        let selection = composerMCPSelection
+        let mcp: MeetingChatMCP?
+        do { mcp = try selection.map { try MeetingChatMCP(name: $0.name, store: mcpStore, expectedRevision: $0.revision) } }
+        catch { errorMessage = error.localizedDescription; return }
+        if mcp == nil, previous.skillTitle == nil, (previous.skillRecentMeetingScope ?? previous.scope) == MeetingChatScopePolicy.empty, previous.fileAttachments?.isEmpty != false, case .meetings(let ids) = previous.scope.selection, ids.isEmpty,
            !turns.contains(where: { $0.ordinal < previous.ordinal && $0.state == .completed && $0.originalAnswer != nil }) {
             errorMessage = "This question had no meetings attached. Attach a meeting or choose All saved meetings, then send the question again."
             return
@@ -891,7 +897,9 @@ final class MeetingChatCoordinator {
                 try? await worker.setTurnState(id: turn.id, state: .stopped, attemptID: turn.attemptID)
                 await refreshHistory(); return
             }
-            launch(turn, config: requestConfig, isDraft: turn.isDraft, contextWindowTokens: contextWindowTokens, attemptKind: .retry)
+            if mcpDrafts[draftID] == selection { mcpDrafts[draftID] = nil }
+            errorMessage = nil
+            launch(turn, config: requestConfig, isDraft: turn.isDraft, contextWindowTokens: contextWindowTokens, attemptKind: .retry, mcp: mcp)
             await refreshHistory()
         } catch {
             if activeRequestID == reservation { activeRequestID = nil; phase = ""; errorMessage = error.localizedDescription }
@@ -909,24 +917,27 @@ final class MeetingChatCoordinator {
         defer { if activeRequestID == request && tasks[request] == nil { activeRequestID = nil } }
         await initialization?.value
         guard activeRequestID == request else { throw CancellationError() }
-        let thread: MeetingChatSession
-        if let sessionID {
-            guard meetingIDs == nil, let existing = try await worker.history(selecting: sessionID).sessions.first(where: { $0.id == sessionID }) else { throw MeetingChatError.missingSession }
-            thread = existing
-        } else {
-            thread = try await worker.createChat(scope: .init(selection: .meetings(meetingIDs ?? [])), implicit: meetingIDs == nil)
-        }
-        guard activeRequestID == request else { throw CancellationError() }
-        guard MeetingChatScopePolicy.validDates(thread.scope) else { throw ChatServiceError(MeetingChatScopePolicy.invalidDatesMessage) }
-        let discovery = thread.scope == MeetingChatScopePolicy.empty && thread.allowsRequestedMeetingDiscovery == true
-        if mcp == nil, !discovery, thread.scope == MeetingChatScopePolicy.empty {
-            guard try await worker.hasCompletedAnswer(sessionID: thread.id) else { throw ChatServiceError(Self.emptyScopeMessage) }
-        }
         let skill = MuesliSkillInvocation(draft: text, catalog: MuesliHistoryTask.catalog(custom: config.customMeetingTemplates))
         guard skill?.skill.requiresQuery != true || skill?.prompt.isEmpty == false else { throw ChatServiceError("Add a topic after the skill tag.") }
+        let scope: MeetingChatScope
+        let implicit: Bool
+        if let sessionID {
+            guard meetingIDs == nil, let thread = try await worker.history(selecting: sessionID).sessions.first(where: { $0.id == sessionID }) else { throw MeetingChatError.missingSession }
+            scope = thread.scope
+            implicit = thread.allowsRequestedMeetingDiscovery == true
+        } else {
+            scope = .init(selection: .meetings(meetingIDs ?? []))
+            implicit = meetingIDs == nil
+        }
+        guard MeetingChatScopePolicy.validDates(scope) else { throw ChatServiceError(MeetingChatScopePolicy.invalidDatesMessage) }
+        let discovery = scope == MeetingChatScopePolicy.empty && implicit
+        if mcp == nil, !discovery, scope == MeetingChatScopePolicy.empty {
+            guard let sessionID, try await worker.hasCompletedAnswer(sessionID: sessionID) else { throw ChatServiceError(Self.emptyScopeMessage) }
+        }
         guard activeRequestID == request else { throw CancellationError() }
-        let turn = try await worker.beginTurn(sessionID: thread.id, question: text, scope: thread.scope, config: config,
-            attemptID: request, skillTitle: skill?.skill.title, recentScope: discovery ? .init(selection: .all) : thread.scope)
+        let turn = try await worker.beginTurn(sessionID: sessionID, question: text, scope: scope, config: config,
+            attemptID: request, skillTitle: skill?.skill.title, recentScope: discovery ? .init(selection: .all) : scope,
+            implicitNewSession: implicit)
         guard activeRequestID == request else {
             try await worker.setTurnState(id: turn.id, state: .stopped, attemptID: request)
             throw CancellationError()

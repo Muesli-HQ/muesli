@@ -503,7 +503,7 @@ There are no new SQLite columns, sync fields, telemetry or exported tool payload
 
 ### Chat threads, memory, and retrieval
 
-Completed turns may include ordered `steeringMessages` in their JSON body.
+Completed turns may include ordered `steeringMessages` in their JSON body. Global search and the saved-chat history reader include these messages after the original question.
 Older bodies decode with no updates. Retry and rolling memory include the
 original question and its accepted updates. Live activity and working
 checkpoints are attempt-local and are not serialized.
@@ -1195,7 +1195,7 @@ CloudKit serialization, exports, or meeting-agent retrieval scope.
   history APIs. Source IDs are used to navigate back to the authoritative store.
 - `global_search_fts`: external-content FTS5 over title/text, maintained by
   insert/update/delete triggers on `global_search_documents`.
-- `global_search_<source>_v1` (or `_v2` for meetings, Quill, Chat, recap and AutoType): versioned
+- `global_search_<source>_v1` (or `_v2` for meetings, Quill, recap and AutoType, and `_v3` for Chat): versioned
   projection views and source-table triggers. Each available source is backfilled transactionally once. Subsequent
   writes refresh only the affected parent document. Schema-version checks discover
   Chat and Recap tables created after first search without reindexing all history.

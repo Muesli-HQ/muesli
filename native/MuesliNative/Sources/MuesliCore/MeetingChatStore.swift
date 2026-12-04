@@ -23,25 +23,30 @@ public struct MeetingChatStore: Sendable {
         return try DictationStore(databaseURL: databaseURL, readOnly: readOnly).withChatDatabase(operation)
     }
     public func createSession(scope: MeetingChatScope, title: String, anchorMeetingID: Int64? = nil, expectedSourceVersion: Int64? = nil, allowsRequestedMeetingDiscovery: Bool = false) throws -> MeetingChatSession {
+        try connection { db in try MeetingChatSQL.transaction(db: db) {
+            try insertSession(scope: scope, title: title, anchorMeetingID: anchorMeetingID, expectedSourceVersion: expectedSourceVersion,
+                              allowsRequestedMeetingDiscovery: allowsRequestedMeetingDiscovery, db: db)
+        } }
+    }
+    private func insertSession(scope: MeetingChatScope, title: String, anchorMeetingID: Int64? = nil, expectedSourceVersion: Int64? = nil,
+                               allowsRequestedMeetingDiscovery: Bool, db: OpaquePointer?) throws -> MeetingChatSession {
         let now = Date()
         var session = MeetingChatSession(id: UUID(), title: title, scope: scope, createdAt: now, updatedAt: now, contextStartOrdinal: 0)
         session.allowsRequestedMeetingDiscovery = allowsRequestedMeetingDiscovery
         session.titleIsAutomatic = true
         var anchor = anchorMeetingID
         if anchor == nil, case .meetings(let ids) = scope.selection, Set(ids).count == 1 { anchor = ids.first }
-        return try connection { db in try MeetingChatSQL.transaction(db: db) {
-            // Validate inside the write transaction: a queued setup must not recreate
-            // chat history after a concurrent history wipe has committed.
-            if let expectedSourceVersion {
-                let current = try MeetingChatSQL.rows("SELECT version FROM meeting_chat_source_version WHERE id=1", db: db) { sqlite3_column_int64($0, 0) }.first ?? 0
-                guard current == expectedSourceVersion else { throw MeetingChatError.sourceChanged }
-            }
-            try MeetingChatSQL.execute("INSERT INTO meeting_chat_sessions VALUES(?,?,?)", [.text(session.id.uuidString), .text(try MeetingChatSQL.encode(session)), .real(now.timeIntervalSince1970)], db: db)
-            try saveSelectedMeetings(session, db: db)
-            if let anchor { try MeetingChatSQL.linkSession(session.id, meetingID: anchor, role: "anchor", db: db) }
-            session.anchorMeetingID = try self.session(session.id, db: db).anchorMeetingID
-            return session
-        } }
+        // Validate inside the write transaction: a queued setup must not recreate
+        // chat history after a concurrent history wipe has committed.
+        if let expectedSourceVersion {
+            let current = try MeetingChatSQL.rows("SELECT version FROM meeting_chat_source_version WHERE id=1", db: db) { sqlite3_column_int64($0, 0) }.first ?? 0
+            guard current == expectedSourceVersion else { throw MeetingChatError.sourceChanged }
+        }
+        try MeetingChatSQL.execute("INSERT INTO meeting_chat_sessions VALUES(?,?,?)", [.text(session.id.uuidString), .text(try MeetingChatSQL.encode(session)), .real(now.timeIntervalSince1970)], db: db)
+        try saveSelectedMeetings(session, db: db)
+        if let anchor { try MeetingChatSQL.linkSession(session.id, meetingID: anchor, role: "anchor", db: db) }
+        session.anchorMeetingID = try self.session(session.id, db: db).anchorMeetingID
+        return session
     }
     package func permitsLibrary(sessionID: UUID) throws -> Bool {
         // Archive reads need durable dependency tracking. Private chats use
@@ -234,9 +239,12 @@ public struct MeetingChatStore: Sendable {
         } }
     }
 
-    public func beginTurn(sessionID: UUID, question: String, scope: MeetingChatScope, provider: String, model: String, attemptID: UUID = UUID(), fileAttachments: [ChatFileReference] = [], skillTitle: String? = nil, skillRecentMeetingScope: MeetingChatScope? = nil) throws -> MeetingChatTurn {
+    public func beginTurn(sessionID: UUID?, question: String, scope: MeetingChatScope, provider: String, model: String, attemptID: UUID = UUID(), fileAttachments: [ChatFileReference] = [], skillTitle: String? = nil, skillRecentMeetingScope: MeetingChatScope? = nil, implicitNewSession: Bool = false) throws -> MeetingChatTurn {
         try connection { db in try MeetingChatSQL.transaction(db: db) {
-            var session = try session(sessionID, db: db)
+            var session: MeetingChatSession
+            if let sessionID { session = try self.session(sessionID, db: db) }
+            else { session = try insertSession(scope: scope, title: "New chat", allowsRequestedMeetingDiscovery: implicitNewSession, db: db) }
+            let sessionID = session.id
             var turn = MeetingChatTurn(id: UUID(), sessionID: sessionID, ordinal: try nextOrdinal(sessionID: sessionID, db: db), question: question,
                 scope: scope, state: .finding, citations: [], provider: provider, model: model,
                 attemptID: attemptID, scopeLabel: try scopeLabel(scope, db: db))

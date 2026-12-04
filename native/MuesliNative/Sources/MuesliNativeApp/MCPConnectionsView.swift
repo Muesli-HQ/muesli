@@ -25,9 +25,17 @@ enum MCPConnectionIcon {
     }()
 }
 
+private extension MCPConnectionStore {
+    @concurrent func loadConnections() async throws -> [MCPConnection] {
+        try Task.checkCancellation()
+        return try list()
+    }
+}
+
 struct MCPConnectionsSettings: View {
     let store: MCPConnectionStore
     let claudePath: String
+    @State private var refreshID = UUID()
     @State private var source: MCPImportSource?
     @State private var items: [MCPConnection] = []
     @State private var inspected: (id: String, revision: UUID, tools: [MCPToolInfo])?
@@ -85,7 +93,15 @@ struct MCPConnectionsSettings: View {
         }
         .font(MuesliTheme.callout())
         .disabled(busy)
-        .task { refresh() }
+        .task(id: refreshID) {
+            do {
+                let connections = try await store.loadConnections()
+                try Task.checkCancellation()
+                items = connections
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .sheet(item: $source) { source in
             MCPImportSheet(source: source, store: store, discovery: .init(claudePath: claudePath),
@@ -116,8 +132,7 @@ struct MCPConnectionsSettings: View {
     }
 
     private func refresh() {
-        do { items = try store.list() }
-        catch { self.error = error.localizedDescription }
+        refreshID = UUID()
     }
 
     private func mutate(_ action: () throws -> Void) {
@@ -164,10 +179,12 @@ struct MeetingChatMCPPicker: View {
         }.font(MuesliTheme.callout()).padding(14).frame(width: 290, alignment: .leading)
             .task {
                 do {
-                    items = try store.list().filter { !$0.tools.isEmpty }
+                    let connections = try await store.loadConnections()
+                    try Task.checkCancellation()
+                    items = connections.filter { !$0.tools.isEmpty }
                     if items.isEmpty && selected == nil && !Task.isCancelled { manage() }
                 }
-                catch { self.error = error.localizedDescription }
+                catch { if !Task.isCancelled { self.error = error.localizedDescription } }
             }
     }
 }

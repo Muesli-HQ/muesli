@@ -279,8 +279,6 @@ enum MeetingChatClient {
                 guard pendingMeetingPage.allSatisfy({ passage in
                     fitted.evidence.passages.contains { $0.id == passage.id && $0.excerpt == passage.excerpt }
                 }) else { throw MeetingChatError.promptTooLarge }
-                pendingMeetingPage = []
-                evidence = fitted.evidence
                 let system = fitted.prompt.system; let user = fitted.prompt.user
                 progress(correction?.progressLabel ?? "Preparing answer")
                 try await validateContext()
@@ -290,7 +288,12 @@ enum MeetingChatClient {
                     outputTokenLimit: budget.maximumOutputTokens, images: images))
                 try Task.checkCancellation()
                 try await validateContext()
-            } while submittedUpdates != (control?.updates.count ?? 0)
+                if submittedUpdates == (control?.updates.count ?? 0) {
+                    evidence = fitted.evidence
+                    break
+                }
+            } while true
+            pendingMeetingPage = []
             let issue: MeetingChatHarnessError
             if raw.utf8.count > 64_000 {
                 issue = .oversizedResponse

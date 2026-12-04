@@ -112,6 +112,7 @@ public actor MCPToolSession {
             for (header, key) in t.env_http_headers ?? [:] { headers[header] = try variable(key) }
             if let key = t.bearer_token_env_var { headers["Authorization"] = "Bearer " + (try variable(key)) }
             let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [MCPOriginBoundHTTP.self]
             config.httpShouldSetCookies = false
             config.urlCredentialStorage = nil
             config.timeoutIntervalForResource = 30
@@ -164,5 +165,84 @@ public actor MCPToolSession {
         handles.removeAll()
         if let child = process, child.isRunning { kill(child.processIdentifier, SIGKILL) }
         process = nil
+    }
+}
+
+/// The SDK accepts a URLSessionConfiguration but owns its session and delegate.
+/// Forward only that session's HTTP traffic, including incremental SSE data,
+/// through a session whose redirect delegate enforces the configured origin.
+final class MCPOriginBoundHTTP: URLProtocol, URLSessionDataDelegate, @unchecked Sendable {
+    private var forwardingTask: URLSessionDataTask?
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        ["https", "http"].contains(request.url?.scheme?.lowercased() ?? "")
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        var outgoing = request
+        // URLProtocol receives upload bodies as streams. The system needs replayable
+        // data for same-origin 307/308 redirects.
+        if outgoing.httpBody == nil, let stream = outgoing.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var body = Data()
+            var block = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let read = stream.read(&block, maxLength: block.count)
+                guard read >= 0 else {
+                    client?.urlProtocol(self, didFailWithError: stream.streamError ?? URLError(.cannotDecodeRawData))
+                    session.invalidateAndCancel()
+                    return
+                }
+                if read == 0 { break }
+                body.append(block, count: read)
+            }
+            outgoing.httpBody = body
+        }
+        let task = session.dataTask(with: outgoing)
+        forwardingTask = task
+        task.resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    override func stopLoading() {
+        forwardingTask?.cancel()
+        forwardingTask = nil
+    }
+
+    static func permitsRedirect(from origin: URL?, to destination: URL?) -> Bool {
+        guard let origin, let destination, let scheme = origin.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), destination.scheme?.lowercased() == scheme,
+              let host = origin.host?.lowercased(), destination.host?.lowercased() == host,
+              destination.user == nil, destination.password == nil else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (origin.port ?? defaultPort) == (destination.port ?? defaultPort)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest redirect: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(Self.permitsRedirect(from: request.url, to: redirect.url) ? redirect : nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        client?.urlProtocol(self, didLoad: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error { client?.urlProtocol(self, didFailWithError: error) }
+        else { client?.urlProtocolDidFinishLoading(self) }
     }
 }
