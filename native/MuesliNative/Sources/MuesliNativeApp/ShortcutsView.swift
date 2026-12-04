@@ -130,7 +130,7 @@ struct ShortcutsView: View {
                 onShortcutCapture: prepareRecordingModeShortcut
             )
             .frame(width: 200)
-            .help("Choose Press to toggle to record a modifier + key shortcut when needed.")
+            .help("Choose Press to toggle to record a modifier + key shortcut or a standalone F13-F20 key.")
         }
         .id(FeatureTourTarget.dictationRecordingMode.rawValue)
         .featureTourTarget(.dictationRecordingMode)
@@ -188,8 +188,8 @@ struct ShortcutsView: View {
 
             if recordingTarget == .dictation, recorder.requiresCombination {
                 Text(recorder.rejectedChord
-                    ? "Toggle needs a modifier + another key. Try a different combination, or cancel."
-                    : "Press a modifier + another key to enable Toggle. Esc to cancel; your current setup stays unchanged.")
+                    ? "Toggle needs a modifier + another key, or F13-F20 alone. Try another shortcut, or cancel."
+                    : "Press a modifier + another key, or F13-F20 alone, to enable Toggle. Esc to cancel; your current setup stays unchanged.")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textSecondary)
             } else if recordingTarget == .dictation, recorder.rejectedChord {

@@ -54,7 +54,7 @@ enum ShortcutAssignment: String, CaseIterable {
         return .init(modifiers: Self.modifiers.map(\.name), keys: availableKeyTokens.sorted(),
                      maximumModifiers: maximumModifiers,
                      valueFormat: self == .dictation
-                        ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side."
+                        ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. F13 through F20 may be supplied alone for toggle mode, as in f20. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side."
                         : "Join modifiers in listed order and one lowercase letter with +, e.g. control+k. Do not infer left/right for single modifier keys.")
     }
 
@@ -109,6 +109,11 @@ enum ShortcutAssignment: String, CaseIterable {
 
     func hotkey(for value: String) -> HotkeyConfig? {
         if let key = assignableSingleKeys.first(where: { Self.value(for: $0) == value }) { return key }
+        if self == .dictation,
+           let code = Self.codeByToken[value],
+           HotkeyConfig.standaloneDictationKeyCodes.contains(code) {
+            return HotkeyConfig.combination(modifiers: [], keyCode: code)
+        }
         guard maximumModifiers > 0 else { return nil }
         let parts = value.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 2, parts.count - 1 <= maximumModifiers,

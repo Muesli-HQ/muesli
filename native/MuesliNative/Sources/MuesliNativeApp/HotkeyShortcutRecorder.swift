@@ -23,7 +23,10 @@ struct HotkeyShortcutCaptureState {
         bareModifierKeyCode = nil
         guard pendingCombination == nil, !isRepeat else { return }
         let modifiers = HotkeyConfig.supportedCombinationModifiers(from: flags)
-        guard !modifiers.isEmpty else { return }
+        if modifiers.isEmpty {
+            guard requiresCombination, target == .dictation,
+                  HotkeyConfig.standaloneDictationKeyCodes.contains(keyCode) else { return }
+        }
         let candidate = HotkeyConfig.combination(modifiers: modifiers, keyCode: keyCode)
         guard ShortcutHotkeyPolicy.allowsCombination(candidate, action: target) else {
             rejectedChord = true

@@ -2790,6 +2790,29 @@ struct HotkeyMonitorTests {
         #expect(starts == 0)
     }
 
+    @Test("a standalone F20 press toggles dictation and its release cannot retrigger")
+    func standaloneFunctionKeyToggle() {
+        let monitor = HotkeyMonitor()
+        monitor.combinationActivation = .toggle
+        monitor.combinationToggleRequiresHold = false
+        monitor.configure(.combination(modifiers: [], keyCode: 90))
+        var starts = 0
+        var stops = 0
+        monitor.onToggleStart = { starts += 1 }
+        monitor.onToggleStop = { stops += 1 }
+
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 90, flags: [], isRepeat: false)
+        #expect(starts == 1)
+        #expect(monitor.isToggleRecording)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 90, flags: [])
+
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 90, flags: [], isRepeat: false)
+        #expect(stops == 1)
+        #expect(!monitor.isToggleRecording)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 90, flags: [])
+        #expect(starts == 1 && stops == 1)
+    }
+
     @Test("feedback starts only after every chord key releases in either Carbon/event order")
     func feedbackReleaseOrder() {
         for carbon in [false, true] {
@@ -4455,6 +4478,14 @@ struct HotkeyConfigTests {
         #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidDictationShortcut)
 
         #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidDictationShortcut)
+
+        // Dedicated keys are safe as single-key shortcuts for Stream Deck,
+        // foot pedals, and remappers; ordinary function keys are not.
+        for keyCode: UInt16 in [105, 107, 113, 106, 64, 79, 80, 90] {
+            #expect(HotkeyConfig.combination(modifiers: [], keyCode: keyCode).isValidDictationShortcut)
+        }
+        #expect(!HotkeyConfig.combination(modifiers: [], keyCode: 122).isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: [], keyCode: 0).isValidDictationShortcut)
 
         #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidDictationShortcut)
         // Automatic paste is Command plus whichever key types "v" in the current layout.

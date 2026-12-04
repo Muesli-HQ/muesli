@@ -66,7 +66,7 @@ struct ShortcutHotkeyPolicy {
     static let commandSpaceWarning = "Command-Space may already open Spotlight or switch input sources. Choose another shortcut, or change the conflicting shortcut in System Settings > Keyboard > Keyboard Shortcuts."
     static let quilKeyCountMessage = "Quill supports one key or a two-key shortcut."
     static let pasteConflictMessage = "muesli uses this shortcut to paste. Choose a different shortcut."
-    static let dictationShortcutMessage = "Use a modifier key, or add Control, Option, or Shift. Command alone works only with digits, Space, arrows, and function keys."
+    static let dictationShortcutMessage = "Use a modifier key, F13-F20 alone, or a chord with Control, Option, or Shift. Command alone works only with digits, Space, arrows, and function keys."
 
     static func isValidQuilShortcut(_ hotkey: HotkeyConfig) -> Bool {
         guard hotkey.isCombination else { return HotkeyConfig.label(for: hotkey.keyCode) != nil }
