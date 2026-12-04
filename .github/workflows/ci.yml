@@ -118,6 +118,9 @@ jobs:
       - name: Test runner routing policy
         run: python3 ./scripts/test_ci_runner_routing.py
 
+      - name: Test private M5 dispatch and result matching
+        run: ruby scripts/test_m5_dispatch.rb
+
       - name: Test CI test shard assignments
         run: ./scripts/test_ci_test_shards.sh
 
