@@ -10,13 +10,13 @@ enum CalendarMenuPresentation {
             }
     }
 
-    static func featured(_ events: [UnifiedCalendarEvent], now: Date, calendar: Calendar = .current,
+    static func featured(_ events: [UnifiedCalendarEvent], now: Date,
                          activeOccurrenceKey: String? = nil) -> UnifiedCalendarEvent? {
         let events = ordered(events, now: now)
         let ongoing = events.filter { $0.startDate <= now }
         if let key = activeOccurrenceKey,
            let active = ongoing.first(where: { $0.resolvedCalendarOccurrence.identityKey == key }) { return active }
-        return ongoing.first ?? events.first { calendar.isDate($0.startDate, inSameDayAs: now) }
+        return ongoing.first ?? events.first
     }
 
     static func time(_ event: UnifiedCalendarEvent, now: Date) -> String {

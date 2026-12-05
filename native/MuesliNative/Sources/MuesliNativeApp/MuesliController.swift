@@ -543,7 +543,7 @@ public final class MuesliController: NSObject {
     private let indicator: FloatingIndicatorController
     private let calendarMonitor = CalendarMonitor()
     private let calendarEventQuery = CalendarEventQuery()
-    private var calendarRefreshesInFlight = 0
+    private var currentCalendarRefreshID: UUID?
     private let meetingMonitor = MeetingMonitor()
     private var recapClock: Task<Void, Never>?
     private var scheduledRecapModel: TimeTurnerRecapModel?
@@ -782,10 +782,14 @@ public final class MuesliController: NSObject {
     }
 
     lazy var visualMemory = VisualMemoryController(databaseURL: dictationStore.resolvedDatabaseURL, supportDirectory: configStore.supportDirectory())
-    private var meetingCapture: (id: Int64, session: MeetingSession)?
+    private var meetingCapture: (id: Int64, session: MeetingSession, occurrenceKey: String?)?
     private var activeMeetingSession: MeetingSession? {
         guard let capture = meetingCapture, capture.session.capturePhase.isRecording else { return nil }
         return capture.session
+    }
+    var activeCalendarOccurrenceKey: String? {
+        guard let capture = meetingCapture, !capture.session.capturePhase.isEnding else { return nil }
+        return capture.occurrenceKey
     }
     var activeMeetingStartedAt: Date? { activeMeetingSession?.startTime }
     var activeMeetingRecordingSessionID: UUID? { activeMeetingSession?.screenRecordingSessionID }
@@ -3564,7 +3568,7 @@ public final class MuesliController: NSObject {
         }
         Task {
             let refreshed = await refreshUpcomingCalendarEvents()
-            guard refreshed else { return }
+            guard refreshed, !calendarMonitoringStarted else { return }
             checkUpcomingCalendarNotifications()
             meetingMonitor.refreshState(trigger: .calendarChanged)
         }
@@ -4706,17 +4710,22 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func refreshUpcomingCalendarEvents(
-        readEvents: @escaping @Sendable (Int, Int?, Set<String>, Date, Bool) -> [UnifiedCalendarEvent] = CalendarMonitor.upcomingEvents
+        reusingPendingRead: Bool = false,
+        readEvents: @escaping @Sendable (Int, Int?, Set<String>, Date) -> [UnifiedCalendarEvent] = CalendarMonitor.upcomingEvents
     ) async -> Bool {
-        calendarRefreshesInFlight += 1
-        defer { calendarRefreshesInFlight -= 1 }
+        if reusingPendingRead, currentCalendarRefreshID != nil { return false }
+        let refreshID = UUID()
+        currentCalendarRefreshID = refreshID
+        defer {
+            if currentCalendarRefreshID == refreshID { currentCalendarRefreshID = nil }
+        }
         let refreshNow = Date()
         let refreshStartOfDay = Calendar.current.startOfDay(for: refreshNow)
         let disabledIDs = Set(config.disabledCalendarIDs)
         let window = config.upcomingMeetingsWindow
         let dayCount = window.dayCount
         guard let result = await calendarEventQuery.load({
-            readEvents(dayCount, window.hourCount, disabledIDs, refreshNow, true)
+            readEvents(dayCount, window.hourCount, disabledIDs, refreshNow)
         }), !Task.isCancelled, calendarEventQuery.isCurrent(result) else { return false }
         let ekEvents = result.events
         let observedEventIDs = Set(ekEvents.map(\.id))
@@ -4729,6 +4738,7 @@ public final class MuesliController: NSObject {
             return false
         }
 
+        appState.calendarSnapshotTime = refreshNow
         appState.upcomingCalendarEvents = ekEvents
 
         // Prune hidden IDs only when the widest supported window still cannot see the event.
@@ -4763,6 +4773,12 @@ public final class MuesliController: NSObject {
             }
         }
 
+        // Every successful monitor read, including one already in flight at a
+        // timer tick, evaluates reminders against the snapshot it just published.
+        if calendarMonitoringStarted {
+            checkUpcomingCalendarNotifications()
+            meetingMonitor.refreshState(trigger: .calendarChanged)
+        }
         statusBarController?.calendarEventsDidRefresh()
         return true
     }
@@ -4810,14 +4826,12 @@ public final class MuesliController: NSObject {
         calendarMonitor.onCalendarChanged = { [weak self] in
             guard let self else { return }
             Task { @MainActor in
-                await self.refreshAvailableEventKitCalendars()
                 let refreshed = await self.refreshUpcomingCalendarEvents()
                 guard refreshed else { return }
                 await self.reconcilePendingEventKitCalendarAttendees(
                     events: self.appState.upcomingCalendarEvents
                 )
-                self.checkUpcomingCalendarNotifications()
-                self.meetingMonitor.refreshState(trigger: .calendarChanged)
+                await self.refreshAvailableEventKitCalendars()
             }
         }
 
@@ -4828,14 +4842,8 @@ public final class MuesliController: NSObject {
             Task { @MainActor in
                 self.calendarMonitor.start()
                 await self.refreshAvailableEventKitCalendars()
-                // A change-driven refresh owns attendee reconciliation. Use the
-                // current cache for this tick while that read is in flight.
-                if self.calendarRefreshesInFlight == 0 {
-                    guard await self.refreshUpcomingCalendarEvents() else { return }
-                }
                 guard !Task.isCancelled, self.calendarMonitoringStarted else { return }
-                self.checkUpcomingCalendarNotifications()
-                self.meetingMonitor.refreshState(trigger: .calendarChanged)
+                await self.refreshUpcomingCalendarEvents(reusingPendingRead: true)
             }
         }
 
@@ -4848,8 +4856,6 @@ public final class MuesliController: NSObject {
             await self.reconcilePendingEventKitCalendarAttendees(
                 events: self.appState.upcomingCalendarEvents
             )
-            self.checkUpcomingCalendarNotifications()
-            self.meetingMonitor.refreshState(trigger: .calendarChanged)
         }
     }
 
@@ -4965,7 +4971,7 @@ public final class MuesliController: NSObject {
                     }.value
                     guard let self, self.pendingCalendarAutoRecordCheck == key else { return }
                     self.pendingCalendarAutoRecordCheck = nil
-                    guard self.config.autoRecordMeetings,
+                    guard self.config.autoRecordMeetings, self.currentCalendarRefreshID == nil,
                           !self.isMeetingRecording(), !self.isStartingMeetingRecording,
                           let currentEvent = ScheduledMeetingNotificationPolicy.startingNowCandidate(
                             from: self.appState.upcomingCalendarEvents, eventID: event.id,
@@ -8465,7 +8471,7 @@ public final class MuesliController: NSObject {
             )
             persistCalendarAttendees(for: calendarOccurrence, meetingID: meetingID)
             installMeetingCapture(id: meetingID, title: title, calendarEventID: resolvedCalendarEventID,
-                backend: meetingBackend, templateSnapshot: templateSnapshot)
+                occurrence: calendarOccurrence, backend: meetingBackend, templateSnapshot: templateSnapshot)
             activeMeetingAudioWarning = nil
             syncAppState()
             if openDocument {
@@ -8636,7 +8642,7 @@ public final class MuesliController: NSObject {
 
         // REUSE the existing row — do NOT call createLiveMeeting.
         installMeetingCapture(id: meetingID, title: meeting.title, calendarEventID: meeting.calendarEventID,
-            backend: meetingBackend, templateSnapshot: meetingTemplateSnapshot(for: meeting))
+            occurrence: meeting.calendarOccurrence, backend: meetingBackend, templateSnapshot: meetingTemplateSnapshot(for: meeting))
         activeMeetingAudioWarning = nil
         syncAppState()
 
@@ -8956,7 +8962,7 @@ public final class MuesliController: NSObject {
     }
 
     private func installMeetingCapture(id: Int64, title: String, calendarEventID: String?,
-                                       backend: BackendOption, templateSnapshot: MeetingTemplateSnapshot) {
+                                       occurrence: CalendarOccurrenceReference?, backend: BackendOption, templateSnapshot: MeetingTemplateSnapshot) {
         let routingController = dictationAudioRoutingController
         let route = routingController.meetingInputRouteSnapshot()
         let microphone = RouteAwareMeetingMicRecorder(
@@ -8982,7 +8988,7 @@ public final class MuesliController: NSObject {
                         : "The audio device is not responding. muesli is saving the audio already captured. New recording is paused until the device finishes stopping.")
             }
         }
-        meetingCapture = (id, session)
+        meetingCapture = (id, session, occurrence?.identityKey)
         installMeetingSystemStopObservers(owner: owner)
     }
 
@@ -13901,7 +13907,7 @@ public final class MuesliController: NSObject {
     }
 
     func testingInstallMeetingCapture(_ meeting: MeetingSession?) {
-        meetingCapture = meeting.map { (1, $0) }
+        meetingCapture = meeting.map { (1, $0, nil) }
         if let meeting {
             let owner = ObjectIdentifier(meeting)
             meeting.onCaptureQuiesced = { [weak self] in

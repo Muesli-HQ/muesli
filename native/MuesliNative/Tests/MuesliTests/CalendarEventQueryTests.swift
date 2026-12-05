@@ -69,7 +69,7 @@ struct CalendarEventQueryTests {
             isAllDay: false, source: .eventKit, meetingURL: URL(string: "https://meet.google.com/abc-defg-hij"), documents: [document])
         let gate = Gate()
         let change = Task {
-            await controller.refreshUpcomingCalendarEvents { _, _, _, _, _ in
+            await controller.refreshUpcomingCalendarEvents { _, _, _, _ in
                 _ = gate.read()
                 return [event]
             }
@@ -96,6 +96,11 @@ struct CalendarEventQueryTests {
         var startedIterator = started.makeAsyncIterator()
         _ = await startedIterator.next()
         let initialItem = try #require(menu.items.first)
+        let pollPublished = await controller.refreshUpcomingCalendarEvents(reusingPendingRead: true) { _, _, _, _ in
+            Issue.record("A timer tick replaced the pending calendar-change read")
+            return []
+        }
+        #expect(!pollPublished)
         gate.release.signal()
         #expect(await change.value)
         #expect(controller.appState.upcomingCalendarEvents.map(\.id) == ["fresh"])

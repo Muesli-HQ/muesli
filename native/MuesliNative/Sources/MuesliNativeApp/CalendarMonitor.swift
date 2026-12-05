@@ -234,8 +234,7 @@ final class CalendarMonitor {
         daysAhead: Int = UpcomingMeetingsWindow.defaultDayCount,
         hoursAhead: Int? = nil,
         disabledCalendarIDs: Set<String> = [],
-        now: Date = Date(),
-        includeRestOfToday: Bool = false
+        now: Date = Date()
     ) -> [UnifiedCalendarEvent] {
         // Create a fresh EKEventStore each time to avoid stale cache.
         // EKEventStore instances cache calendar data and don't automatically
@@ -243,9 +242,7 @@ final class CalendarMonitor {
         // Uses a local instance to avoid racing with currentEvent()/currentOrNearbyEvent().
         let freshStore = EKEventStore()
         guard let windowEnd = UpcomingMeetingsWindow.endDate(from: now, dayCount: daysAhead, hourCount: hoursAhead) else { return [] }
-        let todayEnd = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now)) ?? windowEnd
-        let future = includeRestOfToday ? max(windowEnd, todayEnd) : windowEnd
-        let predicate = freshStore.predicateForEvents(withStart: now, end: future, calendars: nil)
+        let predicate = freshStore.predicateForEvents(withStart: now, end: windowEnd, calendars: nil)
         let events = freshStore.events(matching: predicate)
         let unified: [UnifiedCalendarEvent] = events.compactMap { event in
             guard let startDate = event.startDate, let endDate = event.endDate else { return nil }
@@ -272,7 +269,7 @@ final class CalendarMonitor {
         }
         return UnifiedCalendarEvent
             .filter(unified, disabledCalendarIDs: disabledCalendarIDs)
-            .filter { $0.endDate > now && $0.startDate < future }
+            .filter { $0.endDate > now && $0.startDate < windowEnd }
             .sorted { $0.startDate < $1.startDate }
     }
 

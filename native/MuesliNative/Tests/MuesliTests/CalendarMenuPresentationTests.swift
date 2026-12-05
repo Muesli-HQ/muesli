@@ -32,23 +32,23 @@ struct CalendarMenuPresentationTests {
         let overlapping = event("overlap", start: -300, end: 900)
         let future = event("future", start: 3600, end: 7200)
         let events = [future, current, ending, overlapping]
-        #expect(CalendarMenuPresentation.featured(events, now: now, calendar: calendar)?.id == "overlap")
-        #expect(CalendarMenuPresentation.featured(events.reversed(), now: now, calendar: calendar)?.id == "overlap")
-        #expect(CalendarMenuPresentation.featured(events, now: now, calendar: calendar,
+        #expect(CalendarMenuPresentation.featured(events, now: now)?.id == "overlap")
+        #expect(CalendarMenuPresentation.featured(events.reversed(), now: now)?.id == "overlap")
+        #expect(CalendarMenuPresentation.featured(events, now: now,
                 activeOccurrenceKey: current.resolvedCalendarOccurrence.identityKey)?.id == "current")
-        #expect(CalendarMenuPresentation.featured([ending, current], now: now, calendar: calendar)?.id == "current")
+        #expect(CalendarMenuPresentation.featured([ending, current], now: now)?.id == "current")
         #expect(CalendarMenuPresentation.time(current, now: now) == "30m left")
         let tie = event("b", start: 0, end: 1800)
-        #expect(CalendarMenuPresentation.featured([tie, current], now: now, calendar: calendar)?.id
-                == CalendarMenuPresentation.featured([current, tie], now: now, calendar: calendar)?.id)
+        #expect(CalendarMenuPresentation.featured([tie, current], now: now)?.id
+                == CalendarMenuPresentation.featured([current, tie], now: now)?.id)
     }
 
     @Test func todayAndMidnight() {
         let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))!
         let tomorrow = UnifiedCalendarEvent(id: "tomorrow", title: "Tomorrow", startDate: midnight,
                                            endDate: midnight.addingTimeInterval(3600), isAllDay: false, source: .eventKit)
-        #expect(CalendarMenuPresentation.featured([tomorrow], now: midnight.addingTimeInterval(-1), calendar: calendar) == nil)
-        #expect(CalendarMenuPresentation.featured([tomorrow], now: midnight, calendar: calendar)?.id == "tomorrow")
+        #expect(CalendarMenuPresentation.featured([tomorrow], now: midnight.addingTimeInterval(-1))?.id == "tomorrow")
+        #expect(CalendarMenuPresentation.featured([tomorrow], now: midnight)?.id == "tomorrow")
         #expect(CalendarMenuPresentation.featured([event(start: -100, end: 100, allDay: true)], now: now) == nil)
         #expect(CalendarMenuPresentation.featured([event(start: -100, end: 0)], now: now) == nil)
         #expect(CalendarMenuPresentation.featured([event(start: 100, end: 0)], now: now) == nil)
@@ -61,23 +61,31 @@ struct CalendarMenuPresentationTests {
         #expect(CalendarMenuPresentation.nextRefresh([event(start: -12, end: 3)], now: now) == now.addingTimeInterval(3))
     }
 
-    @Test @MainActor func visibilityAndWindow() {
+    @Test(arguments: [6, 12]) @MainActor func visibilityAndWindow(hours: Int) {
         let state = AppState()
         state.config.calendarMeetingLinksOnly = false
         state.config.disabledCalendarIDs = ["disabled"]
-        state.config.upcomingMeetingsHourCount = 6
-        let start = Calendar.current.startOfDay(for: Date()).addingTimeInterval(23 * 3600)
+        state.config.upcomingMeetingsHourCount = hours
+        state.calendarSnapshotTime = now
+        let start = now.addingTimeInterval(TimeInterval((hours + 1) * 3600))
         let late = UnifiedCalendarEvent(id: "late", title: "Late", startDate: start, endDate: start.addingTimeInterval(1800), isAllDay: false, source: .eventKit)
         var disabled = late; disabled.calendarID = "disabled"
         state.upcomingCalendarEvents = [disabled]
-        #expect(state.visibleMenuBarCalendarEvents.isEmpty)
+        #expect(state.visibleUpcomingCalendarEvents.isEmpty)
         state.upcomingCalendarEvents = [late]
-        #expect(state.visibleMenuBarCalendarEvents == [late])
+        #expect(state.visibleUpcomingCalendarEvents.isEmpty)
+        state.calendarSnapshotTime = now.addingTimeInterval(3601)
+        #expect(state.visibleUpcomingCalendarEvents == [late])
+        state.calendarSnapshotTime = start.addingTimeInterval(300)
+        #expect(CalendarMenuPresentation.featured(state.visibleUpcomingCalendarEvents, now: state.calendarSnapshotTime) == late)
+        state.calendarSnapshotTime = late.endDate
+        #expect(state.visibleUpcomingCalendarEvents.isEmpty)
+        state.calendarSnapshotTime = start
         state.hiddenCalendarEventIDs = ["late"]
-        #expect(state.visibleMenuBarCalendarEvents.isEmpty)
+        #expect(state.visibleUpcomingCalendarEvents.isEmpty)
         state.hiddenCalendarEventIDs = []
         state.config.calendarMeetingLinksOnly = true
-        #expect(state.visibleMenuBarCalendarEvents.isEmpty)
+        #expect(state.visibleUpcomingCalendarEvents.isEmpty)
     }
 
     @Test func settingsCompatibility() throws {

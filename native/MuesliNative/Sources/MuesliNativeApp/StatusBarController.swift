@@ -129,8 +129,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     }
 
     private func featuredEvent(now: Date) -> UnifiedCalendarEvent? {
-        CalendarMenuPresentation.featured(controller.appState.visibleMenuBarCalendarEvents, now: now,
-            activeOccurrenceKey: controller.activeLiveMeetingRecord()?.calendarOccurrence?.identityKey)
+        CalendarMenuPresentation.featured(controller.appState.visibleUpcomingCalendarEvents, now: now,
+            activeOccurrenceKey: controller.activeCalendarOccurrenceKey)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -182,7 +182,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             badge: AppIdentity.buildBadgeShort
         )
         calendarTitleTimer?.invalidate()
-        let deadline = CalendarMenuPresentation.nextRefresh(controller.appState.visibleMenuBarCalendarEvents, now: Date())
+        let deadline = CalendarMenuPresentation.nextRefresh(controller.appState.visibleUpcomingCalendarEvents, now: Date())
         let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
