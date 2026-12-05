@@ -3007,7 +3007,11 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(Bool.self, forKey: .showHotkeyInMenuBar))
             ?? defaults.showHotkeyInMenuBar
         showNextMeetingInMenuBar = (try? c.decode(Bool.self, forKey: .showNextMeetingInMenuBar)) ?? defaults.showNextMeetingInMenuBar
-        calendarMenuLabelStyle = (try? c.decode(CalendarMenuLabelStyle.self, forKey: .calendarMenuLabelStyle)) ?? defaults.calendarMenuLabelStyle
+        let savedLabelStyle = try? c.decode(String.self, forKey: .calendarMenuLabelStyle)
+        calendarMenuLabelStyle = savedLabelStyle.flatMap(CalendarMenuLabelStyle.init(rawValue:)) ?? defaults.calendarMenuLabelStyle
+        if savedLabelStyle == "icon_only" {
+            showNextMeetingInMenuBar = false
+        }
         showInviteDocuments = (try? c.decode(Bool.self, forKey: .showInviteDocuments)) ?? defaults.showInviteDocuments
         maraudersMapUnlocked = (try? c.decode(Bool.self, forKey: .maraudersMapUnlocked)) ?? defaults.maraudersMapUnlocked
         maraudersMapAudioClip = (try? c.decode(String.self, forKey: .maraudersMapAudioClip)) ?? defaults.maraudersMapAudioClip

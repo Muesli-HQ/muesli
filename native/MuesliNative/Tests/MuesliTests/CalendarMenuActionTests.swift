@@ -35,7 +35,7 @@ struct CalendarMenuActionTests {
         genericEvent.documents = CalendarInviteDocument.extract(text: "<a href='https://docs.google.com/spreadsheets/d/fixture/edit'>Google Sheet</a> https://tel.meet/fixture https://support.google.com/meet/answer/1")
         #expect(await titleResolver.resolve(genericEvent.documents))
         #expect(status.meetingActions(genericEvent).items.map(\.title) == ["Join", "Join & Record", "Record Only", "Quarterly plan", "Hide from muesli"])
-        // Featured actions move into an automatically validated root menu.
+        // Recording actions respect the current recording state during validation.
         let root = NSMenu()
         let record = actions.items[1]
         actions.removeItem(record)
@@ -47,13 +47,17 @@ struct CalendarMenuActionTests {
         root.update()
         #expect(record.isEnabled)
         event.meetingURL = nil
-        #expect(status.meetingActions(event, includeDocuments: false).items.map(\.title) == ["Record Only", "Hide from muesli"])
+        #expect(status.meetingActions(event).items.map(\.title) == ["Record Only", "Design brief", "Hide from muesli"])
         controller.updateConfig { $0.showInviteDocuments = false }
         #expect(!status.meetingActions(event).items.contains { $0.title == "Design brief" })
         controller.updateConfig { $0.showInviteDocuments = true }
         controller.appState.upcomingCalendarEvents = [genericEvent]
         status.menuNeedsUpdate(menu)
-        let featuredDocument = try #require(menu.items.first { $0.title == "Quarterly plan" })
+        let featured = try #require(menu.items.first { $0.title.hasPrefix(genericEvent.title) }?.submenu)
+        let expected = ["Join", "Join & Record", "Record Only", "Quarterly plan", "Hide from muesli"]
+        #expect(featured.items.map(\.title) == expected)
+        #expect(menu.items.allSatisfy { !expected.contains($0.title) })
+        let featuredDocument = try #require(featured.item(withTitle: "Quarterly plan"))
         #expect(featuredDocument.image != nil)
         #expect(featuredDocument.indentationLevel == 0)
         // Opt-in native visual fixture: never starts the controller, queries calendars,

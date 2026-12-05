@@ -20,7 +20,6 @@ struct CalendarMenuPresentationTests {
         let next = event(start: 8100, end: 9900, title: String(repeating: "Long title ", count: 10))
         #expect(CalendarMenuPresentation.label(next, now: now, style: .titleAndTime) == "Long title Long ti… · in 2h 15m")
         #expect(CalendarMenuPresentation.label(next, now: now, style: .timeOnly) == "in 2h 15m")
-        #expect(CalendarMenuPresentation.label(next, now: now, style: .iconOnly) == nil)
         #expect(CalendarMenuPresentation.time(event(start: -100, end: 1080), now: now) == "18m left")
         #expect(CalendarMenuPresentation.time(event(start: 1, end: 3600), now: now) == "in 1m")
         #expect(CalendarMenuPresentation.time(event(start: 3600, end: 7200), now: now) == "in 1h")
@@ -86,6 +85,11 @@ struct CalendarMenuPresentationTests {
         #expect(!old.showNextMeetingInMenuBar)
         #expect(old.calendarMenuLabelStyle == .titleAndTime)
         #expect(old.showInviteDocuments)
+        #expect(CalendarMenuLabelStyle.allCases == [.titleAndTime, .timeOnly])
+        let legacy = Data(#"{"show_next_meeting_in_menu_bar":true,"calendar_menu_label_style":"icon_only"}"#.utf8)
+        let migrated = try JSONDecoder().decode(AppConfig.self, from: legacy)
+        #expect(!migrated.showNextMeetingInMenuBar)
+        #expect(migrated.calendarMenuLabelStyle == .titleAndTime)
         var config = old
         config.calendarMenuLabelStyle = .timeOnly
         config.showInviteDocuments = false

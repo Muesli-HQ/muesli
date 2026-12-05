@@ -160,7 +160,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             detail = countdownOverride
         } else if controller.config.showNextMeetingInMenuBar {
             let now = Date()
-            detail = featuredEvent(now: now).flatMap {
+            detail = featuredEvent(now: now).map {
                 CalendarMenuPresentation.label($0, now: now, style: controller.config.calendarMenuLabelStyle)
             }
         } else {
@@ -511,16 +511,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             let header = NSMenuItem(title: featured.startDate <= now ? "Current meeting" : "Next meeting", action: nil, keyEquivalent: "")
             menu.addItem(header)
             let item = NSMenuItem(title: "\(controller.truncate(featured.title, limit: 60)) · \(CalendarMenuPresentation.time(featured, now: now))", action: nil, keyEquivalent: "")
-            item.submenu = meetingActions(featured, includeDocuments: false)
+            item.submenu = meetingActions(featured)
             menu.addItem(item)
-            // Visible actions and documents belong directly to the featured meeting.
-            let actions = meetingActions(featured, includeDocuments: true, includeHide: false)
-            for action in actions.items {
-                actions.removeItem(action)
-                // AppKit suppresses item images on indented menu rows.
-                action.indentationLevel = action.image == nil ? 1 : 0
-                menu.addItem(action)
-            }
         }
         let laterEvents = CalendarMenuPresentation.ordered(events, now: now).filter {
             $0.resolvedCalendarOccurrence.identityKey != featured?.resolvedCalendarOccurrence.identityKey
@@ -580,8 +572,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         }
     }
 
-    func meetingActions(_ event: UnifiedCalendarEvent, includeDocuments: Bool = true,
-                                includeHide: Bool = true) -> NSMenu {
+    func meetingActions(_ event: UnifiedCalendarEvent) -> NSMenu {
         let actions = NSMenu()
         // Explicit availability must survive AppKit menu validation.
         actions.autoenablesItems = false
@@ -602,7 +593,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         record.representedObject = payload
         record.isEnabled = canRecord
         actions.addItem(record)
-        if includeDocuments && controller.config.showInviteDocuments {
+        if controller.config.showInviteDocuments {
             for document in event.documents {
                 let item = NSMenuItem(title: documentTitles.title(for: document), action: #selector(openInviteDocument(_:)), keyEquivalent: "")
                 item.target = self
@@ -613,12 +604,10 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
                 actions.addItem(item)
             }
         }
-        if includeHide {
-            let hide = actionItem(title: "Hide from muesli", action: #selector(MuesliController.hideCalendarEventFromMenuItem(_:)))
-            hide.representedObject = payload
-            hide.toolTip = "Hide this occurrence from Coming Up and reminders. The calendar event is not deleted."
-            actions.addItem(hide)
-        }
+        let hide = actionItem(title: "Hide from muesli", action: #selector(MuesliController.hideCalendarEventFromMenuItem(_:)))
+        hide.representedObject = payload
+        hide.toolTip = "Hide this occurrence from Coming Up and reminders. The calendar event is not deleted."
+        actions.addItem(hide)
         return actions
     }
 

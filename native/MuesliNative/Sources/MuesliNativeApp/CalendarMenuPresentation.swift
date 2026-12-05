@@ -26,8 +26,7 @@ enum CalendarMenuPresentation {
         return ongoing ? "\(duration) left" : "in \(duration)"
     }
 
-    static func label(_ event: UnifiedCalendarEvent, now: Date, style: CalendarMenuLabelStyle) -> String? {
-        guard style != .iconOnly else { return nil }
+    static func label(_ event: UnifiedCalendarEvent, now: Date, style: CalendarMenuLabelStyle) -> String {
         let timing = time(event, now: now)
         guard style == .titleAndTime else { return timing }
         let title = event.title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -44,13 +43,11 @@ enum CalendarMenuPresentation {
 enum CalendarMenuLabelStyle: String, Codable, CaseIterable {
     case titleAndTime = "title_and_time"
     case timeOnly = "time_only"
-    case iconOnly = "icon_only"
 
     var title: String {
         switch self {
         case .titleAndTime: return "Title + time"
         case .timeOnly: return "Time only"
-        case .iconOnly: return "Icon only"
         }
     }
 }
