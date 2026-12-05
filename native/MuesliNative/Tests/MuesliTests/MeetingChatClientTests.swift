@@ -186,6 +186,113 @@ struct MeetingChatClientTests {
         await blockedWriter.value
     }
 
+    @Test @MainActor func firstEditInMeetingNoteSendsWithThatMeetingWithoutTagging() async throws {
+        let probe = ChatPromptProbe()
+        let (store, chat, meeting) = try coordinatorFixture(generator: probe)
+        let other = try store.insertMeeting(title: "Other note", calendarEventID: nil, startTime: Date(), endTime: Date(),
+            rawTranscript: "Unrelated synthetic passage", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil)
+        let note = MeetingChatScope(selection: .meetings([meeting]))
+        let nextNote = MeetingChatScope(selection: .meetings([other]))
+        chat.editComposerDraft("When is launch?", pageScope: note)
+        chat.prepareContextualDraft(scope: nextNote)
+        await chat.send(question: chat.composerDraft, config: AppConfig())
+        await chat.waitForIdle()
+        let turn = try #require(chat.turns.first)
+        #expect(turn.state == .completed && turn.scope == note)
+        #expect(turn.skillRecentMeetingScope == note)
+        #expect(turn.citations.map(\.meetingID) == [meeting])
+        let request = try #require(await probe.requests.first)
+        #expect(request.user.contains("Launch Friday"))
+        #expect(!request.user.contains("Unrelated synthetic passage"))
+
+        chat.showIndex()
+        chat.editComposerDraft("What changed?", pageScope: nextNote)
+        #expect(chat.scope == nextNote)
+        #expect(chat.scopeForRecentMeetingRequest == nextNote)
+    }
+
+    @Test @MainActor func retryUsesOnlyAFreshGrantInTheOriginalThread() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.db")
+        try DictationStore(databaseURL: url).migrateIfNeeded()
+        let probe = ChatScriptedReplies(replies: [#"{"status":"insufficient_evidence","markdown":"No result."}"#])
+        let chat = MeetingChatCoordinator(databaseURL: url, generator: probe)
+        await chat.waitForIdle()
+        let scope = MeetingChatScopePolicy.empty
+        let turn = try chat.store.beginTurn(sessionID: nil, question: "Check the external source", scope: scope, provider: "test", model: "test")
+        try chat.store.setTurnState(id: turn.id, state: .failed)
+        chat.selectChat(id: turn.sessionID)
+        await chat.waitForIdle()
+        await chat.retry(turnID: turn.id, config: AppConfig())
+        #expect(await probe.requests.isEmpty)
+        let definition = try MCPServerDefinition.parse(Data(#"{"name":"fixture","transport":{"type":"stdio","command":"/usr/bin/false"}}"#.utf8))
+        try chat.mcpStore.add(definition)
+        let selected = try chat.mcpStore.setTools([.init(name: "lookup", description: "", schema: "{}")],
+                                                  for: chat.mcpStore.connection("fixture"))
+        chat.composerMCPSelection = MeetingChatMCPSelection(selected)
+        await chat.retry(turnID: turn.id, config: AppConfig())
+        await chat.waitForIdle()
+        #expect(await probe.requests.first?.system.contains("call_mcp_tool") == true)
+        #expect(chat.composerMCPSelection == nil)
+        #expect(try chat.store.currentTurn(turn.id)?.state == .completed)
+    }
+
+    @Test @MainActor func clearedGeneralDraftCanUseAnInlineConnectionWithTheOpenNote() async throws {
+        let probe = ChatPromptProbe()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.db")
+        let store = DictationStore(databaseURL: url)
+        try store.migrateIfNeeded()
+        let id = try store.insertMeeting(title: "Launch", calendarEventID: nil, startTime: Date(), endTime: Date(),
+            rawTranscript: "Launch Friday", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil)
+        let chat = MeetingChatCoordinator(databaseURL: url, generator: probe)
+        let note = MeetingChatScope(selection: .meetings([id]))
+        let general = MeetingChatScopePolicy.empty
+        chat.editComposerDraft("@ex", pageScope: general)
+        chat.prepareContextualDraft(scope: note)
+        #expect(chat.scope == general)
+        chat.editComposerDraft("", pageScope: general)
+
+        let server = try MCPServerDefinition.parse(Data(#"{"name":"exa","transport":{"type":"stdio","command":"/usr/bin/false"}}"#.utf8))
+        try chat.mcpStore.add(server)
+        let connection = try chat.mcpStore.setTools([.init(name: "lookup", description: "Synthetic lookup", schema: "{}")],
+                                                    for: chat.mcpStore.connection("exa"))
+        chat.editComposerDraft("@ex", pageScope: note)
+        chat.composerDraft = "@exa "
+        var selection = MeetingChatMCPSelection(connection)
+        selection.inlineRange = NSRange(location: 0, length: 4)
+        chat.composerMCPSelection = selection
+        chat.editComposerDraft("@exa when is launch?", pageScope: note)
+        await chat.send(question: chat.composerDraft, config: AppConfig(), mcpSelection: chat.composerMCPSelection)
+        await chat.waitForIdle()
+        let turn = try #require(chat.turns.first)
+        #expect(turn.state == .completed && turn.scope == note && turn.skillRecentMeetingScope == note)
+        #expect(turn.citations.map(\.meetingID) == [id])
+        let request = try #require(await probe.requests.first)
+        #expect(request.user.contains("Launch Friday") && request.system.contains("call_mcp_tool"))
+    }
+
+    @Test @MainActor func typingInANoteRespectsAClearedSelectionUntilUserChoosesTheNote() async throws {
+        let (_, chat, meeting) = try coordinatorFixture(generator: ChatPromptProbe())
+        let note = MeetingChatScope(selection: .meetings([meeting]))
+        chat.prepareContextualDraft(scope: note)
+        #expect(await chat.removeMeetingFromScope(id: meeting))
+        let thread = try #require(chat.selectedSessionID)
+        chat.editComposerDraft("When is launch?", pageScope: note)
+        await chat.send(question: chat.composerDraft, config: AppConfig())
+        #expect(chat.needsMeetingSelection && chat.scope == MeetingChatScopePolicy.empty)
+        #expect(try chat.store.turns(sessionID: thread).isEmpty)
+        #expect(await chat.addMeetingToScope(id: meeting))
+        await chat.send(question: chat.composerDraft, config: AppConfig())
+        await chat.waitForIdle()
+        #expect(chat.turns.first?.state == .completed)
+        #expect(chat.turns.first?.sessionID == thread && chat.turns.first?.scope == note)
+    }
+
     @Test func chatGPTStreamHasAbsoluteResourceDeadline() {
         let configuration = ChatGPTResponsesTransport.sessionConfiguration()
         #expect(configuration.timeoutIntervalForResource == 180)
@@ -487,6 +594,21 @@ struct MeetingChatClientTests {
             try MeetingChatClient.validateResponse(#"{"status":"answered","markdown":"Friday"}"#, evidence: evidence())
         }
     }
+    @Test func externalResultsPreserveMeetingCitationRequirements() throws {
+        let sources = evidence()
+        func answer(_ status: String, _ markdown: String, external: Bool = true) throws -> MeetingChatAnswer {
+            let raw = try JSONEncoder().encode(["status": status, "markdown": markdown])
+            return try MeetingChatClient.validateResponse(String(decoding: raw, as: UTF8.self), evidence: sources,
+                hasExternalEvidence: external)
+        }
+        #expect(throws: MeetingChatError.self) { try answer("external", "Lookup result", external: false) }
+        #expect(throws: MeetingChatError.self) { try answer("conversation", "We ship Friday.") }
+        #expect(throws: MeetingChatError.self) { try answer("external", "We ship Friday. [[S1]]") }
+        #expect(throws: MeetingChatError.self) { try answer("answered", "We ship Friday.") }
+        #expect(try answer("external", "The directory lists Example Inc.").citations.isEmpty)
+        #expect(try answer("answered", "We ship Friday [[S1]]. The directory lists Example Inc.").citations.count == 1)
+    }
+
     @Test func acceptsExplicitInsufficientEvidence() throws {
         let answer = try MeetingChatClient.validateResponse(#"{"status":"insufficient_evidence","markdown":"The saved meetings do not say."}"#, evidence: evidence())
         #expect(answer.insufficientEvidence)

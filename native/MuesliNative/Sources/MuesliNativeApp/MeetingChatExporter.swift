@@ -15,7 +15,7 @@ enum MeetingChatExporter {
     }
     static func markdown(turn: MeetingChatTurn, session: MeetingChatSession, useEditedDraft: Bool) -> String {
         let answer = answerText(turn: turn, useEditedDraft: useEditedDraft)
-        var parts = ["# \(session.title)", "", "**Question:** \(turn.question)", "**AI:** \(turn.provider) · \(turn.model)", ""]
+        var parts = ["# \(session.title)", "", "**Question:** \(turn.questionWithSteering)", "**AI:** \(turn.provider) · \(turn.model)", ""]
         if let scopeLabel = turn.scopeLabel { parts += ["**Context:** " + scopeLabel, ""] }
         if useEditedDraft && turn.editableDraft != nil { parts += ["*Edited draft — source references belong to the original answer.*", ""] }
         parts += [answer, "", "## Sources", ""]

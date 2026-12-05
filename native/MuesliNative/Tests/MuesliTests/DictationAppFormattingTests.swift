@@ -47,6 +47,14 @@ struct DictationAppFormattingTests {
             [.init(bundleID: "unchanged", appName: "Unchanged")]))
     }
 
+    @MainActor
+    private func makePasteboard() throws -> NSPasteboard {
+        // AppKit can return nil for this nonoptional Objective-C initializer
+        // when the runner has no pasteboard service in its login session.
+        let board: NSPasteboard? = NSPasteboard(name: .init("muesli-formatting-\(UUID())"))
+        return try #require(board, "These tests require a macOS login session with a working pasteboard.")
+    }
+
     #if DEBUG
     @MainActor
     private static let disabledTelemetry: Void = {
@@ -59,6 +67,7 @@ struct DictationAppFormattingTests {
 
     @MainActor
     private func streamingFixture() throws -> (URL, DictationStore, ConfigStore, MuesliController, NSPasteboard) {
+        let board = try makePasteboard()
         _ = Self.disabledTelemetry
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -74,9 +83,26 @@ struct DictationAppFormattingTests {
         store.save(config)
         let controller = MuesliController(runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: database, configStore: store)
-        let board = NSPasteboard(name: .init("muesli-streaming-\(UUID())"))
-        board.setString("original clipboard", forType: .string)
+        try #require(board.setString("original clipboard", forType: .string))
         return (directory, database, store, controller, board)
+    }
+
+    @Test("Traditional cursor insertion waits for phrase context and matches saved text")
+    @MainActor
+    func traditionalStreamingCursor() throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        controller.updateConfig { $0.nemotron35Language = "zh-TW" }
+        var typed = ""
+        controller.dictationOutputTestHooks = .init(pasteboard: board, typeText: { typed += $0 })
+        let id = controller.startStreamingFormattingForTesting(bundleID: nil)
+        controller.receiveStreamingFormattingForTesting("头", sessionID: id)
+        #expect(typed.isEmpty)
+        controller.receiveStreamingFormattingForTesting("头发。", sessionID: id)
+        #expect(typed == "頭髮。")
+        controller.finishStreamingFormattingForTesting("头发。发展", sessionID: id)
+        #expect(typed == "頭髮。發展")
+        #expect(try database.recentDictations().first?.rawText == typed)
     }
 
     @Test("Only the starting app controls buffering, even after focus or settings change", arguments: [true, false])
@@ -564,8 +590,8 @@ struct DictationAppFormattingTests {
 
     @Test("Output formatting uses the dispatch target and preserves clipboard restoration")
     @MainActor
-    func pasteIntegration() async {
-        let board = NSPasteboard(name: .init("muesli-app-format-\(UUID())"))
+    func pasteIntegration() async throws {
+        let board = try makePasteboard()
         defer { board.releaseGlobally() }
         board.setString("previous clipboard", forType: .string)
         var delivered = ""
@@ -592,8 +618,8 @@ struct DictationAppFormattingTests {
 
     @Test("Formatting never overwrites a newer clipboard owner")
     @MainActor
-    func clipboardOwnership() async {
-        let board = NSPasteboard(name: .init("muesli-format-owner-\(UUID())"))
+    func clipboardOwnership() async throws {
+        let board = try makePasteboard()
         defer { board.releaseGlobally() }
         var formatted = false
         var dispatched = false

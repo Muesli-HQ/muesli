@@ -326,19 +326,24 @@ private actor Qwen3PostProcessorManager {
 
     func warm() async throws {
         if modelURL.pathExtension == "safetensors" {
-            guard inputFormat == .muesliTrainedV12Qwen || inputFormat == .muesliTrainedV12Qwen08 else {
-                throw NSError(domain: "Qwen3PostProcessor", code: 5,
-                    userInfo: [NSLocalizedDescriptionKey: "Unsupported MLX cleanup model"])
-            }
             if mlx == nil {
                 let start = Date()
-                let small = inputFormat == .muesliTrainedV12Qwen08
+                let slotID: String
+                let model: CleanupMLXEvaluation.Model
+                switch inputFormat {
+                case .muesliTrainedV12LFM: (slotID, model) = (CleanupModelSlot.proLFMID, .lfm3)
+                case .muesliTrainedV12Qwen08: (slotID, model) = (CleanupModelSlot.liteID, .qwen08)
+                case .muesliTrainedV12Qwen: (slotID, model) = (CleanupModelSlot.proQwenID, .qwen)
+                default:
+                    throw NSError(domain: "Qwen3PostProcessor", code: 5,
+                        userInfo: [NSLocalizedDescriptionKey: "Unsupported MLX cleanup model"])
+                }
                 let directory = modelURL.deletingLastPathComponent()
                 // Validate against whichever build is installed; models update without an app release.
-                let slot = CleanupModelSlot.slot(id: small ? CleanupModelSlot.liteID : CleanupModelSlot.proQwenID)!
+                let slot = CleanupModelSlot.slot(id: slotID)!
                 let release = CleanupModelInstallation.installedRelease(for: slot, in: directory) ?? slot.bundled
                 mlx = try await CleanupMLXEvaluation(directory: directory,
-                    descriptor: release.artifact, model: small ? .qwen08 : .qwen)
+                    descriptor: release.artifact, model: model)
                 Qwen3PostProcessorLogging.logVerbose("cleanup release=\(release.repo)@\(release.revision) version=\(release.version)")
                 Qwen3PostProcessorLogging.logVerbose("cleanup runtime=mlx model=\(inputFormat) load_seconds=\(Date().timeIntervalSince(start))")
             }
@@ -465,10 +470,8 @@ private actor Qwen3PostProcessorManager {
 
     private func loadBot() throws -> LLM {
         if let bot { return bot }
-        let lfmSlot = CleanupModelSlot.slot(id: CleanupModelSlot.proLFMID)!
         let descriptor: ManagedCleanupModel? = switch inputFormat {
-        case .muesliTrainedV12LFM: (CleanupModelInstallation.installedRelease(
-            for: lfmSlot, in: modelURL.deletingLastPathComponent()) ?? lfmSlot.bundled).artifact
+        case .muesliTrainedV12LFM: .lfm
         case .muesliTrainedV12Qwen: .qwen
         case .muesliTrainedV12Qwen08: .qwen08
         default: nil
@@ -637,11 +640,20 @@ actor Qwen3PostProcessor {
         if let manager = managers[configuration] { return manager }
         if let loadTask = loadTasks[configuration] { return try await finishLoad(loadTask) }
 
-        let url = configuration.modelURL
+        let requestedURL = configuration.modelURL
         let prompt = configuration.systemPrompt
         let inputFormat = configuration.inputFormat
         let maxTokenCount = configuration.maxTokenCount
         let task = Task<Qwen3PostProcessorManager, Error> {
+            // The configured URL stays stable across the atomic GGUF → MLX swap.
+            // Resolve the installed artifact each time a fresh engine loads.
+            let url: URL
+            if inputFormat == .muesliTrainedV12LFM, requestedURL.lastPathComponent == CleanupModelRelease.lfm3.artifact.modelFilename,
+               let slot = CleanupModelSlot.slot(id: CleanupModelSlot.proLFMID) {
+                url = slot.runtimeModelURL(in: requestedURL.deletingLastPathComponent())
+            } else {
+                url = requestedURL
+            }
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw NSError(domain: "Qwen3PostProcessor", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "Post-processor model not found at \(url.path). Download it from the Models tab.",

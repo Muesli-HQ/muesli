@@ -40,7 +40,7 @@ enum FeatureTourTarget: String, Hashable {
     case vidshotsSidebar
     case searchSidebar
     case liveDictation
-    case cotypistSettings
+    case autoTypeSettings = "cotypistSettings"
     case appFormatting
     case cleanupModels
     case recordingIndicatorStyle
@@ -69,7 +69,7 @@ enum FeatureTourTarget: String, Hashable {
 
     var navigationRoute: FeatureTourNavigationRoute {
         switch self {
-        case .quillSettings, .cotypistSettings:
+        case .quillSettings, .autoTypeSettings:
             return .settings(.experimental)
         case .dictationProviderSetting, .cloudCleanupSetting, .liveDictation, .appFormatting:
             return .settings(.dictation)
@@ -217,9 +217,9 @@ enum FeatureTourCatalog {
                 id: "cotypist",
                 eyebrow: "EXPERIMENTAL",
                 title: "A little help with your next words",
-                message: "Cotypist suggests text as you type, using an on-device model. Set it up in Settings → Experimental, then use Tab to accept a suggestion or Option + Right Arrow to accept one word.",
+                message: "AutoType suggests text as you type, using an on-device model. Set it up in Settings → Experimental, then use Tab to accept a suggestion or Option + Right Arrow to accept one word.",
                 icon: .symbol("text.cursor"),
-                target: .cotypistSettings
+                target: .autoTypeSettings
             ),
             FeatureTourStep(
                 id: "app-formatting",

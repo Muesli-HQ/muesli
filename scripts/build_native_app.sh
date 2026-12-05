@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/muesli_spm_cache.sh"
 source "$ROOT/scripts/localvqe_runtime.sh"
+source "$ROOT/scripts/muesli_build_badge.sh"
 PACKAGE_DIR="$ROOT/native/MuesliNative"
 DIST_DIR="$ROOT/dist-native"
 INSTALL_DIR="${MUESLI_INSTALL_DIR:-/Applications}"
@@ -16,6 +17,7 @@ APP_DISPLAY_NAME="${MUESLI_DISPLAY_NAME:-$DEFAULT_APP_DISPLAY_NAME}"
 APP_BUNDLE_NAME="${MUESLI_APP_BUNDLE_NAME:-$APP_NAME.app}"
 APP_EXECUTABLE_NAME="${MUESLI_EXECUTABLE_NAME:-Muesli}"
 APP_SUPPORT_DIR_NAME="${MUESLI_SUPPORT_DIR_NAME:-$APP_NAME}"
+BUILD_BADGE="${MUESLI_BUILD_BADGE-$(muesli_build_badge_label "$APP_NAME")}"
 BUNDLE_ID="${MUESLI_BUNDLE_ID:-com.muesli.app}"
 TELEMETRYDECK_APP_ID="${MUESLI_TELEMETRYDECK_APP_ID:-}"
 TELEMETRY_CHANNEL="${MUESLI_TELEMETRY_CHANNEL:-unconfigured}"
@@ -330,7 +332,12 @@ fi
 
 # Bundle assets
 cp "$ROOT/assets/menu_m_template.png" "$STAGED_APP_DIR/Contents/Resources/menu_m_template.png"
-cp "$ROOT/assets/muesli.icns" "$STAGED_APP_DIR/Contents/Resources/muesli.icns"
+if [[ -n "$BUILD_BADGE" ]]; then
+  muesli_badge_icns "$ROOT/assets/muesli.icns" "$BUILD_BADGE" "$STAGED_APP_DIR/Contents/Resources/muesli.icns"
+  echo "Badged app icon: $BUILD_BADGE"
+else
+  cp "$ROOT/assets/muesli.icns" "$STAGED_APP_DIR/Contents/Resources/muesli.icns"
+fi
 cp "$ROOT/assets/zoom-app.png" "$STAGED_APP_DIR/Contents/Resources/zoom-app.png"
 cp "$ROOT/assets/Google_Meet_icon_(2020).svg.png" "$STAGED_APP_DIR/Contents/Resources/google-meet.png"
 cp "$ROOT/assets/Microsoft_Office_Teams_(2025–present).svg.png" "$STAGED_APP_DIR/Contents/Resources/teams.png"
@@ -341,6 +348,8 @@ cp "$ROOT/assets/cohere.png" "$STAGED_APP_DIR/Contents/Resources/cohere-logo.png
 cp "$ROOT/assets/Qwen_logo.svg.png" "$STAGED_APP_DIR/Contents/Resources/qwen-logo.png"
 cp "$ROOT/assets/superwhisper-logo.png" "$STAGED_APP_DIR/Contents/Resources/superwhisper-logo.png"
 cp "$ROOT/assets/bodhan-logo.png" "$STAGED_APP_DIR/Contents/Resources/bodhan-logo.png"
+cp "$ROOT/assets/fluidvoice-logo.png" "$STAGED_APP_DIR/Contents/Resources/"
+cp "$ROOT/assets/liquid-logo.png" "$ROOT/assets/loyal-logo.png" "$STAGED_APP_DIR/Contents/Resources/"
 cp "$ROOT/assets/fermion-logo.svg" "$STAGED_APP_DIR/Contents/Resources/fermion-logo.svg"
 cp "$ROOT/assets/google-logo.svg" "$STAGED_APP_DIR/Contents/Resources/google-logo.svg"
 cp "$ROOT/assets/x-logo.png" "$STAGED_APP_DIR/Contents/Resources/x-logo.png"
@@ -421,6 +430,10 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+if [[ -n "$BUILD_BADGE" ]]; then
+  plutil -insert MuesliBuildBadge -string "$BUILD_BADGE" "$STAGED_APP_DIR/Contents/Info.plist"
+  plutil -insert MuesliBuildBadgeShort -string "$(muesli_build_badge_short "$BUILD_BADGE")" "$STAGED_APP_DIR/Contents/Info.plist"
+fi
 # Gemma's reference-tested FP32 encoder policy is process-wide in MLX. Bodhan
 # uses FP16 activations; retain its regression checks when updating this policy.
 /usr/libexec/PlistBuddy -c 'Add :LSEnvironment dict' "$STAGED_APP_DIR/Contents/Info.plist"
@@ -433,38 +446,38 @@ fi
 
 bash "$ROOT/scripts/verify_no_litert.sh" "$STAGED_APP_DIR" "$APP_EXECUTABLE_NAME"
 
-# Cotypist (experimental): the typeahead input method lives inside the app and is registered by
+# AutoType (experimental): the typeahead input method lives inside the app and is registered by
 # Muesli at launch. It owns keys and the inline ghost; Muesli does the rest. Muesli enables the
 # feature only when this helper is bundled. Include it in all builds by default; users still
-# enable Cotypist in Settings. MUESLI_INCLUDE_COTYPIST=0 explicitly omits the helper.
+# enable AutoType in Settings. MUESLI_INCLUDE_AUTOTYPE=0 explicitly omits the helper.
 # Release helpers use the app's Developer ID signing, hardened runtime and notarization.
-INCLUDE_COTYPIST="${MUESLI_INCLUDE_COTYPIST:-1}"
-if [[ "$INCLUDE_COTYPIST" == 1 ]]; then
-  COTYPIST_DIR="$STAGED_APP_DIR/Contents/Library/Input Methods/MuesliCotypist.app"
-  COTYPIST_ID="$BUNDLE_ID.inputmethod.Cotypist"
-  mkdir -p "$COTYPIST_DIR/Contents/MacOS" "$COTYPIST_DIR/Contents/Resources"
+INCLUDE_AUTOTYPE="${MUESLI_INCLUDE_AUTOTYPE:-1}"
+if [[ "$INCLUDE_AUTOTYPE" == 1 ]]; then
+  AUTOTYPE_DIR="$STAGED_APP_DIR/Contents/Library/Input Methods/MuesliCotypist.app"
+  AUTOTYPE_ID="$BUNDLE_ID.inputmethod.Cotypist"
+  mkdir -p "$AUTOTYPE_DIR/Contents/MacOS" "$AUTOTYPE_DIR/Contents/Resources"
   xcrun clang -fobjc-arc -O2 -arch arm64 -mmacosx-version-min=14.2 \
     -framework Cocoa -framework InputMethodKit -framework Security \
-    "$ROOT/native/CotypistInputMethod/main.m" "$ROOT/native/CotypistInputMethod/CotypistController.m" \
-    -o "$COTYPIST_DIR/Contents/MacOS/MuesliCotypist"
+    "$ROOT/native/AutoTypeInputMethod/main.m" "$ROOT/native/AutoTypeInputMethod/AutoTypeController.m" \
+    -o "$AUTOTYPE_DIR/Contents/MacOS/MuesliCotypist"
   # The white Muesli mark the menu bar uses, as a template: macOS tints it for the menu bar and the
   # input-switch indicator, like other keyboard icons, instead of showing the blue app icon.
   tiffutil -cathidpicheck "$ROOT/assets/menu_m_template.png" "$ROOT/assets/menu_m_template@2x.png" \
-    -out "$COTYPIST_DIR/Contents/Resources/icon.tiff" >/dev/null
+    -out "$AUTOTYPE_DIR/Contents/Resources/icon.tiff" >/dev/null
   # The input mode's display name in System Settings and the input menu (otherwise its raw ID).
-  mkdir -p "$COTYPIST_DIR/Contents/Resources/en.lproj"
+  mkdir -p "$AUTOTYPE_DIR/Contents/Resources/en.lproj"
   printf '"%s" = "%s";\n"%s" = "%s";\n"CFBundleName" = "%s";\n' \
-    "$COTYPIST_ID" "$APP_DISPLAY_NAME Cotypist" "$COTYPIST_ID.en" "$APP_DISPLAY_NAME Cotypist" "$APP_DISPLAY_NAME Cotypist" \
-    > "$COTYPIST_DIR/Contents/Resources/en.lproj/InfoPlist.strings"
-  cat > "$COTYPIST_DIR/Contents/Info.plist" <<COTYPIST_PLIST
+    "$AUTOTYPE_ID" "$APP_DISPLAY_NAME AutoType" "$AUTOTYPE_ID.en" "$APP_DISPLAY_NAME AutoType" "$APP_DISPLAY_NAME AutoType" \
+    > "$AUTOTYPE_DIR/Contents/Resources/en.lproj/InfoPlist.strings"
+  cat > "$AUTOTYPE_DIR/Contents/Info.plist" <<AUTOTYPE_PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleIdentifier</key><string>$COTYPIST_ID</string>
-  <key>CFBundleName</key><string>$APP_DISPLAY_NAME Cotypist</string>
-  <key>CFBundleDisplayName</key><string>$APP_DISPLAY_NAME Cotypist</string>
+  <key>CFBundleIdentifier</key><string>$AUTOTYPE_ID</string>
+  <key>CFBundleName</key><string>$APP_DISPLAY_NAME AutoType</string>
+  <key>CFBundleDisplayName</key><string>$APP_DISPLAY_NAME AutoType</string>
   <key>CFBundleExecutable</key><string>MuesliCotypist</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$APP_BUNDLE_VERSION</string>
@@ -473,9 +486,9 @@ if [[ "$INCLUDE_COTYPIST" == 1 ]]; then
   <key>LSBackgroundOnly</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>MuesliSupportDirectoryName</key><string>$APP_SUPPORT_DIR_NAME</string>
-  <key>InputMethodConnectionName</key><string>${COTYPIST_ID}_Connection</string>
-  <key>InputMethodServerControllerClass</key><string>CotypistController</string>
-  <key>TISInputSourceID</key><string>$COTYPIST_ID</string>
+  <key>InputMethodConnectionName</key><string>${AUTOTYPE_ID}_Connection</string>
+  <key>InputMethodServerControllerClass</key><string>AutoTypeController</string>
+  <key>TISInputSourceID</key><string>$AUTOTYPE_ID</string>
   <key>TISIntendedLanguage</key><string>en</string>
   <key>tsInputMethodCharacterRepertoireKey</key><array><string>Latn</string></array>
   <key>tsInputMethodIconFileKey</key><string>icon.tiff</string>
@@ -484,9 +497,9 @@ if [[ "$INCLUDE_COTYPIST" == 1 ]]; then
   <dict>
     <key>tsInputModeListKey</key>
     <dict>
-      <key>$COTYPIST_ID.en</key>
+      <key>$AUTOTYPE_ID.en</key>
       <dict>
-        <key>TISInputSourceID</key><string>$COTYPIST_ID.en</string>
+        <key>TISInputSourceID</key><string>$AUTOTYPE_ID.en</string>
         <key>TISIntendedLanguage</key><string>en</string>
         <key>tsInputModeMenuIconFileKey</key><string>icon.tiff</string>
         <key>tsInputModeAlternateMenuIconFileKey</key><string>icon.tiff</string>
@@ -498,11 +511,11 @@ if [[ "$INCLUDE_COTYPIST" == 1 ]]; then
         <key>tsInputModeScriptKey</key><string>smRoman</string>
       </dict>
     </dict>
-    <key>tsVisibleInputModeOrderedArrayKey</key><array><string>$COTYPIST_ID.en</string></array>
+    <key>tsVisibleInputModeOrderedArrayKey</key><array><string>$AUTOTYPE_ID.en</string></array>
   </dict>
 </dict>
 </plist>
-COTYPIST_PLIST
+AUTOTYPE_PLIST
 fi
 
 # Replace existing app (no prompt — that's what this script is for)
@@ -571,19 +584,19 @@ if [[ "$SKIP_SIGN" != "1" ]]; then
     --sign "$SIGN_IDENTITY" \
     "$APP_DIR/Contents/MacOS/muesli-cli"
 
-  COTYPIST_APP="$APP_DIR/Contents/Library/Input Methods/MuesliCotypist.app"
-  if [[ -d "$COTYPIST_APP" ]]; then
+  AUTOTYPE_APP="$APP_DIR/Contents/Library/Input Methods/MuesliCotypist.app"
+  if [[ -d "$AUTOTYPE_APP" ]]; then
     # Nested code is signed before the app. Notarization rejects nested executables without
     # hardened runtime or a secure timestamp, so check both here rather than at the notary.
-    codesign --force --options runtime "$CODESIGN_TIMESTAMP" --sign "$SIGN_IDENTITY" "$COTYPIST_APP"
-    codesign --verify --strict --verbose=2 "$COTYPIST_APP"
-    COTYPIST_SIGNATURE="$(codesign -dvv "$COTYPIST_APP" 2>&1)"
-    if ! grep -q "flags=.*runtime" <<<"$COTYPIST_SIGNATURE"; then
-      echo "ERROR: Cotypist input method is not signed with hardened runtime." >&2
+    codesign --force --options runtime "$CODESIGN_TIMESTAMP" --sign "$SIGN_IDENTITY" "$AUTOTYPE_APP"
+    codesign --verify --strict --verbose=2 "$AUTOTYPE_APP"
+    AUTOTYPE_SIGNATURE="$(codesign -dvv "$AUTOTYPE_APP" 2>&1)"
+    if ! grep -q "flags=.*runtime" <<<"$AUTOTYPE_SIGNATURE"; then
+      echo "ERROR: AutoType input method is not signed with hardened runtime." >&2
       exit 1
     fi
-    if [[ "$CODESIGN_TIMESTAMP" != "--timestamp=none" ]] && ! grep -q "^Timestamp=" <<<"$COTYPIST_SIGNATURE"; then
-      echo "ERROR: Cotypist input method signature has no secure timestamp." >&2
+    if [[ "$CODESIGN_TIMESTAMP" != "--timestamp=none" ]] && ! grep -q "^Timestamp=" <<<"$AUTOTYPE_SIGNATURE"; then
+      echo "ERROR: AutoType input method signature has no secure timestamp." >&2
       exit 1
     fi
   fi

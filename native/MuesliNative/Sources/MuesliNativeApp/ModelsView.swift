@@ -59,12 +59,18 @@ struct ModelsView: View {
         get { appState.modelLibrary.downloadTasks }
         nonmutating set { appState.modelLibrary.downloadTasks = newValue }
     }
+    @State private var modelSearch = ""
+    @State private var modelLanguageIndex = ModelLanguageSearchIndex.current
+    @State private var matchingModels: [ModelLanguageSearchResult] = []
+    @State private var supportedAppleSpeechLanguages: [AppleSpeechLanguageOption] = []
     @State private var modelToDelete: BackendOption?
+    @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
     @State private var showExperimental: Bool
+    @State private var showLegacyCleanupModels = false
     @State private var showUnavailableDownloads = false
     @State private var appleSpeechLanguageOptions: [AppleSpeechLanguageOption] = [.system]
     private var isLiveCaptionModelDownloaded: Bool {
@@ -113,15 +119,17 @@ struct ModelsView: View {
     @State private var postProcModelToDelete: PostProcessorOption?
     @State private var postProcModelToUpdate: PostProcessorOption?
 
-    // Cotypist
-    @ObservedObject private var cotypist = CotypistSetup.shared
-    @State private var cotypistModelToDelete: CotypistModel?
+    // AutoType
+    @ObservedObject private var autoType = AutoTypeSetup.shared
+    @State private var autoTypeModelToDelete: AutoTypeModel?
 
     init(appState: AppState, controller: MuesliController) {
         self.appState = appState
         self.controller = controller
 
         let active = appState.selectedBackend
+        let meeting = appState.selectedMeetingTranscriptionBackend
+        _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
@@ -144,8 +152,8 @@ struct ModelsView: View {
                         .font(MuesliTheme.title1())
                         .foregroundStyle(MuesliTheme.textPrimary)
 
-                    Text(CotypistSetup.isAvailable
-                         ? "Choose the dictation, live meeting, cleanup, Quill, and Cotypist models that fit how you speak and work."
+                    Text(AutoTypeSetup.isAvailable
+                         ? "Choose the dictation, live meeting, cleanup, Quill, and AutoType models that fit how you speak and work."
                          : "Choose the dictation, live meeting, cleanup, and Quill models that fit how you speak and work.")
                         .font(MuesliTheme.body())
                         .foregroundStyle(MuesliTheme.textSecondary)
@@ -173,6 +181,7 @@ struct ModelsView: View {
             .task(id: ModelsTourScrollRequest(target: activeFeatureTourTarget, category: appState.selectedModelsCategory)) {
                 let request = ModelsTourScrollRequest(target: activeFeatureTourTarget, category: appState.selectedModelsCategory)
                 guard let target = request.scrollTarget else { return }
+                modelSearch = ""
                 if target == .experimentalModels { showExperimental = true }
                 await Task.yield()
                 guard !Task.isCancelled else { return }
@@ -192,8 +201,17 @@ struct ModelsView: View {
             controller.checkCleanupModelUpdates()
             loadAppleSpeechLanguageOptions()
         }
+        .onChange(of: modelSearch) { _, query in
+            updateModelSearchResults(query)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+            refreshModelLanguageIndex()
+        }
         .onChange(of: appState.modelLibrary.downloadedModels) { _, _ in
             checkNemotron35Update()
+        }
+        .onChange(of: appState.selectedMeetingTranscriptionBackend.model) { _, model in
+            if BackendOption.nemotronFamily.contains(where: { $0.model == model }) { selectedNemotronModel = model }
         }
         .onChange(of: appState.selectedBackend.model) { _, _ in
             syncSelectionsFromActiveBackend()
@@ -325,64 +343,174 @@ struct ModelsView: View {
     private var selectedCategoryContent: some View {
         switch appState.selectedModelsCategory {
         case .dictation:
-            ForEach(BackendOption.compatibleOptions(BackendOption.systemManaged), id: \.model) { option in
-                let featureTourTarget: FeatureTourTarget? = option.backend == BackendOption.appleSpeechAnalyzer.backend
-                    ? .appleSpeechCard
-                    : nil
-                modelCard(
-                    option: option,
-                    logo: logoForBackend(option),
-                    downloadedLabel: "Available"
-                )
-                .id(featureTourTarget?.rawValue ?? option.model)
-                .featureTourTarget(featureTourTarget)
+            modelSearchField
+            if modelSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                dictationModelCatalog
+            } else {
+                modelSearchResults
             }
-
-            familyCard(
-                title: "Parakeet Family",
-                subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
-                defaultBadge: "Recommended: Unified",
-                logo: "nvidia-logo",
-                selection: $selectedParakeetModel,
-                options: BackendOption.compatibleOptions(BackendOption.parakeetFamily)
-            )
-            .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
-            .featureTourTarget(.parakeetFamilyCard)
-
-            familyCard(
-                title: "Whisper",
-                subtitle: "Dependable alternatives when you prefer Whisper's transcription style or need broader multilingual coverage.",
-                defaultBadge: "Default: Small",
-                logo: "openai-logo",
-                selection: $selectedWhisperModel,
-                options: BackendOption.compatibleOptions(BackendOption.whisperFamily)
-            )
-
-            if BackendOption.phonon25.isCompatible() {
-                modelCard(option: .phonon25, logo: logoForBackend(.phonon25))
-            }
-
-            if BackendOption.medASR.isCompatible() {
-                modelCard(option: .medASR, logo: "google-logo")
-            }
-
-            if BackendOption.cohereTranscribe.isCompatible() {
-                modelCard(option: .cohereTranscribe, logo: "cohere-logo")
-            }
-            bodhanCard(selection: $selectedBodhanCoreModel, isCore: true)
-            bodhanCard(selection: $selectedBodhanFlexModel, isCore: false)
-                .id(FeatureTourTarget.bodhanFlexCard.rawValue)
-            experimentalSection
-            comingSoonSection
         case .streaming:
             streamingSection
         case .postProcessing:
             postProcessorSection
         case .quill:
             quillSection
-        case .cotypist:
-            cotypistSection
+        case .autoType:
+            autoTypeSection
         }
+    }
+
+    @ViewBuilder
+    private var dictationModelCatalog: some View {
+        ForEach(BackendOption.compatibleOptions(BackendOption.nemotronFamily).filter(\.supportsDictation), id: \.model) { option in
+            modelCard(option: option, logo: logoForBackend(option))
+        }
+        ForEach(BackendOption.compatibleOptions(BackendOption.standaloneFluidModels), id: \.model) { option in
+            modelCard(option: option, logo: logoForBackend(option))
+        }
+
+        ForEach(BackendOption.compatibleOptions(BackendOption.systemManaged), id: \.model) { option in
+            let featureTourTarget: FeatureTourTarget? = option.backend == BackendOption.appleSpeechAnalyzer.backend
+                ? .appleSpeechCard
+                : nil
+            modelCard(
+                option: option,
+                logo: logoForBackend(option),
+                downloadedLabel: "Available"
+            )
+            .id(featureTourTarget?.rawValue ?? option.model)
+            .featureTourTarget(featureTourTarget)
+        }
+
+        familyCard(
+            title: "Parakeet Family",
+            subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
+            defaultBadge: "Recommended: Unified",
+            logo: "nvidia-logo",
+            selection: $selectedParakeetModel,
+            options: BackendOption.compatibleOptions(BackendOption.parakeetFamily)
+        )
+        .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
+        .featureTourTarget(.parakeetFamilyCard)
+
+        familyCard(
+            title: "Whisper",
+            subtitle: "Dependable alternatives when you prefer Whisper's transcription style or need broader multilingual coverage.",
+            defaultBadge: "Default: Small",
+            logo: "openai-logo",
+            selection: $selectedWhisperModel,
+            options: BackendOption.compatibleOptions(BackendOption.whisperFamily)
+        )
+
+        if BackendOption.phonon25.isCompatible() {
+            modelCard(option: .phonon25, logo: logoForBackend(.phonon25))
+        }
+
+        if BackendOption.medASR.isCompatible() {
+            modelCard(option: .medASR, logo: "google-logo")
+        }
+
+        if BackendOption.cohereTranscribe.isCompatible() {
+            modelCard(option: .cohereTranscribe, logo: "cohere-logo")
+        }
+        bodhanCard(selection: $selectedBodhanCoreModel, isCore: true)
+        bodhanCard(selection: $selectedBodhanFlexModel, isCore: false)
+            .id(FeatureTourTarget.bodhanFlexCard.rawValue)
+        experimentalSection
+        comingSoonSection
+    }
+
+    private var modelSearchField: some View {
+        HStack(spacing: MuesliTheme.spacing8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(MuesliTheme.textSecondary)
+            TextField("Search models or languages", text: $modelSearch)
+                .textFieldStyle(.plain)
+                .font(MuesliTheme.body())
+                .foregroundStyle(MuesliTheme.textPrimary)
+                .accessibilityLabel("Search dictation models by name or input language")
+            if !modelSearch.isEmpty {
+                Button { modelSearch = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .accessibilityLabel("Clear model search")
+            }
+        }
+        .padding(MuesliTheme.spacing12)
+        .background(MuesliTheme.backgroundRaised)
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
+        .overlay(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
+            .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1).allowsHitTesting(false))
+    }
+
+    private var modelSearchResults: some View {
+        LazyVStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            Text(matchingModels.isEmpty ? "No matching models on this Mac." : "\(matchingModels.count) matching models")
+                .font(MuesliTheme.body())
+                .foregroundStyle(MuesliTheme.textSecondary)
+            ForEach(matchingModels) { result in
+                let option = result.option
+                let blocked = !appState.selectedPostProcessorBackend.isCompatible(with: option)
+                modelCard(
+                    option: option,
+                    logo: logoForBackend(option),
+                    downloadedLabel: blocked ? "Used for Cleanup" : (option.backend == "apple-speech" ? "Available" : "Downloaded"),
+                    activationDisabledReason: blocked
+                        ? "Unavailable while Gemma 4 is selected for cleanup. Choose another cleanup backend first." : nil,
+                    matchingLanguages: result.matchingLanguages
+                )
+            }
+            Text("Matches use documented input languages and dialects. Gemma lists published speech-recognition evaluations.")
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
+        }
+    }
+
+    @ViewBuilder
+    private func reduxAttribution(for option: BackendOption) -> some View {
+        if option == .parakeetRedux {
+            Text("[Moondream](https://huggingface.co/moondream/parakeet-redux) · [Core ML by FluidInference](https://huggingface.co/FluidInference/parakeet-redux-coreml) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textTertiary)
+        }
+    }
+
+    @ViewBuilder
+    private func inputLanguageCoverage(for option: BackendOption) -> some View {
+        let languages = modelLanguageIndex.languages(for: option)
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
+            if languages.count <= 5 && !languages.isEmpty {
+                Text("Languages: " + languages.map(\.name).joined(separator: ", "))
+            } else if !languages.isEmpty {
+                DisclosureGroup(option.backend == "gemma4-litert"
+                                ? "Evaluated languages (\(languages.count))"
+                                : "Languages (\(languages.count))") {
+                    Text(languages.map(\.name).joined(separator: ", "))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            } else {
+                Text(option.backend == "apple-speech"
+                     ? "Languages are provided by macOS."
+                     : "Multilingual speech; language list not yet verified.")
+            }
+            if !option.inputDialects.isEmpty {
+                DisclosureGroup("Dialects and accents (\(option.inputDialects.count))") {
+                    Text(option.inputDialects.joined(separator: ", "))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+            if let note = option.inputLanguageCoverageNote {
+                Text(note)
+            }
+        }
+        .font(MuesliTheme.caption())
+        .foregroundStyle(MuesliTheme.textSecondary)
     }
 
     @ViewBuilder
@@ -407,6 +535,16 @@ struct ModelsView: View {
 
     private var streamingSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            let options = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
+            if !options.isEmpty {
+                SettingsSectionHeading(title: "Final meeting transcripts")
+                familyCard(
+                    title: "Nemotron Family",
+                    subtitle: "Choose Transcribe Lite for English speaker labels or Unified for multilingual meetings.",
+                    logo: "nvidia-logo", selection: $selectedNemotronModel, options: options,
+                    forMeetings: true
+                )
+            }
             VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
                 SettingsSectionHeading(title: "Live meetings")
 
@@ -748,32 +886,44 @@ struct ModelsView: View {
             .id(FeatureTourTarget.cleanupModels.rawValue)
             .featureTourTarget(.cleanupModels)
 
-            // Installed models with an update come first, so the action is easy to find.
-            let updatable = PostProcessorOption.all.filter {
-                downloadedPostProcModels.contains($0.id) && appState.modelLibrary.cleanupModelUpdates[$0.id] != nil
-            }
+            let updates = appState.modelLibrary.cleanupModelUpdates
+            let managed = PostProcessorOption.all.filter { $0.cleanupSlot != nil }
+            let gemma = Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }
             VStack(spacing: MuesliTheme.spacing12) {
-                ForEach(updatable) { option in
-                    postProcModelCard(option)
-                }
-
-                ForEach(Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }) { model in
+                let ordered = managed.filter { updates[$0.id] != nil } + managed.filter { updates[$0.id] == nil }
+                ForEach(ordered) { option in postProcModelCard(option) }
+                ForEach(gemma.filter(\.isCleanupOnly)) { model in
                     gemmaCleanupModelCard(model)
                 }
 
-                ForEach(PostProcessorOption.all.filter { !updatable.contains($0) }) { option in
-                    postProcModelCard(option)
+                DisclosureGroup(isExpanded: $showLegacyCleanupModels) {
+                    VStack(spacing: MuesliTheme.spacing12) {
+                        ForEach(PostProcessorOption.all.filter { $0.cleanupSlot == nil }) { option in
+                            postProcModelCard(option)
+                        }
+                        ForEach(gemma.filter { !$0.isCleanupOnly }) { model in
+                            gemmaCleanupModelCard(model)
+                        }
+                    }
+                    .padding(.top, MuesliTheme.spacing12)
+                } label: {
+                    Text("Legacy and other models")
+                        .font(MuesliTheme.headline())
+                        .foregroundStyle(MuesliTheme.textPrimary)
                 }
+                .padding(MuesliTheme.spacing16)
+                .background(MuesliTheme.backgroundRaised)
+                .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
             }
         }
     }
 
-    // MARK: - Cotypist
+    // MARK: - AutoType
 
-    private var cotypistSection: some View {
+    private var autoTypeSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
             VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
-                SettingsSectionHeading(title: "Cotypist")
+                SettingsSectionHeading(title: "AutoType")
                 Text("The model that suggests your next words as you type. All run on this Mac; smaller ones answer faster.")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textSecondary)
@@ -782,28 +932,28 @@ struct ModelsView: View {
             .padding(.top, MuesliTheme.spacing8)
 
             VStack(spacing: MuesliTheme.spacing12) {
-                ForEach(CotypistModel.allCases) { model in
-                    cotypistModelCard(model)
+                ForEach(AutoTypeModel.allCases) { model in
+                    autoTypeModelCard(model)
                 }
             }
         }
-        .alert("Delete \(cotypistModelToDelete?.label ?? "model")?", isPresented: Binding(
-            get: { cotypistModelToDelete != nil },
-            set: { if !$0 { cotypistModelToDelete = nil } }
+        .alert("Delete \(autoTypeModelToDelete?.label ?? "model")?", isPresented: Binding(
+            get: { autoTypeModelToDelete != nil },
+            set: { if !$0 { autoTypeModelToDelete = nil } }
         )) {
             Button("Delete", role: .destructive) {
-                if let model = cotypistModelToDelete { cotypist.delete(model) }
-                cotypistModelToDelete = nil
+                if let model = autoTypeModelToDelete { autoType.delete(model) }
+                autoTypeModelToDelete = nil
             }
-            Button("Cancel", role: .cancel) { cotypistModelToDelete = nil }
+            Button("Cancel", role: .cancel) { autoTypeModelToDelete = nil }
         } message: {
             Text("Its files are removed from this Mac. You can download it again later.")
         }
     }
 
-    private func cotypistModelCard(_ model: CotypistModel) -> some View {
-        let state = cotypist.state(of: model)
-        let isSelected = appState.config.cotypistModel == model
+    private func autoTypeModelCard(_ model: AutoTypeModel) -> some View {
+        let state = autoType.state(of: model)
+        let isSelected = appState.config.autoTypeModel == model
         let isInUse = isSelected && state == .ready
 
         return VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
@@ -835,7 +985,7 @@ struct ModelsView: View {
                 Spacer()
 
                 if isInUse {
-                    Text("Cotypist Active")
+                    Text("AutoType Active")
                         .font(MuesliTheme.font(size: 11, weight: .semibold))
                         .foregroundStyle(MuesliTheme.successText)
                         .padding(.horizontal, 8)
@@ -855,7 +1005,7 @@ struct ModelsView: View {
 
             if case .downloading(let fraction) = state {
                 downloadProgressView(for: "cotypist-" + model.rawValue, fallbackProgress: fraction,
-                                     snapshot: cotypist.downloadSnapshots[model])
+                                     snapshot: autoType.downloadSnapshots[model])
             }
             if case .failed(let message) = state {
                 Text("Download failed: \(message)")
@@ -867,14 +1017,14 @@ struct ModelsView: View {
             HStack(spacing: MuesliTheme.spacing8) {
                 switch state {
                 case .downloading:
-                    cotypistCardButton("Pause", prominent: false) { cotypist.cancelDownload(model) }
+                    autoTypeCardButton("Pause", prominent: false) { autoType.cancelDownload(model) }
                 case .ready:
                     if !isSelected {
-                        cotypistCardButton("Use for Cotypist") { controller.setSettingFromUI("cotypist_model", value: model.rawValue) }
-                        modelDeleteButton("Delete \(model.label)") { cotypistModelToDelete = model }
+                        autoTypeCardButton("Use for AutoType") { controller.setSettingFromUI("cotypist_model", value: model.rawValue) }
+                        modelDeleteButton("Delete \(model.label)") { autoTypeModelToDelete = model }
                     }
                 case .missing, .failed:
-                    cotypistCardButton("Download") { cotypist.download(model) }
+                    autoTypeCardButton("Download") { autoType.download(model) }
                 case .unavailable:
                     Text("Coming soon")
                         .font(MuesliTheme.caption())
@@ -891,7 +1041,7 @@ struct ModelsView: View {
         )
     }
 
-    private func cotypistCardButton(_ title: String, prominent: Bool = true, action: @escaping () -> Void) -> some View {
+    private func autoTypeCardButton(_ title: String, prominent: Bool = true, action: @escaping () -> Void) -> some View {
         modelCardButton(title, prominent: prominent, action: action)
     }
 
@@ -1090,13 +1240,15 @@ struct ModelsView: View {
     private func familyCard(
         title: String,
         subtitle: String,
-        defaultBadge: String,
+        defaultBadge: String? = nil,
         logo: String? = nil,
         selection: Binding<String>,
-        options: [BackendOption]
+        options: [BackendOption],
+        forMeetings: Bool = false
     ) -> some View {
         let selectedOption = options.first(where: { $0.model == selection.wrappedValue }) ?? options[0]
-        let isActive = appState.selectedBackend == selectedOption
+        let liveFinal = forMeetings && appState.config.enableLiveStreamingPartials && appState.config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript
+        let isActive = forMeetings ? (!liveFinal && appState.selectedMeetingTranscriptionBackend == selectedOption) : appState.selectedBackend == selectedOption
         let isDownloaded = downloadedModels.contains(selectedOption.model)
         let isDownloading = downloadingModels.contains(selectedOption.model)
         let progress = downloadProgress[selectedOption.model] ?? 0
@@ -1112,13 +1264,15 @@ struct ModelsView: View {
                             .font(MuesliTheme.headline())
                             .foregroundStyle(MuesliTheme.textPrimary)
 
-                        Text(defaultBadge)
-                            .font(MuesliTheme.metadata())
-                            .foregroundStyle(MuesliTheme.accentText)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(MuesliTheme.accentSubtle)
-                            .clipShape(Capsule())
+                        if let defaultBadge {
+                            Text(defaultBadge)
+                                .font(MuesliTheme.metadata())
+                                .foregroundStyle(MuesliTheme.accentText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(MuesliTheme.accentSubtle)
+                                .clipShape(Capsule())
+                        }
                     }
 
                     Text(subtitle)
@@ -1156,11 +1310,9 @@ struct ModelsView: View {
                 .font(MuesliTheme.caption())
                 .foregroundStyle(incompatibilityReason == nil ? MuesliTheme.textSecondary : MuesliTheme.textTertiary)
 
-            if selectedOption == .parakeetRedux {
-                Text("[Moondream](https://huggingface.co/moondream/parakeet-redux) · [Core ML by FluidInference](https://huggingface.co/FluidInference/parakeet-redux-coreml) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
-                    .font(MuesliTheme.caption())
-                    .foregroundStyle(MuesliTheme.textTertiary)
-            }
+            inputLanguageCoverage(for: selectedOption)
+
+            reduxAttribution(for: selectedOption)
 
             if selectedOption.supportsWhisperLanguageSelection {
                 HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
@@ -1200,7 +1352,12 @@ struct ModelsView: View {
                 isActive: isActive,
                 isDownloaded: isDownloaded,
                 isDownloading: isDownloading,
-                incompatibilityReason: incompatibilityReason
+                actionTitle: forMeetings ? "Use for meetings" : "Set Active",
+                activationDisabledReason: liveFinal ? "The live meeting model produces the final transcript." : nil,
+                incompatibilityReason: incompatibilityReason,
+                onSetActive: forMeetings ? {
+                    controller.setSettingFromUI("meeting_model", value: selectedOption.backend + ":" + selectedOption.model)
+                } : nil
             )
         }
         .padding(MuesliTheme.spacing16)
@@ -1241,7 +1398,7 @@ struct ModelsView: View {
         isDownloading: Bool = true,
         snapshot externalSnapshot: ModelDownloadProgress? = nil
     ) -> some View {
-        // Downloads this view doesn't own (Cotypist's) pass their snapshot in.
+        // Downloads this view doesn't own (AutoType's) pass their snapshot in.
         if let snapshot = externalSnapshot ?? downloadSnapshots[modelID] {
             VStack(alignment: .leading, spacing: 4) {
                 if snapshot.phase != .preparing {
@@ -1371,6 +1528,7 @@ struct ModelsView: View {
     }
 
     private func logoForBackend(_ option: BackendOption) -> String? {
+        if let entry = FluidCatalogModel(rawValue: option.model) { return entry.logo }
         if option == .phonon25 { return "fermion-logo" }
         switch option.backend {
         case "fluidaudio": return "nvidia-logo"
@@ -1496,7 +1654,8 @@ struct ModelsView: View {
         activeLabel: String = "Active",
         downloadedLabel: String = "Downloaded",
         actionTitle: String = "Set Active",
-        activationDisabledReason: String? = nil
+        activationDisabledReason: String? = nil,
+        matchingLanguages: [String] = []
     ) -> some View {
         let isActive = activeOverride ?? (appState.selectedBackend == option)
         let isDownloaded = downloadedModels.contains(option.model)
@@ -1506,6 +1665,14 @@ struct ModelsView: View {
         let incompatibilityReason = option.incompatibilityReason()
 
         return VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            if !matchingLanguages.isEmpty {
+                Label(matchingLanguages.joined(separator: ", "), systemImage: "globe")
+                    .font(MuesliTheme.callout())
+                    .foregroundStyle(MuesliTheme.accentText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Matching languages: " + matchingLanguages.joined(separator: ", "))
+            }
+
             HStack(alignment: .top, spacing: MuesliTheme.spacing12) {
                 brandLogo(logo)
                 VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
@@ -1565,6 +1732,16 @@ struct ModelsView: View {
                 }
             }
 
+            if option.backend != "gemma4-litert" || !Gemma4LiteRTModel.resolved(option.model).isCleanupOnly {
+                inputLanguageCoverage(for: option)
+            }
+            reduxAttribution(for: option)
+
+            if BackendOption.experimental.contains(option) {
+                Text("Experimental")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+            }
             if option == .medASR {
                 Text("[Google](https://huggingface.co/google/medasr) · English · [Model terms](https://developers.google.com/health-ai-developer-foundations/terms)")
                     .font(MuesliTheme.caption())
@@ -1584,6 +1761,18 @@ struct ModelsView: View {
                     .foregroundStyle(MuesliTheme.textTertiary)
             }
 
+            if option == FluidCatalogModel.speechPro.option {
+                Text("[Fluid Speech Pro by FluidVoice](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-mlx), built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
+                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textTertiary)
+            }
+            if option == FluidCatalogModel.barkClean.option {
+                Text("[Conway Research](https://huggingface.co/LoyalAI) · [Core ML by Fluid Inference](https://huggingface.co/FluidInference/bark-3.0-coreml) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+            }
+            if option == FluidCatalogModel.canary.option {
+                MuesliSettingControl(controller: controller, id: "canary_language_pair")
+            }
             parakeetLanguageControls(for: option)
 
             if option.backend == BackendOption.cohereTranscribe.backend {
@@ -2144,6 +2333,18 @@ struct ModelsView: View {
         downloadTasks[option.model] = task
     }
 
+    private func updateModelSearchResults(_ query: String) {
+        let results = modelLanguageIndex.search(query).filter { $0.option.supportsDictation }
+        if results != matchingModels { matchingModels = results }
+    }
+
+    private func refreshModelLanguageIndex() {
+        modelLanguageIndex = ModelLanguageSearchIndex(
+            options: BackendOption.compatibleOptions(), appleLanguages: supportedAppleSpeechLanguages
+        )
+        updateModelSearchResults(modelSearch)
+    }
+
     private func loadAppleSpeechLanguageOptions() {
         guard #available(macOS 26.0, *), AppleSpeechAnalyzerTranscriber.isSupportedOnCurrentSystem else {
             appleSpeechLanguageOptions = [.system]
@@ -2152,6 +2353,8 @@ struct ModelsView: View {
 
         Task {
             var options = await AppleSpeechLanguageOption.supportedOptions()
+            supportedAppleSpeechLanguages = options
+            refreshModelLanguageIndex()
             let selectedIdentifier = appState.config.resolvedAppleSpeechLanguage
             if selectedIdentifier != AppleSpeechLanguageOption.systemIdentifier,
                !options.contains(where: { $0.id == selectedIdentifier }) {
@@ -2164,7 +2367,9 @@ struct ModelsView: View {
 
     private func cancelDownload(_ option: BackendOption) {
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            await ManagedASRModelDownloader.cancelAndWait(modelID: option.model)
+            for id in FluidCatalogModel.downloadIDs(for: option) {
+                await ManagedASRModelDownloader.cancelAndWait(modelID: id)
+            }
         } completion: {
             controller.refreshSettingsModelAvailability(force: true)
         }
@@ -2208,7 +2413,7 @@ struct ModelsView: View {
         }
         if appState.selectedBackend == option {
             let fallback = BackendOption.compatibleOptions().first {
-                $0 != option && downloadedModels.contains($0.model)
+                $0.supportsDictation && $0 != option && downloadedModels.contains($0.model)
             } ?? (option == .parakeetUnified ? .parakeetMultilingual : .parakeetUnified)
             controller.selectBackend(fallback)
         }
@@ -2223,16 +2428,17 @@ struct ModelsView: View {
         Task {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
-            let deletionToken = await ManagedASRModelDownloader.beginDeletion(
-                modelID: option.model
-            )
+            var tokens: [ManagedASRModelDeletionToken] = []
+            for id in FluidCatalogModel.downloadIDs(for: option) {
+                tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
+            }
             do {
                 _ = await task?.value
                 let shouldDelete = await MainActor.run {
                     downloadGenerations[option.model] == deletionGeneration
                 }
                 guard shouldDelete else {
-                    await ManagedASRModelDownloader.endDeletion(deletionToken)
+                    for token in tokens { await ManagedASRModelDownloader.endDeletion(token) }
                     return
                 }
                 try await deleteModelFiles(option)
@@ -2249,13 +2455,18 @@ struct ModelsView: View {
                 fputs("[muesli-native] model delete failed for \(option.backend)/\(option.model): \(error)\n", stderr)
                 failure = "Couldn’t delete \(option.label): \(error.localizedDescription)"
             }
-            await ManagedASRModelDownloader.endDeletion(deletionToken)
+            for token in tokens { await ManagedASRModelDownloader.endDeletion(token) }
         }
     }
 
     /// Transcribers unload on their coordinator first; the file removal itself then runs
     /// off the main actor so deleting multi-GB weights cannot stall rendering.
     private func deleteModelFiles(_ option: BackendOption) async throws {
+        if let entry = FluidCatalogModel(rawValue: option.model) {
+            await controller.transcriptionCoordinator.releaseFluidCatalogModel()
+            try await Task.detached { for plan in entry.ownedPlans { try plan.delete() } }.value
+            return
+        }
         switch option.backend {
         case "medasr":
             await controller.transcriptionCoordinator.unloadMedASRTranscriber()
@@ -2351,6 +2562,7 @@ struct ModelsView: View {
     }
 
     private func isModelDownloaded(_ option: BackendOption, fm: FileManager) -> Bool {
+        if let entry = FluidCatalogModel(rawValue: option.model) { return entry.plans.allSatisfy { $0.isAvailableLocally() } }
         switch option.backend {
         case "whisper":
             return WhisperKitTranscriber.isModelDownloaded(option.model)
