@@ -111,10 +111,11 @@ case "${shard}" in
       DictationBackendPreparationTests
       BufferedTranscriptionBackendIntegrationTests
       ContributionMilestoneTests
-      CotypistShaperTests
-      CotypistHistoryTests
-      CotypistSetupGuideLayoutTests
-      CotypistModelComparisonTests
+      AutoTypeShaperTests
+      AutoTypeHistoryTests
+      AutoTypeSetupGuideLayoutTests
+      AutoTypeModelComparisonTests
+      AutoTypeInputMethodInstallTests
     )
     ;;
   dictation-transcription)

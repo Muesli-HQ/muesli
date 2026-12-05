@@ -10,6 +10,17 @@ import Testing
 @Suite("Computer use settings")
 @MainActor
 struct ComputerUseSettingsTests {
+    @Test("Meeting transcript vocabulary can be enabled and disabled from Settings")
+    func meetingTranscriptVocabularyToggle() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig { $0.customWords = [CustomWord(word: "Rolf", aliases: ["Wolf"])] }
+            for (value, expected) in [("on", "Rolf"), ("off", "Wolf")] {
+                try await controller.applySetting("use_vocabulary_in_meeting_notes", value: value)
+                #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf", words: store.load().meetingTranscriptVocabulary) == expected)
+            }
+        }
+    }
+
     @Test("Website exclusions persist before invalidating capture and survive failed edits")
     func timeTurnerWebsiteExclusions() async throws {
         try await withShortcutSettings { controller, store in
@@ -590,8 +601,8 @@ struct ComputerUseSettingsTests {
     @Test("running-app reads reuse the snapshot and unchanged refreshes do not invalidate views")
     func runningAppCache() {
         var scans = 0
-        var apps = [CotypistQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
-        let cache = CotypistRunningAppsCache(observeWorkspace: false) {
+        var apps = [AutoTypeQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
+        let cache = AutoTypeRunningAppsCache(observeWorkspace: false) {
             scans += 1
             return apps
         }
@@ -649,6 +660,32 @@ struct ComputerUseSettingsTests {
                 .snapshot(config: controller.config).choices.first { $0.id == "summary-test" }?.label == "Renamed")
             for _ in 0..<20 { _ = catalog.definitions(for: controller) }
             #expect(catalog.rebuildCount == 5)
+        }
+    }
+
+    @Test func terraReasoningChoicesFollowConnectionAndPreservePreference() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig {
+                $0.meetingSummaryBackend = "openai"
+                $0.openAIModel = "gpt-6.1-terra"
+                $0.chatGPTModel = "gpt-6.1-terra"
+                $0.postProcessorBackend = "openai"
+                $0.postProcessorOpenAIModel = "gpt-6.1-terra"
+                $0.computerUsePlannerModel = "gpt-6.1-terra"
+            }
+            let settings = controller.settingsDefinitions()
+            for id in ["summary_thinking", "cleanup_thinking"] {
+                let setting = try #require(settings.first { $0.id == id })
+                #expect(setting.choices.contains { $0.id == "none" })
+                try await controller.applySetting(id, value: "none")
+            }
+            let planner = try #require(settings.first { $0.id == "cua_thinking" })
+            #expect(!planner.choices.contains { $0.id == "none" })
+            controller.updateConfig { $0.meetingSummaryBackend = "chatgpt" }
+            let account = try #require(controller.settingsDefinitions().first { $0.id == "summary_thinking" })
+            #expect(!account.choices.contains { $0.id == "none" })
+            #expect(store.load().meetingSummaryReasoningEffort == .off)
+            #expect(store.load().transcriptCleanupReasoningEffort == .off)
         }
     }
 
@@ -1203,6 +1240,15 @@ struct ComputerUseSettingsTests {
         #expect(configStore.load().resolvedWhisperLanguage == .tamil)
         try await controller.applySetting("nemotron_language", value: "nl")
         #expect(configStore.load().resolvedNemotron35Language == .dutch)
+        for id in ["whisper_language", "nemotron_language", "cohere_language", "qwen_language"] {
+            #expect(settings.first { $0.id == id }?.choices.contains { $0.id == "zh-TW" } == true)
+            try await controller.applySetting(id, value: "zh-TW")
+        }
+        let traditional = configStore.load()
+        #expect(traditional.resolvedWhisperLanguage == .chineseTraditional)
+        #expect(traditional.resolvedNemotron35Language == .chineseTraditional)
+        #expect(traditional.resolvedCohereLanguage == .chineseTraditional)
+        #expect(traditional.resolvedQwen3AsrLanguage == .chineseTraditional)
 
         #expect(settings.first { $0.id == "summary_anthropic_model" }?.choices.map(\.id) == SummaryModelPreset.anthropicModels.map(\.id))
         #expect(settings.first { $0.id == "summary_claude_code_model" }?.choices.map(\.id) == [""] + SummaryModelPreset.claudeCodeModels.map(\.id))

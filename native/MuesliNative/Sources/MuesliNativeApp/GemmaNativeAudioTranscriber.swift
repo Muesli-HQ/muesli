@@ -256,7 +256,7 @@ actor GemmaNativeAudioTranscriber {
         }
         let specs = try tools.map { try $0.mapValues(sendable) }
         let parameters = GenerateParameters(maxTokens: request.base.maxOutputTokens, temperature: 0, topK: 1,
-            prefill: .init(stepSize: 2048, chunking: .remainder),
+            prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder),
             toolCallPolicy: .init(recovery: .disabled, validation: .strict))
         var modelConfiguration = context.configuration
         modelConfiguration.toolCallFormat = .gemma4
@@ -286,6 +286,7 @@ actor GemmaNativeAudioTranscriber {
             modelConfiguration: modelConfiguration, tokenizer: context.tokenizer, iterator: iterator,
             tools: specs, toolCallPolicy: parameters.toolCallPolicy)
         var text = ""; var calls: [ToolCall] = []; var completion: GenerateCompletionInfo?
+        var preview = MeetingChatAnswerStream()
         var rejected = false; var timedOut = false
         let deadline = Date().addingTimeInterval(180)
         await withTaskCancellationHandler {
@@ -294,11 +295,15 @@ actor GemmaNativeAudioTranscriber {
                 if Date() >= deadline { timedOut = true; producer.cancel() }
                 switch event {
                 case .chunk(let chunk):
-                    if text.utf8.count + chunk.utf8.count <= 64_000 { text += chunk }
+                    if text.utf8.count + chunk.utf8.count <= 64_000 {
+                        text += chunk
+                        await preview.append(chunk, to: request.base.onAnswerPreview)
+                    }
                     else { rejected = true; producer.cancel() }
                 case .toolCall(let call):
                     if calls.count < MeetingChatNativeHarness.maximumToolCalls { calls.append(call) }
                     else { rejected = true; producer.cancel() }
+                case .reasoning, .steering: break
                 case .rejectedToolCall: rejected = true; producer.cancel()
                 case .info(let info): completion = info
                 }
@@ -308,7 +313,9 @@ actor GemmaNativeAudioTranscriber {
         try Task.checkCancellation()
         if timedOut { throw GemmaMeetingChatError.timedOut }
         guard !rejected, processor?.failure == nil, processor?.terminated ?? true, completion?.stopReason == .stop else { throw GemmaNativeAudioError.invalidResponse }
-        return try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        let result = try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        if result.calls.isEmpty { await preview.flush(to: request.base.onAnswerPreview) }
+        return result
     }
 
     func transcribe(wavURL: URL, model: Gemma4LiteRTModel, mtpBlockOverride: Int? = nil, systemPrompt: String? = nil, userPrompt: String? = nil, maxOutputTokens: Int = Int(Gemma4LiteRTTranscriber.maxOutputTokens), toolsJSON: String? = nil) async throws -> Result {
@@ -401,7 +408,7 @@ actor GemmaNativeAudioTranscriber {
     }
     private func generateRaw(input: LMInput, cache: [KVCache]? = nil, model: Gemma4LiteRTModel, context: ModelContext,
                              block: Int, maxTokens: Int, speechOnly: Bool = false) async throws -> (String, GenerateCompletionInfo, Int) {
-        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: 2048, chunking: .remainder))
+        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder))
         let stream: AsyncStream<TokenGeneration>
         let generationTask: Task<Void, Never>?
         let block = try await effectiveBlock(model: model, requested: block)
@@ -458,7 +465,7 @@ actor GemmaNativeAudioTranscriber {
         var pos = 0
         while pos < ids.count - 1 {
             try Task.checkCancellation()
-            let end = min(pos + 2048, ids.count - 1)
+            let end = min(pos + MLXAttentionPrefill.splitHeadTokenLimit, ids.count - 1)
             _ = context.model(MLXArray(Array(ids[pos..<end])).reshaped(1, -1), cache: cache)
             eval(cache); pos = end
         }
@@ -650,6 +657,10 @@ final class GemmaGrammarDrafter: Module, MTPDrafterModel {
     let processor: GemmaToolGrammarProcessor
     private(set) var skippedBlocks = 0
     var maximumBlockSize: Int? { base.maximumBlockSize }
+    func validateCompatibility(with target: any LanguageModel) throws {
+        try base.validateCompatibility(with: target)
+    }
+
     init(base: any MTPDrafterModel, processor: GemmaToolGrammarProcessor) {
         self.base = base; self.processor = processor
     }

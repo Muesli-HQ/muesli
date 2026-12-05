@@ -8,8 +8,9 @@ struct LLMGenerationLimitTests {
     @Test func limitsDecodingIndependentlyOfPromptAndResetsPerRequest() async throws {
         guard ProcessInfo.processInfo.environment["MUESLI_V12_GOLDEN_ROOT"] != nil else { return }
         let option = PostProcessorOption.lfmV12
-        try ManagedCleanupModel.lfm.validate(modelURL: option.modelURL)
-        let bot = try #require(LLM(from: option.modelURL, stopSequence: "<|im_end|>", seed: 7,
+        let legacyURL = option.cacheDirectory.appendingPathComponent(ManagedCleanupModel.lfm.modelFilename)
+        try ManagedCleanupModel.lfm.validate(modelURL: legacyURL)
+        let bot = try #require(LLM(from: legacyURL, stopSequence: "<|im_end|>", seed: 7,
                                   topK: 1, topP: 1, temp: 0, repeatPenalty: 1,
                                   historyLimit: 0, maxTokenCount: 4096))
         let prompt = MuesliCleanupV2Prompt.ggufRequest(
@@ -45,14 +46,14 @@ struct LLMGenerationLimitTests {
         #expect(defaultAgain == baseline)
 
         // A non-EOS stop string must be honored on the very first request.
-        let stoppingBot = try #require(LLM(from: option.modelURL, stopSequence: " report", seed: 7,
+        let stoppingBot = try #require(LLM(from: legacyURL, stopSequence: " report", seed: 7,
             topK: 1, topP: 1, temp: 0, repeatPenalty: 1, historyLimit: 0, maxTokenCount: 4096))
         let stopped = await stoppingBot.getCompletionResult(from: prompt, maxNewTokens: 1024)
         #expect(stopped.stopReason == .endOfSequence)
         #expect(baseline.hasPrefix(stopped.text))
         #expect(stopped.text.count < baseline.count)
 
-        let smallContext = try #require(LLM(from: option.modelURL, stopSequence: "<|im_end|>", seed: 7,
+        let smallContext = try #require(LLM(from: legacyURL, stopSequence: "<|im_end|>", seed: 7,
             topK: 1, topP: 1, temp: 0, repeatPenalty: 1, historyLimit: 0,
             maxTokenCount: Int32(promptTokens.count + 2)))
         let limited = await smallContext.getCompletionResult(from: prompt)

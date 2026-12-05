@@ -34,7 +34,7 @@ contract, not a newer unmerged analytics design.
 | Computer Use | `computer_use.command_parsed`, `computer_use.command_finished` | Attempts failing before parse; settings vs desktop routing; actual provider/model |
 | Setup | `onboarding.completed`, use-case reclassification, walkthrough events, shortcut enablement | Incomplete onboarding, blocked permissions, model download abandonment |
 | iPhone/iCloud | Discovery, bridge enablement, reset/reconnect, QR/prompt events | Reliable paired-device activation or completed cross-device use from QR exposure alone |
-| Newer features | No dedicated TD calls in Chat, Cotypist, Time Turner or global-search implementations | Adoption, successful use, repeat use, and abandonment |
+| Newer features | No dedicated TD calls in Chat, AutoType, Time Turner or global-search implementations | Adoption, successful use, repeat use, and abandonment |
 | Contributions | Prompt seen/dismissed/action; sidebar share | Actual donation or published social post; clicks are only intent |
 
 Two semantic issues deserve correction before interpreting existing charts:
@@ -63,7 +63,7 @@ Use local request tokens for deduplication; never send those tokens.
 | Events | Trigger and finite dimensions |
 | --- | --- |
 | `onboarding.started`, `.step_finished`, `.finished` | Onboarding presentation, forward step transition, and close/completion; stage/outcome. Existing `onboarding.completed` retains use-case/permission profile; do not count both as completions. |
-| `model_setup.started`, `.finished` | User-required ASR setup from onboarding/model library; cleanup and Cotypist downloads. Catalog provider/model, setup/download stage, outcome. Automatic maintenance preloads excluded. |
+| `model_setup.started`, `.finished` | User-required ASR setup from onboarding/model library; cleanup and AutoType downloads. Catalog provider/model, setup/download stage, outcome. Automatic maintenance preloads excluded. |
 | `dictation.started`, `.finished` | Accepted hold/toggle operation through terminal capture/transcription/delivery. Cleanup enabled, actual ASR provider/model on completion, delivery and history-save result. Paste dispatch is not proof another application accepted the text. |
 | `meeting.started`, `.finished` | Recording start through keep/discard/start failure; capture/save outcome. |
 | `meeting_transcription.started`, `.finished` | One live-finalization or recorded postprocessing operation, not individual chunks. Provider/model, source, outcome. Mixed streaming/tail backends report `mixed`; failed chunks make finalization partial. |
@@ -153,7 +153,7 @@ meeting: episode recovery and repeated failures have different denominators.
    value by intended use case. Distinguish download/permission failures from
    explicit cancellations. Show both observed users and attempts.
 2. **Value activity:** distinct observed users with successful dictation delivery,
-   kept meeting, answered Chat request, applied Quill result, or accepted Cotypist
+   kept meeting, answered Chat request, applied Quill result, or accepted AutoType
    suggestion. Show DAU/WAU separately from app-open DAU/WAU. Use TD's supported
    distinct-user/week semantics; do not sum seven DAUs or add custom stable IDs.
 3. **Feature adoption:** observed users using each feature / relevant eligible
@@ -406,7 +406,7 @@ A start is an attempt and can precede cancellation, permission failure or fallba
 | Global Search and People | Existing `search.session_finished`; `people_viewed=yes` means the People chip was selected at least once before dismissal. No participant, search term or selected-person details. |
 | Meetings → People | `meeting_people.opened` when the user switches the Meetings view to People. No person selection, contact details, directory size or participant actions. |
 | Time Turner and recap | Existing activation outcome and recap request/result events cover setup and recap generation. They do not measure browsing individual captures or to-do use. |
-| Cotypist | Existing session summary distinguishes seeing suggestions and accepting them. |
+| AutoType | Existing session summary distinguishes seeing suggestions and accepting them. |
 | Speech and cleanup models | Existing transcription and cleanup outcomes include allowlisted model IDs. A cleanup slot may span multiple downloaded revisions. |
 | Reliability and polish | Existing setup/permission and recording outcomes cover their respective workflows. Cosmetic changes and Keychain activity have no adoption metric. |
 

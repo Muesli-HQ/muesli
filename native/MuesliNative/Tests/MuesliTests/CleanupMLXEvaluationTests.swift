@@ -26,7 +26,7 @@ struct CleanupMLXEvaluationTests {
             #expect(model.prompt("First check latency. Second check formatting.", context: "App: Codex") ==
                 MuesliCleanupV2Prompt.ggufRequest("First check latency. Second check formatting.", appContext: "App: Codex", format: option.inputFormat))
         }
-        #expect(PostProcessorOption.lfmV12.modelURL.pathExtension == "gguf")
+        #expect(PostProcessorOption.lfmV12.filename == "model.safetensors")
         #expect(PostProcessorOption.finetunedV4.label == "muesli Cleanup Lite")
     }
 
@@ -78,10 +78,207 @@ struct CleanupMLXEvaluationTests {
         }
     }
 
+    /// Opt-in comparison using the released weights and the training team's native reference outputs.
+    @Test func liteRolloutParity() async throws {
+        guard #available(macOS 15, *) else { return }
+        try await rolloutParity(release: .qwen08V15, option: .finetunedV4, model: .qwen08,
+                                references: "qwen08v15_q8_v15.raw.jsonl", outputKey: "MUESLI_CLEANUP_ROLLOUT_OUTPUT")
+    }
+
+    @Test func lfmRolloutParity() async throws {
+        guard #available(macOS 15, *) else { return }
+        try await rolloutParity(release: .lfm3, option: .lfmV12, model: .lfm3,
+                                references: "lfm3v15_q8_v15.raw.jsonl", outputKey: "MUESLI_LFM_ROLLOUT_OUTPUT")
+    }
+
+    @Test func proQwenRolloutParity() async throws {
+        guard #available(macOS 15, *) else { return }
+        try await rolloutParity(release: .qwen2BV15, option: .qwenV12, model: .qwen,
+                                references: "qwen2bv15_q8_v15.raw.jsonl", outputKey: "MUESLI_PRO_QWEN_ROLLOUT_OUTPUT")
+    }
+
+    @available(macOS 15, *)
+    private func rolloutParity(release: CleanupModelRelease, option: PostProcessorOption, model runtimeModel: CleanupMLXEvaluation.Model,
+                               references referenceFile: String, outputKey: String) async throws {
+        guard let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
+        let directory = URL(fileURLWithPath: root).appendingPathComponent("models")
+        let sets = directory.appendingPathComponent("gemma4/eval/results/native/sets")
+        struct Reference: Decodable { let kind: String; let text: String }
+        func read<T: Decodable>(_ file: String, as type: T.Type) throws -> [T] {
+            try String(contentsOf: sets.appendingPathComponent(file), encoding: .utf8)
+                .split(separator: "\n").map { try JSONDecoder().decode(type, from: Data($0.utf8)) }
+        }
+        let rows = try read("v15.rows.jsonl", as: Row.self)
+        let references = try read(referenceFile, as: Reference.self).filter { $0.kind != "warmup" }
+        try #require(rows.count == 258 && rows.count == references.count)
+        let repoName = String(try #require(release.repo.split(separator: "/").last))
+        let source = directory.appendingPathComponent("hf_stage_v15").appendingPathComponent(repoName)
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let model = try installFixture(release, from: source, at: fixture.appendingPathComponent("model"))
+        let format = option.inputFormat
+        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
+        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
+        let prompts = try read(runtimeModel == .lfm3 ? "lfm3_v15.prompts.jsonl" : "qwen_v15.prompts.jsonl", as: String.self).dropFirst()
+        try #require(prompts.count == rows.count)
+        var outputs: [String] = []
+        for ((row, reference), expectedPrompt) in zip(zip(rows, references), prompts) {
+            let prompt = runtimeModel.prompt(row.input_text, context: row.context?.formatted)
+            let promptMatches = prompt.utf8.elementsEqual(expectedPrompt.utf8)
+            #expect(promptMatches, "Prompt mismatch for \(row.id)")
+            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
+            outputs.append(result.rawOutput)
+            let matches = result.rawOutput == reference.text
+            #expect(matches, "Reference mismatch for \(row.id)")
+        }
+        await processor.shutdown()
+        if let path = ProcessInfo.processInfo.environment[outputKey] {
+            try JSONEncoder().encode(outputs).write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    /// Install an external snapshot into an isolated fixture with the release marker the app writes.
+    private func installFixture(_ release: CleanupModelRelease, from source: URL, at directory: URL) throws -> URL {
+        let fm = FileManager.default
+        let staging = CleanupModelInstallation.stagingDirectory(for: release, liveDirectory: directory)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        for file in release.files {
+            try fm.copyItem(at: source.appendingPathComponent(file.path), to: staging.appendingPathComponent(file.path))
+        }
+        try CleanupModelInstallation.commit(release, staging: staging, liveDirectory: directory)
+        return directory.appendingPathComponent(release.artifact.modelFilename)
+    }
+
+    @Test func cleanupPrefillChunkSizes() {
+        for model in [CleanupMLXEvaluation.Model.qwen, .qwen08, .gemma] {
+            #expect(model.prefillStepSize(512) == 512)
+            #expect(model.prefillStepSize(1024) == 1023)
+            #expect(model.prefillStepSize(2048) == 1023)
+        }
+        #expect(CleanupMLXEvaluation.Model.lfm3.prefillStepSize(2048) == 2048)
+    }
+
+    private func rolloutRows(root: String, set: String, range: Range<Int>) throws -> [Row] {
+        let file = URL(fileURLWithPath: root).appendingPathComponent("models/gemma4/eval/results/native/sets/" + set + ".rows.jsonl")
+        let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+        try #require(lines.count >= range.upperBound)
+        return try lines[range].map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
+    }
+
+    @Test func liteCleanupLongPromptRegression() async throws {
+        guard #available(macOS 15, *),
+              let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
+        let source = URL(fileURLWithPath: root).appendingPathComponent("models/hf_stage_v15/qwen35-0.8b-muesli-cleanup-v15-mlx-8bit")
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let model = try installFixture(.qwen08V15, from: source, at: fixture.appendingPathComponent("lite"))
+        let format = PostProcessorOption.finetunedV4.inputFormat
+        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
+        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
+        for (set, index) in [("cov", 169), ("ember", 246), ("ember", 273)] {
+            let row = try #require(rolloutRows(root: root, set: set, range: index..<(index + 1)).first)
+            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
+            #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
+        }
+        await processor.shutdown()
+    }
+
+    @Test func gemmaCleanupLongPromptRegression() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard #available(macOS 15, *), let root = env["MUESLI_CLEANUP_ROLLOUT_ROOT"],
+              env["MUESLI_GEMMA_MLX_MODEL_DIR"] != nil else { return }
+        let model = Gemma4LiteRTModel.muesliCleanupV2
+        let engine = GemmaNativeAudioTranscriber.shared(for: model)
+        do {
+            let trigger = try #require(rolloutRows(root: root, set: "cov", range: 169..<170).first)
+            // The tokenizers differ. Also exercise a prompt longer than a full 2,048-token prefill.
+            for text in [trigger.input_text, Array(repeating: trigger.input_text, count: 5).joined(separator: "\n")] {
+                let result = try await engine.cleanTranscript(text, systemPrompt: "", appContext: trigger.context?.formatted, model: model, maxOutputTokens: 8)
+                #expect(!result.rawOutput.isEmpty)
+            }
+            for (set, range) in [("cov", 160..<200), ("ember", 0..<284)] {
+                for row in try rolloutRows(root: root, set: set, range: range) {
+                    print("Gemma cleanup \(set) \(row.id)")
+                    let result = try await engine.cleanTranscript(row.input_text, systemPrompt: "", appContext: row.context?.formatted, model: model)
+                    #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
+                }
+            }
+        } catch {
+            await engine.shutdown()
+            throw error
+        }
+        await engine.shutdown()
+    }
+
+    /// Re-run the full prompt ranges implicated in the 2B Metal attention compiler crash.
+    @Test func proQwenRolloutCoveragePrompts() async throws {
+        try await proQwenLongPrompts(set: "cov", range: 160..<200)
+    }
+
+    @Test func proQwenRolloutEmberPrompts() async throws {
+        try await proQwenLongPrompts(set: "ember", range: 0..<284)
+    }
+
+    private func proQwenLongPrompts(set: String, range: Range<Int>) async throws {
+        guard #available(macOS 15, *),
+              let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
+        let models = URL(fileURLWithPath: root).appendingPathComponent("models")
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let model = try installFixture(.qwen2BV15, from: models.appendingPathComponent("hf_stage_v15/qwen35-2b-muesli-cleanup-v15-mlx-8bit"),
+                                       at: fixture.appendingPathComponent("pro"))
+        let format = PostProcessorOption.qwenV12.inputFormat
+        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
+        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
+        for row in try rolloutRows(root: root, set: set, range: range) {
+            print("Pro Qwen \(set) \(row.id)")
+            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
+            #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
+        }
+        await processor.shutdown()
+    }
+
+    /// The dependency upgrade also runs the existing Pro Qwen weights on a newer Metal backend.
+    @Test func existingProQwenLongPromptRegression() async throws {
+        guard #available(macOS 15, *),
+              let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
+        let models = URL(fileURLWithPath: root).appendingPathComponent("models")
+        let sets = models.appendingPathComponent("gemma4/eval/results/native/sets")
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let model = try installFixture(.qwen2BV14, from: models.appendingPathComponent("shipped_v14/qwen2b"),
+                                       at: fixture.appendingPathComponent("pro"))
+        let format = PostProcessorOption.qwenV12.inputFormat
+        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
+        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
+        struct Reference: Decodable { let kind: String; let text: String }
+        let heldOut = try String(contentsOf: sets.appendingPathComponent("v15.rows.jsonl"), encoding: .utf8)
+            .split(separator: "\n").prefix(10).map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
+        let references = try String(contentsOf: sets.appendingPathComponent("ship_qwen2bv14_v15.raw.jsonl"), encoding: .utf8)
+            .split(separator: "\n").prefix(11).map { try JSONDecoder().decode(Reference.self, from: Data($0.utf8)) }
+            .filter { $0.kind != "warmup" }
+        try #require(heldOut.count == 10 && references.count == heldOut.count)
+        for (row, reference) in zip(heldOut, references) {
+            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
+            let matches = result.rawOutput == reference.text
+            #expect(matches, "Existing Pro Qwen reference mismatch for \(row.id)")
+        }
+        for set in ["cov", "ember"] {
+            let lines = try String(contentsOf: sets.appendingPathComponent(set + ".rows.jsonl"), encoding: .utf8).split(separator: "\n")
+            let rows = try lines.map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
+            let candidates = set == "cov" ? Array(rows.dropFirst(160).prefix(40)) : rows
+            let longest = try #require(candidates.max { $0.input_text.utf8.count < $1.input_text.utf8.count })
+            let result = try await processor.processResult(longest.input_text, appContext: longest.context?.formatted, configuration: config)
+            #expect(!result.rawOutput.isEmpty)
+        }
+        await processor.shutdown()
+    }
+
     @Test func exactPromptFraming() {
         let text = "Put this in bullets. First check latency. Second check formatting."
         let context = "App: Codex\nOCR screen text: Muesli"
         #expect(CleanupMLXEvaluation.Model.lfm.prompt(text, context: context) == MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: .muesliTrainedV12LFM))
+        #expect(CleanupMLXEvaluation.Model.lfm3.prompt(text, context: context) == "<|startoftext|><|im_start|>user\n" + MuesliCleanupV2Prompt.request(text, appContext: context) + "<|im_end|>\n<|im_start|>assistant\n<think></think>")
         #expect(CleanupMLXEvaluation.Model.gemma.prompt(text, context: context) == "<bos><|turn>user\n" + MuesliCleanupV2Prompt.request(text, appContext: context) + "<turn|>\n<|turn>model\n")
     }
 
@@ -108,7 +305,7 @@ struct CleanupMLXEvaluationTests {
         let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/muesli/models/mlx-evaluation/" + descriptor.revision)
         try descriptor.validate(modelURL: directory.appendingPathComponent(descriptor.modelFilename))
         let tokenizer = try await CleanupHFTokenizerLoader().load(from: directory)
-        let loaded = MuesliLLM.LLM(from: PostProcessorOption.lfmV12.modelURL.path, seed: 7, topK: 1, temp: 0, repeatPenalty: 1, historyLimit: 0)
+        let loaded = MuesliLLM.LLM(from: PostProcessorOption.lfmV12.cacheDirectory.appendingPathComponent(ManagedCleanupModel.lfm.modelFilename).path, seed: 7, topK: 1, temp: 0, repeatPenalty: 1, historyLimit: 0)
         let gguf = try #require(loaded)
         let data = try String(contentsOfFile: root + "/common/data/context_authored_v1/heldout.jsonl")
         let rows = try data.split(separator: "\n").map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }

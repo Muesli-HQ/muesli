@@ -8,6 +8,7 @@ struct MeetingTextGenerationRequest {
     var maxOutputTokens: Int = 1_500
     var sessionID: UUID = UUID()
     var onReasoningSummary: (@Sendable (String) async -> Void)? = nil
+    var onAnswerPreview: MeetingChatAnswerStream.Receiver? = nil
     var outputTokenLimit: Int? = nil
     var images: [ChatImageInput] = []
     // Summary images may use vision-capable local/custom endpoints. Chat's
@@ -129,6 +130,10 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         headerOnly.images = []
         var urlRequest = try Self.makeRequest(headerOnly, credential: credential)
         if provider == .openRouter { urlRequest.url = URL(string: "https://openrouter.ai/api/v1/responses")! }
+        if request.base.onAnswerPreview != nil {
+            urlRequest.httpBody = try ChatFileReader.requestData(MeetingNativeToolTransport.requestBody(request, stream: true))
+            return try await ChatGPTResponsesClient.streamNative(request, urlRequest: urlRequest)
+        }
         urlRequest.httpBody = try ChatFileReader.requestData(MeetingNativeToolTransport.requestBody(request, stream: false))
         let (data, response) = try await load(urlRequest)
         try Task.checkCancellation()
@@ -210,8 +215,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         let configured = config[keyPath: provider.modelKeyPath].trimmingCharacters(in: .whitespacesAndNewlines)
         if !configured.isEmpty { return configured }
         switch provider {
-        case .chatGPT: return SummaryModelPreset.chatGPTModels.first?.id ?? "gpt-5.4-mini"
-        case .openAI: return SummaryModelPreset.openAIModels.first?.id ?? "gpt-5.4-mini"
+        case .chatGPT, .openAI: return OpenAIAPISettings.defaultTextModel
         case .anthropic: return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
         case .claudeCode: return "CLI default"
         case .openRouter: return "openrouter/free"
@@ -245,7 +249,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         case .openAI:
             guard !credential.isEmpty else { throw MeetingTextGenerationError.missingConnection }
             url = URL(string: "https://api.openai.com/v1/responses")!
-            let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: config.meetingSummaryReasoningEffort)
+            let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: config.meetingSummaryReasoningEffort)
             // Responses counts reasoning and visible text against the same limit.
             // Reserve space for reasoning plus the complete structured answer.
             // https://developers.openai.com/api/docs/guides/reasoning

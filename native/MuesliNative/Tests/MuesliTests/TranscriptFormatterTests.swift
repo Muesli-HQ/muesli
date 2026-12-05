@@ -6,6 +6,160 @@ import MuesliCore
 
 @Suite("TranscriptFormatter")
 struct TranscriptFormatterTests {
+    @Test("finalized transcripts correct exact vocabulary only in speech")
+    func vocabularyInFinalTranscript() {
+        let words = [
+            CustomWord(word: "Rolf", aliases: ["Wolf"]),
+            CustomWord(word: "Jerry", replacement: "Jeri"),
+            CustomWord(word: "muesli", aliases: ["Musli"]),
+            CustomWord(word: "Internationalism"),
+            CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut),
+        ]
+        let transcript = "[10:34:56] Wolf: Wolf’s email is my email.\r\n\nJerry met ROLF in New Delhi.\nMusli, international trade, and Wolfpack."
+        let expected = "[10:34:56] Wolf: Rolf’s email is my email.\r\n\nJeri met Rolf in New Delhi.\nmuesli, international trade, and Wolfpack."
+        var config = AppConfig()
+        config.customWords = words
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == transcript)
+        config.useVocabularyInMeetingTranscripts = true
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == expected)
+        config.customWords = []
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == transcript)
+        config.customWords = [words[4]]
+        #expect(TranscriptFormatter.applyingVocabulary(to: "my email", words: config.meetingTranscriptVocabulary) == "my email")
+    }
+
+    @Test("a comma separates exact aliases while URLs, emails and embedded words stay intact")
+    func commaSeparatedVocabulary() {
+        let words = [CustomWord(word: "Rolf", aliases: ["Wolf"]),
+                     CustomWord(word: "Jerry", aliases: ["Jeri"])]
+        let text = #"Wolf,Jeri Wolf’s,"Jeri" Wolfpack,JeriCode https://example.org/Wolf,Jeri "Wolf,Jeri"@example.org Wolf.test"#
+        let expected = #"Rolf,Jerry Rolf’s,"Jerry" Wolfpack,JeriCode https://example.org/Wolf,Jeri "Wolf,Jeri"@example.org Wolf.test"#
+        #expect(TranscriptFormatter.applyingVocabulary(to: text, words: words) == expected)
+    }
+
+    @Test("meeting vocabulary preserves Unicode delimiters and punctuation inside saved terms")
+    func unicodeVocabularyBoundaries() {
+        let words = [CustomWord(word: "muesli", aliases: ["Musli"]),
+                     CustomWord(word: "Example.org", aliases: ["eksample.org"]),
+                     CustomWord(word: "New York City", aliases: ["nyc"])]
+        let transcript = "「Musli」。 Musli… Musli’s！ （eksample.org） Musli.org Musli—work New nyc。"
+        let expected = "「muesli」。 muesli… muesli’s！ （Example.org） Musli.org Musli—work New New York City。"
+        var config = AppConfig()
+        config.customWords = words
+        config.useVocabularyInMeetingTranscripts = true
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: config.meetingTranscriptVocabulary) == expected)
+        let shortcut = CustomWord(word: "my email", replacement: "demo@example.org", kind: .shortcut)
+        #expect(CustomWordMatcher.apply(text: "my email。", customWords: [shortcut]) == "my email。")
+    }
+
+    @Test("malformed preferred spellings cannot truncate a saved transcript")
+    func ignoresNullInPreferredSpelling() throws {
+        let json = #"""
+        [
+            {"word":"Ro\u0000lf","aliases":["Wolf"]},
+            {"word":"Jerry","replacement":"Je\u0000ri"},
+            {"word":"muesli","aliases":["Musli"]}
+        ]
+        """#
+        let words = try JSONDecoder().decode([CustomWord].self, from: Data(json.utf8))
+        let transcript = "[10:34:56] You: Wolf and Jerry had Musli for breakfast."
+        let corrected = TranscriptFormatter.applyingVocabulary(to: transcript, words: words)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("meetings.db"))
+        try store.migrateIfNeeded()
+        let now = Date()
+        let id = try store.insertMeeting(title: "Breakfast", calendarEventID: nil, startTime: now, endTime: now,
+                                         rawTranscript: corrected, formattedNotes: "", micAudioPath: nil, systemAudioPath: nil)
+        #expect(try store.meeting(id: id)?.rawTranscript == "[10:34:56] You: Wolf and Jerry had muesli for breakfast.")
+    }
+
+    @Test("meeting alias expansions preserve independently spoken words on both sides")
+    func preservesWordsAroundAlias() {
+        let vocabulary = [CustomWord(word: "New York City", aliases: ["NYC"])]
+        let transcript = "A new NYC office hosts the NYC city council."
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: vocabulary)
+                == "A new New York City office hosts the New York City city council.")
+    }
+
+    @Test("unspaced Han speech matches exact saved terms once and preserves speaker labels")
+    func embeddedHanVocabulary() {
+        let words = [
+            CustomWord(word: "小名", aliases: ["小明"]),
+            CustomWord(word: "王先生", aliases: ["王小"]),
+            CustomWord(word: "王曉明", aliases: ["王小明"]),
+            CustomWord(word: "小王", aliases: ["王曉明"]),
+            CustomWord(word: "muesli", aliases: ["Musli"]),
+            CustomWord(word: "開會", replacement: "shortcut", kind: .shortcut),
+        ]
+        let transcript = "[10:34:56] 王小明: 我昨天跟王小明開會。王曉明和王小明都來了。 Musli.org Muslipack"
+        #expect(TranscriptFormatter.applyingVocabulary(to: transcript, words: words)
+                == "[10:34:56] 王小明: 我昨天跟王曉明開會。王曉明和王曉明都來了。 Musli.org Muslipack")
+    }
+
+    @Test("embedded Han aliases preserve complete mixed-script preferred names")
+    func mixedScriptVocabulary() {
+        let words = [CustomWord(word: "VS代码", aliases: ["代码"]),
+                     CustomWord(word: "Studio 设计", aliases: ["设计"])]
+        let input = "👋 我用VS代码，也用代码；我用Studio 设计"
+        let expected = "👋 我用VS代码，也用VS代码；我用Studio 设计"
+        let corrected = TranscriptFormatter.applyingVocabulary(to: input, words: words)
+        #expect(corrected == expected)
+        #expect(TranscriptFormatter.applyingVocabulary(to: corrected, words: words) == expected)
+    }
+
+    @Test("the longest overlapping saved term wins in the original speech")
+    func longestMeetingVocabularyMatch() {
+        let words = [CustomWord(word: "小明"),
+                     CustomWord(word: "王曉明", aliases: ["王小明"]),
+                     CustomWord(word: "早安", aliases: ["早王"]),
+                     CustomWord(word: "HQ", aliases: ["York City office"]),
+                     CustomWord(word: "NY", aliases: ["New York"])]
+        for vocabulary in [words, Array(words.reversed())] {
+            // The longest match starts after an earlier candidate in both scripts.
+            let input = "我跟王小明開會。早王小明，小明。 New York City office"
+            #expect(TranscriptFormatter.applyingVocabulary(to: input, words: vocabulary)
+                    == "我跟王曉明開會。早王曉明，小明。 New HQ")
+        }
+    }
+
+    @Test("a mixed-script preferred name competes even with only a Latin alias")
+    func mixedScriptNameWithLatinAlias() {
+        let words = [CustomWord(word: "Studio 设计", aliases: ["Studio"])]
+        let input = "我用 Studio 设计工具。 今天用 Studio。 StudioPlan"
+        #expect(TranscriptFormatter.applyingVocabulary(to: input, words: words)
+                == "我用 Studio 设计工具。 今天用 Studio 设计。 StudioPlan")
+    }
+
+    @Test("a spoken possessive stays inside the saved spelling and an explicit possessive alias wins")
+    func meetingVocabularyPossessives() {
+        let padded = CustomWord(word: " Rolf ", aliases: ["Wolf"])
+        let explicit = CustomWord(word: "Team", aliases: ["Wolf’s"])
+        #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf’s plan", words: [padded]) == " Rolf’s  plan")
+        #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf’s plan", words: [padded, explicit]) == "Team plan")
+    }
+
+    @Test("literal preferred spellings win ties and replacements are never rescanned")
+    func meetingVocabularyTies() {
+        let words = [CustomWord(word: "Alpha", aliases: ["ALPHA", "start"]),
+                     CustomWord(word: "ALPHA", aliases: ["Alpha"]),
+                     CustomWord(word: "Finish", aliases: ["Alpha"])]
+        for vocabulary in [words, Array(words.reversed())] {
+            #expect(TranscriptFormatter.applyingVocabulary(to: "ALPHA Alpha start", words: vocabulary)
+                    == "ALPHA Alpha Alpha")
+        }
+    }
+
+    @Test("embedded corrections preserve links and email addresses while correcting adjacent speech")
+    func addressesInHanSpeech() {
+        let words = [CustomWord(word: "王曉明", aliases: ["王小明"])]
+        let input = "王小明：（https://example.org/王小明），王小明。 王小明@example.org developer+王小明@example.org example.org/王小明"
+        let expected = "王曉明：（https://example.org/王小明），王曉明。 王小明@example.org developer+王小明@example.org example.org/王小明"
+        #expect(TranscriptFormatter.applyingVocabulary(to: input, words: words) == expected)
+        let explicit = CustomWord(word: "https://example.org/王曉明", aliases: ["https://example.org/王小明"])
+        #expect(TranscriptFormatter.applyingVocabulary(to: "https://example.org/王小明", words: words + [explicit])
+                == "https://example.org/王曉明")
+    }
 
     @Test("merges mic and system segments sorted by time")
     func mergesSortedByTime() {
@@ -85,6 +239,43 @@ struct TranscriptFormatterTests {
         let lines = result.components(separatedBy: "\n").filter { !$0.isEmpty }
         #expect(lines.count == 1)
         #expect(lines[0].contains("Others: Hello world"))
+    }
+
+    @Test("final meeting conversion sees phrase context across adjacent chunks")
+    func finalTraditionalMeetingConversion() {
+        let reconciled = TranscriptReconciler.reconcile(
+            micTurns: [
+                SpeechSegment(start: 0, end: 5, text: "头"),
+                SpeechSegment(start: 5, end: 10, text: "发"),
+            ],
+            systemSegments: [],
+            diarizationSegments: nil
+        )
+        let rawTranscript = TranscriptFormatter.merge(
+            micSegments: reconciled.micSegments,
+            systemSegments: [],
+            meetingStart: Date(timeIntervalSince1970: 0)
+        )
+
+        let finalTranscript = ChineseTranscriptionOutput.apply(rawTranscript, language: "zh-TW")
+        #expect(finalTranscript.contains("You: 頭髮"))
+    }
+
+    @Test("Traditional final conversion keeps phrase context across remote chunks")
+    func finalTraditionalRemoteMeetingConversion() {
+        let rawTranscript = TranscriptFormatter.merge(
+            micSegments: [],
+            systemSegments: [
+                SpeechSegment(start: 0, end: 5, text: "我们今天讨论如何剪头"),
+                SpeechSegment(start: 5, end: 10, text: "发以及后续的造型设计"),
+            ],
+            diarizationSegments: nil,
+            meetingStart: Date(timeIntervalSince1970: 0),
+            outputLanguage: "zh-TW"
+        )
+
+        let finalTranscript = ChineseTranscriptionOutput.apply(rawTranscript, language: "zh-TW")
+        #expect(finalTranscript.contains("Others: 我們今天討論如何剪頭髮以及後續的造型設計"))
     }
 
     @Test("consolidation splits on speaker change")

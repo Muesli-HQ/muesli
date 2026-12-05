@@ -70,6 +70,7 @@ struct ModelsView: View {
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
     @State private var showExperimental: Bool
+    @State private var showLegacyCleanupModels = false
     @State private var showUnavailableDownloads = false
     @State private var appleSpeechLanguageOptions: [AppleSpeechLanguageOption] = [.system]
     private var isLiveCaptionModelDownloaded: Bool {
@@ -118,9 +119,9 @@ struct ModelsView: View {
     @State private var postProcModelToDelete: PostProcessorOption?
     @State private var postProcModelToUpdate: PostProcessorOption?
 
-    // Cotypist
-    @ObservedObject private var cotypist = CotypistSetup.shared
-    @State private var cotypistModelToDelete: CotypistModel?
+    // AutoType
+    @ObservedObject private var autoType = AutoTypeSetup.shared
+    @State private var autoTypeModelToDelete: AutoTypeModel?
 
     init(appState: AppState, controller: MuesliController) {
         self.appState = appState
@@ -151,8 +152,8 @@ struct ModelsView: View {
                         .font(MuesliTheme.title1())
                         .foregroundStyle(MuesliTheme.textPrimary)
 
-                    Text(CotypistSetup.isAvailable
-                         ? "Choose the dictation, live meeting, cleanup, Quill, and Cotypist models that fit how you speak and work."
+                    Text(AutoTypeSetup.isAvailable
+                         ? "Choose the dictation, live meeting, cleanup, Quill, and AutoType models that fit how you speak and work."
                          : "Choose the dictation, live meeting, cleanup, and Quill models that fit how you speak and work.")
                         .font(MuesliTheme.body())
                         .foregroundStyle(MuesliTheme.textSecondary)
@@ -354,8 +355,8 @@ struct ModelsView: View {
             postProcessorSection
         case .quill:
             quillSection
-        case .cotypist:
-            cotypistSection
+        case .autoType:
+            autoTypeSection
         }
     }
 
@@ -885,32 +886,44 @@ struct ModelsView: View {
             .id(FeatureTourTarget.cleanupModels.rawValue)
             .featureTourTarget(.cleanupModels)
 
-            // Installed models with an update come first, so the action is easy to find.
-            let updatable = PostProcessorOption.all.filter {
-                downloadedPostProcModels.contains($0.id) && appState.modelLibrary.cleanupModelUpdates[$0.id] != nil
-            }
+            let updates = appState.modelLibrary.cleanupModelUpdates
+            let managed = PostProcessorOption.all.filter { $0.cleanupSlot != nil }
+            let gemma = Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }
             VStack(spacing: MuesliTheme.spacing12) {
-                ForEach(updatable) { option in
-                    postProcModelCard(option)
-                }
-
-                ForEach(Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }) { model in
+                let ordered = managed.filter { updates[$0.id] != nil } + managed.filter { updates[$0.id] == nil }
+                ForEach(ordered) { option in postProcModelCard(option) }
+                ForEach(gemma.filter(\.isCleanupOnly)) { model in
                     gemmaCleanupModelCard(model)
                 }
 
-                ForEach(PostProcessorOption.all.filter { !updatable.contains($0) }) { option in
-                    postProcModelCard(option)
+                DisclosureGroup(isExpanded: $showLegacyCleanupModels) {
+                    VStack(spacing: MuesliTheme.spacing12) {
+                        ForEach(PostProcessorOption.all.filter { $0.cleanupSlot == nil }) { option in
+                            postProcModelCard(option)
+                        }
+                        ForEach(gemma.filter { !$0.isCleanupOnly }) { model in
+                            gemmaCleanupModelCard(model)
+                        }
+                    }
+                    .padding(.top, MuesliTheme.spacing12)
+                } label: {
+                    Text("Legacy and other models")
+                        .font(MuesliTheme.headline())
+                        .foregroundStyle(MuesliTheme.textPrimary)
                 }
+                .padding(MuesliTheme.spacing16)
+                .background(MuesliTheme.backgroundRaised)
+                .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
             }
         }
     }
 
-    // MARK: - Cotypist
+    // MARK: - AutoType
 
-    private var cotypistSection: some View {
+    private var autoTypeSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
             VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
-                SettingsSectionHeading(title: "Cotypist")
+                SettingsSectionHeading(title: "AutoType")
                 Text("The model that suggests your next words as you type. All run on this Mac; smaller ones answer faster.")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textSecondary)
@@ -919,28 +932,28 @@ struct ModelsView: View {
             .padding(.top, MuesliTheme.spacing8)
 
             VStack(spacing: MuesliTheme.spacing12) {
-                ForEach(CotypistModel.allCases) { model in
-                    cotypistModelCard(model)
+                ForEach(AutoTypeModel.allCases) { model in
+                    autoTypeModelCard(model)
                 }
             }
         }
-        .alert("Delete \(cotypistModelToDelete?.label ?? "model")?", isPresented: Binding(
-            get: { cotypistModelToDelete != nil },
-            set: { if !$0 { cotypistModelToDelete = nil } }
+        .alert("Delete \(autoTypeModelToDelete?.label ?? "model")?", isPresented: Binding(
+            get: { autoTypeModelToDelete != nil },
+            set: { if !$0 { autoTypeModelToDelete = nil } }
         )) {
             Button("Delete", role: .destructive) {
-                if let model = cotypistModelToDelete { cotypist.delete(model) }
-                cotypistModelToDelete = nil
+                if let model = autoTypeModelToDelete { autoType.delete(model) }
+                autoTypeModelToDelete = nil
             }
-            Button("Cancel", role: .cancel) { cotypistModelToDelete = nil }
+            Button("Cancel", role: .cancel) { autoTypeModelToDelete = nil }
         } message: {
             Text("Its files are removed from this Mac. You can download it again later.")
         }
     }
 
-    private func cotypistModelCard(_ model: CotypistModel) -> some View {
-        let state = cotypist.state(of: model)
-        let isSelected = appState.config.cotypistModel == model
+    private func autoTypeModelCard(_ model: AutoTypeModel) -> some View {
+        let state = autoType.state(of: model)
+        let isSelected = appState.config.autoTypeModel == model
         let isInUse = isSelected && state == .ready
 
         return VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
@@ -972,7 +985,7 @@ struct ModelsView: View {
                 Spacer()
 
                 if isInUse {
-                    Text("Cotypist Active")
+                    Text("AutoType Active")
                         .font(MuesliTheme.font(size: 11, weight: .semibold))
                         .foregroundStyle(MuesliTheme.successText)
                         .padding(.horizontal, 8)
@@ -992,7 +1005,7 @@ struct ModelsView: View {
 
             if case .downloading(let fraction) = state {
                 downloadProgressView(for: "cotypist-" + model.rawValue, fallbackProgress: fraction,
-                                     snapshot: cotypist.downloadSnapshots[model])
+                                     snapshot: autoType.downloadSnapshots[model])
             }
             if case .failed(let message) = state {
                 Text("Download failed: \(message)")
@@ -1004,14 +1017,14 @@ struct ModelsView: View {
             HStack(spacing: MuesliTheme.spacing8) {
                 switch state {
                 case .downloading:
-                    cotypistCardButton("Pause", prominent: false) { cotypist.cancelDownload(model) }
+                    autoTypeCardButton("Pause", prominent: false) { autoType.cancelDownload(model) }
                 case .ready:
                     if !isSelected {
-                        cotypistCardButton("Use for Cotypist") { controller.setSettingFromUI("cotypist_model", value: model.rawValue) }
-                        modelDeleteButton("Delete \(model.label)") { cotypistModelToDelete = model }
+                        autoTypeCardButton("Use for AutoType") { controller.setSettingFromUI("cotypist_model", value: model.rawValue) }
+                        modelDeleteButton("Delete \(model.label)") { autoTypeModelToDelete = model }
                     }
                 case .missing, .failed:
-                    cotypistCardButton("Download") { cotypist.download(model) }
+                    autoTypeCardButton("Download") { autoType.download(model) }
                 case .unavailable:
                     Text("Coming soon")
                         .font(MuesliTheme.caption())
@@ -1028,7 +1041,7 @@ struct ModelsView: View {
         )
     }
 
-    private func cotypistCardButton(_ title: String, prominent: Bool = true, action: @escaping () -> Void) -> some View {
+    private func autoTypeCardButton(_ title: String, prominent: Bool = true, action: @escaping () -> Void) -> some View {
         modelCardButton(title, prominent: prominent, action: action)
     }
 
@@ -1385,7 +1398,7 @@ struct ModelsView: View {
         isDownloading: Bool = true,
         snapshot externalSnapshot: ModelDownloadProgress? = nil
     ) -> some View {
-        // Downloads this view doesn't own (Cotypist's) pass their snapshot in.
+        // Downloads this view doesn't own (AutoType's) pass their snapshot in.
         if let snapshot = externalSnapshot ?? downloadSnapshots[modelID] {
             VStack(alignment: .leading, spacing: 4) {
                 if snapshot.phase != .preparing {

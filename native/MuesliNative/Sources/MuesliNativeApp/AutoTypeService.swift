@@ -5,7 +5,7 @@ import Foundation
 import MuesliCore
 import Security
 
-/// Cotypist (experimental): local typeahead delivered through an input method.
+/// AutoType (experimental): local typeahead delivered through an input method.
 ///
 /// The embedded input-method helper (`Contents/Library/Input Methods/MuesliCotypist.app`) owns
 /// keys, the inline ghost (marked text) and insertion, and needs no permissions. It asks this
@@ -14,32 +14,33 @@ import Security
 /// the base model and gates the result, and records what happened to every suggestion shown in
 /// the local database (accepted ones also appear in the timeline).
 @MainActor
-final class CotypistService {
-    static let shared = CotypistService()
+final class AutoTypeService {
+    static let shared = AutoTypeService()
 
     /// Set by MuesliController: screenshots conflict with meeting system-audio capture (SCStream).
     /// Closed until the controller says otherwise.
     var isScreenCaptureAllowed: () -> Bool = { false }
-    /// Set by MuesliController: the user's Cotypist settings, read on every request.
+    /// Set by MuesliController: the user's AutoType settings, read on every request.
     var config: () -> AppConfig = { AppConfig() }
     /// Set by MuesliController: where suggestion outcomes are recorded.
     var store: DictationStore?
     /// Called after an accepted suggestion is recorded, to refresh the timeline.
     var onAccepted: () -> Void = {}
 
-    private let analytics = CotypistAnalytics()
-    private var server: CotypistSocketServer?
-    private var engineTask: Task<CotypistEngine, Error>?
+    private let analytics = AutoTypeAnalytics()
+    private var server: AutoTypeSocketServer?
+    private var engineTask: Task<AutoTypeEngine, Error>?
     /// The model `engineTask` loads; another selection replaces the engine and frees the old one.
-    private var engineModel: CotypistModel?
-    /// Screen OCR per app with the document it was read from, refreshed in the background through
-    /// the dictation context plumbing. Used only while that document is still the focused one.
-    private var screenText: [String: (text: String, at: Date, document: String?)] = [:]
+    private var engineModel: AutoTypeModel?
+    /// Screen OCR per app — its lines, placed on screen, and the focused field's frame — with the
+    /// document it was read from, refreshed in the background through the dictation context
+    /// plumbing. Used only while that document is still the focused one.
+    private var screenText: [String: (lines: [OCRLine], field: CGRect?, caret: CGRect?, at: Date, document: String?, header: String)] = [:]
     private var screenInFlight: Set<String> = []
     /// The text before the caret for recent suggestions, keyed by the suggestion's ID (sent with the
     /// reply and returned with its outcome), so an outcome is recorded with the sentence it completed.
-    private var recentContexts: [(id: String, before: String, model: CotypistModel)] = []
-    private let requests = CotypistRequestLedger()
+    private var recentContexts: [(id: String, before: String, model: AutoTypeModel)] = []
+    private let requests = AutoTypeRequestLedger()
     private var privacyEpoch = UUID()
     func privacyChanged() {
         privacyEpoch = UUID()
@@ -53,7 +54,7 @@ final class CotypistService {
 
     func start() {
         guard server == nil else { return }
-        guard let helper = Self.helperRequirement(CotypistSetup.embeddedInputMethodURL) else {
+        guard let helper = Self.helperRequirement(AutoTypeSetup.embeddedInputMethodURL) else {
             log("socket server not started: no signed input method in this build")
             return
         }
@@ -61,12 +62,12 @@ final class CotypistService {
         retentionTimer?.invalidate()  // `start()` runs again if the socket failed last time
         retentionTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { _ in
             Task { @MainActor in
-                guard let store = CotypistService.shared.store else { return }
-                Task.detached(priority: .background) { try? store.pruneCotypistHistory() }
+                guard let store = AutoTypeService.shared.store else { return }
+                Task.detached(priority: .background) { try? store.pruneAutoTypeHistory() }
             }
         }
         do {
-            server = try CotypistSocketServer(path: Self.socketURL.path, peerRequirement: helper) { [weak self] request in
+            server = try AutoTypeSocketServer(path: Self.socketURL.path, peerRequirement: helper) { [weak self] request in
                 await self?.handle(request) ?? [:]
             }
             log("listening on \(Self.socketURL.path)")
@@ -87,12 +88,12 @@ final class CotypistService {
     /// Runs off the main actor: it copies a bundle and validates a code signature. Registering hops
     /// back to the main thread.
     nonisolated static func installInputSource() {
-        func log(_ message: String) { fputs("[cotypist] \(message)\n", stderr) }
+        func log(_ message: String) { fputs("[autotype] \(message)\n", stderr) }
         let fileManager = FileManager.default
-        let embedded = CotypistSetup.embeddedInputMethodURL
+        let embedded = AutoTypeSetup.embeddedInputMethodURL
         guard fileManager.fileExists(atPath: embedded.path) else { log("input method not bundled"); return }
         let folder = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods")
-        let installed = folder.appendingPathComponent("\(AppIdentity.displayName) Cotypist.app")
+        let installed = folder.appendingPathComponent("\(AppIdentity.displayName) AutoType.app")
         let executable = "Contents/MacOS/MuesliCotypist"
         let isSymlink = (try? fileManager.destinationOfSymbolicLink(atPath: installed.path)) != nil
         let upToDate = !isSymlink && [executable, "Contents/Info.plist", "Contents/_CodeSignature/CodeResources"].allSatisfy {
@@ -116,11 +117,39 @@ final class CotypistService {
             log("input method copy failed signature validation; not registered")
             return
         }
-        // Text Input Sources is main-thread API; only the copy and the signature check run here.
+        // Builds before the rename installed the same input method as "<App> Cotypist.app". Two
+        // copies with one bundle ID leave the input menu showing the old name, so drop that copy,
+        // but only once the new copy has passed validation: a rejected copy keeps the old one working.
+        if let legacy = legacyInputMethodCopy(in: folder, embedded: embedded) {
+            do {
+                let helperID = (Bundle.main.bundleIdentifier ?? "com.muesli.app") + ".inputmethod.Cotypist"
+                NSRunningApplication.runningApplications(withBundleIdentifier: helperID)
+                    .filter { $0.bundleURL?.standardizedFileURL == legacy.standardizedFileURL }
+                    .forEach { $0.forceTerminate() }
+                try fileManager.removeItem(at: legacy)
+                log("removed the input method copy from before the rename")
+            } catch {
+                log("could not remove the input method copy from before the rename: \(error)")
+            }
+        }
+        // Text Input Sources is main-thread API; the copy, the signature check and the clean-up run here.
         DispatchQueue.main.async {
             let status = TISRegisterInputSource(installed as CFURL)
             log("registered input method (status \(status), \(upToDate ? "up to date" : "installed"))")
         }
+    }
+
+    /// The copy of this app's input method installed under its name from before the rename
+    /// ("<App> Cotypist.app"), if one is there. Only a bundle with the embedded helper's bundle ID
+    /// counts, so another lane's or another app's input method is never touched.
+    nonisolated static func legacyInputMethodCopy(in folder: URL, embedded: URL,
+                                                  appName: String = AppIdentity.displayName) -> URL? {
+        let legacy = folder.appendingPathComponent("\(appName) Cotypist.app")
+        guard let id = Bundle(url: embedded)?.bundleIdentifier,
+              FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Contents/Info.plist").path),
+              Bundle(url: legacy)?.bundleIdentifier == id
+        else { return nil }
+        return legacy
     }
 
     /// The installed copy's signature is intact and satisfies the embedded helper's designated
@@ -161,7 +190,7 @@ final class CotypistService {
     /// next suggestion: the pause before completing a word (0 when that's off).
     private func suggest(_ request: [String: Any]) async -> [String: Any] {
         let config = config()
-        let helperSettings: [String: Any] = ["midWordDelay": config.cotypistCompleteWords ? config.cotypistWordPause.seconds : 0]
+        let helperSettings: [String: Any] = ["midWordDelay": config.autoTypeCompleteWords ? config.autoTypeWordPause.seconds : 0]
         let epoch = privacyEpoch
         let privacy = ContentPrivacy.shared.capture()
         let result = await ContentPrivacy.$session.withValue(privacy) { await suggestion(request, config: config) }
@@ -175,14 +204,14 @@ final class CotypistService {
         let afterSpace = request["afterSpace"] as? Bool ?? false
         let firstWordOnly = request["firstWordOnly"] as? Bool ?? false
         let isCurrent = requests.note(client: request["client"] as? String, generation: (request["generation"] as? NSNumber)?.intValue)
-        if config.cotypistDisabledApps.contains(bundleID) { return ["rejection": "off in this app"] }
+        if config.autoTypeDisabledApps.contains(bundleID) { return ["rejection": "off in this app"] }
         // The app reported the caret at the very start: nothing comes before it to continue.
         if request["caretAtStart"] as? Bool == true { return ["rejection": "caret at start"] }
-        let model = config.cotypistModel
+        let model = config.autoTypeModel
         guard model.isDownloaded else { return ["rejection": "model not downloaded"] }
-        if midWord && !config.cotypistCompleteWords { return ["rejection": "completing words is off"] }
-        let thresholds = CotypistShaper.Thresholds(firstWord: model.firstWordGate(config.cotypistFrequency, midWord: midWord),
-                                                   maxWords: config.cotypistSuggestionLength.maxWords)
+        if midWord && !config.autoTypeCompleteWords { return ["rejection": "completing words is off"] }
+        let thresholds = AutoTypeShaper.Thresholds(firstWord: model.firstWordGate(config.autoTypeFrequency, midWord: midWord),
+                                                   maxWords: config.autoTypeSuggestionLength.maxWords)
 
         var (fieldText, source, document) = await context(bundleID: bundleID, field: request["field"] as? String,
                                                           typed: request["typed"] as? String ?? "")
@@ -196,18 +225,23 @@ final class CotypistService {
             (fieldText, heal) = (split.before, split.heal)
         }
 
-        // Screen OCR, label-free ahead of the typed text: a base model reads it as earlier parts of
-        // the same document. Only when the field itself says little, and never where the context
-        // already carries the conversation (an agent prompt in a terminal).
+        // What's visible on screen around the field, ahead of the typed text, under the app and
+        // window name: a base model reads it as the page the text is written on. At any length of
+        // draft (names and figures being replied to stay on screen however long the reply gets),
+        // and never where the context already carries the conversation (an agent prompt in a terminal).
         var prompt = fieldText.trimmingCharacters(in: .whitespaces)
-        if config.cotypistUseScreenContext, prompt.count < 200, source != "agent-prompt" {
+        if config.autoTypeUseScreenContext, source != "agent-prompt" {
             if document == nil { document = await Self.focused().documentIdentifier }
             // Only with a known document: without one, OCR from another tab or chat could slip in.
             if let document {
                 refreshScreenIfNeeded(bundleID: bundleID, document: document)
-                if let screen = screenText[bundleID], screen.document == document, !screen.text.isEmpty {
-                    prompt = screen.text + "\n\n" + prompt
-                    source += "+ocr"
+                if let screen = screenText[bundleID], screen.document == document {
+                    let text = Self.promptReadyScreenText(screen.lines, field: screen.field, caret: screen.caret,
+                                                         typed: textBeforeCaret)
+                    if !text.isEmpty {
+                        prompt = (screen.header.isEmpty ? "" : screen.header + "\n\n") + text + "\n\n" + prompt
+                        source += "+ocr"
+                    }
                 }
             }
         }
@@ -218,7 +252,7 @@ final class CotypistService {
             let maxTokens = firstWordOnly ? 4 : 10
             let completion = try await engine.complete(prompt: prompt, maxTokens: maxTokens, heal: heal, isCurrent: isCurrent)
             let timing: [String: Any] = ["source": source, "modelMs": Int(completion.promptMs + completion.decodeMs)]
-            switch CotypistShaper.shape(completion, afterSpace: afterSpace, heal: heal, maxTokens: maxTokens,
+            switch AutoTypeShaper.shape(completion, afterSpace: afterSpace, heal: heal, maxTokens: maxTokens,
                                         firstWordOnly: firstWordOnly, thresholds: thresholds) {
             case .success(let shaped):
                 let id = UUID().uuidString
@@ -238,13 +272,13 @@ final class CotypistService {
         }
     }
 
-    private func loadEngine(_ model: CotypistModel) async throws -> CotypistEngine {
+    private func loadEngine(_ model: AutoTypeModel) async throws -> AutoTypeEngine {
         if let engineTask, engineModel == model { return try await engineTask.value }
         engineTask?.cancel()
         engineModel = model
-        let task = Task { () throws -> CotypistEngine in
+        let task = Task { () throws -> AutoTypeEngine in
             let start = Date()
-            let engine = try await CotypistEngine(directory: model.directory)
+            let engine = try await AutoTypeEngine(directory: model.directory)
             // Warm the kernels and the healing vocabulary so the first real suggestion isn't the slow one.
             _ = try await engine.complete(prompt: "Thanks for the", maxTokens: 2, heal: " qui")
             await MainActor.run { self.log(String(format: "engine ready (%@) in %.1fs", model.rawValue, Date().timeIntervalSince(start))) }
@@ -255,17 +289,17 @@ final class CotypistService {
     }
 
     /// After the user picks a model: load it now, while they're in Settings, not on their next keystroke.
-    /// Only while Cotypist is on; otherwise it loads when Cotypist is turned on.
+    /// Only while AutoType is on; otherwise it loads when AutoType is turned on.
     func modelChanged() {
-        let model = config().cotypistModel
-        guard CotypistSetup.isAvailable, CotypistSetup.shared.state == .on, server != nil,
+        let model = config().autoTypeModel
+        guard AutoTypeSetup.isAvailable, AutoTypeSetup.shared.state == .on, server != nil,
               model.isDownloaded, engineModel != model else { return }
         Task { _ = try? await loadEngine(model) }
     }
 
-    /// The model holds hundreds of megabytes to gigabytes. Turning Cotypist off frees it; turning it
+    /// The model holds hundreds of megabytes to gigabytes. Turning AutoType off frees it; turning it
     /// on loads it ahead of the first suggestion (or once the input source has been added).
-    func cotypistToggled(on: Bool) {
+    func autoTypeToggled(on: Bool) {
         on ? modelChanged() : unloadEngine()
     }
 
@@ -281,7 +315,7 @@ final class CotypistService {
             // A suggestion in flight finishes and lets go of the engine; then MLX's buffer cache, which
             // now holds the freed weights, goes back to the system.
             try? await Task.sleep(for: .seconds(1))
-            CotypistEngine.releaseCachedMemory()
+            AutoTypeEngine.releaseCachedMemory()
         }
     }
 
@@ -295,7 +329,7 @@ final class CotypistService {
         if let field, !field.isEmpty { return (field, "field", nil) }
         let captured = await Self.focused()
         let text = captured.bundleID == bundleID ? captured.documentContext : ""
-        if let prompt = CotypistAgentPrompt.context(screen: text) { return (prompt, "agent-prompt", captured.documentIdentifier) }
+        if let prompt = AutoTypeAgentPrompt.context(screen: text) { return (prompt, "agent-prompt", captured.documentIdentifier) }
         if !text.isEmpty { return (text, "accessibility", captured.documentIdentifier) }
         // The source is stored with every suggestion shown, so it names no app.
         return (typed, "keystrokes", captured.documentIdentifier)
@@ -334,9 +368,12 @@ final class CotypistService {
             )
             guard epoch == privacyEpoch, !ContentPrivacy.shared.isEnabled else { return }
             screenInFlight.remove(bundleID)
-            let text = captured.bundleID == bundleID ? Self.promptReadyScreenText(captured.ocrText) : ""
-            screenText[bundleID] = (text, Date(), captured.documentIdentifier)
-            log("OCR \(text.count) chars")  // lengths only, and no app: that's kept only for accepted suggestions
+            let lines = captured.bundleID == bundleID ? captured.ocrLines : []
+            // The title read with the screenshot: reading it now could name a window the user switched to since.
+            screenText[bundleID] = (lines, captured.focusedElementFrame, captured.caretFrame, Date(), captured.documentIdentifier,
+                                    Self.screenHeader(app: captured.appName, title: captured.windowTitle))
+            let unsure = lines.filter { $0.confidence < Self.minimumOCRConfidence }.count
+            log("OCR \(lines.count) lines, \(unsure) low confidence, caret \(captured.caretFrame == nil ? "unknown" : "known")")  // counts only, and no app: that's kept only for accepted suggestions
         }
     }
 
@@ -353,22 +390,215 @@ final class CotypistService {
         return (String(text[..<start]), partial)
     }
 
-    /// OCR comes back as a column of short lines (labels, buttons, chat rows); fed as-is, a base model
-    /// expects another short line and predicts a line break. Keep lines of 3+ words, nearest the
-    /// bottom of the window (the conversation or document around an input box), as flowing text.
-    static func promptReadyScreenText(_ ocr: String, maxCharacters: Int = 600) -> String {
-        let lines = ocr.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.split(separator: " ").count >= 3 }
+    /// Vision's confidence below which an OCR line is too likely misread to show the model.
+    static let minimumOCRConfidence: Float = 0.5
+
+    /// The app and window the user is typing in, as a heading over the screen text ("Slack — #design").
+    static func screenHeader(app: String, title: String) -> String {
+        let title = String(title.prefix(120))
+        return [app, title].filter { !$0.isEmpty }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+            .joined(separator: " — ")
+    }
+
+    /// The text the user can see around the field, line by line as on screen: lines Vision read
+    /// confidently, in the field's column and not below it (no sidebars, toolbars or status bars),
+    /// minus the user's draft, which the model would only copy, and other lines that repeat the
+    /// user's text. Short lines stay: names, labels and figures are often the next word. Kept from
+    /// the field upwards, up to `maxCharacters` (a full window's worth). On a screen-context eval
+    /// (blend-v15 OCR rows), this beat 3+-word lines joined into one line, capped at 600 characters.
+    static func promptReadyScreenText(_ lines: [OCRLine], field: CGRect?, caret: CGRect? = nil, typed: String,
+                                      maxCharacters: Int = 2000) -> String {
+        var lines = readingOrder(lines.filter { $0.confidence >= minimumOCRConfidence })
+        // A field too small to stand for a pane (a one-line box in a toolbar) doesn't crop.
+        if let field, field.width >= 120 {
+            lines = lines.filter { line in
+                let overlap = min(line.frame.maxX, field.maxX) - max(line.frame.minX, field.minX)
+                return overlap >= line.frame.width / 2 && line.frame.midY <= field.maxY
+            }
+        }
+        if let draft = draftLines(lines, field: field, caret: caret, typed: typed) {
+            lines = lines.indices.filter { !draft.contains($0) }.map { lines[$0] }
+        }
+        // On the main actor for every suggestion: the draft is split once (its last 300 words: the
+        // input method sends at most 1,500 characters), and only lines within the budget, from the
+        // field upwards, are compared with it.
+        let typedWords = Array(words(typed).suffix(300))
         var kept: [String] = []
         var length = 0
         for line in lines.reversed() {
-            guard length + line.count <= maxCharacters else { break }
-            kept.insert(line, at: 0)
-            length += line.count + 1
+            let text = line.text.trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            guard !repeatsTypedText(text, typedWords: typedWords) else { continue }
+            guard length + text.count <= maxCharacters else { break }
+            kept.insert(text, at: 0)
+            length += text.count + 1
         }
-        return kept.joined(separator: " ")
+        return kept.joined(separator: "\n")
     }
+
+    /// The lines (in reading order) that show the user's draft, and only those: what's above and
+    /// below stays, and so does text beside the caret's end of the draft. With the caret's frame,
+    /// the draft ends with the pieces of the caret's row up to the caret (however misread), and runs
+    /// up through its wrapped lines to where it starts; without it, it starts at the last line that
+    /// lines up with the start of `typed` and runs down through lines that continue it, until the
+    /// lines hold as many words as `typed`. Where the draft starts partway along a row, the pieces
+    /// of it to the left go too. Text beside the field (a label left of a narrow box) is never the
+    /// draft, and a draft of a word or two, too short to line up, is found inside the field.
+    static func draftLines(_ lines: [OCRLine], field: CGRect? = nil, caret: CGRect?, typed: String) -> IndexSet? {
+        let typedWords = words(typed)
+        let typedSet = Set(typedWords)
+        let inField = { (index: Int) -> Bool in
+            guard let field else { return true }
+            let midX = lines[index].frame.midX
+            return field.minX - 4 <= midX && midX <= field.maxX + 4
+        }
+        // Words mostly from the draft, inside the field: a wrapped line of it, perhaps misread.
+        let continues = { (index: Int) -> Bool in
+            let line = words(lines[index].text)
+            return inField(index) && !line.isEmpty && line.filter(typedSet.contains).count * 3 >= line.count * 2
+        }
+        let sameRow = { (a: Int, b: Int) -> Bool in
+            abs(lines[a].frame.midY - lines[b].frame.midY) < min(lines[a].frame.height, lines[b].frame.height) / 2
+        }
+        // `index` and the pieces right of it on its row that continue the draft: Vision can split
+        // one visual line of the draft into pieces too short to line up on their own. It stops once
+        // the pieces hold as many words as `typed`, so a label further along the row stays.
+        let rowTail = { (index: Int) -> ClosedRange<Int> in
+            var end = index
+            var count = words(lines[index].text).count
+            while count < typedWords.count, end + 1 < lines.count, sameRow(index, end + 1), continues(end + 1) {
+                end += 1
+                count += words(lines[end].text).count
+            }
+            return index...end
+        }
+        let tailWords = { (range: ClosedRange<Int>) in range.flatMap { words(lines[$0].text) } }
+        let starts = { (index: Int) in
+            startsDraft(words(lines[index].text), typed: typedWords)
+                || startsDraft(tailWords(rowTail(index)), typed: typedWords)
+        }
+        // Pieces of the draft left of `start` on its row (Vision splitting the row where it starts).
+        let withRowStart = { (draft: IndexSet, start: Int) -> IndexSet in
+            var draft = draft, start = start
+            while start > 0, sameRow(start - 1, start), continues(start - 1) {
+                start -= 1
+                draft.insert(start)
+            }
+            return draft
+        }
+        if let caret {
+            // The caret's row, up to the caret: a piece starting past it (a label, a figure, a
+            // timestamp to the right) isn't the draft.
+            let row = lines.indices.filter {
+                lines[$0].frame.minY - 2 <= caret.midY && caret.midY <= lines[$0].frame.maxY + 2
+                    && lines[$0].frame.minX <= caret.midX + 4 && inField($0)
+            }
+            if let first = row.first {
+                var draft = IndexSet(row)
+                var start = first
+                while !row.contains(where: starts), !starts(start), start > 0, continues(start - 1) {
+                    start -= 1
+                    draft.insert(start)
+                }
+                return withRowStart(draft, start)
+            }
+        }
+        if typedWords.count < 3 {
+            // Too short to line up: the last line inside the field that reads as the draft so far.
+            guard let field, !typedWords.isEmpty else { return nil }
+            guard let start = lines.indices.last(where: { index in
+                let line = words(lines[index].text)
+                return inField(index) && lines[index].frame.intersects(field) && !line.isEmpty && typedWords.starts(with: line)
+            }) else { return nil }
+            // The rest of a split row, while it still reads as the draft so far.
+            var end = start
+            while rowTail(start).contains(end + 1), typedWords.starts(with: tailWords(start...(end + 1))) { end += 1 }
+            return IndexSet(start...end)
+        }
+        guard let start = lines.indices.last(where: { starts($0) && inField($0) }) else { return nil }
+        var end = rowTail(start).upperBound
+        var covered = tailWords(start...end).count
+        while covered < typedWords.count, end + 1 < lines.count, continues(end + 1) {
+            end += 1
+            covered += words(lines[end].text).count
+        }
+        return withRowStart(IndexSet(start...end), start)
+    }
+
+    /// Top to bottom, and left to right within a row. Vision often splits one visual line into
+    /// pieces whose tops differ by a point or two, so pieces centred within half a line of each
+    /// other count as one row.
+    static func readingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        var rows: [[OCRLine]] = []
+        for line in lines.sorted(by: { $0.frame.midY < $1.frame.midY }) {
+            if let first = rows.last?.first,
+               abs(line.frame.midY - first.frame.midY) < min(line.frame.height, first.frame.height) / 2 {
+                rows[rows.count - 1].append(line)
+            } else {
+                rows.append([line])
+            }
+        }
+        return rows.flatMap { $0.sorted { $0.frame.minX < $1.frame.minX } }
+    }
+
+    /// Whether an OCR line is where the user's draft starts on screen: its words follow the text
+    /// before the caret in order from its first word or two (allowing for misread or dropped
+    /// words), with at least three of them matched. A line the user quotes partway through their
+    /// text doesn't line up with its start, so it isn't taken for the draft.
+    static func startsDraft(_ line: [Substring], typed: [Substring]) -> Bool {
+        guard typed.count >= 3 else { return false }
+        var next = 0, matched = 0
+        for (index, word) in line.enumerated() where next < typed.count {
+            // Look a couple of words ahead: OCR can drop a word or split one in two.
+            if let hit = typed[next..<min(typed.count, next + 3)].firstIndex(of: word) {
+                if matched == 0, hit > 1 || index > 1 { return false }
+                matched += 1
+                next = hit + 1
+            } else {
+                next += 1  // a misread word still stands for one typed word
+            }
+        }
+        return matched >= 3 && matched * 3 >= min(line.count, typed.count) * 2
+    }
+
+    /// Whether an OCR line elsewhere repeats the user's text (a line they quoted, or the draft where
+    /// it doesn't line up): a run of 4+ words, two of them more than filler ("let", "the"), appears
+    /// word for word in `typed` and covers two-thirds of the line. Words merely shared, scattered
+    /// through a long draft ("I think", "works for"), don't count.
+    static func repeatsTypedText(_ line: String, typed: String) -> Bool {
+        repeatsTypedText(line, typedWords: words(typed))
+    }
+
+    static func repeatsTypedText(_ line: String, typedWords typed: [Substring]) -> Bool {
+        let line = words(line)
+        guard line.count >= 4, typed.count >= 4 else { return false }
+        // The longest run of words the line and `typed` share, in order.
+        var longest = 0..<0
+        var runs = [Int](repeating: 0, count: typed.count + 1)
+        for i in line.indices {
+            var previous = 0
+            for j in typed.indices {
+                let current = runs[j + 1]
+                runs[j + 1] = line[i] == typed[j] ? previous + 1 : 0
+                if runs[j + 1] > longest.count { longest = (i + 1 - runs[j + 1])..<(i + 1) }
+                previous = current
+            }
+        }
+        let content = line[longest].filter { !fillerWords.contains(String($0)) }.count
+        return longest.count >= 4 && content >= 2 && longest.count * 3 >= line.count * 2
+    }
+
+    static func words(_ text: String) -> [Substring] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }
+    }
+
+    private static let fillerWords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "if", "so", "then", "to", "of", "in", "on", "at", "for",
+        "with", "by", "from", "as", "is", "are", "was", "were", "be", "been", "am", "do", "does", "did",
+        "can", "will", "would", "should", "could", "just", "not", "no", "yes", "it", "its", "i", "me",
+        "my", "we", "us", "our", "you", "your", "he", "she", "him", "her", "they", "them", "their",
+        "this", "that", "these", "those", "there", "here", "what", "let", "have", "has", "had",
+    ]
 
     // MARK: - History
 
@@ -387,19 +617,19 @@ final class CotypistService {
         Task.detached(priority: .utility) {
             do {
                 try ContentPrivacy.$session.withValue(privacy) {
-                    _ = try store.recordCotypistSuggestion(event)
+                    _ = try store.recordAutoTypeSuggestion(event)
                 }
-                if !event.acceptedText.isEmpty { await MainActor.run { CotypistService.shared.onAccepted() } }
+                if !event.acceptedText.isEmpty { await MainActor.run { AutoTypeService.shared.onAccepted() } }
             } catch ContentPrivacy.Failure.ephemeralContent {
                 return
             } catch {
-                fputs("[cotypist] could not record suggestion: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                fputs("[autotype] could not record suggestion: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             }
         }
     }
 
     /// The model is the one that made the suggestion, even if the user switches before the outcome.
-    private func remember(before: String, id: String, model: CotypistModel) {
+    private func remember(before: String, id: String, model: AutoTypeModel) {
         guard ContentPrivacy.shared.permits(ContentPrivacy.session) else { return }
         recentContexts.append((id, before, model))
         if recentContexts.count > 32 { recentContexts.removeFirst(recentContexts.count - 32) }
@@ -427,13 +657,13 @@ final class CotypistService {
         return "…" + tail[word...]
     }
 
-    static func event(from message: [String: Any], contextBefore: String = "", model: String = CotypistModel.defaultModel.rawValue,
-                      date: Date = Date()) -> CotypistSuggestionEvent? {
+    static func event(from message: [String: Any], contextBefore: String = "", model: String = AutoTypeModel.defaultModel.rawValue,
+                      date: Date = Date()) -> AutoTypeSuggestionEvent? {
         guard let text = message["text"] as? String, !text.isEmpty,
-              let outcome = CotypistSuggestionEvent.Outcome(rawValue: message["outcome"] as? String ?? "") else { return nil }
+              let outcome = AutoTypeSuggestionEvent.Outcome(rawValue: message["outcome"] as? String ?? "") else { return nil }
         let bundleID = message["app"] as? String ?? ""
         func int(_ key: String) -> Int? { (message[key] as? NSNumber)?.intValue }
-        return CotypistSuggestionEvent(
+        return AutoTypeSuggestionEvent(
             date: date,
             appBundleID: bundleID,
             appName: appName(bundleID: bundleID),
@@ -460,13 +690,13 @@ final class CotypistService {
     }
 
     private func log(_ message: String) {
-        fputs("[cotypist] \(message)\n", stderr)
+        fputs("[autotype] \(message)\n", stderr)
     }
 }
 
 /// Claude Code's input box in a terminal screen (`────` / `❯ text` / `────`), plus the
 /// conversation above it — the context for cmux, which gives input methods no text.
-enum CotypistAgentPrompt {
+enum AutoTypeAgentPrompt {
     static func context(screen: String) -> String? {
         let lines = screen.components(separatedBy: "\n").suffix(120).map { $0 }
         for i in stride(from: lines.count - 1, through: 1, by: -1) {
@@ -501,7 +731,7 @@ enum CotypistAgentPrompt {
 
 /// The newest keystroke generation seen from each helper client. Requests from a client carry its
 /// generation; once a newer one arrives, older requests still queued or running are superseded.
-final class CotypistRequestLedger: @unchecked Sendable {
+final class AutoTypeRequestLedger: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: [String: Int] = [:]
     /// When each client last sent a request, for evicting the least recently active one.

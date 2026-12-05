@@ -167,9 +167,6 @@ enum AudioFileImportController {
 
         try Task.checkCancellation()
 
-        // VAD runs per replay window, not against the whole imported file.
-        await transcriptionCoordinator.setNemotron35PromptId(config.resolvedNemotron35Language.promptId)
-
         progress("Transcribing audio...")
         let transcription = try await transcriptionCoordinator.transcribeRecordedAudio(
             at: wavURL,
@@ -178,6 +175,8 @@ enum AudioFileImportController {
             bodhanLanguage: config.resolvedBodhanLanguage,
             bodhanOutputMode: config.resolvedBodhanOutputMode,
             whisperLanguage: config.resolvedWhisperLanguage,
+            qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+            nemotronLanguage: config.resolvedNemotron35Language,
             parakeetLanguage: config.resolvedParakeetLanguage,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
             progress: { fraction, _ in
@@ -216,10 +215,11 @@ enum AudioFileImportController {
 
         try Task.checkCancellation()
 
-        let wordCount = DictationStore.countWords(in: diarizedTranscript)
+        let finalTranscript = TranscriptFormatter.applyingVocabulary(to: diarizedTranscript, words: config.meetingTranscriptVocabulary)
+        let wordCount = DictationStore.countWords(in: finalTranscript)
         let generatedTitle: String
         progress("Generating title...")
-        if let autoTitle = await MeetingSummaryClient.generateTitle(transcript: diarizedTranscript, config: config),
+        if let autoTitle = await MeetingSummaryClient.generateTitle(transcript: finalTranscript, config: config),
            !autoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             generatedTitle = autoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
@@ -233,7 +233,7 @@ enum AudioFileImportController {
         let formattedNotes: String
         do {
             formattedNotes = try await MeetingSummaryClient.summarize(
-                transcript: diarizedTranscript,
+                transcript: finalTranscript,
                 meetingTitle: generatedTitle,
                 config: config,
                 template: templateSnapshot,
@@ -243,7 +243,7 @@ enum AudioFileImportController {
         } catch {
             fputs("[import] summary generation failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
             formattedNotes = MeetingSummaryClient.summaryFailureNotes(
-                transcript: diarizedTranscript,
+                transcript: finalTranscript,
                 meetingTitle: generatedTitle,
                 error: error,
                 manualNotes: ""
@@ -263,7 +263,7 @@ enum AudioFileImportController {
             calendarEventID: nil,
             startTime: startTime,
             endTime: now,
-            rawTranscript: diarizedTranscript,
+            rawTranscript: finalTranscript,
             formattedNotes: formattedNotes,
             micAudioPath: nil,
             systemAudioPath: nil,
@@ -278,7 +278,7 @@ enum AudioFileImportController {
         return ImportResult(
             meetingID: meetingID,
             title: generatedTitle,
-            rawTranscript: diarizedTranscript,
+            rawTranscript: finalTranscript,
             formattedNotes: formattedNotes,
             durationSeconds: duration,
             wordCount: wordCount

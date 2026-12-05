@@ -26,6 +26,8 @@ struct MuesliSetting {
     let read: (AppConfig) -> String
     let unavailable: (String) -> String?
     let apply: (String) async throws -> Void
+    /// Manifest-backed settings verify their own durable value outside the UI actor.
+    var readPersisted: (() async throws -> String)? = nil
     var presentation: Presentation = .automatic
     var shortcutAssignment: ShortcutAssignment? = nil
     // Source choices that require an explicit model choice in a voice command.
@@ -108,6 +110,10 @@ enum MuesliSettings {
             }
             if let reason = setting.availability(choice.id, source: source) { throw Failure.rejected(reason) }
         }
+        func savedValue() async throws -> String {
+            if let readPersisted = setting.readPersisted { return try await readPersisted() }
+            return setting.read(try persistedConfig())
+        }
         // Once the setter commits, finish readback even if Stop arrives.
         do {
             try await setting.apply(choice.id)
@@ -115,7 +121,7 @@ enum MuesliSettings {
             // Async post-save work can observe Stop after the setting is durable.
             // Report the verified change instead of falsely claiming it was cancelled.
             guard setting.read(config()) == choice.id,
-                  let saved = try? persistedConfig(), setting.read(saved) == choice.id else {
+                  (try? await savedValue()) == choice.id else {
                 throw CancellationError()
             }
         }
@@ -125,7 +131,7 @@ enum MuesliSettings {
         // ConfigStore.save historically logs write errors. Read the file back so
         // a disk failure or a setter refusing a change cannot produce green Done.
         do {
-            guard setting.read(try persistedConfig()) == choice.id else {
+            guard try await savedValue() == choice.id else {
                 throw Failure.rejected("Save verification failed.")
             }
         } catch {

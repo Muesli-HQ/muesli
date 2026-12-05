@@ -40,13 +40,13 @@ extension BackendOption {
                 .map { .init(id: $0.rawValue, name: $0.label) }
         case "whisper":
             if WhisperKitLanguage.isEnglishOnlyModel(model) { return [.init(id: "en", name: "English")] }
-            return WhisperKitLanguage.choices(for: model).filter { $0 != .auto }.map { .init(id: $0.rawValue, name: $0.label) }
+            return WhisperKitLanguage.choices(for: model).filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "nemotron35":
-            return Nemotron35Language.allCases.filter { $0 != .auto }.map { .init(id: $0.rawValue, name: $0.label) }
+            return Nemotron35Language.allCases.filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "qwen":
-            return Qwen3AsrLanguage.allCases.filter { $0 != .auto }.map { .init(id: $0.rawValue, name: $0.label) }
+            return Qwen3AsrLanguage.allCases.filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "cohere":
-            return CohereTranscribeLanguage.allCases.map { .init(id: $0.rawValue, name: $0.label) }
+            return CohereTranscribeLanguage.allCases.filter { $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "bodhan":
             return BodhanLanguage.choices(for: model).filter { $0 != .automatic }.map { .init(id: $0.rawValue, name: $0.label) }
         case "gemma4-litert":

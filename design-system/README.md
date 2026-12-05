@@ -49,7 +49,7 @@ privacy and prerequisites. Put optional setup instructions in disclosures.
 Never reduce body/helper sizes to conceal overflow.
 
 Order tabs General, Dictations, Meetings, Appearance, Experimental. iCloud Sync
-lives in General; Computer Use, Quill and Cotypist live in Experimental. The
+lives in General; Computer Use, Quill and AutoType live in Experimental. The
 meeting-chat destination is labeled Chat.
 
 ### Progressive Settings detail
@@ -327,12 +327,23 @@ those destinations; navigation must preserve draft text, selection, undo and
 explicit meeting scope. Context remains visible and meeting-only. Sidebar Chat
 shows history above the same slim input; New chat opens a fresh draft in place.
 Answers can expand above the persistent input without replacing it.
+In the dock, skill and meeting suggestions float above the input. Filtering
+suggestions keeps the editor, caret and send controls in place.
+The left **+** menu groups Attach files, Meeting context and MCP connections. Typing **@** opens inline meeting and connection mentions. The model picker and Send/Stop stay on the right.
+Suggested prompts appear on the Chat index.
 
 The composer, including on the Chat index, spans the available content width with 24pt side margins.
 At rest it is a single slim input: 4pt vertical inset around the native editor.
 Focus, a nonempty draft, a running response or an open context/model picker
 reveals its controls and normal padding. Empty, unfocused input contracts again.
 The same editor stays mounted in both densities; never replace it with a button.
+
+During an active Chat turn, the selected thread's composer accepts additional
+guidance with Return or Steer. Stop remains available beside it. Opening a turn
+started by the bundled CLI uses the same activity and citation presentation. In full Chat and the meeting dock, the active tool name shimmers in its disclosure.
+Reduce Motion keeps it static. Incoming answer text uses the final Markdown layout
+in the same assistant row. The disclosure then shows the step count. Citations
+become interactive after validation.
 
 ## Official brand assets
 
@@ -365,7 +376,7 @@ Verify registration and actual pointer drops in the installed app, not only orde
 
 ### What's New tour
 
-The 0.8.6 tour introduces Chat, Time Turner, live dictation, Quill, Cotypist,
+The 0.8.6 tour introduces Chat, Time Turner, live dictation, Quill, AutoType,
 app formatting, meeting screen recording, global search, new ASR models, and
 cleanup model updates. Failure recovery stays out of the promotional tour.
 Use Quill's bundled feather and Time Turner's orbital hourglass; other cards use
@@ -481,7 +492,7 @@ automatic issue-reporting prompts or optional hosted AI features.
 Place a compact, labelled Privacy switch with an eye-slash symbol at the trailing
 edge of the filter row below Timeline search. Use the canonical `private_mode`
 setting and shared switch accent; narrow layouts move trailing controls below the
-origin/app filters. When on, show a wrapping 12pt note: only meetings and their recordings are retained from new activity on this Mac, while Time Turner and Cotypist are paused. The help text
+origin/app filters. When on, show a wrapping 12pt note: only meetings and their recordings are retained from new activity on this Mac, while Time Turner and AutoType are paused. The help text
 explains that history from other devices still syncs and
 anonymous events use the separate analytics preference. Default off; local only.
 
@@ -491,8 +502,9 @@ The composer uses “Choose meetings” when no meeting is selected. The scope p
 keeps All saved meetings, Folder and Specific meetings; general new drafts open
 on Specific meetings with no checked rows. Individual selections can be cleared
 without broadening to the archive. Optional date fields stay within saved history
-through today. An unused draft in a meeting document/folder shows that local
-context; explicit choices, typed drafts and existing chats remain stable.
+through today. Chat in an open meeting uses that note as context. The composer
+shows chips for other selected meetings and the scope picker shows the full
+selection. Folder context, explicit choices and existing chats retain their scope.
 
 Attachment originals stay in place. The selected provider receives images and
 only the document pages requested through tools; on-device Gemma reads document
@@ -507,7 +519,7 @@ as needed for 4.5:1 white-text contrast, including Ultra Dark. It has no shadow,
 animation or hit target; the parent control retains its normal click behavior.
 Badges disappear independently after feature interaction and stay dismissed across
 relaunches. Scrolling, rendering and the guided tour do not dismiss them. The
-0.8.6 introductions are Chat, Time Turner, Granola import, Cotypist, live dictation
+0.8.6 introductions are Chat, Time Turner, Granola import, AutoType, live dictation
 and App Formatting. Quill predates this release and does not receive a New badge.
 
 ### Timeline presentation

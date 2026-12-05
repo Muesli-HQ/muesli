@@ -1,6 +1,6 @@
 # Cleanup model updates
 
-Muesli-published cleanup models (Cleanup Lite, Pro Cleanup — Qwen 3.5, Pro Cleanup — LFM 2.5) can be updated
+Muesli-published cleanup models (Cleanup Lite, Pro Cleanup — Qwen 3.5, Pro Cleanup — LFM) can be updated
 without shipping a new app. Installed users see an **Update** pill on the sidebar's Models row; the model's card
 moves to the top of Models → Cleanup with an **Update** button (release notes on hover and in the confirmation),
 and its select button reads **Use Legacy for Cleanup** until updated. Nothing downloads until they confirm. Versions
@@ -9,7 +9,8 @@ are internal and never shown to users.
 ## How it works
 
 - **Slots.** Each managed cleanup option (`PostProcessorOption.id`) is a `CleanupModelSlot` with a fixed runtime
-  (`mlx-qwen3.5` or `gguf-lfm2.5`), prompt contract and model filename. Only the weights change between releases.
+  (`mlx-qwen3.5` or `mlx-lfm3`), prompt contract and model filename. Only the weights change between releases.
+- **LFM migration.** The existing LFM selection and folder are reused. The new app can run an installed LFM2.5 GGUF until the user updates. A verified swap replaces it with LFM3 MLX weights and the accompanying LICENSE. Older apps skip the new runtime. S1-mini and general Qwen still use GGUF.
 - **Releases.** A `CleanupModelRelease` pins a `Muesli-HQ/*` repo to a full commit hash, with every file's size and
   SHA-256. Releases are ordered by an integer `sequence` (v14 → 14).
 - **Bundled releases.** `CleanupModelRelease.swift` holds the newest release each app build knows. An app update that
@@ -35,13 +36,23 @@ are internal and never shown to users.
    (`model.safetensors` for MLX Qwen slots). A model that needs a new runtime, tokenizer workaround or prompt needs an
    app release instead; gate it with `--minimum-app-version`.
 2. Evaluate it in asr-finetune and run it through the production MLX path
-   (`CleanupMLXEvaluationTests.qwenProductionMLXGolden`).
-3. Add it to the catalog. Sizes and digests are read from the Hub:
+   with the matching `liteRolloutParity`, `proQwenRolloutParity`, or `lfmRolloutParity` test in
+   `CleanupMLXEvaluationTests`. Set `MUESLI_CLEANUP_ROLLOUT_ROOT` to the asr-finetune checkout and `MLX_ENABLE_TF32=0`
+   as in packaged apps. Each test checks prompt bytes and raw generations against the frozen native reference.
+   The older Qwen golden fixtures use `qwenProductionMLXGolden`.
+   On an M5, run `liteCleanupLongPromptRegression` for Lite and `proQwenRolloutCoveragePrompts` and
+   `proQwenRolloutEmberPrompts` for Pro Qwen to check the Metal prefill regression.
+   For Gemma, also set `MUESLI_GEMMA_MLX_MODEL_DIR` to the pinned Gemma cleanup snapshot and run
+   `gemmaCleanupLongPromptRegression` to exercise the same coverage and Ember prompts through the native cleanup engine.
+   To retain outputs for scoring, set `MUESLI_CLEANUP_ROLLOUT_OUTPUT` (Lite),
+   `MUESLI_PRO_QWEN_ROLLOUT_OUTPUT` (Pro Qwen), or `MUESLI_LFM_ROLLOUT_OUTPUT` (LFM) to a local JSON path.
+3. Add it to the catalog. Use a public model label for the version argument because older apps include it in installation errors. The sequence orders releases and the revision identifies the exact weights. Sizes and digests are read from the Hub:
 
    ```bash
-   scripts/cleanup_model_catalog.py add qwen35-2b-cleanup-v12 v15 15 \
+   scripts/cleanup_model_catalog.py add qwen35-2b-cleanup-v12 "Pro Cleanup" 15 \
      Muesli-HQ/qwen35-2b-muesli-cleanup-v15-mlx-8bit <40-char-commit> \
-     --notes "One plain-language sentence for users; no version or dataset names."
+     --minimum-app-version 0.8.7 \
+     --notes "Formats spoken lists, email paragraphs, prices and numbers more consistently."
    scripts/cleanup_model_catalog.py check --remote
    ```
 
@@ -57,8 +68,8 @@ are internal and never shown to users.
 **Rolling back a bad release.** A published release cannot be revoked, and installed copies stay. Publish a new entry
 with a higher `sequence` that pins the previous good commit; installed users are offered it as an update.
 
-Slot ids are historical (`qwen35-2b-cleanup-v12` hosts v14); never rename them, or installed users lose their
-selection.
+Keep the historical slot ID (for example, `qwen35-2b-cleanup-v12`) across weight updates so users keep their selection.
+The Pro Qwen catalog entry requires app 0.8.7, the planned first release with bounded MLX prefill for long prompts.
 
 ## Testing locally
 
@@ -70,5 +81,6 @@ MUESLI_CLEANUP_MODEL_CATALOG_ALLOW_UNSIGNED=1 \
   /Applications/MuesliDevA.app/Contents/MacOS/MuesliDevA
 ```
 
-To see the v12 → v14 update path, install Cleanup Lite or Pro Cleanup — Qwen 3.5 with a build from `main` (v12),
-then launch this build: Lite and Pro Qwen move to the top of Cleanup with an **Update** button.
+To test migration, install Cleanup Lite or Pro Cleanup — LFM using a build that predates the upgrade.
+Launch the new build with the same app data. The installed model should still work and its card should offer
+**Update**. After updating LFM, run cleanup again with the existing selection to exercise the MLX model.
