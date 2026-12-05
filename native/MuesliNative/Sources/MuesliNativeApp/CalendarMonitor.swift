@@ -465,8 +465,22 @@ final class CalendarMonitor {
             let parts = url.path.split(separator: "/", omittingEmptySubsequences: false)
             return parts.count > 2 && parts[1] == "meet" && !parts[2].isEmpty
         }
-        let meetingHosts = ["zoom.us", "meet.google.com", "teams.microsoft.com", "webex.com", "chime.aws", "facetime.apple.com"]
-        return meetingHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) })
+        let path = url.path.lowercased()
+        if host == "zoom.us" || host.hasSuffix(".zoom.us") {
+            return path.range(of: #"^/(?:[jsw]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/join))/?$"#, options: .regularExpression) != nil
+        }
+        if host == "meet.google.com" {
+            return path.range(of: #"^/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/]+)/?$"#, options: .regularExpression) != nil
+        }
+        if host == "webex.com" || host.hasSuffix(".webex.com") {
+            if path.range(of: #"^/(?:meet|join)/[^/]+/?$"#, options: .regularExpression) != nil { return true }
+            return path.hasSuffix("/j.php") && URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.contains { $0.name.lowercased() == "mtid" && $0.value?.isEmpty == false } == true
+        }
+        if host == "chime.aws" || host == "www.chime.aws" {
+            return path.range(of: #"^/[0-9-]+/?$"#, options: .regularExpression) != nil
+        }
+        return host == "facetime.apple.com" && path == "/join"
     }
 
     static func findMeetingURL(in text: String) -> URL? {

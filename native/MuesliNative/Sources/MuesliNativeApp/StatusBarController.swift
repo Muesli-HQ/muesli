@@ -43,6 +43,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     private var countdownOverride: String?
     private var documentMenuItems: [(item: NSMenuItem, document: CalendarInviteDocument)] = []
     private let documentTitles: CalendarDocumentTitleResolver
+    private var requestedDocuments: [CalendarInviteDocument]?
     private var documentTitleTask: Task<Void, Never>?
     private let captureDot = NSView(frame: .zero)
     private var captureIndicatorTimer: Timer?
@@ -96,14 +97,16 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     }
 
     private func resolveInviteDocumentTitles() {
-        guard controller.config.showInviteDocuments, documentTitleTask == nil else { return }
+        guard controller.config.showInviteDocuments else { return }
         let now = Date()
         var events = CalendarMenuPresentation.ordered(controller.appState.visibleUpcomingCalendarEvents, now: now)
         if let featured = featuredEvent(now: now) { events.insert(featured, at: 0) }
         let documents = events.flatMap(\.documents)
+        guard documents != requestedDocuments else { return }
+        requestedDocuments = documents
+        documentTitleTask?.cancel()
         documentTitleTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.documentTitleTask = nil }
             guard await self.documentTitles.resolve(documents), !Task.isCancelled else { return }
             for (item, document) in self.documentMenuItems {
                 item.title = self.documentTitles.title(for: document)
@@ -113,11 +116,14 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     private func refreshCalendarPresentation() {
         refresh()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.refreshUpcomingCalendarEvents()
-            self.refresh()
+        Task { [weak controller] in
+            await controller?.refreshUpcomingCalendarEvents(onlyIfIdle: true)
         }
+    }
+
+    func calendarEventsDidRefresh() {
+        refresh()
+        if isTrackingMenu { resolveInviteDocumentTitles() }
     }
 
     private func featuredEvent(now: Date) -> UnifiedCalendarEvent? {
@@ -136,6 +142,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        requestedDocuments = nil
+        documentTitleTask?.cancel()
         isTrackingMenu = false
         needsPresentationUpdate = true
     }

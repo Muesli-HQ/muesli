@@ -543,6 +543,7 @@ public final class MuesliController: NSObject {
     private let indicator: FloatingIndicatorController
     private let calendarMonitor = CalendarMonitor()
     private let calendarEventQuery = CalendarEventQuery()
+    private var calendarRefreshesInFlight = 0
     private let meetingMonitor = MeetingMonitor()
     private var recapClock: Task<Void, Never>?
     private var scheduledRecapModel: TimeTurnerRecapModel?
@@ -4704,20 +4705,22 @@ public final class MuesliController: NSObject {
     }
 
     @discardableResult
-    func refreshUpcomingCalendarEvents() async -> Bool {
+    func refreshUpcomingCalendarEvents(
+        onlyIfIdle: Bool = false,
+        readEvents: @escaping @Sendable (Int, Int?, Set<String>, Date, Bool) -> [UnifiedCalendarEvent] = CalendarMonitor.upcomingEvents
+    ) async -> Bool {
+        // Menu and timer reads must not supersede a calendar-change read whose
+        // caller reconciles saved attendees. Cover the read through publication.
+        guard !onlyIfIdle || calendarRefreshesInFlight == 0 else { return false }
+        calendarRefreshesInFlight += 1
+        defer { calendarRefreshesInFlight -= 1 }
         let refreshNow = Date()
         let refreshStartOfDay = Calendar.current.startOfDay(for: refreshNow)
         let disabledIDs = Set(config.disabledCalendarIDs)
         let window = config.upcomingMeetingsWindow
         let dayCount = window.dayCount
         guard let result = await calendarEventQuery.load({
-            CalendarMonitor.upcomingEvents(
-                daysAhead: dayCount,
-                hoursAhead: window.hourCount,
-                disabledCalendarIDs: disabledIDs,
-                now: refreshNow,
-                includeRestOfToday: true
-            )
+            readEvents(dayCount, window.hourCount, disabledIDs, refreshNow, true)
         }), !Task.isCancelled, calendarEventQuery.isCurrent(result) else { return false }
         let ekEvents = result.events
         let observedEventIDs = Set(ekEvents.map(\.id))
@@ -4764,7 +4767,7 @@ public final class MuesliController: NSObject {
             }
         }
 
-        statusBarController?.refresh()
+        statusBarController?.calendarEventsDidRefresh()
         return true
     }
 
@@ -4829,7 +4832,7 @@ public final class MuesliController: NSObject {
             Task { @MainActor in
                 self.calendarMonitor.start()
                 await self.refreshAvailableEventKitCalendars()
-                let refreshed = await self.refreshUpcomingCalendarEvents()
+                let refreshed = await self.refreshUpcomingCalendarEvents(onlyIfIdle: true)
                 guard refreshed else { return }
                 self.checkUpcomingCalendarNotifications()
                 self.meetingMonitor.refreshState(trigger: .calendarChanged)

@@ -49,6 +49,20 @@ struct CalendarInviteDocumentTests {
         #expect(CalendarMonitor.findMeetingURL(in: "https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fmeet.google.com%2Fabc-defg-hij")?.host == "meet.google.com")
     }
 
+    @Test func providerPageBeforeWrappedJoinLink() {
+        let notes = "Setup: https://zoom.us/test Join: https://www.google.com/url?q=https%3A%2F%2Fus02web.zoom.us%2Fj%2F123456789%3Fpwd%3Dabc"
+        #expect(CalendarMonitor.findMeetingURL(in: notes)?.absoluteString == "https://us02web.zoom.us/j/123456789?pwd=abc")
+        #expect(CalendarMonitor.findMeetingURL(in: "Details at https://zoom.us/pricing") == nil)
+    }
+
+    @Test func publishedDocumentsUseTheirOwnIDs() {
+        let form = "https://docs.google.com/forms/d/e/FORM_A/viewform"
+        let other = "https://docs.google.com/forms/d/e/FORM_B/viewform"
+        let regular = "https://docs.google.com/document/d/FORM_A/edit"
+        let documents = CalendarInviteDocument.extract(text: [form, other, form + "?usp=sharing", regular].joined(separator: " "))
+        #expect(documents.map { $0.url.absoluteString } == [form, other, regular])
+    }
+
     @Test func rejectsUnsafeLinks() {
         for value in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,test", "https://user:secret@example.com/doc",
                       "https://www.google.com/url?q=javascript%3Aalert(1)", "https://www.google.com/url?q=file%3A%2F%2F%2Ftmp%2Fa"] {

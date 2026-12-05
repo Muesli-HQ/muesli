@@ -93,6 +93,9 @@ struct CalendarInviteDocument: Equatable, Sendable {
         let components = url.path.split(separator: "/")
         if ["docs.google.com", "drive.google.com"].contains(host) {
             if let d = components.firstIndex(of: "d"), components.indices.contains(d + 1) {
+                if components[d + 1] == "e", components.indices.contains(d + 2) {
+                    return "google-published:\(components[d + 2])"
+                }
                 return "google-file:\(components[d + 1])"
             }
             if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value {
