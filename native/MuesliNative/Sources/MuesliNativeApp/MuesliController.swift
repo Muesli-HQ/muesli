@@ -11450,7 +11450,8 @@ public final class MuesliController: NSObject {
         if !didShow { meetingSignalLossPromptState.markAutoDismissed() }
     }
 
-    private func startRecordingDetectedCall(_ candidate: MeetingCandidate, endingAtEventEnd: Bool = false) {
+    @discardableResult
+    private func startRecordingDetectedCall(_ candidate: MeetingCandidate, endingAtEventEnd: Bool = false) -> Bool {
         let calendarEvent = matchingCalendarEvent(for: candidate)
         let recordingTitle = calendarEvent?.title ?? (candidate.platform == .unknown ? candidate.appName : candidate.platform.displayName)
         let endDate = calendarEvent.flatMap { event in
@@ -11469,8 +11470,10 @@ public final class MuesliController: NSObject {
             meetingMonitor.markRecordingStarted(candidate)
             presentedMeetingCandidate = nil
             showPendingMeetingCompletionNotificationIfPossible()
+            return true
         } else {
             meetingMonitor.refreshState()
+            return false
         }
     }
 
@@ -11497,8 +11500,9 @@ public final class MuesliController: NSObject {
         case .ignore:
             return
         case .record:
-            if let eventKey { autoRecordAttempt.claim(eventKey) }
-            startRecordingDetectedCall(candidate, endingAtEventEnd: true)
+            if startRecordingDetectedCall(candidate, endingAtEventEnd: true), let eventKey {
+                autoRecordAttempt.claim(eventKey)
+            }
             return
         case .showToast:
             break
