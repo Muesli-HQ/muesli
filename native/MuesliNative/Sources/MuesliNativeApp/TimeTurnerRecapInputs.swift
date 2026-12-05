@@ -12,7 +12,7 @@ extension MuesliHistoryKind {
         case .dictations: \.recapIncludeDictations
         case .commands: \.recapIncludeCommands
         case .quill: \.recapIncludeQuill
-        case .cotypist: \.recapIncludeCotypist
+        case .autoType: \.recapIncludeAutoType
         case .chat: \.recapIncludeChat
         case .vidshots: \.recapIncludeVidshots
         }

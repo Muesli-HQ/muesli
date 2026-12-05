@@ -8,6 +8,46 @@ import MuesliCore
 
 @Suite("BackendOption")
 struct BackendOptionTests {
+    @Test("Dev C speech models have pinned downloads, languages and catalog artwork")
+    func fluidCatalogEntries() {
+        let entries = FluidCatalogModel.allCases
+        #expect(entries.filter { $0.rawValue.contains("/bark-3.0-coreml/") } == [.barkClean])
+        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 8)
+        #expect(!FluidCatalogModel.lite.option.supportsDictation)
+        #expect(!FluidCatalogModel.lite.option.supportsHostedDictationFallback)
+        #expect(FluidCatalogModel.unified.option.supportsDictation)
+        let speech = FluidCatalogModel.speechPro
+        #expect(BackendOption.standaloneFluidModels.first == speech.option)
+        #expect(!BackendOption.experimental.contains(speech.option))
+        #expect(BackendOption.all.filter { $0 == speech.option }.count == 1)
+        #expect(BackendOption.resolve(backend: speech.option.backend, model: speech.rawValue) == speech.option)
+        #expect(speech.option.supportsDictation)
+        #expect(FluidCatalogModel.downloadIDs(for: speech.option) == [speech.plan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: FluidCatalogModel.lite.option) ==
+            [FluidCatalogModel.lite.plan.modelID, FluidCatalogModel.speakerPlan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: .whisper) == [BackendOption.whisper.model])
+        let canary = FluidCatalogModel.canary
+        #expect(canary.plans.map(\.modelID) == [canary.plan.modelID, Repo.vad.rawValue])
+        #expect(canary.ownedPlans.map(\.modelID) == [canary.plan.modelID])
+        #expect(FluidCatalogModel.sileroPlan().cacheDirectory ==
+            ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent(Repo.vad.folderName))
+        #expect(speech.plans.count == 1)
+        #expect(Set(speech.plan.requiredArtifactAlternatives.flatMap { $0 }) ==
+            ["config.json", "model.8bit.safetensors", "clean-mode.safetensors", "LICENSE", "NOTICE"])
+        for entry in entries {
+            #expect(!entry.logo.isEmpty)
+            #expect(!entry.option.inputLanguages.isEmpty)
+            #expect(entry.plans.allSatisfy { $0.revision.count == 40 })
+            #expect(entry.option.supportsMeetingTranscription == (entry == .unified || entry == .lite))
+        }
+    }
+
+    @Test("Saved standard Bark dictation choices migrate to Clean")
+    func migrateBarkChoice() throws {
+        let data = Data(#"{"stt_backend":"fluid-catalog","stt_model":"FluidInference/bark-3.0-coreml/bark-3.0"}"#.utf8)
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.sttModel == FluidCatalogModel.barkClean.rawValue)
+    }
 
     @Test("Cached search returns model matches and language highlights together")
     func indexedLanguageMatches() {
@@ -155,7 +195,7 @@ struct BackendOptionTests {
 
     @Test("backend field is one of the known backends")
     func knownBackends() {
-        let known: Set<String> = ["fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
+        let known: Set<String> = ["fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
         for option in BackendOption.all {
             #expect(known.contains(option.backend), "Unknown backend: \(option.backend)")
         }
@@ -648,6 +688,11 @@ struct BackendOptionTests {
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
         #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
         #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
+        for option in FluidCatalogModel.allCases.map(\.option) {
+            #expect(BackendOption.all.filter { $0 == option }.count == 1)
+            #expect(BackendOption.experimental.contains(option) == (option == FluidCatalogModel.canary.option))
+            #expect(BackendOption.nemotronFamily.contains(option) == option.supportsMeetingTranscription)
+        }
         #expect(BackendOption.bodhanFamily.allSatisfy { $0.supportsMeetingTranscription })
     }
 
@@ -671,6 +716,41 @@ struct BackendOptionTests {
         #expect(BackendOption.whisperSmallEnglish.model == "small.en")
         #expect(BackendOption.whisperMediumEnglish.model == "medium.en")
         #expect(BackendOption.whisperLargeTurbo.model.contains("large"))
+    }
+
+    @Test("Traditional Chinese is additive and maps to existing decoder languages")
+    func traditionalChineseLanguageChoices() throws {
+        #expect(WhisperKitLanguage.chinese.rawValue == "zh")
+        #expect(WhisperKitLanguage.chineseTraditional.rawValue == "zh-TW")
+        #expect(WhisperKitLanguage.chineseTraditional.label == "Chinese (Traditional)")
+        #expect(Nemotron35Language.chineseTraditional.promptId == Nemotron35Language.chinese.promptId)
+        #expect(CohereTranscribeLanguage.chineseTraditional.promptIds == CohereTranscribeLanguage.chinese.promptIds)
+        #expect(Qwen3AsrLanguage.chineseTraditional.pinnedCode == "zh")
+        for code in ["zh-TW", "zh-tw", " ZH-TW "] {
+            #expect(WhisperKitLanguage.resolved(code) == .chineseTraditional)
+            #expect(Nemotron35Language.resolved(code) == .chineseTraditional)
+            #expect(CohereTranscribeLanguage.resolved(code) == .chineseTraditional)
+            #expect(Qwen3AsrLanguage.resolved(code) == .chineseTraditional)
+        }
+        for code in ["zh", "zh-TW"] {
+            let json = "{\"whisper_language\":\"\(code)\",\"nemotron35_language\":\"\(code)\",\"cohere_language\":\"\(code)\",\"qwen3_asr_language\":\"\(code)\"}"
+            let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+            let reloaded = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(decoded))
+            #expect(reloaded.whisperLanguage == code)
+            #expect(reloaded.nemotron35Language == code)
+            #expect(reloaded.cohereLanguage == code)
+            #expect(reloaded.qwen3AsrLanguage == code)
+        }
+    }
+
+    @Test("Whisper Traditional output uses Chinese decoding and a Traditional prompt")
+    func traditionalWhisperDecodeOptions() {
+        let options = WhisperKitTranscriber.makeDecodeOptions(language: .chineseTraditional, modelName: "small", promptTokens: [11, 22])
+        #expect(options.language == "zh")
+        #expect(options.promptTokens == [11, 22])
+        #expect(options.skipSpecialTokens)
+        let english = WhisperKitTranscriber.makeDecodeOptions(language: .chineseTraditional, modelName: "tiny.en", promptTokens: [11])
+        #expect(english.promptTokens?.isEmpty != false)
     }
 
     @Test("Whisper decode options always skip special tokens")
@@ -958,7 +1038,7 @@ struct SummaryModelPresetTests {
     @Test("OpenAI presets have valid model IDs")
     func openAIModels() {
         #expect(!SummaryModelPreset.openAIModels.isEmpty)
-        #expect(SummaryModelPreset.openAIModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.openAIModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-luna" })
@@ -973,7 +1053,7 @@ struct SummaryModelPresetTests {
     @Test("ChatGPT presets include supported fast options")
     func chatGPTModels() {
         #expect(!SummaryModelPreset.chatGPTModels.isEmpty)
-        #expect(SummaryModelPreset.chatGPTModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.chatGPTModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-luna" })
@@ -994,6 +1074,9 @@ struct SummaryModelPresetTests {
         #expect(presets.first?.id == "gpt-6-luna")
         #expect(presets.first?.label.contains("default") == true)
         #expect(Set(presets.map(\.id)) == Set([
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
             "gpt-6.1-sol",
             "gpt-6-astra",
             "gpt-6-sol",
@@ -1003,6 +1086,46 @@ struct SummaryModelPresetTests {
         let backend = TranscriptCleanupBackendOption.hosted(.chatGPT)
         #expect(TranscriptCleanupClient.defaultModel(for: backend) == "gpt-6-luna")
         #expect(TranscriptCleanupClient.configuredModel(for: backend, config: AppConfig()) == "gpt-6-luna")
+    }
+
+    @Test("Current GPT presets expose provider-specific context and supported reasoning")
+    func currentGPTModelCapabilities() throws {
+        for (id, accountContext) in [("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.1-terra", 500_000)] {
+            let api = try #require(SummaryModelPreset.openAIModels.first { $0.id == id })
+            #expect(api.contextWindowTokens == 1_050_000)
+            #expect(api.maximumInputTokens == 922_000)
+            let account = try #require(SummaryModelPreset.chatGPTModels.first { $0.id == id })
+            #expect(account.contextWindowTokens == accountContext)
+            #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == id })
+            let shared: [ReasoningEffort] = [.low, .medium, .high, .xhigh, .max]
+            let apiEfforts = id == "gpt-6.1-terra" ? [.off] + shared : shared
+            #expect(ReasoningEffortPolicy.openAI.selectableEfforts(for: id) == apiEfforts)
+            #expect(ReasoningEffortPolicy.chatGPT.selectableEfforts(for: id) == shared)
+            for effort in apiEfforts {
+                #expect(ReasoningEffortPolicy.openAI.apiValue(for: id, preferred: effort) == effort.rawValue)
+            }
+            #expect(ReasoningEffortPolicy.chatGPT.apiValue(for: id, preferred: .off) == "medium")
+            #expect(ReasoningEffortPolicy.openAI.apiValue(for: id) == "medium")
+        }
+    }
+
+    @Test("Saved OpenAI model choices survive a catalog update")
+    func savedOpenAIModels() throws {
+        var config = AppConfig()
+        config.openAIModel = "gpt-6.1-sol"
+        config.chatGPTModel = "gpt-6-astra"
+        config.postProcessorOpenAIModel = "gpt-6-sol"
+        config.postProcessorChatGPTModel = "gpt-6.1-sol"
+        config.computerUsePlannerModel = "gpt-6-luna"
+        var saved = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+
+        saved.meetingSummaryBackend = "openai"
+        #expect(MeetingTextGenerationClient.model(saved) == "gpt-6.1-sol")
+        saved.meetingSummaryBackend = "chatgpt"
+        #expect(MeetingTextGenerationClient.model(saved) == "gpt-6-astra")
+        #expect(TranscriptCleanupClient.configuredModel(for: .hosted(.openAI), config: saved) == "gpt-6-sol")
+        #expect(TranscriptCleanupClient.configuredModel(for: .hosted(.chatGPT), config: saved) == "gpt-6.1-sol")
+        #expect(ComputerUsePlannerClient.plannerModel(for: saved) == "gpt-6-luna")
     }
 
     @Test("Anthropic presets use current Claude API IDs")
@@ -1030,9 +1153,9 @@ struct SummaryModelPresetTests {
         #expect(TranscriptCleanupClient.configuredModel(for: backend, config: AppConfig()) == "openrouter/free")
     }
 
-    @Test("Computer use planner presets use GPT-6.1 Sol by default")
+    @Test("Computer use planner presets use GPT-6.2 Sol by default")
     func computerUsePlannerModels() {
-        #expect(SummaryModelPreset.computerUsePlannerModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.computerUsePlannerModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-luna" })
@@ -1045,40 +1168,40 @@ struct SummaryModelPresetTests {
 
     @Test("reasoning models expose only their supported efforts")
     func reasoningEffort() {
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6.1-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-luna") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-sol") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-terra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-luna") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-pro") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5-mini") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.5") == nil)
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6.1-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-luna") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-sol") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-terra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-luna") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-pro") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5-mini") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.5") == nil)
         #expect(
-            ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .xhigh)
+            ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .xhigh)
                 == "xhigh"
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-6-astra")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-6-astra")
                 == [.low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.4-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.4-mini")
                 == [.off, .low, .medium, .high, .xhigh]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.6-sol")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.6-sol")
                 == [.off, .low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5-mini")
                 == [.minimal, .low, .medium, .high]
         )
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
     }
 
     @Test("model menu includes custom configured model")
@@ -1249,6 +1372,21 @@ struct MeetingSummaryBackendTests {
 
 @Suite("AppConfig")
 struct AppConfigTests {
+    @Test func canaryLanguagePairDecodeAndRoundTrip() throws {
+        let decoder = JSONDecoder()
+        for (input, expected) in [("de-en", "de-en"), ("en-fr", "en-fr"), ("de-de", "de-de"),
+                                  ("invalid", "en-en"), ("de-fr", "en-en"), ("en--de", "en-en"),
+                                  ("en-xx-de", "en-en")] {
+            let json = try JSONEncoder().encode(["canary_language_pair": input])
+            let config = try decoder.decode(AppConfig.self, from: json)
+            #expect(config.canaryPair == expected)
+            #expect(try decoder.decode(AppConfig.self, from: JSONEncoder().encode(config)).canaryPair == expected)
+        }
+        for json in ["{}", #"{"canary_language_pair":2}"#] {
+            #expect(try decoder.decode(AppConfig.self, from: Data(json.utf8)).canaryPair == "en-en")
+        }
+    }
+
     @Test func displayCaptureScopeDefaultsToFocusedAndRoundTrips() throws {
         let old = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
         #expect(old.timeTurnerCaptureScope == "focused")
@@ -1328,6 +1466,7 @@ struct AppConfigTests {
         #expect(config.meetingRecordingFileFormat == MeetingRecordingFileFormat.m4a.rawValue)
         #expect(config.resolvedMeetingRecordingFileFormat == .m4a)
         #expect(config.openRouterAPIKey.isEmpty)
+        #expect(!config.useVocabularyInMeetingTranscripts)
         #expect(config.meetingSummaryRetryCount == MeetingSummaryRetryPolicy.defaultRetryCount)
         #expect(config.ollamaURL == "http://localhost:11434")
         #expect(config.ollamaModel == "qwen3.5")
@@ -1610,6 +1749,7 @@ struct AppConfigTests {
         config.claudeCodeModel = "opus"
         config.claudeCodeExecutablePath = "/custom/claude"
         config.meetingSummaryReasoningEffort = .xhigh
+        config.useVocabularyInMeetingTranscripts = true
         config.meetingSummaryRetryCount = 5
         config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.openRouter).backend
         config.postProcessorChatGPTModel = "gpt-5.4-mini"
@@ -1706,6 +1846,7 @@ struct AppConfigTests {
         #expect(decoded.claudeCodeModel == "opus")
         #expect(decoded.claudeCodeExecutablePath == "/custom/claude")
         #expect(decoded.meetingSummaryReasoningEffort == .xhigh)
+        #expect(decoded.useVocabularyInMeetingTranscripts)
         #expect(decoded.meetingSummaryRetryCount == 5)
         #expect(decoded.postProcessorBackend == "openrouter")
         #expect(decoded.postProcessorChatGPTModel == "gpt-5.4-mini")
@@ -1909,6 +2050,7 @@ struct AppConfigTests {
         #expect(config.customLLMHeaders.isEmpty)
         #expect(config.customLLMModel.isEmpty)
         #expect(config.customLLMFormat == "openai")
+        #expect(!config.useVocabularyInMeetingTranscripts)
         #expect(config.meetingSummaryRetryCount == MeetingSummaryRetryPolicy.defaultRetryCount)
         #expect(config.postProcessorBackend == TranscriptCleanupBackendOption.local.backend)
         #expect(config.activeTranscriptCleanupPromptId == TranscriptCleanupPrompts.defaultID)
@@ -2418,11 +2560,14 @@ struct AppConfigTests {
         #expect(!voiceAndMeetings.includesDictation)
         #expect(voiceAndMeetings.includesMeetings)
 
-        let everything = voiceAndMeetings.toggling(.dictation)
+        let legacy = voiceAndMeetings.toggling(.dictation)
+        #expect(legacy == OnboardingUseCase.resolved("everything"))
+        #expect(!legacy.includesTimeTurner)
+        let everything = legacy.toggling(.timeTurner)
         #expect(everything == .everything)
         #expect(everything.capabilities == OnboardingUseCase.allCapabilities)
 
-        #expect(everything.toggling(.voiceNotes) == .dictationAndMeetings)
+        #expect(legacy.toggling(.voiceNotes) == .dictationAndMeetings)
         #expect(OnboardingUseCase.dictation.toggling(.dictation) == .dictation)
     }
 

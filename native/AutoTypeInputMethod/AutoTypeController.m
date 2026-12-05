@@ -1,4 +1,4 @@
-// Muesli Cotypist input method — the thin half of Cotypist (experimental).
+// Muesli AutoType input method — the thin half of AutoType (experimental).
 //
 // Every key passes through to the app untouched. After a word boundary (space, punctuation) or a
 // pause inside a word, the helper asks Muesli for a suggestion over a Unix socket and shows it as
@@ -150,10 +150,10 @@ static void TellMuesli(NSDictionary *message) {
 
 #pragma mark - Controller
 
-@interface CotypistController : IMKInputController
+@interface AutoTypeController : IMKInputController
 @end
 
-@implementation CotypistController {
+@implementation AutoTypeController {
     NSTimer *_debounce;
     NSString *_ghost;             // the suggestion on screen, nil when none
     NSUInteger _generation;       // bumped on every key: a reply for an older generation is stale
@@ -331,7 +331,7 @@ static NSUInteger NextWordLength(NSString *text) {
     NSMutableDictionary *first = [base mutableCopy];
     first[@"firstWordOnly"] = @YES;
     AskMuesli(first, ^(NSDictionary *one) {
-        [CotypistController applySettings:one];
+        [AutoTypeController applySettings:one];
         if (generation != self->_generation) return;
         NSString *firstText = one[@"text"];
         if (firstText.length) {

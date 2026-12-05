@@ -330,7 +330,7 @@ struct MuesliCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "muesli-cli",
         abstract: "Agent-friendly CLI for local muesli meetings, dictations, screen history, and captures.",
-        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, SkillsCommand.self, CapturesCommand.self]
+        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
     )
 
     static func main() async {
@@ -395,6 +395,18 @@ struct MuesliCLI: AsyncParsableCommand {
 
     static func specPayload() -> CommandSpecPayload {
         CommandSpecPayload(commands: [
+            .init(name: "mcp list", usage: "muesli-cli mcp list [--support-dir PATH]", summary: "List imported servers and enabled tools.", examples: []),
+            .init(name: "mcp import", usage: "muesli-cli mcp import <file|-> [--support-dir PATH]", summary: "Import a server from codex mcp get NAME --json.", examples: []),
+            .init(name: "mcp tools", usage: "muesli-cli mcp tools <name> [--support-dir PATH]", summary: "Inspect the live tool catalog.", examples: []),
+            .init(name: "mcp enable", usage: "muesli-cli mcp enable <name> <tools> ... [--support-dir PATH]", summary: "Allow selected tools in meeting chat.", examples: []),
+            .init(name: "mcp disable", usage: "muesli-cli mcp disable <name> [tool] [--support-dir PATH]", summary: "Revoke a tool or all tools.", examples: []),
+            .init(name: "mcp remove", usage: "muesli-cli mcp remove <name> [--support-dir PATH]", summary: "Remove the connection from this lane.", examples: []),
+            .init(name: "chat ask", usage: "muesli-cli chat ask <question> [--meeting ID] [--mcp NAME] [--jsonl]", summary: "Start a turn in the running app. Omit meetings for general chat.", examples: ["muesli-cli chat ask 'Find deadlines' --meeting 42 --jsonl"]),
+            .init(name: "chat follow", usage: "muesli-cli chat follow <thread> <question> [--mcp NAME] [--jsonl]", summary: "Continue a saved thread with its existing scope.", examples: []),
+            .init(name: "chat active", usage: "muesli-cli chat active", summary: "Get the active attempt, including a turn started from the app.", examples: []),
+            .init(name: "chat watch", usage: "muesli-cli chat watch <turn> [--jsonl]", summary: "Observe an attempt through completion.", examples: []),
+            .init(name: "chat steer", usage: "muesli-cli chat steer <turn> --attempt <attempt> <message>", summary: "Add guidance to the active attempt.", examples: []),
+            .init(name: "chat stop", usage: "muesli-cli chat stop <turn> --attempt <attempt>", summary: "Stop the named attempt.", examples: []),
             .init(name: "skills list", usage: "muesli-cli skills list", summary: "List history skills and meeting templates available in Chat.", examples: ["muesli-cli skills list"]),
             .init(name: "skills get", usage: "muesli-cli skills get <id> [--markdown] [--support-dir PATH]", summary: "Load full retrieval instructions and a task template; no execution or installation.", examples: ["muesli-cli skills get muesli-history --markdown", "muesli-cli skills get resume-work"]),
             .init(name: "history sample", usage: "muesli-cli history sample --from <ISO8601> --until <ISO8601> [--sources <meetings,dictations,commands,quill,cotypist,chat>] [--query <topic>] [--support-dir <dir>]", summary: "Bounded cross-source evidence using the same retrieval and validation as app tasks. Screen history always included; partial coverage.", examples: ["muesli-cli history sample --from 2026-11-04T00:00:00Z --until 2026-11-05T00:00:00Z --sources meetings,dictations"]),
@@ -405,7 +417,7 @@ struct MuesliCLI: AsyncParsableCommand {
             .init(name: "spec", usage: "muesli-cli spec", summary: "Show all commands, usage, and examples as JSON.", examples: ["muesli-cli spec"]),
             .init(name: "info", usage: "muesli-cli info [--db-path <path>] [--support-dir <dir>]", summary: "Show resolved support and database paths.", examples: ["muesli-cli info", "muesli-cli info --support-dir ~/Library/Application\\ Support/Muesli"]),
             .init(name: "model-terms", usage: "muesli-cli model-terms medasr [--accept]", summary: "Read MedASR's terms and optionally record acceptance on this Mac.", examples: ["muesli-cli model-terms medasr", "muesli-cli model-terms medasr --accept"]),
-            .init(name: "transcribe", usage: "muesli-cli transcribe <file> [--format text|json|markdown] [--model \(TranscribeModel.allCases.map(\.rawValue).joined(separator: "|"))] [--summarize] [--save-meeting] [--title <title>] [--output <path>] [--dictionary <path>]", summary: "Transcribe a local mp3, mp4, m4a, or wav file with muesli's bundled local ASR models.", examples: ["muesli-cli transcribe call.mp3", "muesli-cli transcribe call.m4a --format json", "muesli-cli transcribe call.wav --model nemotron35 --dictionary dictionary.json"]),
+            .init(name: "transcribe", usage: "muesli-cli transcribe <file> [--format text|json|markdown] [--model \(TranscribeModel.allCases.map(\.rawValue).joined(separator: "|"))] [--language zh|zh-TW] [--summarize] [--save-meeting] [--title <title>] [--output <path>] [--dictionary <path>] [--canary-pair <source-target>] [--diarize]", summary: "Transcribe a local mp3, mp4, m4a, or wav file with muesli's bundled local ASR models.", examples: ["muesli-cli transcribe call.mp3", "muesli-cli transcribe call.m4a --format json", "muesli-cli transcribe call.wav --model nemotron35 --dictionary dictionary.json"]),
             .init(name: "meetings list", usage: "muesli-cli meetings list [--limit <n>] [--folder-id <id>]", summary: "List recent meetings.", examples: ["muesli-cli meetings list --limit 5", "muesli-cli meetings list --folder-id 2"]),
             .init(name: "meetings get", usage: "muesli-cli meetings get <id>", summary: "Return a full meeting record.", examples: ["muesli-cli meetings get 42"]),
             .init(name: "meetings update-notes", usage: "muesli-cli meetings update-notes <id> (--stdin | --file <path>)", summary: "Replace stored meeting notes only.", examples: ["muesli-cli meetings update-notes 42 --file notes.md", "cat notes.md | muesli-cli meetings update-notes 42 --stdin"]),

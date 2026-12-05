@@ -3,18 +3,18 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 
-/// Cotypist's typeahead model: a base (not instruction-tuned) model continuing the user's text,
+/// AutoType's typeahead model: a base (not instruction-tuned) model continuing the user's text,
 /// greedily, with per-token log-probabilities for gating and a prompt cache that survives
 /// between requests so typing forward only processes the new tokens.
-/// The typeahead models Cotypist can run: base (not instruction-tuned) models, 4-bit MLX, each
-/// pinned by revision and benchmarked on real writing (CotypistModelComparisonTests).
-enum CotypistModel: String, Codable, CaseIterable, Identifiable, Sendable {
+/// The typeahead models AutoType can run: base (not instruction-tuned) models, 4-bit MLX, each
+/// pinned by revision and benchmarked on real writing (AutoTypeModelComparisonTests).
+enum AutoTypeModel: String, Codable, CaseIterable, Identifiable, Sendable {
     case qwen35_0_8b = "qwen3.5-0.8b-base"
     case qwen35_2b = "qwen3.5-2b-base"
     case gemma4E2B = "gemma-4-e2b-base"
 
     /// The model selected when nothing else is: the recommended one.
-    static let defaultModel: CotypistModel = .qwen35_0_8b
+    static let defaultModel: AutoTypeModel = .qwen35_0_8b
 
     var id: String { rawValue }
 
@@ -33,7 +33,7 @@ enum CotypistModel: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .qwen35_0_8b: "As accurate as Gemma on real writing at a ninth of the size, and about twice as fast."
         case .qwen35_2b: "The most accurate in testing, at about Gemma's speed and a third of its size."
-        case .gemma4E2B: "Cotypist's first model. Accurate, but the largest and slowest of the three."
+        case .gemma4E2B: "AutoType's first model. Accurate, but the largest and slowest of the three."
         }
     }
 
@@ -122,26 +122,28 @@ enum CotypistModel: String, Codable, CaseIterable, Identifiable, Sendable {
 
     /// Minimum log-probability of the first suggested word, per model: each model's confidence is
     /// on its own scale, so each is calibrated separately on real writing.
-    func firstWordGate(_ frequency: CotypistFrequency, midWord: Bool) -> Double {
-        // Calibrated separately per model on 600 cut points of real dictations
-        // (CotypistModelComparisonTests). All three land on the same values: Balanced keeps about
-        // 90–100% of the characters saved while cutting wrong suggestions by about 40%.
+    func firstWordGate(_ frequency: AutoTypeFrequency, midWord: Bool) -> Double {
+        // First calibrated per model on 600 cut points of real dictations
+        // (AutoTypeModelComparisonTests), then raised by 0.5 across the board: in live use, about
+        // 9 in 10 suggestions shown below -1.0 went unaccepted. Raised by another 0.25 with the
+        // whole visible screen in the prompt: on a screen-context eval (600 cut points of blend-v15
+        // OCR rows) that holds wrong suggestions below the earlier prompt's while saving more characters.
         // A model that calibrates differently gets its own cases here.
         switch (frequency, midWord) {
-        case (.fewer, _): -1.0
-        case (.balanced, false): -1.5
-        case (.balanced, true): -2.0
-        case (.more, false): -2.5
-        case (.more, true): -3.0
+        case (.fewer, _): -0.25
+        case (.balanced, false): -0.75
+        case (.balanced, true): -1.25
+        case (.more, false): -1.75
+        case (.more, true): -2.25
         }
     }
 }
 
-struct CotypistToken: Sendable { let text: String; let logprob: Double }
+struct AutoTypeToken: Sendable { let text: String; let logprob: Double }
 
-struct CotypistCompletion: Sendable {
+struct AutoTypeCompletion: Sendable {
     enum Stop: Sendable { case endOfText, newline, limit, healFailed }
-    let tokens: [CotypistToken]
+    let tokens: [AutoTypeToken]
     let stop: Stop
     let promptMs: Double
     let decodeMs: Double
@@ -150,18 +152,18 @@ struct CotypistCompletion: Sendable {
 }
 
 /// Prompt cache and vocabulary index carried between requests. Only touched inside
-/// `CotypistEngine.complete`, which the actor serialises.
-private final class CotypistState: @unchecked Sendable {
+/// `AutoTypeEngine.complete`, which the actor serialises.
+private final class AutoTypeState: @unchecked Sendable {
     var cache: [KVCache] = []
     var tokens: [Int] = []
-    var vocab: CotypistVocabulary?
+    var vocab: AutoTypeVocabulary?
 }
 
 /// Each token's surface text, indexed by first character — what token healing needs to keep
-/// generation consistent with a typed prefix. Handles both vocabularies Cotypist's models use:
+/// generation consistent with a typed prefix. Handles both vocabularies AutoType's models use:
 /// SentencePiece (`▁` for a space, `<0x0A>` byte fallback; Gemma) and GPT-2 byte-level BPE
 /// (every byte mapped to a printable character, `Ġ` space and `Ċ` newline; Qwen).
-private final class CotypistVocabulary: @unchecked Sendable {
+private final class AutoTypeVocabulary: @unchecked Sendable {
     let pieces: [String]
     /// Tokens that are or contain a line break.
     let newlines: [Int]
@@ -223,14 +225,14 @@ private final class CotypistVocabulary: @unchecked Sendable {
     }
 }
 
-actor CotypistEngine {
+actor AutoTypeEngine {
     private let container: ModelContainer
-    private let state = CotypistState()
+    private let state = AutoTypeState()
 
     /// Returns buffers MLX keeps for reuse to the system, once the last engine has been released.
     static func releaseCachedMemory() { Memory.clearCache() }
 
-    init(directory: URL = CotypistModel.defaultModel.directory) async throws {
+    init(directory: URL = AutoTypeModel.defaultModel.directory) async throws {
         // The text-only Gemma class: faster than the multimodal one when no MTP drafter is used
         // (the Gemma drafters on disk are matched to the instruct model, not this base model).
         container = try await LLMModelFactory.shared.loadContainer(from: directory, using: CleanupHFTokenizerLoader())
@@ -242,14 +244,14 @@ actor CotypistEngine {
     /// `isCurrent` is checked before and during inference: a request overtaken by newer typing
     /// stops with `CancellationError` rather than holding the engine.
     func complete(prompt: String, maxTokens: Int, heal: String? = nil,
-                  isCurrent: @escaping @Sendable () -> Bool = { true }) async throws -> CotypistCompletion {
+                  isCurrent: @escaping @Sendable () -> Bool = { true }) async throws -> AutoTypeCompletion {
         let state = self.state
         return try await container.perform { context in
             guard isCurrent() else { throw CancellationError() }
             let start = Date()
             let ids = context.tokenizer.encode(text: prompt, addSpecialTokens: true)
             guard ids.count >= 2 else {
-                return CotypistCompletion(tokens: [], stop: .endOfText, promptMs: 0, decodeMs: 0, reusedTokens: 0)
+                return AutoTypeCompletion(tokens: [], stop: .endOfText, promptMs: 0, decodeMs: 0, reusedTokens: 0)
             }
 
             // Reuse the longest shared prefix; the last prompt token is always re-fed for its logits.
@@ -280,8 +282,8 @@ actor CotypistEngine {
                 + (context.configuration.extraEOSTokens.union(["<turn|>"])).compactMap { context.tokenizer.convertTokenToId($0) })
             var next = ids[ids.count - 1]
             var generated: [Int] = []
-            var tokens: [CotypistToken] = []
-            var stop = CotypistCompletion.Stop.limit
+            var tokens: [AutoTypeToken] = []
+            var stop = AutoTypeCompletion.Stop.limit
             var remaining = heal ?? ""
             // Byte-level tokens can split a character (CJK, emoji) across tokens. Text is emitted only
             // once it decodes whole; until then the tokens' log-probabilities add up here.
@@ -295,7 +297,7 @@ actor CotypistEngine {
                 let last = logits[0, -1].asType(.float32)
                 let logprobs = last - logSumExp(last, axis: -1, keepDims: true)
                 let size = logprobs.dim(-1)
-                if state.vocab?.pieces.count != size { state.vocab = CotypistVocabulary(tokenizer: context.tokenizer, size: size) }
+                if state.vocab?.pieces.count != size { state.vocab = AutoTypeVocabulary(tokenizer: context.tokenizer, size: size) }
                 let token: Int
                 var lineBreakMass = 0.0
                 // While healing, a token's confidence is relative to the tokens consistent with the
@@ -341,18 +343,18 @@ actor CotypistEngine {
                 if let newline = piece.firstIndex(of: "\n") {
                     // Keep what comes before the line break (".\n" still ends the sentence with ".").
                     let head = String(piece[..<newline])
-                    if !head.isEmpty { tokens.append(CotypistToken(text: head, logprob: logprob + pendingLogprob)) }
+                    if !head.isEmpty { tokens.append(AutoTypeToken(text: head, logprob: logprob + pendingLogprob)) }
                     stop = .newline
                     break
                 }
                 generated.append(token)
-                tokens.append(CotypistToken(text: piece, logprob: logprob + pendingLogprob))
+                tokens.append(AutoTypeToken(text: piece, logprob: logprob + pendingLogprob))
                 emitted = text
                 pendingLogprob = 0
                 pendingTokens = 0
                 next = token
             }
-            return CotypistCompletion(tokens: tokens, stop: stop, promptMs: promptMs,
+            return AutoTypeCompletion(tokens: tokens, stop: stop, promptMs: promptMs,
                                       decodeMs: Date().timeIntervalSince(decodeStart) * 1000, reusedTokens: shared)
         }
     }

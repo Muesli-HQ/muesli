@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Where the Cotypist setup guide sits relative to System Settings: beside the window when there's
+/// Where the AutoType setup guide sits relative to System Settings: beside the window when there's
 /// room, so it never covers the Input Sources sheet or its add dialog (both centred on the window).
-enum CotypistSetupGuideLayout {
+enum AutoTypeSetupGuideLayout {
     static let size = CGSize(width: 300, height: 290)
     static let gap: CGFloat = 14
 
@@ -18,14 +18,14 @@ enum CotypistSetupGuideLayout {
     }
 }
 
-/// A floating guide beside System Settings for adding the Cotypist input source — the one setup
+/// A floating guide beside System Settings for adding the AutoType input source — the one setup
 /// step macOS reserves for the user. Styled after the Accessibility drag guide; it doesn't take
-/// focus, follows the Settings window, and is closed by `CotypistSetup` once setup completes.
+/// focus, follows the Settings window, and is closed by `AutoTypeSetup` once setup completes.
 @MainActor
-final class CotypistSetupGuideController {
+final class AutoTypeSetupGuideController {
     var onClose: (() -> Void)?
 
-    private let model = CotypistSetupGuideModel()
+    private let model = AutoTypeSetupGuideModel()
     private var panel: NSPanel?
     private var followTimer: Timer?
 
@@ -60,13 +60,13 @@ final class CotypistSetupGuideController {
             return
         }
         let screen = NSScreen.screens.first { $0.frame.intersects(window) }?.visibleFrame ?? window
-        panel.setFrame(CotypistSetupGuideLayout.frame(besides: window, on: screen), display: true)
+        panel.setFrame(AutoTypeSetupGuideLayout.frame(besides: window, on: screen), display: true)
         panel.orderFrontRegardless()
     }
 
     private func ensurePanel() {
         guard panel == nil else { return }
-        let panel = NSPanel(contentRect: CGRect(origin: .zero, size: CotypistSetupGuideLayout.size),
+        let panel = NSPanel(contentRect: CGRect(origin: .zero, size: AutoTypeSetupGuideLayout.size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false  // `panel` keeps its own reference
         panel.backgroundColor = .clear
@@ -76,7 +76,7 @@ final class CotypistSetupGuideController {
         panel.becomesKeyOnlyIfNeeded = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        let view = NSHostingView(rootView: CotypistSetupGuideView(model: model) { [weak self] in
+        let view = NSHostingView(rootView: AutoTypeSetupGuideView(model: model) { [weak self] in
             self?.onClose?()
         }.preferredColorScheme(.dark))
         view.autoresizingMask = [.width, .height]
@@ -86,19 +86,19 @@ final class CotypistSetupGuideController {
 }
 
 @MainActor
-private final class CotypistSetupGuideModel: ObservableObject {
+private final class AutoTypeSetupGuideModel: ObservableObject {
     @Published var inputSourceName = ""
     @Published var suggestsRelogin = false
 }
 
-private struct CotypistSetupGuideView: View {
-    @ObservedObject var model: CotypistSetupGuideModel
+private struct AutoTypeSetupGuideView: View {
+    @ObservedObject var model: AutoTypeSetupGuideModel
     let onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Turn on Cotypist")
+                Text("Turn on AutoType")
                     .font(MuesliTheme.font(size: 14, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.94))
                 Spacer()
@@ -110,7 +110,7 @@ private struct CotypistSetupGuideView: View {
                 }
                 .buttonStyle(.muesli(.quiet))
                 .help("Cancel")
-                .accessibilityLabel("Close Cotypist setup guide")
+                .accessibilityLabel("Close AutoType setup guide")
             }
 
             step(1, "Next to **Input Sources**, click **Edit…**")
@@ -132,14 +132,14 @@ private struct CotypistSetupGuideView: View {
                 )
 
             if model.suggestsRelogin {
-                Text("Not in the list? macOS lists new input sources after you log out and back in. Then turn Cotypist on again.")
+                Text("Not in the list? macOS lists new input sources after you log out and back in. Then turn AutoType on again.")
                     .font(MuesliTheme.captionMedium())
                     .foregroundStyle(MuesliTheme.accentText)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("Cotypist turns on as soon as it's added")
+                    Text("AutoType turns on as soon as it's added")
                         .font(MuesliTheme.captionMedium())
                         .foregroundStyle(Color.white.opacity(0.55))
                 }

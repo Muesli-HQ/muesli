@@ -1,13 +1,13 @@
 import Foundation
 import Security
 
-/// A Unix-domain socket server for the Cotypist input-method helper: one JSON object per line
+/// A Unix-domain socket server for the AutoType input-method helper: one JSON object per line
 /// in, one JSON object per line out, one request per connection. The socket lives in the app's
 /// support directory (owner-only permissions), so only this user's processes can reach it, and
 /// each connection is served only if the process on the other end satisfies `peerRequirement`
 /// (the bundled helper's designated requirement). Other processes of this user can't borrow
 /// Muesli's Accessibility and screen access through it.
-final class CotypistSocketServer: @unchecked Sendable {
+final class AutoTypeSocketServer: @unchecked Sendable {
     typealias Handler = @Sendable ([String: Any]) async -> [String: Any]
 
     private let path: String
@@ -61,7 +61,7 @@ final class CotypistSocketServer: @unchecked Sendable {
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         queue.async { [self, handler] in
             guard isTrustedPeer(client) else {
-                fputs("[cotypist] refused a connection from a process that isn't the Cotypist helper\n", stderr)
+                fputs("[local IPC] refused untrusted peer\n", stderr)
                 close(client)
                 return
             }
@@ -70,13 +70,21 @@ final class CotypistSocketServer: @unchecked Sendable {
                 let response = await handler(request)
                 var data = (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
                 data.append(0x0A)
-                data.withUnsafeBytes { _ = write(client, $0.baseAddress, $0.count) }
+                data.withUnsafeBytes { bytes in
+                    var offset = 0
+                    while offset < bytes.count {
+                        let count = write(client, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                        if count < 0 && errno == EINTR { continue }
+                        guard count > 0 else { break }
+                        offset += count
+                    }
+                }
                 close(client)
             }
         }
     }
 
-    /// The connected process is the signed Cotypist helper: its audit token (not its PID, which
+    /// The connected process is the signed AutoType helper: its audit token (not its PID, which
     /// can be reused) resolves to running code that satisfies the helper's designated requirement.
     private func isTrustedPeer(_ fd: Int32) -> Bool {
         var token = audit_token_t()

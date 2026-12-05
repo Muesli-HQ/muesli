@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 import Observation
 import os
@@ -9,6 +10,45 @@ import Testing
 @Suite("Computer use settings")
 @MainActor
 struct ComputerUseSettingsTests {
+    @Test("Meeting transcript vocabulary can be enabled and disabled from Settings")
+    func meetingTranscriptVocabularyToggle() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig { $0.customWords = [CustomWord(word: "Rolf", aliases: ["Wolf"])] }
+            for (value, expected) in [("on", "Rolf"), ("off", "Wolf")] {
+                try await controller.applySetting("use_vocabulary_in_meeting_notes", value: value)
+                #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf", words: store.load().meetingTranscriptVocabulary) == expected)
+            }
+        }
+    }
+
+    @Test("Website exclusions persist before invalidating capture and survive failed edits")
+    func timeTurnerWebsiteExclusions() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.visualMemory.toggleAmbientPause() // Never capture the test host's screen.
+            controller.updateConfig { $0.timeTurnerEnabled = true }
+            defer { controller.updateConfig { $0.timeTurnerEnabled = false } }
+            let generation = controller.visualMemory.ambientGeneration
+            try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = ["private.test"] }
+            #expect(store.load().timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.appState.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.visualMemory.ambientGeneration != generation)
+            let protectedGeneration = controller.visualMemory.ambientGeneration
+            let file = store.configPath(), backup = store.configPath().appendingPathExtension("backup")
+            try FileManager.default.moveItem(at: file, to: backup)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+            defer {
+                try? FileManager.default.removeItem(at: file)
+                try? FileManager.default.moveItem(at: backup, to: file)
+            }
+            #expect(throws: MuesliSettings.Failure.self) {
+                try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = [] }
+            }
+            #expect(controller.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.appState.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.visualMemory.ambientGeneration == protectedGeneration)
+        }
+    }
+
     @Test("Monitor previews edit the setup draft from every capture mode")
     func timeTurnerSetupMonitorPreviews() {
         let connected = ["built-in": "Retina", "external": "HA240Y"]
@@ -561,8 +601,8 @@ struct ComputerUseSettingsTests {
     @Test("running-app reads reuse the snapshot and unchanged refreshes do not invalidate views")
     func runningAppCache() {
         var scans = 0
-        var apps = [CotypistQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
-        let cache = CotypistRunningAppsCache(observeWorkspace: false) {
+        var apps = [AutoTypeQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
+        let cache = AutoTypeRunningAppsCache(observeWorkspace: false) {
             scans += 1
             return apps
         }
@@ -620,6 +660,32 @@ struct ComputerUseSettingsTests {
                 .snapshot(config: controller.config).choices.first { $0.id == "summary-test" }?.label == "Renamed")
             for _ in 0..<20 { _ = catalog.definitions(for: controller) }
             #expect(catalog.rebuildCount == 5)
+        }
+    }
+
+    @Test func terraReasoningChoicesFollowConnectionAndPreservePreference() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig {
+                $0.meetingSummaryBackend = "openai"
+                $0.openAIModel = "gpt-6.1-terra"
+                $0.chatGPTModel = "gpt-6.1-terra"
+                $0.postProcessorBackend = "openai"
+                $0.postProcessorOpenAIModel = "gpt-6.1-terra"
+                $0.computerUsePlannerModel = "gpt-6.1-terra"
+            }
+            let settings = controller.settingsDefinitions()
+            for id in ["summary_thinking", "cleanup_thinking"] {
+                let setting = try #require(settings.first { $0.id == id })
+                #expect(setting.choices.contains { $0.id == "none" })
+                try await controller.applySetting(id, value: "none")
+            }
+            let planner = try #require(settings.first { $0.id == "cua_thinking" })
+            #expect(!planner.choices.contains { $0.id == "none" })
+            controller.updateConfig { $0.meetingSummaryBackend = "chatgpt" }
+            let account = try #require(controller.settingsDefinitions().first { $0.id == "summary_thinking" })
+            #expect(!account.choices.contains { $0.id == "none" })
+            #expect(store.load().meetingSummaryReasoningEffort == .off)
+            #expect(store.load().transcriptCleanupReasoningEffort == .off)
         }
     }
 
@@ -866,6 +932,41 @@ struct ComputerUseSettingsTests {
         #expect(result?.status == .done)
         #expect(calls == 3)
         #expect(h.applies == 1)
+    }
+
+    @Test("Canary translation activation follows the effective dictation provider and model")
+    func canaryTranslationActivation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let canary = FluidCatalogModel.canary.option
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: makeTestConfigStore(supportDirectory: directory),
+            downloadedBackendOptions: { [.whisper, canary] })
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "canary_language_pair" })
+        let activation = try #require(setting.activation)
+        #expect(activation.targets.map(\.id) == ["dictation_model"])
+        #expect(activation.compatibleChoices("en-fr") == [canary.backend + ":" + canary.model])
+        #expect(setting.availability("en-fr") != nil)
+        #expect(setting.availability("en-fr", source: .manualUI) == nil)
+        controller.updateConfig {
+            $0.sttBackend = canary.backend
+            $0.sttModel = canary.model
+            $0.dictationProvider = DictationProvider.local.rawValue
+        }
+        let choices = setting.choices.map(\.id)
+        let languages = CanaryLanguage.allCases.map(\.rawValue)
+        let expected = Set(languages.flatMap { ["\($0)-\($0)", "en-\($0)", "\($0)-en"] })
+        #expect(Set(choices) == expected)
+        #expect(choices.count == expected.count)
+        try await controller.applySetting("canary_language_pair", value: "de-de")
+        #expect(setting.read(controller.config) == "de-de")
+        #expect(setting.availability("en-fr") == nil)
+        controller.updateConfig { $0.dictationProvider = DictationProvider.openAI.rawValue }
+        #expect(setting.availability("en-fr") != nil)
     }
 
     @Test("Bodhan voice choices must work on all selected Bodhan models", arguments: BodhanModel.allCases)
@@ -1139,6 +1240,15 @@ struct ComputerUseSettingsTests {
         #expect(configStore.load().resolvedWhisperLanguage == .tamil)
         try await controller.applySetting("nemotron_language", value: "nl")
         #expect(configStore.load().resolvedNemotron35Language == .dutch)
+        for id in ["whisper_language", "nemotron_language", "cohere_language", "qwen_language"] {
+            #expect(settings.first { $0.id == id }?.choices.contains { $0.id == "zh-TW" } == true)
+            try await controller.applySetting(id, value: "zh-TW")
+        }
+        let traditional = configStore.load()
+        #expect(traditional.resolvedWhisperLanguage == .chineseTraditional)
+        #expect(traditional.resolvedNemotron35Language == .chineseTraditional)
+        #expect(traditional.resolvedCohereLanguage == .chineseTraditional)
+        #expect(traditional.resolvedQwen3AsrLanguage == .chineseTraditional)
 
         #expect(settings.first { $0.id == "summary_anthropic_model" }?.choices.map(\.id) == SummaryModelPreset.anthropicModels.map(\.id))
         #expect(settings.first { $0.id == "summary_claude_code_model" }?.choices.map(\.id) == [""] + SummaryModelPreset.claudeCodeModels.map(\.id))
