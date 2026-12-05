@@ -509,7 +509,11 @@ struct MeetingMicrophoneDeliveryTests {
         var config = Self.micDiarizationConfig
         config.enableLiveStreamingPartials = false
         let coordinator = TranscriptionCoordinator()
-        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in .init(text: "", segments: []) })
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.customLLM.backend
+        config.customLLMURL = ""
+        config.customLLMModel = ""
+        config.meetingSummaryRetryCount = 0
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in .init(text: "Wolf visited New Delhi.", segments: []) })
         let initial = MeetingTemplates.resolveSnapshot(id: MeetingTemplates.autoID, customTemplates: [])
         let selected = MeetingTemplateSnapshot(id: "selected", name: "Interview", kind: .custom, prompt: "Interview notes")
         let session = MeetingSession(title: "Interview", calendarEventID: nil,
@@ -525,15 +529,15 @@ struct MeetingMicrophoneDeliveryTests {
         let reads = OSAllocatedUnfairLock(initialState: 0)
         let savedWord = CustomWord(word: "Rolf", aliases: ["Wolf"])
         session.onProgress = { stage in
-            if case .summarizingNotes = stage {
+            if case .transcribingAudio = stage {
                 vocabulary.withLock { $0 = [savedWord] }
             }
         }
-        let result = try await session.stop(template: selected, summaryVocabulary: {
+        let result = try await session.stop(template: selected, finalVocabulary: {
             reads.withLock { $0 += 1 }
             let current = vocabulary.withLock { $0 }
             #expect(current == [savedWord])
-            return (true, current)
+            return current
         })
         #expect(reads.withLock { $0 } == 1)
         defer {
@@ -546,7 +550,8 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(pcm == [16_383, 16_383, 16_383])
         #expect(result.templateSnapshot.id == selected.id)
         #expect(result.templateSnapshot.prompt == selected.prompt)
-        #expect(result.rawTranscript.isEmpty)
+        #expect(result.rawTranscript.hasSuffix("You: Rolf visited New Delhi."))
+        #expect(result.formattedNotes.hasSuffix("## Raw Transcript\n\n" + result.rawTranscript))
     }
 
     @Test("a repeated start is rejected without resetting the running pipeline")

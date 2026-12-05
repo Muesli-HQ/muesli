@@ -61,7 +61,7 @@ final class AutoTypeSocketServer: @unchecked Sendable {
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         queue.async { [self, handler] in
             guard isTrustedPeer(client) else {
-                fputs("[autotype] refused a connection from a process that isn't the AutoType helper\n", stderr)
+                fputs("[local IPC] refused untrusted peer\n", stderr)
                 close(client)
                 return
             }
@@ -70,7 +70,15 @@ final class AutoTypeSocketServer: @unchecked Sendable {
                 let response = await handler(request)
                 var data = (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
                 data.append(0x0A)
-                data.withUnsafeBytes { _ = write(client, $0.baseAddress, $0.count) }
+                data.withUnsafeBytes { bytes in
+                    var offset = 0
+                    while offset < bytes.count {
+                        let count = write(client, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                        if count < 0 && errno == EINTR { continue }
+                        guard count > 0 else { break }
+                        offset += count
+                    }
+                }
                 close(client)
             }
         }

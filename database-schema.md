@@ -16,7 +16,7 @@ Dictation, and Meetings. New selections serialize their capability IDs in order,
 joined by `_and_`, including `time_turner` when explicitly selected. The
 Time Turner capture switch is a separate preference.
 
-Personal dictionary entries live in the app configuration under `custom_words`. The boolean `use_vocabulary_in_meeting_notes` defaults to false, including for older configurations. Enabling it applies exact vocabulary spellings and aliases to the transcript copy used for generating notes.
+Personal dictionary entries live in the app configuration under `custom_words`. The boolean `use_vocabulary_in_meeting_notes` defaults to false, including for older configurations. The existing key also controls vocabulary in finalized meeting transcripts. When enabled, recording finalization, audio import, and explicit re-transcription apply exact vocabulary spellings and aliases to the speech saved in `meetings.raw_transcript`. Notes are generated from that saved text. Re-generating notes uses the existing transcript as stored. Upgrading does not rewrite historical meetings.
 The optional `aliases` string array lists additional spoken forms for an entry.
 Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
 word itself, while an explicit replacement (including an empty string) retains
@@ -502,6 +502,11 @@ with existing chat answers and original-file dependencies persisted as before.
 There are no new SQLite columns, sync fields, telemetry or exported tool payloads.
 
 ### Chat threads, memory, and retrieval
+
+Completed turns may include ordered `steeringMessages` in their JSON body. Global search and the saved-chat history reader include these messages after the original question.
+Older bodies decode with no updates. Retry and rolling memory include the
+original question and its accepted updates. Live activity and working
+checkpoints are attempt-local and are not serialized.
 
 A thread is independent of a meeting: one meeting can have multiple chats, and a
 chat can use multiple meetings. All chat tables are local-only. The full harness
@@ -1190,7 +1195,7 @@ CloudKit serialization, exports, or meeting-agent retrieval scope.
   history APIs. Source IDs are used to navigate back to the authoritative store.
 - `global_search_fts`: external-content FTS5 over title/text, maintained by
   insert/update/delete triggers on `global_search_documents`.
-- `global_search_<source>_v1` (or `_v2` for meetings, Quill, Chat, recap and AutoType): versioned
+- `global_search_<source>_v1` (or `_v2` for meetings, Quill, recap and AutoType, and `_v3` for Chat): versioned
   projection views and source-table triggers. Each available source is backfilled transactionally once. Subsequent
   writes refresh only the affected parent document. Schema-version checks discover
   Chat and Recap tables created after first search without reindexing all history.

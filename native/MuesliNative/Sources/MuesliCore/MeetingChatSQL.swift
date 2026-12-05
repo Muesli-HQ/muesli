@@ -3,6 +3,13 @@ import SQLite3
 import CryptoKit
 
 enum MeetingChatSQL {
+    // Both history readers alias the turn row as t. Older turns have no steering array.
+    static let searchableQuestion = """
+        CASE WHEN json_valid(t.body) THEN coalesce(json_extract(t.body,'$.question'),'') ||
+            coalesce((SELECT char(10) || group_concat(value,char(10)) FROM json_each(t.body,'$.steeringMessages')
+                      WHERE type='text' AND t.state='completed'),'') ELSE '' END
+        """
+
     enum Value { case text(String), integer(Int64), real(Double), null }
     static func execute(_ sql: String, _ values: [Value] = [], db: OpaquePointer?) throws {
         _ = try rows(sql, values, db: db) { _ in () }

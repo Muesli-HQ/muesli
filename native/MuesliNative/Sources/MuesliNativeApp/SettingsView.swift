@@ -463,7 +463,7 @@ struct SettingsView: View {
                 stopPermissionMonitoring()
             }
             .onChange(of: appState.selectedTab) { _, tab in
-                if tab != .settings { appState.requestsPermissionsSettings = false }
+                if tab != .settings { appState.requestsPermissionsSettings = false; appState.requestsMCPSettings = false }
                 if tab == .settings {
                     selectedPane = appState.selectedSettingsPane
                     refreshDownloadedModelOptions(force: true)
@@ -476,11 +476,19 @@ struct SettingsView: View {
             }
             .onChange(of: selectedPane) { _, pane in
                 if pane != .general { appState.requestsPermissionsSettings = false }
+                if pane != .experimental { appState.requestsMCPSettings = false }
                 appState.selectedSettingsPane = pane
                 calendarPermission.refresh()
                 if pane == .dictation || pane == .meetings {
                     loadCachedAudioInputDevices()
                 }
+            }
+            .task(id: appState.requestsMCPSettings && selectedPane == .experimental && appState.selectedTab == .settings) {
+                guard appState.requestsMCPSettings else { return }
+                await Task.yield()
+                guard !Task.isCancelled, selectedPane == .experimental, appState.selectedTab == .settings else { return }
+                scrollProxy.scrollTo("settings.mcpConnections", anchor: .top)
+                appState.requestsMCPSettings = false
             }
             .task(id: appState.requestsPermissionsSettings && selectedPane == .general && appState.selectedTab == .settings) {
                 guard appState.requestsPermissionsSettings, selectedPane == .general,
@@ -2358,6 +2366,9 @@ struct SettingsView: View {
                 compactActionButton(controller.feedbackCaptureOwnsMicrophone ? "Finish Vidshot" : "Start Vidshot") { controller.toggleFeedbackCapture() }
                     .disabled(!appState.config.enableFeedbackCapture)
             }
+            settingsSection("MCP connections", icon: MCPConnectionIcon.image) {
+                MCPConnectionsSettings(controller: controller, claudePath: appState.config.claudeCodeExecutablePath)
+            }.id("settings.mcpConnections")
             TimeTurnerSettingsView(controller: controller, appState: appState)
             computerUseSettingsPane
             quilSettingsSection
@@ -2440,7 +2451,7 @@ struct SettingsView: View {
             meetingSummarySettingsSection
 
             settingsSection("Meeting Notes") {
-                settingsCompactRow("Use vocabulary in meeting notes", description: "Apply saved spellings and aliases when generating notes.") {
+                settingsCompactRow("Use vocabulary in meeting transcripts and notes", description: "Apply saved spellings and aliases when transcribing or re-transcribing a meeting.") {
                     settingsControl("use_vocabulary_in_meeting_notes")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)

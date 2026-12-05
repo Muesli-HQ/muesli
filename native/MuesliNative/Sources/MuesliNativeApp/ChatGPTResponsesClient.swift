@@ -247,6 +247,11 @@ enum ChatGPTResponsesClient {
         let body = try MeetingNativeToolTransport.requestBody(input, stream: true)
         let request = try ChatGPTResponsesTransport.makeRequest(body: body, token: token,
             accountId: accountId, sessionID: input.base.sessionID)
+        return try await streamNative(input, urlRequest: request)
+    }
+
+    static func streamNative(_ input: MeetingNativeToolRequest, urlRequest request: URLRequest) async throws -> MeetingNativeToolResponse {
+        var preview = MeetingChatAnswerStream()
         let session = URLSession(configuration: ChatGPTResponsesTransport.sessionConfiguration())
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
@@ -265,9 +270,15 @@ enum ChatGPTResponsesClient {
             let raw = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if raw == "[DONE]" { break }
             guard let payload = try decodeStreamPayload(raw, httpStatus: status) else { continue }
+            if let delta = extractOutputTextDelta(from: payload) {
+                await preview.append(delta, to: input.base.onAnswerPreview)
+            }
             if summary.apply(payload) { await input.base.onReasoningSummary?(summary.text) }
             try Task.checkCancellation()
-            if let completed = try output.apply(payload) { return completed }
+            if let completed = try output.apply(payload) {
+                if completed.calls.isEmpty { await preview.flush(to: input.base.onAnswerPreview) }
+                return completed
+            }
         }
         // Partial deltas are never a completed native tool call or final answer.
         throw MeetingTextGenerationError.emptyResponse

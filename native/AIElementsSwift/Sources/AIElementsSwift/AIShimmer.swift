@@ -1,52 +1,35 @@
 import SwiftUI
 
-/// A readable status label with a subtle highlight sweep. It owns no timer and
-/// communicates no progress beyond the host's supplied text. Reduce Motion
-/// removes the animated layer; VoiceOver reads the baseline text only once.
+/// A highlight that travels through the status text while a request is active.
 public struct AIShimmer: View {
     private let text: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.aiElementsTheme) private var theme
 
     public init(_ text: String) {
         self.text = text
     }
 
     public var body: some View {
-        Text(verbatim: text)
-            .overlay {
-                if !reduceMotion {
-                    AIShimmerSweep(text: text)
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
-                }
-            }
-    }
-}
-
-private struct AIShimmerSweep: View {
-    let text: String
-    @State private var isSweeping = false
-
-    var body: some View {
-        GeometryReader { geometry in
-            LinearGradient(
-                colors: [.clear, .primary.opacity(0.38), .clear],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: geometry.size.width * 0.65, height: geometry.size.height)
-            .offset(x: isSweeping ? geometry.size.width : -geometry.size.width * 0.65)
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
-            .mask {
+        if reduceMotion {
+            Text(verbatim: text)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { frame in
                 Text(verbatim: text)
-                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
-            }
-            .clipped()
-        }
-        .onAppear {
-            withAnimation(.linear(duration: 1.8).delay(0.25).repeatForever(autoreverses: false)) {
-                isSweeping = true
+                    .foregroundStyle(Self.sweep(at: frame.date, base: theme.muted))
             }
         }
+    }
+
+    static func sweep(at date: Date, base: Color) -> LinearGradient {
+        let duration = 1.8
+        let progress = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: duration) / duration
+        // Start and finish outside the glyphs so the next sweep begins seamlessly.
+        let leading = progress * 1.6 - 0.6
+        return LinearGradient(
+            colors: [base, .primary, base],
+            startPoint: UnitPoint(x: leading, y: 0.5),
+            endPoint: UnitPoint(x: leading + 0.6, y: 0.5)
+        )
     }
 }
