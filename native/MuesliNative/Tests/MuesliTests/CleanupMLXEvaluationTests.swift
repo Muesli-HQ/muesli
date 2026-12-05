@@ -189,18 +189,23 @@ struct CleanupMLXEvaluationTests {
               env["MUESLI_GEMMA_MLX_MODEL_DIR"] != nil else { return }
         let model = Gemma4LiteRTModel.muesliCleanupV2
         let engine = GemmaNativeAudioTranscriber.shared(for: model)
-        let trigger = try #require(rolloutRows(root: root, set: "cov", range: 169..<170).first)
-        // The tokenizers differ. Also exercise a prompt longer than a full 2,048-token prefill.
-        for text in [trigger.input_text, Array(repeating: trigger.input_text, count: 5).joined(separator: "\n")] {
-            let result = try await engine.cleanTranscript(text, systemPrompt: "", appContext: trigger.context?.formatted, model: model, maxOutputTokens: 8)
-            #expect(!result.rawOutput.isEmpty)
-        }
-        for (set, range) in [("cov", 160..<200), ("ember", 0..<284)] {
-            for row in try rolloutRows(root: root, set: set, range: range) {
-                print("Gemma cleanup \(set) \(row.id)")
-                let result = try await engine.cleanTranscript(row.input_text, systemPrompt: "", appContext: row.context?.formatted, model: model)
-                #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
+        do {
+            let trigger = try #require(rolloutRows(root: root, set: "cov", range: 169..<170).first)
+            // The tokenizers differ. Also exercise a prompt longer than a full 2,048-token prefill.
+            for text in [trigger.input_text, Array(repeating: trigger.input_text, count: 5).joined(separator: "\n")] {
+                let result = try await engine.cleanTranscript(text, systemPrompt: "", appContext: trigger.context?.formatted, model: model, maxOutputTokens: 8)
+                #expect(!result.rawOutput.isEmpty)
             }
+            for (set, range) in [("cov", 160..<200), ("ember", 0..<284)] {
+                for row in try rolloutRows(root: root, set: set, range: range) {
+                    print("Gemma cleanup \(set) \(row.id)")
+                    let result = try await engine.cleanTranscript(row.input_text, systemPrompt: "", appContext: row.context?.formatted, model: model)
+                    #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
+                }
+            }
+        } catch {
+            await engine.shutdown()
+            throw error
         }
         await engine.shutdown()
     }
