@@ -351,8 +351,8 @@ struct GlobalSearchTests {
         #expect(try index.search(.init(text: "lily"), validateDerived: { _, _ in true }).isEmpty)
     }
 
-    @Test("Existing JSON projection triggers are replaced and their documents backfilled")
-    func upgradeJSONProjections() throws {
+    @Test("Existing JSON projection triggers are replaced and their documents backfilled", arguments: [1, 2])
+    func upgradeJSONProjections(previousChatVersion: Int) throws {
         let f = try Fixture()
         try f.sql("""
             INSERT INTO quill_conversations VALUES(1,'2026-11-01T10:00:00Z',NULL);
@@ -366,16 +366,18 @@ struct GlobalSearchTests {
             ("recap", ["time_turner_recaps"], "time_turner_recaps")
         ]
         for (prefix, tables, bodyTable) in sources {
+            let currentVersion = prefix == "chat" ? 3 : 2
+            let previousVersion = prefix == "chat" ? previousChatVersion : 1
             for table in tables {
                 for event in ["INSERT", "UPDATE", "DELETE"] {
-                    try f.sql("DROP TRIGGER global_search_\(prefix)_v2_\(table)_\(event)")
+                    try f.sql("DROP TRIGGER global_search_\(prefix)_v\(currentVersion)_\(table)_\(event)")
                 }
             }
-            try f.sql("DROP VIEW global_search_\(prefix)_v2")
-            try f.sql("CREATE VIEW global_search_\(prefix)_v1 AS SELECT json_extract(body,'$.question') FROM \(bodyTable)")
+            try f.sql("DROP VIEW global_search_\(prefix)_v\(currentVersion)")
+            try f.sql("CREATE VIEW global_search_\(prefix)_v\(previousVersion) AS SELECT json_extract(body,'$.question') FROM \(bodyTable)")
             for event in ["INSERT", "UPDATE", "DELETE"] {
                 let row = event == "DELETE" ? "OLD" : "NEW"
-                try f.sql("CREATE TRIGGER global_search_\(prefix)_v1_\(bodyTable)_\(event) AFTER \(event) ON \(bodyTable) BEGIN SELECT json_extract(\(row).body,'$.question'); END")
+                try f.sql("CREATE TRIGGER global_search_\(prefix)_v\(previousVersion)_\(bodyTable)_\(event) AFTER \(event) ON \(bodyTable) BEGIN SELECT json_extract(\(row).body,'$.question'); END")
             }
         }
         try f.sql("UPDATE global_search_documents SET text='obsolete', title='obsolete' WHERE kind='quill'")
@@ -391,7 +393,7 @@ struct GlobalSearchTests {
         #expect(try upgraded.search(.init(text: "orchid")).isEmpty)
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        #expect(sqlite3_prepare_v2(f.db, "SELECT count(*) FROM sqlite_master WHERE name GLOB 'global_search_quill_v1*' OR name GLOB 'global_search_chat_v1*' OR name GLOB 'global_search_recap_v1*'", -1, &statement, nil) == SQLITE_OK)
+        #expect(sqlite3_prepare_v2(f.db, "SELECT count(*) FROM sqlite_master WHERE name GLOB 'global_search_quill_v1*' OR name GLOB 'global_search_chat_v[12]*' OR name GLOB 'global_search_recap_v1*'", -1, &statement, nil) == SQLITE_OK)
         #expect(sqlite3_step(statement) == SQLITE_ROW)
         #expect(sqlite3_column_int(statement, 0) == 0)
     }
@@ -434,7 +436,7 @@ struct GlobalSearchTests {
         #expect(try index.search(.init(text: "orchid", until: end)).count == 2)
     }
 
-    @Test("Only accepted Cotypist text and saved Quill exchanges are searchable")
+    @Test("Only accepted AutoType text and saved Quill exchanges are searchable")
     func writingSources() throws {
         let f = try Fixture()
         let index = try GlobalSearchIndex(databaseURL: f.url)
@@ -451,19 +453,49 @@ struct GlobalSearchTests {
         #expect(try index.search(.init(text: "orchid")).isEmpty)
     }
 
+    @Test("An existing Cotypist projection is replaced so results say AutoType")
+    func upgradeAutoTypeProjection() throws {
+        let f = try Fixture()
+        try f.sql("""
+            INSERT INTO cotypist_sessions VALUES(2,'2026-11-01T10:00:00Z','Editor','com.test.editor',NULL);
+            INSERT INTO cotypist_suggestions VALUES(2,2,'accepted orchid','');
+            """)
+        _ = try GlobalSearchIndex(databaseURL: f.url)
+        for table in ["cotypist_sessions", "cotypist_suggestions"] {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                try f.sql("DROP TRIGGER global_search_cotypist_v2_\(table)_\(event)")
+                try f.sql("CREATE TRIGGER global_search_cotypist_v1_\(table)_\(event) AFTER \(event) ON \(table) BEGIN SELECT 'Cotypist writing'; END")
+            }
+        }
+        try f.sql("""
+            DROP VIEW global_search_cotypist_v2;
+            CREATE VIEW global_search_cotypist_v1 AS SELECT 'Cotypist writing';
+            UPDATE global_search_documents SET title='Cotypist writing' WHERE kind='cotypist';
+            """)
+        let upgraded = try GlobalSearchIndex(databaseURL: f.url)
+        #expect(try upgraded.search(.init(text: "orchid")).map(\.title) == ["AutoType writing"])
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        #expect(sqlite3_prepare_v2(f.db, "SELECT count(*) FROM sqlite_master WHERE name GLOB 'global_search_cotypist_v1*'", -1, &statement, nil) == SQLITE_OK)
+        #expect(sqlite3_step(statement) == SQLITE_ROW)
+        #expect(sqlite3_column_int(statement, 0) == 0)
+    }
+
     @Test("Chat invalidation removes answers and excluded private model fields never enter index")
     func chatInvalidation() throws {
         let f = try Fixture()
         let index = try GlobalSearchIndex(databaseURL: f.url)
         try f.sql("""
             INSERT INTO meeting_chat_sessions VALUES('chat','{"title":"Planning"}',1793527200);
-            INSERT INTO meeting_chat_turns VALUES('turn','chat','completed','{"question":"orchid question","originalAnswer":"violet answer","editableDraft":"private draft","provider":"privateprovider"}');
+            INSERT INTO meeting_chat_turns VALUES('turn','chat','completed','{"question":"orchid question","originalAnswer":"violet answer","steeringMessages":["cerulean guidance"],"editableDraft":"private draft","provider":"privateprovider"}');
             """)
+        #expect(try index.search(.init(text: "cerulean", kinds: [.chat]), validateDerived: { _, _ in true }).count == 1)
         #expect(try index.search(.init(text: "violet", kinds: [.chat]), validateDerived: { _, _ in true }).count == 1)
         #expect(try index.search(.init(text: "private"), validateDerived: { _, _ in true }).isEmpty)
         #expect(try index.search(.init(text: "violet", kinds: [.chat])).isEmpty)
         try f.sql("UPDATE meeting_chat_turns SET state='sourceDeleted' WHERE id='turn'")
         #expect(try index.search(.init(text: "violet"), validateDerived: { _, _ in true }).isEmpty)
+        #expect(try index.search(.init(text: "cerulean"), validateDerived: { _, _ in true }).isEmpty)
         #expect(try index.search(.init(text: "orchid"), validateDerived: { _, _ in true }).isEmpty)
         try f.sql("DELETE FROM meeting_chat_sessions WHERE id='chat'")
         #expect(try index.search(.init(text: "Planning")).isEmpty)

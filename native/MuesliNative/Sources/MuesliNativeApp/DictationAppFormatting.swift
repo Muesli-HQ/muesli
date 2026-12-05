@@ -134,8 +134,8 @@ final class DictationFormattingSuggestionPreferences {
 }
 
 // Decode each saved entry independently so an unsupported enum or malformed row
-// cannot discard unrelated app rules/templates on the next config save.
-struct DictationFormattingEntries<Element: Decodable>: Decodable {
+// cannot discard unrelated entries on the next config save.
+struct LossyConfigEntries<Element: Decodable>: Decodable {
     let values: [Element]
 
     init(from decoder: Decoder) throws {

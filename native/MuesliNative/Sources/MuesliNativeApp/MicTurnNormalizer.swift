@@ -15,6 +15,10 @@ enum MicTurnNormalizer {
         let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else { return [] }
 
+        if result.segments.first?.isCompleteWord == true,
+           let words = MeetingRecordingTranscriber.timedWords(for: trimmedText, in: result.segments, offset: startTime) {
+            return words
+        }
         let clampedEndTime = max(endTime, startTime + 0.1)
         let timedSegments = timedSegments(from: result, startTime: startTime, endTime: clampedEndTime)
 
@@ -39,7 +43,8 @@ enum MicTurnNormalizer {
     /// merging, finalized streaming chunks) can hand over a whole chunk as one turn.
     static func sentenceSegments(_ segments: [SpeechSegment]) -> [SpeechSegment] {
         segments.flatMap { segment in
-            sentenceSplit(text: segment.text, startTime: segment.start, endTime: max(segment.end, segment.start + 0.1))
+            if segment.isCompleteWord { return [segment] }
+            return sentenceSplit(text: segment.text, startTime: segment.start, endTime: max(segment.end, segment.start + 0.1))
         }
     }
 

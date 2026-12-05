@@ -37,13 +37,17 @@ enum GemmaNativeAudioModels {
     static func loadVAD(modelURL: URL = ManagedASRModelPlans.fluidAudioModelsRoot()
         .appendingPathComponent(Repo.vad.folderName).appendingPathComponent(ModelNames.VAD.sileroVadFile)) async throws -> VadManager {
         guard ManagedASRModelDownloader.localOnly else { return try await VadManager() }
+        return try await loadInstalledVAD(modelURL: modelURL)
+    }
+
+    static func loadInstalledVAD(modelURL: URL) async throws -> VadManager {
         do {
             let config = MLModelConfiguration()
             config.computeUnits = VadConfig.default.computeUnits
             return try await VadManager(vadModel: MLModel.load(contentsOf: modelURL, configuration: config))
         } catch {
             throw NSError(domain: "FeedbackCapture", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Installed Gemma VAD unavailable: \(error.localizedDescription)"])
+                userInfo: [NSLocalizedDescriptionKey: "Installed voice activity detector unavailable: \(error.localizedDescription)"])
         }
     }
 

@@ -151,6 +151,15 @@ struct MeetingChatStoreTests {
         try chat.setTurnState(id: turn.id, state: .writing)
         #expect(try chat.turns(sessionID: session.id).first?.state == .stopped)
     }
+    @Test func lateStopPreservesCommittedAnswer() throws {
+        let (_, chat, id) = try fixture()
+        let (_, turn, dependencies) = try pending(chat, id)
+        try #require(try chat.finishTurn(turnID: turn.id, answer: "Friday", citations: [], dependencies: dependencies))
+        try chat.setTurnState(id: turn.id, state: .stopped, attemptID: turn.attemptID)
+        let saved = try #require(try chat.currentTurn(turn.id))
+        #expect(saved.state == .completed && saved.originalAnswer == "Friday")
+    }
+
     @Test func anchorSurvivesScopeChangesAndDeletionDetachesThread() throws {
         let (meetings, chat, id) = try fixture()
         let session = try chat.createSession(scope: .init(selection: .meetings([id])), title: "Planning")

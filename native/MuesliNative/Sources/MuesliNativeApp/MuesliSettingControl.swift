@@ -5,6 +5,7 @@ import SwiftUI
 struct MuesliSettingControl: View {
     let controller: MuesliController
     let id: String
+    var scopedDefinition: MuesliSetting? = nil
     var compactAppearance = false
     var allowedChoiceIDs: Set<String>? = nil
     var onShortcutCapture: ((ShortcutAssignment, String) -> Void)? = nil
@@ -16,7 +17,7 @@ struct MuesliSettingControl: View {
         // Permission grants can change availability without changing saved config.
         let _ = controller.appState.interactionPermissionSnapshot
         Group {
-            if let setting = definitions.first(where: { $0.id == id }) {
+            if let setting = scopedDefinition ?? definitions.first(where: { $0.id == id }) {
                 let state = filteredSnapshot(setting)
                 if id == "appearance" {
                     let columns = compactAppearance
@@ -131,7 +132,7 @@ struct MuesliSettingControl: View {
         isApplying = true
         Task { @MainActor in
             defer { isApplying = false }
-            do { try await controller.applySetting(id, value: value) }
+            do { try await controller.applySetting(id, value: value, scopedDefinition: scopedDefinition) }
             catch is CancellationError { return }
             catch { errorMessage = error.localizedDescription }
         }

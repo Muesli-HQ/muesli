@@ -10,7 +10,7 @@ struct SettingsModelAvailability: Equatable, Sendable {
     var liveCaptionIDs: Set<String> = []
     var gemmaIDs: Set<String> = []
     var claudeCodeAvailable = false
-    var cotypistAvailable = false
+    var autoTypeAvailable = false
     var localPlannerIDs: Set<String> = []
 
     func contains(_ option: BackendOption) -> Bool {
@@ -28,7 +28,7 @@ struct SettingsModelAvailability: Equatable, Sendable {
             liveCaptionIDs: Set(MeetingLiveCaptionBackend.allCases.filter(\.isDownloaded).map(\.rawValue)),
             gemmaIDs: Set(Gemma4LiteRTModel.allCases.filter { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }.map(\.rawValue)),
             claudeCodeAvailable: ClaudeCodeSummarizer.executableURL(configuredPath: claudeCodePath) != nil,
-            cotypistAvailable: FileManager.default.fileExists(atPath: CotypistSetup.embeddedInputMethodURL.path),
+            autoTypeAvailable: FileManager.default.fileExists(atPath: AutoTypeSetup.embeddedInputMethodURL.path),
             localPlannerIDs: Set(ComputerUseLocalPlanner.models.filter(\.available).map(\.id))
         )
     }
@@ -50,7 +50,7 @@ final class SettingsPresentationCatalog {
 
     func definitions(for controller: MuesliController) -> [MuesliSetting] {
         let state = controller.appState
-        let currentQuietAppIDs = CotypistQuietApps.chosen + CotypistQuietApps.running(excluding: []).map(\.bundleID)
+        let currentQuietAppIDs = AutoTypeQuietApps.chosen + AutoTypeQuietApps.running(excluding: []).map(\.bundleID)
         let calendars = state.availableEventKitCalendars.map { [$0.id, $0.sourceTitle, $0.title] }
         let choices = [state.openRouterSummaryModels, state.openRouterTranscriptionModels]
             .map { $0.flatMap { [$0.id, $0.label] } }

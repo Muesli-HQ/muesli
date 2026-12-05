@@ -128,7 +128,7 @@ struct SettingsView: View {
 
     let appState: AppState
     let controller: MuesliController
-    @ObservedObject private var cotypist = CotypistSetup.shared
+    @ObservedObject private var autoType = AutoTypeSetup.shared
 
     private enum OpenAIConnectionTestState: Equatable {
         case idle
@@ -251,9 +251,9 @@ struct SettingsView: View {
         }
         if selected == .selectedModelBuffered {
             guard appState.selectedMeetingTranscriptionBackend.supportsBufferedLiveTranscription else {
-                return "Choose Parakeet or Whisper as the final model to enable this preview."
+                return "Choose a downloaded Parakeet, Whisper, or Bodhan meeting model to show live captions."
             }
-            return "Previews the selected Parakeet or Whisper model while recording. Completed segments remain authoritative."
+            return "Shows live captions using your meeting model. Wording may change in the saved transcript."
         }
         return "Adds a low-latency preview."
     }
@@ -463,7 +463,7 @@ struct SettingsView: View {
                 stopPermissionMonitoring()
             }
             .onChange(of: appState.selectedTab) { _, tab in
-                if tab != .settings { appState.requestsPermissionsSettings = false }
+                if tab != .settings { appState.requestsPermissionsSettings = false; appState.requestsMCPSettings = false }
                 if tab == .settings {
                     selectedPane = appState.selectedSettingsPane
                     refreshDownloadedModelOptions(force: true)
@@ -476,11 +476,19 @@ struct SettingsView: View {
             }
             .onChange(of: selectedPane) { _, pane in
                 if pane != .general { appState.requestsPermissionsSettings = false }
+                if pane != .experimental { appState.requestsMCPSettings = false }
                 appState.selectedSettingsPane = pane
                 calendarPermission.refresh()
                 if pane == .dictation || pane == .meetings {
                     loadCachedAudioInputDevices()
                 }
+            }
+            .task(id: appState.requestsMCPSettings && selectedPane == .experimental && appState.selectedTab == .settings) {
+                guard appState.requestsMCPSettings else { return }
+                await Task.yield()
+                guard !Task.isCancelled, selectedPane == .experimental, appState.selectedTab == .settings else { return }
+                scrollProxy.scrollTo("settings.mcpConnections", anchor: .top)
+                appState.requestsMCPSettings = false
             }
             .task(id: appState.requestsPermissionsSettings && selectedPane == .general && appState.selectedTab == .settings) {
                 guard appState.requestsPermissionsSettings, selectedPane == .general,
@@ -632,8 +640,8 @@ struct SettingsView: View {
     }
 
     private func backendOptions(including selection: BackendOption) -> [BackendOption] {
-        var options = downloadedBackendOptions
-        if !options.contains(where: { $0 == selection }) {
+        var options = downloadedBackendOptions.filter(\.supportsDictation)
+        if selection.supportsDictation, !options.contains(where: { $0 == selection }) {
             options.insert(selection, at: 0)
         }
         return options
@@ -1439,7 +1447,7 @@ struct SettingsView: View {
                 settingsControl("cleanup_chatgpt_model")
             }
             let model = TranscriptCleanupClient.configuredModel(for: backend, config: appState.config)
-            if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+            if !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: model).isEmpty {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Thinking", controlWidth: meetingControlWidth) {
                     settingsControl("cleanup_thinking")
@@ -1461,7 +1469,7 @@ struct SettingsView: View {
                 settingsControl("cleanup_openai_model")
             }
             let model = TranscriptCleanupClient.configuredModel(for: backend, config: appState.config)
-            if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+            if !ReasoningEffortPolicy.openAI.selectableEfforts(for: model).isEmpty {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Thinking", controlWidth: meetingControlWidth) {
                     settingsControl("cleanup_thinking")
@@ -1640,7 +1648,7 @@ struct SettingsView: View {
                 let model = appState.config.chatGPTModel.isEmpty
                     ? (SummaryModelPreset.chatGPTModels.first?.id ?? "")
                     : appState.config.chatGPTModel
-                if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+                if !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: model).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("summary_thinking")
@@ -1663,7 +1671,7 @@ struct SettingsView: View {
                 let model = appState.config.openAIModel.isEmpty
                     ? (SummaryModelPreset.openAIModels.first?.id ?? "")
                     : appState.config.openAIModel
-                if !ReasoningEffortPolicy.selectableEfforts(for: model).isEmpty {
+                if !ReasoningEffortPolicy.openAI.selectableEfforts(for: model).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("summary_thinking")
@@ -2009,38 +2017,38 @@ struct SettingsView: View {
         }
     }
 
-    /// Cotypist (experimental, dev builds): on means its input source is active. Turning it on
+    /// AutoType (experimental, dev builds): on means its input source is active. Turning it on
     /// selects it, or opens Keyboard settings with a guide until the user has added it.
-    private var cotypistSettingsSection: some View {
-        settingsSection("Cotypist", newFeature: .cotypist) {
-            settingsCompactRow("Typeahead suggestions", description: cotypistStatus) {
+    private var autoTypeSettingsSection: some View {
+        settingsSection("AutoType", newFeature: .autoType) {
+            settingsCompactRow("Typeahead suggestions", description: autoTypeStatus) {
                 settingsControl("cotypist_enabled")
             }
-            if cotypist.state == .addingInputSource {
+            if autoType.state == .addingInputSource {
                 compactActionButton("Show setup guide", systemImage: "keyboard") {
-                    cotypist.showGuide()
+                    autoType.showGuide()
                 }
                 .padding(.bottom, MuesliTheme.spacing12)
             }
-            if cotypist.modelState != .ready {
-                cotypistModelRow
+            if autoType.modelState != .ready {
+                autoTypeModelRow
                     .padding(.bottom, MuesliTheme.spacing12)
             }
-            if cotypist.state == .on {
-                cotypistKeyHints
+            if autoType.state == .on {
+                autoTypeKeyHints
                     .padding(.bottom, MuesliTheme.spacing12)
-                cotypistOptions
+                autoTypeOptions
             }
         }
-        .id(FeatureTourTarget.cotypistSettings.rawValue)
-        .featureTourTarget(.cotypistSettings)
+        .id(FeatureTourTarget.autoTypeSettings.rawValue)
+        .featureTourTarget(.autoTypeSettings)
     }
 
-    /// Shown only while Cotypist is on: off, none of them do anything.
+    /// Shown only while AutoType is on: off, none of them do anything.
     @ViewBuilder
-    private var cotypistOptions: some View {
+    private var autoTypeOptions: some View {
         Divider().background(MuesliTheme.surfaceBorder)
-        cotypistModelLine
+        autoTypeModelLine
         Divider().background(MuesliTheme.surfaceBorder)
         settingsRow("Suggestion length") {
             settingsControl("cotypist_length")
@@ -2050,13 +2058,13 @@ struct SettingsView: View {
             settingsControl("cotypist_frequency")
         }
         Divider().background(MuesliTheme.surfaceBorder)
-        settingsCompactRow("Finish half-typed words", description: appState.config.cotypistCompleteWords
+        settingsCompactRow("Finish half-typed words", description: appState.config.autoTypeCompleteWords
             ? "Pause inside a word to see the rest of it."
             : "Off: suggestions appear only after a space or punctuation.") {
             settingsControl("cotypist_complete_words")
         }
-        if appState.config.cotypistCompleteWords {
-            cotypistSubRow("Pause before completing") {
+        if appState.config.autoTypeCompleteWords {
+            autoTypeSubRow("Pause before completing") {
                 settingsControl("cotypist_word_pause")
             }
         }
@@ -2065,27 +2073,27 @@ struct SettingsView: View {
             settingsControl("cotypist_screen_context")
         }
         Divider().background(MuesliTheme.surfaceBorder)
-        cotypistQuietApps
+        autoTypeQuietApps
             .padding(.top, MuesliTheme.spacing4)
     }
 
-    private var cotypistStatus: String {
-        switch cotypist.state {
+    private var autoTypeStatus: String {
+        switch autoType.state {
         case .on:
             "Suggests the next words as you type, in any app."
         case .addingInputSource:
-            cotypist.suggestsRelogin
-                ? "\(CotypistSetup.displayName) isn't listed yet. Log out and back in, then turn this on again."
-                : "Add \(CotypistSetup.displayName) in Keyboard settings. It turns on as soon as it's added."
+            autoType.suggestsRelogin
+                ? "\(AutoTypeSetup.displayName) isn't listed yet. Log out and back in, then turn this on again."
+                : "Add \(AutoTypeSetup.displayName) in Keyboard settings. It turns on as soon as it's added."
         case .off:
             "Local typeahead in every app, running on this Mac."
         }
     }
 
     /// The selected typeahead model, until it's on this Mac: its size, download progress, or what
-    /// went wrong. Models › Cotypist has the full choice.
-    private var cotypistModelRow: some View {
-        let model = appState.config.cotypistModel
+    /// went wrong. Models › AutoType has the full choice.
+    private var autoTypeModelRow: some View {
+        let model = appState.config.autoTypeModel
         return HStack(spacing: MuesliTheme.spacing12) {
             Image(systemName: "cpu")
                 .font(.system(size: 14))
@@ -2094,7 +2102,7 @@ struct SettingsView: View {
                 Text("Typeahead model: \(model.label)")
                     .font(MuesliTheme.font(size: 13, weight: .medium))
                     .foregroundStyle(MuesliTheme.textPrimary)
-                switch cotypist.modelState {
+                switch autoType.modelState {
                 case .downloading(let fraction):
                     ProgressView(value: fraction).tint(MuesliTheme.accent)
                     SettingsNote("Downloading… \(Int(fraction * 100))% of \(model.sizeLabel)")
@@ -2103,15 +2111,15 @@ struct SettingsView: View {
                 case .unavailable:
                     SettingsNote("Coming soon. Choose another model in Models.")
                 default:
-                    SettingsNote("\(model.sizeLabel). Runs on this Mac; downloaded when you turn Cotypist on.")
+                    SettingsNote("\(model.sizeLabel). Runs on this Mac; downloaded when you turn AutoType on.")
                 }
             }
             Spacer(minLength: 0)
-            switch cotypist.modelState {
+            switch autoType.modelState {
             case .missing, .failed:
-                compactActionButton("Download", systemImage: "arrow.down.circle") { cotypist.downloadModelIfNeeded() }
+                compactActionButton("Download", systemImage: "arrow.down.circle") { autoType.downloadModelIfNeeded() }
             default:
-                compactActionButton("Models", systemImage: "square.stack.3d.up") { controller.showModels(category: .cotypist) }
+                compactActionButton("Models", systemImage: "square.stack.3d.up") { controller.showModels(category: .autoType) }
             }
         }
         .padding(MuesliTheme.spacing12)
@@ -2119,23 +2127,23 @@ struct SettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
     }
 
-    /// The model in use, with a way to change it, once Cotypist is set up.
-    private var cotypistModelLine: some View {
+    /// The model in use, with a way to change it, once AutoType is set up.
+    private var autoTypeModelLine: some View {
         settingsCompactRow("Model") {
             HStack(spacing: MuesliTheme.spacing8) {
-                Text(appState.config.cotypistModel.label)
+                Text(appState.config.autoTypeModel.label)
                     .font(MuesliTheme.callout())
                     .foregroundStyle(MuesliTheme.textSecondary)
-                compactActionButton("Change", systemImage: "square.stack.3d.up") { controller.showModels(category: .cotypist) }
+                compactActionButton("Change", systemImage: "square.stack.3d.up") { controller.showModels(category: .autoType) }
             }
         }
     }
 
-    /// The keys, shown once Cotypist is on.
-    private var cotypistKeyHints: some View {
+    /// The keys, shown once AutoType is on.
+    private var autoTypeKeyHints: some View {
         HStack(spacing: MuesliTheme.spacing16) {
-            cotypistKeyHint(["Tab"], "Accept")
-            cotypistKeyHint(["⌥", "→"], "Accept one word")
+            autoTypeKeyHint(["Tab"], "Accept")
+            autoTypeKeyHint(["⌥", "→"], "Accept one word")
             Text("Keep typing to ignore")
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
@@ -2143,7 +2151,7 @@ struct SettingsView: View {
         }
     }
 
-    private func cotypistKeyHint(_ keys: [String], _ action: String) -> some View {
+    private func autoTypeKeyHint(_ keys: [String], _ action: String) -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 3) {
                 ForEach(keys, id: \.self) { key in
@@ -2165,28 +2173,28 @@ struct SettingsView: View {
     }
 
     /// A setting that refines the row above it: indented, without its own divider.
-    private func cotypistSubRow(_ label: String, @ViewBuilder control: () -> some View) -> some View {
+    private func autoTypeSubRow(_ label: String, @ViewBuilder control: () -> some View) -> some View {
         settingsRow(label, control: control)
             .padding(.leading, MuesliTheme.spacing16)
             .padding(.bottom, MuesliTheme.spacing4)
     }
 
-    // MARK: Cotypist quiet apps
+    // MARK: AutoType quiet apps
 
-    private var cotypistQuietApps: some View {
-        let quiet = appState.config.cotypistDisabledApps
-        let recommended = CotypistQuietApps.recommended(excluding: quiet)
+    private var autoTypeQuietApps: some View {
+        let quiet = appState.config.autoTypeDisabledApps
+        let recommended = AutoTypeQuietApps.recommended(excluding: quiet)
         return VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
-            settingsCompactRow("Quiet in these apps", description: "Cotypist won't suggest anything in apps you add here.") {
-                cotypistAddAppMenu(excluding: quiet)
+            settingsCompactRow("Quiet in these apps", description: "AutoType won't suggest anything in apps you add here.") {
+                autoTypeAddAppMenu(excluding: quiet)
             }
             if quiet.isEmpty {
-                cotypistQuietAppsEmptyState
+                autoTypeQuietAppsEmptyState
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: MuesliTheme.spacing8)],
                           alignment: .leading, spacing: MuesliTheme.spacing8) {
                     ForEach(quiet, id: \.self) { bundleID in
-                        cotypistQuietAppChip(bundleID)
+                        autoTypeQuietAppChip(bundleID)
                     }
                 }
             }
@@ -2196,7 +2204,7 @@ struct SettingsView: View {
                         .font(MuesliTheme.caption())
                         .foregroundStyle(MuesliTheme.textSecondary)
                     ForEach(recommended, id: \.self) { bundleID in
-                        cotypistRecommendedAppButton(bundleID)
+                        autoTypeRecommendedAppButton(bundleID)
                     }
                     Spacer(minLength: 0)
                 }
@@ -2205,7 +2213,7 @@ struct SettingsView: View {
         .padding(.bottom, MuesliTheme.spacing4)
     }
 
-    private var cotypistQuietAppsEmptyState: some View {
+    private var autoTypeQuietAppsEmptyState: some View {
         HStack(spacing: MuesliTheme.spacing12) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 18))
@@ -2227,17 +2235,17 @@ struct SettingsView: View {
         )
     }
 
-    private func cotypistQuietAppChip(_ bundleID: String) -> some View {
-        let name = CotypistQuietApps.name(of: bundleID)
+    private func autoTypeQuietAppChip(_ bundleID: String) -> some View {
+        let name = AutoTypeQuietApps.name(of: bundleID)
         return HStack(spacing: MuesliTheme.spacing8) {
-            cotypistAppIcon(bundleID, size: 20)
+            autoTypeAppIcon(bundleID, size: 20)
             Text(name)
                 .font(MuesliTheme.callout())
                 .foregroundStyle(MuesliTheme.textPrimary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button {
-                controller.setSettingFromUI(CotypistQuietApps.settingID(bundleID), value: "off")
+                controller.setSettingFromUI(AutoTypeQuietApps.settingID(bundleID), value: "off")
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .bold))
@@ -2247,7 +2255,7 @@ struct SettingsView: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("Turn Cotypist back on in \(name)")
+            .help("Turn AutoType back on in \(name)")
             .accessibilityLabel("Remove \(name)")
         }
         .padding(.leading, 10)
@@ -2258,13 +2266,13 @@ struct SettingsView: View {
         .overlay(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall).strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1))
     }
 
-    private func cotypistRecommendedAppButton(_ bundleID: String) -> some View {
-        let name = CotypistQuietApps.name(of: bundleID)
+    private func autoTypeRecommendedAppButton(_ bundleID: String) -> some View {
+        let name = AutoTypeQuietApps.name(of: bundleID)
         return Button {
-            controller.setSettingFromUI(CotypistQuietApps.settingID(bundleID), value: "on")
+            controller.setSettingFromUI(AutoTypeQuietApps.settingID(bundleID), value: "on")
         } label: {
             HStack(spacing: 5) {
-                cotypistAppIcon(bundleID, size: 14)
+                autoTypeAppIcon(bundleID, size: 14)
                 Text(name).lineLimit(1)
                 Image(systemName: "plus").font(.system(size: 9, weight: .bold))
             }
@@ -2279,29 +2287,29 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Keep Cotypist quiet in \(name)")
+        .help("Keep AutoType quiet in \(name)")
     }
 
     /// Open apps first, then any app from the Applications folder.
-    private func cotypistAddAppMenu(excluding quiet: [String]) -> some View {
+    private func autoTypeAddAppMenu(excluding quiet: [String]) -> some View {
         Menu {
-            let running = CotypistQuietApps.running(excluding: quiet)
+            let running = AutoTypeQuietApps.running(excluding: quiet)
             if !running.isEmpty {
                 Section("Open apps") {
                     ForEach(running, id: \.bundleID) { app in
                         Button {
-                            controller.setSettingFromUI(CotypistQuietApps.settingID(app.bundleID), value: "on")
+                            controller.setSettingFromUI(AutoTypeQuietApps.settingID(app.bundleID), value: "on")
                         } label: {
                             Label {
                                 Text(app.name)
                             } icon: {
-                                if let icon = CotypistQuietApps.menuIcon(of: app.bundleID) { Image(nsImage: icon) }
+                                if let icon = AutoTypeQuietApps.menuIcon(of: app.bundleID) { Image(nsImage: icon) }
                             }
                         }
                     }
                 }
             }
-            Button("Choose from Applications…") { chooseCotypistQuietApp(excluding: quiet) }
+            Button("Choose from Applications…") { chooseAutoTypeQuietApp(excluding: quiet) }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
@@ -2321,24 +2329,24 @@ struct SettingsView: View {
         .fixedSize()
     }
 
-    private func chooseCotypistQuietApp(excluding quiet: [String]) {
+    private func chooseAutoTypeQuietApp(excluding quiet: [String]) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowsMultipleSelection = true
         panel.prompt = "Add"
-        panel.message = "Cotypist won't suggest anything in the apps you choose."
+        panel.message = "AutoType won't suggest anything in the apps you choose."
         panel.begin { response in
             guard response == .OK else { return }
             let chosen = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter { !quiet.contains($0) }
-            CotypistQuietApps.chosen.append(contentsOf: chosen)
-            for bundleID in chosen { controller.setSettingFromUI(CotypistQuietApps.settingID(bundleID), value: "on") }
+            AutoTypeQuietApps.chosen.append(contentsOf: chosen)
+            for bundleID in chosen { controller.setSettingFromUI(AutoTypeQuietApps.settingID(bundleID), value: "on") }
         }
     }
 
     @ViewBuilder
-    private func cotypistAppIcon(_ bundleID: String, size: CGFloat) -> some View {
-        if let icon = CotypistQuietApps.icon(of: bundleID) {
+    private func autoTypeAppIcon(_ bundleID: String, size: CGFloat) -> some View {
+        if let icon = AutoTypeQuietApps.icon(of: bundleID) {
             Image(nsImage: icon).resizable().scaledToFit().frame(width: size, height: size)
         } else {
             Image(systemName: "app.dashed")
@@ -2358,11 +2366,14 @@ struct SettingsView: View {
                 compactActionButton(controller.feedbackCaptureOwnsMicrophone ? "Finish Vidshot" : "Start Vidshot") { controller.toggleFeedbackCapture() }
                     .disabled(!appState.config.enableFeedbackCapture)
             }
+            settingsSection("MCP connections", icon: MCPConnectionIcon.image) {
+                MCPConnectionsSettings(controller: controller, claudePath: appState.config.claudeCodeExecutablePath)
+            }.id("settings.mcpConnections")
             TimeTurnerSettingsView(controller: controller, appState: appState)
             computerUseSettingsPane
             quilSettingsSection
-            if appState.settingsModelAvailability.cotypistAvailable {
-                cotypistSettingsSection
+            if appState.settingsModelAvailability.autoTypeAvailable {
+                autoTypeSettingsSection
             }
         }
     }
@@ -2400,7 +2411,7 @@ struct SettingsView: View {
                             ? appState.settingsModelAvailability.localPlannerIDs
                             : Set(SummaryModelPreset.computerUsePlannerModels.map(\.id)))
                 }
-                if !isLocalPlanner, !ReasoningEffortPolicy.selectableEfforts(for: plannerModel).isEmpty {
+                if !isLocalPlanner, !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: plannerModel).isEmpty {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow("Thinking", controlWidth: meetingControlWidth) {
                         settingsControl("cua_thinking")
@@ -2440,6 +2451,10 @@ struct SettingsView: View {
             meetingSummarySettingsSection
 
             settingsSection("Meeting Notes") {
+                settingsCompactRow("Use vocabulary in meeting transcripts and notes", description: "Apply saved spellings and aliases when transcribing or re-transcribing a meeting.") {
+                    settingsControl("use_vocabulary_in_meeting_notes")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Default template", controlWidth: meetingControlWidth) {
                     settingsControl("meeting_template")
                 }

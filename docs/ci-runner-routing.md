@@ -15,6 +15,13 @@ triggering actor (`github.actor`) is `pHequals7`:
 | Explicit manual Blacksmith cache warm-up on `main` by `pHequals7` | Blacksmith |
 | All other workflows and fork-repository runs | GitHub |
 
+## Native test groups
+
+On the default hosted path, one `macos-26` job prepares the Swift test build
+and Metal library once. It runs core, dictation-transcription and meetings in
+separate processes using that build. The job checks each group’s reported
+methods against SwiftPM discovery. Its result feeds the required `ci-gate`.
+
 ## Accelerate a selected PR
 
 Add the repository label `ci:blacksmith`, either in the PR sidebar or with:
@@ -144,19 +151,32 @@ Deployment: install the PR tests workflow in Muesli-HQ/muesli-private-ci on
 main. Create a public-repo environment named m5-dispatch restricted to the
 main branch; store M5_DISPATCH_TOKEN there (a fine-grained token restricted
 to the private repository, Actions read/write). Never put this credential
-in public repository secrets or a PR job. Start the runner as githubci via
-SSH with `cd ~/actions-runner && ./run.sh` for the desired work period.
+in public repository secrets or a PR job. Log in to the macOS desktop as
+`githubci` so the runner's LaunchAgent starts and the native UI tests have
+access to AppKit's pasteboard service. The desktop can stay locked.
+The LaunchAgent uses `caffeinate -i` to keep the Mac available for jobs.
+The private workflow runs the core and dictation/transcription shards under
+`caffeinate -du` to wake the display and hold it awake until each shard exits.
+Between those steps the display can sleep normally.
 Only after configuration, enable the repository variable M5_CI_ENABLED=true.
 An offline runner can queue work; removal of the label replaces the public
 check, and already-running private tests can be cancelled in private Actions.
 The gate requires success for the current attempt and merge SHA. Use the
 ordinary hosted run if a self-hosted test fails; investigate the discrepancy.
 
-The all-macOS protocol uses the private `pr-macos.yml` workflow and a
-`m5-macos/<run>/<attempt>/<merge>` status. Deploy that private workflow before
-merging public routing changes. Earlier PR revisions continue to use
-`pr-tests.yml` and their original status, so a tests-only result cannot satisfy
-the expanded macOS gate. Draft PRs skip release compilation in both routes.
+The PR check is named **macOS build and tests (M5)**. The dispatcher reads
+the merge SHA from its verification step and runs the private `pr-macos.yml`
+workflow. It publishes **M5 runner result** on the tested merge commit with
+a link to the public run attempt. The waiting job checks that link and the
+status author so a previous attempt cannot satisfy the current gate. The
+dispatcher also recognizes the previous M5 job names for open PRs.
+
+The private workflow prepares the Swift test products and Metal library once
+in the M5's persistent debug scratch directory. Core, dictation/transcription,
+and meetings each run the shared shard script with `--reuse-build`, including
+its test coverage audit. A preparation failure skips all three shards. A test
+failure still allows the remaining shards to run. Draft PRs skip release
+compilation in both routes.
 Cache roots live under the runner account's Library/Caches directory and remain
 on the Mac. Architecture/toolchain changes select a new root. LocalVQE uses a
 build-script fingerprint and validates the complete runtime before reuse.
