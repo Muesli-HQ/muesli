@@ -117,11 +117,39 @@ final class AutoTypeService {
             log("input method copy failed signature validation; not registered")
             return
         }
-        // Text Input Sources is main-thread API; only the copy and the signature check run here.
+        // Builds before the rename installed the same input method as "<App> Cotypist.app". Two
+        // copies with one bundle ID leave the input menu showing the old name, so drop that copy,
+        // but only once the new copy has passed validation: a rejected copy keeps the old one working.
+        if let legacy = legacyInputMethodCopy(in: folder, embedded: embedded) {
+            do {
+                let helperID = (Bundle.main.bundleIdentifier ?? "com.muesli.app") + ".inputmethod.Cotypist"
+                NSRunningApplication.runningApplications(withBundleIdentifier: helperID)
+                    .filter { $0.bundleURL?.standardizedFileURL == legacy.standardizedFileURL }
+                    .forEach { $0.forceTerminate() }
+                try fileManager.removeItem(at: legacy)
+                log("removed the input method copy from before the rename")
+            } catch {
+                log("could not remove the input method copy from before the rename: \(error)")
+            }
+        }
+        // Text Input Sources is main-thread API; the copy, the signature check and the clean-up run here.
         DispatchQueue.main.async {
             let status = TISRegisterInputSource(installed as CFURL)
             log("registered input method (status \(status), \(upToDate ? "up to date" : "installed"))")
         }
+    }
+
+    /// The copy of this app's input method installed under its name from before the rename
+    /// ("<App> Cotypist.app"), if one is there. Only a bundle with the embedded helper's bundle ID
+    /// counts, so another lane's or another app's input method is never touched.
+    nonisolated static func legacyInputMethodCopy(in folder: URL, embedded: URL,
+                                                  appName: String = AppIdentity.displayName) -> URL? {
+        let legacy = folder.appendingPathComponent("\(appName) Cotypist.app")
+        guard let id = Bundle(url: embedded)?.bundleIdentifier,
+              FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Contents/Info.plist").path),
+              Bundle(url: legacy)?.bundleIdentifier == id
+        else { return nil }
+        return legacy
     }
 
     /// The installed copy's signature is intact and satisfies the embedded helper's designated
