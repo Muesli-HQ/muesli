@@ -129,13 +129,19 @@ actor GemmaNativeAudioTranscriber {
     // must not share mutable MLX state while generation is consuming its cache.
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    // MLX caches freed Metal buffers process-wide, up to most of RAM by default.
+    // Each request has a different shape, so they are rarely reused; return them
+    // when an operation ends. Engines that never began loading a model skip this.
+    private var usedMLX = false
     private func acquire() async {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         else { busy = true }
     }
     private func release() {
+        if usedMLX { Memory.clearCache(); usedMLX = loaded != nil }
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
+    func markUsedMLXForTesting() { usedMLX = true }
     func shutdown() async {
         await acquire(); defer { release() }
         loaded = nil
@@ -204,6 +210,7 @@ actor GemmaNativeAudioTranscriber {
         if model.isCleanupOnly { object.removeValue(forKey: "audio_config") }
         let config = try JSONDecoder().decode(Gemma4UnifiedConfiguration.self,
             from: JSONSerialization.data(withJSONObject: object))
+        usedMLX = true
         let backbone = Gemma4Unified(config)
         let baseConfig = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         var weights = try MLX.loadArrays(url: directory.appendingPathComponent("model.safetensors"))
