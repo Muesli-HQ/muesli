@@ -37,8 +37,8 @@ struct CleanupModelUpdateTests {
         let latest = CleanupModelCatalog.bundledLatest
         #expect(latest[CleanupModelSlot.liteID]?.sequence == 15)
         #expect(latest[CleanupModelSlot.liteID]?.revision == "a9f44b724f67ece8194be572c306ce00a60058cb")
-        #expect(latest[CleanupModelSlot.proQwenID]?.version == "v14")
-        #expect(latest[CleanupModelSlot.proQwenID]?.revision == "d627bb292c62c89a1e28bb25788e97f094c01064")
+        #expect(latest[CleanupModelSlot.proQwenID]?.version == "Pro Cleanup")
+        #expect(latest[CleanupModelSlot.proQwenID]?.revision == "22c1cc18639f4ef289cb49b67c7a1554b5f70f42")
         #expect(latest[CleanupModelSlot.proLFMID]?.runtime == .mlxLFM3)
         for slot in CleanupModelSlot.all where slot.runtime == .mlxQwen35 {
             #expect(slot.bundled.validationFailure(for: slot, appVersion: "0.0.1") == nil)
@@ -48,6 +48,7 @@ struct CleanupModelUpdateTests {
         for option in PostProcessorOption.all {
             guard let slot = option.cleanupSlot else { continue }
             #expect(slot.bundled.files[0].path == option.filename)
+            #expect(slot.bundled.artifact.files[0].remoteURL == option.downloadURL)
         }
     }
 
@@ -61,7 +62,7 @@ struct CleanupModelUpdateTests {
         let latest = try CleanupModelCatalog.latestReleases(catalog: data, signature: signature,
             publicKey: publicKey, appVersion: "1.0.0")
         #expect(latest[CleanupModelSlot.liteID] == newer)
-        #expect(latest[CleanupModelSlot.proQwenID] == CleanupModelRelease.qwen2BV14)
+        #expect(latest[CleanupModelSlot.proQwenID] == CleanupModelRelease.qwen2BV15)
 
         var tampered = data
         tampered.append(contentsOf: Array(" ".utf8))
@@ -117,11 +118,17 @@ struct CleanupModelUpdateTests {
             .appendingPathComponent("docs/models/cleanup-models.json")
         let data = try Data(contentsOf: url)
         let document = try JSONDecoder().decode(CleanupModelCatalog.Document.self, from: data)
+        let proQwen = try #require(document.releases.first { $0.slot == CleanupModelSlot.proQwenID })
+        #expect(proQwen.sequence >= CleanupModelRelease.qwen2BV15.sequence)
         for release in document.releases {
             let slot = try #require(CleanupModelSlot.slot(id: release.slot))
             #expect(release.validationFailure(for: slot, appVersion: "0.8.7") == nil)
             if release.slot == CleanupModelSlot.liteID {
                 #expect(release.version == "Cleanup Lite")
+            }
+            if release.revision == CleanupModelRelease.qwen2BV15.revision {
+                #expect(release.version == "Pro Cleanup")
+                #expect(release.validationFailure(for: slot, appVersion: "0.8.6") != nil)
             }
             if release.sequence == slot.bundled.sequence {
                 #expect(Set(release.files.map(\.path)) == Set(slot.bundled.files.map(\.path)))
@@ -252,8 +259,11 @@ struct CleanupModelUpdateTests {
             CleanupModelSlot.proQwenID: .qwen2BV14,
             CleanupModelSlot.proLFMID: .lfmV12,
         ]
-        #expect(Set(library.cleanupModelUpdates.keys) == [CleanupModelSlot.liteID, CleanupModelSlot.proLFMID])
+        #expect(Set(library.cleanupModelUpdates.keys) == [CleanupModelSlot.liteID, CleanupModelSlot.proQwenID, CleanupModelSlot.proLFMID])
         #expect(library.cleanupModelUpdates[CleanupModelSlot.liteID] == .qwen08V15)
+        #expect(library.cleanupModelUpdates[CleanupModelSlot.proQwenID] == .qwen2BV15)
+        library.installedCleanupReleases[CleanupModelSlot.proQwenID] = .qwen2BV15
+        #expect(library.cleanupModelUpdates[CleanupModelSlot.proQwenID] == nil)
     }
 
     @Test func catalogSkipsEntriesThisBuildCannotDecode() throws {

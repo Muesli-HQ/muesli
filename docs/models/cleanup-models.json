@@ -50,16 +50,16 @@
     },
     {
       "slot": "qwen35-2b-cleanup-v12",
-      "version": "v14",
-      "sequence": 14,
+      "version": "Pro Cleanup",
+      "sequence": 15,
       "runtime": "mlx-qwen3.5",
-      "repo": "Muesli-HQ/qwen35-2b-muesli-cleanup-v14-mlx-8bit",
-      "revision": "d627bb292c62c89a1e28bb25788e97f094c01064",
+      "repo": "Muesli-HQ/qwen35-2b-muesli-cleanup-v15-mlx-8bit",
+      "revision": "22c1cc18639f4ef289cb49b67c7a1554b5f70f42",
       "files": [
         {
           "path": "model.safetensors",
-          "size": 2000043057,
-          "sha256": "286394c25ce248eed049bc5f55d1bc2aa5f52496a09a1a037c159d78984e3a3f"
+          "size": 2000033219,
+          "sha256": "7ae1a3261d495681a1d0fda4eba92f478d0f72890a97fc98f9fbd4c23a0bd57c"
         },
         {
           "path": "chat_template.jinja",
@@ -68,8 +68,8 @@
         },
         {
           "path": "config.json",
-          "size": 2733,
-          "sha256": "cc0f503cbdbc753495dcdcc755a4b5f91fc1948020f5e902878658b1fb392aef"
+          "size": 1979,
+          "sha256": "76ad7a8f5534b0a2dbc117db89f4dc24f4ab3bc75b914d32734d81ecfce1d83c"
         },
         {
           "path": "generation_config.json",
@@ -78,8 +78,8 @@
         },
         {
           "path": "model.safetensors.index.json",
-          "size": 60786,
-          "sha256": "54d94d008c07e39846c0b454f68055622bb635a0623b51bce86d724e18733aab"
+          "size": 48245,
+          "sha256": "8875ef10b670a1fd491ef3e9b762dae2f140e9d3a0874471863e54caf8c0511f"
         },
         {
           "path": "tokenizer.json",
@@ -88,11 +88,12 @@
         },
         {
           "path": "tokenizer_config.json",
-          "size": 1253,
-          "sha256": "62c19988f1acd7a4444246d3efac4092dd5d1f23b492fcefceed74d9d2f5cd27"
+          "size": 1466,
+          "sha256": "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"
         }
       ],
-      "notes": "Better list and number formatting, and more accurate use of screen context."
+      "notes": "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
+      "minimum_app_version": "0.8.7"
     },
     {
       "slot": "lfm25-cleanup-v12",

@@ -249,7 +249,7 @@ actor GemmaNativeAudioTranscriber {
         }
         let specs = try tools.map { try $0.mapValues(sendable) }
         let parameters = GenerateParameters(maxTokens: request.base.maxOutputTokens, temperature: 0, topK: 1,
-            prefill: .init(stepSize: 2048, chunking: .remainder),
+            prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder),
             toolCallPolicy: .init(recovery: .disabled, validation: .strict))
         var modelConfiguration = context.configuration
         modelConfiguration.toolCallFormat = .gemma4
@@ -401,7 +401,7 @@ actor GemmaNativeAudioTranscriber {
     }
     private func generateRaw(input: LMInput, cache: [KVCache]? = nil, model: Gemma4LiteRTModel, context: ModelContext,
                              block: Int, maxTokens: Int, speechOnly: Bool = false) async throws -> (String, GenerateCompletionInfo, Int) {
-        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: 2048, chunking: .remainder))
+        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder))
         let stream: AsyncStream<TokenGeneration>
         let generationTask: Task<Void, Never>?
         let block = try await effectiveBlock(model: model, requested: block)
@@ -458,7 +458,7 @@ actor GemmaNativeAudioTranscriber {
         var pos = 0
         while pos < ids.count - 1 {
             try Task.checkCancellation()
-            let end = min(pos + 2048, ids.count - 1)
+            let end = min(pos + MLXAttentionPrefill.splitHeadTokenLimit, ids.count - 1)
             _ = context.model(MLXArray(Array(ids[pos..<end])).reshaped(1, -1), cache: cache)
             eval(cache); pos = end
         }
