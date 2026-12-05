@@ -2103,10 +2103,11 @@ struct HotkeyConfig: Codable, Equatable {
         return Self.supportedCombinationModifiers(from: NSEvent.ModifierFlags(rawValue: raw))
     }
 
-    /// Dictation accepts one bare modifier, or a chord of a supported key with any
-    /// modifiers except Shift alone, which would capture ordinary typing. Command
-    /// alone is limited to keys that never type a letter: Automatic paste sends
-    /// Command plus whichever key types "v" in the current layout.
+    /// Dictation accepts one bare modifier, a standalone F13-F20 key, or a chord
+    /// of a supported key with any modifiers except Shift alone, which would
+    /// capture ordinary typing. Command alone is limited to keys that never
+    /// type a letter: Automatic paste sends Command plus whichever key types
+    /// "v" in the current layout.
     var isValidDictationShortcut: Bool {
         guard combinationModifiers != nil || combinationKeyCode != nil else {
             return Self.label(for: keyCode) != nil
@@ -2114,11 +2115,18 @@ struct HotkeyConfig: Codable, Equatable {
         guard let modifiers = resolvedCombinationModifiers,
               let combinationKeyCode,
               Self.keyLabel(for: combinationKeyCode) != nil else { return false }
+        if modifiers.isEmpty {
+            return Self.standaloneDictationKeyCodes.contains(combinationKeyCode)
+        }
         if modifiers == .command {
             return Self.layoutIndependentKeyCodes.contains(combinationKeyCode)
         }
         return !modifiers.subtracting(.shift).isEmpty
     }
+
+    /// F13-F20 are absent from most keyboards and commonly emitted by dedicated
+    /// hardware or remappers, so a lone press is safe for press-to-toggle.
+    static let standaloneDictationKeyCodes: Set<UInt16> = [105, 107, 113, 106, 64, 79, 80, 90]
 
     /// Digits, Space, arrows, and function keys.
     private static let layoutIndependentKeyCodes: Set<UInt16> = [

@@ -52,6 +52,31 @@ struct HotkeyShortcutRecorderTests {
         #expect(!recorder.requiresCombination)
     }
 
+    @Test("toggle setup accepts F13-F20 alone, but not other unmodified keys")
+    func toggleAcceptsStandaloneDedicatedFunctionKeys() throws {
+        for keyCode: UInt16 in [105, 107, 113, 106, 64, 79, 80, 90] {
+            var capture = HotkeyShortcutCaptureState(target: .dictation, requiresCombination: true)
+            capture.keyDown(keyCode: keyCode, flags: [], isRepeat: false)
+            capture.keyUp(keyCode: keyCode, flags: [])
+            #expect(capture.completed == .combination(modifiers: [], keyCode: keyCode))
+        }
+
+        var ordinaryFunctionKey = HotkeyShortcutCaptureState(target: .dictation, requiresCombination: true)
+        ordinaryFunctionKey.keyDown(keyCode: 122, flags: [], isRepeat: false)
+        ordinaryFunctionKey.keyUp(keyCode: 122, flags: [])
+        #expect(ordinaryFunctionKey.completed == nil)
+
+        var holdCapture = HotkeyShortcutCaptureState(target: .dictation)
+        holdCapture.keyDown(keyCode: 90, flags: [], isRepeat: false)
+        holdCapture.keyUp(keyCode: 90, flags: [])
+        #expect(holdCapture.completed == nil)
+
+        #expect(ShortcutAssignment.dictation.hotkey(for: "f20")
+                == .combination(modifiers: [], keyCode: 90))
+        #expect(ShortcutAssignment.dictation.hotkey(for: "f12") == nil)
+        #expect(ShortcutAssignment.value(for: .combination(modifiers: [], keyCode: 90)) == "f20")
+    }
+
     @Test("cancelling toggle setup clears its intent without saving")
     func cancelToggleSetup() throws {
         var handler: ((NSEvent) -> NSEvent?)?
