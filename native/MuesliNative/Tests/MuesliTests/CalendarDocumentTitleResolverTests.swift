@@ -11,9 +11,24 @@ struct CalendarDocumentTitleResolverTests {
         #expect(CalendarDocumentTitleResolver.pageTitle("<title>Sign in - Google Accounts</title>") == nil)
         #expect(CalendarDocumentTitleResolver.pageTitle("<title>Google Sheets</title>") == nil)
         #expect(CalendarDocumentTitleResolver.pageTitle("<title>Access denied</title>") == nil)
+        #expect(CalendarDocumentTitleResolver.pageTitle("<title>Access denied - Google Docs</title>") == nil)
         #expect(CalendarDocumentTitleResolver.pageTitle("<title>Google Docs: Sign-in</title>") == nil)
         #expect(CalendarDocumentTitleResolver.pageTitle("<title>Login flow redesign - Google Docs</title>") == "Login flow redesign")
         #expect(CalendarDocumentTitleResolver.pageTitle("<title>Request access workflow - Google Sheets</title>") == "Request access workflow")
+    }
+
+    @Test func expiredTitleFallsBackWhenTheNextLookupFails() async throws {
+        let counter = MetadataCounter()
+        let resolver = CalendarDocumentTitleResolver { _ in
+            await counter.increment()
+            return await counter.count == 1 ? "Agenda" : nil
+        }
+        let document = try #require(CalendarInviteDocument.extract(text: "https://docs.google.com/document/d/plan/edit").first)
+        let now = Date()
+        #expect(await resolver.resolve([document], now: now))
+        #expect(resolver.title(for: document) == "Agenda")
+        #expect(await resolver.resolve([document], now: now.addingTimeInterval(3601)))
+        #expect(resolver.title(for: document) == document.title)
     }
 
     @Test func limitsMetadataDestinations() {

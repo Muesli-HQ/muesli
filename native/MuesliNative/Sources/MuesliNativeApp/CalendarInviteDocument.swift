@@ -104,7 +104,6 @@ struct CalendarInviteDocument: Equatable, Sendable {
         }
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
         parts?.host = host
-        parts?.fragment = nil
         let queryItems = parts?.queryItems?.filter { !$0.name.hasPrefix("utm_") }.sorted { $0.name < $1.name }
         parts?.queryItems = queryItems
         if parts?.queryItems?.isEmpty == true { parts?.queryItems = nil }

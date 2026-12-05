@@ -74,12 +74,12 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshCalendarPresentation() }
+            Task { @MainActor in self?.refresh() }
         }
         clockObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name.NSSystemClockDidChange, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshCalendarPresentation() }
+            Task { @MainActor in self?.refresh() }
         }
     }
 
@@ -87,6 +87,10 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     func refresh() {
         if !isTrackingMenu { needsPresentationUpdate = true }
+        if !canFetchDocumentTitles {
+            documentTitleTask?.cancel()
+            requestedDocuments = nil
+        }
         updateMenuBarTitle()
     }
 
@@ -96,8 +100,12 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         rebuildMenu()
     }
 
+    private var canFetchDocumentTitles: Bool {
+        controller.config.showInviteDocuments && controller.config.fetchInviteDocumentTitles
+    }
+
     private func resolveInviteDocumentTitles() {
-        guard controller.config.showInviteDocuments else { return }
+        guard canFetchDocumentTitles else { return }
         let now = Date()
         var events = CalendarMenuPresentation.ordered(controller.appState.visibleUpcomingCalendarEvents, now: now)
         if let featured = featuredEvent(now: now) { events.insert(featured, at: 0) }
@@ -106,18 +114,12 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         requestedDocuments = documents
         documentTitleTask?.cancel()
         documentTitleTask = Task { [weak self] in
-            guard let self else { return }
-            guard await self.documentTitles.resolve(documents), !Task.isCancelled else { return }
+            guard let self, self.canFetchDocumentTitles, !Task.isCancelled else { return }
+            _ = await self.documentTitles.resolve(documents)
+            guard !Task.isCancelled, self.canFetchDocumentTitles else { return }
             for (item, document) in self.documentMenuItems {
                 item.title = self.documentTitles.title(for: document)
             }
-        }
-    }
-
-    private func refreshCalendarPresentation() {
-        refresh()
-        Task { [weak controller] in
-            await controller?.refreshUpcomingCalendarEvents(onlyIfIdle: true)
         }
     }
 
@@ -137,7 +139,6 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         // Replacing them while the pointer is moving dismisses the open submenu.
         isTrackingMenu = true
         resolveInviteDocumentTitles()
-        refreshCalendarPresentation()
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -582,10 +583,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     func meetingActions(_ event: UnifiedCalendarEvent) -> NSMenu {
         let actions = NSMenu()
-        // Explicit availability must survive AppKit menu validation.
-        actions.autoenablesItems = false
         let payload = CalendarMenuMeetingPayload(event: event)
-        let canRecord = !controller.isMeetingRecording() && !controller.appState.isMeetingStarting
         if let url = event.meetingURL, CalendarMonitor.isMeetingURL(url) {
             let join = actionItem(title: "Join", action: #selector(MuesliController.joinCalendarMeetingFromMenuItem(_:)))
             join.representedObject = payload
@@ -593,17 +591,16 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             let record = actionItem(title: "Join & Record", action: #selector(joinAndRecordCalendarMeeting(_:)))
             record.target = self
             record.representedObject = payload
-            record.isEnabled = canRecord
             actions.addItem(record)
         }
         let record = actionItem(title: "Record Only", action: #selector(recordCalendarMeeting(_:)))
         record.target = self
         record.representedObject = payload
-        record.isEnabled = canRecord
         actions.addItem(record)
         if controller.config.showInviteDocuments {
             for document in event.documents {
-                let item = NSMenuItem(title: documentTitles.title(for: document), action: #selector(openInviteDocument(_:)), keyEquivalent: "")
+                let title = canFetchDocumentTitles ? documentTitles.title(for: document) : document.title
+                let item = NSMenuItem(title: title, action: #selector(openInviteDocument(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = document.url
                 documentMenuItems.append((item, document))

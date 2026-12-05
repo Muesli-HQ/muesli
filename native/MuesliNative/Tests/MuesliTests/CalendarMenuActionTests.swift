@@ -33,19 +33,26 @@ struct CalendarMenuActionTests {
         #expect(actions.items[3].representedObject as? URL == event.documents.first?.url)
         var genericEvent = event
         genericEvent.documents = CalendarInviteDocument.extract(text: "<a href='https://docs.google.com/spreadsheets/d/fixture/edit'>Google Sheet</a> https://tel.meet/fixture https://support.google.com/meet/answer/1")
+        // Showing a local invite link alone must not contact its provider.
+        controller.appState.upcomingCalendarEvents = [genericEvent]
+        status.menuNeedsUpdate(menu)
+        status.menuWillOpen(menu)
+        status.calendarEventsDidRefresh()
+        await Task.yield()
+        let document = try #require(genericEvent.documents.first)
+        #expect(titleResolver.title(for: document) == document.title)
+        status.menuDidClose(menu)
+        controller.updateConfig { $0.fetchInviteDocumentTitles = true }
         #expect(await titleResolver.resolve(genericEvent.documents))
         #expect(status.meetingActions(genericEvent).items.map(\.title) == ["Join", "Join & Record", "Record Only", "Quarterly plan", "Hide from muesli"])
-        // Recording actions respect the current recording state during validation.
-        let root = NSMenu()
         let record = actions.items[1]
-        actions.removeItem(record)
-        root.addItem(record)
+        let recordOnly = actions.items[2]
         controller.appState.isMeetingStarting = true
-        root.update()
-        #expect(!record.isEnabled)
+        actions.update()
+        #expect(!record.isEnabled && !recordOnly.isEnabled)
         controller.appState.isMeetingStarting = false
-        root.update()
-        #expect(record.isEnabled)
+        actions.update()
+        #expect(record.isEnabled && recordOnly.isEnabled)
         event.meetingURL = nil
         #expect(status.meetingActions(event).items.map(\.title) == ["Record Only", "Design brief", "Hide from muesli"])
         controller.updateConfig { $0.showInviteDocuments = false }

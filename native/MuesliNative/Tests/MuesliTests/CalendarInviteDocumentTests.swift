@@ -63,6 +63,14 @@ struct CalendarInviteDocumentTests {
         #expect(documents.map { $0.url.absoluteString } == [form, other, regular])
     }
 
+    @Test func fragmentRoutedDocumentsAndChimeAliases() {
+        let first = "https://app.diagrams.net/#Gfirst"
+        let second = "https://app.diagrams.net/#Gsecond"
+        let documents = CalendarInviteDocument.extract(text: [first, second, first].joined(separator: " "))
+        #expect(documents.map { $0.url.absoluteString } == [first, second])
+        #expect(CalendarMonitor.findMeetingURL(in: "Join https://chime.aws/team123")?.path == "/team123")
+    }
+
     @Test func rejectsUnsafeLinks() {
         for value in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,test", "https://user:secret@example.com/doc",
                       "https://www.google.com/url?q=javascript%3Aalert(1)", "https://www.google.com/url?q=file%3A%2F%2F%2Ftmp%2Fa"] {

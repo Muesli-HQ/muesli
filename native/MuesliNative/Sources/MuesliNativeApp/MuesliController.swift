@@ -4706,12 +4706,8 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func refreshUpcomingCalendarEvents(
-        onlyIfIdle: Bool = false,
         readEvents: @escaping @Sendable (Int, Int?, Set<String>, Date, Bool) -> [UnifiedCalendarEvent] = CalendarMonitor.upcomingEvents
     ) async -> Bool {
-        // Menu and timer reads must not supersede a calendar-change read whose
-        // caller reconciles saved attendees. Cover the read through publication.
-        guard !onlyIfIdle || calendarRefreshesInFlight == 0 else { return false }
         calendarRefreshesInFlight += 1
         defer { calendarRefreshesInFlight -= 1 }
         let refreshNow = Date()
@@ -4832,8 +4828,12 @@ public final class MuesliController: NSObject {
             Task { @MainActor in
                 self.calendarMonitor.start()
                 await self.refreshAvailableEventKitCalendars()
-                let refreshed = await self.refreshUpcomingCalendarEvents(onlyIfIdle: true)
-                guard refreshed else { return }
+                // A change-driven refresh owns attendee reconciliation. Use the
+                // current cache for this tick while that read is in flight.
+                if self.calendarRefreshesInFlight == 0 {
+                    guard await self.refreshUpcomingCalendarEvents() else { return }
+                }
+                guard !Task.isCancelled, self.calendarMonitoringStarted else { return }
                 self.checkUpcomingCalendarNotifications()
                 self.meetingMonitor.refreshState(trigger: .calendarChanged)
             }

@@ -85,6 +85,7 @@ struct CalendarMenuPresentationTests {
         #expect(!old.showNextMeetingInMenuBar)
         #expect(old.calendarMenuLabelStyle == .titleAndTime)
         #expect(old.showInviteDocuments)
+        #expect(!old.fetchInviteDocumentTitles)
         #expect(CalendarMenuLabelStyle.allCases == [.titleAndTime, .timeOnly])
         let legacy = Data(#"{"show_next_meeting_in_menu_bar":true,"calendar_menu_label_style":"icon_only"}"#.utf8)
         let migrated = try JSONDecoder().decode(AppConfig.self, from: legacy)
@@ -92,9 +93,11 @@ struct CalendarMenuPresentationTests {
         #expect(migrated.calendarMenuLabelStyle == .titleAndTime)
         var config = old
         config.calendarMenuLabelStyle = .timeOnly
+        config.fetchInviteDocumentTitles = true
         config.showInviteDocuments = false
         let roundTrip = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
         #expect(roundTrip.calendarMenuLabelStyle == .timeOnly)
         #expect(!roundTrip.showInviteDocuments)
+        #expect(roundTrip.fetchInviteDocumentTitles)
     }
 }

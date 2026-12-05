@@ -63,6 +63,7 @@ struct CalendarEventQueryTests {
             dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
             configStore: makeTestConfigStore(supportDirectory: directory))
         let now = Date()
+        controller.updateConfig { $0.fetchInviteDocumentTitles = true }
         let document = try #require(CalendarInviteDocument.extract(text: "https://docs.google.com/document/d/test/edit").first)
         let event = UnifiedCalendarEvent(id: "fresh", title: "Fixture", startDate: now, endDate: now.addingTimeInterval(1800),
             isAllDay: false, source: .eventKit, meetingURL: URL(string: "https://meet.google.com/abc-defg-hij"), documents: [document])
@@ -95,11 +96,6 @@ struct CalendarEventQueryTests {
         var startedIterator = started.makeAsyncIterator()
         _ = await startedIterator.next()
         let initialItem = try #require(menu.items.first)
-        let passive = await controller.refreshUpcomingCalendarEvents(onlyIfIdle: true) { _, _, _, _, _ in
-            Issue.record("A presentation refresh replaced the calendar-change read")
-            return []
-        }
-        #expect(!passive)
         gate.release.signal()
         #expect(await change.value)
         #expect(controller.appState.upcomingCalendarEvents.map(\.id) == ["fresh"])

@@ -478,7 +478,7 @@ final class CalendarMonitor {
                 .queryItems?.contains { $0.name.lowercased() == "mtid" && $0.value?.isEmpty == false } == true
         }
         if host == "chime.aws" || host == "www.chime.aws" {
-            return path.range(of: #"^/[0-9-]+/?$"#, options: .regularExpression) != nil
+            return path.range(of: #"^/[a-z0-9][a-z0-9-]*/?$"#, options: .regularExpression) != nil
         }
         return host == "facetime.apple.com" && path == "/join"
     }

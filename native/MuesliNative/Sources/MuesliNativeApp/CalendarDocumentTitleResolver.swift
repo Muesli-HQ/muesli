@@ -20,8 +20,7 @@ final class CalendarDocumentTitleResolver {
         return cache[document.url]?.title ?? document.title
     }
 
-    func resolve(_ documents: [CalendarInviteDocument]) async -> Bool {
-        let now = Date()
+    func resolve(_ documents: [CalendarInviteDocument], now: Date = Date()) async -> Bool {
         var seen: Set<URL> = []
         let urls = documents.filter {
             $0.needsResolvedTitle && Self.supportsMetadata($0.url)
@@ -41,7 +40,7 @@ final class CalendarDocumentTitleResolver {
             }
             guard !Task.isCancelled else { break }
             for (url, title) in results {
-                changed = changed || title != nil
+                changed = changed || cache[url]?.title != title
                 cache[url] = Entry(title: title, expires: now.addingTimeInterval(title == nil ? 900 : 3600))
             }
         }
@@ -64,6 +63,9 @@ final class CalendarDocumentTitleResolver {
         var title = CalendarInviteDocument.decodeHTML(String(html[range]))
             .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         // Avoid replacing useful fallbacks with authentication/error/product landing pages.
+        for suffix in [" - Google Sheets", " - Google Docs", " - Google Slides", " - Google Forms", " - Google Drive", " – Figma", " | Figma", " | Notion"] where title.hasSuffix(suffix) {
+            title.removeLast(suffix.count)
+        }
         let lower = title.lowercased()
         let placeholderTitles: Set<String> = [
             "sign in", "sign-in", "signin", "login", "log in", "access denied", "request access", "you need access", "page not found",
@@ -72,10 +74,7 @@ final class CalendarDocumentTitleResolver {
         ]
         guard !title.isEmpty, title.count <= 200, !placeholderTitles.contains(lower),
               !lower.hasPrefix("sign in - "), !lower.hasPrefix("error 404"), !lower.hasPrefix("error 403") else { return nil }
-        for suffix in [" - Google Sheets", " - Google Docs", " - Google Slides", " - Google Forms", " - Google Drive", " – Figma", " | Figma", " | Notion"] where title.hasSuffix(suffix) {
-            title.removeLast(suffix.count)
-        }
-        return title.isEmpty ? nil : title
+        return title
     }
 
     nonisolated private static func fetchPublicTitle(_ url: URL) async -> String? {

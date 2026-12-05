@@ -2706,6 +2706,11 @@ struct SettingsView: View {
                 settingsCompactRow("Show invite documents") {
                     settingsControl("show_invite_documents")
                 }
+                if appState.config.showInviteDocuments {
+                    settingsRow("Fetch titles from document providers", description: "Opening the menu sends document links to supported providers to look up missing titles.") {
+                        settingsControl("fetch_invite_document_titles")
+                    }
+                }
             }
 
             if appState.config.maraudersMapUnlocked {

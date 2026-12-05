@@ -2479,6 +2479,7 @@ struct AppConfig: Codable, Equatable {
     var showHotkeyInMenuBar: Bool = true
     var showNextMeetingInMenuBar: Bool = true
     var calendarMenuLabelStyle: CalendarMenuLabelStyle = .titleAndTime
+    var fetchInviteDocumentTitles = false
     var showInviteDocuments: Bool = true
     var maraudersMapUnlocked: Bool = false
     var maraudersMapAudioClip: String = "bbc_world_news"
@@ -2684,6 +2685,7 @@ struct AppConfig: Codable, Equatable {
         case showHotkeyInMenuBar = "show_hotkey_in_menu_bar"
         case showNextMeetingInMenuBar = "show_next_meeting_in_menu_bar"
         case calendarMenuLabelStyle = "calendar_menu_label_style"
+        case fetchInviteDocumentTitles = "fetch_invite_document_titles"
         case showInviteDocuments = "show_invite_documents"
         case maraudersMapUnlocked = "marauders_map_unlocked"
         case maraudersMapAudioClip = "marauders_map_audio_clip"
@@ -3012,6 +3014,7 @@ struct AppConfig: Codable, Equatable {
         if savedLabelStyle == "icon_only" {
             showNextMeetingInMenuBar = false
         }
+        fetchInviteDocumentTitles = (try? c.decode(Bool.self, forKey: .fetchInviteDocumentTitles)) ?? defaults.fetchInviteDocumentTitles
         showInviteDocuments = (try? c.decode(Bool.self, forKey: .showInviteDocuments)) ?? defaults.showInviteDocuments
         maraudersMapUnlocked = (try? c.decode(Bool.self, forKey: .maraudersMapUnlocked)) ?? defaults.maraudersMapUnlocked
         maraudersMapAudioClip = (try? c.decode(String.self, forKey: .maraudersMapAudioClip)) ?? defaults.maraudersMapAudioClip
