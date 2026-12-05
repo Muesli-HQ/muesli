@@ -113,8 +113,13 @@ final class AutoTypeService {
             let helperID = (Bundle.main.bundleIdentifier ?? "com.muesli.app") + ".inputmethod.Cotypist"
             NSRunningApplication.runningApplications(withBundleIdentifier: helperID).forEach { $0.forceTerminate() }
         }
+        guard hasValidSignature(installed, likeEmbedded: embedded) else {
+            log("input method copy failed signature validation; not registered")
+            return
+        }
         // Builds before the rename installed the same input method as "<App> Cotypist.app". Two
-        // copies with one bundle ID leave the input menu showing the old name, so drop that copy.
+        // copies with one bundle ID leave the input menu showing the old name, so drop that copy,
+        // but only once the new copy has passed validation: a rejected copy keeps the old one working.
         if let legacy = legacyInputMethodCopy(in: folder, embedded: embedded) {
             do {
                 let helperID = (Bundle.main.bundleIdentifier ?? "com.muesli.app") + ".inputmethod.Cotypist"
@@ -127,11 +132,7 @@ final class AutoTypeService {
                 log("could not remove the input method copy from before the rename: \(error)")
             }
         }
-        guard hasValidSignature(installed, likeEmbedded: embedded) else {
-            log("input method copy failed signature validation; not registered")
-            return
-        }
-        // Text Input Sources is main-thread API; only the copy and the signature check run here.
+        // Text Input Sources is main-thread API; the copy, the signature check and the clean-up run here.
         DispatchQueue.main.async {
             let status = TISRegisterInputSource(installed as CFURL)
             log("registered input method (status \(status), \(upToDate ? "up to date" : "installed"))")
