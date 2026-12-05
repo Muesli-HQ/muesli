@@ -517,7 +517,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
         let featured = featuredEvent(now: now) ?? CalendarMenuPresentation.ordered(events, now: now).first
         if let featured {
-            let header = NSMenuItem(title: featured.startDate <= now ? "Current meeting" : "Next meeting", action: nil, keyEquivalent: "")
+            let isCurrent = featured.startDate <= now || featured.resolvedCalendarOccurrence.identityKey == controller.activeCalendarOccurrenceKey
+            let header = NSMenuItem(title: isCurrent ? "Current meeting" : "Next meeting", action: nil, keyEquivalent: "")
             menu.addItem(header)
             let item = NSMenuItem(title: "\(controller.truncate(featured.title, limit: 60)) · \(CalendarMenuPresentation.time(featured, now: now))", action: nil, keyEquivalent: "")
             item.submenu = meetingActions(featured)

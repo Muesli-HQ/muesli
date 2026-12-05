@@ -381,7 +381,7 @@ final class CalendarMonitor {
     private static let meetingURLPattern: NSRegularExpression? = {
         let patterns = [
             "https://[a-z0-9.-]*zoom\\.us/j/[^\\s\"<>]+",
-            "https://meet\\.google\\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}[^\\s\"<>]*",
+            "https://meet\\.google\\.com/(?:meet/)?[a-z]{3}-[a-z]{4}-[a-z]{3}[^\\s\"<>]*",
             "https://teams\\.microsoft\\.com/l/meetup-join/[^\\s\"<>]+",
             "https://teams\\.microsoft\\.com/meet/[^/?#\\s\"<>][^\\s\"<>]*",
             "https://teams\\.live\\.com/meet/[^/?#\\s\"<>][^\\s\"<>]*",
@@ -467,7 +467,7 @@ final class CalendarMonitor {
             return path.range(of: #"^/(?:[jsw]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/join))/?$"#, options: .regularExpression) != nil
         }
         if host == "meet.google.com" {
-            return path.range(of: #"^/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/]+)/?$"#, options: .regularExpression) != nil
+            return path.range(of: #"^/(?:(?:meet/)?[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/]+)/?$"#, options: .regularExpression) != nil
         }
         if host == "webex.com" || host.hasSuffix(".webex.com") {
             if path.range(of: #"^/(?:meet|join)/[^/]+/?$"#, options: .regularExpression) != nil { return true }

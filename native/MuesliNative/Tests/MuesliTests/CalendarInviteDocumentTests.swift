@@ -71,6 +71,16 @@ struct CalendarInviteDocumentTests {
         #expect(CalendarMonitor.findMeetingURL(in: "Join https://chime.aws/team123")?.path == "/team123")
     }
 
+    @Test func prefixedGoogleMeetLink() throws {
+        let url = try #require(URL(string: "https://meet.google.com/meet/abc-defg-hij?authuser=0"))
+        let event = EKEvent(eventStore: EKEventStore())
+        event.url = url
+        #expect(CalendarMonitor.extractMeetingURL(from: event) == url)
+        #expect(CalendarMonitor.findMeetingURL(in: "Join here: " + url.absoluteString) == url)
+        #expect(CalendarInviteDocument.extract(eventURL: url).isEmpty)
+        #expect(CalendarMonitor.findMeetingURL(in: "https://meet.google.com/meet/help") == nil)
+    }
+
     @Test func rejectsUnsafeLinks() {
         for value in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,test", "https://user:secret@example.com/doc",
                       "https://www.google.com/url?q=javascript%3Aalert(1)", "https://www.google.com/url?q=file%3A%2F%2F%2Ftmp%2Fa"] {

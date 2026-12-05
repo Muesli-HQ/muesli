@@ -36,7 +36,11 @@ struct CalendarMenuPresentationTests {
         #expect(CalendarMenuPresentation.featured(events.reversed(), now: now)?.id == "overlap")
         #expect(CalendarMenuPresentation.featured(events, now: now,
                 activeOccurrenceKey: current.resolvedCalendarOccurrence.identityKey)?.id == "current")
-        #expect(CalendarMenuPresentation.featured([ending, current], now: now)?.id == "current")
+        let early = event("early", start: 60, end: 3600)
+        #expect(CalendarMenuPresentation.featured([current, early], now: now,
+                activeOccurrenceKey: early.resolvedCalendarOccurrence.identityKey) == early)
+        #expect(CalendarMenuPresentation.featured([ending, current], now: now,
+                activeOccurrenceKey: ending.resolvedCalendarOccurrence.identityKey) == current)
         #expect(CalendarMenuPresentation.time(current, now: now) == "30m left")
         let tie = event("b", start: 0, end: 1800)
         #expect(CalendarMenuPresentation.featured([tie, current], now: now)?.id
