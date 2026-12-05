@@ -1,11 +1,73 @@
 import AVFoundation
 import Foundation
 import FluidAudio
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
 @Suite("Bounded meeting recording transcription")
 struct MeetingRecordingTranscriberTests {
+    @Test("Long Canary translation uses the installed model and a speech fixture",
+          .enabled(if: ProcessInfo.processInfo.environment["MUESLI_CANARY_TRANSLATION_WAV"] != nil))
+    func canaryTranslationFixture() async throws {
+        guard #available(macOS 15, *) else { return }
+        let env = ProcessInfo.processInfo.environment
+        let clip = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_TRANSLATION_WAV"]))
+        let audio = try AVAudioFile(forReading: clip)
+        try #require(Double(audio.length) / audio.fileFormat.sampleRate > 15)
+        let directory = URL(fileURLWithPath: try #require(env["MUESLI_CANARY_MODEL_DIR"]))
+        // Optionally exercise a fresh install without touching the user's shared models.
+        let plan = env["MUESLI_CANARY_TEST_MODELS_ROOT"].map {
+            FluidCatalogModel.sileroPlan(modelsRoot: URL(fileURLWithPath: $0))
+        } ?? FluidCatalogModel.sileroPlan()
+        _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan)
+        try #require(plan.isAvailableLocally())
+        let model = try await FluidCatalogRuntime(.canary, directory: directory, sileroPlan: plan)
+        for pair in ["en-en", "en-fr"] {
+            let result = try await ManagedASRModelDownloader.$localOnly.withValue(true) {
+                try await model.decode(clip, pair)
+            }
+            #expect(!result.text.isEmpty)
+        }
+    }
+
+    @Test("Filler cleanup keeps source word timing through punctuation and overlap trimming")
+    func cleanedWordIdentity() throws {
+        func clean(_ tokens: [String]) -> SpeechTranscriptionResult {
+            let words = tokens.enumerated().map { index, token in
+                SpeechSegment(start: Double(index), end: Double(index) + 0.04, text: token, isCompleteWord: true)
+            }
+            return FillerWordFilter.cleanMeetingWords(.init(text: TranscriptionEngineArtifactsFilter.apply(tokens.joined(separator: " ")), segments: words))
+        }
+        let repeated = clean(["before", "kind", "kind", "of,", "yes"])
+        #expect(repeated.text == "Before kind, yes")
+        let rest = MeetingRecordingTranscriber.removingOverlap(previous: "before", next: repeated.text)
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: rest, in: repeated.segments, offset: 60))
+        #expect(timed.map(\.text) == ["kind,", "yes"])
+        #expect(timed.map(\.start) == [61, 64])
+        let separateComma = clean(["before", "kind", "of", ",", "yes"])
+        #expect(separateComma.text == "Before, yes")
+        #expect(separateComma.segments.map(\.start) == [0, 4])
+        let leading = clean(["kind", "of,", "yes"])
+        #expect(leading.text == "Yes")
+        #expect(leading.segments.map(\.start) == [2])
+    }
+
+    @Test("Retained words preserve absolute turn times after overlap and filler removal")
+    func preserveWordTimes() throws {
+        let words = ["hello", "hello", "um", "again"].enumerated().map {
+            SpeechSegment(start: Double($0.offset), end: Double($0.offset + 1), text: $0.element)
+        }
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: "Hello again", in: words, offset: 59.6))
+        #expect(timed.map(\.text) == ["Hello", "again"])
+        #expect(timed.map(\.start) == [60.6, 62.6])
+        let adjacent = [SpeechSegment(start: 0, end: 0.2, text: "in", isCompleteWord: true),
+                        SpeechSegment(start: 0.19, end: 0.4, text: "New")]
+        let transcript = TranscriptFormatter.merge(micSegments: [], systemSegments: adjacent, meetingStart: .now)
+        #expect(transcript.hasSuffix("in New"))
+        #expect(MeetingRecordingTranscriber.timedWords(for: "missing", in: words, offset: 0) == nil)
+    }
+
     @Test("direct diarization PCM preserves mono samples and converts stereo bounded windows",
           arguments: [16_000.0, 44_100.0, 48_000.0])
     func directPCM(rate: Double) throws {
@@ -215,6 +277,53 @@ struct MeetingRecordingTranscriberTests {
     func overlap() {
         #expect(MeetingRecordingTranscriber.removingOverlap(previous: "we will review this tomorrow.", next: "this tomorrow and review this tomorrow again") == "and review this tomorrow again")
         #expect(MeetingRecordingTranscriber.removingOverlap(previous: "first topic", next: "second topic") == "second topic")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们喜欢头发", next: "头发设计", outputLanguage: "zh-TW") == "设计")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们使用ChatGPT", next: "使用ChatGPT继续", outputLanguage: "zh-TW") == "继续")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们喜欢头发。", next: "头发！设计", outputLanguage: "zh-TW") == "设计")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "这是 beta", next: "and 中文", outputLanguage: "zh-TW") == "and 中文")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们用 model", next: "let's 继续", outputLanguage: "zh-TW") == "let's 继续")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们说 some time", next: "sometime 再讨论", outputLanguage: "zh") == "sometime 再讨论")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们看了", next: "了后来", outputLanguage: "zh-TW") == "了后来")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们喜欢头发", next: "头发设计", outputLanguage: "zh") == "设计")
+        #expect(MeetingRecordingTranscriber.removingOverlap(previous: "我们喜欢头发", next: "头发设计", outputLanguage: "en") == "头发设计")
+    }
+
+    @Test("Traditional replay converts phrase context across windows and retains timing")
+    func traditionalReplayWindowBoundary() async throws {
+        let url = try recording(seconds: 11)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let probe = ReplayPhraseProbe(texts: ["头", "发", ""])
+
+        let result = try await MeetingRecordingTranscriber().transcribe(
+            url: url,
+            outputLanguage: "zh-TW",
+            infer: { _ in await probe.next() },
+            progress: { _, _ in }
+        )
+
+        #expect(result.text == "頭髮")
+        #expect(result.segments.map(\.text) == ["頭", "髮"])
+        #expect(result.segments.map(\.start) == [0, 4.6])
+        #expect(result.segments.map(\.end) == [5, 9.6])
+    }
+
+    @Test("Simplified replay deduplicates and joins Han window boundaries")
+    func simplifiedReplayWindowBoundary() async throws {
+        let url = try recording(seconds: 11)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let probe = ReplayPhraseProbe(texts: ["我们喜欢头发", "头发设计", ""])
+
+        let result = try await MeetingRecordingTranscriber().transcribe(
+            url: url,
+            outputLanguage: "zh",
+            infer: { _ in await probe.next() },
+            progress: { _, _ in }
+        )
+
+        #expect(result.text == "我们喜欢头发设计")
+        #expect(result.segments.map(\.text) == ["我们喜欢头发", "设计"])
+        #expect(result.segments.map(\.start) == [0, 4.6])
+        #expect(result.segments.map(\.end) == [5, 9.6])
     }
 
     @Test("diarization reads an hour in ten-second windows without overlap or retained PCM")
@@ -359,5 +468,20 @@ private actor RecordingWindowProbe {
         #expect(value >= fraction)
         fraction = value
         maximumPreview = max(maximumPreview, preview.count)
+    }
+}
+
+private actor ReplayPhraseProbe {
+    private let texts: [String]
+    private var index = 0
+
+    init(texts: [String]) {
+        self.texts = texts
+    }
+
+    func next() -> SpeechTranscriptionResult {
+        defer { index += 1 }
+        let text = index < texts.count ? texts[index] : ""
+        return SpeechTranscriptionResult(text: text, segments: [])
     }
 }

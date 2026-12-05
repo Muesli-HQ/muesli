@@ -1,12 +1,12 @@
 import AppKit
 import Observation
 
-/// Apps Cotypist can be kept quiet in. Each candidate is a finite on/off setting in the shared
+/// Apps AutoType can be kept quiet in. Each candidate is a finite on/off setting in the shared
 /// catalog (`cotypist_quiet_app.<bundle ID>`, grouped for voice discovery), so Settings and voice
 /// change the list through the same validated path. Candidates are the apps already quiet,
 /// apps just chosen in the file picker, recommended apps that are installed, and open apps.
 @MainActor
-enum CotypistQuietApps {
+enum AutoTypeQuietApps {
     struct App: Equatable {
         let bundleID: String
         let name: String
@@ -16,7 +16,7 @@ enum CotypistQuietApps {
 
     static func settingID(_ bundleID: String) -> String { settingPrefix + bundleID }
 
-    /// Installed apps people usually keep Cotypist out of: password managers, and editors with
+    /// Installed apps people usually keep AutoType out of: password managers, and editors with
     /// their own completions.
     static let recommendedBundleIDs = [
         "com.1password.1password", "com.bitwarden.desktop", "com.apple.Passwords",
@@ -41,7 +41,7 @@ enum CotypistQuietApps {
     }
 
     /// Open apps with windows, other than Muesli itself.
-    private static let runningCache = CotypistRunningAppsCache()
+    private static let runningCache = AutoTypeRunningAppsCache()
 
     static func running(excluding quiet: [String]) -> [App] {
         runningCache.apps.filter { !quiet.contains($0.bundleID) }
@@ -80,16 +80,16 @@ enum CotypistQuietApps {
 /// still invalidates the catalog when an app launches, exits, or becomes foreground.
 @MainActor
 @Observable
-final class CotypistRunningAppsCache {
-    private(set) var apps: [CotypistQuietApps.App] = []
-    @ObservationIgnored private let scan: @MainActor () -> [CotypistQuietApps.App]
+final class AutoTypeRunningAppsCache {
+    private(set) var apps: [AutoTypeQuietApps.App] = []
+    @ObservationIgnored private let scan: @MainActor () -> [AutoTypeQuietApps.App]
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
-    init(observeWorkspace: Bool = true, scan: @escaping @MainActor () -> [CotypistQuietApps.App] = {
+    init(observeWorkspace: Bool = true, scan: @escaping @MainActor () -> [AutoTypeQuietApps.App] = {
         NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular }
             .compactMap { app in
-                app.bundleIdentifier.map { CotypistQuietApps.App(bundleID: $0, name: app.localizedName ?? CotypistQuietApps.name(of: $0)) }
+                app.bundleIdentifier.map { AutoTypeQuietApps.App(bundleID: $0, name: app.localizedName ?? AutoTypeQuietApps.name(of: $0)) }
             }
             .filter { $0.bundleID != Bundle.main.bundleIdentifier }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

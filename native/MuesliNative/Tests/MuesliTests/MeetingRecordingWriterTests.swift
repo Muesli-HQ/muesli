@@ -138,6 +138,8 @@ struct MeetingRecordingWriterTests {
             #expect(aec.processStreamingMic(Array(repeating: 0.375, count: 6)).isEmpty)
             writer.appendSystem(Array(repeating: 8191, count: 6))
             aec.feedSystemSamples(Array(repeating: 0.25, count: 6))
+            #expect(aec.processStreamingMic([]).isEmpty)
+            aec.feedSystemSamples(Array(repeating: 0.25, count: 2_048))
             let cleaned = aec.processStreamingMic([])
             #expect(cleaned == Array(repeating: Float(0.125), count: 4))
             appendCleaned(cleaned)

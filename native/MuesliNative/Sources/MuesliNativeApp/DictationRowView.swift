@@ -383,7 +383,7 @@ private struct DictationRecordingControls: View {
                 ProgressView().controlSize(.small)
                 Button("Cancel") { controller.cancelDictationRecovery() }
             } else {
-                let models = BackendOption.compatibleOptions().filter { controller.appState.settingsModelAvailability.contains($0) }
+                let models = BackendOption.compatibleOptions().filter { $0.supportsDictation && controller.appState.settingsModelAvailability.contains($0) }
                 Menu("Retranscribe with…") {
                     if models.isEmpty { Text("Download a local model in Models") }
                     ForEach(models, id: \.model) { model in

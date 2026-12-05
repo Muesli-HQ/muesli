@@ -7,33 +7,33 @@ import SQLite3
 import Testing
 @testable import MuesliNativeApp
 
-/// Opt-in comparison of Cotypist model setups on the user's own writing. Not part of normal runs.
+/// Opt-in comparison of AutoType model setups on the user's own writing. Not part of normal runs.
 ///
-/// MUESLI_COTYPIST_COMPARISON_REPORT=<output.json> enables it. Inputs:
-///  - the synthetic corpus below by default; MUESLI_COTYPIST_COMPARISON_DB=<muesli.db> instead reads
+/// MUESLI_AUTOTYPE_COMPARISON_REPORT=<output.json> enables it. Inputs:
+///  - the synthetic corpus below by default; MUESLI_AUTOTYPE_COMPARISON_DB=<muesli.db> instead reads
 ///    the user's own dictations, read-only, for a local-only evaluation;
-///  - MUESLI_COTYPIST_COMPARISON_INCLUDE_TEXT=1 adds per-sample prompts, continuations and
+///  - MUESLI_AUTOTYPE_COMPARISON_INCLUDE_TEXT=1 adds per-sample prompts, continuations and
 ///    suggestions to the report. With a user database that is private text: never commit or share it.
 ///    Per-sample scores (confidence, acceptance, latency) are always included, without text.
 ///    The console prints only aggregate scores, never text. Results from a user database still
 ///    describe private writing: keep the report and the console output local; never commit or share them.
-///  - MUESLI_COTYPIST_BASE_MODEL / _INSTRUCT_MODEL / _DRAFTER: model directories;
-///  - MUESLI_COTYPIST_COMPARISON_MODELS="name=/path;name=/path": base models to compare on raw
+///  - MUESLI_AUTOTYPE_BASE_MODEL / _INSTRUCT_MODEL / _DRAFTER: model directories;
+///  - MUESLI_AUTOTYPE_COMPARISON_MODELS="name=/path;name=/path": base models to compare on raw
 ///    text instead of the base/instruct setups (candidate typeahead models). A directory that isn't
 ///    a catalog model's is scored with Gemma 4 E2B's gates, not gates of its own: for tuning only,
 ///    not a measure of how it would behave in the app;
-///  - MUESLI_COTYPIST_COMPARISON_SAMPLES (default 120 dictations, two cut points each);
-///  - MUESLI_COTYPIST_COMPARISON_SETUPS: comma-separated setups to run (default all);
-///  - MUESLI_COTYPIST_COMPARISON_GATE: one first-word gate for every sample, replacing the app's
+///  - MUESLI_AUTOTYPE_COMPARISON_SAMPLES (default 120 dictations, two cut points each);
+///  - MUESLI_AUTOTYPE_COMPARISON_SETUPS: comma-separated setups to run (default all);
+///  - MUESLI_AUTOTYPE_COMPARISON_GATE: one first-word gate for every sample, replacing the app's
 ///    Balanced gates; a very low one (-100) records every suggestion with its confidence, so any
 ///    gate can be scored from one run.
 /// Each cut point is a real prefix of the user's text; the rest of the text is what they went on
-/// to write. A setup runs exactly as Cotypist does — the same engine, gate and two stages — and is
+/// to write. A setup runs exactly as AutoType does — the same engine, gate and two stages — and is
 /// scored on what a user taking correct words one at a time would have accepted.
 /// Run in release (`-c release -Xswiftc -enable-testing`): debug timings are not representative.
-@Suite("Cotypist model comparison", .serialized)
+@Suite("AutoType model comparison", .serialized)
 @MainActor
-struct CotypistModelComparisonTests {
+struct AutoTypeModelComparisonTests {
     private static let environment = ProcessInfo.processInfo.environment
 
     struct Sample: Codable {
@@ -83,11 +83,11 @@ struct CotypistModelComparisonTests {
 
     @Test("compare base and instruct Gemma 4 E2B for typeahead")
     func compare() async throws {
-        guard let reportPath = Self.environment["MUESLI_COTYPIST_COMPARISON_REPORT"] else { return }
+        guard let reportPath = Self.environment["MUESLI_AUTOTYPE_COMPARISON_REPORT"] else { return }
         if let path = Self.environment["MUESLI_MLX_EVAL_METALLIB"] { GPU.metallib = URL(fileURLWithPath: path) }
-        let baseDir = URL(fileURLWithPath: Self.environment["MUESLI_COTYPIST_BASE_MODEL"] ?? CotypistModel.defaultModel.directory.path)
-        let instructDir = Self.environment["MUESLI_COTYPIST_INSTRUCT_MODEL"].map { URL(fileURLWithPath: $0) }
-        let candidates: [(String, URL, PromptFormat)]? = Self.environment["MUESLI_COTYPIST_COMPARISON_MODELS"].map { list in
+        let baseDir = URL(fileURLWithPath: Self.environment["MUESLI_AUTOTYPE_BASE_MODEL"] ?? AutoTypeModel.defaultModel.directory.path)
+        let instructDir = Self.environment["MUESLI_AUTOTYPE_INSTRUCT_MODEL"].map { URL(fileURLWithPath: $0) }
+        let candidates: [(String, URL, PromptFormat)]? = Self.environment["MUESLI_AUTOTYPE_COMPARISON_MODELS"].map { list in
             list.split(separator: ";").compactMap { entry in
                 let parts = entry.split(separator: "=", maxSplits: 1).map(String.init)
                 return parts.count == 2 ? (parts[0], URL(fileURLWithPath: parts[1]), .raw) : nil
@@ -96,13 +96,13 @@ struct CotypistModelComparisonTests {
         var defaultRuns: [(String, URL, PromptFormat)] = [("base-raw", baseDir, .raw)]
         if let instructDir { defaultRuns += [("instruct-raw", instructDir, .raw), ("instruct-chat", instructDir, .chat)] }
         let runs = candidates ?? defaultRuns
-        let drafterDir = Self.environment["MUESLI_COTYPIST_DRAFTER"].map { URL(fileURLWithPath: $0) }
-        let count = Int(Self.environment["MUESLI_COTYPIST_COMPARISON_SAMPLES"] ?? "") ?? 120
-        let setups = Self.environment["MUESLI_COTYPIST_COMPARISON_SETUPS"].map { Set($0.split(separator: ",").map(String.init)) }
-        let gate = Double(Self.environment["MUESLI_COTYPIST_COMPARISON_GATE"] ?? "")
-        let includeText = Self.environment["MUESLI_COTYPIST_COMPARISON_INCLUDE_TEXT"] == "1"
+        let drafterDir = Self.environment["MUESLI_AUTOTYPE_DRAFTER"].map { URL(fileURLWithPath: $0) }
+        let count = Int(Self.environment["MUESLI_AUTOTYPE_COMPARISON_SAMPLES"] ?? "") ?? 120
+        let setups = Self.environment["MUESLI_AUTOTYPE_COMPARISON_SETUPS"].map { Set($0.split(separator: ",").map(String.init)) }
+        let gate = Double(Self.environment["MUESLI_AUTOTYPE_COMPARISON_GATE"] ?? "")
+        let includeText = Self.environment["MUESLI_AUTOTYPE_COMPARISON_INCLUDE_TEXT"] == "1"
 
-        let texts = try Self.environment["MUESLI_COTYPIST_COMPARISON_DB"].map { try Self.dictations(dbPath: $0, limit: count) }
+        let texts = try Self.environment["MUESLI_AUTOTYPE_COMPARISON_DB"].map { try Self.dictations(dbPath: $0, limit: count) }
             ?? Self.syntheticCorpus.map { (text: $0, app: "") }
         let samples = Self.samples(from: texts)
         print("[cotypist-eval] \(samples.count) samples")
@@ -111,13 +111,13 @@ struct CotypistModelComparisonTests {
         var outcomes: [String: [Outcome]] = [:]
         for (name, directory, format) in runs where setups?.contains(name) ?? true {
             // The app's gates for this model; Gemma's for directories that aren't a catalog model.
-            let model = CotypistModel.allCases.first { $0.directory.standardizedFileURL == directory.standardizedFileURL } ?? .gemma4E2B
-            let engine = try await CotypistEngine(directory: directory)
+            let model = AutoTypeModel.allCases.first { $0.directory.standardizedFileURL == directory.standardizedFileURL } ?? .gemma4E2B
+            let engine = try await AutoTypeEngine(directory: directory)
             _ = try await engine.complete(prompt: "Thanks for the", maxTokens: 2, heal: " qui")
             var results: [Outcome] = []
             for sample in samples {
                 // The app's Balanced gates unless one gate is given for the run.
-                let thresholds = CotypistShaper.Thresholds(
+                let thresholds = AutoTypeShaper.Thresholds(
                     firstWord: gate ?? model.firstWordGate(.balanced, midWord: sample.midWord))
                 results.append(try await Self.run(sample, engine: engine, format: format, thresholds: thresholds))
             }
@@ -171,7 +171,7 @@ struct CotypistModelComparisonTests {
             .write(to: URL(fileURLWithPath: reportPath))
     }
 
-    // MARK: - Running a sample as Cotypist would
+    // MARK: - Running a sample as AutoType would
 
     /// The instruct model's chat format: a fixed instruction, then the model's turn already begun
     /// with the user's text so it continues it. The fixed part stays in the prompt cache.
@@ -185,12 +185,12 @@ struct CotypistModelComparisonTests {
         }
     }
 
-    static func run(_ sample: Sample, engine: CotypistEngine, format: PromptFormat,
-                    thresholds: CotypistShaper.Thresholds = .init()) async throws -> Outcome {
-        // As CotypistService.suggestion: split off a half-typed word, trim trailing spaces.
+    static func run(_ sample: Sample, engine: AutoTypeEngine, format: PromptFormat,
+                    thresholds: AutoTypeShaper.Thresholds = .init()) async throws -> Outcome {
+        // As AutoTypeService.suggestion: split off a half-typed word, trim trailing spaces.
         var text = sample.prompt
         var heal: String?
-        if sample.midWord, let split = CotypistService.splitPartialWord(text) { (text, heal) = (split.before, split.heal) }
+        if sample.midWord, let split = AutoTypeService.splitPartialWord(text) { (text, heal) = (split.before, split.heal) }
         let prompt = Self.prompt(text.trimmingCharacters(in: .whitespaces), app: sample.app, format: format)
         let afterSpace = !sample.midWord
 
@@ -199,7 +199,7 @@ struct CotypistModelComparisonTests {
 
         let first = try await engine.complete(prompt: prompt, maxTokens: 4, heal: heal)
         let stage1Ms = first.promptMs + first.decodeMs
-        let stage1 = CotypistShaper.shape(first, afterSpace: afterSpace, heal: heal, maxTokens: 4, firstWordOnly: true, thresholds: thresholds)
+        let stage1 = AutoTypeShaper.shape(first, afterSpace: afterSpace, heal: heal, maxTokens: 4, firstWordOnly: true, thresholds: thresholds)
         var shown: String?
         var logprob: Double?
         switch stage1 {
@@ -211,7 +211,7 @@ struct CotypistModelComparisonTests {
         let full = try await engine.complete(prompt: prompt, maxTokens: 10, heal: heal)
         let stage2Ms = full.promptMs + full.decodeMs
         var rejection: String?
-        switch CotypistShaper.shape(full, afterSpace: afterSpace, heal: heal, maxTokens: 10, firstWordOnly: false, thresholds: thresholds) {
+        switch AutoTypeShaper.shape(full, afterSpace: afterSpace, heal: heal, maxTokens: 10, firstWordOnly: false, thresholds: thresholds) {
         case .success(let shaped):
             logprob = logprob ?? shaped.firstWordLogProb
             // The helper extends the ghost only when the full suggestion continues the first word.
@@ -247,7 +247,7 @@ struct CotypistModelComparisonTests {
 
     // MARK: - Samples
 
-    /// Synthetic typing in the registers Cotypist sees: email, chat, notes, code review, prompts to a
+    /// Synthetic typing in the registers AutoType sees: email, chat, notes, code review, prompts to a
     /// coding agent and Hindi-English mixing. Written for this test; no user data.
     static let syntheticCorpus = [
         "Thanks for sending the quarterly numbers over. I will take a look this afternoon and get back to you with any questions before the review on Thursday.",

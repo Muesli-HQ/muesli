@@ -114,6 +114,25 @@ struct CustomLLMHeaderPropagationTests {
         #expect(result == "OK")
     }
 
+    @Test("regenerating notes sends the saved transcript even after vocabulary changes")
+    func regenerationUsesSavedTranscript() async throws {
+        let savedTranscript = "[10:34:56] You: Wolf visited New Delhi."
+        CustomLLMHeaderPropagationURLProtocol.install { request in
+            let body = String(decoding: CustomLLMHeaderPropagationURLProtocol.bodyData(for: request), as: UTF8.self)
+            #expect(body.contains(savedTranscript))
+            #expect(!body.contains("Rolf visited"))
+            return .init(data: Data(#"{"choices":[{"message":{"content":"Meeting notes"}}]}"#.utf8))
+        }
+        defer { CustomLLMHeaderPropagationURLProtocol.uninstall() }
+        var config = customConfig()
+        config.useVocabularyInMeetingTranscripts = true
+        config.customWords = [CustomWord(word: "Rolf", aliases: ["Wolf"])]
+        let result = try await MeetingSummaryClient.summarize(
+            transcript: savedTranscript, meetingTitle: "Test", config: config, existingNotes: "Earlier notes"
+        )
+        #expect(result == "Meeting notes")
+    }
+
     @Test("app and CLI summaries omit default caps and honor explicit limits", arguments: ["custom_llm", "custom_anthropic", "lmstudio", "ollama"], [0, 5_000])
     func summaryOutputLimits(backend: String, cap: Int) async throws {
         let limit: Int? = cap == 0 ? nil : cap
@@ -165,7 +184,8 @@ struct CustomLLMHeaderPropagationTests {
             #expect(body?["max_completion_tokens"] == nil)
             if backend == "openai" {
                 #expect(request.url?.absoluteString == "https://api.openai.com/v1/responses")
-                #expect(body?["model"] as? String == "gpt-6.1-sol")
+                #expect(body?["model"] as? String == "gpt-6.2-sol")
+                #expect((body?["reasoning"] as? [String: String])?["effort"] == "medium")
                 #expect(body?["input"] != nil)
                 #expect(body?["max_output_tokens"] as? Int == limit)
                 #expect(body?["max_tokens"] == nil)
@@ -182,7 +202,6 @@ struct CustomLLMHeaderPropagationTests {
         var config = AppConfig()
         config.meetingSummaryBackend = backend
         config.openAIAPIKey = "test-openai-key"
-        config.openAIModel = "gpt-6.1-sol"
         config.openRouterAPIKey = "test-openrouter-key"
         config.openRouterModel = "anthropic/claude-sonnet-5.5"
         config.meetingSummaryMaxOutputTokens = limit
@@ -190,6 +209,28 @@ struct CustomLLMHeaderPropagationTests {
         #expect(requests == 1)
         let cliConfig = try JSONDecoder().decode(CLISummaryConfig.self, from: JSONEncoder().encode(config))
         #expect(try await CLISummaryClient.summarize(transcript: "Transcript", title: "Test", config: cliConfig) == "Complete notes")
+        #expect(requests == 2)
+    }
+
+    @Test("OpenAI app and CLI summaries send the saved Terra reasoning effort", arguments: [ReasoningEffort.off, .high])
+    func terraSummaryReasoning(effort: ReasoningEffort) async throws {
+        var requests = 0
+        CustomLLMHeaderPropagationURLProtocol.install { request in
+            requests += 1
+            let body = try? JSONSerialization.jsonObject(with: CustomLLMHeaderPropagationURLProtocol.bodyData(for: request)) as? [String: Any]
+            #expect(body?["model"] as? String == "gpt-6.1-terra")
+            #expect((body?["reasoning"] as? [String: String])?["effort"] == effort.rawValue)
+            return .init(data: Data(#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Complete notes"}]}]}"#.utf8))
+        }
+        defer { CustomLLMHeaderPropagationURLProtocol.uninstall() }
+        var config = AppConfig()
+        config.meetingSummaryBackend = "openai"
+        config.openAIAPIKey = "test-openai-key"
+        config.openAIModel = "gpt-6.1-terra"
+        config.meetingSummaryReasoningEffort = effort
+        _ = try await MeetingSummaryClient.summarize(transcript: "Transcript", meetingTitle: "Test", config: config)
+        let cliConfig = try JSONDecoder().decode(CLISummaryConfig.self, from: JSONEncoder().encode(config))
+        _ = try await CLISummaryClient.summarize(transcript: "Transcript", title: "Test", config: cliConfig)
         #expect(requests == 2)
     }
 

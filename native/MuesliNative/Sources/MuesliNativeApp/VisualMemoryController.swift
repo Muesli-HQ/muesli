@@ -15,6 +15,7 @@ extension AppConfig {
             && timeTurnerInterval == other.timeTurnerInterval
             && timeTurnerBudget == other.timeTurnerBudget
             && timeTurnerExcludedApps == other.timeTurnerExcludedApps
+            && timeTurnerExcludedDomains == other.timeTurnerExcludedDomains
     }
 }
 
@@ -562,13 +563,13 @@ final class VisualMemoryController {
     }
 
     private nonisolated static func inspectedCaptureWindows(processID: pid_t, frames: [CGRect], deadline: TimeInterval,
-                                                           omitUnmatched: Bool = false) async -> IndexSet? {
+                                                           omitUnmatched: Bool = false, excludedDomains: [String] = []) async -> IndexSet? {
         await Task.detached(priority: .utility) {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0, let app = NSRunningApplication(processIdentifier: processID),
                   !hasSecureField(in: app, timeout: Float(min(remaining, 0.15))) else { return nil }
             return TimeTurnerWindowPrivacy.inspectedIndices(processID: processID, frames: frames, deadline: deadline,
-                                                           omitUnmatched: omitUnmatched)
+                                                           omitUnmatched: omitUnmatched, excludedDomains: excludedDomains)
         }.value
     }
 
@@ -630,9 +631,10 @@ final class VisualMemoryController {
             guard !["incognito", "private browsing", "inprivate"].contains(where: { title.localizedCaseInsensitiveContains($0) }) else {
                 ambientStatus = "Skipping private window"; return
             }
+            let excludedDomains = ambientConfig?.timeTurnerExcludedDomains ?? []
             var budget = TimeTurnerAXBudget(interval: Double(ambientConfig?.timeTurnerInterval ?? "10") ?? 10)
             let safeBeforeCapture = await budget.permits(reserving: budget.revalidationReserve) { deadline in
-                await Self.inspectedCaptureWindows(processID: pid, frames: [window.frame], deadline: deadline) != nil
+                await Self.inspectedCaptureWindows(processID: pid, frames: [window.frame], deadline: deadline, excludedDomains: excludedDomains) != nil
             }
             guard generation == ambientGeneration, permitsAmbientCapture, ContentPrivacy.shared.permits(privacy) else { return }
             guard safeBeforeCapture else { ambientStatus = "Skipped for privacy"; return }
@@ -653,7 +655,7 @@ final class VisualMemoryController {
                   after.window?.title == focused.title else { return }
             guard !after.secure else { ambientStatus = "Skipping private content"; return }
             let safeAfterCapture = await budget.permits { deadline in
-                await Self.inspectedCaptureWindows(processID: pid, frames: [window.frame], deadline: deadline) != nil
+                await Self.inspectedCaptureWindows(processID: pid, frames: [window.frame], deadline: deadline, excludedDomains: excludedDomains) != nil
             }
             guard generation == ambientGeneration, permitsAmbientCapture, ContentPrivacy.shared.permits(privacy) else { return }
             guard safeAfterCapture else { ambientStatus = "Skipped for privacy"; return }
@@ -781,6 +783,7 @@ final class VisualMemoryController {
             var seenWindows = Set<CGWindowID>()
             let candidates = Dictionary(grouping: orderedWindows.filter { seenWindows.insert($0.windowID).inserted },
                                          by: { $0.owningApplication?.processID })
+            let excludedDomains = ambientConfig?.timeTurnerExcludedDomains ?? []
             var axBudget = TimeTurnerAXBudget(interval: Double(ambientConfig?.timeTurnerInterval ?? "10") ?? 10)
             var checkedProcesses = Set<pid_t>()
             var verifiedIDs = Set<CGWindowID>()
@@ -791,7 +794,7 @@ final class VisualMemoryController {
                 var verified: IndexSet?
                 if await axBudget.permits(reserving: axBudget.revalidationReserve, { deadline in
                     verified = await Self.inspectedCaptureWindows(processID: pid, frames: group.map(\.frame),
-                                                                  deadline: deadline, omitUnmatched: true)
+                                                                  deadline: deadline, omitUnmatched: true, excludedDomains: excludedDomains)
                     return verified != nil
                 }), let verified {
                     verifiedIDs.formUnion(verified.map { group[$0].windowID })
@@ -832,7 +835,7 @@ final class VisualMemoryController {
                     for (pid, included) in Dictionary(grouping: windows, by: { $0.owningApplication?.processID }) {
                         guard let pid, let group = candidates[pid], await axBudget.permits({ deadline in
                             guard let verified = await Self.inspectedCaptureWindows(processID: pid, frames: group.map(\.frame),
-                                deadline: deadline, omitUnmatched: true) else { return false }
+                                deadline: deadline, omitUnmatched: true, excludedDomains: excludedDomains) else { return false }
                             let ids = Set(verified.map { group[$0].windowID })
                             return included.allSatisfy { ids.contains($0.windowID) }
                         }) else {

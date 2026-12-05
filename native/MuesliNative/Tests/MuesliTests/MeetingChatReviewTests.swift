@@ -136,6 +136,124 @@ struct MeetingChatReviewTests {
         return (store, MeetingChatCoordinator(databaseURL: url, generator: generator))
     }
 
+    @Test func rejectedCLIRequestsDoNotPublishEmptyThreads() async throws {
+        let (_, chat) = try fixture()
+        await chat.waitForIdle()
+        let before = try chat.store.sessions().map(\.id)
+        for (question, ids) in [("$project-brief", nil as [Int64]?), ("Ask", [])] {
+            await #expect(throws: ChatServiceError.self) {
+                _ = try await chat.startClientTurn(question: question, sessionID: nil, meetingIDs: ids,
+                    config: AppConfig(), contextWindowTokens: nil)
+            }
+        }
+        #expect(try chat.store.sessions().map(\.id) == before)
+    }
+
+    @Test func independentCLIReaderAndSteeringDuringClientTurn() async throws {
+        let probe = ClientSteeringProbe()
+        let (store, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let source = try #require(chat.store.sourceChoices().first)
+        chat.composerDraft = "Unsent UI draft"
+        let turn = try await chat.startClientTurn(question: "When?", sessionID: nil, meetingIDs: [source.id],
+            config: AppConfig(), contextWindowTokens: nil)
+        defer { probe.release.yield(()) }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while await probe.prompts.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(await !probe.prompts.isEmpty)
+        #expect(chat.selectedSessionID == nil && chat.composerDraft == "Unsent UI draft")
+        let binary = Bundle(for: ChatTestBundle.self).bundleURL.deletingLastPathComponent().appendingPathComponent("muesli-cli")
+        for arguments in [["meetings", "get", String(source.id)], ["dictations", "list"]] {
+            let process = Process()
+            process.executableURL = binary
+            process.arguments = arguments + ["--db-path", store.resolvedDatabaseURL.path]
+            process.standardOutput = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        chat.selectChat(id: turn.sessionID)
+        #expect(chat.canSteerSelection)
+        #expect(chat.turnControl?.steer("Only the delivery date.") == true)
+        probe.release.yield(())
+        await chat.waitForIdle()
+        let result = try await chat.prepareStatusForClient(turnID: turn.id)()
+        #expect(result.state == .completed && result.attemptID == turn.attemptID)
+        #expect(result.events.contains { $0.kind == .steeringApplied })
+        #expect(await probe.prompts.last?.contains("Only the delivery date.") == true)
+        #expect(try chat.store.currentTurn(turn.id)?.questionWithSteering.contains("Only the delivery date.") == true)
+        let reader = try MuesliHistoryReader(databaseURL: store.resolvedDatabaseURL)
+        let saved = try #require(try reader.read(kind: .chat, id: turn.sessionID.uuidString, fullText: true))
+        #expect(saved.text.contains("Only the delivery date."))
+        #expect(chat.turnControl?.steer("Too late") == false)
+    }
+
+    @Test func clientFollowUsesExistingScopeAndStopBelongsToActiveTurn() async throws {
+        let probe = ClientSteeringProbe()
+        let (store, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let source = try #require(chat.store.sourceChoices().first)
+        let thread = try chat.store.createSession(scope: .init(selection: .meetings([source.id])), title: "Client fixture")
+        let turn = try await chat.startClientTurn(question: "Check Friday", sessionID: thread.id, meetingIDs: nil,
+            config: AppConfig(), contextWindowTokens: nil)
+        defer { probe.release.yield(()) }
+        await #expect(throws: ChatServiceError.self) {
+            _ = try await chat.startClientTurn(question: "Another question", sessionID: nil, meetingIDs: nil,
+                config: AppConfig(), contextWindowTokens: nil)
+        }
+        #expect(turn.scope == thread.scope && turn.sessionID == thread.id)
+        chat.selectChat(id: thread.id)
+        let attempt = try #require(turn.attemptID)
+        await #expect(throws: ChatServiceError.self) {
+            _ = try await chat.stopForClient(turnID: turn.id, attemptID: UUID())
+        }
+        #expect(chat.activeRequestID == attempt)
+        let writer = await holdWriter(store)
+        var replyReady = false
+        let stop = Task {
+            let reply = try await chat.stopForClient(turnID: turn.id, attemptID: attempt)
+            replyReady = true
+            return reply
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while chat.activeRequestID == attempt, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(chat.activeRequestID == nil && !replyReady)
+        writer.release.signal()
+        try await writer.task.value
+        let readReply = try await stop.value
+        // The CLI consumes its reply immediately, without waiting for other coordinator tasks.
+        let status = try readReply()
+        #expect(status.state == .stopped && status.attemptID == attempt && status.answer == nil)
+        #expect(try chat.store.currentTurn(turn.id)?.state == .stopped)
+        _ = try chat.store.restartTurn(id: turn.id, provider: "test", model: "test")
+        #expect(throws: ChatServiceError.self) { try readReply() }
+    }
+
+    @Test func clientStopSurfacesUncommittedWrite() async throws {
+        let probe = ClientSteeringProbe()
+        let (store, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let source = try #require(chat.store.sourceChoices().first)
+        let turn = try await chat.startClientTurn(question: "When?", sessionID: nil, meetingIDs: [source.id],
+            config: AppConfig(), contextWindowTokens: nil)
+        defer { probe.release.finish() }
+        let attempt = try #require(turn.attemptID)
+        try store.withChatDatabase { db in
+            try MeetingChatSQL.execute("""
+                CREATE TRIGGER reject_stop BEFORE UPDATE OF state ON meeting_chat_turns
+                WHEN NEW.state = 'stopped' BEGIN SELECT RAISE(ABORT, 'stop write refused'); END
+                """, db: db)
+        }
+        do {
+            _ = try await chat.stopForClient(turnID: turn.id, attemptID: attempt)
+            Issue.record("Stop returned a reply after its write failed")
+        } catch {
+            #expect((error as NSError).domain == "MeetingChatDB")
+            #expect((error as NSError).code & 0xff == Int(SQLITE_CONSTRAINT))
+        }
+        #expect(try chat.store.currentTurn(turn.id)?.state.isPending == true)
+    }
+
     private func holdWriter(_ store: DictationStore, clearChatHistory: Bool = false) async -> (task: Task<Void, Error>, release: DispatchSemaphore) {
         let release = DispatchSemaphore(value: 0)
         let (events, continuation) = AsyncStream<Void>.makeStream()
@@ -331,6 +449,44 @@ struct MeetingChatReviewTests {
         #expect(coordinator.composerDraft.isEmpty)
     }
 
+    @Test func queuedCLIQuestionCannotRecreateClearedHistory() async throws {
+        let probe = ReviewReplyProbe()
+        let (store, chat) = try fixture(generator: probe)
+        await chat.waitForIdle()
+        let writer = await holdWriter(store, clearChatHistory: true)
+        let request = Task {
+            try await chat.startClientTurn(question: "Queued before clear", sessionID: nil,
+                meetingIDs: nil, config: AppConfig(), contextWindowTokens: nil)
+        }
+        // isBusy is set after capturing the version, before awaiting registration.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !chat.isBusy && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(chat.isBusy)
+        writer.release.signal()
+        try await writer.task.value
+        await #expect(throws: MeetingChatError.sourceChanged) { try await request.value }
+        #expect(try chat.store.sessions().isEmpty)
+        #expect(!chat.isBusy)
+        #expect(await probe.calls == 0)
+    }
+
+    @Test func deletionBetweenCLIStatusPreparationAndPublicationWithholdsAnswer() async throws {
+        let (store, chat) = try fixture()
+        await chat.waitForIdle()
+        let meeting = try #require(try chat.store.sourceChoices().first)
+        let turn = try await chat.startClientTurn(question: "When is launch?", sessionID: nil,
+            meetingIDs: [meeting.id], config: AppConfig(), contextWindowTokens: nil)
+        await chat.waitForIdle()
+        let readStatus = try await chat.prepareStatusForClient(turnID: turn.id)
+        let before = try readStatus()
+        #expect(before.state == .completed && before.answer != nil && !before.citations.isEmpty)
+        try store.deleteMeeting(id: meeting.id)
+        let published = try readStatus()
+        #expect(published.state == .sourceDeleted)
+        #expect(published.answer == nil && published.citations.isEmpty)
+        #expect(published.partialAnswer == nil && published.events.isEmpty)
+    }
+
     @Test func queuedImplicitCreationCannotRecreateWipedHistory() async throws {
         let probe = ReviewReplyProbe()
         let (store, coordinator) = try fixture(generator: probe)
@@ -466,6 +622,7 @@ struct MeetingChatReviewTests {
         await coordinator.waitForIdle()
         let activity = try #require(coordinator.activities.first)
         #expect(activity.state == .completed)
+        #expect(activity.title == "Search meeting notes")
         #expect(activity.output?.contains("passages returned") == true)
         #expect(activity.error == nil)
         #expect(coordinator.reasoningSummaries.contains("Checking the supplied launch context."))
@@ -539,5 +696,23 @@ private actor RollingMemoryProbe: MeetingTextGenerating {
         answerPrompts.append(request.user)
         answerProviders.append(request.config.meetingSummaryBackend)
         return #"{"status":"conversation","markdown":"We discussed a Friday promise."}"#
+    }
+}
+
+private final class ChatTestBundle: NSObject {}
+
+private actor ClientSteeringProbe: MeetingTextGenerating {
+    private let wait: AsyncStream<Void>
+    let release: AsyncStream<Void>.Continuation
+    private(set) var prompts: [String] = []
+    init() {
+        (wait, release) = AsyncStream.makeStream()
+    }
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        prompts.append(request.user)
+        if prompts.count == 1 {
+            for await _ in wait.prefix(1) { break }
+        }
+        return #"{"status":"answered","markdown":"Friday [[S1]]"}"#
     }
 }
