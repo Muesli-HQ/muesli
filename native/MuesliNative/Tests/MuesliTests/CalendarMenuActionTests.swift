@@ -70,6 +70,8 @@ struct CalendarMenuActionTests {
         let expected = ["Join", "Join & Record", "Record Only", "Quarterly plan", "Hide from muesli"]
         #expect(featured.items.map(\.title) == expected)
         #expect(menu.items.allSatisfy { !expected.contains($0.title) })
+        // Plain item titles inherit this font, including after a provider title update.
+        #expect(featured.font == AppFonts.medium(13))
         let featuredDocument = try #require(featured.item(withTitle: "Quarterly plan"))
         #expect(featuredDocument.image != nil)
         #expect(featuredDocument.indentationLevel == 0)

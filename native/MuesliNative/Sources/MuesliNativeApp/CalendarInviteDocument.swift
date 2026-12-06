@@ -46,7 +46,9 @@ struct CalendarInviteDocument: Equatable, Sendable {
                   url != meetingURL.flatMap({ safeURL($0.absoluteString) }) else { return }
             let decoded = title.map { decodeHTML($0.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)) } ?? ""
             let clean = decoded.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            let meaningful = !clean.isEmpty && !clean.lowercased().hasPrefix("http") && !genericTitles.contains(clean.lowercased())
+            let normalizedTitle = clean.lowercased()
+            let isURLLabel = normalizedTitle.hasPrefix("http://") || normalizedTitle.hasPrefix("https://")
+            let meaningful = !clean.isEmpty && !isURLLabel && !genericTitles.contains(normalizedTitle)
             result.append(Self(url: url, title: meaningful ? clean : fallbackTitle(url), hasInviteTitle: meaningful))
         }
         for attachment in attachments {

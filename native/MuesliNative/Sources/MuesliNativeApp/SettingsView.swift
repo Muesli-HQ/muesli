@@ -2703,7 +2703,7 @@ struct SettingsView: View {
                 settingsRow("Meeting label") {
                     settingsControl("calendar_menu_label")
                 }
-                settingsCompactRow("Show invite documents") {
+                settingsCompactRow("Links from the invite") {
                     settingsControl("show_invite_documents")
                 }
                 if appState.config.showInviteDocuments {

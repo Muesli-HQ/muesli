@@ -26,6 +26,15 @@ struct CalendarInviteDocumentTests {
         #expect(CalendarInviteDocument.safeURL("https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2Fbrief")?.absoluteString == "https://example.com/brief")
     }
 
+    @Test(arguments: ["HTTP API design", "HTTPS migration plan", "https://example.com", "HTTP://example.com"])
+    func labelsBeginningWithHTTP(_ title: String) throws {
+        let link = "<a href=\"https://docs.google.com/document/d/brief/edit\">\(title)</a>"
+        let document = try #require(CalendarInviteDocument.extract(text: link).first)
+        let expectedTitle = title.contains("://") ? "Google document" : title
+        #expect(document.title == expectedTitle)
+        #expect(document.hasInviteTitle == (expectedTitle == title))
+    }
+
     @Test func ignoresDefaultMeetBoilerplate() {
         let documents = CalendarInviteDocument.extract(text: """
         https://meet.google.com/abc-defg-hij

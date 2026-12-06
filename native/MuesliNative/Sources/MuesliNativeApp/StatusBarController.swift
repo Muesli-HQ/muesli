@@ -585,6 +585,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     func meetingActions(_ event: UnifiedCalendarEvent) -> NSMenu {
         let actions = NSMenu()
+        actions.font = AppFonts.medium(13)
         let payload = CalendarMenuMeetingPayload(event: event)
         if let url = event.meetingURL, CalendarMonitor.isMeetingURL(url) {
             let join = actionItem(title: "Join", action: #selector(MuesliController.joinCalendarMeetingFromMenuItem(_:)))
