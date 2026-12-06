@@ -18,15 +18,16 @@ enum CalendarMenuPresentation {
         return events.first
     }
 
-    static func time(_ event: UnifiedCalendarEvent, now: Date) -> String {
-        let ongoing = event.startDate <= now
+    static func time(_ event: UnifiedCalendarEvent, now: Date, activeOccurrenceKey: String? = nil) -> String {
+        let ongoing = event.startDate <= now || event.resolvedCalendarOccurrence.identityKey == activeOccurrenceKey
         let minutes = max(1, Int(ceil((ongoing ? event.endDate : event.startDate).timeIntervalSince(now) / 60)))
         let duration = minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h" + (minutes % 60 == 0 ? "" : " \(minutes % 60)m")
         return ongoing ? "\(duration) left" : "in \(duration)"
     }
 
-    static func label(_ event: UnifiedCalendarEvent, now: Date, style: CalendarMenuLabelStyle) -> String {
-        let timing = time(event, now: now)
+    static func label(_ event: UnifiedCalendarEvent, now: Date, style: CalendarMenuLabelStyle,
+                      activeOccurrenceKey: String? = nil) -> String {
+        let timing = time(event, now: now, activeOccurrenceKey: activeOccurrenceKey)
         guard style == .titleAndTime else { return timing }
         let title = event.title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         let display = title.isEmpty ? "Meeting" : title

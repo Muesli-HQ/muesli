@@ -60,7 +60,13 @@ struct CalendarMenuActionTests {
         controller.updateConfig { $0.showInviteDocuments = true }
         controller.appState.upcomingCalendarEvents = [genericEvent]
         status.menuNeedsUpdate(menu)
-        let featured = try #require(menu.items.first { $0.title.hasPrefix(genericEvent.title) }?.submenu)
+        let header = try #require(menu.item(withTitle: "Current meeting")?.attributedTitle)
+        let row = try #require(menu.items.first { $0.title.hasPrefix(genericEvent.title) })
+        let styledRow = try #require(row.attributedTitle)
+        #expect(header.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == AppFonts.medium(11))
+        #expect(styledRow.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == AppFonts.medium(13))
+        #expect(styledRow.attribute(.font, at: styledRow.length - 1, effectiveRange: nil) as? NSFont == AppFonts.regular(11))
+        let featured = try #require(row.submenu)
         let expected = ["Join", "Join & Record", "Record Only", "Quarterly plan", "Hide from muesli"]
         #expect(featured.items.map(\.title) == expected)
         #expect(menu.items.allSatisfy { !expected.contains($0.title) })

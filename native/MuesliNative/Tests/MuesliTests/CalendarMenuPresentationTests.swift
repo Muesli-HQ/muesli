@@ -37,6 +37,10 @@ struct CalendarMenuPresentationTests {
         #expect(CalendarMenuPresentation.featured(events, now: now,
                 activeOccurrenceKey: current.resolvedCalendarOccurrence.identityKey)?.id == "current")
         let early = event("early", start: 60, end: 3600)
+        #expect(CalendarMenuPresentation.label(early, now: now, style: .titleAndTime,
+                activeOccurrenceKey: early.resolvedCalendarOccurrence.identityKey) == "Review · 1h left")
+        #expect(CalendarMenuPresentation.time(early, now: now,
+                activeOccurrenceKey: current.resolvedCalendarOccurrence.identityKey) == "in 1m")
         #expect(CalendarMenuPresentation.featured([current, early], now: now,
                 activeOccurrenceKey: early.resolvedCalendarOccurrence.identityKey) == early)
         #expect(CalendarMenuPresentation.featured([ending, current], now: now,

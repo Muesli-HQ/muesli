@@ -170,7 +170,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         } else if controller.config.showNextMeetingInMenuBar {
             let now = Date()
             detail = featuredEvent(now: now).map {
-                CalendarMenuPresentation.label($0, now: now, style: controller.config.calendarMenuLabelStyle)
+                CalendarMenuPresentation.label($0, now: now, style: controller.config.calendarMenuLabelStyle,
+                                               activeOccurrenceKey: controller.activeCalendarOccurrenceKey)
             }
         } else {
             detail = nil
@@ -518,11 +519,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         let featured = featuredEvent(now: now) ?? CalendarMenuPresentation.ordered(events, now: now).first
         if let featured {
             let isCurrent = featured.startDate <= now || featured.resolvedCalendarOccurrence.identityKey == controller.activeCalendarOccurrenceKey
-            let header = NSMenuItem(title: isCurrent ? "Current meeting" : "Next meeting", action: nil, keyEquivalent: "")
-            menu.addItem(header)
-            let item = NSMenuItem(title: "\(controller.truncate(featured.title, limit: 60)) · \(CalendarMenuPresentation.time(featured, now: now))", action: nil, keyEquivalent: "")
-            item.submenu = meetingActions(featured)
-            menu.addItem(item)
+            addCalendarHeader(isCurrent ? "Current meeting" : "Next meeting")
+            let timing = CalendarMenuPresentation.time(featured, now: now, activeOccurrenceKey: controller.activeCalendarOccurrenceKey)
+            addCalendarRow(featured, title: controller.truncate(featured.title, limit: 60), detail: " · \(timing)")
         }
         let laterEvents = CalendarMenuPresentation.ordered(events, now: now).filter {
             $0.resolvedCalendarOccurrence.identityKey != featured?.resolvedCalendarOccurrence.identityKey
@@ -548,6 +547,15 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         timeFormatter: DateFormatter,
         limit: Int? = nil
     ) {
+        addCalendarHeader(title)
+        let displayedEvents = limit.map { Array(events.prefix($0)) } ?? events
+        for event in displayedEvents {
+            let timeStr = "\(timeFormatter.string(from: event.startDate)) – \(timeFormatter.string(from: event.endDate))"
+            addCalendarRow(event, title: event.title, detail: "\n\(timeStr)")
+        }
+    }
+
+    private func addCalendarHeader(_ title: String) {
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         header.isEnabled = false
         let headerAttrs: [NSAttributedString.Key: Any] = [
@@ -556,30 +564,23 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         ]
         header.attributedTitle = NSAttributedString(string: title, attributes: headerAttrs)
         menu.addItem(header)
+    }
 
-        let displayedEvents = limit.map { Array(events.prefix($0)) } ?? events
-        for event in displayedEvents {
-            let timeStr = "\(timeFormatter.string(from: event.startDate)) – \(timeFormatter.string(from: event.endDate))"
-            let item = NSMenuItem(
-                title: "\(event.title)\n\(timeStr)",
-                action: nil,
-                keyEquivalent: ""
-            )
-            item.submenu = meetingActions(event)
-
-            let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: AppFonts.medium(13),
-                .foregroundColor: NSColor.labelColor,
-            ]
-            let timeAttrs: [NSAttributedString.Key: Any] = [
-                .font: AppFonts.regular(11),
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]
-            let attributed = NSMutableAttributedString(string: event.title, attributes: titleAttrs)
-            attributed.append(NSAttributedString(string: "\n\(timeStr)", attributes: timeAttrs))
-            item.attributedTitle = attributed
-            menu.addItem(item)
-        }
+    private func addCalendarRow(_ event: UnifiedCalendarEvent, title: String, detail: String) {
+        let item = NSMenuItem(title: title + detail, action: nil, keyEquivalent: "")
+        item.submenu = meetingActions(event)
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.medium(13),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let timeAttrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.regular(11),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let attributed = NSMutableAttributedString(string: title, attributes: titleAttrs)
+        attributed.append(NSAttributedString(string: detail, attributes: timeAttrs))
+        item.attributedTitle = attributed
+        menu.addItem(item)
     }
 
     func meetingActions(_ event: UnifiedCalendarEvent) -> NSMenu {
