@@ -2700,6 +2700,17 @@ struct SettingsView: View {
                 settingsCompactRow("Show next meeting in menu bar") {
                     settingsControl("show_next_meeting")
                 }
+                settingsRow("Meeting label") {
+                    settingsControl("calendar_menu_label")
+                }
+                settingsCompactRow("Links from the invite") {
+                    settingsControl("show_invite_documents")
+                }
+                if appState.config.showInviteDocuments {
+                    settingsRow("Fetch titles from document providers", description: "Opening the menu sends document links to supported providers to look up missing titles.") {
+                        settingsControl("fetch_invite_document_titles")
+                    }
+                }
             }
 
             if appState.config.maraudersMapUnlocked {

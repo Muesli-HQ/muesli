@@ -247,11 +247,15 @@ final class AppState {
     var openRouterTranscriptionCatalogState: OpenRouterModelCatalogLoadState = .idle
     var upcomingCalendarEvents: [UnifiedCalendarEvent] = []
     var hiddenCalendarEventIDs: Set<String> = []
-    /// Keep the complete cache for attendee reconciliation and hidden-event pruning.
-    /// Calendar presentation and passive detection share this filtered view.
+    /// The existing monitor publishes the time with each accepted EventKit snapshot,
+    /// including ticks where the event array compares equal.
+    var calendarSnapshotTime = Date()
     var visibleUpcomingCalendarEvents: [UnifiedCalendarEvent] {
-        upcomingCalendarEvents.filter {
-            !$0.isAllDay && !hiddenCalendarEventIDs.contains($0.id)
+        let window = config.upcomingMeetingsWindow
+        let now = calendarSnapshotTime
+        guard let end = UpcomingMeetingsWindow.endDate(from: now, dayCount: window.dayCount, hourCount: window.hourCount) else { return [] }
+        return UnifiedCalendarEvent.filter(upcomingCalendarEvents, disabledCalendarIDs: Set(config.disabledCalendarIDs)).filter {
+            !$0.isAllDay && $0.endDate > now && $0.startDate < end && !hiddenCalendarEventIDs.contains($0.id)
                 && (!config.calendarMeetingLinksOnly || $0.meetingURL != nil)
         }
     }
