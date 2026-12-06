@@ -787,6 +787,11 @@ public final class MuesliController: NSObject {
         guard let capture = meetingCapture, capture.session.capturePhase.isRecording else { return nil }
         return capture.session
     }
+    private var joinedCalendarMeeting: (key: String, end: Date)?
+    var joinedCalendarOccurrenceKey: String? {
+        guard let joinedCalendarMeeting, joinedCalendarMeeting.end > Date() else { return nil }
+        return joinedCalendarMeeting.key
+    }
     var activeCalendarOccurrenceKey: String? {
         guard let capture = meetingCapture, !capture.session.capturePhase.isEnding else { return nil }
         return capture.occurrenceKey
@@ -5262,7 +5267,7 @@ public final class MuesliController: NSObject {
             onJoinOnly: meetingURL != nil ? { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
-                self.joinOnly(meetingURL: meetingURL!, endDate: endDate)
+                self.joinOnly(meetingURL: meetingURL!, endDate: endDate, calendarOccurrence: calendarOccurrence)
             } : nil,
             onDismiss: { [weak self] in
                 guard let self else { return }
@@ -8356,7 +8361,7 @@ public final class MuesliController: NSObject {
     @objc func joinCalendarMeetingFromMenuItem(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? CalendarMenuMeetingPayload,
               let url = payload.event.meetingURL, CalendarMonitor.isMeetingURL(url) else { return }
-        joinOnly(meetingURL: url, endDate: payload.endDate)
+        joinOnly(meetingURL: url, endDate: payload.endDate, calendarOccurrence: payload.calendarOccurrence)
     }
 
     @objc func joinAndRecordCalendarMeetingFromMenuItem(_ sender: NSMenuItem) {
@@ -9385,7 +9390,7 @@ public final class MuesliController: NSObject {
         presentation: MeetingStartPresentation = .foregroundNotes,
         requiresExactRoomMatch: Bool = false
     ) {
-        NSWorkspace.shared.open(meetingURL)
+        openMeetingLink(meetingURL, occurrence: calendarOccurrence, endDate: endDate)
         let selection = requiresExactRoomMatch
             ? MeetingAutoStopPolicy.calendarConfirmationSource(candidate: nil, meetingURL: meetingURL, action: .joinScheduled)
             : (source: MeetingAutoStopSource(meetingURL: meetingURL), origin: MeetingRecordingStartOrigin.joinAndRecord)
@@ -9422,11 +9427,22 @@ public final class MuesliController: NSObject {
 
     /// Open meeting URL and suppress detection for the event duration.
     /// Single entry point for "Join Only" from both notification panel and Coming Up section.
-    func joinOnly(meetingURL: URL, endDate: Date?) {
+    func joinOnly(meetingURL: URL, endDate: Date?, calendarOccurrence: CalendarOccurrenceReference?) {
+        guard openMeetingLink(meetingURL, occurrence: calendarOccurrence, endDate: endDate) else { return }
         let remaining = endDate.map { max($0.timeIntervalSinceNow, 120) } ?? 120
         meetingMonitor.suppress(for: remaining)
         meetingMonitor.refreshState()
-        NSWorkspace.shared.open(meetingURL)
+    }
+
+    @discardableResult
+    func openMeetingLink(_ url: URL, occurrence: CalendarOccurrenceReference?, endDate: Date?,
+                         open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+        guard open(url) else { return false }
+        if let occurrence, let endDate {
+            joinedCalendarMeeting = (occurrence.identityKey, endDate)
+            statusBarController?.refresh()
+        }
+        return true
     }
 
     enum MeetingDiscardResolution: Equatable {
@@ -15752,7 +15768,7 @@ public final class MuesliController: NSObject {
             onJoinOnly: meetingURL != nil ? { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
-                self.joinOnly(meetingURL: meetingURL!, endDate: calendarEndDate)
+                self.joinOnly(meetingURL: meetingURL!, endDate: calendarEndDate, calendarOccurrence: calendarOccurrence)
             } : nil,
             onDismiss: { [weak self] in
                 guard let self else { return }

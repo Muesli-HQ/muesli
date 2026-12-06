@@ -75,6 +75,17 @@ struct CalendarMenuActionTests {
         let featuredDocument = try #require(featured.item(withTitle: "Quarterly plan"))
         #expect(featuredDocument.image != nil)
         #expect(featuredDocument.indentationLevel == 0)
+        let url = try #require(genericEvent.meetingURL)
+        let occurrence = genericEvent.resolvedCalendarOccurrence
+        controller.openMeetingLink(url, occurrence: occurrence, endDate: genericEvent.endDate, open: { _ in false })
+        #expect(controller.joinedCalendarOccurrenceKey == nil)
+        controller.openMeetingLink(url, occurrence: occurrence, endDate: genericEvent.endDate, open: { _ in true })
+        #expect(status.meetingActions(genericEvent).items.map(\.title) ==
+                ["Reopen Meeting Link", "Start Recording", "Quarterly plan", "Hide from muesli"])
+        controller.appState.isMeetingStarting = true
+        #expect(status.meetingActions(genericEvent).items.map(\.title) ==
+                ["Reopen Meeting Link", "Quarterly plan", "Hide from muesli"])
+        controller.appState.isMeetingStarting = false
         // Opt-in native visual fixture: never starts the controller, queries calendars,
         // opens conference URLs, or records audio. Snapshot only this process's views.
         if let output = ProcessInfo.processInfo.environment["MUESLI_MENU_SNAPSHOT_DIR"] {

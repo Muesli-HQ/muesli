@@ -128,9 +128,13 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         if isTrackingMenu { resolveInviteDocumentTitles() }
     }
 
+    private var currentOccurrenceKey: String? {
+        controller.activeCalendarOccurrenceKey ?? controller.joinedCalendarOccurrenceKey
+    }
+
     private func featuredEvent(now: Date) -> UnifiedCalendarEvent? {
         CalendarMenuPresentation.featured(controller.appState.visibleUpcomingCalendarEvents, now: now,
-            activeOccurrenceKey: controller.activeCalendarOccurrenceKey)
+            activeOccurrenceKey: currentOccurrenceKey)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -171,7 +175,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             let now = Date()
             detail = featuredEvent(now: now).map {
                 CalendarMenuPresentation.label($0, now: now, style: controller.config.calendarMenuLabelStyle,
-                                               activeOccurrenceKey: controller.activeCalendarOccurrenceKey)
+                                               activeOccurrenceKey: currentOccurrenceKey)
             }
         } else {
             detail = nil
@@ -518,9 +522,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
         let featured = featuredEvent(now: now) ?? CalendarMenuPresentation.ordered(events, now: now).first
         if let featured {
-            let isCurrent = featured.startDate <= now || featured.resolvedCalendarOccurrence.identityKey == controller.activeCalendarOccurrenceKey
+            let isCurrent = featured.startDate <= now || featured.resolvedCalendarOccurrence.identityKey == currentOccurrenceKey
             addCalendarHeader(isCurrent ? "Current meeting" : "Next meeting")
-            let timing = CalendarMenuPresentation.time(featured, now: now, activeOccurrenceKey: controller.activeCalendarOccurrenceKey)
+            let timing = CalendarMenuPresentation.time(featured, now: now, activeOccurrenceKey: currentOccurrenceKey)
             addCalendarRow(featured, title: controller.truncate(featured.title, limit: 60), detail: " · \(timing)")
         }
         let laterEvents = CalendarMenuPresentation.ordered(events, now: now).filter {
@@ -587,19 +591,26 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         let actions = NSMenu()
         actions.font = AppFonts.medium(13)
         let payload = CalendarMenuMeetingPayload(event: event)
+        let joined = payload.calendarOccurrence.identityKey == controller.joinedCalendarOccurrenceKey
+        let canStartRecording = !controller.isMeetingRecording() && !controller.appState.isMeetingStarting
         if let url = event.meetingURL, CalendarMonitor.isMeetingURL(url) {
-            let join = actionItem(title: "Join", action: #selector(MuesliController.joinCalendarMeetingFromMenuItem(_:)))
+            let join = actionItem(title: joined ? "Reopen Meeting Link" : "Join",
+                                  action: #selector(MuesliController.joinCalendarMeetingFromMenuItem(_:)))
             join.representedObject = payload
             actions.addItem(join)
-            let record = actionItem(title: "Join & Record", action: #selector(joinAndRecordCalendarMeeting(_:)))
+            if !joined && canStartRecording {
+                let record = actionItem(title: "Join & Record", action: #selector(joinAndRecordCalendarMeeting(_:)))
+                record.target = self
+                record.representedObject = payload
+                actions.addItem(record)
+            }
+        }
+        if canStartRecording {
+            let record = actionItem(title: joined ? "Start Recording" : "Record Only", action: #selector(recordCalendarMeeting(_:)))
             record.target = self
             record.representedObject = payload
             actions.addItem(record)
         }
-        let record = actionItem(title: "Record Only", action: #selector(recordCalendarMeeting(_:)))
-        record.target = self
-        record.representedObject = payload
-        actions.addItem(record)
         if controller.config.showInviteDocuments {
             for document in event.documents {
                 let title = canFetchDocumentTitles ? documentTitles.title(for: document) : document.title
