@@ -8,6 +8,12 @@ import os
 final class MeetingNotificationController {
     private static let logger = Logger(subsystem: "com.muesli.native", category: "MeetingNotification")
 
+    private let presentPanel: (NSPanel) -> Void
+
+    init(presentPanel: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() }) {
+        self.presentPanel = presentPanel
+    }
+
     private var panel: NSPanel?
     private var dismissTimer: Timer?
     private var progressLayer: CALayer?
@@ -297,7 +303,7 @@ final class MeetingNotificationController {
 
         panel.contentView = contentView
         panel.alphaValue = 1
-        panel.orderFrontRegardless()
+        presentPanel(panel)
 
         self.panel = panel
         isVisible = true
@@ -426,11 +432,17 @@ final class MeetingNotificationController {
     }
 
     private func animateOut(completion: @escaping () -> Void) {
-        guard let panel else { completion(); return }
+        guard let panel, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            completion()
+            return
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.2
             panel.animator().alphaValue = 0
-        }, completionHandler: completion)
+        }, completionHandler: { [weak self, weak panel] in
+            guard let panel, self?.panel === panel else { return }
+            completion()
+        })
     }
 
     @objc private func handleStartRecording() {

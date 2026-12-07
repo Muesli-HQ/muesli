@@ -22,19 +22,18 @@ struct MeetingNotificationControllerTests {
 
     @Test("Notch detection buttons receive pointer hits and invoke only the selected action", arguments: [true, false])
     @MainActor
-    func notchPromptActions(dismissPrompt: Bool) async throws {
+    func notchPromptActions(dismissPrompt: Bool) throws {
         _ = NSApplication.shared
         let screen = try #require(NSScreen.main)
-        let controller = MeetingNotificationController()
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
         defer { controller.close() }
         var started = false
         var dismissed = false
         let subtitle = UUID().uuidString
         #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true,
                                 onStartRecording: { started = true }, onDismiss: { dismissed = true }))
-        let content = try #require(NSApp.windows.compactMap(\.contentView).first { view in
-            view.subviews.contains { card in card.subviews.contains { ($0 as? NSTextField)?.stringValue == subtitle } }
-        })
+        let content = try #require(panel?.contentView)
         let card = try #require(content.subviews.first)
         let start = try #require(card.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Start Transcribing" })
         let dismiss = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Dismiss" })
@@ -42,8 +41,8 @@ struct MeetingNotificationControllerTests {
             let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
             #expect(content.hitTest(point) === button)
         }
-        (dismissPrompt ? dismiss : start).performClick(nil)
-        for _ in 0..<100 where !dismissed && !started { try await Task.sleep(for: .milliseconds(10)) }
+        let button = dismissPrompt ? dismiss : start
+        #expect(button.sendAction(button.action, to: button.target))
         #expect(dismissed == dismissPrompt)
         #expect(started == !dismissPrompt)
         #expect(!controller.isVisible)
