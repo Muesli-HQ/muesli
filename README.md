@@ -134,13 +134,18 @@ Use the bundled CLI from the same running app to configure muesli. The CLI uses 
 
 ```sh
 muesli-cli settings list
-muesli-cli settings get appearance
+muesli-cli settings list --filter "activation delay"
+muesli-cli settings get dictation_hotkey
+muesli-cli settings set dictation_hotkey control+option+space
+muesli-cli settings set dictation_activation_delay_ms 350
 muesli-cli settings set open_dashboard on
 muesli-cli settings set summary_retries 2
 muesli-cli settings add formatting_apps com.apple.TextEdit
 muesli-cli settings get dictation_format_preset_com.apple.TextEdit
 muesli-cli settings open meeting_hook_path
 ```
+
+Dictation, Computer Use, Quill, and meeting recording each have a hold delay of 50–2,000 milliseconds. Search for `activation_delay_ms` to see all four IDs. The separate `computer_use_timeout` setting measures execution time in seconds. Use `settings open shortcuts` to see the native controls or `settings reset shortcuts --help` to see what restoring defaults changes. Every Settings subcommand includes examples in `--help` and `muesli-cli spec`.
 
 `configure` is an alias for `settings`. Use `settings get openai_api_key` to check whether a key is configured and `settings open openai_api_key` to edit it in the app. Provider keys, custom authentication headers, credential commands, the custom provider endpoint and API format, and the Anthropic workspace require native Settings. Shortening a history retention limit requires `--confirm-deletion`.
 

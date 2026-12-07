@@ -47,8 +47,15 @@ extension MuesliController {
             }
         }
 
+        let delayRange = HotkeyTriggerTiming.minThresholdMilliseconds...HotkeyTriggerTiming.maxThresholdMilliseconds
         integer("dictation_activation_delay_ms", "Dictation push-to-talk activation delay in milliseconds",
-                \.hotkeyTriggerThresholdMS, HotkeyTriggerTiming.minThresholdMilliseconds...HotkeyTriggerTiming.maxThresholdMilliseconds)
+                \.hotkeyTriggerThresholdMS, delayRange)
+        integer("cua_activation_delay_ms", "Computer Use shortcut activation delay in milliseconds",
+                \.computerUseHotkeyTriggerThresholdMS, delayRange)
+        integer("meeting_activation_delay_ms", "Meeting recording shortcut activation delay in milliseconds",
+                \.meetingRecordingHotkeyTriggerThresholdMS, delayRange)
+        integer("quill_activation_delay_ms", "Quill shortcut activation delay in milliseconds",
+                \.quilHotkeyTriggerThresholdMS, delayRange)
         integer("computer_use_timeout", "Computer use execution timeout in seconds", \.computerUseTimeoutSeconds, 1...600)
         integer("meeting_hook_timeout", "Meeting hook timeout in seconds", \.meetingHookTimeoutSeconds, 1...600)
         integer("summary_retries", "Meeting summary retries", \.meetingSummaryRetryCount, 0...MeetingSummaryRetryPolicy.maximumRetryCount)
@@ -72,6 +79,18 @@ extension MuesliController {
         }
         text("ollama_url", "Ollama URL", \.ollamaURL, display: displayEndpoint, normalize: endpoint)
         text("lm_studio_url", "LM Studio URL", \.lmStudioURL, display: displayEndpoint, normalize: endpoint)
+        field("recap_model_id", "Custom Time Turner recap model", read: { $0.recapModelSelection?.model ?? "" },
+              normalize: { raw in
+                  guard self.config.recapModelSelection?.acceptsCustomModelID == true else {
+                      throw Failure.rejected("Use settings get recap_provider and select Ollama, LM Studio, or Custom LLM first.")
+                  }
+                  guard let model = FeatureTextModelSelection.normalizedCustomModelID(raw) else {
+                      throw Failure.rejected("Supply a nonempty model ID of at most 256 UTF-8 bytes.")
+                  }
+                  return model
+              }) { model in
+            self.updateConfig { $0.recapModelSelection?.model = model }
+        }
         text("quil_model_id", "Quill custom writing model", \.quilModel, normalize: { model in
             guard !TranscriptCleanupBackendOption.resolved(self.config.quilBackend).isOnDevice else {
                 throw Failure.rejected("Select a hosted writing backend first, or choose a downloaded model with quill_local_model.")
@@ -170,6 +189,10 @@ extension MuesliController {
         }
 
         if config.maraudersMapUnlocked {
+            fields.append(.init(info: .init(id: "marauders_map", label: "Reset meeting countdown", input: "reset"),
+                current: { "unlocked" }, write: { _ in
+                    throw Failure.rejected("Run muesli-cli settings reset marauders_map to restore the countdown defaults and lock this feature.")
+                }))
             fields.append(.init(info: .init(id: "marauders_custom_audio", label: "Custom meeting countdown audio", input: "audio file"),
                 current: { self.config.maraudersMapCustomAudioPath ?? "" }, write: { path in
                     guard path.hasPrefix("/") else { throw Failure.rejected("Supply an absolute audio file path.") }

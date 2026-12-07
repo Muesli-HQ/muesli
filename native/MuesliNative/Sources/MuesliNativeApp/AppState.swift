@@ -393,6 +393,7 @@ final class AppState {
         insightsReturnTab == .dictations ? "Back to Dictations" : "Back to Timeline"
     }
     var insightsInitialSection: InsightsSection = .words
+    var shortcutResetRevision = 0
     var selectedSettingsPane: SettingsPane = .general
     var requestsMCPSettings = false
     var requestsPermissionsSettings = false

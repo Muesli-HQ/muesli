@@ -1732,6 +1732,110 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("Every Shortcuts hold delay is discoverable, independently saved, and reset to its native default")
+    func cliShortcutDelaysAndReset() async throws {
+        try await withShortcutSettings { controller, store in
+            let keys: [String: KeyPath<AppConfig, Int>] = [
+                "dictation_activation_delay_ms": \.hotkeyTriggerThresholdMS,
+                "cua_activation_delay_ms": \.computerUseHotkeyTriggerThresholdMS,
+                "quill_activation_delay_ms": \.quilHotkeyTriggerThresholdMS,
+                "meeting_activation_delay_ms": \.meetingRecordingHotkeyTriggerThresholdMS,
+            ]
+            for filter in ["ACTIVATION DELAY", "activation_delay_ms"] {
+                let result = try await controller.handleSettingsRequest(.init(.list, filter: filter))
+                let ids = try JSONDecoder().decode([[String: String]].self, from: result).compactMap { $0["id"] }
+                #expect(ids == keys.keys.sorted())
+            }
+            let original = try store.readSavedSettings()
+            for (offset, id) in keys.keys.sorted().enumerated() {
+                let ms = 850 + offset
+                for invalid in ["49", "2001", "1.5"] {
+                    await #expect(throws: (any Error).self) {
+                        try await controller.handleSettingsRequest(.init(.set, id: id, value: invalid))
+                    }
+                }
+                let reply = try await controller.handleSettingsRequest(.init(.set, id: id, value: String(ms)))
+                #expect(try JSONDecoder().decode([String: String].self, from: reply)["current"] == String(ms))
+            }
+            let saved = try store.readSavedSettings()
+            for (offset, id) in keys.keys.sorted().enumerated() {
+                let key = try #require(keys[id])
+                #expect(saved[keyPath: key] == 850 + offset)
+            }
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.reset, id: "openai_api_key"))
+            }
+            try #require(controller.beginShortcutCapture())
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.reset, id: "shortcuts"))
+            }
+            controller.endShortcutCapture()
+            #expect(try store.readSavedSettings() == saved)
+            _ = try await controller.handleSettingsRequest(.init(.reset, id: "shortcuts"))
+            #expect(try store.readSavedSettings() == original)
+            #expect(controller.appState.shortcutResetRevision == 1)
+        }
+    }
+
+    @Test("Countdown reset is only available after the feature has been unlocked")
+    func cliCountdownReset() async throws {
+        try await withShortcutSettings { controller, store in
+            let reset = SettingsServiceRequest(.reset, id: "marauders_map")
+            await #expect(throws: (any Error).self) { try await controller.handleSettingsRequest(reset) }
+            controller.updateConfig {
+                $0.maraudersMapUnlocked = true
+                $0.maraudersMapAudioClip = "custom"
+                $0.maraudersMapCustomAudioPath = "/tmp/example.wav"
+            }
+            let data = try await controller.handleSettingsRequest(.init(.get, id: reset.id))
+            #expect(try JSONDecoder().decode([String: String].self, from: data)["input"] == "reset")
+            _ = try await controller.handleSettingsRequest(reset)
+            let saved = try store.readSavedSettings()
+            #expect(!saved.maraudersMapUnlocked)
+            #expect(saved.maraudersMapCustomAudioPath == nil)
+            #expect(saved.maraudersMapAudioClip == AppConfig().maraudersMapAudioClip)
+        }
+    }
+
+    @Test("CLI opens the requested native dashboard destination")
+    func cliSettingsDestinations() async throws {
+        try await withShortcutSettings { controller, _ in
+            controller.updateConfig { $0.hasCompletedOnboarding = true }
+            for (id, tab, pane) in [("shortcuts", DashboardTab.shortcuts, "shortcuts"),
+                                    ("recap_schedule", .timeTurner, "timeTurner"),
+                                    ("meeting_templates", .meetings, "meetings"),
+                                    ("openai_api_key", .settings, "meetings")] {
+                let data = try await controller.handleSettingsRequest(.init(.open, id: id))
+                let result = try JSONDecoder().decode([String: String].self, from: data)
+                #expect(result["pane"] == pane)
+                #expect(controller.appState.selectedTab == tab)
+            }
+            #expect(controller.appState.timeTurnerSection == .recap)
+            #expect(controller.appState.isMeetingTemplatesManagerPresented)
+        }
+    }
+
+    @Test("Freeform recap models use the selected recap provider and leave meeting settings alone")
+    func cliCustomRecapModel() async throws {
+        try await withShortcutSettings { controller, store in
+            let id = "recap_model_id"
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: id, value: "test-model"))
+            }
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "recap_provider", value: "ollama"))
+            let meetingModel = controller.config.ollamaModel
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "  test-model  "))
+            for value in [" ", String(repeating: "é", count: 129)] {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: value))
+                }
+            }
+            let saved = try store.readSavedSettings()
+            #expect(saved.recapModelSelection == .init(backend: "ollama", model: "test-model"))
+            #expect(saved.ollamaModel == meetingModel)
+        }
+    }
+
     @Test("CLI provider settings allow status reads and require native edits")
     func cliSettingsProtectedInputs() async throws {
         try await withShortcutSettings { controller, store in

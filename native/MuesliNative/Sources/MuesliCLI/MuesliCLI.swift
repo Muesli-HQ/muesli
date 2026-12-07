@@ -404,19 +404,13 @@ struct MuesliCLI: AsyncParsableCommand {
     }
 
     static func specPayload() -> CommandSpecPayload {
-        CommandSpecPayload(commands: [
+        CommandSpecPayload(commands: SettingsCommand.specs + [
             .init(name: "mcp list", usage: "muesli-cli mcp list [--support-dir PATH]", summary: "List imported servers and enabled tools.", examples: []),
             .init(name: "mcp import", usage: "muesli-cli mcp import <file|-> [--support-dir PATH]", summary: "Import a server from codex mcp get NAME --json.", examples: []),
             .init(name: "mcp tools", usage: "muesli-cli mcp tools <name> [--support-dir PATH]", summary: "Inspect the live tool catalog.", examples: []),
             .init(name: "mcp enable", usage: "muesli-cli mcp enable <name> <tools> ... [--support-dir PATH]", summary: "Allow selected tools in meeting chat.", examples: []),
             .init(name: "mcp disable", usage: "muesli-cli mcp disable <name> [tool] [--support-dir PATH]", summary: "Revoke a tool or all tools.", examples: []),
             .init(name: "mcp remove", usage: "muesli-cli mcp remove <name> [--support-dir PATH]", summary: "Remove the connection from this lane.", examples: []),
-            .init(name: "settings list", usage: "muesli-cli settings list", summary: "Discover settings in the running app lane.", examples: []),
-            .init(name: "settings get", usage: "muesli-cli settings get <id>", summary: "Inspect the current value, options and prerequisites.", examples: ["muesli-cli settings get appearance"]),
-            .init(name: "settings set", usage: "muesli-cli settings set <id> [<value> | --stdin] [--confirm-deletion]", summary: "Validate and save a preference through the running app.", examples: ["muesli-cli settings set open_dashboard on"]),
-            .init(name: "settings add", usage: "muesli-cli settings add <collection> <item> [--from-app ID]", summary: "Add an app rule or save an app’s formatting as a template.", examples: []),
-            .init(name: "settings remove", usage: "muesli-cli settings remove <collection> <item>", summary: "Remove an app rule or saved formatting template.", examples: []),
-            .init(name: "settings open", usage: "muesli-cli settings open [pane]", summary: "Open native Settings for interactive setup.", examples: []),
             .init(name: "chat ask", usage: "muesli-cli chat ask <question> [--meeting ID] [--mcp NAME] [--jsonl]", summary: "Start a turn in the running app. Omit meetings for general chat.", examples: ["muesli-cli chat ask 'Find deadlines' --meeting 42 --jsonl"]),
             .init(name: "chat follow", usage: "muesli-cli chat follow <thread> <question> [--mcp NAME] [--jsonl]", summary: "Continue a saved thread with its existing scope.", examples: []),
             .init(name: "chat active", usage: "muesli-cli chat active", summary: "Get the active attempt, including a turn started from the app.", examples: []),

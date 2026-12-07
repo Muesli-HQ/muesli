@@ -33,8 +33,9 @@ extension MuesliController {
         [
             .init("cleanup_preset", in: .dictation),
             .init("time_turner_enabled", in: .experimental),
-            .init("recap_schedule", in: .experimental),
             .init("icloud_sync", in: .general, label: "iCloud pairing and sync") { self.config.iCloudSyncEnabled ? "on" : "off" },
+            .init("meeting_templates", in: .meetings, label: "Manage meeting templates",
+                  location: "Meeting Notes → Manage Templates") { "Review in Settings" },
             .init("permissions", in: .general, label: "macOS permissions") { "Review in System Settings" },
             .init("provider_sign_in", in: .meetings, label: "Provider account sign-in") { "Review in Settings" },
             .init("mcp_connections", in: .experimental, label: "MCP connections") { "Run muesli-cli mcp list" },

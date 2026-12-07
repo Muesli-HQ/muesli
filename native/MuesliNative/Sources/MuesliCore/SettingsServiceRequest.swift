@@ -1,20 +1,22 @@
 import Foundation
 
 public struct SettingsServiceRequest: Codable, Sendable {
-    public enum Action: String, Codable, Sendable { case list, get, set, add, remove, open }
+    public enum Action: String, Codable, Sendable { case list, get, set, add, remove, open, reset }
     public static let socketName = "settings-v1.sock"
     public static let maxInputBytes = 64 * 1024
     public let version: Int
     public let action: Action
     public let id: String?
     public let value: String?
+    public let filter: String?
     public let sourceApp: String?
     public let fromStdin: Bool
     public let confirmDeletion: Bool
 
     public init(_ action: Action, id: String? = nil, value: String? = nil,
-                sourceApp: String? = nil, fromStdin: Bool = false, confirmDeletion: Bool = false) {
+                sourceApp: String? = nil, filter: String? = nil, fromStdin: Bool = false, confirmDeletion: Bool = false) {
         self.version = 1
+        self.filter = filter
         self.action = action
         self.id = id
         self.value = value

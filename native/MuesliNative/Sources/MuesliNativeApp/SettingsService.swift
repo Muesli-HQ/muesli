@@ -30,21 +30,57 @@ extension MuesliController {
         let encoder = JSONEncoder()
         if request.action == .open {
             let target = cliInteractiveSettings.first { $0.id == request.id }
-            if let id = request.id {
-                guard let pane = target?.pane ?? SettingsPane(rawValue: id == "dictations" ? "dictation" : id) else {
-                    throw MuesliSettings.Failure.rejected("Expected a Settings pane or an interactive setting ID.")
+            let tab: DashboardTab
+            switch request.id {
+            case "shortcuts":
+                tab = .shortcuts
+            case "recap_schedule":
+                tab = .timeTurner
+                appState.timeTurnerSection = .recap
+            case "meeting_templates":
+                tab = .meetings
+            default:
+                tab = .settings
+                if let id = request.id {
+                    guard let pane = target?.pane ?? SettingsPane(rawValue: id == "dictations" ? "dictation" : id) else {
+                        throw MuesliSettings.Failure.rejected("Expected a Settings pane, shortcuts, or an interactive setting ID. See settings open --help.")
+                    }
+                    appState.selectedSettingsPane = pane
+                    if id == "permissions" { appState.requestsPermissionsSettings = true }
+                    if id == "mcp_connections" { appState.requestsMCPSettings = true }
                 }
-                appState.selectedSettingsPane = pane
-                if id == "permissions" { appState.requestsPermissionsSettings = true }
-                if id == "mcp_connections" { appState.requestsMCPSettings = true }
             }
-            openSettingsTab()
-            guard config.hasCompletedOnboarding, appState.selectedTab == .settings else {
-                throw MuesliSettings.Failure.rejected("Complete onboarding in the app to open Settings.")
+            openHistoryWindow(tab: tab)
+            guard config.hasCompletedOnboarding, appState.selectedTab == tab else {
+                throw MuesliSettings.Failure.rejected("Complete onboarding in the app first.")
             }
-            var opened = ["pane": appState.selectedSettingsPane.rawValue]
-            opened["location"] = target?.location
+            if request.id == "meeting_templates" { showMeetingTemplatesManager() }
+            var opened = ["pane": tab == .settings ? appState.selectedSettingsPane.rawValue : tab.rawValue]
+            opened["location"] = request.id == "recap_schedule" ? "Recap → Daily recap settings" : target?.location
             return try encoder.encode(opened)
+        }
+        if request.action == .reset {
+            if request.id == "marauders_map", config.maraudersMapUnlocked {
+                SoundController.stopMaraudersMapClip()
+                resetMaraudersMap()
+                let saved = try savedCLIConfig()
+                guard !saved.maraudersMapUnlocked, saved.maraudersMapCustomAudioPath == nil,
+                      saved.maraudersMapAudioClip == AppConfig().maraudersMapAudioClip else {
+                    throw MuesliSettings.Failure.rejected("Could not verify the saved meeting countdown defaults.")
+                }
+                return try encoder.encode(["reset": "marauders_map"])
+            }
+            guard request.id == "shortcuts" else {
+                throw MuesliSettings.Failure.rejected("Unknown reset target. Use shortcuts or an available reset ID from settings list.")
+            }
+            guard canBeginShortcutCapture else {
+                throw MuesliSettings.Failure.rejected("Finish the active recording, command, or shortcut capture before resetting shortcuts.")
+            }
+            resetShortcutDefaults()
+            guard config.hasDefaultShortcuts, try savedCLIConfig().hasDefaultShortcuts else {
+                throw MuesliSettings.Failure.rejected("Could not verify the saved shortcut defaults.")
+            }
+            return try encoder.encode(["reset": "shortcuts"])
         }
         if hasStarted {
             let id = request.id ?? ""
@@ -60,14 +96,27 @@ extension MuesliController {
         let definitions = settingsDefinitions(availability: request.action == .set ? nil : appState.settingsModelAvailability,
             manualRecordingMinutes: request.id == "dictation_audio_threshold_minutes" ? request.value.flatMap(Int.init) : nil)
         let fields = cliSettingsFields() + cliInteractiveSettings.compactMap(\.field)
+        func editInstruction(for setting: MuesliSetting) -> String? {
+            if let protected = NativeProviderSetting(rawValue: setting.id) { return protected.editInstruction }
+            return setting.voiceRestriction.map { $0 + " Run muesli-cli settings open " + setting.id + "." }
+        }
+
+        func inputType(for setting: MuesliSetting) -> String {
+            if editInstruction(for: setting) != nil { return "interactive" }
+            if setting.id == "dictation_audio_threshold_minutes" { return "integer >= 1 (minutes)" }
+            return setting.shortcutAssignment == nil ? "choice" : "shortcut"
+        }
+
         if request.action == .list {
             let finite = definitions.map { setting in
-                let manual = NativeProviderSetting(rawValue: setting.id)?.editInstruction ?? setting.voiceRestriction
-                let input = setting.shortcutAssignment == nil ? "choice" : "shortcut"
-                return CLISettingInfo(id: setting.id, label: setting.label, input: manual == nil ? input : "interactive",
-                                      manual: manual)
+                CLISettingInfo(id: setting.id, label: setting.label, input: inputType(for: setting),
+                               manual: editInstruction(for: setting))
             }
-            return try encoder.encode((finite + fields.map(\.info) + cliSettingCollections).sorted { $0.id < $1.id })
+            let all = finite + fields.map(\.info) + cliSettingCollections
+            let query = request.filter?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let matches = all.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query)
+                || $0.label.localizedCaseInsensitiveContains(query) }
+            return try encoder.encode(matches.sorted { $0.id < $1.id })
         }
         guard let id = request.id else { throw MuesliSettings.Failure.rejected("Specify a setting ID.") }
         if cliSettingCollections.contains(where: { $0.id == id }) {
@@ -104,15 +153,16 @@ extension MuesliController {
             let id: String
             let label: String
             let current: String
+            let input: String
             let choices: [MuesliSetting.Choice]
             let unavailable: [String: String]
             let shortcutCombination: ShortcutAssignment.CombinationRules?
             let manual: String?
         }
         let updated = request.action == .set ? setting.snapshot(config: config, source: .cli) : snapshot
-        return try encoder.encode(Detail(id: id, label: setting.label, current: updated.current, choices: updated.choices,
+        return try encoder.encode(Detail(id: id, label: setting.label, current: updated.current, input: inputType(for: setting), choices: updated.choices,
                                          unavailable: updated.unavailable, shortcutCombination: updated.shortcutCombination,
-                                         manual: protected?.editInstruction ?? setting.voiceRestriction))
+                                         manual: editInstruction(for: setting)))
     }
 }
 

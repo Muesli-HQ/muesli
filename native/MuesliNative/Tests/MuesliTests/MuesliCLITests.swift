@@ -51,6 +51,23 @@ struct MuesliCLITests {
         }
     }
 
+    @Test("Settings help and spec cover every verb with usable examples")
+    func settingsUsage() throws {
+        let payload = MuesliCLI.specPayload()
+        for command in SettingsCommand.configuration.subcommands {
+            let verb = command.configuration.commandName ?? String(describing: command).lowercased()
+            let spec = try #require(payload.commands.first { $0.name == "settings " + verb })
+            let prefix = "muesli-cli settings " + verb
+            #expect(command.helpMessage().contains(prefix))
+            #expect(spec.examples.contains { $0.hasPrefix(prefix) })
+        }
+        #expect(try SettingsCommand.List.parse(["--filter", "activation delay"]).filter == "activation delay")
+        #expect(try SettingsCommand.Set.parse(["meeting_activation_delay_ms", "650"]).value == "650")
+        #expect(try SettingsCommand.Add.parse(["formatting_templates", "Writing", "--from-app", "com.apple.TextEdit"]).fromApp == "com.apple.TextEdit")
+        #expect(try SettingsCommand.Reset.parse(["shortcuts"]).target == "shortcuts")
+        #expect(try SettingsCommand.Open.parse(["shortcuts"]).pane == "shortcuts")
+    }
+
     @Test("every app transcription model has a CLI choice and matching model identity")
     func appModelCatalogParity() throws {
         let existing: [TranscribeModel: BackendOption] = [

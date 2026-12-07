@@ -5875,6 +5875,7 @@ public final class MuesliController: NSObject {
     }
 
     func resetShortcutDefaults() {
+        appState.shortcutResetRevision &+= 1
         updateConfig { config in
             config.dictationHotkey = .default
             config.dictationCombinationActivation = .pushToTalk
@@ -6180,24 +6181,30 @@ public final class MuesliController: NSObject {
         meetingRecordingHotkeyMonitor.stop()
     }
 
+    private var shortcutMonitors: [HotkeyMonitor] {
+        [hotkeyMonitor, computerUseHotkeyMonitor, quilHotkeyMonitor, meetingRecordingHotkeyMonitor, feedbackCaptureHotkeyMonitor]
+    }
+
+    var canBeginShortcutCapture: Bool {
+        !isCapturingShortcut && dictationState == .idle
+            && !isMeetingRecording() && !isStartingMeetingRecording && !isMeetingAudioProcessing
+            && !isDictationTestMode && quilTask == nil && computerUseCommandTask == nil
+            && interactiveAudioSessionOwnership.canStart(.dictation)
+            && shortcutMonitors.allSatisfy { !$0.hasPendingOrActiveSession }
+    }
+
     /// Recorder owns a temporary pause, never changes feature enablement/config.
     func beginShortcutCapture() -> Bool {
-        let monitors = [hotkeyMonitor, computerUseHotkeyMonitor, quilHotkeyMonitor, meetingRecordingHotkeyMonitor, feedbackCaptureHotkeyMonitor]
-        guard !isCapturingShortcut, dictationState == .idle,
-              !isMeetingRecording(), !isStartingMeetingRecording, !isMeetingAudioProcessing,
-              !isDictationTestMode, quilTask == nil, computerUseCommandTask == nil,
-              interactiveAudioSessionOwnership.canStart(.dictation),
-              monitors.allSatisfy({ !$0.hasPendingOrActiveSession }) else { return false }
+        guard canBeginShortcutCapture else { return false }
         isCapturingShortcut = true
-        monitors.forEach { $0.suspendForShortcutCapture() }
+        shortcutMonitors.forEach { $0.suspendForShortcutCapture() }
         return true
     }
 
     func endShortcutCapture() {
         guard isCapturingShortcut else { return }
         isCapturingShortcut = false
-        [hotkeyMonitor, computerUseHotkeyMonitor, quilHotkeyMonitor, meetingRecordingHotkeyMonitor, feedbackCaptureHotkeyMonitor]
-            .forEach { $0.resumeAfterShortcutCapture() }
+        shortcutMonitors.forEach { $0.resumeAfterShortcutCapture() }
     }
 
     private static func hotkey(for chord: PasteKeyChord) -> HotkeyConfig {
