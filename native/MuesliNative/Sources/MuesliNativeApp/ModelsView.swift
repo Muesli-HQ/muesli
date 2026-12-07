@@ -2617,6 +2617,7 @@ struct ModelsView: View {
     }
 
     private func isModelDownloaded(_ option: BackendOption, fm: FileManager) -> Bool {
+        if let entry = MuesliProASRModel(rawValue: option.model) { return entry.isAvailableLocally(fileManager: fm) }
         if let entry = FluidCatalogModel(rawValue: option.model) { return entry.plans.allSatisfy { $0.isAvailableLocally() } }
         switch option.backend {
         case "whisper":

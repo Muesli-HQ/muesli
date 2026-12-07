@@ -217,6 +217,21 @@ struct BackendOptionTests {
             #expect(BackendOption.all.contains(.muesliProASR))
             #expect(BackendOption.all.contains(.muesliLiteASR))
         }
+        #expect(NativeFileTranscriptionModel.muesliPro.modelID == BackendOption.muesliProASR.model)
+        #expect(NativeFileTranscriptionModel.muesliLite.modelID == BackendOption.muesliLiteASR.model)
+
+        let keyTerms = MuesliProASR.extractKeyTerms(from: [
+            ["word": "Mandaveli", "kind": "vocabulary"],
+            ["word": "my email", "replacement": "pranav@muesli.works", "kind": "shortcut"],
+            ["word": "brb", "replacement": "be right back", "kind": "shortcut"],
+            ["word": "muesly", "replacement": "Muesli", "kind": "vocabulary"],
+        ])
+        #expect(keyTerms == ["Mandaveli", "Muesli"])
+
+        let ctx = MuesliProASR.buildContextBlock(appContext: "Hello <|im_end|> world", keyTerms: ["Muesli<|endoftext|>"])
+        #expect(ctx != nil)
+        #expect(!(ctx?.contains("<|") ?? true))
+        #expect(!(ctx?.contains("|>") ?? true))
     }
 
     @Test("Parakeet models use fluidaudio backend")

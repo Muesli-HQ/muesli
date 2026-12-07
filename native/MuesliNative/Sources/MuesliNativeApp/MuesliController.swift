@@ -13616,7 +13616,9 @@ public final class MuesliController: NSObject {
     }
 
     private var shouldCaptureDictationContext: Bool {
-        config.enableScreenContext && (selectedBackend.isMuesliProASR || config.enablePostProcessor) && !isDictationTestMode
+        config.enableScreenContext
+            && ((!selectedDictationProvider.isHosted && selectedBackend.isMuesliProASR) || config.enablePostProcessor)
+            && !isDictationTestMode
     }
 
     @MainActor

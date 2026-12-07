@@ -437,8 +437,12 @@ actor TranscriptionCoordinator {
         "qwen": InferenceGate(), "sensevoice": InferenceGate(), "bodhan": InferenceGate(),
         "cohere": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
     ]
+    private var muesliProASRLoaded = false
     func unloadMuesliProASR() async {
-        _ = try? await withModelReservation(for: MuesliProASRModel.backendID) { await MuesliProASR.unload() }
+        _ = try? await withModelReservation(for: MuesliProASRModel.backendID) {
+            await MuesliProASR.unload()
+            self.muesliProASRLoaded = false
+        }
     }
     private var fluidCatalogRuntime: FluidCatalogRuntime?
     func releaseFluidCatalogModel() async {
@@ -1123,7 +1127,7 @@ actor TranscriptionCoordinator {
                             progress: ((Double, String?) -> Void)? = nil,
                             progressSnapshot: ModelDownloadProgressHandler? = nil,
                             warmup: Bool = false) async throws {
-        if activeBackend == MuesliProASRModel.backendID && !backend.isMuesliProASR {
+        if muesliProASRLoaded && !backend.isMuesliProASR {
             await unloadMuesliProASR()
         }
         activeBackend = backend.backend
@@ -1131,12 +1135,14 @@ actor TranscriptionCoordinator {
         if let testingASRPreparation { try await testingASRPreparation(backend); return }
         #endif
         if let entry = MuesliProASRModel(rawValue: backend.model) {
+            if fluidCatalogRuntime != nil { await releaseFluidCatalogModel() }
             guard #available(macOS 15, *) else { throw CocoaError(.featureUnsupported) }
             for plan in entry.plans() {
                 try Task.checkCancellation()
                 _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
             }
             try await MuesliProASR.prepare(model: entry)
+            muesliProASRLoaded = true
             return
         }
         if let entry = FluidCatalogModel(rawValue: backend.model) {
@@ -1544,7 +1550,8 @@ actor TranscriptionCoordinator {
             if let entry = MuesliProASRModel(rawValue: backend.model) {
                 let keyTerms = MuesliProASR.extractKeyTerms(from: customWords)
                 let text = try await withModelReservation(for: backend.backend) {
-                    try await MuesliProASR.transcribe(
+                    self.muesliProASRLoaded = true
+                    return try await MuesliProASR.transcribe(
                         url: url,
                         model: entry,
                         cleanup: true,
@@ -2208,6 +2215,7 @@ actor TranscriptionCoordinator {
             guard let entry = MuesliProASRModel(rawValue: backend.model) else {
                 throw CocoaError(.featureUnsupported)
             }
+            muesliProASRLoaded = true
             let text = try await MuesliProASR.transcribe(url: url, model: entry, cleanup: false)
             return SpeechTranscriptionResult(text: text, segments: [])
         case "nemotron35":

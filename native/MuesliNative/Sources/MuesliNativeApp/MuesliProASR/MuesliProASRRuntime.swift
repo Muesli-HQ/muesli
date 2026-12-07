@@ -20,6 +20,10 @@ enum MuesliProASR {
 
     static func extractKeyTerms(from customWords: [[String: Any]]) -> [String] {
         customWords.compactMap { dict in
+            if let kind = (dict["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               kind == "shortcut" {
+                return nil
+            }
             let word = (dict["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let replacement = (dict["replacement"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !replacement.isEmpty {
@@ -46,6 +50,8 @@ enum MuesliProASR {
             let cleaned = raw
                 .replacingOccurrences(of: "<APP-CONTEXT>", with: "")
                 .replacingOccurrences(of: "</APP-CONTEXT>", with: "")
+                .replacingOccurrences(of: "<|", with: "")
+                .replacingOccurrences(of: "|>", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty {
                 lines.append(cleaned)
@@ -55,7 +61,10 @@ enum MuesliProASR {
         var terms: [String] = []
         var totalChars = 0
         for rawTerm in keyTerms {
-            let t = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = rawTerm
+                .replacingOccurrences(of: "<|", with: "")
+                .replacingOccurrences(of: "|>", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty else { continue }
             let key = t.lowercased()
             guard seen.insert(key).inserted else { continue }
@@ -228,18 +237,24 @@ actor MuesliProASRRuntime {
         guard audio.sampleRate == MuesliProASRConfig.inputSampleRate, !audio.samples.isEmpty else {
             throw MuesliProASRError.processingFailed("Expected a nonempty 16 kHz dictation recording.")
         }
-        guard Double(audio.samples.count) <= MuesliProASRConfig.singlePassSeconds * Double(audio.sampleRate) else {
-            throw MuesliProASRError.processingFailed("Single-pass dictation supports recordings up to 40 seconds.")
-        }
         let runtime = try ensureLoaded(model: model)
-        try Task.checkCancellation()
-        let embeddings = try runtime.encoder.encode(MuesliProASRLogMel()(audio.samples[...]))
+        let logMel = MuesliProASRLogMel()
         let instructions = cleanup ? MuesliProASR.systemPrompt : "Transcribe only the spoken words."
-        let text = try runtime.decoder.decode(embeddings, instructions: instructions, contextBlock: contextBlock)
-        if cleanup, ["<tool_call>", "<function=", "<think>", "</think>"].contains(where: text.contains) {
-            throw MuesliProASRError.processingFailed("The model returned commentary instead of dictation.")
+        let segments = MuesliProASRConfig.splitLongAudio(audio.samples, sampleRate: audio.sampleRate)
+        var parts: [String] = []
+        for segment in segments {
+            try Task.checkCancellation()
+            guard !segment.isEmpty else { continue }
+            let embeddings = try runtime.encoder.encode(logMel(segment))
+            let piece = try runtime.decoder.decode(embeddings, instructions: instructions, contextBlock: contextBlock)
+            if ["<tool_call>", "<function=", "<think>", "</think>"].contains(where: piece.contains) {
+                throw MuesliProASRError.processingFailed("The model returned commentary instead of dictation.")
+            }
+            if !piece.isEmpty {
+                parts.append(piece)
+            }
         }
-        return text
+        return parts.joined(separator: " ")
     }
 }
 #endif

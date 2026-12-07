@@ -63,16 +63,17 @@ enum MuesliProASRModel: String, CaseIterable {
         )
     }
 
+    private static let requiredEncoderRelativePaths = [
+        "coreml/AudioEncoder-fp16.mlmodelc/coremldata.bin",
+        "coreml/AudioEncoder-fp16.mlmodelc/metadata.json",
+        "coreml/AudioEncoder-fp16.mlmodelc/model.mil",
+        "coreml/AudioEncoder-fp16.mlmodelc/weights/weight.bin",
+        "assets/config.json",
+    ]
+
     static func encoderPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
         let files = [
             "coreml/AudioEncoder-fp16.mlmodelc",
-            "assets/config.json",
-        ]
-        let required = [
-            "coreml/AudioEncoder-fp16.mlmodelc/coremldata.bin",
-            "coreml/AudioEncoder-fp16.mlmodelc/metadata.json",
-            "coreml/AudioEncoder-fp16.mlmodelc/model.mil",
-            "coreml/AudioEncoder-fp16.mlmodelc/weights/weight.bin",
             "assets/config.json",
         ]
         return ManagedASRModelPlan(
@@ -81,24 +82,66 @@ enum MuesliProASRModel: String, CaseIterable {
             revision: "f2679c4cc5f854ab5901f6af70d163c4a95ab65c",
             cacheDirectory: modelsRoot.appendingPathComponent("muesli-pro-asr-encoder"),
             selections: [.init(includedPaths: Set(files))],
-            requiredArtifactAlternatives: required.map { [$0] }
+            requiredArtifactAlternatives: requiredEncoderRelativePaths.map { [$0] }
         )
     }
 
-    /// Reuse the existing full `lfm3-audio-2b-coreml` cache if already present so users do not re-download the 232 MB encoder.
+    private static func hasCompleteEncoder(in directory: URL, fileManager: FileManager) -> Bool {
+        requiredEncoderRelativePaths.allSatisfy { rel in
+            let url = directory.appendingPathComponent(rel)
+            guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? NSNumber else { return false }
+            return size.int64Value > 0
+        }
+    }
+
+    /// Copy-on-write clone (APFS) the shared encoder from an existing verified `lfm3-audio-2b-coreml` cache
+    /// into our own `muesli-pro-asr-encoder` directory so users avoid re-downloading 232 MB while remaining
+    /// completely independent if LFM3 is later deleted.
+    @discardableResult
+    static func materializeOwnedEncoderIfPossible(
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let owned = encoderPlan(modelsRoot: modelsRoot)
+        if owned.isAvailableLocally(fileManager: fileManager) {
+            return true
+        }
+        let lfm3Dir = modelsRoot.appendingPathComponent("lfm3-audio-2b-coreml")
+        guard hasCompleteEncoder(in: lfm3Dir, fileManager: fileManager) else {
+            return false
+        }
+        let staging = modelsRoot.appendingPathComponent(".muesli-pro-asr-encoder-clone-\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: staging) }
+        do {
+            try fileManager.createDirectory(at: staging.appendingPathComponent("coreml"), withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: staging.appendingPathComponent("assets"), withIntermediateDirectories: true)
+            try fileManager.copyItem(
+                at: lfm3Dir.appendingPathComponent("coreml/AudioEncoder-fp16.mlmodelc"),
+                to: staging.appendingPathComponent("coreml/AudioEncoder-fp16.mlmodelc")
+            )
+            try fileManager.copyItem(
+                at: lfm3Dir.appendingPathComponent("assets/config.json"),
+                to: staging.appendingPathComponent("assets/config.json")
+            )
+            guard hasCompleteEncoder(in: staging, fileManager: fileManager) else { return false }
+            if fileManager.fileExists(atPath: owned.cacheDirectory.path) {
+                try fileManager.removeItem(at: owned.cacheDirectory)
+            }
+            try fileManager.moveItem(at: staging, to: owned.cacheDirectory)
+            return owned.isAvailableLocally(fileManager: fileManager)
+        } catch {
+            return false
+        }
+    }
+
     static func resolvedEncoderDirectory(
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) -> URL? {
-        let candidates = [
-            encoderPlan(modelsRoot: modelsRoot).cacheDirectory,
-            modelsRoot.appendingPathComponent("lfm3-audio-2b-coreml"),
-        ]
-        for dir in candidates {
-            let encoder = dir.appendingPathComponent("coreml/AudioEncoder-fp16.mlmodelc/weights/weight.bin")
-            if fileManager.fileExists(atPath: encoder.path) {
-                return dir
-            }
+        let owned = encoderPlan(modelsRoot: modelsRoot)
+        if owned.isAvailableLocally(fileManager: fileManager) {
+            return owned.cacheDirectory
         }
         return nil
     }
@@ -107,7 +150,7 @@ enum MuesliProASRModel: String, CaseIterable {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) -> [ManagedASRModelPlan] {
-        if Self.resolvedEncoderDirectory(modelsRoot: modelsRoot, fileManager: fileManager) != nil {
+        if Self.materializeOwnedEncoderIfPossible(modelsRoot: modelsRoot, fileManager: fileManager) {
             return [decoderPlan(modelsRoot: modelsRoot)]
         }
         return [decoderPlan(modelsRoot: modelsRoot), Self.encoderPlan(modelsRoot: modelsRoot)]

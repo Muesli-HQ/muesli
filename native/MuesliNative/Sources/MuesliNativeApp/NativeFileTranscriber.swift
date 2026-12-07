@@ -5,6 +5,8 @@ import MuesliCore
 /// File-transcription models whose implementations live in the app library.
 /// Stable command-line names are separate from provider repository identifiers.
 public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
+    case muesliPro = "muesli-pro"
+    case muesliLite = "muesli-lite"
     case fluidSpeechPro = "fluid-speech-pro"
     case nemotronUnified = "nemotron-unified"
     case nemotronLite = "nemotron-3.5-transcribe-lite"
@@ -23,6 +25,8 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
 
     var backend: BackendOption {
         switch self {
+        case .muesliPro: .muesliProASR
+        case .muesliLite: .muesliLiteASR
         case .fluidSpeechPro: FluidCatalogModel.speechPro.option
         case .nemotronUnified: FluidCatalogModel.unified.option
         case .nemotronLite: FluidCatalogModel.lite.option
@@ -48,7 +52,10 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
     public func unavailabilityReason(
         currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     ) -> String? {
-        backend.incompatibilityReason(currentOSVersion: currentOSVersion)
+        if (self == .muesliPro || self == .muesliLite) && !MuesliProASR.isSupportedHardware {
+            return "\(backend.label) requires Apple Silicon on macOS 15 or later."
+        }
+        return backend.incompatibilityReason(currentOSVersion: currentOSVersion)
     }
 }
 
@@ -82,6 +89,24 @@ public enum NativeFileTranscriber {
             if let message { progress(message) }
         }
         switch model {
+        case .muesliPro, .muesliLite:
+            guard #available(macOS 15, *), MuesliProASR.isSupportedHardware,
+                  let entry = MuesliProASRModel(rawValue: model.modelID) else {
+                throw unsupported(model)
+            }
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: report)
+            }
+            try Task.checkCancellation()
+            do {
+                let text = try await MuesliProASR.transcribe(url: wavURL, model: entry, cleanup: true)
+                await MuesliProASR.unload()
+                return text
+            } catch {
+                await MuesliProASR.unload()
+                throw error
+            }
         case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio:
             guard #available(macOS 15, *), let entry = FluidCatalogModel(rawValue: model.modelID) else {
                 throw unsupported(model)
