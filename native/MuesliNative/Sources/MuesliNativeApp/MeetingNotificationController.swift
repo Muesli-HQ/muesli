@@ -68,9 +68,9 @@ final class MeetingNotificationController {
 
     @discardableResult
     func showCompletion(_ notification: PendingMeetingCompletionNotification, atNotch: Bool,
-                        onViewNotes: @escaping (Int64) -> Void, onClose: @escaping () -> Void) -> Bool {
+                        expandedNotchFrame: CGRect? = nil, onViewNotes: @escaping (Int64) -> Void, onClose: @escaping () -> Void) -> Bool {
         show(title: "Transcription complete", subtitle: notification.title, actionLabel: "View Notes",
-             atNotch: atNotch, icon: atNotch ? NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil) : nil,
+             atNotch: atNotch, expandedNotchFrame: expandedNotchFrame, icon: atNotch ? NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil) : nil,
              onStartRecording: { onViewNotes(notification.meetingID) }, onClose: onClose)
     }
 
@@ -84,6 +84,7 @@ final class MeetingNotificationController {
         meetingURL: URL? = nil,
         preferredScreen: NSScreen? = nil,
         atNotch: Bool = false,
+        expandedNotchFrame: CGRect? = nil,
         platform explicitPlatform: MeetingPlatform? = nil,
         icon explicitIcon: NSImage? = nil,
         dismissAfter: TimeInterval? = nil,
@@ -125,8 +126,12 @@ final class MeetingNotificationController {
             let prompt = notchPrompt(title: title, subtitle: subtitle, icon: platformIcon, actionLabel: actionLabel)
             let size = prompt.bounds.size
             let top = geometry.cutout.width > 0 ? geometry.cutout.minY : screen.visibleFrame.maxY
-            frame = CGRect(x: geometry.expandedOriginX(width: size.width, in: screen.frame),
+            var promptFrame = CGRect(x: geometry.expandedOriginX(width: size.width, in: screen.frame),
                            y: top - size.height, width: size.width, height: size.height)
+            if let expandedNotchFrame, promptFrame.intersects(expandedNotchFrame) {
+                promptFrame.origin.y = expandedNotchFrame.minY - size.height
+            }
+            frame = promptFrame
             contentView = prompt
         } else {
             guard let card = notificationCard(title: title, subtitle: subtitle, actionLabel: actionLabel,
@@ -522,26 +527,20 @@ final class MeetingNotificationController {
 
     @objc private func handleStartRecording() {
         let action = onStartRecording
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     @objc private func handleJoinAndRecord() {
         let action = onJoinAndRecord
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     @objc private func handleJoinOnly() {
         let action = onJoinOnly
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     /// Sets a filled button's title color explicitly. `contentTintColor` alone is not
@@ -583,10 +582,8 @@ final class MeetingNotificationController {
 
     @objc private func handleDismiss() {
         let action = onDismiss
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     private func verifiedNotificationFrame(

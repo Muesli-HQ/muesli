@@ -87,6 +87,23 @@ struct MeetingNotificationControllerTests {
         #expect(!controller.isVisible)
     }
 
+    @Test("A notes notification sits below expanded notch content")
+    @MainActor
+    func notesBelowExpandedNotch() throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+        let top = geometry.cutout.width > 0 ? geometry.cutout.minY : screen.visibleFrame.maxY
+        let occupied = CGRect(x: geometry.cutout.midX - 150, y: top - 120, width: 300, height: 120)
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        let notes = PendingMeetingCompletionNotification(meetingID: 42, title: "Design review")
+        #expect(controller.showCompletion(notes, atNotch: true, expandedNotchFrame: occupied,
+                                          onViewNotes: { _ in }, onClose: {}))
+        #expect(panel?.frame.maxY == occupied.minY)
+    }
+
     @Test("a recently muted app cannot supply a cached calendar candidate")
     @MainActor
     func recentlyMutedCandidateIsCleared() throws {

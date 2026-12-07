@@ -547,6 +547,8 @@ final class FloatingIndicatorController: NSObject {
         wandIconView?.isHidden = true
     }
 
+    var expandedNotchFrame: CGRect? { notchIndicator.expandedPanelFrame }
+
     var currentFrame: NSRect? {
         notchIndicator.screenFrame ?? indicatorScreenFrame
     }

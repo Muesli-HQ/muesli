@@ -11242,6 +11242,7 @@ public final class MuesliController: NSObject {
 
     private func showMeetingCompletionNotification(_ notification: PendingMeetingCompletionNotification) {
         meetingNotification.showCompletion(notification, atNotch: config.recordingIndicatorStyle == .notch,
+            expandedNotchFrame: indicator.expandedNotchFrame,
             onViewNotes: { [weak self] meetingID in
                 guard let self else { return }
                 self.showMeetingDocument(id: meetingID)
@@ -11512,6 +11513,7 @@ public final class MuesliController: NSObject {
             subtitle: title,
             preferredScreen: preferredScreen,
             atNotch: config.recordingIndicatorStyle == .notch,
+            expandedNotchFrame: indicator.expandedNotchFrame,
             platform: MeetingPlatform(candidate.platform),
             onStartRecording: { [weak self] in
                 guard let self else { return }
