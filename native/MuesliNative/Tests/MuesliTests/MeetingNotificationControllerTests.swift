@@ -6,6 +6,49 @@ import Testing
 
 @Suite("MeetingNotificationController")
 struct MeetingNotificationControllerTests {
+    @Test("The detected meeting prompt sits below the camera on the source display")
+    func detectionPromptGeometry() {
+        let screen = CGRect(x: -1512, y: 125, width: 1512, height: 982)
+        let size = CGSize(width: 380, height: 60)
+        let physical = NotchIndicatorGeometry(cutout: CGRect(x: -840, y: 1075, width: 180, height: 32), wingWidth: 78)
+        let frame = physical.meetingPromptFrame(size: size, in: screen)
+        #expect(frame.midX == physical.cutout.midX)
+        #expect(frame.maxY == physical.cutout.minY)
+        #expect(screen.contains(frame))
+        let external = NotchIndicatorGeometry.presentation(screen: screen, visibleFrame: screen, topInset: 0,
+                                                            left: nil, right: nil)
+        #expect(external.meetingPromptFrame(size: size, in: screen).midX == screen.midX)
+    }
+
+    @Test("Notch detection buttons receive pointer hits and invoke only the selected action", arguments: [true, false])
+    @MainActor
+    func notchPromptActions(dismissPrompt: Bool) async throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let controller = MeetingNotificationController()
+        defer { controller.close() }
+        var started = false
+        var dismissed = false
+        let subtitle = UUID().uuidString
+        #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true,
+                                onStartRecording: { started = true }, onDismiss: { dismissed = true }))
+        let content = try #require(NSApp.windows.compactMap(\.contentView).first { view in
+            view.subviews.contains { card in card.subviews.contains { ($0 as? NSTextField)?.stringValue == subtitle } }
+        })
+        let card = try #require(content.subviews.first)
+        let start = try #require(card.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Start Transcribing" })
+        let dismiss = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Dismiss" })
+        for button in [start, dismiss] {
+            let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
+            #expect(content.hitTest(point) === button)
+        }
+        (dismissPrompt ? dismiss : start).performClick(nil)
+        for _ in 0..<100 where !dismissed && !started { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(dismissed == dismissPrompt)
+        #expect(started == !dismissPrompt)
+        #expect(!controller.isVisible)
+    }
+
     @Test("a recently muted app cannot supply a cached calendar candidate")
     @MainActor
     func recentlyMutedCandidateIsCleared() throws {

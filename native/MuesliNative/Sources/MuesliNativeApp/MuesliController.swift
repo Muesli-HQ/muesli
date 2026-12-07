@@ -11517,6 +11517,7 @@ public final class MuesliController: NSObject {
             title: "Meeting detected",
             subtitle: title,
             preferredScreen: preferredScreen,
+            atNotch: config.recordingIndicatorStyle == .notch,
             platform: MeetingPlatform(candidate.platform),
             onStartRecording: { [weak self] in
                 guard let self else { return }

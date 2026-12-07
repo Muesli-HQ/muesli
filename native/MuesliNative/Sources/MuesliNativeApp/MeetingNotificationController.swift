@@ -69,6 +69,7 @@ final class MeetingNotificationController {
         opensFromBody: Bool = false,
         meetingURL: URL? = nil,
         preferredScreen: NSScreen? = nil,
+        atNotch: Bool = false,
         platform explicitPlatform: MeetingPlatform? = nil,
         icon explicitIcon: NSImage? = nil,
         dismissAfter: TimeInterval? = nil,
@@ -107,7 +108,9 @@ final class MeetingNotificationController {
         let platform = explicitPlatform ?? meetingURL.flatMap { MeetingPlatform.detect(from: $0) }
         let platformIcon = explicitIcon ?? platform?.loadIcon()
         let iconSize: CGFloat = 26
-        let textX: CGFloat = platformIcon == nil ? 14 : 14 + iconSize + 9
+        let closeButtonSize = NotificationDismissButton.size
+        let leadingInset: CGFloat = atNotch ? closeButtonSize + 20 : 14
+        let textX = leadingInset + (platformIcon == nil ? 0 : iconSize + 9)
         let titleFont = AppFonts.font(size: 13, weight: .semibold)
         let subtitleFont = AppFonts.font(size: 11)
 
@@ -125,9 +128,8 @@ final class MeetingNotificationController {
             )
         }
         let cardHeight: CGFloat = 60
-        let closeButtonSize = NotificationDismissButton.size
-        let cardX = closeButtonSize / 2 + 1
-        let topGutter: CGFloat = closeButtonSize / 2 + 1
+        let cardX = atNotch ? 0 : closeButtonSize / 2 + 1
+        let topGutter = cardX
         let width = cardWidth + cardX
         let height = cardHeight + topGutter
         let margin: CGFloat = 16
@@ -135,7 +137,8 @@ final class MeetingNotificationController {
             preferredScreen: preferredScreen,
             width: width,
             height: height,
-            margin: margin
+            margin: margin,
+            atNotch: atNotch
         ) else {
             Self.logger.error("notification_frame_unavailable title=\(title, privacy: .public)")
             return false
@@ -164,10 +167,14 @@ final class MeetingNotificationController {
 
         let cardView = NSView(frame: NSRect(x: cardX, y: 0, width: cardWidth, height: cardHeight))
         cardView.wantsLayer = true
-        cardView.layer?.cornerRadius = 10
+        cardView.layer?.cornerRadius = atNotch ? 16 : 10
+        if atNotch {
+            cardView.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            cardView.layer?.cornerCurve = .continuous
+        }
         cardView.layer?.masksToBounds = true
-        cardView.layer?.backgroundColor = NSColor(red: 0.10, green: 0.10, blue: 0.12, alpha: 0.97).cgColor
-        cardView.layer?.borderWidth = 1
+        cardView.layer?.backgroundColor = atNotch ? NSColor.black.cgColor : NSColor(red: 0.10, green: 0.10, blue: 0.12, alpha: 0.97).cgColor
+        cardView.layer?.borderWidth = atNotch ? 0 : 1
         cardView.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
         contentView.addSubview(cardView)
 
@@ -183,8 +190,8 @@ final class MeetingNotificationController {
 
         let dismissButton = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
         dismissButton.frame = NSRect(
-            x: cardX - closeButtonSize / 2,
-            y: cardHeight + topGutter - closeButtonSize,
+            x: atNotch ? 10 : cardX - closeButtonSize / 2,
+            y: atNotch ? (cardHeight - closeButtonSize) / 2 : cardHeight + topGutter - closeButtonSize,
             width: closeButtonSize,
             height: closeButtonSize
         )
@@ -196,7 +203,7 @@ final class MeetingNotificationController {
             let iconView = NSImageView(image: icon)
             if explicitIcon != nil { iconView.contentTintColor = .white }
             iconView.imageScaling = .scaleProportionallyUpOrDown
-            iconView.frame = NSRect(x: 14, y: (cardHeight - iconSize) / 2 + 1, width: iconSize, height: iconSize)
+            iconView.frame = NSRect(x: leadingInset, y: (cardHeight - iconSize) / 2 + 1, width: iconSize, height: iconSize)
             cardView.addSubview(iconView)
         }
 
@@ -499,13 +506,19 @@ final class MeetingNotificationController {
         preferredScreen: NSScreen?,
         width: CGFloat,
         height: CGFloat,
-        margin: CGFloat
+        margin: CGFloat,
+        atNotch: Bool
     ) -> NSRect? {
         let orderedScreens = uniqueScreens(
             [preferredScreen, NSScreen.main, screenForMouse()].compactMap { $0 } + NSScreen.screens
         )
 
         for screen in orderedScreens {
+            if atNotch, let geometry = NotchIndicatorController.geometry(for: screen) {
+                let frame = geometry.meetingPromptFrame(size: CGSize(width: width, height: height), in: screen.frame)
+                if screen.frame.contains(frame) { return frame }
+                continue
+            }
             let frame = notificationFrame(on: screen, width: width, height: height, margin: margin)
             if NSScreen.screens.contains(where: { $0.visibleFrame.contains(frame) }) {
                 return frame
