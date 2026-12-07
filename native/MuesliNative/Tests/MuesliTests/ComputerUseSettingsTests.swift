@@ -2029,8 +2029,10 @@ struct ComputerUseSettingsTests {
             let app = "com.apple.TextEdit"
             _ = try await controller.handleSettingsRequest(.init(.add, id: "formatting_apps", value: app))
             _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_format_period_" + app, value: "remove"))
-            _ = try await controller.handleSettingsRequest(.init(.add, id: "formatting_templates", value: "Test template", sourceApp: app))
-            let template = try #require(try store.readSavedSettings().dictationFormattingTemplates.first { $0.name == "Test template" })
+            let reply = try await controller.handleSettingsRequest(.init(.add, id: "formatting_templates", value: "Test template", sourceApp: app))
+            let savedAtReply = try JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: store.configPath()))
+            let template = try #require(savedAtReply.dictationFormattingTemplates.first { $0.name == "Test template" })
+            #expect(try JSONDecoder().decode([DictationFormattingTemplate].self, from: reply).contains(template))
             _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_templates", value: template.id))
             _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_apps", value: app))
             #expect(try store.readSavedSettings().dictationAppFormattingRules.allSatisfy { $0.bundleID != app })

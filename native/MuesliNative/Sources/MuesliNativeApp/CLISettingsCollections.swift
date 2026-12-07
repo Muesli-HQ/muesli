@@ -52,7 +52,7 @@ extension MuesliController {
                       let rule = config.dictationAppFormattingRules.first(where: { $0.bundleID == source }) else {
                     throw Failure.rejected("Use --from-app with an existing app formatting rule.")
                 }
-                try saveDictationFormattingTemplate(name: item, from: rule)
+                try await saveDictationFormattingTemplate(name: item, from: rule)
             } else {
                 guard config.dictationFormattingTemplates.contains(where: { $0.id == item }) else {
                     throw Failure.rejected("Specify a saved template ID from settings get formatting_templates.")

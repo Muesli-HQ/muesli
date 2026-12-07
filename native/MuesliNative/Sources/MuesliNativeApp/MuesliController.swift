@@ -3723,14 +3723,6 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func verifySavedDictationFormattingTemplate(_ template: DictationFormattingTemplate) throws {
-        let saved = try JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: configStore.configPath()))
-        guard saved.dictationFormattingTemplates.contains(template) else {
-            throw MuesliSettings.Failure.rejected("The template could not be saved. Check your settings before restarting.")
-        }
-        ProductAnalytics.event(.workflow, .completed, outcome: .success, fields: [.feature: .formatting])
-    }
-
     var timeTurnerPermissionsAreGranted: () -> Bool = { CGPreflightScreenCaptureAccess() && AXIsProcessTrusted() }
 
     /// Publish a new capture boundary only after its scope and monitor UUIDs are durable.
