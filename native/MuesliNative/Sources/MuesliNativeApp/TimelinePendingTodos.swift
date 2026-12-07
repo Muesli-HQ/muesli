@@ -47,16 +47,15 @@ struct TimelinePendingTodos: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in revision = UUID() }
     }
 
-    private func complete(_ id: String) {
+    private func complete(_ id: String) async {
         let db = controller.timeTurnerRecapDatabaseURL
-        Task {
-            do {
-                try await Task.detached(priority: .utility) {
-                    try TimeTurnerRecapStore(databaseURL: db).setTodo(id, completed: true)
-                }.value
-                NotificationCenter.default.post(name: .timeTurnerTodosChanged, object: nil)
-            } catch { self.error = error.localizedDescription }
-        }
+        do {
+            try await Task.detached(priority: .utility) {
+                try TimeTurnerRecapStore(databaseURL: db).setTodo(id, completed: true)
+            }.value
+            items.removeAll { $0.id == id }
+            NotificationCenter.default.post(name: .timeTurnerTodosChanged, object: nil)
+        } catch { self.error = error.localizedDescription }
     }
 }
 
@@ -64,9 +63,10 @@ struct TimelinePendingTodosCard: View {
     private static let timeTurnerIcon = TimeTurnerIcon.image()
     let items: [TimeTurnerRecapStore.TimelineTodo]
     let error: String?
-    let complete: (String) -> Void
+    let complete: (String) async -> Void
     let openList: () -> Void
     let openRecap: (TimeTurnerRecapSelection) -> Void
+    @State private var completingIDs: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
@@ -90,11 +90,21 @@ struct TimelinePendingTodosCard: View {
                         if let origin = item.origin { recapLink(origin, isUpdate: false) }
                     }
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Button { complete(item.id) } label: {
-                            Image(systemName: "circle").frame(width: 24, height: 24)
+                        let saving = completingIDs.contains(item.id)
+                        Button {
+                            guard completingIDs.insert(item.id).inserted else { return }
+                            Task {
+                                defer { completingIDs.remove(item.id) }
+                                await complete(item.id)
+                            }
+                        } label: {
+                            Image(systemName: saving ? "hourglass" : "circle")
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Complete " + item.title)
+                        .disabled(saving)
+                        .accessibilityLabel((saving ? "Saving completion for " : "Complete ") + item.title)
                         Text(item.title)
                             .font(MuesliTheme.body())
                             .fixedSize(horizontal: false, vertical: true)
@@ -131,6 +141,8 @@ struct TimelinePendingTodosCard: View {
             }
             .font(MuesliTheme.captionMedium())
             .foregroundStyle(MuesliTheme.textSecondary)
+            .frame(minWidth: 28, minHeight: 28)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .fixedSize()

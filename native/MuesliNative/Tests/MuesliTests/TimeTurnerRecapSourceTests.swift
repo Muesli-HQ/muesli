@@ -162,6 +162,55 @@ struct TimeTurnerRecapSourceTests {
         }
     }
 
+    @MainActor @Test func timelineCompletionDisablesOnlyTheSavingRowAndKeepsRecapTargetsUsable() async throws {
+        _ = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(attribute)
+        NSApp.accessibilitySetValue(true, forAttribute: attribute)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+
+        let recap = SavedTimeTurnerRecap(version: 1, dayStart: day, dayEnd: day.addingTimeInterval(86400),
+            timeZone: "UTC", generatedAt: day, provider: "test", model: "test", insights: [], sources: [])
+        let source = TimeTurnerRecapStore.TimelineTodo.Source(selection: .init(recap), generatedAt: day)
+        let items = ["Review", "Send"].map {
+            TimeTurnerRecapStore.TimelineTodo(id: $0, title: $0, createdAt: day, origin: source, update: source)
+        }
+        let (writes, finish) = AsyncStream<Void>.makeStream()
+        defer { finish.finish() }
+        var attempts: [String] = []
+        let card = TimelinePendingTodosCard(items: items, error: nil, complete: { id in
+            attempts.append(id)
+            for await _ in writes { break }
+        }, openList: {}, openRecap: { _ in })
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
+                            styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: card)
+        panel.contentView = host
+        defer { panel.contentView = nil; panel.close() }
+        func button(_ label: String) -> FeedbackCapturePillTests.PillAccessibility? {
+            FeedbackCapturePillTests().accessibilityElements(host).first {
+                $0.accessibilityRole() == .button && $0.accessibilityLabel() == label
+            }
+        }
+        for label in ["Complete Review", "Open recap for " + source.selection.dayLabel, "Latest update from " + source.selection.dayLabel] {
+            let target = try #require(button(label))
+            let frame = try #require(target.node.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+            #expect(frame.width >= 28 && frame.height >= 28)
+        }
+
+        let review = try #require(button("Complete Review"))
+        #expect(review.accessibilityPerformPress())
+        _ = review.accessibilityPerformPress()
+        for _ in 0..<100 where attempts.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(attempts == ["Review"])
+        #expect(button("Saving completion for Review")?.isAccessibilityEnabled() == false)
+        #expect(button("Complete Send")?.isAccessibilityEnabled() == true)
+        finish.finish()
+        for _ in 0..<100 where button("Complete Review") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(button("Complete Review")?.isAccessibilityEnabled() == true)
+    }
+
     @Test func deletedTodoStaysRemovedWhenRecapsAreReplayed() throws {
         let (root, db, sources) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
