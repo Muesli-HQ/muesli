@@ -337,6 +337,123 @@ final class TimeTurnerRecapStore {
         var deleted = false
     }
 
+    struct TimelineTodo: Identifiable, Sendable {
+        struct Source: Sendable {
+            let selection: TimeTurnerRecapSelection
+            let generatedAt: Date
+        }
+        let id: String
+        var title: String
+        let createdAt: Date
+        let origin: Source?
+        var update: Source?
+    }
+
+    static func timelineTodos(root: URL?, databaseURL: URL, limit: Int = 4) throws -> [TimelineTodo] {
+        guard limit > 0, FileManager.default.fileExists(atPath: databaseURL.path) else { return [] }
+        let reader = try TimeTurnerRecapStore(databaseURL: databaseURL, readOnly: true)
+        // Opening Timeline on a fresh install must not create recap tables. Older
+        // stores with recaps use the same lazy to-do backfill as the full list.
+        guard try reader.hasRow("SELECT 1 FROM sqlite_master WHERE name='time_turner_recaps'"),
+              try reader.hasRow("SELECT 1 FROM time_turner_recaps LIMIT 1") else { return [] }
+        if try !reader.hasRow("SELECT 1 FROM pragma_table_info('time_turner_todos') WHERE name='deleted_at'") {
+            _ = try TimeTurnerRecapStore(databaseURL: databaseURL)
+        }
+        return try reader.readTimelineTodos(root: root, databaseURL: databaseURL, limit: limit)
+    }
+
+    private func hasRow(_ sql: String) throws -> Bool {
+        let query = try statement(sql)
+        defer { sqlite3_finalize(query) }
+        let status = sqlite3_step(query)
+        guard status == SQLITE_ROW || status == SQLITE_DONE else { throw Self.failure }
+        return status == SQLITE_ROW
+    }
+
+    private func readTimelineTodos(root: URL?, databaseURL: URL, limit: Int) throws -> [TimelineTodo] {
+        let tasks = try statement("""
+            SELECT task_key,created_at FROM time_turner_todos
+            WHERE completed=0 AND deleted_at IS NULL ORDER BY created_at DESC,task_key
+            """)
+        defer { sqlite3_finalize(tasks) }
+        let links = try statement("""
+            SELECT l.title,r.day_key FROM time_turner_todo_links l JOIN time_turner_recaps r USING(day_key)
+            WHERE l.task_key=? ORDER BY r.generated_at,r.day_key
+            """)
+        defer { sqlite3_finalize(links) }
+        // A link survives omission from a regenerated recap. The view resolves
+        // legacy and merged task IDs and includes only follow-ups actually cited.
+        let mentions = try statement("SELECT 1 FROM time_turner_followup_inputs WHERE day_key=? AND task_key=? LIMIT 1")
+        defer { sqlite3_finalize(mentions) }
+        func mentionsTask(_ id: String, key: String) throws -> Bool {
+            sqlite3_reset(mentions)
+            bind(key, to: mentions, at: 1)
+            bind(id, to: mentions, at: 2)
+            let status = sqlite3_step(mentions)
+            guard status == SQLITE_ROW || status == SQLITE_DONE else { throw Self.failure }
+            return status == SQLITE_ROW
+        }
+
+        var sources: [String: TimelineTodo.Source] = [:]
+        var invalid = Set<String>()
+        func source(for id: String, key: String) throws -> TimelineTodo.Source? {
+            guard !invalid.contains(key) else { return nil }
+            if sources[key] == nil {
+                guard let recap = try load(key: key),
+                      try TimeTurnerRecap.sourcesAreCurrent(recap.sources, root: root, databaseURL: databaseURL)
+                else { invalid.insert(key); return nil }
+                sources[key] = .init(selection: .init(recap), generatedAt: recap.generatedAt)
+            }
+            guard try supportingSourcesExist(taskID: id, recapKey: key, root: root, databaseURL: databaseURL)
+            else { return nil }
+            return sources[key]
+        }
+
+        var items: [TimelineTodo] = []
+        while items.count < limit {
+            try Task.checkCancellation()
+            let status = sqlite3_step(tasks)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw Self.failure }
+            let id = String(cString: sqlite3_column_text(tasks, 0))
+            let created = Date(timeIntervalSince1970: sqlite3_column_double(tasks, 1))
+            sqlite3_reset(links)
+            bind(id, to: links, at: 1)
+            var history: [(title: String, key: String)] = []
+            var step = sqlite3_step(links)
+            while step == SQLITE_ROW {
+                history.append((String(cString: sqlite3_column_text(links, 0)), String(cString: sqlite3_column_text(links, 1))))
+                step = sqlite3_step(links)
+            }
+            guard step == SQLITE_DONE else { throw Self.failure }
+            // Validate from either end so a long-lived task doesn't re-read every day's evidence.
+            var item: TimelineTodo?
+            for (index, link) in history.enumerated() {
+                try Task.checkCancellation()
+                let mentioned = try mentionsTask(id, key: link.key)
+                if !mentioned && item != nil { continue }
+                guard let origin = try source(for: id, key: link.key) else { continue }
+                if !mentioned {
+                    // Retain an evidence-backed carry-over without linking to a recap that omits it.
+                    item = .init(id: id, title: link.title, createdAt: created, origin: nil)
+                    continue
+                }
+                item = .init(id: id, title: link.title, createdAt: created, origin: origin)
+                for later in history.dropFirst(index + 1).reversed() {
+                    try Task.checkCancellation()
+                    if try mentionsTask(id, key: later.key), let latest = try source(for: id, key: later.key) {
+                        item?.title = later.title
+                        item?.update = latest
+                        break
+                    }
+                }
+                break
+            }
+            if let item { items.append(item) }
+        }
+        return items
+    }
+
     func todos(root: URL?, databaseURL: URL, includeDeleted: Bool = false) throws -> [Todo] {
         let query = try statement("""
             SELECT t.task_key,l.title,t.completed,r.day_key,t.created_at,t.reminder_interval,t.remind_at,t.deleted_at FROM time_turner_todos t
@@ -368,7 +485,7 @@ final class TimeTurnerRecapStore {
                 } else { validity[item.recapKey] = false }
             }
             guard validity[item.recapKey] == true else { return false }
-            guard try supportingSourcesExist(item, root: root, databaseURL: databaseURL) else {
+            guard try supportingSourcesExist(taskID: item.id, recapKey: item.recapKey, root: root, databaseURL: databaseURL) else {
                 let remove = try statement("DELETE FROM time_turner_todo_links WHERE day_key=? AND task_key=?")
                 defer { sqlite3_finalize(remove) }
                 bind(item.recapKey, to: remove, at: 1); bind(item.id, to: remove, at: 2)
@@ -386,11 +503,11 @@ final class TimeTurnerRecapStore {
             .map { .init(id: $0.id, title: $0.title, completed: $0.completed || $0.deleted) }
     }
 
-    private func supportingSourcesExist(_ item: Todo, root: URL?, databaseURL: URL) throws -> Bool {
+    private func supportingSourcesExist(taskID: String, recapKey: String, root: URL?, databaseURL: URL) throws -> Bool {
         let refs = try statement("SELECT kind,source_id,revision FROM time_turner_todo_refs WHERE day_key=? AND task_key=?")
         defer { sqlite3_finalize(refs) }
-        bind(item.recapKey, to: refs, at: 1)
-        bind(item.id, to: refs, at: 2)
+        bind(recapKey, to: refs, at: 1)
+        bind(taskID, to: refs, at: 2)
         var step = sqlite3_step(refs)
         while step == SQLITE_ROW {
             let kind = String(cString: sqlite3_column_text(refs, 0))
@@ -414,7 +531,11 @@ final class TimeTurnerRecapStore {
     func setTodo(_ id: String, completed: Bool) throws {
         try ContentPrivacy.shared.beginWrite()
         defer { ContentPrivacy.shared.endWrite() }
-        let query = try statement("UPDATE time_turner_todos SET completed=?, reminder_interval=NULL, remind_at=NULL WHERE task_key=? AND deleted_at IS NULL")
+        let query = try statement("""
+            UPDATE time_turner_todos SET completed=?1, reminder_interval=NULL, remind_at=NULL
+            WHERE task_key=coalesce((SELECT task_id FROM time_turner_todo_redirects WHERE old_id=?2), ?2)
+              AND deleted_at IS NULL
+            """)
         defer { sqlite3_finalize(query) }
         sqlite3_bind_int(query, 1, completed ? 1 : 0)
         bind(id, to: query, at: 2)
@@ -493,12 +614,15 @@ final class TimeTurnerRecapStore {
 
     /// Serialize main-database validation with publication. Source mutations must
     /// occur before validation or after INSERT, where the invalidation trigger sees it.
-    func publish(_ recap: SavedTimeTurnerRecap, reconcile: (() throws -> Void)? = nil, validate: () throws -> Bool) throws {
+    func publish(_ recap: SavedTimeTurnerRecap, privacy: ContentPrivacy.Session? = ContentPrivacy.session, reconcile: (() throws -> Void)? = nil, validate: () throws -> Bool) throws {
         try execute("BEGIN IMMEDIATE")
         do {
             guard try validate() else { throw TimeTurnerRecapError.changedSources }
             try reconcile?()
             try save(recap)
+            // If revoked during reconciliation or versioning, roll back every change together.
+            guard ContentPrivacy.shared.permits(privacy) else { throw ContentPrivacy.Failure.ephemeralContent }
+            try Task.checkCancellation()
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }
@@ -639,14 +763,24 @@ enum TimeTurnerRetention {
         let ids = try store.pendingCaptureDeletions()
         guard !ids.isEmpty else { return }
         try TimeTurnerRecapStore(databaseURL: databaseURL).delete(captureIDs: ids)
+        DispatchQueue.main.async { NotificationCenter.default.post(name: .timeTurnerTodosChanged, object: nil) }
         try MeetingChatStore(databaseURL: databaseURL).invalidateHistoryCaptures(Array(ids))
         try store.acknowledgeCaptureDeletions(ids)
     }
 
-    static func save(_ recap: SavedTimeTurnerRecap, root: URL?, databaseURL: URL, taskContext: [TimeTurnerTaskContext]? = nil) throws {
+    // Keep the generating task's cancellation and privacy session all the way to SQLite.
+    @concurrent static func publishGeneratedRecap(_ recap: SavedTimeTurnerRecap, root: URL?, databaseURL: URL,
+                                                  taskContext: [TimeTurnerTaskContext]?, privacy: ContentPrivacy.Session) async throws {
+        try Task.checkCancellation()
+        try ContentPrivacy.shared.beginWrite(privacy)
+        defer { ContentPrivacy.shared.endWrite() }
+        try save(recap, root: root, databaseURL: databaseURL, taskContext: taskContext, privacy: privacy)
+    }
+
+    static func save(_ recap: SavedTimeTurnerRecap, root: URL?, databaseURL: URL, taskContext: [TimeTurnerTaskContext]? = nil, privacy: ContentPrivacy.Session? = ContentPrivacy.session) throws {
         lock.lock(); defer { lock.unlock() }
         let store = try TimeTurnerRecapStore(databaseURL: databaseURL)
-        try store.publish(recap, reconcile: {
+        try store.publish(recap, privacy: privacy, reconcile: {
             if let taskContext {
                 let current = try store.taskContext(root: root, databaseURL: databaseURL)
                 // Completion, deletion and reminders remain user-owned. Only identity

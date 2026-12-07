@@ -416,8 +416,7 @@ Recap uses a bounded reading column with evidence buttons, generation time and
 original model attribution. It has no permanent screenshot sidebar; a source
 opens the corresponding History moment or meeting passage. The title, date and compact capture controls share one header row, stacking at
 narrow widths. Left-aligned underline tabs sit directly above the content;
-Recap does not repeat the selected date. Timeline retains its stats and dictation/meeting activity without
-embedding the Time Turner workspace. Use the shared typography and semantic
+Recap does not repeat the selected date. Timeline shows up to four pending to-dos directly below its stats, with one linked recap heading per group of adjacent tasks and a compact Updated link when applicable. Use the shared typography and semantic
 surfaces in `TimeTurnerPage` and `TimeTurnerRecapView`.
 
 Time Turner settings use the standard section headings, bordered cards and

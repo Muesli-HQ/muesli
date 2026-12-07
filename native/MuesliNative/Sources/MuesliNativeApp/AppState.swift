@@ -351,7 +351,7 @@ final class AppState {
         set { timeTurnerSection = newValue ? .recap : .history }
     }
     var timeTurnerFocusedTodo: String?
-    func openTimeTurnerTodo(_ id: String) {
+    func openTimeTurnerTodo(_ id: String? = nil) {
         timeTurnerFocusedTodo = id
         timeTurnerSection = .todos
         selectedTab = .timeTurner
@@ -372,7 +372,10 @@ final class AppState {
     }
 
     func openTimeTurnerRecap(_ recap: SavedTimeTurnerRecap, calendar: Calendar = .current) {
-        let selection = TimeTurnerRecapSelection(recap)
+        openTimeTurnerRecap(selection: TimeTurnerRecapSelection(recap), calendar: calendar)
+    }
+
+    func openTimeTurnerRecap(selection: TimeTurnerRecapSelection, calendar: Calendar = .current) {
         timeTurnerDay = selection.browsingDay(in: calendar)
         timeTurnerSelectedRecap = selection
         timeTurnerShowsRecap = true

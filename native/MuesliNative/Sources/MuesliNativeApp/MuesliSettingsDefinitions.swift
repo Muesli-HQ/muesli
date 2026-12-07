@@ -40,6 +40,7 @@ extension MuesliController {
     func setPrivateMode(_ enabled: Bool) {
         guard ContentPrivacy.shared.isEnabled != enabled else { return }
         ContentPrivacy.shared.setEnabled(enabled)
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         UserDefaults.standard.set(enabled, forKey: ContentPrivacy.preferenceKey)
         resetChatForPrivacyTransition()
         appState.privateMode = enabled
