@@ -43,6 +43,20 @@ struct SoundControllerTests {
         #expect(activationData != releaseData)
     }
 
+    @Test("Importing corrupt countdown audio preserves the previous playable clip")
+    func invalidCountdownAudioPreservesClip() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let valid = try #require(SoundController.bundledLifecycleSoundURL(named: "quill-activate"))
+        let path = try SoundController.importCustomClip(from: valid, supportDir: directory)
+        let invalid = directory.appendingPathComponent("broken.wav")
+        try Data("This is not audio".utf8).write(to: invalid)
+        #expect(throws: (any Error).self) {
+            try SoundController.importCustomClip(from: invalid, supportDir: directory)
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data(contentsOf: valid))
+    }
+
     @Test("disabled Quill lifecycle sounds do not play")
     func quillLifecycleDisabled() {
         SoundController.playQuillStart(enabled: false)

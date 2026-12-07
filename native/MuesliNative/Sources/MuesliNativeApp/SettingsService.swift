@@ -97,8 +97,11 @@ extension MuesliController {
                EKEventStore.authorizationStatus(for: .event) == .fullAccess {
                 await refreshAvailableEventKitCalendars()
             }
-            guard !isShuttingDown else { throw CancellationError() }
         }
+        if request.action == .get || request.action == .set {
+            await prepareOpenRouterSettingsChoices(for: request.id)
+        }
+        guard !isShuttingDown else { throw CancellationError() }
         try Task.checkCancellation()
         let definitions = settingsDefinitions(availability: request.action == .set ? nil : appState.settingsModelAvailability,
             manualRecordingMinutes: request.id == "dictation_audio_threshold_minutes" ? request.value.flatMap(Int.init) : nil)

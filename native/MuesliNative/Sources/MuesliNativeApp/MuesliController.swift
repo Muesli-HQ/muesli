@@ -4708,6 +4708,20 @@ public final class MuesliController: NSObject {
         }
     }
 
+    /// Settings requests share in-flight loads with the native pickers.
+    func prepareOpenRouterSettingsChoices(for id: String?) async {
+        switch id {
+        case "summary_openrouter_model" where appState.openRouterSummaryModels.isEmpty:
+            loadOpenRouterModels(.text, force: true)
+            await openRouterSummaryCatalogTask?.value
+        case "openrouter_dictation_model" where appState.openRouterTranscriptionModels.isEmpty:
+            loadOpenRouterModels(.transcription, force: true)
+            await openRouterTranscriptionCatalogTask?.value
+        default:
+            break
+        }
+    }
+
     private func clearOpenRouterTranscriptionCatalog() {
         openRouterTranscriptionCatalogGeneration &+= 1
         openRouterTranscriptionCatalogTask?.cancel()

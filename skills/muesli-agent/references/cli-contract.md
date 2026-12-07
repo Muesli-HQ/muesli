@@ -28,6 +28,8 @@ muesli-cli settings open shortcuts
 
 For interactive settings, use `settings open <id>`. For example, `openai_api_key` opens native Settings so the user can edit the key privately. Each subcommand has examples in `--help` and `muesli-cli spec`.
 
+Settings success prints the result directly. For example, `settings open shortcuts` returns `{"pane":"shortcuts"}`. On failure the CLI exits nonzero and prints the failure envelope. For an unknown setting, its `command` is `"muesli-cli settings"` and its `error` is `{"code":"invalid_input","message":"Unknown setting. Run settings list in this app lane."}`.
+
 ## Output shape
 
 Data commands return JSON to stdout. `transcribe` returns plain transcript text by default, `--format markdown` emits markdown text with title, optional summary, and raw transcript sections, and `--format json` uses the same success envelope.

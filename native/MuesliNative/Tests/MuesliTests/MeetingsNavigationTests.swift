@@ -2447,6 +2447,33 @@ struct MeetingsNavigationTests {
         #expect(persisted.openRouterDictationModel == "provider/transcribe")
     }
 
+    @Test("Settings loads OpenRouter presets before the first picker visit")
+    func settingsLoadsOpenRouterPresets() async throws {
+        let directory = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = makeTestConfigStore(supportDirectory: directory)
+        store.save(AppConfig())
+        let probe = OpenRouterCatalogVisibilityProbe()
+        let client = OpenRouterModelCatalogClient { request in
+            await probe.recordRequest()
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let data = Data(#"{"data":[{"id":"test/text","name":"Test","context_length":128000,"pricing":{"prompt":"0","completion":"0"},"architecture":{"output_modalities":["text"]}}]}"#.utf8)
+            return (data, response)
+        }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: try makeStore(), configStore: store, openRouterModelCatalogClient: client
+        )
+        let id = "summary_openrouter_model"
+        #expect(controller.appState.openRouterSummaryModels.isEmpty)
+        _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "test/text"))
+        #expect(try store.readSavedSettings().openRouterModel == "test/text")
+        let result = try await controller.handleSettingsRequest(.init(.get, id: id), fromMeetingChat: true)
+        let detail = try #require(try JSONSerialization.jsonObject(with: result) as? [String: Any])
+        #expect((detail["choices"] as? [[String: Any]])?.first?["id"] as? String == "test/text")
+        #expect(await probe.requestCount == 1)
+    }
+
     @Test("OpenRouter transcription catalog stays hidden until authentication")
     func openRouterCatalogRequiresAuthentication() async throws {
         let supportDirectory = makeSupportDirectory()

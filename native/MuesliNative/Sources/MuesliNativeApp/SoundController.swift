@@ -1,5 +1,6 @@
 import AppKit
 import AudioToolbox
+import AVFAudio
 
 /// Plays subtle sounds for dictation and Quill lifecycle events.
 /// Sounds are skipped when `soundEnabled` is false.
@@ -119,6 +120,14 @@ enum SoundController {
         let tmp = audioDir.appendingPathComponent("custom_import_\(UUID().uuidString).\(ext)")
         try FileManager.default.copyItem(at: sourceURL, to: tmp)
         defer { try? FileManager.default.removeItem(at: tmp) }
+        guard let audio = try? AVAudioFile(forReading: tmp), audio.length > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 1024) else {
+            throw MuesliSettings.Failure.rejected("Choose a playable audio file for the countdown.")
+        }
+        try audio.read(into: buffer)
+        guard buffer.frameLength > 0 else {
+            throw MuesliSettings.Failure.rejected("Choose a playable audio file for the countdown.")
+        }
         if FileManager.default.fileExists(atPath: dest.path) {
             _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
         } else {
