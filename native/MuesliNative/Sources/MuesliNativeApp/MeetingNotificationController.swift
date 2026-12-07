@@ -67,6 +67,14 @@ final class MeetingNotificationController {
     }
 
     @discardableResult
+    func showCompletion(_ notification: PendingMeetingCompletionNotification, atNotch: Bool,
+                        onViewNotes: @escaping (Int64) -> Void, onClose: @escaping () -> Void) -> Bool {
+        show(title: "Transcription complete", subtitle: notification.title, actionLabel: "View Notes",
+             atNotch: atNotch, icon: atNotch ? NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil) : nil,
+             onStartRecording: { onViewNotes(notification.meetingID) }, onClose: onClose)
+    }
+
+    @discardableResult
     func show(
         promptID: String? = nil,
         title: String,
@@ -352,7 +360,7 @@ final class MeetingNotificationController {
 
         let mark = NSImageView(frame: CGRect(x: 12, y: bounds.midY - 8, width: 16, height: 16))
         mark.image = icon ?? NSImage(systemSymbolName: "video.fill", accessibilityDescription: nil)
-        mark.contentTintColor = icon == nil ? .white : nil
+        mark.contentTintColor = mark.image?.isTemplate == true ? .white : nil
         mark.imageScaling = .scaleProportionallyUpOrDown
         view.addSubview(mark)
 

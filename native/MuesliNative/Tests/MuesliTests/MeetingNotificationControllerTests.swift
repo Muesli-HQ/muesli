@@ -62,6 +62,31 @@ struct MeetingNotificationControllerTests {
         #expect(!controller.isVisible)
     }
 
+    @Test("Completed notes use the chosen surface and open the saved meeting", arguments: [true, false])
+    @MainActor
+    func completedNotesPlacement(atNotch: Bool) throws {
+        _ = NSApplication.shared
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var openedID: Int64?
+        let notes = PendingMeetingCompletionNotification(meetingID: 42, title: "Design review")
+        #expect(controller.showCompletion(notes, atNotch: atNotch, onViewNotes: { openedID = $0 }, onClose: {}))
+        let content = try #require(panel?.contentView)
+        let surface = try #require(atNotch ? content : content.subviews.first)
+        let button = try #require(surface.subviews.compactMap { $0 as? NSButton }.first { $0.title == "View Notes" })
+        if atNotch {
+            let screen = try #require(NSScreen.main)
+            let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+            let frame = try #require(panel?.frame)
+            #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+            #expect(content.toolTip?.contains(notes.title) == true)
+        }
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(openedID == notes.meetingID)
+        #expect(!controller.isVisible)
+    }
+
     @Test("a recently muted app cannot supply a cached calendar candidate")
     @MainActor
     func recentlyMutedCandidateIsCleared() throws {
