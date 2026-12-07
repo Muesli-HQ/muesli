@@ -1241,46 +1241,58 @@ struct SettingsView: View {
 
     private var dictationCleanupSettingsSection: some View {
         settingsSection("Dictation Cleanup") {
-            settingsCompactRow("AI transcript cleanup") {
-                settingsControl("transcript_cleanup")
-            }
-            if appState.config.enablePostProcessor {
-                Divider().background(MuesliTheme.surfaceBorder)
-                if cleanupModelUsesFixedPrompt {
-                    fixedCleanupPromptNotice
-                } else {
-                    cleanupPromptSettings
-                }
-                Divider().background(MuesliTheme.surfaceBorder)
+            if appState.dictationProvider == .local && appState.selectedBackend.isMuesliProASR {
                 settingsRow(
-                    "Cleanup source",
-                    description: cleanupBackendDescription,
+                    "Built-in cleanup",
+                    description: "\(appState.selectedBackend.label) transcribes and cleans up dictation in one pass. No separate cleanup model is needed.",
                     controlWidth: meetingControlWidth
                 ) {
-                    settingsControl("cleanup_source")
+                    Text("Always on")
+                        .font(MuesliTheme.body())
+                        .foregroundStyle(MuesliTheme.textSecondary)
                 }
-                .id(FeatureTourTarget.cloudCleanupSetting.rawValue)
-                .featureTourTarget(.cloudCleanupSetting)
-                if appState.selectedPostProcessorBackend.isOnDevice {
+            } else {
+                settingsCompactRow("AI transcript cleanup") {
+                    settingsControl("transcript_cleanup")
+                }
+                if appState.config.enablePostProcessor {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    if cleanupModelUsesFixedPrompt {
+                        fixedCleanupPromptNotice
+                    } else {
+                        cleanupPromptSettings
+                    }
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow(
-                        "Cleanup model",
-                        description: gemmaCleanupIsUnavailable
-                            ? "Gemma 4 is unavailable for cleanup while a Gemma 4 model is selected for dictation."
-                            : nil,
+                        "Cleanup source",
+                        description: cleanupBackendDescription,
                         controlWidth: meetingControlWidth
                     ) {
-                        if onDeviceCleanupModels.isEmpty {
-                            compactActionButton("View cleanup models", systemImage: "arrow.right") {
-                                controller.showModels(category: .postProcessing)
-                            }
-                        } else {
-                            settingsControl("cleanup_on_device_model")
-                            .frame(height: 24)
-                        }
+                        settingsControl("cleanup_source")
                     }
-                } else {
-                    hostedCleanupSettings(for: appState.selectedPostProcessorBackend)
+                    .id(FeatureTourTarget.cloudCleanupSetting.rawValue)
+                    .featureTourTarget(.cloudCleanupSetting)
+                    if appState.selectedPostProcessorBackend.isOnDevice {
+                        Divider().background(MuesliTheme.surfaceBorder)
+                        settingsRow(
+                            "Cleanup model",
+                            description: gemmaCleanupIsUnavailable
+                                ? "Gemma 4 is unavailable for cleanup while a Gemma 4 model is selected for dictation."
+                                : nil,
+                            controlWidth: meetingControlWidth
+                        ) {
+                            if onDeviceCleanupModels.isEmpty {
+                                compactActionButton("View cleanup models", systemImage: "arrow.right") {
+                                    controller.showModels(category: .postProcessing)
+                                }
+                            } else {
+                                settingsControl("cleanup_on_device_model")
+                                .frame(height: 24)
+                            }
+                        }
+                    } else {
+                        hostedCleanupSettings(for: appState.selectedPostProcessorBackend)
+                    }
                 }
             }
         }
