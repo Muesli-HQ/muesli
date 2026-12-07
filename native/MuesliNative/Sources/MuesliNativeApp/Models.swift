@@ -132,14 +132,9 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
-    static let cohereTranscribe = BackendOption(
-        backend: "cohere",
-        model: "Muesli-HQ/cohere-transcribe-coreml-mixed-precision",
-        label: "Cohere Transcribe",
-        sizeLabel: "~3.8 GB",
-        description: "The most deliberate option for difficult accents and tricky audio. It supports 14 languages and can be more accurate than faster models, but the download is large and you only see the result after you stop speaking.",
-        recommended: false
-    )
+    static let cohereTranscribe = CohereTranscribeModel.standard.option
+    static let cohereTranscribeNano = CohereTranscribeModel.nano.option
+    static let cohereFamily: [BackendOption] = [.cohereTranscribe, .cohereTranscribeNano]
 
     static let bodhanCore = BackendOption(
         backend: "bodhan", model: BodhanModel.core.rawValue,
@@ -263,7 +258,8 @@ struct BackendOption: Equatable {
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [.phonon25, .medASR, .cohereTranscribe]
+            + [.phonon25, .medASR]
+            + cohereFamily
             + streaming
             + bodhanFamily
             + experimental
@@ -349,6 +345,10 @@ struct BackendOption: Equatable {
         if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
+        // Compatibility for saved selections from retired Cohere Transcribe v1.
+        if backend == "cohere", model == CohereTranscribeModel.legacyV1ModelID {
+            return .cohereTranscribe
+        }
         // Compatibility for saved selections from the retired Indic backend.
         if backend == "indicasr" {
             return all.first { $0.backend == "bodhan" && $0.model == model } ?? .bodhanFlex
@@ -381,7 +381,8 @@ struct BackendOption: Equatable {
 
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
-            || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
+            || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
+            || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 
@@ -532,7 +533,10 @@ struct BackendOption: Equatable {
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":
-            return CohereTranscribeModelStore.isAvailableLocally()
+            return CohereTranscribeModelStore.isAvailableLocally(
+                model: CohereTranscribeModel.resolved(model),
+                fileManager: fm
+            )
         case "bodhan":
             return BodhanModel(rawValue: model)?.isDownloaded ?? false
         case "sensevoice":

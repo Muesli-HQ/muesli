@@ -503,24 +503,25 @@ private actor TranscriptionLifecycleTestLatch {
 @Suite("CohereTranscribeLanguage")
 struct CohereTranscribeLanguageTests {
 
-    @Test("english prompt ids match the current default prompt")
+    @Test("auto and english prompt ids match Cohere Transcribe 2.0 template")
     func englishPromptIds() {
-        #expect(
-            CohereTranscribeLanguage.english.promptIds == [13764, 7, 4, 16, 62, 62, 5, 9, 11, 13]
-        )
+        #expect(CohereTranscribeLanguage.auto.promptIds == [13764, 7, 4, 5, 222, 21])
+        #expect(CohereTranscribeLanguage.english.promptIds == [13764, 7, 4, 5, 222, 62])
+        #expect(CohereTranscribeLanguage.english.promptIds(mode: .verbatim) == [13764, 7, 4, 5, 221, 62])
     }
 
     @Test("german prompt ids swap in the german language token")
     func germanPromptIds() {
         #expect(
-            CohereTranscribeLanguage.german.promptIds == [13764, 7, 4, 16, 76, 76, 5, 9, 11, 13]
+            CohereTranscribeLanguage.german.promptIds == [13764, 7, 4, 5, 222, 76]
         )
     }
 
-    @Test("unset and unsupported codes fall back to english")
+    @Test("unset and unsupported codes fall back to auto")
     func resolvedFallbacks() {
-        #expect(CohereTranscribeLanguage.resolved(nil) == .english)
-        #expect(CohereTranscribeLanguage.resolved("xx") == .english)
+        #expect(CohereTranscribeLanguage.resolved(nil) == .auto)
+        #expect(CohereTranscribeLanguage.resolved("xx") == .auto)
+        #expect(CohereTranscribeLanguage.resolved("auto") == .auto)
     }
 }
 
@@ -566,21 +567,26 @@ struct CohereTranscribeUtilsTests {
     }
 
     @Test func cohereDistinguishesModelIDsFromSpelledControls() throws {
-        // A minimal SentencePiece ModelProto with the shipped control boundary.
-        var data = Data()
-        var pieces = Array(repeating: "<unk>", count: 255)
-        pieces[254] = "<|spltoken33|>"
-        pieces += ["<|", "spltoken33", "|>", "▁applause"]
-        for piece in pieces {
-            let bytes = Array(piece.utf8)
-            data.append(contentsOf: [10, UInt8(bytes.count + 2), 10, UInt8(bytes.count)])
-            data.append(contentsOf: bytes)
+        let json = """
+        {
+          "model": {
+            "vocab": {
+              "<|": 255,
+              "spltoken33": 256,
+              "|>": 257,
+              "▁applause": 258
+            }
+          },
+          "added_tokens": [
+            { "id": 254, "content": "<|spltoken33|>", "special": true }
+          ]
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        """
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: url) }
-        try data.write(to: url)
-        let decoder = try CohereSentencePieceDecoder(modelURL: url)
-        #expect(decoder.decode(tokenIds: [254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
+        try Data(json.utf8).write(to: url)
+        let decoder = try CohereV2Tokenizer(url: url)
+        #expect(decoder.decode([254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
     }
 
     @Test func coherePreservesSpelledControlsAfterDecoding() {

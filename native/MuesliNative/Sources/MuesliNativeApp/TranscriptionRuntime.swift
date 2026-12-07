@@ -184,6 +184,7 @@ enum ModelLibraryFileDownloader {
             }
         case "cohere":
             _ = try await CohereTranscribeModelStore.resolvedDirectory(
+                for: CohereTranscribeModel.resolved(model),
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
@@ -1225,7 +1226,11 @@ actor TranscriptionCoordinator {
             try await medASRTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
         case "cohere":
             if #available(macOS 15, *) {
-                try await cohereTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
+                try await cohereTranscriber.prepare(
+                    model: CohereTranscribeModel.resolved(backend.model),
+                    progress: progress,
+                    progressSnapshot: progressSnapshot
+                )
             } else {
                 throw NSError(domain: "MuesliTranscriptionRuntime", code: 4, userInfo: [
                     NSLocalizedDescriptionKey: "Cohere Transcribe requires macOS 15 or later.",
@@ -2235,7 +2240,12 @@ actor TranscriptionCoordinator {
             let result = try await medASRTranscriber.transcribe(wavURL: url)
             return SpeechTranscriptionResult(text: result.text, segments: [])
         case "cohere":
-            return try await transcribeWithCohere(url: url, language: cohereLanguage)
+            return try await transcribeWithCohere(
+                url: url,
+                model: CohereTranscribeModel.resolved(backend.model),
+                language: cohereLanguage,
+                wordTiming: wordTiming
+            )
         case "bodhan":
             return try await transcribeWithBodhan(url: url, modelID: backend.model, language: bodhanLanguage, outputMode: bodhanOutputMode)
         case "sensevoice":
@@ -2369,24 +2379,30 @@ actor TranscriptionCoordinator {
         }
     }
 
-    // MARK: - Cohere Transcribe (CoreML)
+    // MARK: - Cohere Transcribe 2 (Swift MLX)
 
     private func transcribeWithCohere(
         url: URL,
-        language: CohereTranscribeLanguage
+        model: CohereTranscribeModel,
+        language: CohereTranscribeLanguage,
+        wordTiming: Bool
     ) async throws -> SpeechTranscriptionResult {
         if #available(macOS 15, *) {
-            fputs("[muesli-native] transcribing with Cohere Transcribe: \(url.lastPathComponent)\n", stderr)
-            let result = try await cohereTranscriber.transcribe(wavURL: url, language: language)
-            fputs("[muesli-native] Cohere Transcribe result: \(result.text.count) characters (took \(String(format: "%.3f", result.processingTime))s)\n", stderr)
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return SpeechTranscriptionResult(
-                text: text,
-                segments: text.isEmpty ? [] : [SpeechSegment(start: 0, end: 0, text: text)]
+            let t0 = ProcessInfo.processInfo.systemUptime
+            fputs("[muesli-native] transcribing with \(model.option.label): \(url.lastPathComponent)\n", stderr)
+            let result = try await cohereTranscriber.transcribe(
+                wavURL: url,
+                model: model,
+                language: language,
+                mode: .clean,
+                wordTiming: wordTiming
             )
+            let dt = ProcessInfo.processInfo.systemUptime - t0
+            fputs("[muesli-native] \(model.option.label) result: \(result.text.count) characters (took \(String(format: "%.3f", dt))s)\n", stderr)
+            return result
         } else {
             throw NSError(domain: "Muesli", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Cohere Transcribe requires macOS 15 or later.",
+                NSLocalizedDescriptionKey: "Cohere Transcribe 2 requires macOS 15 or later.",
             ])
         }
     }

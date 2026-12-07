@@ -23,8 +23,8 @@ struct OnboardingProgressTests {
         #expect(!OnboardingPermissionGate.hasRequiredPermissions(grants, for: both, useCoreAudioTap: true))
     }
 
-    @Test("missing Cohere language defaults to english")
-    func missingCohereLanguageDefaultsToEnglish() throws {
+    @Test("missing Cohere language defaults to auto")
+    func missingCohereLanguageDefaultsToAuto() throws {
         let json = """
         {
           "schemaVersion": 2,
@@ -42,11 +42,11 @@ struct OnboardingProgressTests {
 
         #expect(progress.selectedBackendKey == BackendOption.cohereTranscribe.backend)
         #expect(progress.selectedModelKey == BackendOption.cohereTranscribe.model)
-        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.english.rawValue)
+        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.auto.rawValue)
     }
 
     @Test("unsupported Cohere language is normalized")
-    func unsupportedCohereLanguageFallsBackToEnglish() throws {
+    func unsupportedCohereLanguageFallsBackToAuto() throws {
         let json = """
         {
           "schemaVersion": 3,
@@ -62,7 +62,7 @@ struct OnboardingProgressTests {
 
         let progress = try JSONDecoder().decode(OnboardingProgress.self, from: Data(json.utf8))
 
-        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.english.rawValue)
+        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.auto.rawValue)
     }
 
     @Test("missing onboarding use case defaults to dictation")
