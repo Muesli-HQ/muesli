@@ -1091,6 +1091,7 @@ actor TranscriptionCoordinator {
             try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
             try Task.checkCancellation()
         }
+        await releaseOtherExclusiveASRModels(before: backend)
         let prepare = {
             try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage,
                 progress: progress, progressSnapshot: progressSnapshot, warmup: !ManagedASRModelDownloader.localOnly)
@@ -1123,19 +1124,24 @@ actor TranscriptionCoordinator {
     }
     #endif
 
+    private func releaseOtherExclusiveASRModels(before backend: BackendOption) async {
+        if muesliProASRLoaded && !backend.isMuesliProASR {
+            await unloadMuesliProASR()
+        }
+        if fluidCatalogRuntime != nil && backend.isMuesliProASR {
+            await releaseFluidCatalogModel()
+        }
+    }
+
     private func prepareASR(backend: BackendOption, appleSpeechLanguage: String,
                             progress: ((Double, String?) -> Void)? = nil,
                             progressSnapshot: ModelDownloadProgressHandler? = nil,
                             warmup: Bool = false) async throws {
-        if muesliProASRLoaded && !backend.isMuesliProASR {
-            await unloadMuesliProASR()
-        }
         activeBackend = backend.backend
         #if DEBUG
         if let testingASRPreparation { try await testingASRPreparation(backend); return }
         #endif
         if let entry = MuesliProASRModel(rawValue: backend.model) {
-            if fluidCatalogRuntime != nil { await releaseFluidCatalogModel() }
             guard #available(macOS 15, *) else { throw CocoaError(.featureUnsupported) }
             for plan in entry.plans() {
                 try Task.checkCancellation()
@@ -2183,6 +2189,7 @@ actor TranscriptionCoordinator {
                 parakeetLanguage: parakeetLanguage, appleSpeechLanguage: appleSpeechLanguage,
                 nemotronPromptId: nemotronPromptId, wordTiming: wordTiming)
         }
+        await releaseOtherExclusiveASRModels(before: backend)
         return try await withModelReservation(for: backend.backend, infer)
     }
 
