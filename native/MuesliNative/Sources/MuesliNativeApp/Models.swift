@@ -233,6 +233,12 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let muesliProASR = MuesliProASRModel.pro.option
+    static let muesliLiteASR = MuesliProASRModel.lite.option
+    static let muesliProASRFamily: [BackendOption] = [.muesliProASR, .muesliLiteASR]
+
+    var isMuesliProASR: Bool { backend == MuesliProASRModel.backendID }
+
     static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
     static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
 
@@ -250,7 +256,9 @@ struct BackendOption: Equatable {
 
     static func catalog(appleSpeechAvailable: Bool) -> Catalog {
         let systemManaged: [BackendOption] = appleSpeechAvailable ? [.appleSpeechAnalyzer] : []
+        let muesliPro: [BackendOption] = MuesliProASR.isSupportedHardware ? muesliProASRFamily : []
         let all = systemManaged
+            + muesliPro
             + parakeetFamily
             + whisperFamily
             + nemotronFamily
@@ -388,7 +396,7 @@ struct BackendOption: Equatable {
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         }
         switch backend {
-        case "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
+        case "muesli-pro-asr", "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         case "apple-speech":
             return OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
@@ -507,6 +515,7 @@ struct BackendOption: Equatable {
 
     var isDownloaded: Bool {
         let fm = FileManager.default
+        if let entry = MuesliProASRModel(rawValue: model) { return entry.isAvailableLocally(fileManager: fm) }
         if let entry = FluidCatalogModel(rawValue: model) { return entry.plans.allSatisfy { $0.isAvailableLocally(fileManager: fm) } }
         switch backend {
         case "whisper":
