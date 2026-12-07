@@ -264,13 +264,24 @@ actor TranscriptionCoordinator {
         parakeetLanguage: ParakeetLanguage,
         bodhanLanguage: BodhanLanguage = .defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
+        cohereLanguage: CohereTranscribeLanguage = .defaultLanguage,
         onUpdate: @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void,
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
     ) throws -> BufferedTranscriptionSession {
         guard backend.supportsBufferedLiveTranscription else {
             throw NSError(domain: "MuesliBufferedTranscription", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported Parakeet, WhisperKit, or Bodhan model."])
+                userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported Parakeet, WhisperKit, Bodhan, or Cohere model."])
+        }
+        if backend.backend == "cohere" {
+            let model = CohereTranscribeModel.resolved(backend.model)
+            return BufferedTranscriptionSession(decodeWithoutTimings: { samples in
+                try await self.transcribeBufferedCohere(
+                    samples: samples,
+                    model: model,
+                    language: cohereLanguage
+                )
+            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "bodhan" {
             let metadata = BodhanPreviewMetadata()
@@ -328,6 +339,7 @@ actor TranscriptionCoordinator {
             session = try makeBufferedTranscriptionSession(backend: backend,
                 whisperLanguage: config.resolvedWhisperLanguage, parakeetLanguage: config.resolvedParakeetLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage, bodhanOutputMode: config.resolvedBodhanOutputMode,
+                cohereLanguage: config.resolvedCohereLanguage,
                 onUpdate: onUpdate, onFailure: onFailure)
         } else if backend.backend != "gemma4-litert" {
             // File-oriented local recognizers use the same bounded, coalescing
@@ -397,6 +409,23 @@ actor TranscriptionCoordinator {
                     nemotron: config.resolvedNemotron35Language),
                 enablePostProcessor: false, customWords: quillCustomWords(config)).text
         }
+    }
+
+    private func transcribeBufferedCohere(
+        samples: [Float],
+        model: CohereTranscribeModel,
+        language: CohereTranscribeLanguage
+    ) async throws -> String {
+        guard #available(macOS 15, *) else {
+            throw NSError(domain: "CohereTranscribe", code: 32,
+                          userInfo: [NSLocalizedDescriptionKey: "Cohere Transcribe 2 requires macOS 15 or later."])
+        }
+        return try await cohereTranscriber.transcribePreview(
+            samples: samples,
+            model: model,
+            language: language,
+            convertChineseOutput: false
+        )
     }
 
     private func transcribeBufferedBodhan(samples: [Float], modelID: String,
@@ -1698,7 +1727,8 @@ actor TranscriptionCoordinator {
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
             appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
-            wordTiming: backend.backend == "cohere"
+            wordTiming: backend.backend == "cohere",
+            convertChineseOutput: false
         ))
     }
 
@@ -1783,7 +1813,8 @@ actor TranscriptionCoordinator {
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
             appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
-            wordTiming: backend.backend == "cohere"
+            wordTiming: backend.backend == "cohere",
+            convertChineseOutput: false
         ))
     }
 
@@ -2177,6 +2208,7 @@ actor TranscriptionCoordinator {
         appleSpeechLanguage: String,
         nemotronPromptId: Int32? = nil,
         wordTiming: Bool = false,
+        convertChineseOutput: Bool = true,
         permitHeld: Bool = false
     ) async throws -> SpeechTranscriptionResult {
         let infer = {
@@ -2195,7 +2227,7 @@ actor TranscriptionCoordinator {
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 whisperLanguage: whisperLanguage, qwen3AsrLanguage: qwen3AsrLanguage,
                 parakeetLanguage: parakeetLanguage, appleSpeechLanguage: appleSpeechLanguage,
-                nemotronPromptId: nemotronPromptId, wordTiming: wordTiming)
+                nemotronPromptId: nemotronPromptId, wordTiming: wordTiming, convertChineseOutput: convertChineseOutput)
         }
         await releaseOtherExclusiveASRModels(before: backend)
         return try await withModelReservation(for: backend.backend, infer)
@@ -2213,7 +2245,8 @@ actor TranscriptionCoordinator {
         parakeetLanguage: ParakeetLanguage,
         appleSpeechLanguage: String,
         nemotronPromptId: Int32? = nil,
-        wordTiming: Bool = false
+        wordTiming: Bool = false,
+        convertChineseOutput: Bool = true
     ) async throws -> SpeechTranscriptionResult {
         if let entry = FluidCatalogModel(rawValue: backend.model) {
             guard #available(macOS 15, *), let runtime = fluidCatalogRuntime, runtime.entry == entry else { throw CocoaError(.featureUnsupported) }
@@ -2247,7 +2280,8 @@ actor TranscriptionCoordinator {
                 url: url,
                 model: CohereTranscribeModel.resolved(backend.model),
                 language: cohereLanguage,
-                wordTiming: wordTiming
+                wordTiming: wordTiming,
+                convertChineseOutput: convertChineseOutput
             )
         case "bodhan":
             return try await transcribeWithBodhan(url: url, modelID: backend.model, language: bodhanLanguage, outputMode: bodhanOutputMode)
@@ -2388,7 +2422,8 @@ actor TranscriptionCoordinator {
         url: URL,
         model: CohereTranscribeModel,
         language: CohereTranscribeLanguage,
-        wordTiming: Bool
+        wordTiming: Bool,
+        convertChineseOutput: Bool = true
     ) async throws -> SpeechTranscriptionResult {
         if #available(macOS 15, *) {
             let t0 = ProcessInfo.processInfo.systemUptime
@@ -2398,7 +2433,8 @@ actor TranscriptionCoordinator {
                 model: model,
                 language: language,
                 mode: .clean,
-                wordTiming: wordTiming
+                wordTiming: wordTiming,
+                convertChineseOutput: convertChineseOutput
             )
             let dt = ProcessInfo.processInfo.systemUptime - t0
             fputs("[muesli-native] \(model.option.label) result: \(result.text.count) characters (took \(String(format: "%.3f", dt))s)\n", stderr)

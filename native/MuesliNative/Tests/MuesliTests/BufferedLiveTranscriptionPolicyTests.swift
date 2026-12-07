@@ -240,10 +240,10 @@ struct BufferedLiveTranscriptionPolicyTests {
         }
     }
 
-    @Test("Parakeet, Whisper, and Bodhan catalog models support buffered previews")
+    @Test("Parakeet, Whisper, Bodhan, and Cohere catalog models support buffered previews")
     func supportedModels() {
         let supported = [BackendOption.parakeetMultilingual, .parakeetEnglish, .parakeetRedux, .parakeetUnified]
-            + BackendOption.whisperFamily + BackendOption.bodhanFamily
+            + BackendOption.whisperFamily + BackendOption.bodhanFamily + BackendOption.cohereFamily
         for model in supported {
             #expect(model.supportsBufferedLiveTranscription)
             #expect(!model.isStreamingDictationBackend)

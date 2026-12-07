@@ -314,10 +314,10 @@ struct BackendOptionTests {
     )
     func macOS15GatedBackendsMatchAvailability(_ option: BackendOption) {
         #expect(
-            option.incompatibilityReason(currentOSVersion: Self.macOS15) == nil,
+            option.incompatibilityReason(currentOSVersion: Self.macOS15, isAppleSilicon: true) == nil,
             "\(option.label) should be compatible on macOS 15+"
         )
-        let reason = option.incompatibilityReason(currentOSVersion: Self.macOS14)
+        let reason = option.incompatibilityReason(currentOSVersion: Self.macOS14, isAppleSilicon: true)
         #expect(reason != nil, "\(option.label) should report an incompatibility reason below macOS 15")
         #expect(reason?.contains("macOS 15") == true)
         #expect(reason?.contains(option.label) == true)

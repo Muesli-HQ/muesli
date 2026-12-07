@@ -400,13 +400,28 @@ enum CohereTranscribeModelStore {
 
     static func resolvedDirectory(
         for model: CohereTranscribeModel = .standard,
+        allowDownload: Bool = true,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil
     ) async throws -> URL {
         if let override = ProcessInfo.processInfo.environment[CohereTranscribeConfig.envOverride], !override.isEmpty {
-            return URL(fileURLWithPath: override, isDirectory: true)
+            let dir = URL(fileURLWithPath: override, isDirectory: true)
+            if !allowDownload, !isAvailableLocally(model: model) {
+                throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
+                ])
+            }
+            return dir
         }
         let targetPlan = plan(for: model)
+        if !allowDownload {
+            guard targetPlan.isAvailableLocally() else {
+                throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
+                ])
+            }
+            return targetPlan.cacheDirectory
+        }
         return try await ManagedASRModelDownloader.downloadIfNeeded(
             targetPlan,
             progress: progress,
@@ -985,11 +1000,23 @@ private final class CohereV2MLXEngine {
         _ = argMax(logits, axis: -1).item(Int32.self)
     }
 
+    private static func isSilentChunk(_ slice: ArraySlice<Float>, thresholdRMS: Float = 1e-4) -> Bool {
+        guard !slice.isEmpty else { return true }
+        var sumSq: Float = 0
+        slice.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_svesq(base, 1, &sumSq, vDSP_Length(buf.count))
+        }
+        let rms = sqrt(sumSq / Float(slice.count))
+        return !rms.isFinite || rms < thresholdRMS
+    }
+
     func transcribe(
         samples: [Float],
         language: CohereTranscribeLanguage,
         mode: CohereTranscribeMode,
-        wordTiming: Bool
+        wordTiming: Bool,
+        convertChineseOutput: Bool = true
     ) throws -> SpeechTranscriptionResult {
         defer { Memory.clearCache() }
         guard !samples.isEmpty else {
@@ -1020,6 +1047,7 @@ private final class CohereV2MLXEngine {
 
         for (chunkIdx, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
+            if Self.isSilentChunk(chunk.slice) { continue }
             let (melData, frames) = mel.compute(audio: Array(chunk.slice))
             guard frames > 0 else { continue }
             let (encOut, ctcFrames) = try encode(melData, frames: frames, captureCTC: wordTiming)
@@ -1057,11 +1085,14 @@ private final class CohereV2MLXEngine {
         let merged = CohereTranscribeUtils.mergeOverlappingTranscripts(chunkTexts)
         let duration = Double(samples.count) / Double(CohereTranscribeConfig.sampleRate)
         let segments = merged.isEmpty ? [] : [SpeechSegment(start: 0, end: duration, text: merged)]
-        return SpeechTranscriptionResult(
+        let result = SpeechTranscriptionResult(
             text: merged,
             segments: segments,
             words: wordTiming && !allWords.isEmpty ? allWords : nil
         )
+        return convertChineseOutput
+            ? result.convertingChineseOutput(language: language.rawValue)
+            : result
     }
 }
 #endif
@@ -1090,6 +1121,7 @@ actor CohereTranscribeTranscriber {
 
     func prepare(
         model: CohereTranscribeModel = .standard,
+        allowDownload: Bool = true,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil,
         warmup: Bool = false
@@ -1100,6 +1132,7 @@ actor CohereTranscribeTranscriber {
         Memory.clearCache()
         let directory = try await CohereTranscribeModelStore.resolvedDirectory(
             for: model,
+            allowDownload: allowDownload,
             progress: progress,
             progressSnapshot: progressSnapshot
         )
@@ -1115,12 +1148,41 @@ actor CohereTranscribeTranscriber {
         #endif
     }
 
+    /// Live previews reuse the loaded engine or reload validated local files; they never download.
+    func transcribePreview(
+        samples: [Float],
+        model: CohereTranscribeModel = .standard,
+        language: CohereTranscribeLanguage = .defaultLanguage,
+        convertChineseOutput: Bool = false
+    ) async throws -> String {
+        #if arch(arm64)
+        try Task.checkCancellation()
+        if engine == nil || engine?.model != model {
+            try await prepare(model: model, allowDownload: false)
+        }
+        try Task.checkCancellation()
+        guard let engine else { throw TranscriberError.modelsNotLoaded }
+        let result = try engine.transcribe(
+            samples: samples,
+            language: language,
+            mode: .clean,
+            wordTiming: false,
+            convertChineseOutput: convertChineseOutput
+        )
+        try Task.checkCancellation()
+        return result.text
+        #else
+        throw TranscriberError.unsupportedHardware
+        #endif
+    }
+
     func transcribe(
         wavURL: URL,
         model: CohereTranscribeModel = .standard,
         language: CohereTranscribeLanguage = .defaultLanguage,
         mode: CohereTranscribeMode = .clean,
-        wordTiming: Bool = false
+        wordTiming: Bool = false,
+        convertChineseOutput: Bool = true
     ) async throws -> SpeechTranscriptionResult {
         #if arch(arm64)
         if engine == nil || engine?.model != model {
@@ -1128,7 +1190,13 @@ actor CohereTranscribeTranscriber {
         }
         guard let engine else { throw TranscriberError.modelsNotLoaded }
         let samples = try loadCohereMono16kAudio(from: wavURL)
-        return try engine.transcribe(samples: samples, language: language, mode: mode, wordTiming: wordTiming)
+        return try engine.transcribe(
+            samples: samples,
+            language: language,
+            mode: mode,
+            wordTiming: wordTiming,
+            convertChineseOutput: convertChineseOutput
+        )
         #else
         throw TranscriberError.unsupportedHardware
         #endif

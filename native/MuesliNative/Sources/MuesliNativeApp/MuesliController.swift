@@ -13735,12 +13735,14 @@ public final class MuesliController: NSObject {
         let parakeetLanguage = config.resolvedParakeetLanguage
         let bodhanLanguage = config.resolvedBodhanLanguage
         let bodhanOutputMode = config.resolvedBodhanOutputMode
+        let cohereLanguage = config.resolvedCohereLanguage
         guard let captureApplication = NSWorkspace.shared.frontmostApplication else { return }
         let pendingAudio = BufferedDictationCaptureAudio()
         let family: AnalyticsValue
         if BackendOption.parakeetFamily.contains(backend) { family = .parakeet }
         else if BackendOption.whisperFamily.contains(backend) { family = .whisper }
         else if BackendOption.bodhanFamily.contains(backend) { family = .bodhan }
+        else if BackendOption.cohereFamily.contains(backend) { family = .cohere }
         else { family = .unknown }
         ProductAnalytics.event(.streaming_dictation, .started, fields: [.mode: .buffered, .route: family])
         bufferedCaptureID = id
@@ -13763,6 +13765,7 @@ public final class MuesliController: NSObject {
             self.completeBufferedDictationCapture(target: target, id: id, backend: backend,
                 whisperLanguage: whisperLanguage, parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                cohereLanguage: cohereLanguage,
                 pendingAudio: pendingAudio, previewTrace: previewTrace)
         }
     }
@@ -13770,6 +13773,7 @@ public final class MuesliController: NSObject {
     private func completeBufferedDictationCapture(target: LiveDictationTextTarget, id: UUID,
         backend: BackendOption, whisperLanguage: WhisperKitLanguage, parakeetLanguage: ParakeetLanguage,
         bodhanLanguage: BodhanLanguage, bodhanOutputMode: BodhanOutputMode,
+        cohereLanguage: CohereTranscribeLanguage,
         pendingAudio: BufferedDictationCaptureAudio, previewTrace: DictationLatencyTraceToken?) {
         target.onSuspended = { [weak self] in
             guard let self, self.bufferedDictationContext?.id == id else { return }
@@ -13781,6 +13785,10 @@ public final class MuesliController: NSObject {
                 // Keep contextual glyphs editable until finalization.
                 return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
                     update.committedText + update.tail, language: whisperLanguage.rawValue))
+            }
+            if backend.backend == "cohere" && cohereLanguage == .chineseTraditional {
+                return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
+                    update.committedText + update.tail, language: cohereLanguage.rawValue))
             }
             return await target.update(committedText: update.committedText, tail: update.tail)
         }, onResult: { [weak self] update, accepted in
@@ -13803,6 +13811,7 @@ public final class MuesliController: NSObject {
                 whisperLanguage: whisperLanguage,
                 parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                cohereLanguage: cohereLanguage,
                 onUpdate: { [weak self] update in
                     Task { @MainActor [weak self] in
                         guard let self, let current = self.bufferedDictationContext,
