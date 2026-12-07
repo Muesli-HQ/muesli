@@ -1681,6 +1681,109 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("CLI discovers the live Settings catalog and saves through the app")
+    func cliSettingsCatalogAndMutations() async throws {
+        try await withShortcutSettings { controller, store in
+            let data = try await controller.handleSettingsRequest(.init(.list))
+            let catalog = try JSONDecoder().decode([[String: String]].self, from: data)
+            let ids = catalog.compactMap { $0["id"] }
+            #expect(Set(ids).count == ids.count)
+            #expect(Set(controller.settingsDefinitions().map(\.id)).isSubset(of: Set(ids)))
+            let enabled = !controller.config.openDashboardOnLaunch
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "open_dashboard", value: enabled ? "on" : "off"))
+            #expect(controller.appState.config.openDashboardOnLaunch == enabled)
+            #expect(try store.readSavedSettings().openDashboardOnLaunch == enabled)
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_audio_threshold_minutes", value: "23"))
+            #expect(try store.readSavedSettings().dictationAudioThresholdMinutes == 23)
+            for (id, value) in [("summary_retries", "-1"), ("open_dashboard", "invalid"),
+                                ("cleanup_prompt", "invalid"), ("hasCompletedOnboarding", "true")] {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: value))
+                }
+            }
+            let restricted = try #require(controller.settingsDefinitions().first { $0.voiceRestriction != nil && !$0.choices.isEmpty })
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: restricted.id, value: restricted.choices[0].id))
+            }
+        }
+    }
+
+    @Test("CLI verifies credentials in the vault and keeps secrets out of replies and config")
+    func cliSettingsProtectedInputs() async throws {
+        try await withShortcutSettings { controller, store in
+            let id = "anthropic_api_key"
+            let key = "synthetic-settings-test-key"
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: id, value: key))
+            }
+            for request in [SettingsServiceRequest(.set, id: id, value: key, fromStdin: true), .init(.get, id: id)] {
+                let reply = try await controller.handleSettingsRequest(request)
+                #expect(!String(decoding: reply, as: UTF8.self).contains(key))
+                #expect(try JSONDecoder().decode([String: String].self, from: reply)["current"] == "configured")
+            }
+            #expect(try store.readSavedSettings(includingCredentials: true).anthropicAPIKey == key)
+            #expect(try store.readSavedSettings().anthropicAPIKey.isEmpty)
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "", fromStdin: true))
+            #expect(try store.readSavedSettings(includingCredentials: true).anthropicAPIKey.isEmpty)
+        }
+    }
+
+    @Test("CLI retention changes require explicit deletion confirmation")
+    func cliRetentionConfirmation() async throws {
+        try await withShortcutSettings { controller, store in
+            let id = "time_turner_history_retention"
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "forever"))
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: id, value: "7"))
+            }
+            #expect(try store.readSavedSettings().timeTurnerHistoryRetention == "forever")
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "7", confirmDeletion: true))
+            #expect(try store.readSavedSettings().timeTurnerHistoryRetention == "7")
+        }
+    }
+
+    @Test("Executable settings can only open native Settings from the CLI")
+    func cliSettingsManualExecutablePaths() async throws {
+        try await withShortcutSettings { controller, _ in
+            for id in ["meeting_hook_path", "claude_code_executable", "custom_llm_key_command"] {
+                let reply = try await controller.handleSettingsRequest(.init(.get, id: id))
+                let field = try JSONDecoder().decode([String: String].self, from: reply)
+                #expect(field["input"] == "interactive")
+                #expect(field["manual"]?.contains("settings open " + id) == true)
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: "synthetic", fromStdin: true, confirmDeletion: true))
+                }
+            }
+            #expect(controller.config.meetingHookPath.isEmpty)
+            #expect(controller.config.customLLMAPIKeyCommand.isEmpty)
+            #expect(controller.config.claudeCodeExecutablePath.isEmpty)
+        }
+    }
+
+    @Test("CLI resource settings use validated inputs and expose app-specific options")
+    func cliSettingsResources() async throws {
+        try await withShortcutSettings { controller, store in
+            let domains = "time_turner_excluded_domains"
+            _ = try await controller.handleSettingsRequest(.init(.set, id: domains, value: #"["https://example.org/path", "example.org"]"#))
+            #expect(try store.readSavedSettings().timeTurnerExcludedDomains == ["example.org"])
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: domains, value: #"[""]"#))
+            }
+            #expect(try store.readSavedSettings().timeTurnerExcludedDomains == ["example.org"])
+            let app = "com.apple.TextEdit"
+            _ = try await controller.handleSettingsRequest(.init(.add, id: "formatting_apps", value: app))
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_format_period_" + app, value: "remove"))
+            _ = try await controller.handleSettingsRequest(.init(.add, id: "formatting_templates", value: "Test template", sourceApp: app))
+            let template = try #require(try store.readSavedSettings().dictationFormattingTemplates.first { $0.name == "Test template" })
+            _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_templates", value: template.id))
+            _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_apps", value: app))
+            #expect(try store.readSavedSettings().dictationAppFormattingRules.allSatisfy { $0.bundleID != app })
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.get, id: "dictation_format_period_" + app))
+            }
+        }
+    }
+
     private func withShortcutSettings(_ exercise: @MainActor (MuesliController, ConfigStore) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("shortcut-settings-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

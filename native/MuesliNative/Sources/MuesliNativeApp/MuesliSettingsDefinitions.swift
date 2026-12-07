@@ -54,7 +54,8 @@ extension MuesliController {
             choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
             read: { _ in self.appState.privateMode ? "on" : "off" },
             unavailable: { _ in nil },
-            apply: { self.setPrivateMode($0 == "on") })
+            apply: { self.setPrivateMode($0 == "on") },
+            readPersisted: { UserDefaults.standard.bool(forKey: ContentPrivacy.preferenceKey) ? "on" : "off" })
     }
 
     func setAnonymousAnalyticsDisabled(_ disabled: Bool) {

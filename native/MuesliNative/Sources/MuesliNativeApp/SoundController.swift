@@ -118,7 +118,12 @@ enum SoundController {
         // Atomic replacement: copy to temp, then move
         let tmp = audioDir.appendingPathComponent("custom_import_\(UUID().uuidString).\(ext)")
         try FileManager.default.copyItem(at: sourceURL, to: tmp)
-        _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        if FileManager.default.fileExists(atPath: dest.path) {
+            _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
+        } else {
+            try FileManager.default.moveItem(at: tmp, to: dest)
+        }
         return dest.path
     }
 

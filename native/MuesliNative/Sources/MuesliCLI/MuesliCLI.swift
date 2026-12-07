@@ -330,7 +330,7 @@ struct MuesliCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "muesli-cli",
         abstract: "Agent-friendly CLI for local muesli meetings, dictations, screen history, and captures.",
-        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
+        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, SettingsCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
     )
 
     static func main() async {
@@ -338,13 +338,23 @@ struct MuesliCLI: AsyncParsableCommand {
         // the app's LSEnvironment Info.plist entry does not apply.
         setenv("MLX_ENABLE_TF32", "0", 1)
         // ArgumentParser's async extension driver uses its own error exit.
-        // Route Vidshot explicitly so parser and runtime errors share our envelope.
-        if CommandLine.arguments.dropFirst().first == "captures" {
+        // These commands expose structured errors as well as ordinary --help.
+        let group = CommandLine.arguments.dropFirst().first
+        let settings = group == "settings" || group == "configure"
+        if group == "captures" || settings {
             do {
                 var command = try parseAsRoot()
                 if var asyncCommand = command as? AsyncParsableCommand { try await asyncCommand.run() }
                 else { try command.run() }
             } catch {
+                if settings {
+                    if Self.exitCode(for: error).rawValue == 0 { SettingsCommand.exit(withError: error) }
+                    // Arguments may contain private paths, values or a misplaced API key.
+                    let failure = error as? CLIError ?? .invalidInput((error as? ValidationError)?.message
+                        ?? "Invalid settings command. Run muesli-cli settings --help.")
+                    emitFailure(command: "muesli-cli settings", error: failure.errorBody, dbPath: nil)
+                    Foundation.exit(failure.exitCode)
+                }
                 if Self.exitCode(for: error).rawValue == 0 { CapturesCommand.exit(withError: error) }
                 exit(withError: error)
             }
@@ -401,6 +411,12 @@ struct MuesliCLI: AsyncParsableCommand {
             .init(name: "mcp enable", usage: "muesli-cli mcp enable <name> <tools> ... [--support-dir PATH]", summary: "Allow selected tools in meeting chat.", examples: []),
             .init(name: "mcp disable", usage: "muesli-cli mcp disable <name> [tool] [--support-dir PATH]", summary: "Revoke a tool or all tools.", examples: []),
             .init(name: "mcp remove", usage: "muesli-cli mcp remove <name> [--support-dir PATH]", summary: "Remove the connection from this lane.", examples: []),
+            .init(name: "settings list", usage: "muesli-cli settings list", summary: "Discover settings in the running app lane.", examples: []),
+            .init(name: "settings get", usage: "muesli-cli settings get <id>", summary: "Inspect the current value, options and prerequisites.", examples: ["muesli-cli settings get appearance"]),
+            .init(name: "settings set", usage: "muesli-cli settings set <id> [<value> | --stdin] [--confirm-deletion]", summary: "Validate and save a preference through the running app.", examples: ["muesli-cli settings set open_dashboard on"]),
+            .init(name: "settings add", usage: "muesli-cli settings add <collection> <item> [--from-app ID]", summary: "Add an app rule or save an app’s formatting as a template.", examples: []),
+            .init(name: "settings remove", usage: "muesli-cli settings remove <collection> <item>", summary: "Remove an app rule or saved formatting template.", examples: []),
+            .init(name: "settings open", usage: "muesli-cli settings open [pane]", summary: "Open native Settings for interactive setup.", examples: []),
             .init(name: "chat ask", usage: "muesli-cli chat ask <question> [--meeting ID] [--mcp NAME] [--jsonl]", summary: "Start a turn in the running app. Omit meetings for general chat.", examples: ["muesli-cli chat ask 'Find deadlines' --meeting 42 --jsonl"]),
             .init(name: "chat follow", usage: "muesli-cli chat follow <thread> <question> [--mcp NAME] [--jsonl]", summary: "Continue a saved thread with its existing scope.", examples: []),
             .init(name: "chat active", usage: "muesli-cli chat active", summary: "Get the active attempt, including a turn started from the app.", examples: []),

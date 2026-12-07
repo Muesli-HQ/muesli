@@ -66,7 +66,7 @@ struct MuesliSetting {
 
 @MainActor
 enum MuesliSettings {
-    enum ApplySource { case voice, manualUI, confirmedPreference }
+    enum ApplySource { case voice, manualUI, confirmedPreference, cli }
     struct Selection: Codable {
         let setting: String
         let value: String

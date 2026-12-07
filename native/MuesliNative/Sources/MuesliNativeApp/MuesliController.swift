@@ -449,6 +449,7 @@ public final class MuesliController: NSObject {
     private var quillPrivacy = ContentPrivacy.shared.capture()
     private var computerUsePrivacy = ContentPrivacy.shared.capture()
 
+    var settingsSocketServer: AutoTypeSocketServer?
     var chatSocketServer: AutoTypeSocketServer?
     private(set) var storedMeetingChatCoordinator: MeetingChatCoordinator?
     private var autoTypeTimelineRefresh: Task<Void, Never>?
@@ -1008,7 +1009,7 @@ public final class MuesliController: NSObject {
     private var backgroundMeetingProcessingCount = 0
     private var activeMeetingResummaryCount = 0
     private var meetingRetranscriptionTasks: [Int64: Task<Void, Never>] = [:]
-    private var isShuttingDown = false
+    private(set) var isShuttingDown = false
     private var modelFileMutationTokens: Set<UUID> = []
     private var meetingProcessingStages: [UUID: MeetingProcessingStage] = [:]
     private var pendingMeetingCompletionNotification: PendingMeetingCompletionNotification?
@@ -1184,6 +1185,7 @@ public final class MuesliController: NSObject {
         Task { await medASRTerms.refresh() }
         MuesliController.current = self
         startChatService()
+        startSettingsService()
         // AutoType (experimental): serve the embedded typeahead input method when the build has one.
         if AutoTypeSetup.isAvailable {
             AutoTypeService.shared.isScreenCaptureAllowed = { [weak self] in self?.meetingCapture == nil }
@@ -3772,6 +3774,13 @@ public final class MuesliController: NSObject {
                 throw MuesliSettings.Failure.rejected("The toggle shortcut could not be verified. Check Shortcuts before using it.")
             }
         }
+    }
+
+    func savedCLIConfig(includingCredentials: Bool = false) throws -> AppConfig {
+        guard configStore.credentialStorageError == nil else {
+            throw MuesliSettings.Failure.rejected("Settings could not be saved. Check credential access in the app.")
+        }
+        return try configStore.readSavedSettings(includingCredentials: includingCredentials)
     }
 
     private func confirmSettingsDeletion(_ warning: String) async -> Bool {
@@ -15703,6 +15712,22 @@ public final class MuesliController: NSObject {
                 )
             }
         )
+    }
+
+    @discardableResult
+    func importMaraudersAudioClip(_ url: URL) throws -> String {
+        guard config.maraudersMapUnlocked,
+              ["mp3", "m4a", "wav", "aif", "aiff"].contains(url.pathExtension.lowercased()),
+              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw MuesliSettings.Failure.rejected("Choose a supported audio file in Appearance.")
+        }
+        let path = try SoundController.importCustomClip(from: url, supportDir: configStore.supportDirectory())
+        updateConfig {
+            $0.maraudersMapAudioClip = SoundController.customClipID
+            $0.maraudersMapCustomAudioPath = path
+        }
+        updateMaraudersMapAudioClip()
+        return path
     }
 
     func updateMaraudersMapAudioClip() {

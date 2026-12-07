@@ -109,6 +109,18 @@ final class ConfigStore {
         return value
     }
 
+    /// Strict readback for acknowledged settings writes. Unlike load(), this never
+    /// substitutes defaults after a read failure or performs credential migration.
+    func readSavedSettings(includingCredentials: Bool = false) throws -> AppConfig {
+        var saved = try decoder.decode(AppConfig.self, from: Data(contentsOf: configURL))
+        if includingCredentials {
+            let data = try credentialVault.read(ConfigCredentials.account)
+            let credentials = try data.map { try decoder.decode(ConfigCredentials.self, from: $0) } ?? ConfigCredentials()
+            apply(credentials, to: &saved)
+        }
+        return saved
+    }
+
     private func apply(_ value: ConfigCredentials, to config: inout AppConfig) {
         config.openAIAPIKey = value.openAI; config.anthropicAPIKey = value.anthropic
         config.customLLMAPIKey = value.custom; config.customLLMAPIKeyCommand = value.customCommand

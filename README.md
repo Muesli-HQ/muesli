@@ -130,6 +130,22 @@ muesli-cli meetings get 42 # Replace 42 with an ID from the list
 muesli-cli transcribe interview.m4a --format json
 ```
 
+Use the bundled CLI from the same running app to configure muesli. The CLI uses the app’s live Settings catalog, including installed models, microphones, and app-specific formatting rules. Option IDs and explanations for unavailable choices are available through `get`.
+
+```sh
+muesli-cli settings list
+muesli-cli settings get appearance
+muesli-cli settings set open_dashboard on
+muesli-cli settings set summary_retries 2
+muesli-cli settings add formatting_apps com.apple.TextEdit
+muesli-cli settings get dictation_format_preset_com.apple.TextEdit
+muesli-cli settings open meeting_hook_path
+```
+
+`configure` is an alias for `settings`. Use `set <id> --stdin` with a pipe or redirected file for API keys and custom HTTP headers. Reads report whether a credential is configured. Shortening a history retention limit requires `--confirm-deletion`.
+
+Use `settings open <id>` for meeting hooks, the Claude Code executable, credential commands, cleanup prompts, and interactive setup such as iCloud pairing and macOS permissions. Use `muesli-cli mcp` to manage MCP connections.
+
 All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `muesli-pro`, `muesli-lite`, `cohere-transcribe`, `cohere-transcribe-nano`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). The FluidAudio catalog also exposes `fluid-speech-pro`, `nemotron-unified`, `nemotron-3.5-transcribe-lite`, `bark-3.0-clean`, `canary-1b-v2`, `lfm3-audio-2b`. Use `--canary-pair cs-en` with Canary for Czech-to-English translation, or `--diarize` with Transcribe Lite for speaker labels. Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to automatic language detection, and Bodhan defaults to Hindi. Gemma retains its experimental status.
 
 Data commands return JSON; file transcription returns plain text unless another format is requested. The `meetings update-notes` command replaces formatted notes while preserving the raw transcript. Use `spec` to check commands supported by your installed version.
