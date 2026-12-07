@@ -1229,7 +1229,8 @@ actor TranscriptionCoordinator {
                 try await cohereTranscriber.prepare(
                     model: CohereTranscribeModel.resolved(backend.model),
                     progress: progress,
-                    progressSnapshot: progressSnapshot
+                    progressSnapshot: progressSnapshot,
+                    warmup: warmup
                 )
             } else {
                 throw NSError(domain: "MuesliTranscriptionRuntime", code: 4, userInfo: [
@@ -1696,7 +1697,8 @@ actor TranscriptionCoordinator {
             whisperLanguage: whisperLanguage,
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
-            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId
+            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
+            wordTiming: backend.backend == "cohere"
         ))
     }
 
@@ -1726,7 +1728,7 @@ actor TranscriptionCoordinator {
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .postprocess],
             model: .catalog(provider: backend.backend, model: backend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
-        let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option, outputLanguage: outputLanguage, infer: { chunk in
+        let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend), outputLanguage: outputLanguage, infer: { chunk in
             try await self.transcribeMeetingChunk(
                 at: chunk,
                 backend: backend,
@@ -1780,7 +1782,8 @@ actor TranscriptionCoordinator {
             whisperLanguage: whisperLanguage,
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
-            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId
+            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
+            wordTiming: backend.backend == "cohere"
         ))
     }
 

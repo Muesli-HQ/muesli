@@ -973,6 +973,18 @@ private final class CohereV2MLXEngine {
         return (logits, nextCache)
     }
 
+    func warmup() throws {
+        defer { Memory.clearCache() }
+        let silence = [Float](repeating: 0, count: CohereTranscribeConfig.sampleRate / 2)
+        let (melData, frames) = mel.compute(audio: silence)
+        guard frames > 0 else { return }
+        let (encOut, _) = try encode(melData, frames: frames, captureCTC: false)
+        let cross = precomputeCrossKV(encOut)
+        let prompt = CohereTranscribeLanguage.defaultLanguage.promptIds(mode: .clean)
+        let (logits, _) = decodeStep(prompt, offset: 0, cross: cross, cache: nil)
+        _ = argMax(logits, axis: -1).item(Int32.self)
+    }
+
     func transcribe(
         samples: [Float],
         language: CohereTranscribeLanguage,
@@ -1045,12 +1057,11 @@ private final class CohereV2MLXEngine {
         let merged = CohereTranscribeUtils.mergeOverlappingTranscripts(chunkTexts)
         let duration = Double(samples.count) / Double(CohereTranscribeConfig.sampleRate)
         let segments = merged.isEmpty ? [] : [SpeechSegment(start: 0, end: duration, text: merged)]
-        let result = SpeechTranscriptionResult(
+        return SpeechTranscriptionResult(
             text: merged,
             segments: segments,
             words: wordTiming && !allWords.isEmpty ? allWords : nil
         )
-        return result.convertingChineseOutput(language: language.rawValue)
     }
 }
 #endif
@@ -1080,7 +1091,8 @@ actor CohereTranscribeTranscriber {
     func prepare(
         model: CohereTranscribeModel = .standard,
         progress: ((Double, String?) -> Void)? = nil,
-        progressSnapshot: ModelDownloadProgressHandler? = nil
+        progressSnapshot: ModelDownloadProgressHandler? = nil,
+        warmup: Bool = false
     ) async throws {
         #if arch(arm64)
         if let engine, engine.model == model { return }
@@ -1092,7 +1104,12 @@ actor CohereTranscribeTranscriber {
             progressSnapshot: progressSnapshot
         )
         try Task.checkCancellation()
-        engine = try CohereV2MLXEngine(model: model, directory: directory)
+        let fresh = try CohereV2MLXEngine(model: model, directory: directory)
+        if warmup {
+            try Task.checkCancellation()
+            try fresh.warmup()
+        }
+        engine = fresh
         #else
         throw TranscriberError.unsupportedHardware
         #endif

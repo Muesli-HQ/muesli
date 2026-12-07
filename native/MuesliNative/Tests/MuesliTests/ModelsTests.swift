@@ -306,6 +306,7 @@ struct BackendOptionTests {
             BackendOption.nemotron35Multilingual,
             BackendOption.qwen3Asr,
             BackendOption.cohereTranscribe,
+            BackendOption.cohereTranscribeNano,
             BackendOption.bodhanFlex,
             BackendOption.gemma4E2BLiteRT,
             BackendOption.gemma4E4BLiteRT,
@@ -320,6 +321,17 @@ struct BackendOptionTests {
         #expect(reason != nil, "\(option.label) should report an incompatibility reason below macOS 15")
         #expect(reason?.contains("macOS 15") == true)
         #expect(reason?.contains(option.label) == true)
+    }
+
+    @Test("Cohere Transcribe 2 models require Apple Silicon")
+    func cohereTranscribeRequiresAppleSilicon() {
+        for option in BackendOption.cohereFamily {
+            #expect(option.isCompatible(currentOSVersion: Self.macOS15, isAppleSilicon: true))
+            #expect(!option.isCompatible(currentOSVersion: Self.macOS15, isAppleSilicon: false))
+            let reason = option.incompatibilityReason(currentOSVersion: Self.macOS15, isAppleSilicon: false)
+            #expect(reason?.contains("Apple Silicon") == true)
+            #expect(reason?.contains(option.label) == true)
+        }
     }
 
     @Test("apple-speech reports an incompatibility reason exactly when below macOS 26")

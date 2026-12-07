@@ -653,7 +653,7 @@ struct MuesliCLITests {
         let command = try TranscribeCommand.parse(["recording.wav", "--model", "whisper-small", "--language", "zh-TW"])
         #expect(command.language == .chineseTraditional)
         for model in TranscribeModel.allCases {
-            let accepts = [TranscribeModel.qwen3Asr, .cohere, .appleSpeech, .nemotron35, .whisperTiny, .whisperSmall, .whisperLargeTurbo].contains(model)
+            let accepts = [TranscribeModel.qwen3Asr, .cohere, .cohereNano, .appleSpeech, .nemotron35, .whisperTiny, .whisperSmall, .whisperLargeTurbo].contains(model)
             #expect(model.supportsChineseLanguage == accepts)
             if !accepts {
                 #expect(throws: (any Error).self) {

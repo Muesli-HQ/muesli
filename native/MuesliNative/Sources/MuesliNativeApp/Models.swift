@@ -406,15 +406,39 @@ struct BackendOption: Equatable {
         }
     }
 
-    func isCompatible(currentOSVersion: OperatingSystemVersion = Self.currentOSVersion) -> Bool {
+    var requiresAppleSilicon: Bool {
+        backend == "cohere"
+    }
+
+    static let currentIsAppleSilicon: Bool = {
+        #if arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    func isCompatible(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon
+    ) -> Bool {
+        if requiresAppleSilicon && !isAppleSilicon {
+            return false
+        }
         let minimum = minimumOSVersion
         return (currentOSVersion.majorVersion, currentOSVersion.minorVersion, currentOSVersion.patchVersion)
             >= (minimum.majorVersion, minimum.minorVersion, minimum.patchVersion)
     }
 
     /// Applies even to installed models; download state does not establish OS compatibility.
-    func incompatibilityReason(currentOSVersion: OperatingSystemVersion = Self.currentOSVersion) -> String? {
-        guard !isCompatible(currentOSVersion: currentOSVersion) else { return nil }
+    func incompatibilityReason(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon
+    ) -> String? {
+        if requiresAppleSilicon && !isAppleSilicon {
+            return "\(label) requires Apple Silicon."
+        }
+        guard !isCompatible(currentOSVersion: currentOSVersion, isAppleSilicon: isAppleSilicon) else { return nil }
         let minimum = minimumOSVersion
         let required = minimum.minorVersion == 0 ? "\(minimum.majorVersion)" : Self.label(for: minimum)
         return "\(label) requires macOS \(required) or later (you're on macOS \(Self.label(for: currentOSVersion)))."
