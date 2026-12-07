@@ -1817,7 +1817,7 @@ struct ModelsView: View {
                         .foregroundStyle(MuesliTheme.textTertiary)
                         .frame(width: 64, alignment: .leading)
 
-                    Picker("Version", selection: precisionSelection) {
+                    Picker("Precision", selection: precisionSelection) {
                         ForEach(MuesliProASRModel.allCases, id: \.rawValue) { variant in
                             Text(variant.tierLabel).tag(variant.rawValue)
                         }
