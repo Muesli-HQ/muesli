@@ -6,6 +6,104 @@ import Testing
 
 @Suite("MeetingNotificationController")
 struct MeetingNotificationControllerTests {
+    @Test("Notch detection buttons receive pointer hits and invoke only the selected action", arguments: [true, false])
+    @MainActor
+    func notchPromptActions(dismissPrompt: Bool) throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var started = false
+        var dismissed = false
+        let subtitle = dismissPrompt ? "Design review" : "Google Meet"
+        #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true, platform: .googleMeet,
+                                onStartRecording: { started = true }, onDismiss: { dismissed = true }))
+        let content = try #require(panel?.contentView)
+        let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+        let frame = try #require(panel?.frame)
+        #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+        #expect(frame.maxY == (geometry.cutout.width > 0 ? geometry.cutout.minY : min(geometry.cutout.minY, screen.visibleFrame.maxY)))
+        let labels = content.subviews.compactMap { $0 as? NSTextField }
+        #expect(labels.map(\.stringValue) == ["Meeting detected"])
+        #expect(content.toolTip?.contains(subtitle) == true)
+        let progress = try #require(content.layer?.sublayers?.first { $0.animation(forKey: "countdown") != nil })
+        #expect(progress.animation(forKey: "countdown")?.duration == 30)
+        let inside = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: content.bounds.midX, y: 8),
+            modifierFlags: [], timestamp: 0, windowNumber: panel?.windowNumber ?? 0, context: nil,
+            eventNumber: 1, clickCount: 0, pressure: 0))
+        content.mouseMoved(with: inside)
+        #expect(progress.speed == 0)
+        content.mouseExited(with: inside)
+        #expect(progress.speed == 1)
+        let start = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Start Transcribing" })
+        let dismiss = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Dismiss" })
+        let label = try #require(content.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(label.frame.maxX < start.frame.minX)
+        #expect(abs(label.frame.midY - start.frame.midY) <= 1)
+        #expect(label.toolTip?.contains(subtitle) == true)
+        #expect(start.title == "Start Transcribing")
+        #expect(start.frame.maxX <= dismiss.frame.minX)
+        for button in [start, dismiss] {
+            #expect(content.bounds.contains(button.frame))
+            let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
+            #expect(content.hitTest(point) === button)
+        }
+        if dismissPrompt, let directory = ProcessInfo.processInfo.environment["MUESLI_MENU_SNAPSHOT_DIR"] {
+            let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("notch-detected-meeting.png"))
+        }
+        let button = dismissPrompt ? dismiss : start
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(dismissed == dismissPrompt)
+        #expect(started == !dismissPrompt)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("Completed notes use the chosen surface and open the saved meeting", arguments: [true, false])
+    @MainActor
+    func completedNotesPlacement(atNotch: Bool) throws {
+        _ = NSApplication.shared
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var openedID: Int64?
+        let notes = PendingMeetingCompletionNotification(meetingID: 42, title: "Design review")
+        #expect(controller.showCompletion(notes, atNotch: atNotch, onViewNotes: { openedID = $0 }, onClose: {}))
+        let content = try #require(panel?.contentView)
+        let surface = try #require(atNotch ? content : content.subviews.first)
+        let button = try #require(surface.subviews.compactMap { $0 as? NSButton }.first { $0.title == "View Notes" })
+        if atNotch {
+            let screen = try #require(NSScreen.main)
+            let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+            let frame = try #require(panel?.frame)
+            #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+            #expect(content.toolTip?.contains(notes.title) == true)
+        }
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(openedID == notes.meetingID)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("A notes notification sits below expanded notch content")
+    @MainActor
+    func notesBelowExpandedNotch() throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+        let top = geometry.cutout.width > 0 ? geometry.cutout.minY : min(geometry.cutout.minY, screen.visibleFrame.maxY)
+        let occupied = CGRect(x: geometry.cutout.midX - 150, y: top - 120, width: 300, height: 120)
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        let notes = PendingMeetingCompletionNotification(meetingID: 42, title: "Design review")
+        #expect(controller.showCompletion(notes, atNotch: true, expandedNotchFrame: occupied,
+                                          onViewNotes: { _ in }, onClose: {}))
+        #expect(panel?.frame.maxY == occupied.minY)
+    }
+
     @Test("a recently muted app cannot supply a cached calendar candidate")
     @MainActor
     func recentlyMutedCandidateIsCleared() throws {

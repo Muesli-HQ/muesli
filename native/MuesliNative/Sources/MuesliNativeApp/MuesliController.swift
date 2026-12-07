@@ -278,7 +278,7 @@ enum MuesliBridgeCompanionDiscoveryPolicy {
 }
 
 struct PendingMeetingCompletionNotification {
-    let meetingID: Int64?
+    let meetingID: Int64
     let title: String
 }
 
@@ -10040,10 +10040,9 @@ public final class MuesliController: NSObject {
                     self.cleanupTemporaryMeetingAudioFiles(for: meetingResult)
                 }
 
-                self.enqueueOrShowMeetingCompletionNotification(
-                    meetingID: completedMeetingID,
-                    title: meetingTitle
-                )
+                if let completedMeetingID {
+                    self.enqueueOrShowMeetingCompletionNotification(meetingID: completedMeetingID, title: meetingTitle)
+                }
                 self.updateMeetingNotificationVisibility()
             }
         }
@@ -11200,7 +11199,7 @@ public final class MuesliController: NSObject {
                 }, onClose: { [weak self] in self?.showPendingMeetingCompletionNotificationIfPossible() })
     }
 
-    private func enqueueOrShowMeetingCompletionNotification(meetingID: Int64?, title: String) {
+    private func enqueueOrShowMeetingCompletionNotification(meetingID: Int64, title: String) {
         let notification = PendingMeetingCompletionNotification(meetingID: meetingID, title: title)
         guard canShowMeetingCompletionNotification else {
             pendingMeetingCompletionNotification = notification
@@ -11242,15 +11241,11 @@ public final class MuesliController: NSObject {
     }
 
     private func showMeetingCompletionNotification(_ notification: PendingMeetingCompletionNotification) {
-        meetingNotification.show(
-            title: "Transcription complete",
-            subtitle: notification.title,
-            actionLabel: "View Notes",
-            onStartRecording: { [weak self] in
+        meetingNotification.showCompletion(notification, atNotch: config.recordingIndicatorStyle == .notch,
+            expandedNotchFrame: indicator.expandedNotchFrame,
+            onViewNotes: { [weak self] meetingID in
                 guard let self else { return }
-                if let meetingID = notification.meetingID {
-                    self.showMeetingDocument(id: meetingID)
-                }
+                self.showMeetingDocument(id: meetingID)
                 self.syncAppState()
                 self.historyWindowController?.show()
             },
@@ -11517,6 +11512,8 @@ public final class MuesliController: NSObject {
             title: "Meeting detected",
             subtitle: title,
             preferredScreen: preferredScreen,
+            atNotch: config.recordingIndicatorStyle == .notch,
+            expandedNotchFrame: indicator.expandedNotchFrame,
             platform: MeetingPlatform(candidate.platform),
             onStartRecording: { [weak self] in
                 guard let self else { return }
