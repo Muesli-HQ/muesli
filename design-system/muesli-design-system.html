@@ -1175,13 +1175,9 @@
 
   <h3>Meeting detection at the notch</h3>
   <div class="component-preview preview-scroll">
-    <div style="width:360px;margin:auto;color:white">
-      <div style="width:160px;height:28px;margin:auto;background:black"></div>
-      <div style="display:flex;align-items:center;gap:10px;height:60px;padding:0 12px;background:black;border-radius:0 0 16px 16px;overflow:hidden;border-bottom:3px solid #4989df">
-        <span class="notification-dismiss" role="img" aria-label="Dismiss"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></span>
-        <div><strong>Meeting detected</strong><div style="color:#aaa;font-size:12px">Design review</div></div>
-        <span style="margin-left:auto;padding:6px 10px;background:#006ded;color:white;border-radius:6px;font-size:12px">Start Transcribing</span>
-      </div>
+    <div class="notch-demo" style="width:max-content;margin:auto;color:white;font-size:11px" role="img" aria-label="Detected call with Start Transcribing and Dismiss controls on either side of the camera">
+      <div class="notch-left">▣ <strong>Detected</strong></div><div class="notch-camera"></div>
+      <div class="notch-right"><span style="padding:4px 7px;border-radius:11px;background:#2e2e2e">Start</span><span class="notch-cancel">×</span></div>
     </div>
   </div>
 

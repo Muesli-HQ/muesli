@@ -6,20 +6,6 @@ import Testing
 
 @Suite("MeetingNotificationController")
 struct MeetingNotificationControllerTests {
-    @Test("The detected meeting prompt sits below the camera on the source display")
-    func detectionPromptGeometry() {
-        let screen = CGRect(x: -1512, y: 125, width: 1512, height: 982)
-        let size = CGSize(width: 380, height: 60)
-        let physical = NotchIndicatorGeometry(cutout: CGRect(x: -840, y: 1075, width: 180, height: 32), wingWidth: 78)
-        let frame = physical.meetingPromptFrame(size: size, in: screen)
-        #expect(frame.midX == physical.cutout.midX)
-        #expect(frame.maxY == physical.cutout.minY)
-        #expect(screen.contains(frame))
-        let external = NotchIndicatorGeometry.presentation(screen: screen, visibleFrame: screen, topInset: 0,
-                                                            left: nil, right: nil)
-        #expect(external.meetingPromptFrame(size: size, in: screen).midX == screen.midX)
-    }
-
     @Test("Notch detection buttons receive pointer hits and invoke only the selected action", arguments: [true, false])
     @MainActor
     func notchPromptActions(dismissPrompt: Bool) throws {
@@ -34,10 +20,17 @@ struct MeetingNotificationControllerTests {
         #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true,
                                 onStartRecording: { started = true }, onDismiss: { dismissed = true }))
         let content = try #require(panel?.contentView)
-        let card = try #require(content.subviews.first)
-        let start = try #require(card.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Start Transcribing" })
+        let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+        #expect(panel?.frame == geometry.frame())
+        let start = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Start Transcribing" })
         let dismiss = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Dismiss" })
+        let label = try #require(content.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(label.frame.maxX <= geometry.leftWingWidth)
+        #expect(label.toolTip?.contains(subtitle) == true)
+        #expect(start.frame.maxX <= dismiss.frame.minX)
         for button in [start, dismiss] {
+            #expect(button.frame.minX >= geometry.leftWingWidth + geometry.cutout.width)
+            #expect(content.bounds.contains(button.frame))
             let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
             #expect(content.hitTest(point) === button)
         }

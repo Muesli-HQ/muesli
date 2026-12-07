@@ -164,11 +164,6 @@ struct NotchIndicatorGeometry: Equatable {
         return result
     }
 
-    func meetingPromptFrame(size: CGSize, in screen: CGRect) -> CGRect {
-        CGRect(x: expandedOriginX(width: size.width, in: screen), y: cutout.minY - size.height,
-               width: size.width, height: size.height)
-    }
-
     func instructionFrame(in screen: CGRect, requiresReview: Bool = false, resultCount: Int = 0) -> CGRect {
         let width = min(440, screen.width)
         // Two 10pt Nunito Sans lines plus the VStack gap need 34pt per result.

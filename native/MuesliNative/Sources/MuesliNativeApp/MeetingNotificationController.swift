@@ -108,14 +108,64 @@ final class MeetingNotificationController {
             hasJoinOnly: hasJoinOnly
         )
         splitButtonActionLabels = actionLabels
-        // Nothing to drop down (a prompt with no join link, or "Stop Transcribing")
-        // keeps the plain single-action button.
-        let hasJoinButton = !splitButtonAlternatives.isEmpty
         let platform = explicitPlatform ?? meetingURL.flatMap { MeetingPlatform.detect(from: $0) }
         let platformIcon = explicitIcon ?? platform?.loadIcon()
+        let frame: NSRect
+        let contentView: HoverAwareView
+        if atNotch, let screen = preferredScreen ?? NSScreen.main ?? screenForMouse() ?? NSScreen.screens.first,
+           let geometry = NotchIndicatorController.geometry(for: screen) {
+            frame = geometry.frame()
+            contentView = notchPrompt(geometry: geometry, title: title, subtitle: subtitle,
+                                      icon: platformIcon, actionLabel: actionLabel)
+        } else {
+            guard let card = notificationCard(title: title, subtitle: subtitle, actionLabel: actionLabel,
+                                              platformIcon: platformIcon, isExplicitIcon: explicitIcon != nil,
+                                              preferredScreen: preferredScreen, armedAction: armedAction,
+                                              opensFromBody: opensFromBody) else { return false }
+            (frame, contentView) = card
+        }
+        contentView.onMouseEntered = { [weak self] in self?.pauseDismissCountdown() }
+        contentView.onMouseExited = { [weak self] in self?.resumeDismissCountdown() }
+        self.onClose = onClose
+
+        let panel = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .screenSaver
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = !atNotch
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.becomesKeyOnlyIfNeeded = true
+
+        panel.contentView = contentView
+        panel.alphaValue = 1
+        presentPanel(panel)
+
+        self.panel = panel
+        isVisible = true
+        currentPromptID = promptID
+        shownAt = Date()
+        Self.logger.notice(
+            "notification_panel_shown promptID=\(promptID ?? "nil", privacy: .public) level=\(panel.level.rawValue) frame=\(NSStringFromRect(frame), privacy: .public)"
+        )
+
+        startDismissCountdown(duration: duration)
+        return true
+    }
+
+    private func notificationCard(title: String, subtitle: String, actionLabel: String,
+                                  platformIcon: NSImage?, isExplicitIcon: Bool, preferredScreen: NSScreen?,
+                                  armedAction: MeetingJoinDefaultAction, opensFromBody: Bool) -> (CGRect, HoverAwareView)? {
+        let hasJoinButton = !splitButtonAlternatives.isEmpty
         let iconSize: CGFloat = 26
         let closeButtonSize = NotificationDismissButton.size
-        let leadingInset: CGFloat = atNotch ? closeButtonSize + 20 : 14
+        let leadingInset: CGFloat = 14
         let textX = leadingInset + (platformIcon == nil ? 0 : iconSize + 9)
         let titleFont = AppFonts.font(size: 13, weight: .semibold)
         let subtitleFont = AppFonts.font(size: 11)
@@ -134,53 +184,20 @@ final class MeetingNotificationController {
             )
         }
         let cardHeight: CGFloat = 60
-        let cardX = atNotch ? 0 : closeButtonSize / 2 + 1
+        let cardX = closeButtonSize / 2 + 1
         let topGutter = cardX
         let width = cardWidth + cardX
         let height = cardHeight + topGutter
-        let margin: CGFloat = 16
-        guard let frame = verifiedNotificationFrame(
-            preferredScreen: preferredScreen,
-            width: width,
-            height: height,
-            margin: margin,
-            atNotch: atNotch
-        ) else {
-            Self.logger.error("notification_frame_unavailable title=\(title, privacy: .public)")
-            return false
-        }
-        self.onClose = onClose
-
-        let panel = NSPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = false
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        panel.becomesKeyOnlyIfNeeded = true
-
-        let contentView = HoverAwareView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
-        contentView.onMouseEntered = { [weak self] in self?.pauseDismissCountdown() }
-        contentView.onMouseExited = { [weak self] in self?.resumeDismissCountdown() }
+        guard let cardFrame = verifiedNotificationFrame(preferredScreen: preferredScreen, width: width,
+                                                       height: height, margin: 16) else { return nil }
+        let contentView = HoverAwareView(frame: CGRect(origin: .zero, size: cardFrame.size))
         contentView.wantsLayer = true
-
         let cardView = NSView(frame: NSRect(x: cardX, y: 0, width: cardWidth, height: cardHeight))
         cardView.wantsLayer = true
-        cardView.layer?.cornerRadius = atNotch ? 16 : 10
-        if atNotch {
-            cardView.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-            cardView.layer?.cornerCurve = .continuous
-        }
+        cardView.layer?.cornerRadius = 10
         cardView.layer?.masksToBounds = true
-        cardView.layer?.backgroundColor = atNotch ? NSColor.black.cgColor : NSColor(red: 0.10, green: 0.10, blue: 0.12, alpha: 0.97).cgColor
-        cardView.layer?.borderWidth = atNotch ? 0 : 1
+        cardView.layer?.backgroundColor = NSColor(red: 0.10, green: 0.10, blue: 0.12, alpha: 0.97).cgColor
+        cardView.layer?.borderWidth = 1
         cardView.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
         contentView.addSubview(cardView)
 
@@ -196,8 +213,8 @@ final class MeetingNotificationController {
 
         let dismissButton = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
         dismissButton.frame = NSRect(
-            x: atNotch ? 10 : cardX - closeButtonSize / 2,
-            y: atNotch ? (cardHeight - closeButtonSize) / 2 : cardHeight + topGutter - closeButtonSize,
+            x: cardX - closeButtonSize / 2,
+            y: cardHeight + topGutter - closeButtonSize,
             width: closeButtonSize,
             height: closeButtonSize
         )
@@ -207,7 +224,7 @@ final class MeetingNotificationController {
         // Platform icon + text layout
         if let icon = platformIcon {
             let iconView = NSImageView(image: icon)
-            if explicitIcon != nil { iconView.contentTintColor = .white }
+            if isExplicitIcon { iconView.contentTintColor = .white }
             iconView.imageScaling = .scaleProportionallyUpOrDown
             iconView.frame = NSRect(x: leadingInset, y: (cardHeight - iconSize) / 2 + 1, width: iconSize, height: iconSize)
             cardView.addSubview(iconView)
@@ -244,7 +261,7 @@ final class MeetingNotificationController {
 
             // Main button for the user's default action
             let joinButton = NSButton(
-                title: actionLabels[armedAction] ?? armedAction.buttonLabel,
+                title: splitButtonActionLabels[armedAction] ?? armedAction.buttonLabel,
                 target: self,
                 action: Self.selector(for: armedAction)
             )
@@ -268,7 +285,7 @@ final class MeetingNotificationController {
             chevronButton.layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
             chevronButton.isBordered = false
             Self.applyTitleColor(joinInk, to: chevronButton)
-            chevronButton.toolTip = splitButtonAlternatives.map { actionLabels[$0] ?? $0.buttonLabel }.joined(separator: " · ")
+            chevronButton.toolTip = splitButtonAlternatives.map { splitButtonActionLabels[$0] ?? $0.buttonLabel }.joined(separator: " · ")
             chevronButton.setAccessibilityLabel("More join options")
             cardView.addSubview(chevronButton)
         } else {
@@ -301,20 +318,55 @@ final class MeetingNotificationController {
             cardView.addSubview(startButton)
         }
 
-        panel.contentView = contentView
-        panel.alphaValue = 1
-        presentPanel(panel)
+        return (cardFrame, contentView)
+    }
 
-        self.panel = panel
-        isVisible = true
-        currentPromptID = promptID
-        shownAt = Date()
-        Self.logger.notice(
-            "notification_panel_shown promptID=\(promptID ?? "nil", privacy: .public) level=\(panel.level.rawValue) frame=\(NSStringFromRect(frame), privacy: .public)"
-        )
+    private func notchPrompt(geometry: NotchIndicatorGeometry, title: String, subtitle: String,
+                             icon: NSImage?, actionLabel: String) -> HoverAwareView {
+        let bounds = CGRect(origin: .zero, size: geometry.frame().size)
+        let view = HoverAwareView(frame: bounds)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        view.layer?.cornerRadius = 12
+        view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        view.layer?.masksToBounds = true
+        view.hoverFrames = [bounds]
+        view.toolTip = "\(title) · \(subtitle)"
 
-        startDismissCountdown(duration: duration)
-        return true
+        let mark = NSImageView(frame: CGRect(x: 6, y: bounds.midY - 8, width: 16, height: 16))
+        mark.image = icon ?? NSImage(systemSymbolName: "video.fill", accessibilityDescription: nil)
+        mark.contentTintColor = icon == nil ? .white : nil
+        mark.imageScaling = .scaleProportionallyUpOrDown
+        view.addSubview(mark)
+
+        let label = NSTextField(labelWithString: "Detected")
+        label.font = AppFonts.medium(11)
+        label.textColor = .white
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.frame = CGRect(x: 25, y: bounds.midY - 8, width: geometry.leftWingWidth - 28, height: 16)
+        label.toolTip = view.toolTip
+        label.setAccessibilityLabel("\(title), \(subtitle)")
+        view.addSubview(label)
+
+        let rightX = geometry.leftWingWidth + geometry.cutout.width
+        let dismiss = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
+        dismiss.frame.origin = CGPoint(x: bounds.maxX - dismiss.frame.width - 4, y: bounds.midY - dismiss.frame.height / 2)
+        dismiss.layer?.borderWidth = 0
+        view.addSubview(dismiss)
+
+        let start = NSButton(title: "Start", target: self, action: #selector(handleStartRecording))
+        start.frame = CGRect(x: rightX + 3, y: bounds.midY - 11, width: dismiss.frame.minX - rightX - 5, height: 22)
+        start.isBordered = false
+        start.wantsLayer = true
+        start.layer?.cornerRadius = 11
+        start.layer?.backgroundColor = NSColor(white: 0.18, alpha: 1).cgColor
+        start.font = AppFonts.medium(11)
+        Self.applyTitleColor(.white, to: start)
+        start.toolTip = actionLabel
+        start.setAccessibilityLabel(actionLabel)
+        view.addSubview(start)
+        return view
     }
 
     var onClose: (() -> Void)?
@@ -518,19 +570,13 @@ final class MeetingNotificationController {
         preferredScreen: NSScreen?,
         width: CGFloat,
         height: CGFloat,
-        margin: CGFloat,
-        atNotch: Bool
+        margin: CGFloat
     ) -> NSRect? {
         let orderedScreens = uniqueScreens(
             [preferredScreen, NSScreen.main, screenForMouse()].compactMap { $0 } + NSScreen.screens
         )
 
         for screen in orderedScreens {
-            if atNotch, let geometry = NotchIndicatorController.geometry(for: screen) {
-                let frame = geometry.meetingPromptFrame(size: CGSize(width: width, height: height), in: screen.frame)
-                if screen.frame.contains(frame) { return frame }
-                continue
-            }
             let frame = notificationFrame(on: screen, width: width, height: height, margin: margin)
             if NSScreen.screens.contains(where: { $0.visibleFrame.contains(frame) }) {
                 return frame
