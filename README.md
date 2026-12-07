@@ -165,6 +165,7 @@ Choose and download models in the **Models** tab. English defaults to Parakeet U
 
 | Model family | Options | Approximate download |
 |---|---|---|
+| Muesli Pro ASR | One-pass English dictation and cleanup with key-term and app context; Muesli Pro (MLX 8-bit) or Muesli Lite (MLX 4-bit); macOS 15+ | 2.1 GB / 1.2 GB |
 | Apple Speech | System-managed dictation and live meeting transcription; macOS 26+ | Managed by macOS |
 | Parakeet | Unified, v2, v3, Redux, and Realtime EOU | 220–565 MB |
 | Nemotron 3.5 Multilingual | Multilingual live and final transcripts | 665 MB |
@@ -188,7 +189,7 @@ Download sizes are storage estimates, not RAM requirements. Gemma's optional MTP
 
 Gemma uses MLX Swift LM for generation and a native Swift/MLX audio encoder. Multi-token prediction (MTP) is on by default when verified assistant weights are available. If those weights cannot be downloaded or loaded, the main model remains usable with ordinary decoding. Computer Use keeps its tool-call grammar and validation in either mode. The app no longer packages LiteRT.
 
-Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Cleanup Lite, Qwen Pro Cleanup and LFM Pro Cleanup use MLX Swift LM with 8-bit weights. AutoType uses 4-bit base models on the same runtime. S1-mini, general Qwen and existing LFM 2.5 installs use llama.cpp. Updating LFM replaces the installed GGUF file with the MLX model and preserves the user's selection.
+Gemma models prepare before recording, with progress shown in the recording indicator. First use and long idle periods can still take longer; further latency optimization is ongoing. Muesli Pro ASR (8-bit) and Muesli Lite (4-bit) run one-pass English dictation and cleanup directly on Apple Silicon via Core ML (`AudioEncoder-fp16`) and MLX Swift LM, reusing your Dictionary terms and optional Screen Context without requiring a separate cleanup pass. Cleanup Lite, Qwen Pro Cleanup and LFM Pro Cleanup use MLX Swift LM with 8-bit weights. AutoType uses 4-bit base models on the same runtime. S1-mini, general Qwen and existing LFM 2.5 installs use llama.cpp. Updating LFM replaces the installed GGUF file with the MLX model and preserves the user's selection.
 
 Live transcription is off by default. Apple Speech and Nemotron 3.5 Multilingual provide live and final transcripts; Parakeet Realtime EOU provides an English preview alongside a separate final meeting model. Enable it under **Settings → Meetings → Transcription**.
 

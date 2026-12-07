@@ -4143,7 +4143,7 @@ public final class MuesliController: NSObject {
 
     private func canRunTranscriptCleanup(option: PostProcessorOption?, for backend: BackendOption? = nil) -> Bool {
         let transcriptionBackend = backend ?? selectedBackend
-        guard config.enablePostProcessor,
+        guard !transcriptionBackend.isMuesliProASR, config.enablePostProcessor,
               selectedPostProcessorBackend.isCompatible(with: transcriptionBackend) else { return false }
         if selectedPostProcessorBackend == .local {
             return option?.isCompatible(with: transcriptionBackend) == true
@@ -12896,7 +12896,7 @@ public final class MuesliController: NSObject {
         let directQuill = forQuill && quillUsesDirectAudio
         let dictation: Gemma4LiteRTModel? = !directQuill && !selectedDictationProvider.isHosted && selectedBackend.backend == "gemma4-litert"
             ? Gemma4LiteRTModel.resolved(selectedBackend.model) : nil
-        let externalCleanup = config.enablePostProcessor && selectedBackend != FluidCatalogModel.speechPro.option
+        let externalCleanup = config.enablePostProcessor && selectedBackend != FluidCatalogModel.speechPro.option && !selectedBackend.isMuesliProASR
         let cleanup: Gemma4LiteRTModel? = !forQuill && !selectedDictationProvider.isHosted && externalCleanup && selectedPostProcessorBackend.isCompatible(with: selectedBackend) && config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.postProcessorGemmaModel) : nil
         let quill: Gemma4LiteRTModel? = config.enableQuilMode && config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
@@ -13616,7 +13616,7 @@ public final class MuesliController: NSObject {
     }
 
     private var shouldCaptureDictationContext: Bool {
-        config.enableScreenContext && config.enablePostProcessor && !isDictationTestMode
+        config.enableScreenContext && (selectedBackend.isMuesliProASR || config.enablePostProcessor) && !isDictationTestMode
     }
 
     @MainActor

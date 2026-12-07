@@ -1261,7 +1261,14 @@ struct SettingsView: View {
                 }
                 .id(FeatureTourTarget.cloudCleanupSetting.rawValue)
                 .featureTourTarget(.cloudCleanupSetting)
-                if appState.selectedPostProcessorBackend.isOnDevice {
+                if appState.dictationProvider == .local && appState.selectedBackend.isMuesliProASR {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Cleanup model", controlWidth: meetingControlWidth) {
+                        Text(appState.selectedBackend.label)
+                            .font(MuesliTheme.body())
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                    }
+                } else if appState.selectedPostProcessorBackend.isOnDevice {
                     Divider().background(MuesliTheme.surfaceBorder)
                     settingsRow(
                         "Cleanup model",

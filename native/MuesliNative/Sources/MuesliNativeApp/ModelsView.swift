@@ -69,6 +69,7 @@ struct ModelsView: View {
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
+    @State private var selectedMuesliProASRModel: String
     @State private var showExperimental: Bool
     @State private var showLegacyCleanupModels = false
     @State private var showUnavailableDownloads = false
@@ -135,6 +136,7 @@ struct ModelsView: View {
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
         _selectedBodhanFlexModel = State(initialValue: bodhan?.isCore == false ? active.model : BodhanModel.flexInt8.rawValue)
+        _selectedMuesliProASRModel = State(initialValue: BackendOption.muesliProASRFamily.contains(active) ? active.model : BackendOption.muesliProASR.model)
         _showExperimental = State(initialValue: appState.activeFeatureTourTarget == .experimentalModels)
     }
 
@@ -380,6 +382,10 @@ struct ModelsView: View {
             )
             .id(featureTourTarget?.rawValue ?? option.model)
             .featureTourTarget(featureTourTarget)
+        }
+
+        if MuesliProASR.isSupportedHardware {
+            muesliProASRCard
         }
 
         familyCard(
@@ -849,6 +855,19 @@ struct ModelsView: View {
     }
 
 
+
+    @ViewBuilder
+    private var muesliProASRCard: some View {
+        let variants = BackendOption.compatibleOptions(BackendOption.muesliProASRFamily)
+        if let selected = variants.first(where: { $0.model == selectedMuesliProASRModel }) ?? variants.first {
+            modelCard(
+                option: selected,
+                logo: "muesli_app_icon",
+                title: "Muesli Pro ASR",
+                precisionSelection: $selectedMuesliProASRModel
+            )
+        }
+    }
 
     @ViewBuilder
     private func bodhanCard(selection: Binding<String>, isCore: Bool) -> some View {
@@ -1528,6 +1547,7 @@ struct ModelsView: View {
     }
 
     private func logoForBackend(_ option: BackendOption) -> String? {
+        if option.isMuesliProASR { return "muesli_app_icon" }
         if let entry = FluidCatalogModel(rawValue: option.model) { return entry.logo }
         if option == .phonon25 { return "fermion-logo" }
         switch option.backend {
@@ -1787,6 +1807,25 @@ struct ModelsView: View {
                     .pickerStyle(.menu)
                     .frame(maxWidth: 220, alignment: .leading)
                     .disabled(incompatibilityReason != nil)
+                }
+            }
+
+            if option.isMuesliProASR, let precisionSelection {
+                HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                    Text("Version")
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                        .frame(width: 64, alignment: .leading)
+
+                    Picker("Version", selection: precisionSelection) {
+                        ForEach(MuesliProASRModel.allCases, id: \.rawValue) { variant in
+                            Text(variant.tierLabel).tag(variant.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 170, alignment: .leading)
+                    .disabled(isDownloading || incompatibilityReason != nil)
                 }
             }
 
@@ -2367,7 +2406,10 @@ struct ModelsView: View {
 
     private func cancelDownload(_ option: BackendOption) {
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            for id in FluidCatalogModel.downloadIDs(for: option) {
+            let ids = option.isMuesliProASR
+                ? MuesliProASRModel.downloadIDs(for: option)
+                : FluidCatalogModel.downloadIDs(for: option)
+            for id in ids {
                 await ManagedASRModelDownloader.cancelAndWait(modelID: id)
             }
         } completion: {
@@ -2429,7 +2471,10 @@ struct ModelsView: View {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
             var tokens: [ManagedASRModelDeletionToken] = []
-            for id in FluidCatalogModel.downloadIDs(for: option) {
+            let deletionIDs = option.isMuesliProASR
+                ? MuesliProASRModel.downloadIDs(for: option)
+                : FluidCatalogModel.downloadIDs(for: option)
+            for id in deletionIDs {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
             do {
@@ -2462,6 +2507,13 @@ struct ModelsView: View {
     /// Transcribers unload on their coordinator first; the file removal itself then runs
     /// off the main actor so deleting multi-GB weights cannot stall rendering.
     private func deleteModelFiles(_ option: BackendOption) async throws {
+        if let entry = MuesliProASRModel(rawValue: option.model) {
+            await controller.transcriptionCoordinator.unloadMuesliProASR()
+            try await Task.detached(priority: .userInitiated) {
+                try entry.deleteOwnedArtifacts()
+            }.value
+            return
+        }
         if let entry = FluidCatalogModel(rawValue: option.model) {
             await controller.transcriptionCoordinator.releaseFluidCatalogModel()
             try await Task.detached { for plan in entry.ownedPlans { try plan.delete() } }.value
@@ -2546,6 +2598,9 @@ struct ModelsView: View {
 
     private func syncSelectionsFromActiveBackend() {
         let active = appState.selectedBackend
+        if BackendOption.muesliProASRFamily.contains(active) {
+            selectedMuesliProASRModel = active.model
+        }
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }

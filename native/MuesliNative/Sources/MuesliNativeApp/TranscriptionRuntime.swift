@@ -134,6 +134,13 @@ enum ModelLibraryFileDownloader {
         progress: ((Double, String?) -> Void)?,
         progressSnapshot: ModelDownloadProgressHandler?
     ) async throws {
+        if let entry = MuesliProASRModel(rawValue: model) {
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
+            }
+            return
+        }
         if let entry = FluidCatalogModel(rawValue: model) {
             for plan in entry.plans {
                 try Task.checkCancellation()
@@ -228,7 +235,7 @@ actor TranscriptionCoordinator {
     private static let defaultDiarizerLoadOperationTimeout: Duration = .seconds(300)
 
     static let explicitlyRoutedBackendIdentifiers: Set<String> = [
-        "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
+        "muesli-pro-asr", "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
     ]
 
     nonisolated let inferenceGate = InferenceGate()
@@ -426,10 +433,13 @@ actor TranscriptionCoordinator {
     private let diarizerLoadOperationTimeout: Duration
     private let diarizerDiagnostics: DiarizerPreloadDiagnostics
     private let modelUseGates = [
-        "whisper": InferenceGate(), "fluidaudio": InferenceGate(), "parakeet-unified": InferenceGate(),
+        "muesli-pro-asr": InferenceGate(), "whisper": InferenceGate(), "fluidaudio": InferenceGate(), "parakeet-unified": InferenceGate(),
         "qwen": InferenceGate(), "sensevoice": InferenceGate(), "bodhan": InferenceGate(),
         "cohere": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
     ]
+    func unloadMuesliProASR() async {
+        _ = try? await withModelReservation(for: MuesliProASRModel.backendID) { await MuesliProASR.unload() }
+    }
     private var fluidCatalogRuntime: FluidCatalogRuntime?
     func releaseFluidCatalogModel() async {
         _ = try? await withModelReservation(for: "fluid-catalog") { self.fluidCatalogRuntime = nil }
@@ -1113,10 +1123,22 @@ actor TranscriptionCoordinator {
                             progress: ((Double, String?) -> Void)? = nil,
                             progressSnapshot: ModelDownloadProgressHandler? = nil,
                             warmup: Bool = false) async throws {
+        if activeBackend == MuesliProASRModel.backendID && !backend.isMuesliProASR {
+            await unloadMuesliProASR()
+        }
         activeBackend = backend.backend
         #if DEBUG
         if let testingASRPreparation { try await testingASRPreparation(backend); return }
         #endif
+        if let entry = MuesliProASRModel(rawValue: backend.model) {
+            guard #available(macOS 15, *) else { throw CocoaError(.featureUnsupported) }
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
+            }
+            try await MuesliProASR.prepare(model: entry)
+            return
+        }
         if let entry = FluidCatalogModel(rawValue: backend.model) {
             if fluidCatalogRuntime?.entry != entry {
                 fluidCatalogRuntime = nil
@@ -1457,6 +1479,7 @@ actor TranscriptionCoordinator {
         transcriptionBackend: BackendOption? = nil
     ) async {
         guard enabled, transcriptionBackend != FluidCatalogModel.speechPro.option,
+              !(transcriptionBackend?.isMuesliProASR ?? false),
               transcriptionBackend.map({ postProcessorBackend.isCompatible(with: $0) }) ?? true,
               #available(macOS 15, *) else { return }
         do {
@@ -1518,6 +1541,20 @@ actor TranscriptionCoordinator {
         return try await TranscriptCleanupDebugLogger.$requestID.withValue(timingRequestID ?? UUID().uuidString) {
             let totalStart = ProcessInfo.processInfo.systemUptime
             defer { TranscriptCleanupDebugLogger.timing("dictation_processing_total", since: totalStart) }
+            if let entry = MuesliProASRModel(rawValue: backend.model) {
+                let keyTerms = MuesliProASR.extractKeyTerms(from: customWords)
+                let text = try await withModelReservation(for: backend.backend) {
+                    try await MuesliProASR.transcribe(
+                        url: url,
+                        model: entry,
+                        cleanup: true,
+                        appContext: appContext,
+                        keyTerms: keyTerms
+                    )
+                }
+                let result = SpeechTranscriptionResult(text: text, segments: [])
+                return removeArtifacts(applyCustomWords(result, customWords: customWords), preservingLayout: true)
+            }
             // Qwen3 post-processing is intentionally dictation-only. Meeting transcription should keep raw backend/Parakeet output.
             // Cohere decodes hallucinated text from silence — skip if VAD detects no speech
             if backend.backend == "cohere", let vadManager {
@@ -1774,6 +1811,7 @@ actor TranscriptionCoordinator {
     }
 
     func shutdown() async {
+        await unloadMuesliProASR()
         await releaseFluidCatalogModel()
         _ = try? await withModelReservation(for: "fluidaudio") { await fluidTranscriber.shutdown() }
         _ = try? await withModelReservation(for: "parakeet-unified") { await parakeetUnifiedTranscriber.shutdown() }
@@ -2166,6 +2204,12 @@ actor TranscriptionCoordinator {
                 ? whisperLanguage
                 : WhisperKitLanguage.defaultLanguage
             return try await transcribeWithWhisperKit(url: url, language: language, expectedModel: backend.model, wordTiming: wordTiming)
+        case "muesli-pro-asr":
+            guard let entry = MuesliProASRModel(rawValue: backend.model) else {
+                throw CocoaError(.featureUnsupported)
+            }
+            let text = try await MuesliProASR.transcribe(url: url, model: entry, cleanup: false)
+            return SpeechTranscriptionResult(text: text, segments: [])
         case "nemotron35":
             return try await transcribeWithNemotron35(url: url, promptId: nemotronPromptId)
         case "parakeet-unified":

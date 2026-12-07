@@ -195,9 +195,27 @@ struct BackendOptionTests {
 
     @Test("backend field is one of the known backends")
     func knownBackends() {
-        let known: Set<String> = ["fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
+        let known: Set<String> = ["muesli-pro-asr", "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
         for option in BackendOption.all {
             #expect(known.contains(option.backend), "Unknown backend: \(option.backend)")
+        }
+    }
+
+    @Test("Muesli Pro ASR and Muesli Lite use muesli-pro-asr backend and are non-experimental")
+    func muesliProASRBackend() {
+        #expect(BackendOption.muesliProASR.backend == "muesli-pro-asr")
+        #expect(BackendOption.muesliLiteASR.backend == "muesli-pro-asr")
+        #expect(BackendOption.muesliProASR.model == "Muesli-HQ/muesli-pro-asr-v1-mlx-8bit")
+        #expect(BackendOption.muesliLiteASR.model == "Muesli-HQ/muesli-lite-asr-v1-mlx-4bit")
+        #expect(!BackendOption.experimental.contains(.muesliProASR))
+        #expect(!BackendOption.experimental.contains(.muesliLiteASR))
+        #expect(BackendOption.muesliProASR.isMuesliProASR)
+        #expect(BackendOption.muesliLiteASR.isMuesliProASR)
+        #expect(BackendOption.muesliProASR.minimumOSVersion.majorVersion == 15)
+        #expect(BackendOption.muesliLiteASR.minimumOSVersion.majorVersion == 15)
+        if MuesliProASR.isSupportedHardware {
+            #expect(BackendOption.all.contains(.muesliProASR))
+            #expect(BackendOption.all.contains(.muesliLiteASR))
         }
     }
 
