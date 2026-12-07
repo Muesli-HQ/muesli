@@ -1836,6 +1836,58 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("Meeting chat replays the verified settings result for native and compatibility providers",
+          arguments: ["openai", "ollama", "compatibility"])
+    func meetingChatSettingsReplay(transport: String) async throws {
+        try await withShortcutSettings { controller, store in
+            var config = AppConfig()
+            config.meetingSummaryBackend = transport == "openai" ? "openai" : "ollama"
+            let generator = SettingsChatProbe(native: transport != "compatibility")
+            let evidence = MeetingChatEvidence(scope: .init(), passages: [], dependencies: [],
+                coverage: .init(eligibleMeetingCount: 0, evidenceMeetingCount: 0, isPartialRecap: false))
+            let (answer, _) = try await MeetingChatClient.run(question: "Set the dictation delay to 375 ms.",
+                evidence: evidence, history: [], config: config, sessionID: UUID(), generator: generator, settings: true,
+                execute: { call, current in
+                    guard case .settings(let operation) = call else { throw MeetingChatHarnessError.toolProtocol }
+                    let saved = try await controller.handleSettingsRequest(operation.request, fromMeetingChat: true)
+                    return .init(evidence: current, documentOutput: String(decoding: saved, as: UTF8.self), hasSettingsContext: true)
+                }, activity: { _, _ in })
+            #expect(!answer.insufficientEvidence && answer.citations.isEmpty)
+            #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == 375)
+        }
+    }
+
+    @Test("Meeting chat discovers settings without exposing credentials or granting native-only actions")
+    func meetingChatSettingsBoundary() async throws {
+        try await withShortcutSettings { controller, store in
+            let marker = "synthetic-settings-secret"
+            controller.updateConfig { $0.openAIAPIKey = marker }
+            let found = try await controller.handleSettingsRequest(.init(.list, filter: "activation delay"), fromMeetingChat: true)
+            #expect(String(decoding: found, as: UTF8.self).contains("dictation_activation_delay_ms"))
+            let detail = try await controller.handleSettingsRequest(.init(.get, id: "openai_api_key"), fromMeetingChat: true)
+            #expect(!String(decoding: detail, as: UTF8.self).contains(marker))
+            #expect(String(decoding: detail, as: UTF8.self).contains("configured"))
+            let protected = NativeProviderSetting.allCases.map(\.rawValue) +
+                ["meeting_hook_path", "meeting_hook", "cleanup_preset", "ollama_url", "auto_export_folder"]
+            for id in protected {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: ""), fromMeetingChat: true)
+                }
+            }
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: "dictation_activation_delay_ms", value: "2001"), fromMeetingChat: true)
+            }
+            #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds)
+            #expect(controller.config.openAIAPIKey == marker)
+            #expect(throws: (any Error).self) {
+                try MeetingChatClient.parseToolCall(#"{"tool":"muesli_settings","action":"set","key":"x","value":"y","confirmDeletion":true}"#)
+            }
+            #expect(throws: (any Error).self) {
+                try MeetingChatToolCall.settings(.get("appearance")).checkAccess(library: true, meetings: true)
+            }
+        }
+    }
+
     @Test("CLI provider settings allow status reads and require native edits")
     func cliSettingsProtectedInputs() async throws {
         try await withShortcutSettings { controller, store in
@@ -2395,4 +2447,38 @@ struct ComputerUseSettingsTests {
         }
     }
 
+}
+
+private actor SettingsChatProbe: MeetingTextGenerating {
+    let native: Bool
+    private var requested = false
+    private let arguments = #"{"action":"set","key":"dictation_activation_delay_ms","value":"375"}"#
+    private let answer = #"{"status":"conversation","markdown":"Saved 375 ms."}"#
+
+    init(native: Bool) { self.native = native }
+    nonisolated func supportsNativeTools(config: AppConfig) -> Bool { native }
+
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        if requested {
+            #expect(request.user.contains("current") && request.user.contains("375"))
+            return answer
+        }
+        #expect(request.system.contains(ChatSettingsCall.name))
+        requested = true
+        return #"{"tool":"muesli_settings","# + arguments.dropFirst()
+    }
+
+    func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
+        if requested {
+            #expect(request.allowedAnswerStatuses.contains("conversation"))
+            let replay = try #require(JSONSerialization.jsonObject(with: request.inputItems) as? [[String: Any]])
+            let output = try #require(replay.first { $0["call_id"] as? String == "pref" && $0["type"] as? String == "function_call_output" }?["output"] as? String)
+            #expect(output.contains("375") && output.contains("current"))
+            return .init(outputItems: Data("[]".utf8), calls: [], text: answer)
+        }
+        #expect(String(decoding: request.tools, as: UTF8.self).contains(ChatSettingsCall.name))
+        requested = true
+        let item = ["type": "function_call", "name": ChatSettingsCall.name, "call_id": "pref", "arguments": arguments]
+        return .init(outputItems: try JSONEncoder().encode([item]), calls: [.init(id: "pref", name: ChatSettingsCall.name, arguments: arguments)], text: "")
+    }
 }

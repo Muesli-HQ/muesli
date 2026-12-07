@@ -19,13 +19,19 @@ extension MuesliController {
         }
     }
 
-    func handleSettingsRequest(_ request: SettingsServiceRequest) async throws -> Data {
+    func handleSettingsRequest(_ request: SettingsServiceRequest, fromMeetingChat: Bool = false) async throws -> Data {
         guard request.version == 1, !isShuttingDown else {
             throw MuesliSettings.Failure.rejected("Settings service unavailable. Check the app and CLI versions.")
         }
+        try Task.checkCancellation()
+        if fromMeetingChat {
+            guard [.list, .get, .set].contains(request.action), !request.confirmDeletion else {
+                throw MuesliSettings.Failure.rejected("This operation requires the CLI or native Settings.")
+            }
+        }
         let protected = request.id.flatMap(NativeProviderSetting.init(rawValue:))
         if let protected, request.action != .get && request.action != .open && request.action != .list {
-            throw MuesliSettings.Failure.rejected(protected.editInstruction)
+            throw MuesliSettings.Failure.rejected(fromMeetingChat ? "Edit provider credentials and connections in native Settings." : protected.editInstruction)
         }
         let encoder = JSONEncoder()
         if request.action == .open {
@@ -93,6 +99,7 @@ extension MuesliController {
             }
             guard !isShuttingDown else { throw CancellationError() }
         }
+        try Task.checkCancellation()
         let definitions = settingsDefinitions(availability: request.action == .set ? nil : appState.settingsModelAvailability,
             manualRecordingMinutes: request.id == "dictation_audio_threshold_minutes" ? request.value.flatMap(Int.init) : nil)
         let fields = cliSettingsFields() + cliInteractiveSettings.compactMap(\.field)
@@ -107,25 +114,53 @@ extension MuesliController {
             return setting.shortcutAssignment == nil ? "choice" : "shortcut"
         }
 
+        // Chat sees public choices and explicitly supported typed inputs. Keep private
+        // collection names, prompt contents, local paths and connection details off the wire.
+        let catalog = definitions.filter { !fromMeetingChat || $0.publicDiscovery == nil }
+        let chatRestricted = ["private_mode", "meeting_hook", "auto_export_meetings"]
+        func chatCanUse(_ setting: MuesliSetting) -> Bool {
+            setting.voiceRestriction == nil && !chatRestricted.contains(setting.id)
+                && NativeProviderSetting(rawValue: setting.id) == nil
+        }
         if request.action == .list {
-            let finite = definitions.map { setting in
-                CLISettingInfo(id: setting.id, label: setting.label, input: inputType(for: setting),
+            let finite = catalog.map { setting in
+                if fromMeetingChat, !chatCanUse(setting) {
+                    return CLISettingInfo(id: setting.id, label: setting.label, input: "interactive", manual: "Use native Settings.")
+                }
+                return CLISettingInfo(id: setting.id, label: setting.label, input: inputType(for: setting),
                                manual: editInstruction(for: setting))
             }
-            let all = finite + fields.map(\.info) + cliSettingCollections
+            let all = fromMeetingChat
+                ? finite + fields.filter { $0.availableInChat || NativeProviderSetting(rawValue: $0.info.id) != nil }.map(\.info)
+                : finite + fields.map(\.info) + cliSettingCollections
             let query = request.filter?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let matches = all.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query)
                 || $0.label.localizedCaseInsensitiveContains(query) }
-            return try encoder.encode(matches.sorted { $0.id < $1.id })
+            let sorted = matches.sorted { $0.id < $1.id }
+            if fromMeetingChat {
+                struct Matches: Encodable { let settings: [CLISettingInfo]; let total: Int }
+                return try encoder.encode(Matches(settings: Array(sorted.prefix(20)), total: sorted.count))
+            }
+            return try encoder.encode(sorted)
         }
         guard let id = request.id else { throw MuesliSettings.Failure.rejected("Specify a setting ID.") }
-        if cliSettingCollections.contains(where: { $0.id == id }) {
+        if fromMeetingChat, let protected, request.action == .get {
+            switch protected {
+            case .openAIKey, .openRouterKey, .anthropicKey, .customKey:
+                break // The service only reports configured/unset for these four fields.
+            default: throw MuesliSettings.Failure.rejected("Inspect this connection in native Settings.")
+            }
+        }
+        if !fromMeetingChat, cliSettingCollections.contains(where: { $0.id == id }) {
             return try await handleSettingsCollection(request, id: id)
         }
         guard request.action == .get || request.action == .set else {
             throw MuesliSettings.Failure.rejected("Use settings add or remove with a collection ID.")
         }
         if let field = fields.first(where: { $0.info.id == id }) {
+            if fromMeetingChat, !field.availableInChat, protected == nil {
+                throw MuesliSettings.Failure.rejected("Inspect or change this setting in native Settings.")
+            }
             if request.action == .set {
                 guard let value = request.value, value.utf8.count <= SettingsServiceRequest.maxInputBytes else {
                     throw MuesliSettings.Failure.rejected("Supply a value of at most 64 KiB.")
@@ -135,8 +170,11 @@ extension MuesliController {
             }
             return try encoder.encode(field.description())
         }
-        guard let setting = definitions.first(where: { $0.id == id }) else {
+        guard let setting = catalog.first(where: { $0.id == id }) else {
             throw MuesliSettings.Failure.rejected("Unknown setting. Run settings list in this app lane.")
+        }
+        if fromMeetingChat, !chatCanUse(setting) {
+            throw MuesliSettings.Failure.rejected("Inspect or change this setting in native Settings.")
         }
         let snapshot = setting.snapshot(config: config, source: .cli)
         if request.action == .set {
@@ -146,6 +184,7 @@ extension MuesliController {
                     snapshots: [snapshot], source: .cli, config: { self.config }, persistedConfig: { try self.savedCLIConfig() },
                     confirmDeletion: request.confirmDeletion ? { _ in true } : nil)
             } catch MuesliSettings.Failure.confirmationRequired(let warning) {
+                if fromMeetingChat { throw MuesliSettings.Failure.rejected(warning + " Confirm this change in native Settings.") }
                 throw MuesliSettings.Failure.rejected(warning + " Repeat with --confirm-deletion to allow this change.")
             }
         }
@@ -160,6 +199,9 @@ extension MuesliController {
             let manual: String?
         }
         let updated = request.action == .set ? setting.snapshot(config: config, source: .cli) : snapshot
+        if fromMeetingChat, request.action == .set {
+            return try encoder.encode(["id": id, "current": updated.current])
+        }
         return try encoder.encode(Detail(id: id, label: setting.label, current: updated.current, input: inputType(for: setting), choices: updated.choices,
                                          unavailable: updated.unavailable, shortcutCombination: updated.shortcutCombination,
                                          manual: editInstruction(for: setting)))
@@ -178,6 +220,7 @@ struct CLISettingsField {
     let info: CLISettingInfo
     let current: () -> String
     let write: (String) throws -> Void
+    var availableInChat = false
 
     func description() -> [String: String] {
         var detail = ["id": info.id, "label": info.label, "input": info.input, "current": current()]

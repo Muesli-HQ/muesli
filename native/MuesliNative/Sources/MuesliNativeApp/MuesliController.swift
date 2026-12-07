@@ -457,7 +457,10 @@ public final class MuesliController: NSObject {
     var meetingChatCoordinator: MeetingChatCoordinator {
         get {
             if let existing = storedMeetingChatCoordinator { return existing }
-            let coordinator = MeetingChatCoordinator(databaseURL: dictationStore.resolvedDatabaseURL)
+            let coordinator = MeetingChatCoordinator(databaseURL: dictationStore.resolvedDatabaseURL) { [weak self] call in
+                guard let self else { throw CancellationError() }
+                return try await self.handleSettingsRequest(call.request, fromMeetingChat: true)
+            }
             storedMeetingChatCoordinator = coordinator
             return coordinator
         }

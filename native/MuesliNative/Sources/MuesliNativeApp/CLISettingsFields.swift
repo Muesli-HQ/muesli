@@ -8,7 +8,7 @@ extension MuesliController {
         typealias Failure = MuesliSettings.Failure
         var fields: [CLISettingsField] = []
 
-        func field(_ id: String, _ label: String, input: String = "text",
+        func field(_ id: String, _ label: String, input: String = "text", availableInChat: Bool = false,
                    read: @escaping (AppConfig) -> String,
                    display: @escaping (String) -> String = { $0 },
                    normalize: @escaping (String) throws -> String = { $0 },
@@ -23,7 +23,7 @@ extension MuesliController {
                 guard read(self.config) == value, read(saved) == value else {
                     throw Failure.rejected("Could not verify the saved value for " + label + ".")
                 }
-            }))
+            }, availableInChat: availableInChat))
         }
 
         func text(_ id: String, _ label: String, _ key: WritableKeyPath<AppConfig, String>,
@@ -37,7 +37,7 @@ extension MuesliController {
         }
 
         func integer(_ id: String, _ label: String, _ key: WritableKeyPath<AppConfig, Int>, _ range: ClosedRange<Int>) {
-            field(id, label, input: "integer \(range.lowerBound)...\(range.upperBound)", read: { String($0[keyPath: key]) },
+            field(id, label, input: "integer \(range.lowerBound)...\(range.upperBound)", availableInChat: true, read: { String($0[keyPath: key]) },
                   normalize: { raw in
                       guard let n = Int(raw), range.contains(n) else { throw Failure.rejected("Expected an integer in \(range).") }
                       return String(n)
