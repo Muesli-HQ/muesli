@@ -345,7 +345,7 @@ final class TimeTurnerRecapStore {
         let id: String
         var title: String
         let createdAt: Date
-        let origin: Source
+        let origin: Source?
         var update: Source?
     }
 
@@ -430,7 +430,14 @@ final class TimeTurnerRecapStore {
             var item: TimelineTodo?
             for (index, link) in history.enumerated() {
                 try Task.checkCancellation()
+                let mentioned = try mentionsTask(id, key: link.key)
+                if !mentioned && item != nil { continue }
                 guard let origin = try source(for: id, key: link.key) else { continue }
+                if !mentioned {
+                    // Retain an evidence-backed carry-over without linking to a recap that omits it.
+                    item = .init(id: id, title: link.title, createdAt: created, origin: nil)
+                    continue
+                }
                 item = .init(id: id, title: link.title, createdAt: created, origin: origin)
                 for later in history.dropFirst(index + 1).reversed() {
                     try Task.checkCancellation()
@@ -603,12 +610,15 @@ final class TimeTurnerRecapStore {
 
     /// Serialize main-database validation with publication. Source mutations must
     /// occur before validation or after INSERT, where the invalidation trigger sees it.
-    func publish(_ recap: SavedTimeTurnerRecap, reconcile: (() throws -> Void)? = nil, validate: () throws -> Bool) throws {
+    func publish(_ recap: SavedTimeTurnerRecap, privacy: ContentPrivacy.Session? = ContentPrivacy.session, reconcile: (() throws -> Void)? = nil, validate: () throws -> Bool) throws {
         try execute("BEGIN IMMEDIATE")
         do {
             guard try validate() else { throw TimeTurnerRecapError.changedSources }
             try reconcile?()
             try save(recap)
+            // If revoked during reconciliation or versioning, roll back every change together.
+            guard ContentPrivacy.shared.permits(privacy) else { throw ContentPrivacy.Failure.ephemeralContent }
+            try Task.checkCancellation()
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }
@@ -754,10 +764,19 @@ enum TimeTurnerRetention {
         try store.acknowledgeCaptureDeletions(ids)
     }
 
-    static func save(_ recap: SavedTimeTurnerRecap, root: URL?, databaseURL: URL, taskContext: [TimeTurnerTaskContext]? = nil) throws {
+    // Keep the generating task's cancellation and privacy session all the way to SQLite.
+    @concurrent static func publishGeneratedRecap(_ recap: SavedTimeTurnerRecap, root: URL?, databaseURL: URL,
+                                                  taskContext: [TimeTurnerTaskContext]?, privacy: ContentPrivacy.Session) async throws {
+        try Task.checkCancellation()
+        try ContentPrivacy.shared.beginWrite(privacy)
+        defer { ContentPrivacy.shared.endWrite() }
+        try save(recap, root: root, databaseURL: databaseURL, taskContext: taskContext, privacy: privacy)
+    }
+
+    static func save(_ recap: SavedTimeTurnerRecap, root: URL?, databaseURL: URL, taskContext: [TimeTurnerTaskContext]? = nil, privacy: ContentPrivacy.Session? = ContentPrivacy.session) throws {
         lock.lock(); defer { lock.unlock() }
         let store = try TimeTurnerRecapStore(databaseURL: databaseURL)
-        try store.publish(recap, reconcile: {
+        try store.publish(recap, privacy: privacy, reconcile: {
             if let taskContext {
                 let current = try store.taskContext(root: root, databaseURL: databaseURL)
                 // Completion, deletion and reminders remain user-owned. Only identity

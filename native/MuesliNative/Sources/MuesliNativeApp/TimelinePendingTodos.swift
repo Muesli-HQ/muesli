@@ -85,9 +85,9 @@ struct TimelinePendingTodosCard: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    if index == 0 || items[index - 1].origin.selection.key != item.origin.selection.key {
+                    if index == 0 || items[index - 1].origin?.selection.key != item.origin?.selection.key {
                         if index > 0 { Divider().padding(.vertical, 4) }
-                        recapLink(item.origin, isUpdate: false)
+                        if let origin = item.origin { recapLink(origin, isUpdate: false) }
                     }
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Button { complete(item.id) } label: {

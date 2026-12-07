@@ -154,7 +154,7 @@ provider, generation time, insights and every supplied evidence dependency.
 Switching tabs or restarting reloads the saved recap without a provider call.
 
 Timeline shows up to four open Time Turner to-dos beneath the activity statistics, newest created first.
-Tasks carry across days while they have supporting evidence. Adjacent tasks from the same recap share a date link to that recap.
+Tasks carry across days while they have supporting evidence. Adjacent tasks share a link to the earliest available recap that mentions them. A carried-over task stays visible without a date link if all its mentioning versions have expired.
 An **Updated** link opens the latest recap that mentioned a task again. Hover over the task title
 or use VoiceOver for exact creation and update times. Checking off a task
 updates the shared To-dos list. **View all** opens that list in Time Turner.

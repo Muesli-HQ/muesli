@@ -384,6 +384,47 @@ struct TimeTurnerRecapTests {
         #expect(try store.todos(root: root, databaseURL: db).count == (cancelOnReturn ? 0 : 1))
     }
 
+    @MainActor @Test func archivedLinksAndInvalidPreviousEvidenceLeaveRegenerationRunning() async throws {
+        let (root, db, memory, current) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = capture("old", text: "Earlier evidence")
+        try memory.save([old])
+        let interval = try #require(Calendar.current.dateInterval(of: .day, for: day))
+        let store = try TimeTurnerRecapStore(databaseURL: db)
+        let previous = SavedTimeTurnerRecap(version: 1, dayStart: interval.start, dayEnd: interval.end,
+            timeZone: Calendar.current.timeZone.identifier, generatedAt: day, provider: "test", model: "prior",
+            insights: [], sources: try packet([old]).sources)
+        var archive = previous
+        archive.storageKey = previous.dayKey + "|version|archive"
+        try store.save(archive)
+        try store.save(previous)
+        let running = TimeTurnerRecapModel(), generator = RecapTestGenerator()
+        await running.load(day: day, root: root, databaseURL: db)
+        #expect(running.hasGenerated)
+        running.generate(day: day, captures: [current], root: root, databaseURL: db, config: AppConfig(),
+                         generator: generator, continueAfterNavigation: true)
+        running.leavePage()
+        for _ in 0..<200 {
+            if await generator.received { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await generator.received)
+        let key = TimeTurnerRecapModel.DayKey(day: day, databaseURL: db)
+        let selection = TimeTurnerRecapSelection(archive)
+        #expect(TimeTurnerRecapModel.backgroundModel(for: key, selection: selection) == nil)
+        let archivedPage = TimeTurnerRecapModel()
+        await archivedPage.load(day: day, selection: selection, root: root, databaseURL: db)
+        #expect(archivedPage.savedKey == archive.key)
+        let resumed = try #require(TimeTurnerRecapModel.backgroundModel(for: key, selection: .init(previous)))
+        try memory.delete(ids: [old.id])
+        await resumed.revalidate(root: root, databaseURL: db)
+        #expect(resumed.isGenerating && !resumed.hasGenerated && resumed.sources.isEmpty)
+        await generator.finish()
+        await resumed.waitForGeneration()
+        #expect(resumed.hasGenerated && resumed.error == nil)
+        #expect(try store.load(key: previous.key)?.sources.compactMap { $0.capture?.id } == [current.id])
+    }
+
     @MainActor @Test func generationUsesSelectedProviderAndRejectsDeletedEvidence() async throws {
         let (root, db, store, item) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

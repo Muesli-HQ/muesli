@@ -103,7 +103,7 @@ struct TimeTurnerRecapView: View {
         .task(id: selectionID) {
             if invocation != nil { generate() }
             else if template == .dailyRecap {
-                if let running = TimeTurnerRecapModel.backgroundModel(for: dayKey) {
+                if let running = TimeTurnerRecapModel.backgroundModel(for: dayKey, selection: selection) {
                     // A regeneration may still show a previous version. Its evidence
                     // can change while the page is closed.
                     await running.revalidate(root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
