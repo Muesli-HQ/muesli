@@ -152,12 +152,22 @@ Source buttons select an exact capture or open the original meeting passage.
 Recaps are saved locally in `muesli.db` by day start and time zone, with model,
 provider, generation time, insights and every supplied evidence dependency.
 Switching tabs or restarting reloads the saved recap without a provider call.
+
+Timeline shows up to four open Time Turner to-dos beneath the activity statistics, newest created first.
+Tasks carry across days while they have supporting evidence. Adjacent tasks from the same recap share a date link to that recap.
+An **Updated** link opens the latest recap that mentioned a task again. Hover over the task title
+or use VoiceOver for exact creation and update times. Checking off a task
+updates the shared To-dos list. **View all** opens that list in Time Turner.
+
 **Copy summary** copies section headings and insight text only, without source
 references or model metadata, and shows a brief copied confirmation. Evidence is
 revalidated before copying, as it is before opening a source.
 Changing the selected meeting model affects the next explicit generation; it
-does not relabel or discard an existing recap. Leaving the view cancels pending
-work. See [database-schema.md](../database-schema.md#time-turner-daily-recaps)
+does not relabel or discard an existing recap. A manual daily recap continues while
+muesli is running, including when you switch days, tabs or apps. Return to that day
+to see progress, cancel the run or read its saved result. Quitting muesli or enabling
+Privacy mode cancels pending background generation. Temporary private recaps stay
+with the open view. See [database-schema.md](../database-schema.md#time-turner-daily-recaps)
 for the versioned record contract.
 Generation rechecks every supplied source before the provider call and before
 publication; cancellation prevents late results from publishing. Displayed

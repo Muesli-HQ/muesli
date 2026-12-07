@@ -14,6 +14,7 @@ struct TimeTurnerRecapView: View {
     var onMeeting: ((MeetingChatCitation) -> Void)? = nil
     let onCapture: (VisualMemoryItem) -> Void
     @State private var model = TimeTurnerRecapModel()
+    @State private var presentationID = UUID()
     @State private var expanded = true
     @State private var copied = false
     @State private var schedulePresented = false
@@ -26,8 +27,11 @@ struct TimeTurnerRecapView: View {
     private var memory: VisualMemoryController { controller.visualMemory }
     private var provider: MeetingSummaryBackendOption { .resolved(controller.config.timeTurnerGenerationConfig.meetingSummaryBackend) }
     private var selectedModel: String { MeetingTextGenerationClient.model(controller.config.timeTurnerGenerationConfig) }
-    private var selectionID: String {
-        template.id + "|" + query + "|" + (selection?.key ?? SavedTimeTurnerRecap.key(dayStart: Calendar.current.startOfDay(for: day), timeZone: Calendar.current.timeZone.identifier))
+    private var dayKey: TimeTurnerRecapModel.DayKey {
+        .init(day: day, selection: selection, databaseURL: controller.timeTurnerRecapDatabaseURL)
+    }
+    var selectionID: String {
+        template.id + "|" + query + "|" + (selection?.key ?? dayKey.day)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -99,7 +103,15 @@ struct TimeTurnerRecapView: View {
         .task(id: selectionID) {
             if invocation != nil { generate() }
             else if template == .dailyRecap {
-                await model.load(day: day, selection: selection, root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
+                if let running = TimeTurnerRecapModel.backgroundModel(for: dayKey) {
+                    // A regeneration may still show a previous version. Its evidence
+                    // can change while the page is closed.
+                    await running.revalidate(root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
+                    guard !Task.isCancelled else { return }
+                    model = running
+                } else {
+                    await model.load(day: day, selection: selection, root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
+                }
             } else { model.cancel(clear: true) }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -142,15 +154,18 @@ struct TimeTurnerRecapView: View {
             guard template == .dailyRecap, invocation == nil else { return }
             let key = selection?.key ?? SavedTimeTurnerRecap.key(dayStart: Calendar.current.startOfDay(for: day), timeZone: Calendar.current.timeZone.identifier)
             guard event.object as? String == key else { return }
-            let requested = selectionID
+            let requested = presentationID
             Task {
-                guard requested == selectionID, !model.isGenerating else { return }
+                guard requested == presentationID, !model.isGenerating else { return }
                 await model.load(day: day, selection: selection, root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
             }
         }
         .onChange(of: model.requestID) { _, _ in selectedSource = nil }
         .onChange(of: selectionID) { _, _ in copied = false }
-        .onDisappear { model.cancel(clear: true) }
+        .onDisappear {
+            presentationID = UUID()
+            model.leavePage()
+        }
     }
     private var heading: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -187,10 +202,10 @@ struct TimeTurnerRecapView: View {
             if model.hasGenerated {
                 Button {
                     let requestID = model.requestID
-                    let selectedDay = selectionID
+                    let presentation = presentationID
                     Task {
                         await model.revalidate(root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
-                        guard selectedDay == selectionID, requestID == model.requestID,
+                        guard presentation == presentationID, requestID == model.requestID,
                               model.hasGenerated, !model.isGenerating else { return }
                         let text = template.templatePrompt == nil ? TimeTurnerRecap.plainText(model.insights) : model.insights.map(\.text).joined(separator: "\n\n")
                         guard !text.isEmpty else { return }
@@ -253,7 +268,8 @@ struct TimeTurnerRecapView: View {
     private func generate(force: Bool = false) {
         model.generate(day: day, selection: selection, root: memory.store?.root,
             databaseURL: controller.timeTurnerRecapDatabaseURL, config: controller.config,
-            template: template, query: query, skillPrompt: invocation?.prompt, meetingScope: meetingScope, force: force)
+            template: template, query: query, skillPrompt: invocation?.prompt, meetingScope: meetingScope,
+            force: force, continueAfterNavigation: gatedRecap)
     }
 
     @ViewBuilder private func sourceButtons(_ insight: TimeTurnerRecapInsight) -> some View {
@@ -261,15 +277,17 @@ struct TimeTurnerRecapView: View {
             if let source = model.sources.first(where: { $0.id == id }) {
                 Button {
                     let requestID = model.requestID
+                    let presentation = presentationID
                     Task {
                         await model.revalidate(root: memory.store?.root, databaseURL: controller.timeTurnerRecapDatabaseURL)
-                        guard requestID == model.requestID, model.hasGenerated, model.sources.contains(where: { $0.id == source.id }) else { return }
+                        guard presentation == presentationID, requestID == model.requestID, model.hasGenerated,
+                              model.sources.contains(where: { $0.id == source.id }) else { return }
                         if let capture = source.capture, let root = memory.store?.root {
                             // Archives may move a capture without changing its evidence identity.
                             let current = try? await Task.detached(priority: .utility) {
                                 try VisualMemoryStore(root: root, readOnly: true).moment(id: capture.id)
                             }.value
-                            guard requestID == model.requestID, let current else { return }
+                            guard presentation == presentationID, requestID == model.requestID, let current else { return }
                             onCapture(current)
                         }
                         else if source.history != nil { selectedSource = source }

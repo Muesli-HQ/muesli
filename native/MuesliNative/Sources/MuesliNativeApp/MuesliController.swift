@@ -1554,6 +1554,7 @@ public final class MuesliController: NSObject {
         // finalization and database/file cleanup, not just the work after it.
         recapClock?.cancel()
         scheduledRecapModel?.cancel()
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         shutdownStep = "screen recording discard"
         if let discardScreenRecording {
             await discardScreenRecording()

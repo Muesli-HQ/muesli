@@ -181,6 +181,13 @@ final class VisualMemoryController {
         (try? meetingStore?.hasMedia(meetingID: meetingID)) ?? true
     }
 
+    var initializedHistoryRoot: URL? {
+        get async {
+            await initializationTask?.value
+            return store?.root
+        }
+    }
+
     func refreshCatalog() async {
         await initializationTask?.value
         reload()

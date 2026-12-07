@@ -343,6 +343,47 @@ struct TimeTurnerRecapTests {
         return (root, db, store, item)
     }
 
+    @MainActor @Test(arguments: [true, false])
+    func manualRecapSurvivesLeavingItsDayAndCanBeCancelledOnReturn(cancelOnReturn: Bool) async throws {
+        let (root, db, _, item) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let generator = RecapTestGenerator()
+        let key = TimeTurnerRecapModel.DayKey(day: day, databaseURL: db)
+        do {
+            let original = TimeTurnerRecapModel()
+            original.generate(day: day, captures: [item], root: root, databaseURL: db, config: AppConfig(),
+                              generator: generator, continueAfterNavigation: true)
+            original.leavePage()
+        }
+        for _ in 0..<200 {
+            if await generator.received { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await generator.received)
+        #expect(TimeTurnerRecapModel.backgroundModel(for: .init(day: day.addingTimeInterval(86400), databaseURL: db)) == nil)
+        let resumed = try #require(TimeTurnerRecapModel.backgroundModel(for: key))
+        #expect(resumed.isGenerating)
+        let duplicate = TimeTurnerRecapModel()
+        duplicate.generate(day: day, root: root, databaseURL: db, config: AppConfig(), generator: generator)
+        #expect(!duplicate.isGenerating)
+        #expect(TimeTurnerRecapModel.backgroundModel(for: key) === resumed)
+        if cancelOnReturn {
+            resumed.cancel()
+        } else {
+            resumed.leavePage()
+        }
+        await generator.finish(response: #"{"insights":[{"section":"followUps","text":"Review the checklist.","sources":["C1"]}]}"#)
+        for _ in 0..<200 {
+            if !TimeTurnerRecapModel.isGenerating(day: day, databaseURL: db) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!TimeTurnerRecapModel.isGenerating(day: day, databaseURL: db))
+        #expect(TimeTurnerRecapModel.backgroundModel(for: key) == nil)
+        let store = try TimeTurnerRecapStore(databaseURL: db)
+        #expect((try store.load(key: key.day) != nil) == !cancelOnReturn)
+        #expect(try store.todos(root: root, databaseURL: db).count == (cancelOnReturn ? 0 : 1))
+    }
+
     @MainActor @Test func generationUsesSelectedProviderAndRejectsDeletedEvidence() async throws {
         let (root, db, store, item) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -374,8 +415,11 @@ struct TimeTurnerRecapTests {
         let model = TimeTurnerRecapModel()
         let privacy = privateMode ? ContentPrivacy(enabled: true).capture() : ContentPrivacy.shared.capture()
         ContentPrivacy.$session.withValue(privacy) {
-            model.generate(day: day, captures: [item], root: root, databaseURL: db, config: AppConfig(), generator: generator)
+            model.generate(day: day, captures: [item], root: root, databaseURL: db, config: AppConfig(),
+                           generator: generator, continueAfterNavigation: true)
         }
+        let active = TimeTurnerRecapModel.backgroundModel(for: .init(day: day, databaseURL: db))
+        #expect((active === model) == !privateMode)
         for _ in 0..<200 {
             if await generator.received { break }
             try await Task.sleep(for: .milliseconds(10))
@@ -533,8 +577,8 @@ private actor RecapTestGenerator: MeetingTextGenerating {
         received = true
         return await withCheckedContinuation { waiter = $0 }
     }
-    func finish() {
-        waiter?.resume(returning: #"{"insights":[{"section":"work","text":"Reviewed the checklist.","sources":["C1"]}]}"#)
+    func finish(response: String = #"{"insights":[{"section":"work","text":"Reviewed the checklist.","sources":["C1"]}]}"#) {
+        waiter?.resume(returning: response)
         waiter = nil
     }
 }
