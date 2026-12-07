@@ -16,7 +16,7 @@ struct MeetingNotificationControllerTests {
         defer { controller.close() }
         var started = false
         var dismissed = false
-        let subtitle = UUID().uuidString
+        let subtitle = dismissPrompt ? "Design review" : "Google Meet"
         #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true,
                                 onStartRecording: { started = true }, onDismiss: { dismissed = true }))
         let content = try #require(panel?.contentView)
@@ -24,11 +24,13 @@ struct MeetingNotificationControllerTests {
         let frame = try #require(panel?.frame)
         let wings = geometry.frame()
         #expect(frame.maxY == wings.maxY && frame.width == wings.width && frame.height > wings.height)
-        let detail = try #require(content.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == subtitle })
-        #expect(frame.minY + detail.frame.maxY <= wings.minY)
+        let labels = content.subviews.compactMap { $0 as? NSTextField }
+        #expect(labels.map(\.stringValue) == ["Meeting", "detected"])
+        #expect(labels.allSatisfy { frame.minY + $0.frame.minY >= wings.minY })
+        #expect(content.toolTip?.contains(subtitle) == true)
         let progress = try #require(content.layer?.sublayers?.first { $0.animation(forKey: "countdown") != nil })
         #expect(progress.animation(forKey: "countdown")?.duration == 30)
-        let inside = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: detail.frame.origin,
+        let inside = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: content.bounds.midX, y: 8),
             modifierFlags: [], timestamp: 0, windowNumber: panel?.windowNumber ?? 0, context: nil,
             eventNumber: 1, clickCount: 0, pressure: 0))
         content.mouseMoved(with: inside)
@@ -40,9 +42,10 @@ struct MeetingNotificationControllerTests {
         let label = try #require(content.subviews.compactMap { $0 as? NSTextField }.first)
         #expect(label.frame.maxX <= geometry.leftWingWidth)
         #expect(label.toolTip?.contains(subtitle) == true)
+        #expect(start.title == "Start Transcribing")
         #expect(start.frame.maxX <= dismiss.frame.minX)
         for button in [start, dismiss] {
-            #expect(button.frame.minX >= geometry.leftWingWidth + geometry.cutout.width)
+            #expect(frame.minY + button.frame.maxY <= wings.minY)
             #expect(content.bounds.contains(button.frame))
             let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
             #expect(content.hitTest(point) === button)

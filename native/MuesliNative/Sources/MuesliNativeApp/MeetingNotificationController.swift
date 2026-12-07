@@ -32,7 +32,7 @@ final class MeetingNotificationController {
     private(set) var shownAt: Date?
 
     private static let dismissDuration: TimeInterval = 15
-    private static let notchDetailHeight: CGFloat = 28
+    private static let notchActionHeight: CGFloat = 28
 
     /// Fixed geometry for the split button, so swapping which action is armed never
     /// reflows the card. `splitButtonLabelFits` guards the assumption in tests.
@@ -116,8 +116,8 @@ final class MeetingNotificationController {
         if atNotch, let screen = preferredScreen ?? NSScreen.main ?? screenForMouse() ?? NSScreen.screens.first,
            let geometry = NotchIndicatorController.geometry(for: screen) {
             let wings = geometry.frame()
-            frame = CGRect(x: wings.minX, y: wings.minY - Self.notchDetailHeight, width: wings.width,
-                           height: wings.height + Self.notchDetailHeight)
+            frame = CGRect(x: wings.minX, y: wings.minY - Self.notchActionHeight, width: wings.width,
+                           height: wings.height + Self.notchActionHeight)
             contentView = notchPrompt(size: frame.size, geometry: geometry, title: title, subtitle: subtitle,
                                       icon: platformIcon, actionLabel: actionLabel)
         } else {
@@ -331,7 +331,7 @@ final class MeetingNotificationController {
     private func notchPrompt(size: CGSize, geometry: NotchIndicatorGeometry, title: String, subtitle: String,
                              icon: NSImage?, actionLabel: String) -> HoverAwareView {
         let bounds = CGRect(origin: .zero, size: size)
-        let wingMidY = Self.notchDetailHeight + geometry.cutout.height / 2
+        let wingMidY = Self.notchActionHeight + geometry.cutout.height / 2
         let view = HoverAwareView(frame: bounds)
         view.wantsLayer = true
         view.layer?.backgroundColor = NSColor.black.cgColor
@@ -339,7 +339,7 @@ final class MeetingNotificationController {
         view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         view.layer?.masksToBounds = true
         view.hoverFrames = [bounds]
-        view.toolTip = "\(title) · \(subtitle)"
+        view.toolTip = subtitle.isEmpty ? title : "\(title) · \(subtitle)"
 
         let mark = NSImageView(frame: CGRect(x: 6, y: wingMidY - 8, width: 16, height: 16))
         mark.image = icon ?? NSImage(systemSymbolName: "video.fill", accessibilityDescription: nil)
@@ -347,24 +347,37 @@ final class MeetingNotificationController {
         mark.imageScaling = .scaleProportionallyUpOrDown
         view.addSubview(mark)
 
-        let label = NSTextField(labelWithString: "Detected")
+        let label = NSTextField(labelWithString: "Meeting")
         label.font = AppFonts.medium(11)
         label.textColor = .white
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.frame = CGRect(x: 25, y: wingMidY - 8, width: geometry.leftWingWidth - 28, height: 16)
         label.toolTip = view.toolTip
-        label.setAccessibilityLabel("\(title), \(subtitle)")
+        label.setAccessibilityLabel(view.toolTip)
         view.addSubview(label)
 
         let rightX = geometry.leftWingWidth + geometry.cutout.width
+        let detected = NSTextField(labelWithString: "detected")
+        detected.font = label.font
+        detected.textColor = .white
+        detected.alignment = .center
+        detected.frame = CGRect(x: rightX, y: label.frame.minY, width: geometry.rightWingWidth, height: 16)
+        detected.toolTip = view.toolTip
+        detected.setAccessibilityElement(false)
+        view.addSubview(detected)
+
+        let buttonWidth: CGFloat = Self.splitButtonWidth
+        let gap: CGFloat = 6
+        let buttonX = (bounds.width - buttonWidth - gap - NotificationDismissButton.size) / 2
+        let actionY: CGFloat = 4
         let dismiss = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
-        dismiss.frame.origin = CGPoint(x: bounds.maxX - dismiss.frame.width - 4, y: wingMidY - dismiss.frame.height / 2)
+        dismiss.frame.origin = CGPoint(x: buttonX + buttonWidth + gap, y: actionY)
         dismiss.layer?.borderWidth = 0
         view.addSubview(dismiss)
 
-        let start = NSButton(title: "Start", target: self, action: #selector(handleStartRecording))
-        start.frame = CGRect(x: rightX + 3, y: wingMidY - 11, width: dismiss.frame.minX - rightX - 5, height: 22)
+        let start = NSButton(title: actionLabel, target: self, action: #selector(handleStartRecording))
+        start.frame = CGRect(x: buttonX, y: actionY, width: buttonWidth, height: NotificationDismissButton.size)
         start.isBordered = false
         start.wantsLayer = true
         start.layer?.cornerRadius = 11
@@ -374,15 +387,6 @@ final class MeetingNotificationController {
         start.toolTip = actionLabel
         start.setAccessibilityLabel(actionLabel)
         view.addSubview(start)
-        let detail = NSTextField(labelWithString: subtitle)
-        detail.font = AppFonts.medium(13)
-        detail.textColor = .white
-        detail.alignment = .center
-        detail.lineBreakMode = .byTruncatingTail
-        detail.maximumNumberOfLines = 1
-        detail.frame = CGRect(x: 12, y: 6, width: bounds.width - 24, height: 18)
-        detail.toolTip = subtitle
-        view.addSubview(detail)
         addCountdownBar(to: view)
         return view
     }
