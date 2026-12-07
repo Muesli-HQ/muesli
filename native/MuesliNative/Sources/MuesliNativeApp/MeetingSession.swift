@@ -492,12 +492,14 @@ final class MeetingSession {
                         whisperLanguage = self.config.resolvedWhisperLanguage,
                         parakeetLanguage = self.config.resolvedParakeetLanguage,
                         bodhanLanguage = self.config.resolvedBodhanLanguage,
-                        bodhanOutputMode = self.config.resolvedBodhanOutputMode] onUpdate, onFailure in
+                        bodhanOutputMode = self.config.resolvedBodhanOutputMode,
+                        cohereLanguage = self.config.resolvedCohereLanguage] onUpdate, onFailure in
                         try transcriptionCoordinator.makeBufferedTranscriptionSession(
                             backend: selectedBackend,
                             whisperLanguage: whisperLanguage,
                             parakeetLanguage: parakeetLanguage,
                             bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                            cohereLanguage: cohereLanguage,
                             onUpdate: onUpdate,
                             onFailure: onFailure,
                             onDiagnostic: { event in

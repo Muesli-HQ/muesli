@@ -306,6 +306,7 @@ struct BackendOptionTests {
             BackendOption.nemotron35Multilingual,
             BackendOption.qwen3Asr,
             BackendOption.cohereTranscribe,
+            BackendOption.cohereTranscribeNano,
             BackendOption.bodhanFlex,
             BackendOption.gemma4E2BLiteRT,
             BackendOption.gemma4E4BLiteRT,
@@ -313,13 +314,24 @@ struct BackendOptionTests {
     )
     func macOS15GatedBackendsMatchAvailability(_ option: BackendOption) {
         #expect(
-            option.incompatibilityReason(currentOSVersion: Self.macOS15) == nil,
+            option.incompatibilityReason(currentOSVersion: Self.macOS15, isAppleSilicon: true) == nil,
             "\(option.label) should be compatible on macOS 15+"
         )
-        let reason = option.incompatibilityReason(currentOSVersion: Self.macOS14)
+        let reason = option.incompatibilityReason(currentOSVersion: Self.macOS14, isAppleSilicon: true)
         #expect(reason != nil, "\(option.label) should report an incompatibility reason below macOS 15")
         #expect(reason?.contains("macOS 15") == true)
         #expect(reason?.contains(option.label) == true)
+    }
+
+    @Test("Cohere Transcribe 2 models require Apple Silicon")
+    func cohereTranscribeRequiresAppleSilicon() {
+        for option in BackendOption.cohereFamily {
+            #expect(option.isCompatible(currentOSVersion: Self.macOS15, isAppleSilicon: true))
+            #expect(!option.isCompatible(currentOSVersion: Self.macOS15, isAppleSilicon: false))
+            let reason = option.incompatibilityReason(currentOSVersion: Self.macOS15, isAppleSilicon: false)
+            #expect(reason?.contains("Apple Silicon") == true)
+            #expect(reason?.contains(option.label) == true)
+        }
     }
 
     @Test("apple-speech reports an incompatibility reason exactly when below macOS 26")
@@ -600,7 +612,14 @@ struct BackendOptionTests {
     @Test("Cohere uses cohere backend")
     func cohereBackend() {
         #expect(BackendOption.cohereTranscribe.backend == "cohere")
-        #expect(BackendOption.cohereTranscribe.model.contains("cohere"))
+        #expect(BackendOption.cohereTranscribe.model == CohereTranscribeModel.standard.rawValue)
+        #expect(BackendOption.cohereTranscribeNano.backend == "cohere")
+        #expect(BackendOption.cohereTranscribeNano.model == CohereTranscribeModel.nano.rawValue)
+        #expect(BackendOption.resolve(backend: "cohere", model: CohereTranscribeModel.legacyV1ModelID) == .cohereTranscribe)
+        #expect(BackendOption.resolve(backend: "cohere", model: "phequals/cohere-transcribe-coreml-mixed-precision") == .cohereTranscribe)
+        #expect(NativeFileTranscriptionModel.cohere.modelID == BackendOption.cohereTranscribe.model)
+        #expect(NativeFileTranscriptionModel.cohereNano.modelID == BackendOption.cohereTranscribeNano.model)
+        #expect(CohereTranscribeUtils.decodeByteFallback("<0xE7><0xA3><0x81>気") == "磁気")
     }
 
     @Test("Bodhan checkpoints have distinct production catalog entries and output modes")
@@ -719,7 +738,8 @@ struct BackendOptionTests {
         #expect(BackendOption.nemotron35Multilingual.supportsMeetingTranscription)
         #expect(BackendOption.parakeetMultilingual.supportsMeetingTranscription)
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
-        #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
+        #expect(BackendOption.cohereTranscribe.supportsMeetingTranscription)
+        #expect(BackendOption.cohereTranscribeNano.supportsMeetingTranscription)
         #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
         for option in FluidCatalogModel.allCases.map(\.option) {
             #expect(BackendOption.all.filter { $0 == option }.count == 1)
@@ -2041,7 +2061,7 @@ struct AppConfigTests {
 
         #expect(config.openAIAPIKey.isEmpty)
         #expect(config.showFloatingIndicator == true)
-        #expect(config.resolvedCohereLanguage == .english)
+        #expect(config.resolvedCohereLanguage == .auto)
         #expect(config.resolvedBodhanLanguage == .defaultLanguage)
         #expect(config.resolvedWhisperLanguage == .auto)
         #expect(config.resolvedAppleSpeechLanguage == AppleSpeechLanguageOption.systemIdentifier)
@@ -2659,8 +2679,8 @@ struct AppConfigTests {
         #expect(config.showMeetingDetectionNotification == false)
     }
 
-    @Test("unsupported cohere language falls back to english")
-    func unsupportedCohereLanguageFallsBackToEnglish() throws {
+    @Test("unsupported cohere language falls back to auto")
+    func unsupportedCohereLanguageFallsBackToAuto() throws {
         let json = """
         {
           "cohere_language": "xx"
@@ -2668,8 +2688,8 @@ struct AppConfigTests {
         """
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
 
-        #expect(config.cohereLanguage == CohereTranscribeLanguage.english.rawValue)
-        #expect(config.resolvedCohereLanguage == .english)
+        #expect(config.cohereLanguage == CohereTranscribeLanguage.auto.rawValue)
+        #expect(config.resolvedCohereLanguage == .auto)
     }
 
     @Test("cohere language codes are normalized case-insensitively")
