@@ -23,7 +23,7 @@ struct MeetingNotificationControllerTests {
         let geometry = try #require(NotchIndicatorController.geometry(for: screen))
         let frame = try #require(panel?.frame)
         #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
-        #expect(frame.maxY == (geometry.cutout.width > 0 ? geometry.cutout.minY : screen.frame.maxY))
+        #expect(frame.maxY == (geometry.cutout.width > 0 ? geometry.cutout.minY : screen.visibleFrame.maxY))
         let labels = content.subviews.compactMap { $0 as? NSTextField }
         #expect(labels.map(\.stringValue) == ["Meeting detected"])
         #expect(content.toolTip?.contains(subtitle) == true)
