@@ -2,8 +2,11 @@ import CryptoKit
 import Foundation
 import Security
 
-public protocol CredentialVault: Sendable {
+public protocol CredentialReader: Sendable {
     func read(_ account: String) throws -> Data?
+}
+
+public protocol CredentialVault: CredentialReader {
     func write(_ data: Data, account: String) throws
     func remove(_ account: String) throws
 }

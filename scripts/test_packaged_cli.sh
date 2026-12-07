@@ -83,6 +83,14 @@ if grep -q 'synthetic-private-test-value' "$INSTALL_ROOT/settings-error"; then
   exit 1
 fi
 
+for group in settings configure; do
+  if "$CLI_BIN" "$group" set openai_api_key --stdin --confirm-deletion </dev/null > "$INSTALL_ROOT/settings-error" 2>&1; then
+    echo "CLI accepted a credential change" >&2
+    exit 1
+  fi
+  grep -q 'settings open openai_api_key' "$INSTALL_ROOT/settings-error"
+done
+
 if ! grep -q '"command" : "muesli-cli spec"' "$SPEC_OUTPUT"; then
   echo "Packaged CLI did not return the expected spec payload." >&2
   cat "$SPEC_OUTPUT" >&2

@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 
 /// Settings that involve a native consent, account, or editor interaction. The
 /// same IDs are accepted by "settings open" and advertised by list and get.
@@ -39,9 +40,31 @@ extension MuesliController {
             .init("mcp_connections", in: .experimental, label: "MCP connections") { "Run muesli-cli mcp list" },
             .init("meeting_hook_path", in: .meetings, label: "Meeting hook executable", location: "Advanced → Hook details → Hook script") { self.config.meetingHookPath },
             .init("claude_code_executable", in: .meetings, label: "Claude Code executable", location: "Meeting Summaries → Claude Code → Advanced → Custom executable path") { self.config.claudeCodeExecutablePath },
-            .init("custom_llm_key_command", in: .meetings, label: "Custom LLM credential command", location: "Meeting Summaries → Custom LLM → API key command") {
+        ] + NativeProviderSetting.allCases.map(providerSetting)
+    }
+
+    private func providerSetting(_ setting: NativeProviderSetting) -> CLIInteractiveSetting {
+        func status(_ label: String, _ configured: @escaping () -> Bool) -> CLIInteractiveSetting {
+            .init(setting.rawValue, in: .meetings, label: label) { configured() ? "configured" : "unset" }
+        }
+        switch setting {
+        case .openAIKey: return status("OpenAI API key") { !self.config.openAIAPIKey.isEmpty }
+        case .anthropicKey: return status("Anthropic API key") { !self.config.anthropicAPIKey.isEmpty }
+        case .openRouterKey: return status("OpenRouter API key") { self.appState.hasStoredOpenRouterCredential }
+        case .customKey: return status("Custom LLM API key") { !self.config.customLLMAPIKey.isEmpty }
+        case .customHeaders: return status("Custom LLM request headers") { !self.config.customLLMHeaders.isEmpty }
+        case .customEndpoint: return status("Custom LLM endpoint") { !self.config.customLLMURL.isEmpty }
+        case .customKeyCommand:
+            return .init(setting.rawValue, in: .meetings, label: "Custom LLM credential command",
+                         location: "Meeting Summaries → Custom LLM → API key command") {
                 self.config.customLLMAPIKeyCommand.isEmpty ? "unset" : "configured"
             }
-        ]
+        case .anthropicWorkspace:
+            return .init(setting.rawValue, in: .meetings, label: "Anthropic workspace ID") { self.config.anthropicWorkspaceID }
+        case .customFormat:
+            // The native catalog owns the format choices. With an empty endpoint,
+            // switching formats also switches the host that receives credentials.
+            return .init(setting.rawValue, in: .meetings)
+        }
     }
 }

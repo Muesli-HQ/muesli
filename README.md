@@ -142,7 +142,7 @@ muesli-cli settings get dictation_format_preset_com.apple.TextEdit
 muesli-cli settings open meeting_hook_path
 ```
 
-`configure` is an alias for `settings`. Use `set <id> --stdin` with a pipe or redirected file for API keys and custom HTTP headers. Reads report whether a credential is configured. Shortening a history retention limit requires `--confirm-deletion`.
+`configure` is an alias for `settings`. Use `settings get openai_api_key` to check whether a key is configured and `settings open openai_api_key` to edit it in the app. Provider keys, custom authentication headers, credential commands, the custom provider endpoint and API format, and the Anthropic workspace require native Settings. Shortening a history retention limit requires `--confirm-deletion`.
 
 Use `settings open <id>` for meeting hooks, the Claude Code executable, credential commands, cleanup prompts, and interactive setup such as iCloud pairing and macOS permissions. Use `muesli-cli mcp` to manage MCP connections.
 

@@ -20,11 +20,14 @@ struct SettingsCommand: ParsableCommand {
 
     struct Set: ParsableCommand {
         @Argument(help: "Setting ID from settings list.") var id: String
-        @Argument(help: "Option ID or text. Use --stdin for credentials.") var value: String?
+        @Argument(help: "Option ID or text. Change provider credentials in native Settings.") var value: String?
         @Flag(help: "Read a UTF-8 value from standard input. Removes one trailing newline.") var stdin = false
         @Flag(help: "Allow this change to delete history under the new retention limit.") var confirmDeletion = false
 
         func run() throws {
+            if let protected = NativeProviderSetting(rawValue: id) {
+                throw ValidationError(protected.editInstruction)
+            }
             guard (value == nil) == stdin else { throw ValidationError("Supply one value or --stdin.") }
             let input: String
             if let value { input = value }

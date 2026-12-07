@@ -8,19 +8,18 @@ extension MuesliController {
         typealias Failure = MuesliSettings.Failure
         var fields: [CLISettingsField] = []
 
-        func field(_ id: String, _ label: String, input: String = "text", secret: Bool = false,
+        func field(_ id: String, _ label: String, input: String = "text",
                    read: @escaping (AppConfig) -> String,
                    display: @escaping (String) -> String = { $0 },
                    normalize: @escaping (String) throws -> String = { $0 },
                    apply: @escaping (String) throws -> Void) {
             let info = CLISettingInfo(id: id, label: label, input: input)
-            fields.append(.init(info: info, secret: secret, current: {
-                let value = read(self.config)
-                return secret ? (value.isEmpty ? "unset" : "configured") : display(value)
+            fields.append(.init(info: info, current: {
+                display(read(self.config))
             }, write: { raw in
                 let value = try normalize(raw)
                 try apply(value)
-                let saved = try self.savedCLIConfig(includingCredentials: secret)
+                let saved = try self.savedCLIConfig()
                 guard read(self.config) == value, read(saved) == value else {
                     throw Failure.rejected("Could not verify the saved value for " + label + ".")
                 }
@@ -28,11 +27,11 @@ extension MuesliController {
         }
 
         func text(_ id: String, _ label: String, _ key: WritableKeyPath<AppConfig, String>,
-                  input: String = "text", secret: Bool = false,
+                  input: String = "text",
                   display: @escaping (String) -> String = { $0 },
                   normalize: @escaping (String) throws -> String = { $0 },
                   apply: ((String) -> Void)? = nil) {
-            field(id, label, input: input, secret: secret, read: { $0[keyPath: key] }, display: display, normalize: normalize) { value in
+            field(id, label, input: input, read: { $0[keyPath: key] }, display: display, normalize: normalize) { value in
                 if let apply { apply(value) } else { self.updateConfig { $0[keyPath: key] = value } }
             }
         }
@@ -51,36 +50,6 @@ extension MuesliController {
         integer("computer_use_timeout", "Computer use execution timeout in seconds", \.computerUseTimeoutSeconds, 1...600)
         integer("meeting_hook_timeout", "Meeting hook timeout in seconds", \.meetingHookTimeoutSeconds, 1...600)
         integer("summary_retries", "Meeting summary retries", \.meetingSummaryRetryCount, 0...MeetingSummaryRetryPolicy.maximumRetryCount)
-
-        text("openai_api_key", "OpenAI API key", \.openAIAPIKey, input: "secret", secret: true,
-             normalize: { $0.trimmingCharacters(in: .whitespacesAndNewlines) }, apply: setOpenAIDictationAPIKey)
-        text("anthropic_api_key", "Anthropic API key", \.anthropicAPIKey, input: "secret", secret: true)
-        text("custom_llm_api_key", "Custom LLM API key", \.customLLMAPIKey, input: "secret", secret: true)
-        text("anthropic_workspace_id", "Anthropic workspace ID", \.anthropicWorkspaceID)
-        fields.append(.init(info: .init(id: "openrouter_api_key", label: "OpenRouter API key", input: "secret"), secret: true,
-            current: { self.appState.hasStoredOpenRouterCredential ? "configured" : "unset" }, write: { value in
-                let error = value.isEmpty ? self.signOutOpenRouter()
-                    : self.storeManualOpenRouterAPIKey(value, selectMeetingSummaryBackend: false)
-                guard error == nil else { throw Failure.rejected("OpenRouter credential could not be saved.") }
-            }))
-        func headers(_ input: String) throws -> [CustomLLMRequestHeader] {
-            do {
-                let values = try JSONDecoder().decode([CustomLLMRequestHeader].self, from: Data(input.utf8))
-                _ = try CustomLLMRequestHeaders.validated(values)
-                return values
-            } catch { throw Failure.rejected("Supply a valid JSON array of HTTP header name/value pairs.") }
-        }
-        func encodedHeaders(_ headers: [CustomLLMRequestHeader]) -> String {
-            guard !headers.isEmpty else { return "" }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            return (try? String(decoding: encoder.encode(headers), as: UTF8.self)) ?? ""
-        }
-        field("custom_llm_headers", "Custom LLM request headers", input: "secret JSON array", secret: true,
-              read: { encodedHeaders($0.customLLMHeaders) }, normalize: { try encodedHeaders(headers($0)) }) { value in
-            let values = value.isEmpty ? [] : try headers(value)
-            self.updateConfig { $0.customLLMHeaders = values }
-        }
 
         func endpoint(_ raw: String) throws -> String {
             guard !raw.isEmpty else { return "" }
@@ -101,7 +70,6 @@ extension MuesliController {
         }
         text("ollama_url", "Ollama URL", \.ollamaURL, display: displayEndpoint, normalize: endpoint)
         text("lm_studio_url", "LM Studio URL", \.lmStudioURL, display: displayEndpoint, normalize: endpoint)
-        text("custom_llm_url", "Custom LLM endpoint", \.customLLMURL, display: displayEndpoint, normalize: endpoint)
         text("quil_model_id", "Quill custom writing model", \.quilModel, normalize: { model in
             guard !TranscriptCleanupBackendOption.resolved(self.config.quilBackend).isOnDevice else {
                 throw Failure.rejected("Select a hosted writing backend first, or choose a downloaded model with quill_local_model.")

@@ -324,8 +324,8 @@ struct MuesliCLITests {
         #expect(context.databaseURL.path == "/tmp/muesli-support/muesli.db")
     }
 
-    @Test("only the bundled CLI migrates OpenRouter credentials", arguments: [false, true])
-    func summaryConfigReadsAppOpenRouterSettings(bundled: Bool) throws {
+    @Test("CLI reads a legacy OpenRouter credential without modifying storage")
+    func summaryConfigReadsAppOpenRouterSettings() throws {
         let supportDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-openrouter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
@@ -339,16 +339,15 @@ struct MuesliCLITests {
             .write(to: supportDirectory.appendingPathComponent("openrouter-auth.json"))
 
         let vault = TestCredentialVault()
-        let config = CLISummaryConfig.load(from: supportDirectory, vault: vault,
-                                           appBundleURL: bundled ? URL(fileURLWithPath: "/synthetic/muesli.app") : nil)
+        let config = CLISummaryConfig.load(from: supportDirectory, vault: vault)
         #expect(config.meetingSummaryBackend == "openrouter")
         #expect(config.openRouterModel == "openai/gpt-oss-120b:free")
         #expect(config.openRouterAPIKey == "sk-or-cli-test")
-        #expect((try vault.read("openrouter-auth") != nil) == bundled)
-        #expect(FileManager.default.fileExists(atPath: supportDirectory.appendingPathComponent("openrouter-auth.json").path) == !bundled)
+        #expect(try vault.read("openrouter-auth") == nil)
+        #expect(FileManager.default.fileExists(atPath: supportDirectory.appendingPathComponent("openrouter-auth.json").path))
     }
 
-    @Test("standalone CLI validates vault precedence without modifying either source", arguments: [false, true])
+    @Test("CLI validates vault precedence without modifying either source", arguments: [false, true])
     func standaloneCLIOpenRouterReadsWithoutMigration(malformedVault: Bool) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cli-readonly-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -358,7 +357,7 @@ struct MuesliCLITests {
         try vault.write(record, account: "openrouter-auth")
         let legacy = Data(#"{"api_key":"synthetic-legacy"}"#.utf8)
         let path = root.appendingPathComponent("openrouter-auth.json"); try legacy.write(to: path)
-        let loaded = CLISummaryConfig.load(from: root, vault: vault, appBundleURL: nil)
+        let loaded = CLISummaryConfig.load(from: root, vault: vault)
         #expect(loaded.openRouterAPIKey == (malformedVault ? "synthetic-legacy" : "synthetic-newer"))
         #expect(try Data(contentsOf: path) == legacy)
         #expect(try vault.read("openrouter-auth") == record)

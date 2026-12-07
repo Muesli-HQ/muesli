@@ -1708,23 +1708,69 @@ struct ComputerUseSettingsTests {
         }
     }
 
-    @Test("CLI verifies credentials in the vault and keeps secrets out of replies and config")
+    @Test("CLI provider settings allow status reads and require native edits")
     func cliSettingsProtectedInputs() async throws {
         try await withShortcutSettings { controller, store in
-            let id = "anthropic_api_key"
-            let key = "synthetic-settings-test-key"
-            await #expect(throws: (any Error).self) {
-                try await controller.handleSettingsRequest(.init(.set, id: id, value: key))
+            let marker = "synthetic-private-settings-value"
+            let statusIDs = ["openai_api_key", "anthropic_api_key", "custom_llm_api_key", "openrouter_api_key",
+                             "custom_llm_headers", "custom_llm_key_command", "custom_llm_url"]
+            func checkStatus(_ expected: String) async throws {
+                for id in statusIDs {
+                    let reply = try await controller.handleSettingsRequest(.init(.get, id: id))
+                    let field = try JSONDecoder().decode([String: String].self, from: reply)
+                    #expect(field["current"] == expected)
+                    #expect(field["input"] == "interactive")
+                    #expect(field["manual"]?.contains("settings open " + id) == true)
+                    #expect(!String(decoding: reply, as: UTF8.self).contains(marker))
+                }
             }
-            for request in [SettingsServiceRequest(.set, id: id, value: key, fromStdin: true), .init(.get, id: id)] {
-                let reply = try await controller.handleSettingsRequest(request)
-                #expect(!String(decoding: reply, as: UTF8.self).contains(key))
-                #expect(try JSONDecoder().decode([String: String].self, from: reply)["current"] == "configured")
+            try await checkStatus("unset")
+            for id in statusIDs {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: marker, fromStdin: true))
+                }
             }
-            #expect(try store.readSavedSettings(includingCredentials: true).anthropicAPIKey == key)
-            #expect(try store.readSavedSettings().anthropicAPIKey.isEmpty)
-            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "", fromStdin: true))
-            #expect(try store.readSavedSettings(includingCredentials: true).anthropicAPIKey.isEmpty)
+            try await checkStatus("unset")
+
+            controller.updateConfig {
+                $0.openAIAPIKey = marker
+                $0.anthropicAPIKey = marker
+                $0.customLLMAPIKey = marker
+                $0.customLLMHeaders = [.init(name: "X-Test", value: marker)]
+                $0.customLLMURL = "https://example.invalid/" + marker
+                $0.customLLMAPIKeyCommand = marker
+                $0.anthropicWorkspaceID = "workspace-original"
+            }
+            #expect(controller.storeManualOpenRouterAPIKey(marker, selectMeetingSummaryBackend: false) == nil)
+            try await checkStatus("configured")
+            let provider = try #require(try store.credentialVault.read(ConfigCredentials.account))
+            let router = try #require(try store.credentialVault.read("openrouter-auth"))
+            let saved = try store.readSavedSettings()
+            let list = try await controller.handleSettingsRequest(.init(.list))
+            let entries = try JSONDecoder().decode([[String: String]].self, from: list)
+            #expect(!String(decoding: list, as: UTF8.self).contains(marker))
+            for setting in NativeProviderSetting.allCases {
+                let id = setting.rawValue
+                #expect(entries.first { $0["id"] == id }?["manual"]?.contains("settings open " + id) == true)
+                for value in ["replacement", ""] {
+                    for stdin in [false, true] {
+                        do {
+                            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: value,
+                                                                                 fromStdin: stdin, confirmDeletion: true))
+                            Issue.record("CLI changed native-only setting \(id)")
+                        } catch {
+                            #expect(error.localizedDescription == setting.editInstruction)
+                        }
+                    }
+                }
+            }
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "summary_retries", value: "2"))
+            #expect(try store.credentialVault.read(ConfigCredentials.account) == provider)
+            #expect(try store.credentialVault.read("openrouter-auth") == router)
+            #expect(controller.config.customLLMURL == saved.customLLMURL)
+            #expect(controller.config.customLLMFormat == saved.customLLMFormat)
+            #expect(controller.config.anthropicWorkspaceID == saved.anthropicWorkspaceID)
+            try await checkStatus("configured")
         }
     }
 

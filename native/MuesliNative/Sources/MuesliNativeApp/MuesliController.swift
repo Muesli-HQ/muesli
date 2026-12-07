@@ -3776,11 +3776,11 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func savedCLIConfig(includingCredentials: Bool = false) throws -> AppConfig {
+    func savedCLIConfig() throws -> AppConfig {
         guard configStore.credentialStorageError == nil else {
             throw MuesliSettings.Failure.rejected("Settings could not be saved. Check credential access in the app.")
         }
-        return try configStore.readSavedSettings(includingCredentials: includingCredentials)
+        return try configStore.readSavedSettings()
     }
 
     private func confirmSettingsDeletion(_ warning: String) async -> Bool {

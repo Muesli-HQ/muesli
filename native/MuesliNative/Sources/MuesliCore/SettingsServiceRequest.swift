@@ -23,3 +23,21 @@ public struct SettingsServiceRequest: Codable, Sendable {
         self.confirmDeletion = confirmDeletion
     }
 }
+
+// The bundled client checks before consuming stdin. The app independently applies
+// this policy to requests from any version of the client.
+public enum NativeProviderSetting: String, CaseIterable, Sendable {
+    case openAIKey = "openai_api_key"
+    case anthropicKey = "anthropic_api_key"
+    case openRouterKey = "openrouter_api_key"
+    case customKey = "custom_llm_api_key"
+    case customKeyCommand = "custom_llm_key_command"
+    case customHeaders = "custom_llm_headers"
+    case customEndpoint = "custom_llm_url"
+    case customFormat = "custom_llm_format"
+    case anthropicWorkspace = "anthropic_workspace_id"
+
+    public var editInstruction: String {
+        "Run muesli-cli settings open " + rawValue + " to change this in native Settings."
+    }
+}

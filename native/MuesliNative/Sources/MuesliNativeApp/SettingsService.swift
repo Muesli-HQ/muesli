@@ -23,6 +23,10 @@ extension MuesliController {
         guard request.version == 1, !isShuttingDown else {
             throw MuesliSettings.Failure.rejected("Settings service unavailable. Check the app and CLI versions.")
         }
+        let protected = request.id.flatMap(NativeProviderSetting.init(rawValue:))
+        if let protected, request.action != .get && request.action != .open && request.action != .list {
+            throw MuesliSettings.Failure.rejected(protected.editInstruction)
+        }
         let encoder = JSONEncoder()
         if request.action == .open {
             let target = cliInteractiveSettings.first { $0.id == request.id }
@@ -57,9 +61,11 @@ extension MuesliController {
             manualRecordingMinutes: request.id == "dictation_audio_threshold_minutes" ? request.value.flatMap(Int.init) : nil)
         let fields = cliSettingsFields() + cliInteractiveSettings.compactMap(\.field)
         if request.action == .list {
-            let finite = definitions.map {
-                CLISettingInfo(id: $0.id, label: $0.label, input: $0.shortcutAssignment == nil ? "choice" : "shortcut",
-                               manual: $0.voiceRestriction)
+            let finite = definitions.map { setting in
+                let manual = NativeProviderSetting(rawValue: setting.id)?.editInstruction ?? setting.voiceRestriction
+                let input = setting.shortcutAssignment == nil ? "choice" : "shortcut"
+                return CLISettingInfo(id: setting.id, label: setting.label, input: manual == nil ? input : "interactive",
+                                      manual: manual)
             }
             return try encoder.encode((finite + fields.map(\.info) + cliSettingCollections).sorted { $0.id < $1.id })
         }
@@ -76,9 +82,6 @@ extension MuesliController {
                     throw MuesliSettings.Failure.rejected("Supply a value of at most 64 KiB.")
                 }
                 if let manual = field.info.manual { throw MuesliSettings.Failure.rejected(manual) }
-                guard !field.secret || request.fromStdin else {
-                    throw MuesliSettings.Failure.rejected("Use --stdin for protected settings.")
-                }
                 try field.write(value)
             }
             return try encoder.encode(field.description())
@@ -109,7 +112,7 @@ extension MuesliController {
         let updated = request.action == .set ? setting.snapshot(config: config, source: .cli) : snapshot
         return try encoder.encode(Detail(id: id, label: setting.label, current: updated.current, choices: updated.choices,
                                          unavailable: updated.unavailable, shortcutCombination: updated.shortcutCombination,
-                                         manual: setting.voiceRestriction))
+                                         manual: protected?.editInstruction ?? setting.voiceRestriction))
     }
 }
 
@@ -123,7 +126,6 @@ struct CLISettingInfo: Encodable {
 @MainActor
 struct CLISettingsField {
     let info: CLISettingInfo
-    var secret = false
     let current: () -> String
     let write: (String) throws -> Void
 
