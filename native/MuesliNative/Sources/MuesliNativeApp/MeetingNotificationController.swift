@@ -125,7 +125,7 @@ final class MeetingNotificationController {
            let geometry = NotchIndicatorController.geometry(for: screen) {
             let prompt = notchPrompt(title: title, subtitle: subtitle, icon: platformIcon, actionLabel: actionLabel)
             let size = prompt.bounds.size
-            let top = geometry.cutout.width > 0 ? geometry.cutout.minY : screen.visibleFrame.maxY
+            let top = geometry.cutout.width > 0 ? geometry.cutout.minY : min(geometry.cutout.minY, screen.visibleFrame.maxY)
             var promptFrame = CGRect(x: geometry.expandedOriginX(width: size.width, in: screen.frame),
                            y: top - size.height, width: size.width, height: size.height)
             if let expandedNotchFrame, promptFrame.intersects(expandedNotchFrame) {
