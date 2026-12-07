@@ -1708,6 +1708,30 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("CLI reads and saves the dictation shortcut and push-to-talk activation delay")
+    func cliDictationShortcutAndDelay() async throws {
+        try await withShortcutSettings { controller, store in
+            let shortcut = "control+option+space"
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_hotkey", value: shortcut))
+            #expect(try ShortcutAssignment.value(for: store.readSavedSettings().dictationHotkey) == shortcut)
+
+            let id = "dictation_activation_delay_ms"
+            for ms in [HotkeyTriggerTiming.minThresholdMilliseconds, 350, HotkeyTriggerTiming.maxThresholdMilliseconds] {
+                _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: String(ms)))
+                let reply = try await controller.handleSettingsRequest(.init(.get, id: id))
+                #expect(try JSONDecoder().decode([String: String].self, from: reply)["current"] == String(ms))
+                #expect(controller.appState.config.hotkeyTriggerThresholdMS == ms)
+                #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == ms)
+            }
+            for invalid in [HotkeyTriggerTiming.minThresholdMilliseconds - 1, HotkeyTriggerTiming.maxThresholdMilliseconds + 1] {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: String(invalid)))
+                }
+            }
+            #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == HotkeyTriggerTiming.maxThresholdMilliseconds)
+        }
+    }
+
     @Test("CLI provider settings allow status reads and require native edits")
     func cliSettingsProtectedInputs() async throws {
         try await withShortcutSettings { controller, store in

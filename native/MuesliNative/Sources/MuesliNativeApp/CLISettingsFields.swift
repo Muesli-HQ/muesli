@@ -47,6 +47,8 @@ extension MuesliController {
             }
         }
 
+        integer("dictation_activation_delay_ms", "Dictation push-to-talk activation delay in milliseconds",
+                \.hotkeyTriggerThresholdMS, HotkeyTriggerTiming.minThresholdMilliseconds...HotkeyTriggerTiming.maxThresholdMilliseconds)
         integer("computer_use_timeout", "Computer use execution timeout in seconds", \.computerUseTimeoutSeconds, 1...600)
         integer("meeting_hook_timeout", "Meeting hook timeout in seconds", \.meetingHookTimeoutSeconds, 1...600)
         integer("summary_retries", "Meeting summary retries", \.meetingSummaryRetryCount, 0...MeetingSummaryRetryPolicy.maximumRetryCount)
