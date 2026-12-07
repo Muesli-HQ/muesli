@@ -1173,6 +1173,20 @@
     <tr><td>Clearance</td><td>32pt less coverage at the usual right edge. If a Control Centre status item overlaps, only the crowded wing narrows. The compact left wing shows the muesli icon and a live waveform when space permits. If live text stops during dictation, a yellow warning appears directly below the notch at the same width while recording continues.</td></tr>
   </table>
 
+  <h3>Meeting detection at the notch</h3>
+  <div class="component-preview preview-scroll">
+    <div style="width:max-content;margin:auto;color:white">
+      <div class="notch-camera" style="height:28px;margin:auto;background:black"></div>
+      <div style="overflow:hidden;border-radius:0 0 12px 12px;background:black">
+        <div style="height:32px;padding:0 10px;display:flex;align-items:center;gap:6px;font-size:12px">
+          <span aria-hidden="true">▣</span><strong>Meeting detected</strong>
+          <span style="margin-left:8px;padding:3px 8px;border-radius:11px;background:#2e2e2e;font-size:11px">Start Transcribing</span><span aria-label="Dismiss">×</span>
+        </div>
+        <div style="margin-left:10px;height:2px;width:72%;background:#4989df"></div>
+      </div>
+    </div>
+  </div>
+
   <h3>Quill Conversation Answer</h3>
   <div class="component-preview preview-scroll">
     <div style="width:380px;max-width:100%;background:#000;color:#fff;border-radius:0 0 18px 18px;overflow:hidden">
@@ -1219,6 +1233,8 @@
     <span style="font-size:12px;text-align:right">Ⅱ Pause &nbsp; ⚙</span>
   </div>
   <p class="pattern-note">Recap screenshot citations show actual 144×90pt image previews above their timestamp, with 6pt padding and 10pt corners. They open the matching History capture. Previews resolve the current media location after compaction; expired screenshots show a compact explicit state while retained text stays accessible. Meeting citations remain text links. Search shows progress while results load, rather than an empty-history message.</p>
+
+  <p class="pattern-note">Below the Timeline statistics, adjacent to-dos from the same recap share a linked date heading. Updated opens the latest supporting recap. View all opens the full list.</p>
 
   <h3>About · Privacy</h3>
   <div style="padding:20px;border:1px solid var(--border);border-radius:12px;max-width:620px">

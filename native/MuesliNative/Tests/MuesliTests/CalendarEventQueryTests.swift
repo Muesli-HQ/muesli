@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -49,6 +51,70 @@ struct CalendarEventQueryTests {
         gate.release.signal()
         #expect(await older.value == nil)
         #expect(latest?.events.map(\.id) == ["latest"])
+    }
+
+    @Test("Opening the menu preserves an in-flight refresh and resolves newly published documents")
+    func menuDuringCalendarChange() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let controller = MuesliController(runtime: runtime,
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory))
+        let now = Date()
+        controller.updateConfig { $0.fetchInviteDocumentTitles = true }
+        let document = try #require(CalendarInviteDocument.extract(text: "https://docs.google.com/document/d/test/edit").first)
+        let event = UnifiedCalendarEvent(id: "fresh", title: "Fixture", startDate: now, endDate: now.addingTimeInterval(1800),
+            isAllDay: false, source: .eventKit, meetingURL: URL(string: "https://meet.google.com/abc-defg-hij"), documents: [document])
+        let gate = Gate()
+        let change = Task {
+            await controller.refreshUpcomingCalendarEvents { _, _, _, _ in
+                _ = gate.read()
+                return [event]
+            }
+        }
+        await gate.waitUntilStarted()
+        let cachedDoc = try #require(CalendarInviteDocument.extract(text: "https://docs.google.com/document/d/cached/edit").first)
+        var cachedEvent = event
+        cachedEvent.documents = [cachedDoc]
+        controller.appState.upcomingCalendarEvents = [cachedEvent]
+        let (started, didStart) = AsyncStream<Void>.makeStream()
+        let (release, didRelease) = AsyncStream<Void>.makeStream()
+        defer { didRelease.finish() }
+        let resolver = CalendarDocumentTitleResolver(fetch: { url in
+            if url == cachedDoc.url {
+                didStart.yield(())
+                for await _ in release { break }
+            }
+            return "Updated title"
+        })
+        let menu = NSMenu()
+        let status = StatusBarController(controller: controller, runtime: runtime, menu: menu, documentTitles: resolver)
+        status.menuNeedsUpdate(menu)
+        status.menuWillOpen(menu)
+        var startedIterator = started.makeAsyncIterator()
+        _ = await startedIterator.next()
+        let initialItem = try #require(menu.items.first)
+        let pollPublished = await controller.refreshUpcomingCalendarEvents(reusingPendingRead: true) { _, _, _, _ in
+            Issue.record("A timer tick replaced the pending calendar-change read")
+            return []
+        }
+        #expect(!pollPublished)
+        gate.release.signal()
+        #expect(await change.value)
+        #expect(controller.appState.upcomingCalendarEvents.map(\.id) == ["fresh"])
+        status.calendarEventsDidRefresh()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while resolver.title(for: document) != "Updated title" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(resolver.title(for: document) == "Updated title")
+        #expect(menu.items.first === initialItem)
+        status.menuDidClose(menu)
+        status.menuNeedsUpdate(menu)
+        let submenu = try #require(menu.items.first { $0.title.hasPrefix("Fixture") }?.submenu)
+        #expect(submenu.item(withTitle: "Updated title") != nil)
     }
 
     @Test("a completed result becomes stale before delayed publication")

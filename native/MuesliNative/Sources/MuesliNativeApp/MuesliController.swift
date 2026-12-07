@@ -278,7 +278,7 @@ enum MuesliBridgeCompanionDiscoveryPolicy {
 }
 
 struct PendingMeetingCompletionNotification {
-    let meetingID: Int64?
+    let meetingID: Int64
     let title: String
 }
 
@@ -543,6 +543,7 @@ public final class MuesliController: NSObject {
     private let indicator: FloatingIndicatorController
     private let calendarMonitor = CalendarMonitor()
     private let calendarEventQuery = CalendarEventQuery()
+    private var currentCalendarRefreshID: UUID?
     private let meetingMonitor = MeetingMonitor()
     private var recapClock: Task<Void, Never>?
     private var scheduledRecapModel: TimeTurnerRecapModel?
@@ -781,10 +782,19 @@ public final class MuesliController: NSObject {
     }
 
     lazy var visualMemory = VisualMemoryController(databaseURL: dictationStore.resolvedDatabaseURL, supportDirectory: configStore.supportDirectory())
-    private var meetingCapture: (id: Int64, session: MeetingSession)?
+    private var meetingCapture: (id: Int64, session: MeetingSession, occurrenceKey: String?)?
     private var activeMeetingSession: MeetingSession? {
         guard let capture = meetingCapture, capture.session.capturePhase.isRecording else { return nil }
         return capture.session
+    }
+    private var joinedCalendarMeeting: (key: String, end: Date)?
+    var joinedCalendarOccurrenceKey: String? {
+        guard let joinedCalendarMeeting, joinedCalendarMeeting.end > Date() else { return nil }
+        return joinedCalendarMeeting.key
+    }
+    var activeCalendarOccurrenceKey: String? {
+        guard let capture = meetingCapture, !capture.session.capturePhase.isEnding else { return nil }
+        return capture.occurrenceKey
     }
     var activeMeetingStartedAt: Date? { activeMeetingSession?.startTime }
     var activeMeetingRecordingSessionID: UUID? { activeMeetingSession?.screenRecordingSessionID }
@@ -1544,6 +1554,7 @@ public final class MuesliController: NSObject {
         // finalization and database/file cleanup, not just the work after it.
         recapClock?.cancel()
         scheduledRecapModel?.cancel()
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         shutdownStep = "screen recording discard"
         if let discardScreenRecording {
             await discardScreenRecording()
@@ -3563,7 +3574,7 @@ public final class MuesliController: NSObject {
         }
         Task {
             let refreshed = await refreshUpcomingCalendarEvents()
-            guard refreshed else { return }
+            guard refreshed, !calendarMonitoringStarted else { return }
             checkUpcomingCalendarNotifications()
             meetingMonitor.refreshState(trigger: .calendarChanged)
         }
@@ -4133,7 +4144,7 @@ public final class MuesliController: NSObject {
 
     private func canRunTranscriptCleanup(option: PostProcessorOption?, for backend: BackendOption? = nil) -> Bool {
         let transcriptionBackend = backend ?? selectedBackend
-        guard config.enablePostProcessor,
+        guard !transcriptionBackend.isMuesliProASR, config.enablePostProcessor,
               selectedPostProcessorBackend.isCompatible(with: transcriptionBackend) else { return false }
         if selectedPostProcessorBackend == .local {
             return option?.isCompatible(with: transcriptionBackend) == true
@@ -4704,19 +4715,23 @@ public final class MuesliController: NSObject {
     }
 
     @discardableResult
-    func refreshUpcomingCalendarEvents() async -> Bool {
+    func refreshUpcomingCalendarEvents(
+        reusingPendingRead: Bool = false,
+        readEvents: @escaping @Sendable (Int, Int?, Set<String>, Date) -> [UnifiedCalendarEvent] = CalendarMonitor.upcomingEvents
+    ) async -> Bool {
+        if reusingPendingRead, currentCalendarRefreshID != nil { return false }
+        let refreshID = UUID()
+        currentCalendarRefreshID = refreshID
+        defer {
+            if currentCalendarRefreshID == refreshID { currentCalendarRefreshID = nil }
+        }
         let refreshNow = Date()
         let refreshStartOfDay = Calendar.current.startOfDay(for: refreshNow)
         let disabledIDs = Set(config.disabledCalendarIDs)
         let window = config.upcomingMeetingsWindow
         let dayCount = window.dayCount
         guard let result = await calendarEventQuery.load({
-            CalendarMonitor.upcomingEvents(
-                daysAhead: dayCount,
-                hoursAhead: window.hourCount,
-                disabledCalendarIDs: disabledIDs,
-                now: refreshNow
-            )
+            readEvents(dayCount, window.hourCount, disabledIDs, refreshNow)
         }), !Task.isCancelled, calendarEventQuery.isCurrent(result) else { return false }
         let ekEvents = result.events
         let observedEventIDs = Set(ekEvents.map(\.id))
@@ -4729,6 +4744,7 @@ public final class MuesliController: NSObject {
             return false
         }
 
+        appState.calendarSnapshotTime = refreshNow
         appState.upcomingCalendarEvents = ekEvents
 
         // Prune hidden IDs only when the widest supported window still cannot see the event.
@@ -4763,7 +4779,13 @@ public final class MuesliController: NSObject {
             }
         }
 
-        statusBarController?.updateMenuBarTitle()
+        // Every successful monitor read, including one already in flight at a
+        // timer tick, evaluates reminders against the snapshot it just published.
+        if calendarMonitoringStarted {
+            checkUpcomingCalendarNotifications()
+            meetingMonitor.refreshState(trigger: .calendarChanged)
+        }
+        statusBarController?.calendarEventsDidRefresh()
         return true
     }
 
@@ -4810,14 +4832,12 @@ public final class MuesliController: NSObject {
         calendarMonitor.onCalendarChanged = { [weak self] in
             guard let self else { return }
             Task { @MainActor in
-                await self.refreshAvailableEventKitCalendars()
                 let refreshed = await self.refreshUpcomingCalendarEvents()
                 guard refreshed else { return }
                 await self.reconcilePendingEventKitCalendarAttendees(
                     events: self.appState.upcomingCalendarEvents
                 )
-                self.checkUpcomingCalendarNotifications()
-                self.meetingMonitor.refreshState(trigger: .calendarChanged)
+                await self.refreshAvailableEventKitCalendars()
             }
         }
 
@@ -4828,10 +4848,8 @@ public final class MuesliController: NSObject {
             Task { @MainActor in
                 self.calendarMonitor.start()
                 await self.refreshAvailableEventKitCalendars()
-                let refreshed = await self.refreshUpcomingCalendarEvents()
-                guard refreshed else { return }
-                self.checkUpcomingCalendarNotifications()
-                self.meetingMonitor.refreshState(trigger: .calendarChanged)
+                guard !Task.isCancelled, self.calendarMonitoringStarted else { return }
+                await self.refreshUpcomingCalendarEvents(reusingPendingRead: true)
             }
         }
 
@@ -4844,8 +4862,6 @@ public final class MuesliController: NSObject {
             await self.reconcilePendingEventKitCalendarAttendees(
                 events: self.appState.upcomingCalendarEvents
             )
-            self.checkUpcomingCalendarNotifications()
-            self.meetingMonitor.refreshState(trigger: .calendarChanged)
         }
     }
 
@@ -4894,6 +4910,7 @@ public final class MuesliController: NSObject {
 
     private var shouldRunCalendarMonitor: Bool {
         config.resolvedOnboardingUseCase.includesMeetings || shouldRunMeetingFeatureMonitors
+            || config.showNextMeetingInMenuBar
     }
 
     private func syncMeetingDetectionMonitor() {
@@ -4960,7 +4977,7 @@ public final class MuesliController: NSObject {
                     }.value
                     guard let self, self.pendingCalendarAutoRecordCheck == key else { return }
                     self.pendingCalendarAutoRecordCheck = nil
-                    guard self.config.autoRecordMeetings,
+                    guard self.config.autoRecordMeetings, self.currentCalendarRefreshID == nil,
                           !self.isMeetingRecording(), !self.isStartingMeetingRecording,
                           let currentEvent = ScheduledMeetingNotificationPolicy.startingNowCandidate(
                             from: self.appState.upcomingCalendarEvents, eventID: event.id,
@@ -5251,7 +5268,7 @@ public final class MuesliController: NSObject {
             onJoinOnly: meetingURL != nil ? { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
-                self.joinOnly(meetingURL: meetingURL!, endDate: endDate)
+                self.joinOnly(meetingURL: meetingURL!, endDate: endDate, calendarOccurrence: calendarOccurrence)
             } : nil,
             onDismiss: { [weak self] in
                 guard let self else { return }
@@ -8372,6 +8389,20 @@ public final class MuesliController: NSObject {
         hideCalendarEvent(payload.event)
     }
 
+    @objc func joinCalendarMeetingFromMenuItem(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? CalendarMenuMeetingPayload,
+              let url = payload.event.meetingURL, CalendarMonitor.isMeetingURL(url) else { return }
+        joinOnly(meetingURL: url, endDate: payload.endDate, calendarOccurrence: payload.calendarOccurrence)
+    }
+
+    @objc func joinAndRecordCalendarMeetingFromMenuItem(_ sender: NSMenuItem) {
+        guard !isMeetingRecording(), !isStartingMeetingRecording,
+              let payload = sender.representedObject as? CalendarMenuMeetingPayload,
+              let url = payload.event.meetingURL, CalendarMonitor.isMeetingURL(url) else { return }
+        joinAndRecord(title: payload.title, meetingURL: url, endDate: payload.endDate,
+                      calendarOccurrence: payload.calendarOccurrence)
+    }
+
     @objc func startMeetingFromCalendarMenuItem(_ sender: NSMenuItem) {
         if let payload = sender.representedObject as? CalendarMenuMeetingPayload {
             startMeetingRecordingFromEntryPoint(
@@ -8476,7 +8507,7 @@ public final class MuesliController: NSObject {
             )
             persistCalendarAttendees(for: calendarOccurrence, meetingID: meetingID)
             installMeetingCapture(id: meetingID, title: title, calendarEventID: resolvedCalendarEventID,
-                backend: meetingBackend, templateSnapshot: templateSnapshot)
+                occurrence: calendarOccurrence, backend: meetingBackend, templateSnapshot: templateSnapshot)
             activeMeetingAudioWarning = nil
             syncAppState()
             if openDocument {
@@ -8647,7 +8678,7 @@ public final class MuesliController: NSObject {
 
         // REUSE the existing row — do NOT call createLiveMeeting.
         installMeetingCapture(id: meetingID, title: meeting.title, calendarEventID: meeting.calendarEventID,
-            backend: meetingBackend, templateSnapshot: meetingTemplateSnapshot(for: meeting))
+            occurrence: meeting.calendarOccurrence, backend: meetingBackend, templateSnapshot: meetingTemplateSnapshot(for: meeting))
         activeMeetingAudioWarning = nil
         syncAppState()
 
@@ -8967,7 +8998,7 @@ public final class MuesliController: NSObject {
     }
 
     private func installMeetingCapture(id: Int64, title: String, calendarEventID: String?,
-                                       backend: BackendOption, templateSnapshot: MeetingTemplateSnapshot) {
+                                       occurrence: CalendarOccurrenceReference?, backend: BackendOption, templateSnapshot: MeetingTemplateSnapshot) {
         let routingController = dictationAudioRoutingController
         let route = routingController.meetingInputRouteSnapshot()
         let microphone = RouteAwareMeetingMicRecorder(
@@ -8993,7 +9024,7 @@ public final class MuesliController: NSObject {
                         : "The audio device is not responding. muesli is saving the audio already captured. New recording is paused until the device finishes stopping.")
             }
         }
-        meetingCapture = (id, session)
+        meetingCapture = (id, session, occurrence?.identityKey)
         installMeetingSystemStopObservers(owner: owner)
     }
 
@@ -9390,7 +9421,7 @@ public final class MuesliController: NSObject {
         presentation: MeetingStartPresentation = .foregroundNotes,
         requiresExactRoomMatch: Bool = false
     ) {
-        NSWorkspace.shared.open(meetingURL)
+        openMeetingLink(meetingURL, occurrence: calendarOccurrence, endDate: endDate)
         let selection = requiresExactRoomMatch
             ? MeetingAutoStopPolicy.calendarConfirmationSource(candidate: nil, meetingURL: meetingURL, action: .joinScheduled)
             : (source: MeetingAutoStopSource(meetingURL: meetingURL), origin: MeetingRecordingStartOrigin.joinAndRecord)
@@ -9427,11 +9458,22 @@ public final class MuesliController: NSObject {
 
     /// Open meeting URL and suppress detection for the event duration.
     /// Single entry point for "Join Only" from both notification panel and Coming Up section.
-    func joinOnly(meetingURL: URL, endDate: Date?) {
+    func joinOnly(meetingURL: URL, endDate: Date?, calendarOccurrence: CalendarOccurrenceReference?) {
+        guard openMeetingLink(meetingURL, occurrence: calendarOccurrence, endDate: endDate) else { return }
         let remaining = endDate.map { max($0.timeIntervalSinceNow, 120) } ?? 120
         meetingMonitor.suppress(for: remaining)
         meetingMonitor.refreshState()
-        NSWorkspace.shared.open(meetingURL)
+    }
+
+    @discardableResult
+    func openMeetingLink(_ url: URL, occurrence: CalendarOccurrenceReference?, endDate: Date?,
+                         open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+        guard open(url) else { return false }
+        if let occurrence, let endDate {
+            joinedCalendarMeeting = (occurrence.identityKey, endDate)
+            statusBarController?.refresh()
+        }
+        return true
     }
 
     enum MeetingDiscardResolution: Equatable {
@@ -10029,10 +10071,9 @@ public final class MuesliController: NSObject {
                     self.cleanupTemporaryMeetingAudioFiles(for: meetingResult)
                 }
 
-                self.enqueueOrShowMeetingCompletionNotification(
-                    meetingID: completedMeetingID,
-                    title: meetingTitle
-                )
+                if let completedMeetingID {
+                    self.enqueueOrShowMeetingCompletionNotification(meetingID: completedMeetingID, title: meetingTitle)
+                }
                 self.updateMeetingNotificationVisibility()
             }
         }
@@ -11108,6 +11149,7 @@ public final class MuesliController: NSObject {
            attempt.acceptPersisted(slot: schedule.slot, generatedAt: generatedAt) {
             writeAttempt(attempt)
         }
+        let selectedVersionKey: String?
         if attempt.slot != schedule.slot || !attempt.completed {
             // A manual run owns this day's generation. Wait without spending a retry.
             guard !TimeTurnerRecapModel.isGenerating(day: schedule.target, databaseURL: db),
@@ -11116,17 +11158,16 @@ public final class MuesliController: NSObject {
             scheduledRecapModel = model
             // The same reuse/reconciliation gate serves manual and scheduled runs.
             model.generate(day: schedule.target, root: root, databaseURL: db, config: config)
-            let requestID = model.requestID
-            await model.waitForGeneration()
-            let succeeded = !Task.isCancelled && requestID == model.requestID && model.error == nil && model.savedKey != nil
+            selectedVersionKey = await model.waitForGeneration()
             var current = readAttempt()
-            current.finish(token: lease, succeeded: succeeded, now: Date())
+            current.finish(token: lease, succeeded: selectedVersionKey != nil, now: Date())
             writeAttempt(current)
             if scheduledRecapModel === model { scheduledRecapModel = nil }
-            guard succeeded else { return }
+            guard selectedVersionKey != nil else { return }
+        } else {
+            selectedVersionKey = model.savedKey
         }
         guard !Task.isCancelled, !isShuttingDown, !ContentPrivacy.shared.isEnabled, !visualMemory.locked else { return }
-        let selectedVersionKey = model.savedKey
         do {
             let recap = try await Task.detached(priority: .utility) {
                 let store = try TimeTurnerRecapStore(databaseURL: db)
@@ -11189,7 +11230,7 @@ public final class MuesliController: NSObject {
                 }, onClose: { [weak self] in self?.showPendingMeetingCompletionNotificationIfPossible() })
     }
 
-    private func enqueueOrShowMeetingCompletionNotification(meetingID: Int64?, title: String) {
+    private func enqueueOrShowMeetingCompletionNotification(meetingID: Int64, title: String) {
         let notification = PendingMeetingCompletionNotification(meetingID: meetingID, title: title)
         guard canShowMeetingCompletionNotification else {
             pendingMeetingCompletionNotification = notification
@@ -11231,15 +11272,11 @@ public final class MuesliController: NSObject {
     }
 
     private func showMeetingCompletionNotification(_ notification: PendingMeetingCompletionNotification) {
-        meetingNotification.show(
-            title: "Transcription complete",
-            subtitle: notification.title,
-            actionLabel: "View Notes",
-            onStartRecording: { [weak self] in
+        meetingNotification.showCompletion(notification, atNotch: config.recordingIndicatorStyle == .notch,
+            expandedNotchFrame: indicator.expandedNotchFrame,
+            onViewNotes: { [weak self] meetingID in
                 guard let self else { return }
-                if let meetingID = notification.meetingID {
-                    self.showMeetingDocument(id: meetingID)
-                }
+                self.showMeetingDocument(id: meetingID)
                 self.syncAppState()
                 self.historyWindowController?.show()
             },
@@ -11506,6 +11543,8 @@ public final class MuesliController: NSObject {
             title: "Meeting detected",
             subtitle: title,
             preferredScreen: preferredScreen,
+            atNotch: config.recordingIndicatorStyle == .notch,
+            expandedNotchFrame: indicator.expandedNotchFrame,
             platform: MeetingPlatform(candidate.platform),
             onStartRecording: { [weak self] in
                 guard let self else { return }
@@ -12885,7 +12924,7 @@ public final class MuesliController: NSObject {
         let directQuill = forQuill && quillUsesDirectAudio
         let dictation: Gemma4LiteRTModel? = !directQuill && !selectedDictationProvider.isHosted && selectedBackend.backend == "gemma4-litert"
             ? Gemma4LiteRTModel.resolved(selectedBackend.model) : nil
-        let externalCleanup = config.enablePostProcessor && selectedBackend != FluidCatalogModel.speechPro.option
+        let externalCleanup = config.enablePostProcessor && selectedBackend != FluidCatalogModel.speechPro.option && !selectedBackend.isMuesliProASR
         let cleanup: Gemma4LiteRTModel? = !forQuill && !selectedDictationProvider.isHosted && externalCleanup && selectedPostProcessorBackend.isCompatible(with: selectedBackend) && config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.postProcessorGemmaModel) : nil
         let quill: Gemma4LiteRTModel? = config.enableQuilMode && config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
@@ -13605,7 +13644,9 @@ public final class MuesliController: NSObject {
     }
 
     private var shouldCaptureDictationContext: Bool {
-        config.enableScreenContext && config.enablePostProcessor && !isDictationTestMode
+        config.enableScreenContext
+            && ((!selectedDictationProvider.isHosted && selectedBackend.isMuesliProASR) || config.enablePostProcessor)
+            && !isDictationTestMode
     }
 
     @MainActor
@@ -13725,12 +13766,14 @@ public final class MuesliController: NSObject {
         let parakeetLanguage = config.resolvedParakeetLanguage
         let bodhanLanguage = config.resolvedBodhanLanguage
         let bodhanOutputMode = config.resolvedBodhanOutputMode
+        let cohereLanguage = config.resolvedCohereLanguage
         guard let captureApplication = NSWorkspace.shared.frontmostApplication else { return }
         let pendingAudio = BufferedDictationCaptureAudio()
         let family: AnalyticsValue
         if BackendOption.parakeetFamily.contains(backend) { family = .parakeet }
         else if BackendOption.whisperFamily.contains(backend) { family = .whisper }
         else if BackendOption.bodhanFamily.contains(backend) { family = .bodhan }
+        else if BackendOption.cohereFamily.contains(backend) { family = .cohere }
         else { family = .unknown }
         ProductAnalytics.event(.streaming_dictation, .started, fields: [.mode: .buffered, .route: family])
         bufferedCaptureID = id
@@ -13753,6 +13796,7 @@ public final class MuesliController: NSObject {
             self.completeBufferedDictationCapture(target: target, id: id, backend: backend,
                 whisperLanguage: whisperLanguage, parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                cohereLanguage: cohereLanguage,
                 pendingAudio: pendingAudio, previewTrace: previewTrace)
         }
     }
@@ -13760,6 +13804,7 @@ public final class MuesliController: NSObject {
     private func completeBufferedDictationCapture(target: LiveDictationTextTarget, id: UUID,
         backend: BackendOption, whisperLanguage: WhisperKitLanguage, parakeetLanguage: ParakeetLanguage,
         bodhanLanguage: BodhanLanguage, bodhanOutputMode: BodhanOutputMode,
+        cohereLanguage: CohereTranscribeLanguage,
         pendingAudio: BufferedDictationCaptureAudio, previewTrace: DictationLatencyTraceToken?) {
         target.onSuspended = { [weak self] in
             guard let self, self.bufferedDictationContext?.id == id else { return }
@@ -13771,6 +13816,10 @@ public final class MuesliController: NSObject {
                 // Keep contextual glyphs editable until finalization.
                 return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
                     update.committedText + update.tail, language: whisperLanguage.rawValue))
+            }
+            if backend.backend == "cohere" && cohereLanguage == .chineseTraditional {
+                return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
+                    update.committedText + update.tail, language: cohereLanguage.rawValue))
             }
             return await target.update(committedText: update.committedText, tail: update.tail)
         }, onResult: { [weak self] update, accepted in
@@ -13793,6 +13842,7 @@ public final class MuesliController: NSObject {
                 whisperLanguage: whisperLanguage,
                 parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                cohereLanguage: cohereLanguage,
                 onUpdate: { [weak self] update in
                     Task { @MainActor [weak self] in
                         guard let self, let current = self.bufferedDictationContext,
@@ -13912,7 +13962,7 @@ public final class MuesliController: NSObject {
     }
 
     func testingInstallMeetingCapture(_ meeting: MeetingSession?) {
-        meetingCapture = meeting.map { (1, $0) }
+        meetingCapture = meeting.map { (1, $0, nil) }
         if let meeting {
             let owner = ObjectIdentifier(meeting)
             meeting.onCaptureQuiesced = { [weak self] in
@@ -15757,7 +15807,7 @@ public final class MuesliController: NSObject {
             onJoinOnly: meetingURL != nil ? { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
-                self.joinOnly(meetingURL: meetingURL!, endDate: calendarEndDate)
+                self.joinOnly(meetingURL: meetingURL!, endDate: calendarEndDate, calendarOccurrence: calendarOccurrence)
             } : nil,
             onDismiss: { [weak self] in
                 guard let self else { return }

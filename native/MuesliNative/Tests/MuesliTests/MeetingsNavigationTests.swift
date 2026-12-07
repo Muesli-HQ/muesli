@@ -2695,13 +2695,13 @@ struct MeetingsNavigationTests {
         controller.updateConfig {
             $0.sttBackend = BackendOption.parakeetMultilingual.backend
             $0.sttModel = BackendOption.parakeetMultilingual.model
-            $0.meetingTranscriptionBackend = BackendOption.cohereTranscribe.backend
-            $0.meetingTranscriptionModel = BackendOption.cohereTranscribe.model
+            $0.meetingTranscriptionBackend = BackendOption.medASR.backend
+            $0.meetingTranscriptionModel = BackendOption.medASR.model
         }
 
         #expect(controller.appState.selectedMeetingTranscriptionBackend.supportsMeetingTranscription)
-        #expect(controller.appState.config.meetingTranscriptionBackend != BackendOption.cohereTranscribe.backend)
-        #expect(controller.appState.config.meetingTranscriptionModel != BackendOption.cohereTranscribe.model)
+        #expect(controller.appState.config.meetingTranscriptionBackend != BackendOption.medASR.backend)
+        #expect(controller.appState.config.meetingTranscriptionModel != BackendOption.medASR.model)
         #expect(controller.config.meetingTranscriptionBackend == controller.appState.selectedMeetingTranscriptionBackend.backend)
         #expect(controller.config.meetingTranscriptionModel == controller.appState.selectedMeetingTranscriptionBackend.model)
     }

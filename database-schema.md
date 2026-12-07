@@ -1076,7 +1076,7 @@ before first use is valid.
 | `day_key` | Primary key: day/zone identity for the current recap; prior versions append `\|version\|` and a UUID. `storageKey` in the JSON records that version identity. |
 | `day_start`, `day_end` | REAL Unix seconds, half-open calendar interval; supports 23/25-hour DST days. |
 | `time_zone` | Calendar time-zone identifier captured when generating. |
-| `generated_at` | REAL Unix seconds for this generation, also guards late cancellation cleanup. |
+| `generated_at` | REAL Unix seconds for this generation, also guards cleanup of invalidated versions. |
 | `body` | Versioned JSON (`version = 1`) containing matching day bounds/zone, generation time, provider/model, insights and all supplied sources. |
 
 Open follow-ups appear together across all saved days. The optional insight field
@@ -1102,11 +1102,13 @@ validates references and never uses fuzzy matching to decide equivalence.
 Publication revalidates that task context under the write transaction, then merges
 links and evidence while preserving the earliest creation time, any completed
 state and the earliest enabled reminder (completed tasks clear reminders).
+Cancellation before commit rolls back the recap, its archived version and all to-do changes together. A completed commit remains intact if the view subsequently cancels.
 Omission never deletes a task. There is no task-title editing UI yet.
 `time_turner_todo_aliases` migrates legacy text-keyed identities to opaque IDs;
 this exact legacy import mapping is not semantic reconciliation. Its title text
 is removed when the associated task is deleted. `time_turner_todo_redirects`
 retains ID-only merge aliases so archived versions cannot resurrect a duplicate.
+Completing or reopening a to-do through an older ID updates the surviving task and clears its reminder in the same write.
 No manual completed task is reopened by generation.
 The indexed `time_turner_todo_refs` table retains original source identities and revisions. An open or completed item survives regeneration even if a later summary omits it. Installation backfills existing recaps. SQLite triggers update membership in
 the same transaction as recap publication and deletion. An item with another

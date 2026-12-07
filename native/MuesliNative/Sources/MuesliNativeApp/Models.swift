@@ -132,14 +132,9 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
-    static let cohereTranscribe = BackendOption(
-        backend: "cohere",
-        model: "Muesli-HQ/cohere-transcribe-coreml-mixed-precision",
-        label: "Cohere Transcribe",
-        sizeLabel: "~3.8 GB",
-        description: "The most deliberate option for difficult accents and tricky audio. It supports 14 languages and can be more accurate than faster models, but the download is large and you only see the result after you stop speaking.",
-        recommended: false
-    )
+    static let cohereTranscribe = CohereTranscribeModel.standard.option
+    static let cohereTranscribeNano = CohereTranscribeModel.nano.option
+    static let cohereFamily: [BackendOption] = [.cohereTranscribe, .cohereTranscribeNano]
 
     static let bodhanCore = BackendOption(
         backend: "bodhan", model: BodhanModel.core.rawValue,
@@ -233,6 +228,12 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let muesliProASR = MuesliProASRModel.pro.option
+    static let muesliLiteASR = MuesliProASRModel.lite.option
+    static let muesliProASRFamily: [BackendOption] = [.muesliProASR, .muesliLiteASR]
+
+    var isMuesliProASR: Bool { backend == MuesliProASRModel.backendID }
+
     static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
     static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
 
@@ -250,12 +251,15 @@ struct BackendOption: Equatable {
 
     static func catalog(appleSpeechAvailable: Bool) -> Catalog {
         let systemManaged: [BackendOption] = appleSpeechAvailable ? [.appleSpeechAnalyzer] : []
+        let muesliPro: [BackendOption] = MuesliProASR.isSupportedHardware ? muesliProASRFamily : []
         let all = systemManaged
+            + muesliPro
             + parakeetFamily
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [.phonon25, .medASR, .cohereTranscribe]
+            + [.phonon25, .medASR]
+            + cohereFamily
             + streaming
             + bodhanFamily
             + experimental
@@ -341,6 +345,10 @@ struct BackendOption: Equatable {
         if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
+        // Compatibility for saved selections from retired Cohere Transcribe v1.
+        if backend == "cohere", model == CohereTranscribeModel.legacyV1ModelID {
+            return .cohereTranscribe
+        }
         // Compatibility for saved selections from the retired Indic backend.
         if backend == "indicasr" {
             return all.first { $0.backend == "bodhan" && $0.model == model } ?? .bodhanFlex
@@ -354,7 +362,7 @@ struct BackendOption: Equatable {
 
     /// Buffered previews are deliberately opt-in and independent of native streaming.
     var supportsBufferedLiveTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self)
+        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
     }
 
     var supportsDictation: Bool { self != FluidCatalogModel.lite.option }
@@ -373,7 +381,8 @@ struct BackendOption: Equatable {
 
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
-            || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
+            || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
+            || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 
@@ -388,7 +397,7 @@ struct BackendOption: Equatable {
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         }
         switch backend {
-        case "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
+        case "muesli-pro-asr", "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         case "apple-speech":
             return OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
@@ -397,15 +406,39 @@ struct BackendOption: Equatable {
         }
     }
 
-    func isCompatible(currentOSVersion: OperatingSystemVersion = Self.currentOSVersion) -> Bool {
+    var requiresAppleSilicon: Bool {
+        backend == "cohere"
+    }
+
+    static let currentIsAppleSilicon: Bool = {
+        #if arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    func isCompatible(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon
+    ) -> Bool {
+        if requiresAppleSilicon && !isAppleSilicon {
+            return false
+        }
         let minimum = minimumOSVersion
         return (currentOSVersion.majorVersion, currentOSVersion.minorVersion, currentOSVersion.patchVersion)
             >= (minimum.majorVersion, minimum.minorVersion, minimum.patchVersion)
     }
 
     /// Applies even to installed models; download state does not establish OS compatibility.
-    func incompatibilityReason(currentOSVersion: OperatingSystemVersion = Self.currentOSVersion) -> String? {
-        guard !isCompatible(currentOSVersion: currentOSVersion) else { return nil }
+    func incompatibilityReason(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon
+    ) -> String? {
+        if requiresAppleSilicon && !isAppleSilicon {
+            return "\(label) requires Apple Silicon."
+        }
+        guard !isCompatible(currentOSVersion: currentOSVersion, isAppleSilicon: isAppleSilicon) else { return nil }
         let minimum = minimumOSVersion
         let required = minimum.minorVersion == 0 ? "\(minimum.majorVersion)" : Self.label(for: minimum)
         return "\(label) requires macOS \(required) or later (you're on macOS \(Self.label(for: currentOSVersion)))."
@@ -507,6 +540,7 @@ struct BackendOption: Equatable {
 
     var isDownloaded: Bool {
         let fm = FileManager.default
+        if let entry = MuesliProASRModel(rawValue: model) { return entry.isAvailableLocally(fileManager: fm) }
         if let entry = FluidCatalogModel(rawValue: model) { return entry.plans.allSatisfy { $0.isAvailableLocally(fileManager: fm) } }
         switch backend {
         case "whisper":
@@ -523,7 +557,10 @@ struct BackendOption: Equatable {
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":
-            return CohereTranscribeModelStore.isAvailableLocally()
+            return CohereTranscribeModelStore.isAvailableLocally(
+                model: CohereTranscribeModel.resolved(model),
+                fileManager: fm
+            )
         case "bodhan":
             return BodhanModel(rawValue: model)?.isDownloaded ?? false
         case "sensevoice":
@@ -1616,10 +1653,10 @@ struct PostProcessorOption: Identifiable, Equatable {
         downloadURL: CleanupModelRelease.lfm3.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.lfm3.artifact.modelFilename, inputFormat: .muesliTrainedV12LFM)
     static let qwenV12 = PostProcessorOption(
-        id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV14.artifact.downloadSizeLabel,
+        id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV15.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.",
-        downloadURL: CleanupModelRelease.qwen2BV14.artifact.files[0].remoteURL,
-        filename: CleanupModelRelease.qwen2BV14.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
+        downloadURL: CleanupModelRelease.qwen2BV15.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.qwen2BV15.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
     static let all: [PostProcessorOption] = [.finetunedV4, .lfmV12, .qwenV12, .s1Mini, .qwen35_0_8b]
 
     static let defaultOption: PostProcessorOption = .finetunedV4
@@ -2508,6 +2545,9 @@ struct AppConfig: Codable, Equatable {
     var menuBarIcon: String = "muesli"
     var showHotkeyInMenuBar: Bool = true
     var showNextMeetingInMenuBar: Bool = true
+    var calendarMenuLabelStyle: CalendarMenuLabelStyle = .titleAndTime
+    var fetchInviteDocumentTitles = false
+    var showInviteDocuments: Bool = true
     var maraudersMapUnlocked: Bool = false
     var maraudersMapAudioClip: String = "bbc_world_news"
     var maraudersMapCustomAudioPath: String?
@@ -2714,6 +2754,9 @@ struct AppConfig: Codable, Equatable {
         case menuBarIcon = "menu_bar_icon"
         case showHotkeyInMenuBar = "show_hotkey_in_menu_bar"
         case showNextMeetingInMenuBar = "show_next_meeting_in_menu_bar"
+        case calendarMenuLabelStyle = "calendar_menu_label_style"
+        case fetchInviteDocumentTitles = "fetch_invite_document_titles"
+        case showInviteDocuments = "show_invite_documents"
         case maraudersMapUnlocked = "marauders_map_unlocked"
         case maraudersMapAudioClip = "marauders_map_audio_clip"
         case maraudersMapCustomAudioPath = "marauders_map_custom_audio_path"
@@ -3037,6 +3080,13 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(Bool.self, forKey: .showHotkeyInMenuBar))
             ?? defaults.showHotkeyInMenuBar
         showNextMeetingInMenuBar = (try? c.decode(Bool.self, forKey: .showNextMeetingInMenuBar)) ?? defaults.showNextMeetingInMenuBar
+        let savedLabelStyle = try? c.decode(String.self, forKey: .calendarMenuLabelStyle)
+        calendarMenuLabelStyle = savedLabelStyle.flatMap(CalendarMenuLabelStyle.init(rawValue:)) ?? defaults.calendarMenuLabelStyle
+        if savedLabelStyle == "icon_only" {
+            showNextMeetingInMenuBar = false
+        }
+        fetchInviteDocumentTitles = (try? c.decode(Bool.self, forKey: .fetchInviteDocumentTitles)) ?? defaults.fetchInviteDocumentTitles
+        showInviteDocuments = (try? c.decode(Bool.self, forKey: .showInviteDocuments)) ?? defaults.showInviteDocuments
         maraudersMapUnlocked = (try? c.decode(Bool.self, forKey: .maraudersMapUnlocked)) ?? defaults.maraudersMapUnlocked
         maraudersMapAudioClip = (try? c.decode(String.self, forKey: .maraudersMapAudioClip)) ?? defaults.maraudersMapAudioClip
         maraudersMapCustomAudioPath = try? c.decode(String.self, forKey: .maraudersMapCustomAudioPath)

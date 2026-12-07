@@ -115,6 +115,7 @@ case "${shard}" in
       AutoTypeHistoryTests
       AutoTypeSetupGuideLayoutTests
       AutoTypeModelComparisonTests
+      AutoTypeInputMethodInstallTests
     )
     ;;
   dictation-transcription)
@@ -357,6 +358,10 @@ case "${shard}" in
       DisabledCalendarFilterTests
       GoogleCalendarTests
       PlannedCalendarFolderTests
+      CalendarMenuPresentationTests
+      CalendarMenuActionTests
+      CalendarInviteDocumentTests
+      CalendarDocumentTitleResolverTests
       UpcomingMeetingsWindowTests
       MeetingTitleLayoutTests
       # Builds offscreen NSPanels; kept out of core's concurrent NSApp.windows

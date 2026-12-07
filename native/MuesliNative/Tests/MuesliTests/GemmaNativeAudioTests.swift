@@ -207,6 +207,24 @@ struct GemmaNativeAudioTests {
         rejected.didSample(token: MLXArray(Int32(3)))
         #expect(rejected.failure != nil)
     }
+    @available(macOS 15, *)
+    @Test func operationsReturnFreedMLXBuffers() async {
+        // Each request leaves differently shaped buffers in MLX's process-wide cache,
+        // which defaults to most of RAM. Ending an engine operation must hand them back,
+        // while an engine that never loaded a model must leave the cache alone.
+        let previousLimit = Memory.cacheLimit
+        Memory.cacheLimit = 1024 * 1024 * 1024
+        defer { Memory.cacheLimit = previousLimit }
+        let bytes = 64 * 1024 * 1024
+        // Host data is freed synchronously; a GPU result is freed when its command buffer completes.
+        do { _ = MLXArray([Float](repeating: 2, count: bytes / 4)) }
+        let engine = GemmaNativeAudioTranscriber()
+        await engine.shutdown()
+        #expect(Memory.cacheMemory >= bytes)
+        await engine.markUsedMLXForTesting()
+        await engine.shutdown()
+        #expect(Memory.cacheMemory < bytes)
+    }
     @Test func forcedGrammarReplayStaysAligned() async throws {
         guard #available(macOS 15, *), ProcessInfo.processInfo.environment["MUESLI_CUA_MTP_COMPARISON"] == "1" else { return }
         let directory = GemmaNativeAudioModels.directory(for: .e2b)

@@ -40,6 +40,7 @@ extension MuesliController {
     func setPrivateMode(_ enabled: Bool) {
         guard ContentPrivacy.shared.isEnabled != enabled else { return }
         ContentPrivacy.shared.setEnabled(enabled)
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         UserDefaults.standard.set(enabled, forKey: ContentPrivacy.preferenceKey)
         resetChatForPrivacyTransition()
         appState.privateMode = enabled
@@ -409,6 +410,14 @@ extension MuesliController {
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)
+        toggle("fetch_invite_document_titles", "Fetch titles from document providers", \.fetchInviteDocumentTitles)
+        toggle("show_invite_documents", "Links from the invite", \.showInviteDocuments)
+        add("calendar_menu_label", "Meeting label", CalendarMenuLabelStyle.allCases.map {
+            Choice(id: $0.rawValue, label: $0.title)
+        }, read: { $0.calendarMenuLabelStyle.rawValue }) { value in
+            guard let style = CalendarMenuLabelStyle(rawValue: value) else { return }
+            self.updateConfig { $0.calendarMenuLabelStyle = style }
+        }
         toggle("show_floating_indicator", "Always show floating indicator", \.showFloatingIndicator) { enabled in
             self.updateConfig { $0.showFloatingIndicator = enabled }
             self.refreshIndicatorVisibility()

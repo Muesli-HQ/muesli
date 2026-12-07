@@ -69,6 +69,8 @@ struct ModelsView: View {
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
+    @State private var selectedMuesliProASRModel: String
+    @State private var selectedCohereModel: String
     @State private var showExperimental: Bool
     @State private var showLegacyCleanupModels = false
     @State private var showUnavailableDownloads = false
@@ -135,6 +137,8 @@ struct ModelsView: View {
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
         _selectedBodhanFlexModel = State(initialValue: bodhan?.isCore == false ? active.model : BodhanModel.flexInt8.rawValue)
+        _selectedMuesliProASRModel = State(initialValue: BackendOption.muesliProASRFamily.contains(active) ? active.model : BackendOption.muesliProASR.model)
+        _selectedCohereModel = State(initialValue: BackendOption.cohereFamily.contains(active) ? active.model : BackendOption.cohereTranscribe.model)
         _showExperimental = State(initialValue: appState.activeFeatureTourTarget == .experimentalModels)
     }
 
@@ -382,6 +386,10 @@ struct ModelsView: View {
             .featureTourTarget(featureTourTarget)
         }
 
+        if MuesliProASR.isSupportedHardware {
+            muesliProASRCard
+        }
+
         familyCard(
             title: "Parakeet Family",
             subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
@@ -410,8 +418,8 @@ struct ModelsView: View {
             modelCard(option: .medASR, logo: "google-logo")
         }
 
-        if BackendOption.cohereTranscribe.isCompatible() {
-            modelCard(option: .cohereTranscribe, logo: "cohere-logo")
+        if CohereTranscribeModel.isSupportedHardware {
+            cohereCard
         }
         bodhanCard(selection: $selectedBodhanCoreModel, isCore: true)
         bodhanCard(selection: $selectedBodhanFlexModel, isCore: false)
@@ -849,6 +857,32 @@ struct ModelsView: View {
     }
 
 
+
+    @ViewBuilder
+    private var cohereCard: some View {
+        let variants = BackendOption.compatibleOptions(BackendOption.cohereFamily)
+        if let selected = variants.first(where: { $0.model == selectedCohereModel }) ?? variants.first {
+            modelCard(
+                option: selected,
+                logo: "cohere-logo",
+                title: "Cohere Transcribe 2",
+                precisionSelection: $selectedCohereModel
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var muesliProASRCard: some View {
+        let variants = BackendOption.compatibleOptions(BackendOption.muesliProASRFamily)
+        if let selected = variants.first(where: { $0.model == selectedMuesliProASRModel }) ?? variants.first {
+            modelCard(
+                option: selected,
+                logo: "muesli_app_icon",
+                title: "Muesli Pro ASR",
+                precisionSelection: $selectedMuesliProASRModel
+            )
+        }
+    }
 
     @ViewBuilder
     private func bodhanCard(selection: Binding<String>, isCore: Bool) -> some View {
@@ -1528,6 +1562,7 @@ struct ModelsView: View {
     }
 
     private func logoForBackend(_ option: BackendOption) -> String? {
+        if option.isMuesliProASR { return "muesli_app_icon" }
         if let entry = FluidCatalogModel(rawValue: option.model) { return entry.logo }
         if option == .phonon25 { return "fermion-logo" }
         switch option.backend {
@@ -1776,6 +1811,24 @@ struct ModelsView: View {
             parakeetLanguageControls(for: option)
 
             if option.backend == BackendOption.cohereTranscribe.backend {
+                if let precisionSelection {
+                    HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                        Text("Size")
+                            .font(MuesliTheme.caption())
+                            .foregroundStyle(MuesliTheme.textTertiary)
+                            .frame(width: 64, alignment: .leading)
+
+                        Picker("Precision", selection: precisionSelection) {
+                            ForEach(CohereTranscribeModel.allCases, id: \.rawValue) { variant in
+                                Text(variant.tierLabel).tag(variant.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 170, alignment: .leading)
+                        .disabled(isDownloading || incompatibilityReason != nil)
+                    }
+                }
                 HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
                     Text("Language")
                         .font(MuesliTheme.caption())
@@ -1787,6 +1840,25 @@ struct ModelsView: View {
                     .pickerStyle(.menu)
                     .frame(maxWidth: 220, alignment: .leading)
                     .disabled(incompatibilityReason != nil)
+                }
+            }
+
+            if option.isMuesliProASR, let precisionSelection {
+                HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                    Text("Version")
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                        .frame(width: 64, alignment: .leading)
+
+                    Picker("Precision", selection: precisionSelection) {
+                        ForEach(MuesliProASRModel.allCases, id: \.rawValue) { variant in
+                            Text(variant.tierLabel).tag(variant.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 170, alignment: .leading)
+                    .disabled(isDownloading || incompatibilityReason != nil)
                 }
             }
 
@@ -2367,7 +2439,15 @@ struct ModelsView: View {
 
     private func cancelDownload(_ option: BackendOption) {
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            for id in FluidCatalogModel.downloadIDs(for: option) {
+            let ids: [String]
+            if option.isMuesliProASR {
+                ids = MuesliProASRModel.downloadIDs(for: option)
+            } else if option.backend == CohereTranscribeModel.backendID {
+                ids = [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(option.model)).modelID]
+            } else {
+                ids = FluidCatalogModel.downloadIDs(for: option)
+            }
+            for id in ids {
                 await ManagedASRModelDownloader.cancelAndWait(modelID: id)
             }
         } completion: {
@@ -2429,7 +2509,15 @@ struct ModelsView: View {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
             var tokens: [ManagedASRModelDeletionToken] = []
-            for id in FluidCatalogModel.downloadIDs(for: option) {
+            let deletionIDs: [String]
+            if option.isMuesliProASR {
+                deletionIDs = MuesliProASRModel.downloadIDs(for: option)
+            } else if option.backend == CohereTranscribeModel.backendID {
+                deletionIDs = [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(option.model)).modelID]
+            } else {
+                deletionIDs = FluidCatalogModel.downloadIDs(for: option)
+            }
+            for id in deletionIDs {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
             do {
@@ -2462,6 +2550,13 @@ struct ModelsView: View {
     /// Transcribers unload on their coordinator first; the file removal itself then runs
     /// off the main actor so deleting multi-GB weights cannot stall rendering.
     private func deleteModelFiles(_ option: BackendOption) async throws {
+        if let entry = MuesliProASRModel(rawValue: option.model) {
+            await controller.transcriptionCoordinator.unloadMuesliProASR()
+            try await Task.detached(priority: .userInitiated) {
+                try entry.deleteOwnedArtifacts()
+            }.value
+            return
+        }
         if let entry = FluidCatalogModel(rawValue: option.model) {
             await controller.transcriptionCoordinator.releaseFluidCatalogModel()
             try await Task.detached { for plan in entry.ownedPlans { try plan.delete() } }.value
@@ -2503,7 +2598,10 @@ struct ModelsView: View {
         case "medasr":
             try MedASRModel.plan().delete(fileManager: fm)
         case "cohere":
-            try removeItemIfPresent(at: CohereTranscribeModelStore.cacheDirectory(), fileManager: fm)
+            try CohereTranscribeModelStore.deleteArtifacts(
+                for: CohereTranscribeModel.resolved(model),
+                fileManager: fm
+            )
         case "bodhan":
             if let bodhan = BodhanModel(rawValue: model), bodhan.localOverride == nil {
                 try removeItemIfPresent(at: bodhan.cacheDirectory, fileManager: fm)
@@ -2546,6 +2644,12 @@ struct ModelsView: View {
 
     private func syncSelectionsFromActiveBackend() {
         let active = appState.selectedBackend
+        if BackendOption.muesliProASRFamily.contains(active) {
+            selectedMuesliProASRModel = active.model
+        }
+        if BackendOption.cohereFamily.contains(active) {
+            selectedCohereModel = active.model
+        }
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }
@@ -2562,6 +2666,7 @@ struct ModelsView: View {
     }
 
     private func isModelDownloaded(_ option: BackendOption, fm: FileManager) -> Bool {
+        if let entry = MuesliProASRModel(rawValue: option.model) { return entry.isAvailableLocally(fileManager: fm) }
         if let entry = FluidCatalogModel(rawValue: option.model) { return entry.plans.allSatisfy { $0.isAvailableLocally() } }
         switch option.backend {
         case "whisper":
@@ -2578,7 +2683,10 @@ struct ModelsView: View {
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":
-            return CohereTranscribeModelStore.isAvailableLocally()
+            return CohereTranscribeModelStore.isAvailableLocally(
+                model: CohereTranscribeModel.resolved(option.model),
+                fileManager: fm
+            )
         case "bodhan":
             return BodhanModel(rawValue: option.model)?.isDownloaded ?? false
         case "sensevoice":

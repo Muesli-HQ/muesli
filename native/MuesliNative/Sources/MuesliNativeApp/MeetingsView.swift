@@ -731,7 +731,7 @@ struct MeetingsView: View {
                 calendarOccurrence: event.resolvedCalendarOccurrence
             )
         case .joinOnly:
-            controller.joinOnly(meetingURL: meetingURL, endDate: event.endDate)
+            controller.joinOnly(meetingURL: meetingURL, endDate: event.endDate, calendarOccurrence: event.resolvedCalendarOccurrence)
         case .recordOnly:
             controller.recordOnly(
                 title: event.title,

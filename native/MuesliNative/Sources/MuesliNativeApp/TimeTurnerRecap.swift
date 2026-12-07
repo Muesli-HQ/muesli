@@ -211,7 +211,24 @@ enum TimeTurnerRecap {
 
 @MainActor @Observable
 final class TimeTurnerRecapModel {
-    private static var activeSavedGenerations: [String: UUID] = [:]
+    struct DayKey: Hashable {
+        let databaseURL: URL
+        let day: String
+
+        init(day: Date, selection: TimeTurnerRecapSelection? = nil, databaseURL: URL, calendar: Calendar = .current) {
+            self.databaseURL = databaseURL.standardizedFileURL
+            self.day = SavedTimeTurnerRecap.key(dayStart: selection?.interval.start ?? calendar.startOfDay(for: day),
+                                                timeZone: selection?.timeZone ?? calendar.timeZone.identifier)
+        }
+    }
+
+    // All saved runs reserve their day. A manual, persistable run also owns its
+    // model here so closing the view cannot release it before publication.
+    private struct ActiveRun {
+        let token: UUID
+        let backgroundModel: TimeTurnerRecapModel?
+    }
+    private static var activeSavedGenerations: [DayKey: ActiveRun] = [:]
     var insights: [TimeTurnerRecapInsight] = []
     var sources: [TimeTurnerRecapSource] = []
     var isLoading = false
@@ -225,25 +242,58 @@ final class TimeTurnerRecapModel {
     var includedInputs: [TimeTurnerRecapInput] = [.meetings]
     var versions: [SavedTimeTurnerRecap] = []
     var reused = false
-    var requestID: UUID { attempt }
-    @ObservationIgnored private var task: Task<Void, Never>?
+    private(set) var requestID = UUID()
+    @ObservationIgnored private var task: Task<String?, Never>?
     @ObservationIgnored private var attempt = UUID()
 
-    func waitForGeneration() async { await task?.value }
+    /// The persisted recap key produced or reused by this attempt, independent of the displayed version.
+    @discardableResult
+    func waitForGeneration() async -> String? {
+        let token = attempt
+        let key = await task?.value
+        guard attempt == token, !Task.isCancelled else { return nil }
+        return key
+    }
 
     static func isGenerating(day: Date, databaseURL: URL, calendar: Calendar = .current) -> Bool {
-        let key = databaseURL.path + "|" + SavedTimeTurnerRecap.key(dayStart: calendar.startOfDay(for: day), timeZone: calendar.timeZone.identifier)
-        return activeSavedGenerations[key] != nil
+        activeSavedGenerations[DayKey(day: day, databaseURL: databaseURL, calendar: calendar)] != nil
+    }
+
+    static func backgroundModel(for key: DayKey, selection: TimeTurnerRecapSelection? = nil) -> TimeTurnerRecapModel? {
+        // The reservation covers the entire day; an archived link requests one immutable version.
+        guard selection == nil || selection?.key == key.day else { return nil }
+        guard let run = activeSavedGenerations[key], let model = run.backgroundModel,
+              model.attempt == run.token, model.isGenerating else { return nil }
+        return model
+    }
+
+    static func cancelBackgroundRuns(databaseURL: URL) {
+        for (key, run) in activeSavedGenerations where key.databaseURL == databaseURL.standardizedFileURL {
+            if let model = run.backgroundModel, model.attempt == run.token { model.cancel(clear: true) }
+        }
+    }
+
+    func leavePage() {
+        guard !Self.activeSavedGenerations.values.contains(where: { $0.backgroundModel === self && $0.token == attempt }) else { return }
+        cancel(clear: true)
     }
 
     func cancel(clear: Bool = false) {
         attempt = UUID(); task?.cancel(); task = nil; isGenerating = false; isLoading = false
-        if clear { reused = false; versions = []; insights = []; sources = []; hasGenerated = false; error = nil; generatedAt = nil; savedKey = nil }
+        requestID = attempt
+        if clear { clearPresentation() }
+    }
+
+    private func clearPresentation() {
+        requestID = UUID()
+        reused = false; versions = []; insights = []; sources = []; hasGenerated = false
+        error = nil; generatedAt = nil; savedKey = nil
     }
 
     func generate(day: Date, selection: TimeTurnerRecapSelection? = nil, captures: [VisualMemoryItem]? = nil, root: URL?, databaseURL: URL, config: AppConfig,
                   generator: any MeetingTextGenerating = MeetingTextGenerationClient(),
-                  template: MuesliHistoryTask = .dailyRecap, query: String = "", skillPrompt: String? = nil, meetingScope: MeetingChatScope? = nil, force: Bool = false) {
+                  template: MuesliHistoryTask = .dailyRecap, query: String = "", skillPrompt: String? = nil, meetingScope: MeetingChatScope? = nil,
+                  force: Bool = false, continueAfterNavigation: Bool = false) {
         let config = config.timeTurnerGenerationConfig
         cancel()
         error = nil; reused = false
@@ -253,24 +303,25 @@ final class TimeTurnerRecapModel {
         }
         let token = attempt
         let timeZone = selection?.timeZone ?? Calendar.current.timeZone.identifier
-        let generationKey = databaseURL.path + "|" + SavedTimeTurnerRecap.key(dayStart: interval.start, timeZone: timeZone)
+        let generationKey = DayKey(day: day, selection: selection, databaseURL: databaseURL)
+        let privacy = ContentPrivacy.session ?? ContentPrivacy.shared.capture()
         let savesRecap = template == .dailyRecap && skillPrompt == nil
         if savesRecap {
             guard Self.activeSavedGenerations[generationKey] == nil else {
                 error = "A recap for this day is already being generated."
                 return
             }
-            Self.activeSavedGenerations[generationKey] = token
+            let retainModel = continueAfterNavigation && ContentPrivacy.shared.permits(privacy)
+            Self.activeSavedGenerations[generationKey] = ActiveRun(token: token, backgroundModel: retainModel ? self : nil)
         }
         isGenerating = true
         let generationModel = MeetingTextGenerationClient.model(config)
         let generationProvider = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label
         if !hasGenerated { modelLabel = generationModel; providerLabel = generationProvider }
-        let privacy = ContentPrivacy.session ?? ContentPrivacy.shared.capture()
         let analytics = AnalyticsAttempt(.recap, model: .summary(config))
         task = Task { [weak self] in
             defer {
-                if Self.activeSavedGenerations[generationKey] == token { Self.activeSavedGenerations.removeValue(forKey: generationKey) }
+                if Self.activeSavedGenerations[generationKey]?.token == token { Self.activeSavedGenerations.removeValue(forKey: generationKey) }
             }
             defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
             do {
@@ -311,10 +362,10 @@ final class TimeTurnerRecapModel {
                        try await Task.detached(priority: .utility, operation: {
                            try TimeTurnerRecap.sourcesAreCurrent(cached.sources, root: root, databaseURL: databaseURL)
                        }).value {
-                        guard let self, self.attempt == token, !Task.isCancelled else { return }
+                        guard let self, self.attempt == token, !Task.isCancelled else { return nil }
                         self.apply(cached); self.versions = available; self.reused = true; self.isGenerating = false
                         analytics.finish(.success)
-                        return
+                        return cached.key
                     }
                 }
                 let search = TimeTurnerRecapSearch(access: .init(databaseURL: databaseURL, screenRoot: root),
@@ -335,14 +386,14 @@ final class TimeTurnerRecapModel {
                 }.value
                 guard stillValid else { throw TimeTurnerRecapError.changedSources }
                 try Task.checkCancellation()
-                guard let self, self.attempt == token else { return }
+                guard let self, self.attempt == token else { return nil }
                 // One-shot tasks never overwrite the paid, persisted daily recap.
                 if template != .dailyRecap || skillPrompt != nil {
                     self.insights = result; self.sources = finalSources; self.hasGenerated = true
                     self.generatedAt = Date(); self.includedInputs = TimeTurnerRecapInput.selected(config)
                     analytics.finish(.success)
                     self.isGenerating = false
-                    return
+                    return nil
                 }
                 let hasActions = result.contains { $0.section == .followUps }
                 var saved: SavedTimeTurnerRecap?
@@ -366,12 +417,9 @@ final class TimeTurnerRecapModel {
                         insights: reconciled, sources: finalSources, includedInputs: TimeTurnerRecapInput.selected(config), inputFingerprint: fingerprint)
                     saved = candidate
                     do {
-                        persisted = try await Task.detached(priority: .utility) {
-                            try ContentPrivacy.shared.beginWrite(privacy)
-                            defer { ContentPrivacy.shared.endWrite() }
-                            try TimeTurnerRetention.save(candidate, root: root, databaseURL: databaseURL, taskContext: hasActions ? taskContext : nil)
-                            return true
-                        }.value
+                        try await TimeTurnerRetention.publishGeneratedRecap(candidate, root: root, databaseURL: databaseURL,
+                            taskContext: hasActions ? taskContext : nil, privacy: privacy)
+                        persisted = true
                         break
                     } catch TimeTurnerRecapError.tasksChanged where retry < 2 {
                         continue
@@ -380,38 +428,36 @@ final class TimeTurnerRecapModel {
                     }
                 }
                 guard let saved else { throw TimeTurnerRecapError.invalidResponse }
-                // If navigation/cancellation occurred during the write, remove only this generation.
-                guard self.attempt == token, !Task.isCancelled else {
-                    guard persisted else { return }
-                    _ = try? await Task.detached(priority: .utility) {
-                        try TimeTurnerRecapStore(databaseURL: databaseURL).delete(key: saved.key, generatedAt: saved.generatedAt)
-                    }.value
-                    return
+                // Publication has a single commit point. A late cancellation only releases the UI.
+                if persisted {
+                    NotificationCenter.default.post(name: .timeTurnerTodosChanged, object: nil)
+                    NotificationCenter.default.post(name: .timeTurnerRecapSaved, object: saved.key)
                 }
+                guard self.attempt == token, !Task.isCancelled else { return nil }
                 analytics.finish(.success)
                 self.apply(saved, persisted: persisted)
+                let displayed = self.requestID
                 if persisted {
                     let available = try await Task.detached(priority: .utility) {
                         try TimeTurnerRecapStore(databaseURL: databaseURL, readOnly: true)
                             .versions(dayStart: interval.start, dayEnd: interval.end, timeZone: timeZone)
                     }.value
-                    guard self.attempt == token, !Task.isCancelled else { return }
-                    self.versions = available
-                }
-                if persisted {
-                    NotificationCenter.default.post(name: .timeTurnerTodosChanged, object: nil)
-                    NotificationCenter.default.post(name: .timeTurnerRecapSaved, object: saved.key)
+                    guard self.attempt == token, !Task.isCancelled else { return nil }
+                    if self.requestID == displayed { self.versions = available }
                 }
                 self.isGenerating = false
+                return persisted ? saved.key : nil
             } catch {
-                guard let self, self.attempt == token else { return }
+                guard let self, self.attempt == token else { return nil }
                 self.isGenerating = false
                 if !(error is CancellationError) { self.error = error.localizedDescription }
+                return nil
             }
         }
     }
 
     private func apply(_ saved: SavedTimeTurnerRecap, persisted: Bool = true) {
+        requestID = UUID()
         insights = saved.insights; sources = saved.sources; hasGenerated = true
         generatedAt = saved.generatedAt; savedKey = persisted ? saved.key : nil
         modelLabel = saved.model; providerLabel = saved.provider
@@ -457,22 +503,23 @@ final class TimeTurnerRecapModel {
 
     func revalidate(root: URL?, databaseURL: URL) async {
         guard hasGenerated else { return }
-        let token = attempt, snapshot = sources
+        let displayed = requestID, snapshot = sources
         let valid: Bool
         do {
             valid = try await Task.detached(priority: .utility) {
                 try TimeTurnerRecap.sourcesAreCurrent(snapshot, root: root, databaseURL: databaseURL)
             }.value
         } catch {
-            guard token == attempt else { return }
+            guard displayed == requestID else { return }
             // Hide unverified content, but do not delete a paid recap on transient I/O failure.
-            cancel(clear: true)
-            self.error = error.localizedDescription
+            clearPresentation()
+            if !isGenerating { self.error = error.localizedDescription }
             return
         }
-        guard token == attempt, !valid else { return }
+        guard displayed == requestID, !valid else { return }
         let key = savedKey, date = generatedAt
-        cancel(clear: true); error = TimeTurnerRecapError.changedSources.localizedDescription
+        clearPresentation()
+        if !isGenerating { error = TimeTurnerRecapError.changedSources.localizedDescription }
         if let key, let date {
             _ = try? await Task.detached(priority: .utility) {
                 try TimeTurnerRecapStore(databaseURL: databaseURL).delete(key: key, generatedAt: date)

@@ -5,6 +5,8 @@ import MuesliCore
 /// File-transcription models whose implementations live in the app library.
 /// Stable command-line names are separate from provider repository identifiers.
 public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
+    case muesliPro = "muesli-pro"
+    case muesliLite = "muesli-lite"
     case fluidSpeechPro = "fluid-speech-pro"
     case nemotronUnified = "nemotron-unified"
     case nemotronLite = "nemotron-3.5-transcribe-lite"
@@ -14,6 +16,7 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
     case appleSpeech = "apple-speech"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
+    case cohereNano = "cohere-transcribe-nano"
     case bodhanCore = "bodhan-core"
     case bodhanFlex = "bodhan-flex"
     case bodhanCoreInt8 = "bodhan-core-int8"
@@ -23,6 +26,8 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
 
     var backend: BackendOption {
         switch self {
+        case .muesliPro: .muesliProASR
+        case .muesliLite: .muesliLiteASR
         case .fluidSpeechPro: FluidCatalogModel.speechPro.option
         case .nemotronUnified: FluidCatalogModel.unified.option
         case .nemotronLite: FluidCatalogModel.lite.option
@@ -32,6 +37,7 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
         case .appleSpeech: .appleSpeechAnalyzer
         case .medASR: .medASR
         case .cohere: .cohereTranscribe
+        case .cohereNano: .cohereTranscribeNano
         case .bodhanCore: .bodhanCore
         case .bodhanFlex: .bodhanFlex
         case .bodhanCoreInt8: .bodhanCoreInt8
@@ -48,7 +54,13 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
     public func unavailabilityReason(
         currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     ) -> String? {
-        backend.incompatibilityReason(currentOSVersion: currentOSVersion)
+        if (self == .muesliPro || self == .muesliLite) && !MuesliProASR.isSupportedHardware {
+            return "\(backend.label) requires Apple Silicon on macOS 15 or later."
+        }
+        if (self == .cohere || self == .cohereNano) && !CohereTranscribeModel.isSupportedHardware {
+            return "\(backend.label) requires Apple Silicon on macOS 15 or later."
+        }
+        return backend.incompatibilityReason(currentOSVersion: currentOSVersion)
     }
 }
 
@@ -82,6 +94,24 @@ public enum NativeFileTranscriber {
             if let message { progress(message) }
         }
         switch model {
+        case .muesliPro, .muesliLite:
+            guard #available(macOS 15, *), MuesliProASR.isSupportedHardware,
+                  let entry = MuesliProASRModel(rawValue: model.modelID) else {
+                throw unsupported(model)
+            }
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: report)
+            }
+            try Task.checkCancellation()
+            do {
+                let text = try await MuesliProASR.transcribe(url: wavURL, model: entry, cleanup: true)
+                await MuesliProASR.unload()
+                return text
+            } catch {
+                await MuesliProASR.unload()
+                throw error
+            }
         case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio:
             guard #available(macOS 15, *), let entry = FluidCatalogModel(rawValue: model.modelID) else {
                 throw unsupported(model)
@@ -122,13 +152,27 @@ public enum NativeFileTranscriber {
                 await transcriber.shutdown()
                 throw error
             }
-        case .cohere:
-            guard #available(macOS 15, *) else { throw unsupported(model) }
+        case .cohere, .cohereNano:
+            guard #available(macOS 15, *), CohereTranscribeModel.isSupportedHardware else {
+                throw unsupported(model)
+            }
+            let cohereModel = CohereTranscribeModel.resolved(model.modelID)
             return try await transcribeCohereRecording(wavURL: wavURL) { url in
                 let transcriber = CohereTranscribeTranscriber()
-                try await transcriber.prepare(progress: report)
-                try Task.checkCancellation()
-                return try await transcriber.transcribe(wavURL: url, language: .resolved(language)).text
+                do {
+                    try await transcriber.prepare(model: cohereModel, progress: report)
+                    try Task.checkCancellation()
+                    let result = try await transcriber.transcribe(
+                        wavURL: url,
+                        model: cohereModel,
+                        language: .resolved(language)
+                    )
+                    await transcriber.shutdown()
+                    return result.text
+                } catch {
+                    await transcriber.shutdown()
+                    throw error
+                }
             }
         case .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8:
             guard #available(macOS 15, *) else { throw unsupported(model) }

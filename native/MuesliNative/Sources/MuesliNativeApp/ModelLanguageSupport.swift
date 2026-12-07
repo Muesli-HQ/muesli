@@ -26,7 +26,7 @@ extension BackendOption {
             return codes.map { .init(id: $0, name: Locale(identifier: "en").localizedString(forLanguageCode: $0) ?? $0) }
         }
         switch backend {
-        case "parakeet-unified", "medasr":
+        case "parakeet-unified", "medasr", "muesli-pro-asr":
             return [.init(id: "en", name: "English")]
         case "fluidaudio":
             if self == .parakeetEnglish { return [.init(id: "en", name: "English")] }
@@ -46,7 +46,9 @@ extension BackendOption {
         case "qwen":
             return Qwen3AsrLanguage.allCases.filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "cohere":
-            return CohereTranscribeLanguage.allCases.filter { $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
+            return CohereTranscribeLanguage.allCases
+                .filter { $0 != .auto && $0 != .chineseTraditional }
+                .map { .init(id: $0.rawValue, name: $0.label) }
         case "bodhan":
             return BodhanLanguage.choices(for: model).filter { $0 != .automatic }.map { .init(id: $0.rawValue, name: $0.label) }
         case "gemma4-litert":
