@@ -284,6 +284,28 @@ struct TimeTurnerRecapSourceTests {
         #expect(try store.versions(dayStart: first.dayStart, dayEnd: first.dayEnd, timeZone: "UTC").isEmpty)
     }
 
+    @Test func completingStaleTimelineRowAfterMergeUpdatesSurvivingTodo() throws {
+        let (root, db, sources) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = try sources.insertDictation(text: "Review the draft", durationSeconds: 1, startedAt: day, endedAt: day)
+        let source = try #require(try MuesliHistoryReader(databaseURL: db).read(kind: .dictations, id: String(id)))
+        var recap = saved(source)
+        recap.insights = [.init(section: .followUps, text: "Review", sources: ["H1"], taskID: "one"),
+                          .init(section: .followUps, text: "Check draft", sources: ["H1"], taskID: "two")]
+        let store = try TimeTurnerRecapStore(databaseURL: db)
+        try store.save(recap)
+        let oldRow = try #require(try TimeTurnerRecapStore.timelineTodos(root: nil, databaseURL: db).first { $0.id == "two" })
+        try store.snoozeTodo("two", interval: 43200, now: day)
+        let context = try store.taskContext(root: nil, databaseURL: db)
+        recap.insights = [.init(section: .followUps, text: "Review the draft", sources: ["H1"], taskID: "one", duplicateTaskIDs: ["two"])]
+        try TimeTurnerRetention.save(recap, root: nil, databaseURL: db, taskContext: context)
+
+        try store.setTodo(oldRow.id, completed: true)
+        let survivor = try #require(try store.todos(root: nil, databaseURL: db).first)
+        #expect(survivor.id == "one" && survivor.completed && survivor.remindAt == nil)
+        #expect(try TimeTurnerRecapStore.timelineTodos(root: nil, databaseURL: db).isEmpty)
+    }
+
     @Test func concurrentCompletionAndDeletionPreserveRecapAndUserState() throws {
         let (root, db, rows) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

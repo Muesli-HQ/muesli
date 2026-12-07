@@ -243,10 +243,17 @@ final class TimeTurnerRecapModel {
     var versions: [SavedTimeTurnerRecap] = []
     var reused = false
     private(set) var requestID = UUID()
-    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var task: Task<String?, Never>?
     @ObservationIgnored private var attempt = UUID()
 
-    func waitForGeneration() async { await task?.value }
+    /// The persisted recap key produced or reused by this attempt, independent of the displayed version.
+    @discardableResult
+    func waitForGeneration() async -> String? {
+        let token = attempt
+        let key = await task?.value
+        guard attempt == token, !Task.isCancelled else { return nil }
+        return key
+    }
 
     static func isGenerating(day: Date, databaseURL: URL, calendar: Calendar = .current) -> Bool {
         activeSavedGenerations[DayKey(day: day, databaseURL: databaseURL, calendar: calendar)] != nil
@@ -355,10 +362,10 @@ final class TimeTurnerRecapModel {
                        try await Task.detached(priority: .utility, operation: {
                            try TimeTurnerRecap.sourcesAreCurrent(cached.sources, root: root, databaseURL: databaseURL)
                        }).value {
-                        guard let self, self.attempt == token, !Task.isCancelled else { return }
+                        guard let self, self.attempt == token, !Task.isCancelled else { return nil }
                         self.apply(cached); self.versions = available; self.reused = true; self.isGenerating = false
                         analytics.finish(.success)
-                        return
+                        return cached.key
                     }
                 }
                 let search = TimeTurnerRecapSearch(access: .init(databaseURL: databaseURL, screenRoot: root),
@@ -379,14 +386,14 @@ final class TimeTurnerRecapModel {
                 }.value
                 guard stillValid else { throw TimeTurnerRecapError.changedSources }
                 try Task.checkCancellation()
-                guard let self, self.attempt == token else { return }
+                guard let self, self.attempt == token else { return nil }
                 // One-shot tasks never overwrite the paid, persisted daily recap.
                 if template != .dailyRecap || skillPrompt != nil {
                     self.insights = result; self.sources = finalSources; self.hasGenerated = true
                     self.generatedAt = Date(); self.includedInputs = TimeTurnerRecapInput.selected(config)
                     analytics.finish(.success)
                     self.isGenerating = false
-                    return
+                    return nil
                 }
                 let hasActions = result.contains { $0.section == .followUps }
                 var saved: SavedTimeTurnerRecap?
@@ -426,7 +433,7 @@ final class TimeTurnerRecapModel {
                     NotificationCenter.default.post(name: .timeTurnerTodosChanged, object: nil)
                     NotificationCenter.default.post(name: .timeTurnerRecapSaved, object: saved.key)
                 }
-                guard self.attempt == token, !Task.isCancelled else { return }
+                guard self.attempt == token, !Task.isCancelled else { return nil }
                 analytics.finish(.success)
                 self.apply(saved, persisted: persisted)
                 let displayed = self.requestID
@@ -435,14 +442,16 @@ final class TimeTurnerRecapModel {
                         try TimeTurnerRecapStore(databaseURL: databaseURL, readOnly: true)
                             .versions(dayStart: interval.start, dayEnd: interval.end, timeZone: timeZone)
                     }.value
-                    guard self.attempt == token, !Task.isCancelled else { return }
+                    guard self.attempt == token, !Task.isCancelled else { return nil }
                     if self.requestID == displayed { self.versions = available }
                 }
                 self.isGenerating = false
+                return persisted ? saved.key : nil
             } catch {
-                guard let self, self.attempt == token else { return }
+                guard let self, self.attempt == token else { return nil }
                 self.isGenerating = false
                 if !(error is CancellationError) { self.error = error.localizedDescription }
+                return nil
             }
         }
     }

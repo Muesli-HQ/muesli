@@ -1097,6 +1097,7 @@ Omission never deletes a task. There is no task-title editing UI yet.
 this exact legacy import mapping is not semantic reconciliation. Its title text
 is removed when the associated task is deleted. `time_turner_todo_redirects`
 retains ID-only merge aliases so archived versions cannot resurrect a duplicate.
+Completing or reopening a to-do through an older ID updates the surviving task and clears its reminder in the same write.
 No manual completed task is reopened by generation.
 The indexed `time_turner_todo_refs` table retains original source identities and revisions. An open or completed item survives regeneration even if a later summary omits it. Installation backfills existing recaps. SQLite triggers update membership in
 the same transaction as recap publication and deletion. An item with another

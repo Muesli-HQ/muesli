@@ -531,7 +531,11 @@ final class TimeTurnerRecapStore {
     func setTodo(_ id: String, completed: Bool) throws {
         try ContentPrivacy.shared.beginWrite()
         defer { ContentPrivacy.shared.endWrite() }
-        let query = try statement("UPDATE time_turner_todos SET completed=?, reminder_interval=NULL, remind_at=NULL WHERE task_key=? AND deleted_at IS NULL")
+        let query = try statement("""
+            UPDATE time_turner_todos SET completed=?1, reminder_interval=NULL, remind_at=NULL
+            WHERE task_key=coalesce((SELECT task_id FROM time_turner_todo_redirects WHERE old_id=?2), ?2)
+              AND deleted_at IS NULL
+            """)
         defer { sqlite3_finalize(query) }
         sqlite3_bind_int(query, 1, completed ? 1 : 0)
         bind(id, to: query, at: 2)
