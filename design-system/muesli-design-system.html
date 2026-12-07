@@ -1175,13 +1175,15 @@
 
   <h3>Meeting detection at the notch</h3>
   <div class="component-preview preview-scroll">
-    <div style="width:max-content;margin:auto;background:black;color:white;border-radius:0 0 12px 12px;overflow:hidden">
-      <div class="notch-demo" role="img" aria-label="Meeting detected beside the camera">
-        <div class="notch-left">▣ <strong>Meeting</strong></div><div class="notch-camera"></div>
-        <div class="notch-right"><strong>detected</strong></div>
+    <div style="width:max-content;margin:auto;color:white">
+      <div class="notch-camera" style="height:28px;margin:auto;background:black"></div>
+      <div style="overflow:hidden;border-radius:0 0 12px 12px;background:black">
+        <div style="height:32px;padding:0 10px;display:flex;align-items:center;gap:6px;font-size:12px">
+          <span aria-hidden="true">▣</span><strong>Meeting detected</strong>
+          <span style="margin-left:8px;padding:3px 8px;border-radius:11px;background:#2e2e2e;font-size:11px">Start Transcribing</span><span aria-label="Dismiss">×</span>
+        </div>
+        <div style="margin-left:10px;height:2px;width:72%;background:#4989df"></div>
       </div>
-      <div style="height:25px;display:flex;justify-content:center;align-items:center;gap:6px;font-size:11px"><span style="padding:3px 12px;border-radius:11px;background:#2e2e2e">Start Transcribing</span><span aria-label="Dismiss">×</span></div>
-      <div style="height:3px;width:72%;background:#4989df"></div>
     </div>
   </div>
 

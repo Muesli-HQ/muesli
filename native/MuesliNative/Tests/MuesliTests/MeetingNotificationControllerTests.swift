@@ -17,16 +17,15 @@ struct MeetingNotificationControllerTests {
         var started = false
         var dismissed = false
         let subtitle = dismissPrompt ? "Design review" : "Google Meet"
-        #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true,
+        #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true, platform: .googleMeet,
                                 onStartRecording: { started = true }, onDismiss: { dismissed = true }))
         let content = try #require(panel?.contentView)
         let geometry = try #require(NotchIndicatorController.geometry(for: screen))
         let frame = try #require(panel?.frame)
-        let wings = geometry.frame()
-        #expect(frame.maxY == wings.maxY && frame.width == wings.width && frame.height > wings.height)
+        #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+        #expect(frame.maxY == (geometry.cutout.width > 0 ? geometry.cutout.minY : screen.frame.maxY))
         let labels = content.subviews.compactMap { $0 as? NSTextField }
-        #expect(labels.map(\.stringValue) == ["Meeting", "detected"])
-        #expect(labels.allSatisfy { frame.minY + $0.frame.minY >= wings.minY })
+        #expect(labels.map(\.stringValue) == ["Meeting detected"])
         #expect(content.toolTip?.contains(subtitle) == true)
         let progress = try #require(content.layer?.sublayers?.first { $0.animation(forKey: "countdown") != nil })
         #expect(progress.animation(forKey: "countdown")?.duration == 30)
@@ -40,15 +39,21 @@ struct MeetingNotificationControllerTests {
         let start = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Start Transcribing" })
         let dismiss = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Dismiss" })
         let label = try #require(content.subviews.compactMap { $0 as? NSTextField }.first)
-        #expect(label.frame.maxX <= geometry.leftWingWidth)
+        #expect(label.frame.maxX < start.frame.minX)
+        #expect(abs(label.frame.midY - start.frame.midY) <= 1)
         #expect(label.toolTip?.contains(subtitle) == true)
         #expect(start.title == "Start Transcribing")
         #expect(start.frame.maxX <= dismiss.frame.minX)
         for button in [start, dismiss] {
-            #expect(frame.minY + button.frame.maxY <= wings.minY)
             #expect(content.bounds.contains(button.frame))
             let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
             #expect(content.hitTest(point) === button)
+        }
+        if dismissPrompt, let directory = ProcessInfo.processInfo.environment["MUESLI_MENU_SNAPSHOT_DIR"] {
+            let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("notch-detected-meeting.png"))
         }
         let button = dismissPrompt ? dismiss : start
         #expect(button.sendAction(button.action, to: button.target))
