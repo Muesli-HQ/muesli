@@ -130,26 +130,7 @@ muesli-cli meetings get 42 # Replace 42 with an ID from the list
 muesli-cli transcribe interview.m4a --format json
 ```
 
-Use the bundled CLI from the same running app to configure muesli. The CLI uses the app’s live Settings catalog, including installed models, microphones, and app-specific formatting rules. Option IDs and explanations for unavailable choices are available through `get`.
-
-```sh
-muesli-cli settings list
-muesli-cli settings list --filter "activation delay"
-muesli-cli settings get dictation_hotkey
-muesli-cli settings set dictation_hotkey control+option+space
-muesli-cli settings set dictation_activation_delay_ms 350
-muesli-cli settings set open_dashboard on
-muesli-cli settings set summary_retries 2
-muesli-cli settings add formatting_apps com.apple.TextEdit
-muesli-cli settings get dictation_format_preset_com.apple.TextEdit
-muesli-cli settings open meeting_hook_path
-```
-
-Dictation, Computer Use, Quill, and meeting recording each have a hold delay of 50–2,000 milliseconds. Search for `activation_delay_ms` to see all four IDs. The separate `computer_use_timeout` setting measures execution time in seconds. Use `settings open shortcuts` to see the native controls or `settings reset shortcuts --help` to see what restoring defaults changes. Every Settings subcommand includes examples in `--help` and `muesli-cli spec`.
-
-`configure` is an alias for `settings`. Use `settings get openai_api_key` to check whether a key is configured and `settings open openai_api_key` to edit it in the app. Provider keys, custom authentication headers, credential commands, the custom provider endpoint and API format, and the Anthropic workspace require native Settings. Shortening a history retention limit requires `--confirm-deletion`.
-
-Use `settings open <id>` for meeting hooks, the Claude Code executable, credential commands, cleanup prompts, and interactive setup such as iCloud pairing and macOS permissions. Use `muesli-cli mcp` to manage MCP connections.
+To configure the running app, use its bundled CLI. For example, `muesli-cli settings set dictation_activation_delay_ms 350` updates the delay in Shortcuts. Use `settings list --filter "activation delay"` to find related controls and `settings set --help` for examples. Edit credentials in native Settings. [Settings and Shortcuts CLI guide](skills/muesli-agent/references/cli-contract.md#settings-and-shortcuts)
 
 All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `muesli-pro`, `muesli-lite`, `cohere-transcribe`, `cohere-transcribe-nano`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). The FluidAudio catalog also exposes `fluid-speech-pro`, `nemotron-unified`, `nemotron-3.5-transcribe-lite`, `bark-3.0-clean`, `canary-1b-v2`, `lfm3-audio-2b`. Use `--canary-pair cs-en` with Canary for Czech-to-English translation, or `--diarize` with Transcribe Lite for speaker labels. Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to automatic language detection, and Bodhan defaults to Hindi. Gemma retains its experimental status.
 

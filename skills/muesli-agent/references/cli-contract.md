@@ -17,17 +17,16 @@
 
 ## Settings and Shortcuts
 
-Use the CLI bundled with the running app. Search the live catalog, then inspect the ID before changing it. A successful write returns the saved setting as JSON. For choice settings, use the option ID and check `unavailable` for prerequisites.
+Use the CLI bundled with the running app. `settings` (alias `configure`) returns JSON. Use `get` to inspect the current value, choices, and prerequisites before writing.
 
 ```sh
 muesli-cli settings list --filter "activation delay"
 muesli-cli settings get dictation_hotkey
 muesli-cli settings set dictation_hotkey control+option+space
-muesli-cli settings set meeting_activation_delay_ms 650
 muesli-cli settings open shortcuts
 ```
 
-Use `muesli-cli settings <subcommand> --help` for examples, or `muesli-cli spec` for machine-readable usage. For an interactive setting, open its native control and let the user finish there. For example, `settings get openai_api_key` reports whether a key is configured and `settings open openai_api_key` opens the app for edits. Never request the key in chat or pass it to the CLI.
+For interactive settings, use `settings open <id>`. For example, `openai_api_key` opens native Settings so the user can edit the key privately. Each subcommand has examples in `--help` and `muesli-cli spec`.
 
 ## Output shape
 
