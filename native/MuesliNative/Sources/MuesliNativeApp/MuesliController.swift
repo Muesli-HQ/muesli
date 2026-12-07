@@ -1554,6 +1554,7 @@ public final class MuesliController: NSObject {
         // finalization and database/file cleanup, not just the work after it.
         recapClock?.cancel()
         scheduledRecapModel?.cancel()
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         shutdownStep = "screen recording discard"
         if let discardScreenRecording {
             await discardScreenRecording()
@@ -11118,6 +11119,7 @@ public final class MuesliController: NSObject {
            attempt.acceptPersisted(slot: schedule.slot, generatedAt: generatedAt) {
             writeAttempt(attempt)
         }
+        let selectedVersionKey: String?
         if attempt.slot != schedule.slot || !attempt.completed {
             // A manual run owns this day's generation. Wait without spending a retry.
             guard !TimeTurnerRecapModel.isGenerating(day: schedule.target, databaseURL: db),
@@ -11126,17 +11128,16 @@ public final class MuesliController: NSObject {
             scheduledRecapModel = model
             // The same reuse/reconciliation gate serves manual and scheduled runs.
             model.generate(day: schedule.target, root: root, databaseURL: db, config: config)
-            let requestID = model.requestID
-            await model.waitForGeneration()
-            let succeeded = !Task.isCancelled && requestID == model.requestID && model.error == nil && model.savedKey != nil
+            selectedVersionKey = await model.waitForGeneration()
             var current = readAttempt()
-            current.finish(token: lease, succeeded: succeeded, now: Date())
+            current.finish(token: lease, succeeded: selectedVersionKey != nil, now: Date())
             writeAttempt(current)
             if scheduledRecapModel === model { scheduledRecapModel = nil }
-            guard succeeded else { return }
+            guard selectedVersionKey != nil else { return }
+        } else {
+            selectedVersionKey = model.savedKey
         }
         guard !Task.isCancelled, !isShuttingDown, !ContentPrivacy.shared.isEnabled, !visualMemory.locked else { return }
-        let selectedVersionKey = model.savedKey
         do {
             let recap = try await Task.detached(priority: .utility) {
                 let store = try TimeTurnerRecapStore(databaseURL: db)

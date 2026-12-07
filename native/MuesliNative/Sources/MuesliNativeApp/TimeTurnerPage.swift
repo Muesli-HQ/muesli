@@ -38,10 +38,11 @@ struct TimeTurnerPage: View {
                     TimeTurnerTodosView(appState: appState, controller: controller)
                         .id(appState.timeTurnerNavigationID)
                 } else if appState.timeTurnerShowsRecap {
-                    TimeTurnerRecapView(day: appState.timeTurnerDay, selection: appState.timeTurnerSelectedRecap, controller: controller) { capture in
+                    let recap = TimeTurnerRecapView(day: appState.timeTurnerDay, selection: appState.timeTurnerSelectedRecap, controller: controller) { capture in
                         appState.openTimeTurnerCapture(capture)
                     }
-                    .frame(maxWidth: 820, alignment: .leading)
+                    recap.id(recap.selectionID)
+                        .frame(maxWidth: 820, alignment: .leading)
                 } else {
                     MemoryExplorerView(initialMoment: appState.timeTurnerSelectedCapture ??
                         dayMoments.last,
