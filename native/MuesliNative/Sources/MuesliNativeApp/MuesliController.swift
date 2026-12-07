@@ -436,7 +436,7 @@ public final class MuesliController: NSObject {
     private let runtime: RuntimePaths
     private let configStore: ConfigStore
     private let dictationStore: DictationStore
-    private let downloadedBackendOptions: () -> [BackendOption]
+    private let downloadedBackendOptions: @Sendable () -> [BackendOption]
     private let modelOSVersion: OperatingSystemVersion
     func resetChatForPrivacyTransition() {
         dictationCorrectionMonitor.cancel()
@@ -582,6 +582,8 @@ public final class MuesliController: NSObject {
     private var openRouterSummaryCatalogTask: Task<Void, Never>?
     private var openRouterTranscriptionCatalogTask: Task<Void, Never>?
     private var openRouterTranscriptionCatalogGeneration = 0
+    private var importingMaraudersAudioClip = false
+    private var maraudersClipRevision: UInt64 = 0
     private var maraudersMapCountdown: MaraudersMapCountdownController?
 
     private var statusBarController: StatusBarController?
@@ -1066,7 +1068,7 @@ public final class MuesliController: NSObject {
         dictationAudioRoutingController: DictationAudioRouting = DictationAudioRouteController(),
         openRouterAuth: OpenRouterAuthManager? = nil,
         openRouterModelCatalogClient: OpenRouterModelCatalogClient = OpenRouterModelCatalogClient(),
-        downloadedBackendOptions: @escaping () -> [BackendOption] = { BackendOption.downloaded },
+        downloadedBackendOptions: @escaping @Sendable () -> [BackendOption] = { BackendOption.downloaded },
         modelOSVersion: OperatingSystemVersion = BackendOption.currentOSVersion,
         hotkeyMonitor: HotkeyMonitor = HotkeyMonitor(),
         feedbackCaptureHotkeyMonitor: HotkeyMonitor = HotkeyMonitor(),
@@ -2329,9 +2331,11 @@ public final class MuesliController: NSObject {
         if previousFeedbackCaptureEnabled != config.enableFeedbackCapture || previousFeedbackCaptureHotkey != config.feedbackCaptureHotkey {
             configureFeedbackCaptureHotkeyMonitor()
         }
+        let mutation = SettingsMutationContext.active
+        let downloaded = mutation?.downloadedBackends ?? downloadedBackendOptions()
         BackendOption.normalizeRestoredSelections(
             in: &config,
-            downloadedOptions: downloadedBackendOptions(),
+            downloadedOptions: downloaded,
             currentOSVersion: modelOSVersion
         )
         if previousEnableLiveStreamingPartials, !config.enableLiveStreamingPartials {
@@ -2377,7 +2381,7 @@ public final class MuesliController: NSObject {
         selectedMeetingTranscriptionBackend = Self.availableMeetingTranscriptionBackend(
             config: config,
             dictationBackend: selectedBackend,
-            downloadedOptions: downloadedBackendOptions(),
+            downloadedOptions: downloaded,
             currentOSVersion: modelOSVersion
         ) ?? Self.fallbackMeetingTranscriptionBackend(
             configured: configuredMeetingTranscriptionBackend,
@@ -2413,7 +2417,11 @@ public final class MuesliController: NSObject {
                 }
             }
         }
-        configStore.save(config)
+        if mutation != nil {
+            configStore.enqueueSettingsSave(config)
+        } else {
+            configStore.save(config)
+        }
         selectedMeetingSummaryBackend = MeetingSummaryBackendOption.all.first(where: {
             $0.backend == config.meetingSummaryBackend
         }) ?? .chatGPT
@@ -3779,11 +3787,22 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func savedCLIConfig() throws -> AppConfig {
-        guard configStore.credentialStorageError == nil else {
-            throw MuesliSettings.Failure.rejected("Settings could not be saved. Check credential access in the app.")
+    func withSettingsMutation<T>(_ operation: () async throws -> T) async throws -> T {
+        if SettingsMutationContext.active != nil { return try await operation() }
+        let discover = downloadedBackendOptions
+        let backends = await Task.detached(priority: .userInitiated) { discover() }.value
+        try Task.checkCancellation()
+        guard !isShuttingDown else { throw CancellationError() }
+        let mutation = SettingsMutationContext(downloadedBackends: backends)
+        defer { mutation.isActive = false }
+        return try await SettingsMutationContext.$current.withValue(mutation) {
+            try await operation()
         }
-        return try configStore.readSavedSettings()
+    }
+
+    func savedCLIConfig() async throws -> AppConfig {
+        defer { publishConfig() }
+        return try await configStore.verifiedSettings()
     }
 
     private func confirmSettingsDeletion(_ warning: String) async -> Bool {
@@ -15739,26 +15758,43 @@ public final class MuesliController: NSObject {
     }
 
     @discardableResult
-    func importMaraudersAudioClip(_ url: URL) throws -> String {
-        guard config.maraudersMapUnlocked,
-              ["mp3", "m4a", "wav", "aif", "aiff"].contains(url.pathExtension.lowercased()),
-              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-            throw MuesliSettings.Failure.rejected("Choose a supported audio file in Appearance.")
+    func importMaraudersAudioClip(_ url: URL) async throws -> String {
+        guard config.maraudersMapUnlocked else {
+            throw MuesliSettings.Failure.rejected("Unlock the meeting countdown before choosing audio.")
         }
-        let path = try SoundController.importCustomClip(from: url, supportDir: configStore.supportDirectory())
-        updateConfig {
-            $0.maraudersMapAudioClip = SoundController.customClipID
-            $0.maraudersMapCustomAudioPath = path
+        guard !importingMaraudersAudioClip else {
+            throw MuesliSettings.Failure.rejected("A countdown audio import is already in progress.")
         }
-        updateMaraudersMapAudioClip()
+        importingMaraudersAudioClip = true
+        defer { importingMaraudersAudioClip = false }
+        let revision = maraudersClipRevision
+        let path = try await SoundController.importCustomClip(from: url, supportDir: configStore.supportDirectory(),
+                                                             currentPath: config.maraudersMapCustomAudioPath)
+        try await withSettingsMutation {
+            guard !isShuttingDown, config.maraudersMapUnlocked, revision == maraudersClipRevision else {
+                throw MuesliSettings.Failure.rejected("The countdown selection changed during import.")
+            }
+            updateConfig {
+                $0.maraudersMapAudioClip = SoundController.customClipID
+                $0.maraudersMapCustomAudioPath = path
+            }
+            updateMaraudersMapAudioClip()
+            let saved = try await savedCLIConfig()
+            guard saved.maraudersMapAudioClip == SoundController.customClipID, saved.maraudersMapCustomAudioPath == path,
+                  config.maraudersMapAudioClip == SoundController.customClipID, config.maraudersMapCustomAudioPath == path else {
+                throw MuesliSettings.Failure.rejected("Could not verify the saved audio clip.")
+            }
+        }
         return path
     }
 
     func updateMaraudersMapAudioClip() {
+        maraudersClipRevision &+= 1
         maraudersMapCountdown?.updateAudioClip(config.maraudersMapAudioClip, customPath: config.maraudersMapCustomAudioPath)
     }
 
     func resetMaraudersMap() {
+        maraudersClipRevision &+= 1
         maraudersMapCountdown?.stopMonitoring()
         maraudersMapCountdown = nil
         updateConfig {

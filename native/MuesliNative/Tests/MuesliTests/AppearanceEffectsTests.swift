@@ -44,17 +44,22 @@ struct SoundControllerTests {
     }
 
     @Test("Importing corrupt countdown audio preserves the previous playable clip")
-    func invalidCountdownAudioPreservesClip() throws {
+    func invalidCountdownAudioPreservesClip() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let valid = try #require(SoundController.bundledLifecycleSoundURL(named: "quill-activate"))
-        let path = try SoundController.importCustomClip(from: valid, supportDir: directory)
+        let path = try await SoundController.importCustomClip(from: valid, supportDir: directory, currentPath: nil)
         let invalid = directory.appendingPathComponent("broken.wav")
         try Data("This is not audio".utf8).write(to: invalid)
-        #expect(throws: (any Error).self) {
-            try SoundController.importCustomClip(from: invalid, supportDir: directory)
+        await #expect(throws: (any Error).self) {
+            try await SoundController.importCustomClip(from: invalid, supportDir: directory, currentPath: path)
         }
         #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data(contentsOf: valid))
+        let second = try #require(SoundController.bundledLifecycleSoundURL(named: "quill-release"))
+        let prepared = try await SoundController.importCustomClip(from: second, supportDir: directory, currentPath: path)
+        #expect(prepared != path)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data(contentsOf: valid))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: prepared)) == Data(contentsOf: second))
     }
 
     @Test("disabled Quill lifecycle sounds do not play")

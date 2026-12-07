@@ -19,7 +19,7 @@ extension MuesliController {
             }, write: { raw in
                 let value = try normalize(raw)
                 try apply(value)
-                let saved = try self.savedCLIConfig()
+                let saved = try await self.savedCLIConfig()
                 guard read(self.config) == value, read(saved) == value else {
                     throw Failure.rejected("Could not verify the saved value for " + label + ".")
                 }
@@ -196,11 +196,7 @@ extension MuesliController {
             fields.append(.init(info: .init(id: "marauders_custom_audio", label: "Custom meeting countdown audio", input: "audio file"),
                 current: { self.config.maraudersMapCustomAudioPath ?? "" }, write: { path in
                     guard path.hasPrefix("/") else { throw Failure.rejected("Supply an absolute audio file path.") }
-                    let savedPath = try self.importMaraudersAudioClip(URL(fileURLWithPath: path))
-                    let saved = try self.savedCLIConfig()
-                    guard saved.maraudersMapAudioClip == SoundController.customClipID, saved.maraudersMapCustomAudioPath == savedPath else {
-                        throw Failure.rejected("Could not verify the saved audio clip.")
-                    }
+                    try await self.importMaraudersAudioClip(URL(fileURLWithPath: path))
                 }))
         }
         return fields

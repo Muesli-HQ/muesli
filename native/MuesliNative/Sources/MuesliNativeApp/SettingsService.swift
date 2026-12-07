@@ -2,6 +2,21 @@ import EventKit
 import Foundation
 import MuesliCore
 
+/// Carries the off-main file discovery through the existing synchronous setters.
+@MainActor
+final class SettingsMutationContext {
+    @TaskLocal static var current: SettingsMutationContext?
+    static var active: SettingsMutationContext? {
+        guard let current, current.isActive else { return nil }
+        return current
+    }
+
+    let downloadedBackends: [BackendOption]
+    var isActive = true
+
+    init(downloadedBackends: [BackendOption]) { self.downloadedBackends = downloadedBackends }
+}
+
 @MainActor
 extension MuesliController {
     func startSettingsService() {
@@ -33,6 +48,18 @@ extension MuesliController {
         if let protected, request.action != .get && request.action != .open && request.action != .list {
             throw MuesliSettings.Failure.rejected(fromMeetingChat ? "Edit provider credentials and connections in native Settings." : protected.editInstruction)
         }
+        switch request.action {
+        case .set, .add, .remove, .reset:
+            return try await withSettingsMutation {
+                try await self.performSettingsRequest(request, fromMeetingChat: fromMeetingChat, protected: protected)
+            }
+        default:
+            return try await performSettingsRequest(request, fromMeetingChat: fromMeetingChat, protected: protected)
+        }
+    }
+
+    private func performSettingsRequest(_ request: SettingsServiceRequest, fromMeetingChat: Bool,
+                                        protected: NativeProviderSetting?) async throws -> Data {
         let encoder = JSONEncoder()
         if request.action == .open {
             let target = cliInteractiveSettings.first { $0.id == request.id }
@@ -69,7 +96,7 @@ extension MuesliController {
             if request.id == "marauders_map", config.maraudersMapUnlocked {
                 SoundController.stopMaraudersMapClip()
                 resetMaraudersMap()
-                let saved = try savedCLIConfig()
+                let saved = try await savedCLIConfig()
                 guard !saved.maraudersMapUnlocked, saved.maraudersMapCustomAudioPath == nil,
                       saved.maraudersMapAudioClip == AppConfig().maraudersMapAudioClip else {
                     throw MuesliSettings.Failure.rejected("Could not verify the saved meeting countdown defaults.")
@@ -83,7 +110,7 @@ extension MuesliController {
                 throw MuesliSettings.Failure.rejected("Finish the active recording, command, or shortcut capture before resetting shortcuts.")
             }
             resetShortcutDefaults()
-            guard config.hasDefaultShortcuts, try savedCLIConfig().hasDefaultShortcuts else {
+            guard try await savedCLIConfig().hasDefaultShortcuts, config.hasDefaultShortcuts else {
                 throw MuesliSettings.Failure.rejected("Could not verify the saved shortcut defaults.")
             }
             return try encoder.encode(["reset": "shortcuts"])
@@ -103,8 +130,6 @@ extension MuesliController {
         }
         guard !isShuttingDown else { throw CancellationError() }
         try Task.checkCancellation()
-        let definitions = settingsDefinitions(availability: request.action == .set ? nil : appState.settingsModelAvailability,
-            manualRecordingMinutes: request.id == "dictation_audio_threshold_minutes" ? request.value.flatMap(Int.init) : nil)
         let fields = cliSettingsFields() + cliInteractiveSettings.compactMap(\.field)
         func editInstruction(for setting: MuesliSetting) -> String? {
             if let protected = NativeProviderSetting(rawValue: setting.id) { return protected.editInstruction }
@@ -119,14 +144,18 @@ extension MuesliController {
 
         // Chat sees public choices and explicitly supported typed inputs. Keep private
         // collection names, prompt contents, local paths and connection details off the wire.
-        let catalog = definitions.filter { !fromMeetingChat || $0.publicDiscovery == nil }
+        func catalog(_ availability: SettingsModelAvailability) -> [MuesliSetting] {
+            settingsDefinitions(availability: availability, manualRecordingMinutes:
+                request.id == "dictation_audio_threshold_minutes" ? request.value.flatMap(Int.init) : nil
+            ).filter { !fromMeetingChat || $0.publicDiscovery == nil }
+        }
         let chatRestricted = ["private_mode", "meeting_hook", "auto_export_meetings"]
         func chatCanUse(_ setting: MuesliSetting) -> Bool {
             setting.voiceRestriction == nil && !chatRestricted.contains(setting.id)
                 && NativeProviderSetting(rawValue: setting.id) == nil
         }
         if request.action == .list {
-            let finite = catalog.map { setting in
+            let finite = catalog(appState.settingsModelAvailability).map { setting in
                 if fromMeetingChat, !chatCanUse(setting) {
                     return CLISettingInfo(id: setting.id, label: setting.label, input: "interactive", manual: "Use native Settings.")
                 }
@@ -169,11 +198,22 @@ extension MuesliController {
                     throw MuesliSettings.Failure.rejected("Supply a value of at most 64 KiB.")
                 }
                 if let manual = field.info.manual { throw MuesliSettings.Failure.rejected(manual) }
-                try field.write(value)
+                try await field.write(value)
             }
             return try encoder.encode(field.description())
         }
-        guard let setting = catalog.first(where: { $0.id == id }) else {
+        var availability = appState.settingsModelAvailability
+        if request.action == .set {
+            let scan = settingsAvailabilityScan
+            var path: String
+            repeat {
+                path = config.claudeCodeExecutablePath
+                availability = await Task.detached(priority: .userInitiated) { [path] in scan(path) }.value
+                try Task.checkCancellation()
+                guard !isShuttingDown else { throw CancellationError() }
+            } while path != config.claudeCodeExecutablePath
+        }
+        guard let setting = catalog(availability).first(where: { $0.id == id }) else {
             throw MuesliSettings.Failure.rejected("Unknown setting. Run settings list in this app lane.")
         }
         if fromMeetingChat, !chatCanUse(setting) {
@@ -184,7 +224,7 @@ extension MuesliController {
             guard let value = request.value else { throw MuesliSettings.Failure.rejected("Supply an option ID.") }
             do {
                 _ = try await MuesliSettings.apply(.init(setting: id, value: value), settings: [setting],
-                    snapshots: [snapshot], source: .cli, config: { self.config }, persistedConfig: { try self.savedCLIConfig() },
+                    snapshots: [snapshot], source: .cli, config: { self.config }, persistedConfig: { try await self.savedCLIConfig() },
                     confirmDeletion: request.confirmDeletion ? { _ in true } : nil)
             } catch MuesliSettings.Failure.confirmationRequired(let warning) {
                 if fromMeetingChat { throw MuesliSettings.Failure.rejected(warning + " Confirm this change in native Settings.") }
@@ -222,7 +262,7 @@ struct CLISettingInfo: Encodable {
 struct CLISettingsField {
     let info: CLISettingInfo
     let current: () -> String
-    let write: (String) throws -> Void
+    let write: (String) async throws -> Void
     var availableInChat = false
 
     func description() -> [String: String] {

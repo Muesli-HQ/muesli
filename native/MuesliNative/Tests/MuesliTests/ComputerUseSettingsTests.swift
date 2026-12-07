@@ -1000,9 +1000,24 @@ struct ComputerUseSettingsTests {
             let snapshot = setting.snapshot(config: controller.config)
             #expect((snapshot.unavailable[value] != nil) == model.isCore)
             #expect(setting.snapshot(config: controller.config, source: .manualUI).unavailable[value] == nil)
+            let detail = try await controller.handleSettingsRequest(.init(.get, id: id), fromMeetingChat: true)
+            let options = try #require(try JSONSerialization.jsonObject(with: detail) as? [String: Any])
+            #expect(((options["unavailable"] as? [String: String])?[value] != nil) == model.isCore)
+            if model.isCore {
+                for chat in [true, false] {
+                    await #expect(throws: MuesliSettings.Failure.self) {
+                        try await controller.handleSettingsRequest(.init(.set, id: id, value: value), fromMeetingChat: chat)
+                    }
+                }
+                #expect(setting.read(controller.config) == snapshot.current)
+                #expect(setting.read(try configStore.readSavedSettings()) == snapshot.current)
+            } else {
+                _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: value), fromMeetingChat: true)
+                #expect(setting.read(try configStore.readSavedSettings()) == value)
+            }
             do {
                 _ = try await MuesliSettings.apply(.init(setting: id, value: value), settings: definitions,
-                    snapshots: [snapshot], config: { controller.config }, persistedConfig: { configStore.load() })
+                    snapshots: [setting.snapshot(config: controller.config)], config: { controller.config }, persistedConfig: { configStore.load() })
                 #expect(!model.isCore)
             } catch {
                 #expect(model.isCore)
@@ -1854,6 +1869,21 @@ struct ComputerUseSettingsTests {
                 }, activity: { _, _ in })
             #expect(!answer.insufficientEvidence && answer.citations.isEmpty)
             #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == 375)
+        }
+    }
+
+    @Test("A settings model scan runs off the UI thread and scalar preferences skip the catalog")
+    func settingsMutationScansOffMain() async throws {
+        try await withShortcutSettings { controller, _ in
+            let scans = OSAllocatedUnfairLock(initialState: [Bool]())
+            controller.settingsAvailabilityScan = { _ in
+                scans.withLock { $0.append(Thread.isMainThread) }
+                return SettingsModelAvailability()
+            }
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_activation_delay_ms", value: "375"))
+            #expect(scans.withLock { $0.isEmpty })
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "appearance", value: "dark"))
+            #expect(scans.withLock { $0 } == [false])
         }
     }
 

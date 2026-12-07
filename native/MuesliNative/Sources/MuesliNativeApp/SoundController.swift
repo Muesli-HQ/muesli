@@ -109,17 +109,24 @@ enum SoundController {
     }
 
     /// Copy a user-selected file into the app's support directory and return the destination path.
-    static func importCustomClip(from sourceURL: URL, supportDir: URL) throws -> String {
+    @concurrent static func importCustomClip(from sourceURL: URL, supportDir: URL, currentPath: String?) async throws -> String {
+        guard ["mp3", "m4a", "wav", "aif", "aiff"].contains(sourceURL.pathExtension.lowercased()),
+              try sourceURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw MuesliSettings.Failure.rejected("Choose a supported audio file in Appearance.")
+        }
         let audioDir = supportDir.appendingPathComponent("audio", isDirectory: true)
         try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
 
-        // Use a stable filename ("custom.<ext>") to avoid accumulating old imports
-        let ext = sourceURL.pathExtension
-        let dest = audioDir.appendingPathComponent("custom.\(ext)")
+        // Stage into the inactive slot so a cancelled import or a save failure
+        // cannot change the bytes at the currently selected path.
+        let ext = sourceURL.pathExtension.lowercased()
+        let primary = audioDir.appendingPathComponent("custom.\(ext)")
+        let dest = currentPath?.caseInsensitiveCompare(primary.path) == .orderedSame
+            ? audioDir.appendingPathComponent("custom-alternate.\(ext)") : primary
         // Atomic replacement: copy to temp, then move
         let tmp = audioDir.appendingPathComponent("custom_import_\(UUID().uuidString).\(ext)")
-        try FileManager.default.copyItem(at: sourceURL, to: tmp)
         defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.copyItem(at: sourceURL, to: tmp)
         guard let audio = try? AVAudioFile(forReading: tmp), audio.length > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 1024) else {
             throw MuesliSettings.Failure.rejected("Choose a playable audio file for the countdown.")
@@ -128,6 +135,7 @@ enum SoundController {
         guard buffer.frameLength > 0 else {
             throw MuesliSettings.Failure.rejected("Choose a playable audio file for the countdown.")
         }
+        try Task.checkCancellation()
         if FileManager.default.fileExists(atPath: dest.path) {
             _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
         } else {

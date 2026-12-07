@@ -32,18 +32,17 @@ extension MuesliController {
               request.sourceApp == nil || (adding && id == "formatting_templates") else {
             throw Failure.rejected("Use settings add or remove with one item. Use --from-app when saving a template.")
         }
-        func installedApp() throws -> URL {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item),
-                  Bundle(url: url)?.bundleIdentifier == item else {
-                throw Failure.rejected("Supply an installed application’s bundle ID.")
-            }
-            return url
+        func installedAppName() async throws -> String {
+            let name = try await Self.resolveInstalledAppName(bundleID: item)
+            try Task.checkCancellation()
+            guard !isShuttingDown else { throw CancellationError() }
+            return name
         }
         switch id {
         case "formatting_apps":
             if adding {
-                let url = try installedApp()
-                addDictationFormattingApp(bundleID: item, name: url.deletingPathExtension().lastPathComponent)
+                let name = try await installedAppName()
+                addDictationFormattingApp(bundleID: item, name: name)
             } else {
                 removeDictationFormattingApp(bundleID: item)
             }
@@ -61,7 +60,7 @@ extension MuesliController {
                 removeDictationFormattingTemplate(id: item)
             }
         case "quiet_apps":
-            if adding { _ = try installedApp() }
+            if adding { _ = try await installedAppName() }
             if config.autoTypeDisabledApps.contains(item) != adding {
                 let append = adding && !AutoTypeQuietApps.chosen.contains(item)
                 if append { AutoTypeQuietApps.chosen.append(item) }
@@ -71,7 +70,15 @@ extension MuesliController {
         default: throw Failure.rejected("Unknown Settings collection.")
         }
         let result = try contents(config)
-        guard try contents(savedCLIConfig()) == result else { throw Failure.rejected("Could not verify the saved collection.") }
+        guard try await contents(savedCLIConfig()) == result else { throw Failure.rejected("Could not verify the saved collection.") }
         return result
     }
+    @concurrent private static func resolveInstalledAppName(bundleID: String) async throws -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+              Bundle(url: url)?.bundleIdentifier == bundleID else {
+            throw MuesliSettings.Failure.rejected("Supply an installed application’s bundle ID.")
+        }
+        return url.deletingPathExtension().lastPathComponent
+    }
+
 }

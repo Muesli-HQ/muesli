@@ -133,7 +133,7 @@ extension MuesliController {
     /// Voice applies to selected transcription models; manual model cards can
     /// also configure a shared preference before switching to another model.
     private func voiceTranscriptionModels() -> [(backend: String, model: String)] {
-        var models = [(config.sttBackend, config.sttModel)]
+        var models = selectedDictationProvider == .local ? [(config.sttBackend, config.sttModel)] : []
         // The saved meeting model is only a recovery fallback when live speech
         // produces the final transcript; it must not restrict active dictation.
         if !(config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript) {

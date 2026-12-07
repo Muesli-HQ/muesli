@@ -152,6 +152,7 @@ struct SettingsView: View {
     @State private var pendingDataDestruction: PendingDataDestruction?
     @State private var isShowingDictionaryAccessibilityPrompt = false
     @State private var isPreviewingClip = false
+    @State private var customAudioError: String?
     @State private var selectedPane: SettingsPane
     private var downloadedBackendOptions: [BackendOption] { BackendOption.compatibleOptions().filter { appState.settingsModelAvailability.contains($0) } }
     private var downloadedPostProcOptions: [PostProcessorOption] { PostProcessorOption.all.filter { appState.settingsModelAvailability.postProcessorIDs.contains($0.id) } }
@@ -3064,7 +3065,7 @@ struct SettingsView: View {
     }
 
 
-    private var maraudersMapControl: some View {
+    @ViewBuilder private var maraudersMapControl: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             settingsControl("marauders_audio")
             Button("Custom…") { pickCustomAudioFile() }
@@ -3091,6 +3092,7 @@ struct SettingsView: View {
             .help(isPreviewingClip ? "Stop preview" : "Preview sound")
             .accessibilityLabel(isPreviewingClip ? "Stop preview" : "Preview sound")
         }
+        if let customAudioError { SettingsNote(customAudioError, tone: .error) }
     }
 
     // MARK: - Marauder's Map
@@ -3102,12 +3104,15 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        do {
-            try controller.importMaraudersAudioClip(url)
-        } catch {
-            fputs("[muesli-native] Failed to import custom audio: \(error)\n", stderr)
+        presentOpenPanel(panel) { url in
+            Task {
+                do {
+                    try await controller.importMaraudersAudioClip(url)
+                    customAudioError = nil
+                } catch {
+                    customAudioError = error.localizedDescription
+                }
+            }
         }
     }
 
