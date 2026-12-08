@@ -58,7 +58,7 @@ struct ShortcutHotkeyPolicy {
     static let commonGlobalShortcutWarning = "This shortcut is commonly used by other apps. muesli listens globally, so choose a less common combination if it conflicts with your workflow."
     static let commandSpaceWarning = "Command-Space may already open Spotlight or switch input sources. Choose another shortcut, or change the conflicting shortcut in System Settings > Keyboard > Keyboard Shortcuts."
     static let pasteConflictMessage = "muesli uses this shortcut to paste. Choose a different shortcut."
-    private static let voiceChordFormat = "Hold Control, Option, or Command–Shift with a letter, digit, punctuation key, Space, arrow, or F1–F20. With Command alone, use a digit, Space, arrow, or F1–F20."
+    static let voiceChordFormat = "Hold Control, Option, or Command–Shift with a letter, digit, punctuation key, Space, arrow, or F1–F20. With Command alone, use a digit, Space, arrow, or F1–F20."
     static let voiceShortcutMessage = "Press a single modifier, or use a combination. " + voiceChordFormat
     static let standaloneKeyModeMessage = "Standalone F13–F20 keys require Press to toggle. Choose a modifier or a combination for Hold to talk."
     static let toggleShortcutMessage = "Press F13–F20 alone or use a combination. " + voiceChordFormat

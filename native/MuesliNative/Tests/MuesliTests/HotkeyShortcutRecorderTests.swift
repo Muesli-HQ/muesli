@@ -245,6 +245,45 @@ struct HotkeyShortcutRecorderTests {
         #expect(recorder.target == nil)
     }
 
+    @Test("The builder captures physical chords, modifier taps, and a typed key after a mouse selection")
+    func combinationBuilderKeyboardInput() throws {
+        var handler: ((NSEvent) -> NSEvent?)?
+        var staged = NSEvent.ModifierFlags.option
+        var gestures: [HotkeyConfig] = []
+        var releases = 0
+        let recorder = HotkeyShortcutRecorder(addMonitor: { handler = $0; return NSObject() },
+                                              removeMonitor: { _ in }, keyWindow: { nil })
+        defer { recorder.cancel() }
+        let failure = recorder.start(.dictation, builderModifiers: { $0.isEmpty ? staged : $0 }, acquire: { true }, release: { releases += 1 }) {
+            gestures.append($0)
+        }
+        #expect(failure == nil)
+        _ = handler?(try event(.flagsChanged, key: 59, flags: .control))
+        #expect(recorder.heldModifiers == .control)
+        _ = handler?(try event(.keyDown, key: 111, flags: [.control, .function]))
+        _ = handler?(try event(.keyUp, key: 111, flags: [.control, .function]))
+        #expect(gestures.isEmpty)
+        _ = handler?(try event(.flagsChanged, key: 59))
+        #expect(gestures == [.combination(modifiers: .control, keyCode: 111)])
+        #expect(recorder.heldModifiers.isEmpty)
+
+        _ = handler?(try event(.flagsChanged, key: 56, flags: .shift))
+        _ = handler?(try event(.flagsChanged, key: 56))
+        #expect(gestures.last == HotkeyConfig(keyCode: 56, label: "Left Shift"))
+        staged = [.control, .shift]
+        _ = handler?(try event(.keyDown, key: 36))
+        #expect(recorder.rejectedChord)
+        _ = handler?(try event(.keyDown, key: 111, flags: .function))
+        _ = handler?(try event(.keyUp, key: 111, flags: .function))
+        #expect(gestures.last == .combination(modifiers: staged, keyCode: 111))
+        #expect(!recorder.rejectedChord)
+        #expect(releases == 0)
+        _ = handler?(try event(.keyDown, key: 53))
+        #expect(recorder.target == nil)
+        #expect(releases == 1)
+        #expect(gestures.count == 3)
+    }
+
     @Test("Escape, teardown, and failures restore monitors without saving")
     func cancellationAndFailures() throws {
         var handler: ((NSEvent) -> NSEvent?)?

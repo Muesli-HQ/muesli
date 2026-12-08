@@ -102,6 +102,7 @@ final class HotkeyShortcutRecorder {
     static let busyMessage = "Finish recording or processing before changing shortcuts."
     static let installFailedMessage = "Could not start shortcut recording. Try again."
 
+    private(set) var heldModifiers = NSEvent.ModifierFlags()
     private(set) var target: ShortcutAssignment?
     private(set) var rejectedChord = false
     private(set) var requiresCombination = false
@@ -135,6 +136,7 @@ final class HotkeyShortcutRecorder {
         _ target: ShortcutAssignment,
         requiresCombination: Bool = false,
         dictationIsToggle: Bool = false,
+        builderModifiers: ((NSEvent.ModifierFlags) -> NSEvent.ModifierFlags)? = nil,
         acquire: () -> Bool,
         release: @escaping () -> Void,
         commit: @escaping (HotkeyConfig) -> Void
@@ -149,7 +151,7 @@ final class HotkeyShortcutRecorder {
         state = capture
         monitor = addMonitor { [weak self] event in
             guard let self else { return event }
-            return self.handle(event, commit: commit) ? nil : event
+            return self.handle(event, builderModifiers: builderModifiers, commit: commit) ? nil : event
         }
         guard monitor != nil else {
             cancel()
@@ -176,6 +178,7 @@ final class HotkeyShortcutRecorder {
         target = nil
         window = nil
         state = nil
+        heldModifiers = []
         rejectedChord = false
         requiresCombination = false
         let finish = release
@@ -184,15 +187,23 @@ final class HotkeyShortcutRecorder {
     }
 
     /// Returns true when the event belongs to the recorder and must not reach the app.
-    private func handle(_ event: NSEvent, commit: (HotkeyConfig) -> Void) -> Bool {
+    private func handle(_ event: NSEvent, builderModifiers: ((NSEvent.ModifierFlags) -> NSEvent.ModifierFlags)?, commit: (HotkeyConfig) -> Void) -> Bool {
         guard var state else { return false }
+        if let window, let eventWindow = event.window, eventWindow !== window { return false }
+        let physical = HotkeyConfig.supportedCombinationModifiers(from: event.modifierFlags)
+        if builderModifiers != nil {
+            heldModifiers = physical
+            // Tab and Shift-Tab are navigation, and never a valid shortcut anchor.
+            if event.type != .flagsChanged && event.keyCode == 48 && physical.subtracting(.shift).isEmpty { return false }
+        }
         switch event.type {
         case .keyDown:
             if event.keyCode == 53 {
                 cancel()
                 return true
             }
-            state.keyDown(keyCode: event.keyCode, flags: event.modifierFlags, isRepeat: event.isARepeat)
+            let flags = builderModifiers?(physical) ?? event.modifierFlags
+            state.keyDown(keyCode: event.keyCode, flags: flags, isRepeat: event.isARepeat)
         case .keyUp:
             state.keyUp(keyCode: event.keyCode, flags: event.modifierFlags)
         case .flagsChanged:
@@ -203,8 +214,13 @@ final class HotkeyShortcutRecorder {
         self.state = state
         rejectedChord = state.rejectedChord
         if let hotkey = state.completed {
-            // Resume monitors before saving; saving may reconfigure and start them.
-            cancel()
+            if builderModifiers != nil {
+                // Deliver each released gesture to the open builder. It ends capture when it accepts a shortcut.
+                self.state = HotkeyShortcutCaptureState(target: state.target)
+            } else {
+                // Settings saves may reconfigure and start the global monitors.
+                cancel()
+            }
             commit(hotkey)
         }
         return event.type != .flagsChanged

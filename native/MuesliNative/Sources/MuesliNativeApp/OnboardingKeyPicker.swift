@@ -97,13 +97,22 @@ struct OnboardingKeyPicker: View {
     @State private var optionsExpanded = false
     @State private var step = MouseStep.modifiers
     @State private var pickedModifier: UInt16?
-    @State private var flags = NSEvent.ModifierFlags()
+    @State private var stagedFlags = NSEvent.ModifierFlags()
+    @State private var hasSuggestedModifier = false
     @State private var extended = false
     @State private var held: UInt16?
     @State private var message: String?
     @State private var click: NSSound?
 
-    private var recording: Bool { recorder.target != nil }
+    private var flags: NSEvent.ModifierFlags { builderFlags(holding: recorder.heldModifiers) }
+
+    private func builderFlags(holding physical: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+        // Typing a chord replaces the suggested starting modifier. Explicit key choices combine with held keys.
+        if hasSuggestedModifier && !physical.isEmpty { return physical }
+        return stagedFlags.union(physical)
+    }
+
+    private var recording: Bool { recorder.target != nil && step != .combination }
     private var firstKey: UInt16? { pickedModifier ?? (selection.isCombination ? nil : selection.keyCode) }
     private var toggleNeedsKey: Bool { activation == .toggle && !selection.isCombination }
     private var canContinue: Bool { !recording && step == .modifiers && !toggleNeedsKey && message == nil }
@@ -119,9 +128,7 @@ struct OnboardingKeyPicker: View {
                 ? "Hold your shortcut to dictate, or choose a single key below."
                 : "Choose one key to hold while you speak. Release it to finish."
         case .combination:
-            if flags.isEmpty { return "Choose a modifier to start your combination." }
-            if flags == .shift { return "Add Control, Option, or Command to combine Shift with a key." }
-            return "Choose a key to finish. You can add more modifiers first."
+            return "Press your shortcut, or choose its keys one at a time. Esc cancels."
         case .functionKey:
             return "Choose a function key to toggle dictation on its own."
         }
@@ -164,6 +171,7 @@ struct OnboardingKeyPicker: View {
         .background {
             if !recording && step == .modifiers {
                 ModifierKeyListener(held: $held) { code in
+                    guard step == .modifiers, recorder.target == nil else { return }
                     resetPicker()
                     if let label = HotkeyConfig.label(for: code) { accept(HotkeyConfig(keyCode: code, label: label)) }
                 }
@@ -173,6 +181,9 @@ struct OnboardingKeyPicker: View {
             optionsExpanded = activation == .toggle
             resetPicker()
             ready = canContinue
+        }
+        .onChange(of: recorder.target) { _, target in
+            if target == nil && step == .combination { resetPicker() }
         }
         .onChange(of: canContinue) { _, value in ready = value }
         .onChange(of: activation) { _, _ in
@@ -196,6 +207,7 @@ struct OnboardingKeyPicker: View {
 
     private var feedback: String? {
         if recorder.rejectedChord {
+            if step == .combination { return ShortcutHotkeyPolicy.voiceChordFormat }
             return activation == .toggle ? ShortcutHotkeyPolicy.toggleShortcutMessage : ShortcutHotkeyPolicy.voiceShortcutMessage
         }
         if recording { return nil }
@@ -233,7 +245,7 @@ struct OnboardingKeyPicker: View {
                         Button("Use F13–F20 alone") { step = .functionKey; message = nil }
                     } else {
                         Button("Build a combination…") {
-                            startCombination(firstKey.flatMap(ShortcutHotkeyPolicy.modifierFlag(for:)) ?? [])
+                            startCombination(firstKey.flatMap(ShortcutHotkeyPolicy.modifierFlag(for:)) ?? [], suggested: true)
                         }
                     }
                     Button(action: record) {
@@ -299,8 +311,7 @@ struct OnboardingKeyPicker: View {
         let legend = key.displayLabel.components(separatedBy: " ").last ?? key.modifierName
         return Button {
             if composing, let flag {
-                flags.formSymmetricDifference(flag)
-                if flags.isEmpty { resetPicker() } else { message = nil }
+                toggleBuilderModifier(flag)
             } else {
                 selectFirstModifier(code)
             }
@@ -364,18 +375,42 @@ struct OnboardingKeyPicker: View {
     }
 
     private func resetPicker() {
+        recorder.cancel()
         step = .modifiers
-        flags = []
+        stagedFlags = []
+        hasSuggestedModifier = false
         pickedModifier = nil
         extended = false
         message = toggleNeedsKey ? nil : problem(with: selection)
     }
 
-    private func startCombination(_ flag: NSEvent.ModifierFlags) {
-        flags = flag
+    private func toggleBuilderModifier(_ flag: NSEvent.ModifierFlags) {
+        stagedFlags.formSymmetricDifference(flag)
+        hasSuggestedModifier = false
+        message = nil
+    }
+
+    private func startCombination(_ flag: NSEvent.ModifierFlags, suggested: Bool = false) {
+        stagedFlags = flag
+        hasSuggestedModifier = suggested
         extended = false
         message = nil
         step = .combination
+        let failure = recorder.start(.dictation, builderModifiers: builderFlags(holding:),
+                                     acquire: controller.beginShortcutCapture, release: controller.endShortcutCapture) { gesture in
+            if gesture.isCombination {
+                if accept(gesture) { resetPicker() }
+            } else if let modifier = ShortcutHotkeyPolicy.modifierFlag(for: gesture.keyCode) {
+                if hasSuggestedModifier { stagedFlags = [] }
+                toggleBuilderModifier(modifier)
+            } else {
+                message = "Fn works on its own in Hold to talk."
+            }
+        }
+        if let failure {
+            resetPicker()
+            message = failure
+        }
     }
 
     private func selectFirstModifier(_ code: UInt16) {
