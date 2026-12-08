@@ -2048,6 +2048,16 @@ struct LiveDictationTextTargetTests {
         #expect(editor.keyboardSteps == priorSteps)
     }
 
+    @Test func multilineFinalPasteSucceedsOnTargetedPasteTransport() async throws {
+        let editor = Editor("", selection: NSRange(location: 0, length: 0))
+        editor.transport = .targetedPaste
+        editor.finalPasteEnabled = true
+        let target = try #require(LiveDictationTextTarget(access: editor.access))
+        #expect(await target.update(text: "1. A 2. B"))
+        #expect(await target.finish(text: "1. A\n2. B"))
+        #expect(editor.text == "1. A\n2. B")
+    }
+
     @Test func keyboardDispatchFailurePreservesAcknowledgedPrefixAndStops() async throws {
         let editor = Editor()
         editor.transport = .targetedKeyboard

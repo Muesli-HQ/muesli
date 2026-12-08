@@ -39,22 +39,34 @@ enum LiveDictationFinalPaste {
         var snapshotTimeout: Duration = .seconds(1)
     }
 
+    static func isSupportedPasteText(_ text: String, allowNewlines: Bool) -> Bool {
+        guard !text.isEmpty else { return false }
+        if !allowNewlines {
+            return LiveDictationKeyboardInput.isSupported(text)
+        }
+        return text.unicodeScalars.allSatisfy { scalar in
+            scalar == "\n" || LiveDictationKeyboardInput.isSupported(String(scalar))
+        }
+    }
+
     @MainActor
     static func perform(text: String, to pid: pid_t,
+                        allowNewlines: Bool = false,
                         validateTarget: @escaping () async -> Bool,
                         acknowledge: @escaping () async -> Bool,
                         onDiagnostic: @escaping (String) -> Void) async -> Bool {
-        await perform(text: text, to: pid, validateTarget: validateTarget,
+        await perform(text: text, to: pid, allowNewlines: allowNewlines, validateTarget: validateTarget,
                       acknowledge: acknowledge, onDiagnostic: onDiagnostic, access: nativeAccess())
     }
 
     @MainActor
     static func perform(text: String, to pid: pid_t,
+                        allowNewlines: Bool = false,
                         validateTarget: @escaping () async -> Bool,
                         acknowledge: @escaping () async -> Bool,
                         onDiagnostic: @escaping (String) -> Void,
                         access: Access) async -> Bool {
-        guard !Task.isCancelled, !text.isEmpty, LiveDictationKeyboardInput.isSupported(text),
+        guard !Task.isCancelled, isSupportedPasteText(text, allowNewlines: allowNewlines),
               pid > 0, pid != ProcessInfo.processInfo.processIdentifier else {
             onDiagnostic("final_paste_invalid_request")
             return false
