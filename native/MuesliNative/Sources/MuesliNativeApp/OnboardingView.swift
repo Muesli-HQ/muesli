@@ -94,16 +94,6 @@ struct OnboardingView: View {
         orderedSteps.count
     }
 
-    private var onboardingAlternativeModels: [BackendOption] {
-        var options = BackendOption.compatibleOptions(BackendOption.onboarding).filter { $0 != BackendOption.onboardingDefault }
-        if BackendOption.compatibleOptions(BackendOption.onboarding).contains(selectedBackend),
-           selectedBackend != BackendOption.onboardingDefault,
-           !options.contains(selectedBackend) {
-            options.insert(selectedBackend, at: 0)
-        }
-        return options
-    }
-
     private var onboardingModelDescription: String {
         "Start with a fast local model. Larger models can download while you continue setup."
     }
@@ -162,6 +152,7 @@ struct OnboardingView: View {
         _userName = State(initialValue: initialUserName)
         _selectedUseCase = State(initialValue: initialUseCase)
         _selectedBackend = State(initialValue: sanitizedInitialBackend)
+        _showMoreModels = State(initialValue: !sanitizedInitialBackend.recommended)
         _selectedCohereLanguage = State(initialValue: initialCohereLanguage)
         _selectedHotkey = State(initialValue: initialHotkey)
         _selectedActivation = State(initialValue: initialActivation ?? (initialHotkey.isCombination ? appState.config.dictationCombinationActivation : .pushToTalk))
@@ -747,7 +738,10 @@ struct OnboardingView: View {
 
             ScrollView {
                 VStack(spacing: MuesliTheme.spacing8) {
-                    modelCard(option: BackendOption.onboardingDefault)
+                    let models = BackendOption.compatibleOptions(BackendOption.onboarding)
+                    ForEach(models.filter(\.recommended), id: \.model) { option in
+                        modelCard(option: option)
+                    }
 
                     Button {
                         MuesliMotion.perform(.easeInOut(duration: 0.2)) {
@@ -769,7 +763,7 @@ struct OnboardingView: View {
                     .padding(.top, MuesliTheme.spacing4)
 
                     if showMoreModels {
-                        ForEach(onboardingAlternativeModels, id: \.model) { option in
+                        ForEach(models.filter { !$0.recommended }, id: \.model) { option in
                             modelCard(option: option)
                         }
 
@@ -798,7 +792,7 @@ struct OnboardingView: View {
                 .font(MuesliTheme.headline())
                 .foregroundStyle(MuesliTheme.textPrimary)
 
-            Text("Cohere does not auto-detect language, so pick the language you want it to transcribe.")
+            Text("Choose a language or use automatic detection.")
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
@@ -843,7 +837,7 @@ struct OnboardingView: View {
                         Text(option.label)
                             .font(MuesliTheme.headline())
                             .foregroundStyle(incompatibilityReason == nil ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
-                        if option == BackendOption.onboardingDefault {
+                        if option.recommended {
                             Text("Recommended")
                                 .font(MuesliTheme.font(size: 9, weight: .semibold))
                                 .foregroundStyle(MuesliTheme.onAccent)
@@ -878,6 +872,7 @@ struct OnboardingView: View {
         }
         .buttonStyle(.plain)
         .disabled(incompatibilityReason != nil)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help(incompatibilityReason ?? option.label)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

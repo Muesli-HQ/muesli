@@ -266,29 +266,17 @@ struct BackendOption: Equatable {
             + streaming
             + bodhanFamily
             + experimental
-        // Parakeet Unified (English) and v3 (multilingual) are the preferred
-        // onboarding models; Apple Speech remains available in the catalog.
         let onboardingDefault: BackendOption = .parakeetUnified
-        let onboardingCandidates: [BackendOption] = [
-            onboardingDefault,
-            .parakeetUnified,
-            .parakeetMultilingual,
-            .whisperTiny,
-            .whisperSmall,
-            .cohereTranscribe,
-            .nemotron35Multilingual,
+        let onboarding: [BackendOption] = [
+            onboardingDefault, .cohereTranscribe, .muesliProASR,
+            .parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual,
         ]
-        let onboarding = onboardingCandidates.reduce(into: [BackendOption]()) { options, option in
-            if !options.contains(option) {
-                options.append(option)
-            }
-        }
 
         return Catalog(
             systemManaged: systemManaged,
             all: all,
             onboardingDefault: onboardingDefault,
-            onboarding: onboarding
+            onboarding: onboarding.filter(all.contains)
         )
     }
 
@@ -304,9 +292,6 @@ struct BackendOption: Equatable {
     /// Models available for download and use.
     static let all = currentCatalog.all
 
-    /// The first-run default is Parakeet Unified (English), with Parakeet v3
-    /// (multilingual) as the second candidate; Apple Speech remains available
-    /// in the catalog but is not the onboarding default.
     static let onboardingDefault = currentCatalog.onboardingDefault
 
     /// Curated first-run choices. Experimental models are excluded by default.

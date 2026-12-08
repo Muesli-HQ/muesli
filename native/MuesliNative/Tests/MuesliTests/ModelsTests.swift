@@ -696,6 +696,10 @@ struct BackendOptionTests {
 
     @Test("onboarding prefers Parakeet Unified and v3 over Apple Speech")
     func onboardingModelChoices() {
+        let featured = [BackendOption.parakeetUnified, .cohereTranscribe, .muesliProASR]
+        #expect(BackendOption.onboarding.filter(\.recommended) == featured.filter(BackendOption.all.contains))
+        #expect(BackendOption.onboarding.filter { !$0.recommended } ==
+            [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual])
         #expect(BackendOption.onboarding.first == BackendOption.onboardingDefault)
         #expect(BackendOption.onboardingDefault == .parakeetUnified)
         #expect(BackendOption.onboarding.contains(.parakeetUnified))
