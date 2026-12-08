@@ -62,6 +62,10 @@ enum Qwen3PostProcessorOutputCleaner {
         pattern: #"(?im)(?:^\h*(?:[#>*-]+\h*)?(?:\*\*|__)?(\#(headingLabels))\b|\b(\#(headingLabels))\h*:)"#
     )
 
+    private static let headingsOnly = try! NSRegularExpression(
+        pattern: #"(?i)\A[\s#>*_-]*(?:(?:"# + headingLabels + #")[\h*_]*:[\s#>*_-]*)+\z"#
+    )
+
     enum HeadingPolicy {
         case remove
         case preserveDictated(String)
@@ -72,7 +76,9 @@ enum Qwen3PostProcessorOutputCleaner {
         let range = NSRange(text.startIndex..., in: text)
         let input: String
         switch policy {
-        case .preserveAll: return text
+        case .preserveAll:
+            // A heading without any body is an empty cleanup result; the caller keeps the ASR text.
+            return headingsOnly.firstMatch(in: text, range: range) == nil ? text : ""
         case .remove: return outputHeading.stringByReplacingMatches(in: text, range: range, withTemplate: "")
         case .preserveDictated(let transcript): input = transcript
         }

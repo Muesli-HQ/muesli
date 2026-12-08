@@ -736,6 +736,13 @@ extension GemmaNativeAudioTests {
                 input: input, model: .medGemma2, asrBackend: .medASR)
         }
 
+        for emptyNote in ["Output:", "Transcription:\n**Output:**\nResponse:", "<think>Formatting</think>\nOutput:"] {
+            #expect(throws: GemmaNativeAudioError.self) {
+                try GemmaNativeAudioTranscriber.validatedCleanupOutput(emptyNote, completed: true, input: input,
+                    model: .medGemma2, asrBackend: .medASR)
+            }
+        }
+
         // A custom prompt may request a heading even when the speaker did not dictate it.
         let heading = "Output: 300 mL"
         #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(heading, completed: true, input: "300 mL",
