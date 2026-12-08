@@ -253,6 +253,35 @@ struct BufferedLiveTranscriptionPolicyTests {
         }
     }
 
+    @Test("Cohere CTC word timings align to punctuated decoder text with monotonic timestamps")
+    func coherePreviewWindowAlignment() throws {
+        let ctcWords = [
+            SpeechSegment(start: 0.16, end: 0.40, text: "okay"),
+            SpeechSegment(start: 0.48, end: 0.72, text: "i'm"),
+            SpeechSegment(start: 0.72, end: 1.04, text: "trying"),
+            SpeechSegment(start: 1.04, end: 1.28, text: "two"),
+            SpeechSegment(start: 1.28, end: 1.76, text: "models"),
+        ]
+        let window = try CohereTranscribeUtils.alignPreviewWindow(
+            text: "Okay, I'm trying 2 models.",
+            ctcWords: ctcWords,
+            sampleCount: 32_000
+        )
+        #expect(window.text == "Okay, I'm trying 2 models.")
+        #expect(window.words.count == 5)
+        #expect(window.words[0].text == "Okay,")
+        #expect(window.words[0].start == 0.16)
+        #expect(window.words[3].text == " 2")
+        #expect(window.words[3].start >= window.words[2].end)
+        #expect(window.words[3].end <= window.words[4].start)
+        #expect(window.words[4].text == " models.")
+        #expect(window.words[4].end == 1.76)
+
+        #expect(throws: BufferedTranscriptionPreviewDeferral.missingWordTimings) {
+            _ = try CohereTranscribeUtils.alignPreviewWindow(text: "Hello", ctcWords: [], sampleCount: 16_000)
+        }
+    }
+
     @Test("Unified previews require loaded models and release their permit after cancellation")
     func unifiedPreviewPreconditions() async {
         let transcriber = ParakeetUnifiedTranscriber()

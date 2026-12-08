@@ -662,7 +662,7 @@ struct LiveDictationTextTargetTests {
         #expect(evidence.confirmsEmptyValue(raw))
         #expect(evidence.value == nil)
         #expect(evidence.characterCount == nil)
-        #expect(evidence.source == "codex_structure")
+        #expect(evidence.source == "prosemirror_structure")
         #expect(evidence.structuralStatus == "verified")
         #expect(!evidence.confirmsEmptyValue("Work with Codex"))
         #expect(!LiveDictationTextTarget.generatedPlaceholderEvidence(rawValue: raw, root: nil).confirmsEmptyValue(raw))
@@ -1718,11 +1718,10 @@ struct LiveDictationTextTargetTests {
         }
     }
 
-    @Test func codexEmptyLineSentinelPolicyIsExplicitAndExact() {
-        #expect(LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: "com.openai.codex"))
-        for bundle in [nil, "com.openai.codex.beta", "com.apple.TextEdit", "COM.OPENAI.CODEX"] {
-            #expect(!LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: bundle))
-        }
+    @Test func emptyLineSentinelPolicyMatchesTargetedPasteTransport() {
+        #expect(LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: .targetedPaste))
+        #expect(!LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: .axSelectedText))
+        #expect(!LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: .targetedKeyboard))
     }
 
     @Test func removedInitialSentinelSupportsFullPreviewRevisionAndFinalCleanup() async throws {
@@ -1944,16 +1943,23 @@ struct LiveDictationTextTargetTests {
     }
 
 
-    @Test func pasteTransportIsScopedToSupportedEditors() {
+    @Test func pasteTransportGeneralizesToWebAndRichTextEditors() {
         #expect(LiveDictationTextTarget.transport(for: "com.openai.codex") == .targetedPaste)
         let claude = "com.anthropic.claudefordesktop"
-        let editor = ["tiptap", "ProseMirror", "ProseMirror-focused"]
-        #expect(LiveDictationTextTarget.transport(for: claude, role: "AXTextArea", classes: editor) == .targetedPaste)
-        #expect(LiveDictationTextTarget.transport(for: claude, role: "AXTextField", classes: editor) == .axSelectedText)
+        let proseMirror = ["tiptap", "ProseMirror", "ProseMirror-focused"]
+        #expect(LiveDictationTextTarget.transport(for: claude, role: "AXTextArea", classes: proseMirror) == .targetedPaste)
+        #expect(LiveDictationTextTarget.transport(for: claude, role: "AXTextField", classes: proseMirror) == .axSelectedText)
         #expect(LiveDictationTextTarget.transport(for: claude, role: "AXTextArea") == .axSelectedText)
-        #expect(LiveDictationTextTarget.transport(for: "com.example.editor", role: "AXTextArea", classes: editor) == .axSelectedText)
-        #expect(LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: claude))
-        for id in [nil, "com.openai.codex.beta", "com.openai.chat", "com.apple.TextEdit"] as [String?] {
+        // Any Electron/Chromium/WebKit rich-text area routes to targetedPaste without per-app allowlisting.
+        for classes in [proseMirror, ["lexical"], ["ql-editor"], ["cm-content"], ["monaco-editor"], ["DraftEditor-root"]] {
+            #expect(LiveDictationTextTarget.transport(for: "com.example.editor", role: "AXTextArea", classes: classes) == .targetedPaste)
+            #expect(LiveDictationTextTarget.transport(for: "com.example.editor", role: "AXTextField", classes: classes) == .axSelectedText)
+        }
+        #expect(LiveDictationTextTarget.transport(for: "com.google.antigravity", role: "AXTextArea", isWebContent: true) == .targetedPaste)
+        #expect(LiveDictationTextTarget.transport(for: "com.google.antigravity", role: "AXTextField", isWebContent: true) == .axSelectedText)
+        // Native AppKit editors stay on silent AXSelectedText.
+        for id in [nil, "com.openai.codex.beta", "com.openai.chat", "com.apple.TextEdit", "com.apple.Notes"] as [String?] {
+            #expect(LiveDictationTextTarget.transport(for: id, role: "AXTextArea") == .axSelectedText)
             #expect(LiveDictationTextTarget.transport(for: id) == .axSelectedText)
         }
     }

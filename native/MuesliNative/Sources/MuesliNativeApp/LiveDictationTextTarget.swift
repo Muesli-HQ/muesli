@@ -29,7 +29,7 @@ final class LiveDictationTextTarget {
         }
 
         var source: String {
-            structurallyVerifiedRawValue != nil ? "codex_structure" : "placeholder_attribute"
+            structurallyVerifiedRawValue != nil ? "prosemirror_structure" : "placeholder_attribute"
         }
     }
 
@@ -101,18 +101,39 @@ final class LiveDictationTextTarget {
         case targetedPaste
     }
 
-    nonisolated static let claudeDesktopBundleID = "com.anthropic.claudefordesktop"
+    nonisolated static let codexDesktopBundleID = "com.openai.codex"
 
-    nonisolated static func transport(for bundleIdentifier: String?, role: String? = nil, classes: [String] = []) -> Transport {
-        if bundleIdentifier == "com.openai.codex" { return .targetedPaste }
-        // Claude's composer acknowledges AXSelectedText writes without updating its document.
-        if bundleIdentifier == claudeDesktopBundleID, role == kAXTextAreaRole,
-           classes.contains("tiptap"), classes.contains("ProseMirror") { return .targetedPaste }
+    nonisolated static let richTextEditorClasses: Set<String> = [
+        "ProseMirror",
+        "tiptap",
+        "lexical",
+        "LexicalEditor",
+        "ql-editor",
+        "cm-content",
+        "monaco-editor",
+        "slate-editor",
+        "DraftEditor-root",
+        "public-DraftEditor-content",
+    ]
+
+    nonisolated static func transport(
+        for bundleIdentifier: String?,
+        role: String? = nil,
+        classes: [String] = [],
+        isWebContent: Bool = false
+    ) -> Transport {
+        if bundleIdentifier == codexDesktopBundleID { return .targetedPaste }
+        // Chromium, Electron, and WebKit rich-text areas frequently acknowledge
+        // AXSelectedText writes without updating their document.
+        if role == kAXTextAreaRole,
+           isWebContent || !Self.richTextEditorClasses.isDisjoint(with: classes) {
+            return .targetedPaste
+        }
         return .axSelectedText
     }
 
-    nonisolated static func allowsEmptyLineSentinelRemoval(for bundleIdentifier: String?) -> Bool {
-        bundleIdentifier == "com.openai.codex" || bundleIdentifier == claudeDesktopBundleID
+    nonisolated static func allowsEmptyLineSentinelRemoval(for transport: Transport) -> Bool {
+        transport == .targetedPaste
     }
 
     enum FocusStatus: Equatable, Sendable {
@@ -957,6 +978,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
     let application: NSRunningApplication
     private let element: AXUIElement
     let transport: LiveDictationTextTarget.Transport
+    private let domClasses: [String]
     private let appElement: AXUIElement
     @MainActor private var observer: AXObserver?
     @MainActor private var activationObserver: NSObjectProtocol?
@@ -973,10 +995,11 @@ private final class AccessibilityTarget: @unchecked Sendable {
     private var isValid: Bool { validityLock.withLock { !invalidated } }
 
     private init(application: NSRunningApplication, element: AXUIElement, appElement: AXUIElement,
-                 transport: LiveDictationTextTarget.Transport) {
+                 transport: LiveDictationTextTarget.Transport, domClasses: [String] = []) {
         self.application = application
         self.element = element
         self.transport = transport
+        self.domClasses = domClasses
         self.appElement = appElement
     }
 
@@ -999,14 +1022,25 @@ private final class AccessibilityTarget: @unchecked Sendable {
                   let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
             let element = raw as! AXUIElement
             AXUIElementSetMessagingTimeout(element, 0.1)
-            var classes: CFTypeRef?
-            if app.bundleIdentifier == LiveDictationTextTarget.claudeDesktopBundleID {
-                AXUIElementCopyAttributeValue(element, "AXDOMClassList" as CFString, &classes)
-            }
-            let transport = LiveDictationTextTarget.transport(for: app.bundleIdentifier,
-                role: classes == nil ? nil : string(element, kAXRoleAttribute), classes: classes as? [String] ?? [])
+            let role = string(element, kAXRoleAttribute)
+            var rawClasses: CFTypeRef?
+            let hasDOMClassList = AXUIElementCopyAttributeValue(element, "AXDOMClassList" as CFString, &rawClasses) == .success
+            let domClasses = (rawClasses as? [String]) ?? []
+            let isWebContent = hasDOMClassList || (role == kAXTextAreaRole && hasWebAreaAncestor(element))
+            let transport = LiveDictationTextTarget.transport(
+                for: app.bundleIdentifier,
+                role: role,
+                classes: domClasses,
+                isWebContent: isWebContent
+            )
             guard supportsReplacement(element, transport: transport) else { return nil }
-            let target = AccessibilityTarget(application: app, element: element, appElement: appElement, transport: transport)
+            let target = AccessibilityTarget(
+                application: app,
+                element: element,
+                appElement: appElement,
+                transport: transport,
+                domClasses: domClasses
+            )
             guard target.focusStatus() == .focused, let snapshot = target.snapshot() else { return nil }
             target.initialSnapshot = snapshot
             if transport == .targetedPaste, snapshot.selection == NSRange(location: 0, length: 0) {
@@ -1017,6 +1051,24 @@ private final class AccessibilityTarget: @unchecked Sendable {
         guard !Task.isCancelled, let native,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return nil }
         return native
+    }
+
+    private static func hasWebAreaAncestor(_ element: AXUIElement, maxDepth: Int = 8) -> Bool {
+        var current = element
+        for _ in 0..<maxDepth {
+            var parentRaw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRaw) == .success,
+                  let parentRaw, CFGetTypeID(parentRaw) == AXUIElementGetTypeID() else {
+                return false
+            }
+            let parent = parentRaw as! AXUIElement
+            AXUIElementSetMessagingTimeout(parent, 0.1)
+            if string(parent, kAXRoleAttribute) == "AXWebArea" {
+                return true
+            }
+            current = parent
+        }
+        return false
     }
 
     private static func supportsReplacement(_ element: AXUIElement,
@@ -1034,10 +1086,42 @@ private final class AccessibilityTarget: @unchecked Sendable {
     }
 
     private func snapshot() -> LiveDictationTextTarget.Snapshot? {
-        guard isValid, let text = Self.string(element, kAXValueAttribute),
+        guard isValid, var text = Self.string(element, kAXValueAttribute),
               let range = DictationContextCapture.selectedTextRange(element),
               range.location >= 0, range.length >= 0 else { return nil }
+        if transport == .targetedPaste {
+            let rangeEnd = range.location + range.length
+            let reportedCount = Self.characterCount(element) ?? 0
+            let expectedLength = max(rangeEnd, reportedCount)
+            if expectedLength > text.utf16.count,
+               let fullText = Self.stringForRange(element, location: 0, length: expectedLength),
+               fullText.utf16.count >= text.utf16.count {
+                text = fullText
+            }
+        }
         return .init(text: text, selection: NSRange(location: range.location, length: range.length))
+    }
+
+    private static func characterCount(_ element: AXUIElement) -> Int? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &raw) == .success,
+              let number = raw as? NSNumber else { return nil }
+        let count = number.intValue
+        return count >= 0 ? count : nil
+    }
+
+    private static func stringForRange(_ element: AXUIElement, location: Int, length: Int) -> String? {
+        guard location >= 0, length > 0 else { return nil }
+        var cfRange = CFRange(location: location, length: length)
+        guard let rangeValue = AXValueCreate(.cfRange, &cfRange) else { return nil }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXStringForRangeParameterizedAttribute as CFString,
+            rangeValue,
+            &raw
+        ) == .success else { return nil }
+        return raw as? String
     }
 
     private func placeholderEvidence() -> LiveDictationTextTarget.PlaceholderEvidence {
@@ -1059,7 +1143,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
         var access = LiveDictationTextTarget.Access(
             snapshot: { [self] in initialSnapshot }, isFocused: { true },
             select: { _ in false }, replaceSelection: { _ in false }, transport: transport,
-            allowsEmptyLineSentinelRemoval: LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: application.bundleIdentifier),
+            allowsEmptyLineSentinelRemoval: LiveDictationTextTarget.allowsEmptyLineSentinelRemoval(for: transport),
             paste: transport != .axSelectedText ? { [self] text, validate, acknowledge, diagnostic in
                 await LiveDictationFinalPaste.perform(text: text, to: application.processIdentifier,
                     validateTarget: validate, acknowledge: acknowledge, onDiagnostic: diagnostic)
@@ -1116,7 +1200,10 @@ private final class AccessibilityTarget: @unchecked Sendable {
     }
 
     private func generatedPlaceholderEvidence() -> LiveDictationTextTarget.PlaceholderEvidence {
-        guard application.bundleIdentifier == "com.openai.codex", transport == .targetedPaste else { return .init() }
+        guard transport == .targetedPaste,
+              domClasses.contains("ProseMirror") || application.bundleIdentifier == LiveDictationTextTarget.codexDesktopBundleID else {
+            return .init()
+        }
         // This reader runs only at eligible capture and first-paste validation.
         // A provider timeout can overrun the deadline by one IPC (100 ms), never
         // by the whole subtree. No partial or unsupported read proves emptiness.
