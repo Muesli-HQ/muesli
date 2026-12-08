@@ -1817,6 +1817,7 @@ struct ComputerUseSettingsTests {
             try press("Right Shift")
             try press("F12")
             #expect(selected == .combination(modifiers: [.control, .shift], keyCode: 111))
+            #expect(visible("Control + Shift + F12"))
             #expect(!visible("A"))
             #expect(!visible("F20"))
             if toggle {
@@ -1824,6 +1825,7 @@ struct ComputerUseSettingsTests {
                 #expect(!visible("A"))
                 try press("F20")
                 #expect(selected == .combination(modifiers: [], keyCode: 90))
+                #expect(visible("F20"))
             } else {
                 try press("Fn")
                 try press("More shortcut options")

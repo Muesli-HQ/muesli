@@ -55,6 +55,22 @@ private extension HotkeyConfig {
     var modifierName: String { spokenKeycapName.components(separatedBy: " ").last ?? label }
 }
 
+private extension View {
+    func onboardingKeySurface(selected: Bool, background: Color) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        return self
+            .background {
+                shape.fill(background)
+                if selected { shape.fill(MuesliTheme.success.opacity(0.1)) }
+            }
+            .overlay {
+                shape.strokeBorder(selected ? MuesliTheme.successText : MuesliTheme.surfaceBorder,
+                                   lineWidth: selected ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
 /// Physical macOS key codes in keyboard order. The caps use the same legends as saved shortcuts.
 enum OnboardingKeyboard {
     static let leftBottomRow: [UInt16] = [63, 59, 58, 55]
@@ -130,9 +146,6 @@ struct OnboardingKeyPicker: View {
             if recording {
                 actionButton("Cancel key capture") { recorder.cancel() }
             } else if step == .modifiers {
-                if !toggleNeedsKey && message == nil {
-                    Text("Selected: " + selection.spokenKeycapName).font(MuesliTheme.body())
-                }
                 shortcutOptions
             } else {
                 Button("Back to modifiers") { resetPicker() }
@@ -250,7 +263,17 @@ struct OnboardingKeyPicker: View {
             HStack(spacing: 3) {
                 modifierCap(56)
                 Spacer(minLength: 0)
-                if composing { keys(OnboardingKeyboard.shiftRow) }
+                if composing {
+                    keys(OnboardingKeyboard.shiftRow)
+                } else if selection.isCombination && canContinue {
+                    Text(selection.displayLabel)
+                        .font(MuesliTheme.headline())
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .onboardingKeySurface(selected: true, background: MuesliTheme.backgroundRaised)
+                        .accessibilityLabel(selection.spokenKeycapName)
+                        .accessibilityAddTraits(.isSelected)
+                }
                 Spacer(minLength: 0)
                 modifierCap(60)
             }
@@ -271,7 +294,8 @@ struct OnboardingKeyPicker: View {
         let flag = ShortcutHotkeyPolicy.modifierFlag(for: code)
         let composing = step == .combination
         let holdOnly = code == 63 && (activation == .toggle || composing)
-        let selected = composing ? flag.map(flags.contains) == true : !holdOnly && (held == code || (activation == .pushToTalk && firstKey == code))
+        let selected = composing ? flag.map(flags.contains) == true
+            : canContinue && !selection.isCombination && selection.keyCode == code
         let legend = key.displayLabel.components(separatedBy: " ").last ?? key.modifierName
         return Button {
             if composing, let flag {
@@ -292,13 +316,7 @@ struct OnboardingKeyPicker: View {
                 }
             }
             .frame(width: composing ? 30 : 60, height: composing ? 26 : 49)
-            .background(selected ? MuesliTheme.surfaceSelected : MuesliTheme.backgroundRaised,
-                        in: RoundedRectangle(cornerRadius: 6))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(selected ? MuesliTheme.accent : MuesliTheme.surfaceBorder, lineWidth: selected ? 2 : 1)
-                    .allowsHitTesting(false)
-            }
+            .onboardingKeySurface(selected: selected, background: held == code ? MuesliTheme.surfaceSelected : MuesliTheme.backgroundRaised)
         }
         .buttonStyle(.plain)
         .disabled(holdOnly)
@@ -337,10 +355,10 @@ struct OnboardingKeyPicker: View {
                     Text(HotkeyConfig.keyLabel(for: code) ?? "")
                         .font(MuesliTheme.callout())
                         .frame(minWidth: code == 49 ? 50 : 25, maxWidth: code == 49 ? 114 : 35, minHeight: 26)
-                        .background(MuesliTheme.backgroundBase, in: RoundedRectangle(cornerRadius: 5))
-                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(MuesliTheme.surfaceBorder).allowsHitTesting(false) }
+                        .onboardingKeySurface(selected: selection == candidate, background: MuesliTheme.backgroundBase)
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == candidate ? .isSelected : [])
             }
         }
     }
