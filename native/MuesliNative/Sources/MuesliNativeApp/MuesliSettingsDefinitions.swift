@@ -198,6 +198,9 @@ extension MuesliController {
                 switch model {
                 case .gguf(let option): return (availability.map { $0.postProcessorIDs.contains(option.id) } ?? option.isDownloaded) && option.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible cleanup model first."
                 case .gemma4(let model):
+                    if model == .medGemma2, !self.medGemmaTerms.isAccepted {
+                        return "Review and accept MedGemma’s terms in Models first."
+                    }
                     guard BackendOption.gemma4LiteRT(model).isCompatible() else {
                         return "Gemma cleanup requires macOS 15 or later."
                     }

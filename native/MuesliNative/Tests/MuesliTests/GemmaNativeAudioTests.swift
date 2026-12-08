@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import MLX
+import MuesliCore
 import MLXGuidedGeneration
 @testable import MuesliNativeApp
 
@@ -113,7 +114,7 @@ struct GemmaNativeAudioTests {
             // A newly installed drafter enables MTP on the resident target without
             // requiring an app restart or changing the diagnostic policy.
             try FileManager.default.copyItem(
-                at: GemmaNativeAudioModels.artifactDirectory(GemmaNativeAudioModels.drafter(for: model)), to: missing)
+                at: GemmaNativeAudioModels.artifactDirectory(try #require(GemmaNativeAudioModels.drafter(for: model))), to: missing)
             let recovered = try await engine.generatePrompt(prompt, model: model, maxTokens: 64)
             #expect(recovered.completed && !recovered.raw.isEmpty)
             #expect((recovered.proposed ?? 0) > 0)
@@ -681,4 +682,53 @@ struct GemmaNativeAudioTests {
         await coordinator.unloadGemma4LiteRTTranscriber()
     }
 
+}
+
+extension GemmaNativeAudioTests {
+    @Test func medGemmaIsMedicalCleanupOnly() throws {
+        let model = Gemma4LiteRTModel.medGemma2
+        #expect(Gemma4LiteRTModel.resolved(model.repoID) == model)
+        #expect(model.isCleanupOnly && GemmaNativeAudioModels.drafter(for: model) == nil)
+        #expect(!BackendOption.gemma4LiteRT(model).supportsDictation)
+        #expect(TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: .medASR))
+        #expect(!Gemma4LiteRTModel.generalPurpose.contains(model))
+        #expect(!BackendOption.all.contains(.gemma4LiteRT(model)))
+        #expect(BackendOption.incompatibleDownloadedOptions([model.repoID], currentOSVersion: .init(majorVersion: 14, minorVersion: 2, patchVersion: 0)).contains(.gemma4LiteRT(model)))
+        guard #available(macOS 15, *) else { return }
+        let request = Gemma4LiteRTTranscriber.cleanupRequest("no chest pain", systemPrompt: "Keep my phrasing.", appContext: nil, model: model)
+        #expect(request.contains("Keep my phrasing.") && request.contains("no chest pain"))
+        #expect(HealthAIModelLicense.medGemma.recordURL != MedASRLicense.shared.recordURL)
+        #expect(try HealthAIModelLicense.agreementText(for: .medGemma).contains("redistribution of MedGemma 2"))
+    }
+
+    @Test func medGemmaRequiresTermsBeforeLoading() async {
+        guard #available(macOS 15, *) else { return }
+        let license = HealthAIModelLicense(model: .medGemma, recordURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let engine = GemmaNativeAudioTranscriber(medGemmaLicense: license)
+        await #expect(throws: MedASRLicenseError.self) { try await engine.prepare(model: .medGemma2) }
+    }
+
+    @Test func medGemmaClinicalCleanupSmoke() async throws {
+        guard #available(macOS 15, *), ProcessInfo.processInfo.environment["MUESLI_MEDGEMMA_ACCEPT_TERMS_AND_TEST"] == "1" else { return }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let license = HealthAIModelLicense(model: .medGemma, recordURL: directory.appendingPathComponent("terms.json"))
+        try license.accept()
+        let engine = GemmaNativeAudioTranscriber(medGemmaLicense: license)
+        do {
+            for (input, required) in [
+                ("um the patient denies chest pain and takes metformin 500 mg twice daily", ["denies chest pain", "metformin", "500 mg", "twice daily"]),
+                ("there is no fracture of the left wrist", ["no fracture", "left wrist"]),
+            ] {
+                let result = try await engine.cleanTranscript(input, systemPrompt: PostProcessorOption.defaultSystemPrompt,
+                    appContext: nil, model: .medGemma2)
+                #expect(!result.didFallback)
+                for phrase in required { #expect(result.text.localizedCaseInsensitiveContains(phrase), "Output: \(result.text)") }
+            }
+        } catch {
+            await engine.shutdown()
+            throw error
+        }
+        await engine.shutdown()
+    }
 }

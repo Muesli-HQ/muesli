@@ -78,7 +78,27 @@ enum GemmaNativeAudioModels {
         ("tokenizer.json", 32169626, "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"),
         ("tokenizer_config.json", 2750, "47a25a81fe589682f4e3ca0b580943a70e241c599b463c1fe1954419dc0a4b6f")
     ])
-    static func descriptor(for model: Gemma4LiteRTModel) -> ManagedCleanupModel { model.isCleanupOnly ? cleanup : (model == .e4b ? e4b : e2b) }
+    static let medGemma2 = ManagedCleanupModel("nativ-community/medgemma-2-E4B-it-4bit", "1725bb00c8aad205f79ccb810c8bdfe24b8c1960", [
+        ("model.safetensors", 5155278977, "cda531ee8466e0faee11f73b8aa3dc4e1528f22147be659183e53ee35ed14d20"),
+        ("config.json", 6778, "c3f5155c176c9a64eb552ad9072882972c73badd84ade78ffbd7059d16fe026d"),
+        ("generation_config.json", 204, "098fa7dccb5c1cc397998b9ec6110e6ecf4863301b9d9ed3de46cdd5578a1ff8"),
+        ("model.safetensors.index.json", 229778, "fa8218fe4ee68b6d14bb0830c3942aed096b29c88f4c3c498fe028fb17592683"),
+        ("tokenizer.json", 32169626, "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"),
+        ("tokenizer_config.json", 3082, "e1362ea24e613159d88c857b109c03d0f4e9e5134d3f6dbdc46a2a45caa8becf"),
+        ("chat_template.jinja", 18569, "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5"),
+        ("LICENSE", 11607, "c3fc26347fa4d74b0c0db106f2ed098067ccf24c3ffd0a9fd53b18353db22476"),
+        ("NOTICE", 167, "1346e18aec4af99612978ac0bedbefa4eac677d8fe0054b5170b92bea4e73bcf"),
+        ("PROHIBITED_USE_POLICY.txt", 3893, "d3df06af296d1ca4899c547b869448c32fa51900f2d4bc26b434d4ce2dc0c048"),
+        ("MODIFICATIONS.txt", 588, "08baaf74cec21fd1a0a22db4c303e61a7a0d4488b6e389e66275bf7726e588b7")
+    ])
+    static func descriptor(for model: Gemma4LiteRTModel) -> ManagedCleanupModel {
+        switch model {
+        case .e2b: e2b
+        case .e4b: e4b
+        case .muesliCleanupV2: cleanup
+        case .medGemma2: medGemma2
+        }
+    }
     static func overrideDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
         guard let path = environment["MUESLI_GEMMA_MLX_MODEL_DIR"], !path.isEmpty else { return nil }
         return URL(fileURLWithPath: path, isDirectory: true)
@@ -94,6 +114,7 @@ enum GemmaNativeAudioModels {
     }
     static func ensureDownloaded(_ model: Gemma4LiteRTModel, progress: ((Double, String?) -> Void)? = nil,
                                  progressSnapshot: ModelDownloadProgressHandler? = nil) async throws -> URL {
+        if model == .medGemma2 { try HealthAIModelLicense.medGemma.requireAcceptance() }
         let target = descriptor(for: model)
         let destination = directory(for: model)
         if ManagedASRModelDownloader.localOnly {
@@ -108,8 +129,8 @@ enum GemmaNativeAudioModels {
                 progressSnapshot?(snapshot)
             }
         }
+        guard let assistant = drafter(for: model) else { return destination.appendingPathComponent(target.modelFilename) }
         let block = try await GemmaMTPPolicy.optionalDrafterBlock(requested: GemmaMTPPolicy.blockSize()) {
-            let assistant = drafter(for: model)
             try await ModelDownloadCoordinator.shared.download(assistant.manifest(id: assistant.repoID + "-drafter"), to: artifactDirectory(assistant), cancelWhenUnobserved: true) { snapshot in
                 progress?(snapshot.fractionCompleted ?? 0, "Downloading \(model.label) MTP weights")
                 progressSnapshot?(snapshot)
@@ -135,7 +156,13 @@ enum GemmaNativeAudioModels {
         ("tokenizer.json", 32169440, "75a6583c1a418e2bbd79c60d95d28e0f5bf549ad3f2990b5bdb5238c6c2bf70c"),
         ("tokenizer_config.json", 822, "089594a3924fcfd4cb1c596a7906fbf476193519e5198f780912eed02b177e42")
     ])
-    static func drafter(for model: Gemma4LiteRTModel) -> ManagedCleanupModel { model == .e4b ? e4bDrafter : e2bDrafter }
+    static func drafter(for model: Gemma4LiteRTModel) -> ManagedCleanupModel? {
+        switch model {
+        case .e2b, .muesliCleanupV2: e2bDrafter
+        case .e4b: e4bDrafter
+        case .medGemma2: nil
+        }
+    }
 
 }
 

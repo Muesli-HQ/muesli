@@ -1049,6 +1049,7 @@ public final class MuesliController: NSObject {
     private var bridgeCompanionDiscoveryActivity: NSObjectProtocol?
     var hasStarted = false
     let medASRTerms = MedASRTermsState()
+    let medGemmaTerms = MedASRTermsState()
     private var dictationRecoveryTask: Task<Void, Never>?
     private var pendingDictationAudioSaves: [UUID: Task<Void, Never>] = [:]
     private var streamingRecoveryAlertID: UUID?
@@ -1185,7 +1186,7 @@ public final class MuesliController: NSObject {
 
     func start() {
         hasStarted = true
-        Task { await medASRTerms.refresh() }
+        Task { await refreshHealthAIModelTerms() }
         MuesliController.current = self
         startChatService()
         startSettingsService()
@@ -3003,7 +3004,7 @@ public final class MuesliController: NSObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                Task { [weak self] in await self?.medASRTerms.refresh() }
+                Task { [weak self] in await self?.refreshHealthAIModelTerms() }
                 self?.refreshInteractionPermissionSnapshot()
                 self?.offerPermissionRestartAfterSettings()
                 self?.refreshChatGPTAuthenticationStatus()
@@ -3642,11 +3643,20 @@ public final class MuesliController: NSObject {
         updateConfig { $0.launchAtLogin = reconciled.launchAtLogin }
     }
 
+    func refreshHealthAIModelTerms() async {
+        await medASRTerms.refresh()
+        await medGemmaTerms.refresh { HealthAIModelLicense.medGemma.isAccepted }
+    }
+
     /// Manual UI only; canonical voice choices reject unaccepted terms first.
     func requestMedASRLicense(onAccepted: @escaping () -> Void) {
+        requestHealthAIModelLicense(.shared, onAccepted: onAccepted)
+    }
+
+    func requestHealthAIModelLicense(_ license: HealthAIModelLicense, onAccepted: @escaping () -> Void) {
         Task { [weak self] in
             guard let self else { return }
-            await MedASRTermsPresentation.request(present: { [weak self] alert, completion in
+            await MedASRTermsPresentation.request(license: license, present: { [weak self] alert, completion in
                 guard let self else { return }
                 if let host = self.alertPresentationWindow(showHistoryIfNeeded: true),
                    let sheet = host.attachedSheet {
@@ -3654,12 +3664,12 @@ public final class MuesliController: NSObject {
                     sheet.makeKeyAndOrderFront(nil)
                     return
                 }
-                self.presentAlert(alert, fallbackLogContext: "MedASR terms",
+                self.presentAlert(alert, fallbackLogContext: "\(license.model.rawValue) terms",
                     includeInformativeTextInFallbackLog: false) { response in
                     Task { await completion(response) }
                 }
             }, onAccepted: {
-                self.medASRTerms.didAccept()
+                (license.model == .medGemma ? self.medGemmaTerms : self.medASRTerms).didAccept()
                 onAccepted()
             })
         }
@@ -4368,6 +4378,10 @@ public final class MuesliController: NSObject {
     }
 
     func selectGemma4PostProcessor(_ model: Gemma4LiteRTModel) {
+        if model == .medGemma2, !medGemmaTerms.isAccepted {
+            requestHealthAIModelLicense(.medGemma) { [weak self] in self?.selectGemma4PostProcessor(model) }
+            return
+        }
         guard TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: selectedBackend) else {
             presentErrorAlert(
                 title: "Cleanup model unavailable",

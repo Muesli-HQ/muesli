@@ -31,19 +31,19 @@ enum MedASRTermsPresentation {
 
     /// Returns immediately. A sheet response, not a nested app-wide modal loop,
     /// records acceptance and resumes the explicit user action.
-    static func request(license: MedASRLicense = .shared, present: @escaping Presenter,
+    static func request(license: HealthAIModelLicense = .shared, present: @escaping Presenter,
                         onAccepted: @escaping () -> Void) async {
         let accepted = await Task.detached(priority: .userInitiated) { license.isAccepted }.value
         guard !Task.isCancelled else { return }
         if accepted { onAccepted(); return }
         do {
             let text = try await Task.detached(priority: .userInitiated) {
-                try MedASRLicense.agreementText()
+                try HealthAIModelLicense.agreementText(for: license.model)
             }.value
             guard !Task.isCancelled else { return }
             let alert = NSAlert()
-            alert.messageText = "MedASR terms"
-            alert.informativeText = "Review Google's terms before using MedASR."
+            alert.messageText = "\(license.model.rawValue) terms"
+            alert.informativeText = "Review Google's terms before using \(license.model.rawValue)."
             alert.addButton(withTitle: "Agree & Continue")
             alert.addButton(withTitle: "Cancel")
             alert.accessoryView = scrollView(text: text)
@@ -85,7 +85,7 @@ enum MedASRTermsPresentation {
         // CGFloat.greatestFiniteMagnitude can produce an empty used rect in AppKit.
         content.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: 1_000_000)
         content.textContainer?.widthTracksTextView = true
-        content.setAccessibilityLabel("Google MedASR terms and use restrictions")
+        content.setAccessibilityLabel("Google model terms and use restrictions")
         scroll.documentView = content
         content.string = text
         if let container = content.textContainer, let manager = content.layoutManager {

@@ -61,7 +61,11 @@ actor GemmaNativeAudioTranscriber {
     private static let e4bEngine = GemmaNativeAudioTranscriber()
     private static let cleanupEngine = GemmaNativeAudioTranscriber()
     static func shared(for model: Gemma4LiteRTModel) -> GemmaNativeAudioTranscriber {
-        switch model { case .e2b: e2bEngine; case .e4b: e4bEngine; case .muesliCleanupV2: cleanupEngine }
+        switch model { case .e2b: e2bEngine; case .e4b: e4bEngine; case .medGemma2, .muesliCleanupV2: cleanupEngine }
+    }
+
+    static func shutdownAll() async {
+        for engine in [e2bEngine, e4bEngine, cleanupEngine] { await engine.shutdown() }
     }
 
     struct Result: Sendable, Codable {
@@ -91,20 +95,20 @@ actor GemmaNativeAudioTranscriber {
     private var warmedText = false
     private var vad: VadManager?
     private var drafter: (model: Gemma4LiteRTModel, value: any MTPDrafterModel)?
+    private let medGemmaLicense: HealthAIModelLicense
     // An environment override keeps paired developer benchmarks independent of saved settings.
     private let mtpBlock: Int
-    private let drafterDirectory: @Sendable (Gemma4LiteRTModel) -> URL
-    init(mtpBlock: Int? = nil, drafterDirectory: @escaping @Sendable (Gemma4LiteRTModel) -> URL = {
-        GemmaNativeAudioModels.artifactDirectory(GemmaNativeAudioModels.drafter(for: $0))
-    }) {
+    private let drafterDirectory: (@Sendable (Gemma4LiteRTModel) -> URL)?
+    init(mtpBlock: Int? = nil, medGemmaLicense: HealthAIModelLicense = .medGemma,
+         drafterDirectory: (@Sendable (Gemma4LiteRTModel) -> URL)? = nil) {
+        self.medGemmaLicense = medGemmaLicense
         self.mtpBlock = mtpBlock ?? GemmaMTPPolicy.blockSize()
         self.drafterDirectory = drafterDirectory
     }
-    private func loadDrafter(model: Gemma4LiteRTModel) async throws {
+    private func loadDrafter(model: Gemma4LiteRTModel, artifact: ManagedCleanupModel) async throws {
         if drafter?.model == model { return }
         drafter = nil
-        let artifact = GemmaNativeAudioModels.drafter(for: model)
-        let directory = drafterDirectory(model)
+        let directory = drafterDirectory?(model) ?? GemmaNativeAudioModels.artifactDirectory(artifact)
         try artifact.validate(modelURL: directory.appendingPathComponent(artifact.modelFilename))
         let config = try JSONDecoder().decode(Gemma4AssistantConfiguration.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
         let draft = Gemma4AssistantDraftModel(config)
@@ -113,8 +117,9 @@ actor GemmaNativeAudioTranscriber {
         drafter = (model, draft)
     }
     private func effectiveBlock(model: Gemma4LiteRTModel, requested: Int) async throws -> Int {
+        guard let artifact = GemmaNativeAudioModels.drafter(for: model) else { return 1 }
         let block = try await GemmaMTPPolicy.optionalDrafterBlock(requested: requested) {
-            do { try await self.loadDrafter(model: model) }
+            do { try await self.loadDrafter(model: model, artifact: artifact) }
             catch {
                 log("drafter_load_failed model=\(model.label) error=\(error.localizedDescription)")
                 throw error
@@ -177,7 +182,7 @@ actor GemmaNativeAudioTranscriber {
             warmedAudio = true; didWork = true
         }
         if text && !warmedText {
-            let prompt = model.isCleanupOnly
+            let prompt = model == .muesliCleanupV2
                 ? CleanupMLXEvaluation.Model.gemma.prompt("The model is ready.", context: nil)
                 : Self.framed(system: QuilTransformationPrompt.system, user: QuilTransformationPrompt.userPrompt(selectedText: "The model is ready.", instruction: "Convert to uppercase."))
             let ids = state.context.tokenizer.encode(text: prompt, addSpecialTokens: false)
@@ -189,6 +194,7 @@ actor GemmaNativeAudioTranscriber {
     }
 
     private func prepareLocked(model: Gemma4LiteRTModel) async throws {
+        if model == .medGemma2 { try medGemmaLicense.requireAcceptance() }
         if loaded?.model == model { return }
         // Release the old model before materializing the other multi-GB checkpoint.
         loaded = nil
@@ -214,9 +220,12 @@ actor GemmaNativeAudioTranscriber {
         let backbone = Gemma4Unified(config)
         let baseConfig = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         var weights = try MLX.loadArrays(url: directory.appendingPathComponent("model.safetensors"))
-        let tower = weights.filter { $0.key.hasPrefix("audio_tower.") }
-        let encoder = try audioConfig.map { try GemmaAudioEncoder(config: $0, weights: tower) }
-        eval(Array(tower.values))
+        let encoder = try audioConfig.map { audioConfig in
+            let tower = weights.filter { $0.key.hasPrefix("audio_tower.") }
+            let encoder = try GemmaAudioEncoder(config: audioConfig, weights: tower)
+            eval(Array(tower.values))
+            return encoder
+        }
         weights = backbone.sanitize(weights: weights.filter { !$0.key.hasPrefix("audio_tower.") && !$0.key.hasPrefix("vision_tower.") })
         quantize(model: backbone) { path, _ in
             weights[path + ".scales"] == nil ? nil : baseConfig.perLayerQuantization?.quantization(layer: path)?.asTuple
@@ -319,6 +328,7 @@ actor GemmaNativeAudioTranscriber {
     }
 
     func transcribe(wavURL: URL, model: Gemma4LiteRTModel, mtpBlockOverride: Int? = nil, systemPrompt: String? = nil, userPrompt: String? = nil, maxOutputTokens: Int = Int(Gemma4LiteRTTranscriber.maxOutputTokens), toolsJSON: String? = nil) async throws -> Result {
+        guard !model.isCleanupOnly else { throw GemmaNativeAudioError.invalidResponse }
         await acquire(); defer { release() }
         try Task.checkCancellation()
         let start = Date()
@@ -559,8 +569,8 @@ actor GemmaNativeAudioTranscriber {
         let request = Gemma4LiteRTTranscriber.cleanupRequest(text, systemPrompt: systemPrompt, appContext: appContext, model: model)
         TranscriptCleanupDebugLogger.prompt(request)
         let effectiveSystem = TranscriptCleanupClient.systemPromptWithAppContextGuidance(systemPrompt, appContext: appContext)
-        let result = try await generatePrompt(Self.framed(system: model.isCleanupOnly ? nil : effectiveSystem, user: request), model: model, maxTokens: max(1, Int(maxOutputTokens)))
-        if model.isCleanupOnly {
+        let result = try await generatePrompt(Self.framed(system: model == .muesliCleanupV2 ? nil : effectiveSystem, user: request), model: model, maxTokens: max(1, Int(maxOutputTokens)))
+        if model == .muesliCleanupV2 {
             let guarded = MuesliCleanupV2Prompt.guardResult(result.raw, input: text, generationCompleted: result.completed)
             return (guarded.text, result.raw, result.seconds, guarded.didFallback)
         }

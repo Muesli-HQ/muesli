@@ -165,6 +165,8 @@ When the same phrase is saved in more than one place, its use as a shortcut’s 
 
 Choose and download models in the **Models** tab. English defaults to Parakeet Unified; multilingual options include Parakeet v3 and the families below.
 
+For English medical dictation, we recommend pairing **MedASR** in **Models → Dictation** with **MedGemma 2 E4B** in **Models → Cleanup** and enabling **AI transcript cleanup** in **Settings → Dictations**.
+
 | Model family | Options | Approximate download |
 |---|---|---|
 | Muesli Pro ASR | One-pass English dictation and cleanup with key-term and app context; Muesli Pro (MLX 8-bit) or Muesli Lite (MLX 4-bit); macOS 15+ | 2.1 GB / 1.2 GB |

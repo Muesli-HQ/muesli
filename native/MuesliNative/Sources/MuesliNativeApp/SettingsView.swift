@@ -336,7 +336,7 @@ struct SettingsView: View {
         (appState.selectedPostProcessorBackend == .local
             && appState.activePostProcessor.inputFormat != .configurable)
             || (appState.selectedPostProcessorBackend == .gemma4LiteRT
-                && Gemma4LiteRTModel.resolved(appState.config.postProcessorGemmaModel).isCleanupOnly)
+                && Gemma4LiteRTModel.resolved(appState.config.postProcessorGemmaModel) == .muesliCleanupV2)
     }
 
     private var gemmaCleanupIsUnavailable: Bool {
