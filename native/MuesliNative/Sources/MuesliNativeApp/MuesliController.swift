@@ -1049,6 +1049,7 @@ public final class MuesliController: NSObject {
     private var bridgeCompanionDiscoveryActivity: NSObjectProtocol?
     var hasStarted = false
     let medASRTerms = MedASRTermsState()
+    let medGemmaTerms = MedASRTermsState()
     private var dictationRecoveryTask: Task<Void, Never>?
     private var pendingDictationAudioSaves: [UUID: Task<Void, Never>] = [:]
     private var streamingRecoveryAlertID: UUID?
@@ -1185,7 +1186,7 @@ public final class MuesliController: NSObject {
 
     func start() {
         hasStarted = true
-        Task { await medASRTerms.refresh() }
+        Task { await refreshHealthAIModelTerms() }
         MuesliController.current = self
         startChatService()
         startSettingsService()
@@ -3003,7 +3004,7 @@ public final class MuesliController: NSObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                Task { [weak self] in await self?.medASRTerms.refresh() }
+                Task { [weak self] in await self?.refreshHealthAIModelTerms() }
                 self?.refreshInteractionPermissionSnapshot()
                 self?.offerPermissionRestartAfterSettings()
                 self?.refreshChatGPTAuthenticationStatus()
@@ -3642,11 +3643,22 @@ public final class MuesliController: NSObject {
         updateConfig { $0.launchAtLogin = reconciled.launchAtLogin }
     }
 
-    /// Manual UI only; canonical voice choices reject unaccepted terms first.
-    func requestMedASRLicense(onAccepted: @escaping () -> Void) {
+    func refreshHealthAIModelTerms() async {
+        await medASRTerms.refresh()
+        await medGemmaTerms.refresh { HealthAIModelLicense.medGemma.isAccepted }
+    }
+
+    func modelSetupPrerequisite(for option: BackendOption) -> BackendOption.SetupPrerequisite? {
+        option.setupPrerequisite(currentOSVersion: modelOSVersion) { license in
+            (license.model == .medGemma ? medGemmaTerms : medASRTerms).isAccepted
+        }
+    }
+
+    /// Manual UI only. CLI and voice settings report the prerequisite without opening a sheet.
+    func requestHealthAIModelLicense(_ license: HealthAIModelLicense, onAccepted: @escaping () -> Void) {
         Task { [weak self] in
             guard let self else { return }
-            await MedASRTermsPresentation.request(present: { [weak self] alert, completion in
+            await MedASRTermsPresentation.request(license: license, present: { [weak self] alert, completion in
                 guard let self else { return }
                 if let host = self.alertPresentationWindow(showHistoryIfNeeded: true),
                    let sheet = host.attachedSheet {
@@ -3654,12 +3666,12 @@ public final class MuesliController: NSObject {
                     sheet.makeKeyAndOrderFront(nil)
                     return
                 }
-                self.presentAlert(alert, fallbackLogContext: "MedASR terms",
+                self.presentAlert(alert, fallbackLogContext: "\(license.model.rawValue) terms",
                     includeInformativeTextInFallbackLog: false) { response in
                     Task { await completion(response) }
                 }
             }, onAccepted: {
-                self.medASRTerms.didAccept()
+                (license.model == .medGemma ? self.medGemmaTerms : self.medASRTerms).didAccept()
                 onAccepted()
             })
         }
@@ -3827,16 +3839,15 @@ public final class MuesliController: NSObject {
         _ option: BackendOption,
         makePrimaryDictationModel: Bool
     ) {
-        guard option.supportsDictation, option.isCompatible(currentOSVersion: modelOSVersion),
-              ensureNoMeetingRetranscription() else { return }
-        if option == .medASR, !medASRTerms.isAccepted {
-            let previous = appState.selectedBackend
-            let provider = config.dictationProvider
-            requestMedASRLicense { [weak self] in
-                guard let self, self.appState.selectedBackend == previous,
-                      self.config.dictationProvider == provider else { return }
-                self.selectBackend(option, makePrimaryDictationModel: makePrimaryDictationModel)
-            }
+        guard option.supportsDictation else { return }
+        let prerequisite = modelSetupPrerequisite(for: option)
+        if case .unsupported = prerequisite { return }
+        guard ensureNoMeetingRetranscription() else { return }
+        if case .terms(let license) = prerequisite {
+            requestHealthAIModelLicense(license, onAccepted: MedASRTermsPresentation.resumeSelection(
+                current: { (self.config.dictationProvider, self.appState.selectedBackend) },
+                perform: { self.selectBackend(option, makePrimaryDictationModel: makePrimaryDictationModel) }
+            ))
             return
         }
         let replacesGemmaCleanup = !selectedPostProcessorBackend.isCompatible(with: option)
@@ -4368,6 +4379,17 @@ public final class MuesliController: NSObject {
     }
 
     func selectGemma4PostProcessor(_ model: Gemma4LiteRTModel) {
+        if let prerequisite = modelSetupPrerequisite(for: .gemma4LiteRT(model)) {
+            guard case .terms(let license) = prerequisite else { return }
+            requestHealthAIModelLicense(license, onAccepted: MedASRTermsPresentation.resumeSelection(
+                current: {
+                    let backend = self.selectedPostProcessorBackend
+                    return (backend, TranscriptCleanupClient.configuredModel(for: backend, config: self.config))
+                },
+                perform: { self.selectGemma4PostProcessor(model) }
+            ))
+            return
+        }
         guard TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: selectedBackend) else {
             presentErrorAlert(
                 title: "Cleanup model unavailable",

@@ -1078,6 +1078,13 @@ actor TranscriptionCoordinator {
             [.onboarding, .modelLibrary].contains(meetingHelperTrigger) ? .model_setup : nil,
             fields: [.stage: .setup], model: .catalog(provider: backend.backend, model: backend.model)) {
 
+        if meetingHelperTrigger == .modelLibrary, backend.backend == "gemma4-litert" {
+            // Downloading from a model card must not replace the engine serving the selected model.
+            try Task.checkCancellation()
+            try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
+            try Task.checkCancellation()
+            return
+        }
         if backend.backend == "medasr" { try MedASRLicense.shared.requireAcceptance() }
         if backend.backend == "medasr", meetingHelperTrigger == .modelLibrary {
             try await libraryModelPreparation.run {
@@ -2055,10 +2062,10 @@ actor TranscriptionCoordinator {
             let cleanup: (text: String, rawOutput: String, processingTime: Double, didFallback: Bool)
             if GemmaNativeAudioPolicy.isEnabled(for: model) {
                 cleanup = try await nativeGemma(for: model).cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             } else {
                 cleanup = try await gemma4LiteRTTranscriber.cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             }
             let elapsedMs = cleanup.processingTime * 1000
             let trimmed = cleanup.text.trimmingCharacters(in: .whitespacesAndNewlines)

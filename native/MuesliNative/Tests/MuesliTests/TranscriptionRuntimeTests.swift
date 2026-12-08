@@ -211,6 +211,34 @@ struct InferenceGateTests {
 @Suite("TranscriptionCoordinator routing")
 struct TranscriptionCoordinatorTests {
 
+    @Test("Downloading a Gemma model verifies files without preparing the runtime",
+          arguments: Gemma4LiteRTModel.allCases)
+    func gemmaLibraryDownload(_ model: Gemma4LiteRTModel) async throws {
+        let downloads = TranscriptionLifecycleTestCounter()
+        let coordinator = TranscriptionCoordinator(modelLibraryFileDownload: { backend, modelID, _, _ in
+            #expect(backend == "gemma4-litert" && modelID == model.repoID)
+            await downloads.increment()
+        })
+        await coordinator.testingInstallASR(prepare: { _ in
+            Issue.record("A library download tried to load the Gemma engine")
+        }, infer: { _, _ in .init(text: "", segments: []) })
+        try await coordinator.preloadRequired(backend: .gemma4LiteRT(model),
+            includeMeetingHelpers: false, meetingHelperTrigger: .modelLibrary)
+        #expect(await downloads.value == 1)
+    }
+
+    @Test("Gemma library downloads propagate file verification failures")
+    func gemmaLibraryVerificationFailure() async {
+        enum Failure: Error { case invalidChecksum }
+        let coordinator = TranscriptionCoordinator(modelLibraryFileDownload: { _, _, _, _ in
+            throw Failure.invalidChecksum
+        })
+        await #expect(throws: Failure.invalidChecksum) {
+            try await coordinator.preloadRequired(backend: .gemma4LiteRT(.medGemma2),
+                includeMeetingHelpers: false, meetingHelperTrigger: .modelLibrary)
+        }
+    }
+
     @Test("self-preparing file backends route without coordinator preparation",
           arguments: ["bodhan", "apple-speech", "nemotron35", "cohere", "gemma4-litert"])
     func selfPreparingFileRouting(backend: String) async throws {

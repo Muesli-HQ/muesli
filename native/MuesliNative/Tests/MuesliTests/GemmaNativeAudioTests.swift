@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import MLX
+import MuesliCore
 import MLXGuidedGeneration
 @testable import MuesliNativeApp
 
@@ -113,7 +114,7 @@ struct GemmaNativeAudioTests {
             // A newly installed drafter enables MTP on the resident target without
             // requiring an app restart or changing the diagnostic policy.
             try FileManager.default.copyItem(
-                at: GemmaNativeAudioModels.artifactDirectory(GemmaNativeAudioModels.drafter(for: model)), to: missing)
+                at: GemmaNativeAudioModels.artifactDirectory(try #require(GemmaNativeAudioModels.drafter(for: model))), to: missing)
             let recovered = try await engine.generatePrompt(prompt, model: model, maxTokens: 64)
             #expect(recovered.completed && !recovered.raw.isEmpty)
             #expect((recovered.proposed ?? 0) > 0)
@@ -681,4 +682,114 @@ struct GemmaNativeAudioTests {
         await coordinator.unloadGemma4LiteRTTranscriber()
     }
 
+}
+
+extension GemmaNativeAudioTests {
+    @Test func medGemmaIsMedicalCleanupOnly() throws {
+        let model = Gemma4LiteRTModel.medGemma2
+        #expect(Gemma4LiteRTModel.resolved(model.repoID) == model)
+        #expect(model.isCleanupOnly && GemmaNativeAudioModels.drafter(for: model) == nil)
+        #expect(!BackendOption.gemma4LiteRT(model).supportsDictation)
+        #expect(TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: .medASR))
+        #expect(!Gemma4LiteRTModel.generalPurpose.contains(model))
+        #expect(!BackendOption.all.contains(.gemma4LiteRT(model)))
+        #expect(BackendOption.incompatibleDownloadedOptions([model.repoID], currentOSVersion: .init(majorVersion: 14, minorVersion: 2, patchVersion: 0)).contains(.gemma4LiteRT(model)))
+        guard #available(macOS 15, *) else { return }
+        let request = Gemma4LiteRTTranscriber.cleanupRequest("no chest pain", systemPrompt: "Keep my phrasing.", appContext: nil, model: model)
+        #expect(request.contains("Keep my phrasing.") && request.contains("no chest pain"))
+        #expect(HealthAIModelLicense.medGemma.recordURL != MedASRLicense.shared.recordURL)
+        #expect(try HealthAIModelLicense.agreementText(for: .medGemma).contains("redistribution of MedGemma 2"))
+    }
+
+    @Test func medGemmaRequiresTermsBeforeLoading() async {
+        guard #available(macOS 15, *) else { return }
+        let license = HealthAIModelLicense(model: .medGemma, recordURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let engine = GemmaNativeAudioTranscriber(medGemmaLicense: license)
+        if BackendOption.gemma4LiteRT(.medGemma2).isCompatible() {
+            await #expect(throws: MedASRLicenseError.self) { try await engine.prepare(model: .medGemma2) }
+        } else {
+            await #expect(throws: NativeFileTranscriptionError.self) { try await engine.prepare(model: .medGemma2) }
+        }
+    }
+
+    @Test func medGemmaPreservesDictatedHeadingsAndRemovesAddedWrappers() throws {
+        guard #available(macOS 15, *) else { return }
+        let note = "Intake: 500 mL\nOutput: 300 mL\nResponse: improved."
+        for raw in [note, "Transcription:\n" + note, "Output:\n" + note] {
+            #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(raw, completed: true, input: note, model: .medGemma2) == note)
+        }
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: Output: 300 mL", completed: true, input: "Output: 300 mL", model: .medGemma2) == "Output: 300 mL")
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: 300 mL", completed: true, input: "300 mL", model: .medGemma2) == "300 mL")
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: 300 mL", completed: true, input: "output 300 mL", model: .medGemma2) == "Output: 300 mL")
+    }
+
+    @Test func medASRWithMedGemmaPreservesHeadingsAfterGeneration() throws {
+        guard #available(macOS 15, *) else { return }
+        let input = "intake 500 mL output 300 mL response improved"
+        let note = "Intake: 500 mL\nOutput: 300 mL\nResponse: improved."
+        let raw = "<think>Formatting</think>\n" + note
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(raw, completed: true, input: input,
+            model: .medGemma2, asrBackend: .medASR) == note)
+
+        #expect(throws: GemmaNativeAudioError.self) {
+            try GemmaNativeAudioTranscriber.validatedCleanupOutput(note + "<|im_end|>", completed: true,
+                input: input, model: .medGemma2, asrBackend: .medASR)
+        }
+
+        for emptyNote in ["Output:", "Transcription:\n**Output:**\nResponse:", "<think>Formatting</think>\nOutput:"] {
+            #expect(throws: GemmaNativeAudioError.self) {
+                try GemmaNativeAudioTranscriber.validatedCleanupOutput(emptyNote, completed: true, input: input,
+                    model: .medGemma2, asrBackend: .medASR)
+            }
+        }
+
+        // A custom prompt may request a heading even when the speaker did not dictate it.
+        let heading = "Output: 300 mL"
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(heading, completed: true, input: "300 mL",
+            model: .medGemma2, asrBackend: .medASR) == heading)
+        for (model, asr) in [(Gemma4LiteRTModel.medGemma2, BackendOption.parakeetEnglish), (.e4b, .medASR)] {
+            #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(heading, completed: true, input: "300 mL",
+                model: model, asrBackend: asr) == "300 mL")
+        }
+    }
+
+    @Test func medGemmaAcceptsOnlyCompletedFullRetractionsAsEmpty() throws {
+        guard #available(macOS 15, *) else { return }
+        let retracted = "Add a note, scratch that."
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("", completed: true, input: "Record 0.9 mg, scratch that!", model: .medGemma2) == "")
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("", completed: true, input: retracted, model: .medGemma2) == "")
+        for (raw, completed, input) in [("", false, retracted), ("Output:", true, retracted),
+                                        ("", true, "Add a note."), ("", true, "Monday, scratch that, Tuesday."),
+                                        ("", true, "Patient denies chest pain. Add aspirin, scratch that."),
+                                        ("", true, "Keep the note and add a date, scratch that."),
+                                        ("", true, "The literal words were scratch that.")] {
+            #expect(throws: GemmaNativeAudioError.self) {
+                try GemmaNativeAudioTranscriber.validatedCleanupOutput(raw, completed: completed, input: input, model: .medGemma2)
+            }
+        }
+    }
+
+    @Test func medGemmaClinicalCleanupSmoke() async throws {
+        guard #available(macOS 15, *), ProcessInfo.processInfo.environment["MUESLI_MEDGEMMA_ACCEPT_TERMS_AND_TEST"] == "1" else { return }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let license = HealthAIModelLicense(model: .medGemma, recordURL: directory.appendingPathComponent("terms.json"))
+        try license.accept()
+        let engine = GemmaNativeAudioTranscriber(medGemmaLicense: license)
+        do {
+            for (input, required) in [
+                ("um the patient denies chest pain and takes metformin 500 mg twice daily", ["denies chest pain", "metformin", "500 mg", "twice daily"]),
+                ("there is no fracture of the left wrist", ["no fracture", "left wrist"]),
+            ] {
+                let result = try await engine.cleanTranscript(input, systemPrompt: PostProcessorOption.defaultSystemPrompt,
+                    appContext: nil, model: .medGemma2, asrBackend: .medASR)
+                #expect(!result.didFallback)
+                for phrase in required { #expect(result.text.localizedCaseInsensitiveContains(phrase), "Output: \(result.text)") }
+            }
+        } catch {
+            await engine.shutdown()
+            throw error
+        }
+        await engine.shutdown()
+    }
 }

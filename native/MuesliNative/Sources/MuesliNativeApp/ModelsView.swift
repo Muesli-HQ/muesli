@@ -197,7 +197,7 @@ struct ModelsView: View {
             }
         }
         .background(MuesliTheme.backgroundBase)
-        .task { await controller.medASRTerms.refresh() }
+        .task { await controller.refreshHealthAIModelTerms() }
         .onAppear {
             controller.refreshSettingsModelAvailability(force: true)
             syncSelectionsFromActiveBackend()
@@ -1138,7 +1138,7 @@ struct ModelsView: View {
 
         return modelCard(
             option: option,
-            logo: model.isCleanupOnly ? "muesli_app_icon" : "google-logo",
+            logo: model == .muesliCleanupV2 ? "muesli_app_icon" : "google-logo",
             isActive: isDownloaded
                 && (forQuill
                     ? appState.config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend && appState.config.quilModel == model.repoID
@@ -1779,15 +1779,20 @@ struct ModelsView: View {
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textSecondary)
             }
+            if option.model == Gemma4LiteRTModel.medGemma2.repoID {
+                Text("[Google MedGemma 2](https://huggingface.co/google/medgemma-2-E4B-it) · [MLX export](https://huggingface.co/nativ-community/medgemma-2-E4B-it-4bit) · [Model terms](https://developers.google.com/health-ai-developer-foundations/terms)")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+            }
             if option == .medASR {
                 Text("[Google](https://huggingface.co/google/medasr) · English · [Model terms](https://developers.google.com/health-ai-developer-foundations/terms)")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textTertiary)
-                if isActive && !controller.medASRTerms.isAccepted {
-                    Button("Review terms") {
-                        controller.requestMedASRLicense {
-                            if appState.selectedBackend == .medASR { controller.selectBackend(.medASR) }
-                        }
+            }
+            if isActive, case .terms(let license) = controller.modelSetupPrerequisite(for: option) {
+                Button("Review terms") {
+                    controller.requestHealthAIModelLicense(license) {
+                        if option == .medASR && appState.selectedBackend == option { controller.selectBackend(option) }
                     }
                 }
             }
@@ -2270,11 +2275,10 @@ struct ModelsView: View {
     // MARK: - Actions
 
     private func startDownload(_ option: BackendOption) {
-        guard option.isCompatible(), appState.modelLibrary.canStartDownload(option.model, kind: .backend) else { return }
-        if option == .medASR, !controller.medASRTerms.isAccepted {
-            controller.requestMedASRLicense {
-                startDownload(option)
-            }
+        guard appState.modelLibrary.canStartDownload(option.model, kind: .backend) else { return }
+        if let prerequisite = controller.modelSetupPrerequisite(for: option) {
+            guard case .terms(let license) = prerequisite else { return }
+            controller.requestHealthAIModelLicense(license) { startDownload(option) }
             return
         }
         withAnimation { _ = downloadingModels.insert(option.model) }

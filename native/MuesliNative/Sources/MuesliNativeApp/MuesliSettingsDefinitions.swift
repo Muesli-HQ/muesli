@@ -198,9 +198,7 @@ extension MuesliController {
                 switch model {
                 case .gguf(let option): return (availability.map { $0.postProcessorIDs.contains(option.id) } ?? option.isDownloaded) && option.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible cleanup model first."
                 case .gemma4(let model):
-                    guard BackendOption.gemma4LiteRT(model).isCompatible() else {
-                        return "Gemma cleanup requires macOS 15 or later."
-                    }
+                    if let prerequisite = self.modelSetupPrerequisite(for: .gemma4LiteRT(model)) { return prerequisite.message }
                     return (availability.map { $0.gemmaIDs.contains(model.rawValue) } ?? Gemma4LiteRTModelStore.isAvailableLocally(model: model)) && TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible Gemma cleanup model first."
                 }
             }) { value in
@@ -643,10 +641,7 @@ extension MuesliController {
                 guard let option = backends.first(where: { backendID($0) == value }) else {
                     return "Unknown dictation model."
                 }
-                if let reason = option.incompatibilityReason() { return reason }
-                if option == .medASR, !self.medASRTerms.isAccepted {
-                    return "Review and accept MedASR's terms in Models first."
-                }
+                if let prerequisite = self.modelSetupPrerequisite(for: option) { return prerequisite.message }
                 guard (availability?.contains(option) ?? option.isDownloaded) else { return "Download this dictation model from Models first." }
                 if !TranscriptCleanupBackendOption.resolved(self.config.postProcessorBackend).isCompatible(with: option) {
                     return "This model conflicts with the selected cleanup backend. Change cleanup first."
@@ -770,10 +765,7 @@ extension MuesliController {
         add("dictation_fallback_model", "Hosted dictation fallback model", backends.filter(\.supportsHostedDictationFallback).map { .init(id: backendID($0), label: $0.label) },
             read: { $0.sttBackend + ":" + $0.sttModel }, unavailable: { value in
                 guard let option = backends.first(where: { backendID($0) == value }) else { return "Unknown dictation model." }
-                if let reason = option.incompatibilityReason() { return reason }
-                if option == .medASR, !self.medASRTerms.isAccepted {
-                    return "Review and accept MedASR's terms in Models first."
-                }
+                if let prerequisite = self.modelSetupPrerequisite(for: option) { return prerequisite.message }
                 return (availability?.contains(option) ?? option.isDownloaded) ? nil : "Download this model first."
             }) { value in
             if let option = backends.first(where: { backendID($0) == value }) { self.selectBackend(option) }

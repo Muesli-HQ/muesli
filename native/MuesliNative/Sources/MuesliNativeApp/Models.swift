@@ -190,6 +190,9 @@ struct BackendOption: Equatable {
         switch model {
         case .e2b: .gemma4E2BLiteRT
         case .e4b: .gemma4E4BLiteRT
+        case .medGemma2:
+            BackendOption(backend: "gemma4-litert", model: model.repoID, label: model.label, sizeLabel: model.sizeLabel,
+                          description: "On-device cleanup for medical dictation. Review medication names, doses, and negations before using the transcript.", recommended: false)
         case .muesliCleanupV2:
             BackendOption(backend: "gemma4-litert", model: model.repoID,
                           label: model.label, sizeLabel: model.sizeLabel,
@@ -365,7 +368,10 @@ struct BackendOption: Equatable {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
     }
 
-    var supportsDictation: Bool { self != FluidCatalogModel.lite.option }
+    var supportsDictation: Bool {
+        if backend == "gemma4-litert" { return !Gemma4LiteRTModel.resolved(model).isCleanupOnly }
+        return self != FluidCatalogModel.lite.option
+    }
 
     var supportsHostedDictationFallback: Bool {
         supportsDictation && !isStreamingDictationBackend
@@ -407,7 +413,7 @@ struct BackendOption: Equatable {
     }
 
     var requiresAppleSilicon: Bool {
-        backend == "cohere"
+        backend == "cohere" || (backend == "gemma4-litert" && model == Gemma4LiteRTModel.medGemma2.repoID)
     }
 
     static let currentIsAppleSilicon: Bool = {
@@ -442,6 +448,37 @@ struct BackendOption: Equatable {
         let minimum = minimumOSVersion
         let required = minimum.minorVersion == 0 ? "\(minimum.majorVersion)" : Self.label(for: minimum)
         return "\(label) requires macOS \(required) or later (you're on macOS \(Self.label(for: currentOSVersion)))."
+    }
+
+    enum SetupPrerequisite {
+        case unsupported(String)
+        case terms(HealthAIModelLicense)
+
+        var message: String {
+            switch self {
+            case .unsupported(let reason): return reason
+            case .terms(let license): return "Review and accept the terms for \(license.model.rawValue) in Models first."
+            }
+        }
+    }
+
+    func setupPrerequisite(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon,
+        hasAccepted: (HealthAIModelLicense) -> Bool
+    ) -> SetupPrerequisite? {
+        if let reason = incompatibilityReason(currentOSVersion: currentOSVersion, isAppleSilicon: isAppleSilicon) {
+            return .unsupported(reason)
+        }
+        let license: HealthAIModelLicense
+        if self == .medASR {
+            license = .shared
+        } else if backend == "gemma4-litert", model == Gemma4LiteRTModel.medGemma2.repoID {
+            license = .medGemma
+        } else {
+            return nil
+        }
+        return hasAccepted(license) ? nil : .terms(license)
     }
 
     /// Restore only selectable, supported onboarding models (including after an OS downgrade).
