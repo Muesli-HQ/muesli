@@ -112,9 +112,17 @@ enum GemmaNativeAudioModels {
     static func isAvailable(_ model: Gemma4LiteRTModel, environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         descriptor(for: model).isPresent(at: directory(for: model, environment: environment))
     }
+    static func requireAccess(to model: Gemma4LiteRTModel, medGemmaLicense: HealthAIModelLicense = .medGemma) throws {
+        guard model == .medGemma2 else { return }
+        if let reason = BackendOption.gemma4LiteRT(model).incompatibilityReason() {
+            throw NativeFileTranscriptionError.unavailable(reason)
+        }
+        try medGemmaLicense.requireAcceptance()
+    }
+
     static func ensureDownloaded(_ model: Gemma4LiteRTModel, progress: ((Double, String?) -> Void)? = nil,
                                  progressSnapshot: ModelDownloadProgressHandler? = nil) async throws -> URL {
-        if model == .medGemma2 { try HealthAIModelLicense.medGemma.requireAcceptance() }
+        try requireAccess(to: model)
         let target = descriptor(for: model)
         let destination = directory(for: model)
         if ManagedASRModelDownloader.localOnly {

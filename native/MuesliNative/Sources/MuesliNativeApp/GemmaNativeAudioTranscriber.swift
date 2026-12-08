@@ -194,7 +194,7 @@ actor GemmaNativeAudioTranscriber {
     }
 
     private func prepareLocked(model: Gemma4LiteRTModel) async throws {
-        if model == .medGemma2 { try medGemmaLicense.requireAcceptance() }
+        try GemmaNativeAudioModels.requireAccess(to: model, medGemmaLicense: medGemmaLicense)
         if loaded?.model == model { return }
         // Release the old model before materializing the other multi-GB checkpoint.
         loaded = nil

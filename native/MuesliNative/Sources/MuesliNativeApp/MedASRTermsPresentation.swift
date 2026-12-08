@@ -29,6 +29,18 @@ final class MedASRTermsState {
 enum MedASRTermsPresentation {
     typealias Presenter = (NSAlert, @escaping @MainActor (NSApplication.ModalResponse) async -> Void) -> Void
 
+    /// Accepting the terms records consent even if another UI or CLI selection took precedence.
+    static func resumeSelection<Provider: Equatable, Model: Equatable>(
+        current: @escaping () -> (Provider, Model),
+        perform: @escaping () -> Void
+    ) -> () -> Void {
+        let original = current()
+        return {
+            guard current() == original else { return }
+            perform()
+        }
+    }
+
     /// Returns immediately. A sheet response, not a nested app-wide modal loop,
     /// records acceptance and resumes the explicit user action.
     static func request(license: HealthAIModelLicense = .shared, present: @escaping Presenter,

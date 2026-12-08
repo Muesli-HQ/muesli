@@ -705,7 +705,11 @@ extension GemmaNativeAudioTests {
         guard #available(macOS 15, *) else { return }
         let license = HealthAIModelLicense(model: .medGemma, recordURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         let engine = GemmaNativeAudioTranscriber(medGemmaLicense: license)
-        await #expect(throws: MedASRLicenseError.self) { try await engine.prepare(model: .medGemma2) }
+        if BackendOption.gemma4LiteRT(.medGemma2).isCompatible() {
+            await #expect(throws: MedASRLicenseError.self) { try await engine.prepare(model: .medGemma2) }
+        } else {
+            await #expect(throws: NativeFileTranscriptionError.self) { try await engine.prepare(model: .medGemma2) }
+        }
     }
 
     @Test func medGemmaPreservesDictatedHeadingsAndRemovesAddedWrappers() throws {

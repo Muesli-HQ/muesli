@@ -1780,11 +1780,6 @@ struct ModelsView: View {
                     .foregroundStyle(MuesliTheme.textSecondary)
             }
             if option.model == Gemma4LiteRTModel.medGemma2.repoID {
-                if isActive && !controller.medGemmaTerms.isAccepted {
-                    Button("Review terms") {
-                        controller.requestHealthAIModelLicense(.medGemma) {}
-                    }
-                }
                 Text("[Google MedGemma 2](https://huggingface.co/google/medgemma-2-E4B-it) · [MLX export](https://huggingface.co/nativ-community/medgemma-2-E4B-it-4bit) · [Model terms](https://developers.google.com/health-ai-developer-foundations/terms)")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textTertiary)
@@ -1793,11 +1788,11 @@ struct ModelsView: View {
                 Text("[Google](https://huggingface.co/google/medasr) · English · [Model terms](https://developers.google.com/health-ai-developer-foundations/terms)")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textTertiary)
-                if isActive && !controller.medASRTerms.isAccepted {
-                    Button("Review terms") {
-                        controller.requestMedASRLicense {
-                            if appState.selectedBackend == .medASR { controller.selectBackend(.medASR) }
-                        }
+            }
+            if isActive, case .terms(let license) = controller.modelSetupPrerequisite(for: option) {
+                Button("Review terms") {
+                    controller.requestHealthAIModelLicense(license) {
+                        if option == .medASR && appState.selectedBackend == option { controller.selectBackend(option) }
                     }
                 }
             }
@@ -2280,15 +2275,10 @@ struct ModelsView: View {
     // MARK: - Actions
 
     private func startDownload(_ option: BackendOption) {
-        guard option.isCompatible(), appState.modelLibrary.canStartDownload(option.model, kind: .backend) else { return }
-        if option.model == Gemma4LiteRTModel.medGemma2.repoID, !controller.medGemmaTerms.isAccepted {
-            controller.requestHealthAIModelLicense(.medGemma) { startDownload(option) }
-            return
-        }
-        if option == .medASR, !controller.medASRTerms.isAccepted {
-            controller.requestMedASRLicense {
-                startDownload(option)
-            }
+        guard appState.modelLibrary.canStartDownload(option.model, kind: .backend) else { return }
+        if let prerequisite = controller.modelSetupPrerequisite(for: option) {
+            guard case .terms(let license) = prerequisite else { return }
+            controller.requestHealthAIModelLicense(license) { startDownload(option) }
             return
         }
         withAnimation { _ = downloadingModels.insert(option.model) }

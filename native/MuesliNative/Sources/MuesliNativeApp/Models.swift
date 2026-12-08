@@ -450,6 +450,37 @@ struct BackendOption: Equatable {
         return "\(label) requires macOS \(required) or later (you're on macOS \(Self.label(for: currentOSVersion)))."
     }
 
+    enum SetupPrerequisite {
+        case unsupported(String)
+        case terms(HealthAIModelLicense)
+
+        var message: String {
+            switch self {
+            case .unsupported(let reason): return reason
+            case .terms(let license): return "Review and accept the terms for \(license.model.rawValue) in Models first."
+            }
+        }
+    }
+
+    func setupPrerequisite(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon,
+        hasAccepted: (HealthAIModelLicense) -> Bool
+    ) -> SetupPrerequisite? {
+        if let reason = incompatibilityReason(currentOSVersion: currentOSVersion, isAppleSilicon: isAppleSilicon) {
+            return .unsupported(reason)
+        }
+        let license: HealthAIModelLicense
+        if self == .medASR {
+            license = .shared
+        } else if backend == "gemma4-litert", model == Gemma4LiteRTModel.medGemma2.repoID {
+            license = .medGemma
+        } else {
+            return nil
+        }
+        return hasAccepted(license) ? nil : .terms(license)
+    }
+
     /// Restore only selectable, supported onboarding models (including after an OS downgrade).
     static func resolvedOnboardingBackend(
         _ preferred: BackendOption,
