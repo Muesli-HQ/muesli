@@ -292,9 +292,9 @@ enum TranscriptCleanupClient {
         }
     }
 
-    static func cleanOutput(_ text: String, preservingHeadingsFrom input: String? = nil) -> String {
+    static func cleanOutput(_ text: String, headings: Qwen3PostProcessorOutputCleaner.HeadingPolicy = .remove) -> String {
         guard !text.isEmpty else { return text }
-        var result = Qwen3PostProcessorOutputCleaner.clean(text, preservingHeadingsFrom: input)
+        var result = Qwen3PostProcessorOutputCleaner.clean(text, headings: headings)
         result = result.replacingOccurrences(of: #"\r\n?"#, with: "\n", options: .regularExpression)
         result = result.replacingOccurrences(of: #"[ \t]+([,;:!?]|\.(?![./\w]))"#, with: "$1", options: .regularExpression)
         result = result.replacingOccurrences(of: #"(?<=\S)[ \t]{2,}"#, with: " ", options: .regularExpression)

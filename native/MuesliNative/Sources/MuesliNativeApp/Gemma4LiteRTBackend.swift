@@ -337,10 +337,10 @@ actor Gemma4LiteRTTranscriber {
         let result = try await GemmaNativeAudioTranscriber.shared(for: model).transcribe(wavURL: wavURL, model: model)
         return (result.text, result.processingTime)
     }
-    func cleanTranscript(_ text: String, systemPrompt: String, appContext: String?, model: Gemma4LiteRTModel,
+    func cleanTranscript(_ text: String, systemPrompt: String, appContext: String?, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil,
                          maxOutputTokens: Int32 = Gemma4LiteRTTranscriber.maxCleanupOutputTokens) async throws
         -> (text: String, rawOutput: String, processingTime: Double, didFallback: Bool) {
-        try await GemmaNativeAudioTranscriber.shared(for: model).cleanTranscript(text, systemPrompt: systemPrompt, appContext: appContext, model: model, maxOutputTokens: maxOutputTokens)
+        try await GemmaNativeAudioTranscriber.shared(for: model).cleanTranscript(text, systemPrompt: systemPrompt, appContext: appContext, model: model, asrBackend: asrBackend, maxOutputTokens: maxOutputTokens)
     }
     func generateFromAudio(wavURL: URL, systemPrompt: String, userPrompt: String, model: Gemma4LiteRTModel, maxOutputTokens: Int32) async throws -> String {
         try await GemmaNativeAudioTranscriber.shared(for: model).generateFromAudio(wavURL: wavURL, systemPrompt: systemPrompt, userPrompt: userPrompt, model: model, maxOutputTokens: maxOutputTokens)

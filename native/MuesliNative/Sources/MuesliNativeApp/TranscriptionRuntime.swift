@@ -2062,10 +2062,10 @@ actor TranscriptionCoordinator {
             let cleanup: (text: String, rawOutput: String, processingTime: Double, didFallback: Bool)
             if GemmaNativeAudioPolicy.isEnabled(for: model) {
                 cleanup = try await nativeGemma(for: model).cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             } else {
                 cleanup = try await gemma4LiteRTTranscriber.cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             }
             let elapsedMs = cleanup.processingTime * 1000
             let trimmed = cleanup.text.trimmingCharacters(in: .whitespacesAndNewlines)

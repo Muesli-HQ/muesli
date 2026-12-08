@@ -62,10 +62,19 @@ enum Qwen3PostProcessorOutputCleaner {
         pattern: #"(?im)(?:^\h*(?:[#>*-]+\h*)?(?:\*\*|__)?(\#(headingLabels))\b|\b(\#(headingLabels))\h*:)"#
     )
 
-    private static func removingOutputHeadings(_ text: String, preservingHeadingsFrom input: String?) -> String {
+    enum HeadingPolicy {
+        case remove
+        case preserveDictated(String)
+        case preserveAll
+    }
+
+    private static func applyingHeadingPolicy(_ policy: HeadingPolicy, to text: String) -> String {
         let range = NSRange(text.startIndex..., in: text)
-        guard let input else {
-            return outputHeading.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        let input: String
+        switch policy {
+        case .preserveAll: return text
+        case .remove: return outputHeading.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        case .preserveDictated(let transcript): input = transcript
         }
         let matches = consecutiveHeadings.matches(in: text, range: range)
         guard !matches.isEmpty else { return text }
@@ -89,7 +98,7 @@ enum Qwen3PostProcessorOutputCleaner {
         return result as String
     }
 
-    static func clean(_ text: String, preservingHeadingsFrom input: String? = nil) -> String {
+    static func clean(_ text: String, headings: HeadingPolicy = .remove) -> String {
         guard !text.isEmpty else { return text }
 
         var result = text
@@ -128,7 +137,7 @@ enum Qwen3PostProcessorOutputCleaner {
             with: " ",
             options: .regularExpression
         )
-        result = removingOutputHeadings(result, preservingHeadingsFrom: input)
+        result = applyingHeadingPolicy(headings, to: result)
         // Observed model leakage from earlier prompt variants. Keep narrow so normal transcript text is not rewritten.
         result = result.replacingOccurrences(
             of: #"(?im)^\s*when the speaker is dictating a numbered list or bullet list,\s*format each item on its own line\.?\s*"#,

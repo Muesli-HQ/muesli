@@ -723,6 +723,29 @@ extension GemmaNativeAudioTests {
         #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: 300 mL", completed: true, input: "output 300 mL", model: .medGemma2) == "Output: 300 mL")
     }
 
+    @Test func medASRWithMedGemmaPreservesHeadingsAfterGeneration() throws {
+        guard #available(macOS 15, *) else { return }
+        let input = "intake 500 mL output 300 mL response improved"
+        let note = "Intake: 500 mL\nOutput: 300 mL\nResponse: improved."
+        let raw = "<think>Formatting</think>\n" + note
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(raw, completed: true, input: input,
+            model: .medGemma2, asrBackend: .medASR) == note)
+
+        #expect(throws: GemmaNativeAudioError.self) {
+            try GemmaNativeAudioTranscriber.validatedCleanupOutput(note + "<|im_end|>", completed: true,
+                input: input, model: .medGemma2, asrBackend: .medASR)
+        }
+
+        // A custom prompt may request a heading even when the speaker did not dictate it.
+        let heading = "Output: 300 mL"
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(heading, completed: true, input: "300 mL",
+            model: .medGemma2, asrBackend: .medASR) == heading)
+        for (model, asr) in [(Gemma4LiteRTModel.medGemma2, BackendOption.parakeetEnglish), (.e4b, .medASR)] {
+            #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(heading, completed: true, input: "300 mL",
+                model: model, asrBackend: asr) == "300 mL")
+        }
+    }
+
     @Test func medGemmaAcceptsOnlyCompletedFullRetractionsAsEmpty() throws {
         guard #available(macOS 15, *) else { return }
         let retracted = "Add a note, scratch that."
@@ -752,7 +775,7 @@ extension GemmaNativeAudioTests {
                 ("there is no fracture of the left wrist", ["no fracture", "left wrist"]),
             ] {
                 let result = try await engine.cleanTranscript(input, systemPrompt: PostProcessorOption.defaultSystemPrompt,
-                    appContext: nil, model: .medGemma2)
+                    appContext: nil, model: .medGemma2, asrBackend: .medASR)
                 #expect(!result.didFallback)
                 for phrase in required { #expect(result.text.localizedCaseInsensitiveContains(phrase), "Output: \(result.text)") }
             }
