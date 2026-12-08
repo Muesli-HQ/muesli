@@ -714,6 +714,7 @@ extension GemmaNativeAudioTests {
         for raw in [note, "Transcription:\n" + note, "Output:\n" + note] {
             #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput(raw, completed: true, input: note, model: .medGemma2) == note)
         }
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: Output: 300 mL", completed: true, input: "Output: 300 mL", model: .medGemma2) == "Output: 300 mL")
         #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: 300 mL", completed: true, input: "300 mL", model: .medGemma2) == "300 mL")
         #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("Output: 300 mL", completed: true, input: "output 300 mL", model: .medGemma2) == "Output: 300 mL")
     }
@@ -721,9 +722,13 @@ extension GemmaNativeAudioTests {
     @Test func medGemmaAcceptsOnlyCompletedFullRetractionsAsEmpty() throws {
         guard #available(macOS 15, *) else { return }
         let retracted = "Add a note, scratch that."
+        #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("", completed: true, input: "Record 0.9 mg, scratch that!", model: .medGemma2) == "")
         #expect(try GemmaNativeAudioTranscriber.validatedCleanupOutput("", completed: true, input: retracted, model: .medGemma2) == "")
         for (raw, completed, input) in [("", false, retracted), ("Output:", true, retracted),
-                                        ("", true, "Add a note."), ("", true, "Monday, scratch that, Tuesday.")] {
+                                        ("", true, "Add a note."), ("", true, "Monday, scratch that, Tuesday."),
+                                        ("", true, "Patient denies chest pain. Add aspirin, scratch that."),
+                                        ("", true, "Keep the note and add a date, scratch that."),
+                                        ("", true, "The literal words were scratch that.")] {
             #expect(throws: GemmaNativeAudioError.self) {
                 try GemmaNativeAudioTranscriber.validatedCleanupOutput(raw, completed: completed, input: input, model: .medGemma2)
             }

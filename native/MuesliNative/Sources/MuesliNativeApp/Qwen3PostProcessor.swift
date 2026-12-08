@@ -33,21 +33,31 @@ enum Qwen3DeletionCueDetector {
         return deletionCues.contains { lower.contains($0) }
     }
 
-    // A later correction means an empty generation would also erase unretracted speech.
-    static func endsWithDeletionCue(_ text: String) -> Bool {
-        let spoken = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        return deletionCues.contains { cue in
-            guard let range = spoken.range(of: cue, options: [.anchored, .backwards, .caseInsensitive]) else { return false }
-            return spoken[..<range.lowerBound].last.map { !$0.isLetter && !$0.isNumber } ?? true
+    // An empty generation supplies no surviving text to verify. Only honor a standalone
+    // command or a command following one dictated clause. Keep ASR on ambiguous scope.
+    static func isFullRetraction(_ text: String) -> Bool {
+        let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?…")).lowercased()
+        if deletionCues.contains(spoken) { return true }
+        for cue in deletionCues {
+            guard let range = spoken.range(of: cue, options: [.anchored, .backwards]) else { continue }
+            var prefix = spoken[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            guard let separator = prefix.last, ",.!?;:—–\n".contains(separator) else { return false }
+            prefix.removeLast()
+            // Ignore decimal points in quantities but retain sentence, list and clause boundaries.
+            let clause = prefix.replacingOccurrences(of: #"(?<=\d)\.(?=\d)"#, with: "", options: .regularExpression)
+            return !clause.isEmpty && clause.range(of: #"[.,;:!?…—–\r\n\"“”]|\b(?:and|but|then)\b"#, options: .regularExpression) == nil
         }
+        return false
     }
 }
 
 enum Qwen3PostProcessorOutputCleaner {
     private static let headingLabels = "cleaned transcription|transcription|output|response"
-    private static let outputHeading = try! NSRegularExpression(
-        pattern: #"(?im)^\s*(?:[#>*-]+\s*)?(?:\*\*|__)?(\#(headingLabels))(?:\*\*|__)?\s*:\s*"#
-    )
+    private static let headingPattern = #"(?:[#>*-]+\s*)?(?:\*\*|__)?(\#(headingLabels))(?:\*\*|__)?\s*:\s*"#
+    private static let outputHeading = try! NSRegularExpression(pattern: #"(?im)^\s*"# + headingPattern)
+    // \G also matches immediately after the previous prefix, as in "Output: Output: 300 mL".
+    private static let consecutiveHeadings = try! NSRegularExpression(pattern: #"(?im)(?:^\s*|\G)"# + headingPattern)
     private static let dictatedHeading = try! NSRegularExpression(
         pattern: #"(?im)(?:^\h*(?:[#>*-]+\h*)?(?:\*\*|__)?(\#(headingLabels))\b|\b(\#(headingLabels))\h*:)"#
     )
@@ -57,7 +67,7 @@ enum Qwen3PostProcessorOutputCleaner {
         guard let input else {
             return outputHeading.stringByReplacingMatches(in: text, range: range, withTemplate: "")
         }
-        let matches = outputHeading.matches(in: text, range: range)
+        let matches = consecutiveHeadings.matches(in: text, range: range)
         guard !matches.isEmpty else { return text }
         let source = input as NSString
         var remaining: [String: Int] = [:]

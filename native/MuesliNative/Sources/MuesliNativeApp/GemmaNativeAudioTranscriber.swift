@@ -581,7 +581,7 @@ actor GemmaNativeAudioTranscriber {
     static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel) throws -> String {
         try validateCompletion(raw, completed: completed)
         if model == .medGemma2, raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           Qwen3DeletionCueDetector.endsWithDeletionCue(input) {
+           Qwen3DeletionCueDetector.isFullRetraction(input) {
             return ""
         }
         let cleaned = TranscriptCleanupClient.cleanOutput(raw, preservingHeadingsFrom: model == .medGemma2 ? input : nil)
