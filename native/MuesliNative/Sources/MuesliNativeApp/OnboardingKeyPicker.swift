@@ -78,6 +78,7 @@ struct OnboardingKeyPicker: View {
     let soundEnabled: Bool
     @State private var recorder = HotkeyShortcutRecorder()
     private enum MouseStep { case modifiers, combination, functionKey }
+    @State private var optionsExpanded = false
     @State private var step = MouseStep.modifiers
     @State private var pickedModifier: UInt16?
     @State private var flags = NSEvent.ModifierFlags()
@@ -92,16 +93,17 @@ struct OnboardingKeyPicker: View {
     private var canContinue: Bool { !recording && step == .modifiers && !toggleNeedsKey && message == nil }
 
     private var keyboardPrompt: String {
-        if recording { return "Press and release your shortcut. Esc cancels." }
+        if recording { return "Press and release your shortcut keys. Esc cancels." }
         switch step {
         case .modifiers:
-            if selection.isCombination && message == nil {
-                return "Continue with this shortcut, or choose a modifier to change it."
+            if activation == .toggle {
+                return toggleNeedsKey ? "Choose a modifier to start a toggle shortcut." : "Press your shortcut once to start dictation and again to finish."
             }
-            if activation == .toggle { return "Choose a modifier to start a combination." }
-            if firstKey == 63 { return "Use Fn on its own, or choose another modifier to build a combination." }
-            return "Use one modifier on its own, or add a key to make a combination."
+            return selection.isCombination
+                ? "Hold your shortcut to dictate, or choose a single key below."
+                : "Choose one key to hold while you speak. Release it to finish."
         case .combination:
+            if flags.isEmpty { return "Choose a modifier to start your combination." }
             if flags == .shift { return "Add Control, Option, or Command to combine Shift with a key." }
             return "Choose a key to finish. You can add more modifiers first."
         case .functionKey:
@@ -112,36 +114,29 @@ struct OnboardingKeyPicker: View {
     var body: some View {
         VStack(spacing: MuesliTheme.spacing12) {
             Text("Dictation shortcut").font(MuesliTheme.title1())
-            Picker("Recording mode", selection: $activation) {
-                Text("Hold to talk").tag(HotkeyMonitor.CombinationActivation.pushToTalk)
-                Text("Press to toggle").tag(HotkeyMonitor.CombinationActivation.toggle)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 246)
             Text(keyboardPrompt)
                 .font(MuesliTheme.body())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
             if !recording {
                 switch step {
-                case .modifiers: modifierPicker
+                case .modifiers: modifierRows
                 case .combination: combinationPicker
                 case .functionKey:
                     HStack(spacing: 4) { keys(OnboardingKeyboard.extendedRow) }
                 }
             }
 
-            HStack(spacing: MuesliTheme.spacing12) {
-                if step != .modifiers {
-                    Button("Back to modifiers") { resetPicker() }
-                        .buttonStyle(.borderless)
-                } else if !toggleNeedsKey && message == nil {
+            if recording {
+                actionButton("Cancel key capture") { recorder.cancel() }
+            } else if step == .modifiers {
+                if !toggleNeedsKey && message == nil {
                     Text("Selected: " + selection.spokenKeycapName).font(MuesliTheme.body())
                 }
-                actionButton(recording ? "Cancel recording" : "Record shortcut") {
-                    if recording { recorder.cancel() } else { record() }
-                }
+                shortcutOptions
+            } else {
+                Button("Back to modifiers") { resetPicker() }
+                    .buttonStyle(.borderless)
             }
             if let feedback {
                 Text(feedback)
@@ -162,6 +157,7 @@ struct OnboardingKeyPicker: View {
             }
         }
         .onAppear {
+            optionsExpanded = activation == .toggle
             resetPicker()
             ready = canContinue
         }
@@ -193,14 +189,47 @@ struct OnboardingKeyPicker: View {
         return message ?? (step == .modifiers && !toggleNeedsKey ? ShortcutHotkeyPolicy.commonGlobalShortcutWarning(for: selection) : nil)
     }
 
-    private var modifierPicker: some View {
-        VStack(spacing: MuesliTheme.spacing12) {
-            modifierRows
-            if activation == .toggle {
-                Button("Use F13–F20 alone") { step = .functionKey; message = nil }
-                    .buttonStyle(.borderless)
-            } else if let firstKey, let flag = ShortcutHotkeyPolicy.modifierFlag(for: firstKey) {
-                actionButton("Add a key…") { startCombination(flag) }
+    private var shortcutOptions: some View {
+        VStack(spacing: MuesliTheme.spacing8) {
+            Button {
+                optionsExpanded.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: optionsExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("More shortcut options").font(MuesliTheme.callout())
+                }
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("More shortcut options")
+            .accessibilityValue(optionsExpanded ? "Expanded" : "Collapsed")
+
+            if optionsExpanded {
+                Picker("Recording mode", selection: $activation) {
+                    Text("Hold to talk").tag(HotkeyMonitor.CombinationActivation.pushToTalk)
+                    Text("Press to toggle").tag(HotkeyMonitor.CombinationActivation.toggle)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 246)
+
+                HStack(spacing: MuesliTheme.spacing16) {
+                    if activation == .toggle {
+                        Button("Use F13–F20 alone") { step = .functionKey; message = nil }
+                    } else {
+                        Button("Build a combination…") {
+                            startCombination(firstKey.flatMap(ShortcutHotkeyPolicy.modifierFlag(for:)) ?? [])
+                        }
+                    }
+                    Button(action: record) {
+                        Label("Press shortcut keys…", systemImage: "keyboard")
+                    }
+                    .accessibilityLabel("Press shortcut keys…")
+                }
+                .font(MuesliTheme.callout())
+                .buttonStyle(.borderless)
             }
         }
     }
@@ -280,7 +309,7 @@ struct OnboardingKeyPicker: View {
 
     private var combinationPicker: some View {
         VStack(spacing: 5) {
-            if flags != .shift {
+            if !flags.isEmpty && flags != .shift {
                 HStack(spacing: 3) {
                     keys(extended ? OnboardingKeyboard.extendedRow : OnboardingKeyboard.functionRow)
                     Button(extended ? "F1–F12" : "F13–F20") { extended.toggle() }
@@ -301,7 +330,7 @@ struct OnboardingKeyPicker: View {
         ForEach(codes, id: \.self) { code in
             let candidate = HotkeyConfig.combination(modifiers: flags, keyCode: code)
             if ShortcutHotkeyPolicy.allowsCombination(candidate, action: .dictation)
-                || (activation == .toggle && candidate.isStandaloneDictationKey) {
+                || (step == .functionKey && activation == .toggle && candidate.isStandaloneDictationKey) {
                 Button {
                     if accept(candidate) { resetPicker() }
                 } label: {

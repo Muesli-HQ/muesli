@@ -1774,15 +1774,31 @@ struct ComputerUseSettingsTests {
                 #expect(visible("Left " + name))
                 #expect(visible("Right " + name))
             }
+            #expect(visible("More shortcut options"))
             if toggle {
+                if !visible("Use F13–F20 alone") { try press("More shortcut options") }
                 try press("Right Control")
             } else {
+                #expect(!visible("Press shortcut keys…"))
+                #expect(!visible("Build a combination…"))
+                try press("Fn")
+                try press("More shortcut options")
+                #expect(visible("Press shortcut keys…"))
+                try press("Build a combination…")
+                #expect(!visible("A"))
+                try press("Right Option")
+                #expect(visible("A"))
+                try press("Back to modifiers")
+                #expect(selected.keyCode == 63)
+                try press("Press shortcut keys…")
+                try press("Cancel key capture")
+                #expect(selected.keyCode == 63)
                 try press("Left Control")
                 #expect(selected.keyCode == 59)
                 #expect(!visible("A"))
                 try press("Right Shift")
                 #expect(selected.keyCode == 60)
-                try press("Add a key…")
+                try press("Build a combination…")
                 #expect(!visible("A"))
                 try press("Left Command")
                 #expect(visible("A"))
@@ -1793,7 +1809,7 @@ struct ComputerUseSettingsTests {
                 #expect(selected.keyCode == 60)
                 #expect(!visible("F12"))
                 try press("Left Control")
-                try press("Add a key…")
+                try press("Build a combination…")
             }
             #expect(visible("A"))
             #expect(visible("F12"))
@@ -1810,7 +1826,8 @@ struct ComputerUseSettingsTests {
                 #expect(selected == .combination(modifiers: [], keyCode: 90))
             } else {
                 try press("Fn")
-                #expect(!visible("Add a key…"))
+                try press("More shortcut options")
+                #expect(!visible("Build a combination…"))
                 #expect(selected.keyCode == 63)
             }
             #expect(store.load().dictationHotkey == .default)
