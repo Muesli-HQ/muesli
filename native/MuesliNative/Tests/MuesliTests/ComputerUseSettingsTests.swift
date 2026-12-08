@@ -1421,7 +1421,7 @@ struct ComputerUseSettingsTests {
                 let snapshot = try #require(snapshots.first { $0.id == setting })
                 if setting == "quill_hotkey" {
                     #expect(snapshot.choices.contains { $0.id == "key:59" && $0.label == "Left Ctrl" })
-                    #expect(snapshot.shortcutCombination?.maximumModifiers == 1)
+                    #expect(snapshot.shortcutCombination?.maximumModifiers == 4)
                 }
                 beforeReply?()
                 let arguments = try JSONEncoder().encode(MuesliSettings.Selection(setting: setting, value: value))
@@ -1444,7 +1444,7 @@ struct ComputerUseSettingsTests {
         #expect(conflict?.status == .failed)
         #expect(conflict?.message == ShortcutHotkeyPolicy.conflictMessage(with: "Dictation", hotkey: controller.config.dictationHotkey))
         #expect(ShortcutAssignment.value(for: configStore.load().quilHotkey) == "control+k")
-        #expect(await run("quill_hotkey", "command+shift+k")?.status == .failed)
+        #expect(await run("quill_hotkey", "shift+k")?.status == .failed)
         #expect(await run("dictation_hotkey", "command+v")?.status == .failed)
         #expect(await run("cua_hotkey", "key:999")?.status == .failed)
         #expect(await run("meeting_hotkey", "command+escape")?.status == .failed)
@@ -1495,6 +1495,46 @@ struct ComputerUseSettingsTests {
         #expect(configStore.load().dictationCombinationActivation == .toggle)
         #expect(controller.appState.config.isDictationCombinationToggle)
         #expect(setting.shortcutCapturePreparation("toggle") == nil)
+    }
+
+    @Test("Each shortcut rejects a combination already used by another mode", arguments: ShortcutAssignment.allCases)
+    func shortcutConflictsAcrossModes(owner: ShortcutAssignment) async throws {
+        try await withShortcutSettings { controller, store in
+            let chord = HotkeyConfig.combination(modifiers: .control, keyCode: 40)
+            let ownerName = switch owner {
+            case .dictation: "Dictation"
+            case .computerUse: "Computer Use Command"
+            case .quil: "Quill"
+            case .meetingRecording: "Meeting Recording"
+            case .feedbackCapture: "Vidshot"
+            }
+            controller.updateConfig {
+                switch owner {
+                case .dictation:
+                    $0.dictationHotkey = chord
+                case .computerUse:
+                    $0.computerUseHotkey = chord
+                    $0.enableComputerUseHotkey = true
+                case .quil:
+                    $0.quilHotkey = chord
+                    $0.enableQuilMode = true
+                case .meetingRecording:
+                    $0.meetingRecordingHotkey = chord
+                    $0.enableMeetingRecordingHotkey = true
+                case .feedbackCapture:
+                    $0.feedbackCaptureHotkey = chord
+                    $0.enableFeedbackCapture = true
+                }
+            }
+            let saved = store.load()
+            let expected = ShortcutHotkeyUpdateResult.conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: ownerName, hotkey: chord))
+            for target in ShortcutAssignment.allCases where target != owner {
+                for candidate in [chord, .combination(modifiers: [.control, .shift], keyCode: 40)] {
+                    #expect(target.update(candidate, controller: controller) == expected)
+                }
+                #expect(store.load()[keyPath: target.keyPath] == saved[keyPath: target.keyPath])
+            }
+        }
     }
 
     @Test("shared settings reject prefix overlaps without saving or enabling conflicting shortcuts")
@@ -1563,8 +1603,12 @@ struct ComputerUseSettingsTests {
             runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: store, configStore: configStore)
 
-        #expect(!controller.updateComputerUseHotkeyEnabled(true).didUpdate)
-        // The Change button uses the shared settings path even with the toggle off.
+        let prompt = OptionalShortcut.computerUse.assignmentPrompt
+        #expect(controller.updateComputerUseHotkeyEnabled(true) == .unavailable(message: prompt))
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "cua_shortcut" })
+        #expect(setting.shortcutCapturePreparation("on") == .computerUse)
+        #expect(setting.snapshot(config: controller.config).unavailable["on"] == prompt)
+        // The Assign button uses the shared settings path even with the toggle off.
         let replacement = HotkeyConfig(keyCode: 61, label: "Right Option")
         try await controller.applySetting("cua_hotkey", value: ShortcutAssignment.value(for: replacement))
         let saved = configStore.load()
@@ -1588,10 +1632,125 @@ struct ComputerUseSettingsTests {
                 #expect(target.hotkey(for: invalid) == nil)
             }
         }
-        #expect(ShortcutAssignment.quil.hotkey(for: "command+k") != nil)
-        #expect(ShortcutAssignment.quil.hotkey(for: "command+shift+k") == nil)
+        #expect(ShortcutAssignment.quil.hotkey(for: "command+k") == nil)
+        #expect(ShortcutAssignment.quil.hotkey(for: "command+shift+k") != nil)
         #expect(ShortcutAssignment.meetingRecording.hotkey(for: "command+control+option+shift+k") != nil)
-        #expect(ShortcutAssignment.computerUse.combinationRules == nil)
+        #expect(ShortcutAssignment.computerUse.hotkey(for: "control+option+k") != nil)
+    }
+
+    @Test("Shortcut cards show their format before capture and explain a rejected chord in place")
+    func shortcutCaptureGuidance() async throws {
+        try await withShortcutSettings { controller, _ in
+            _ = NSApplication.shared
+            let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = NSApp.accessibilityAttributeValue(attribute)
+            NSApp.accessibilitySetValue(true, forAttribute: attribute)
+            defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var send: ((NSEvent) -> NSEvent?)?
+            let recorder = HotkeyShortcutRecorder(addMonitor: { send = $0; return NSObject() },
+                                                  removeMonitor: { _ in send = nil }, keyWindow: { nil })
+            let panel = FeedbackCapturePillTests.HiddenPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 1700),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: ShortcutsView(appState: controller.appState,
+                                                             controller: controller, recorder: recorder))
+            panel.contentView = host
+            defer { recorder.cancel(); panel.contentView = nil; panel.close() }
+            let inspector = FeedbackCapturePillTests()
+            @MainActor func shows(_ text: String) -> Bool {
+                inspector.accessibilityElements(host).contains {
+                    $0.accessibilityValue() as? String == text || $0.accessibilityLabel() == text
+                }
+            }
+            for target in [ShortcutAssignment.quil, .meetingRecording, .computerUse] {
+                #expect(shows(target.formatHint))
+                let change = try #require(inspector.accessibilityElements(host).first {
+                    $0.accessibilityLabel() == "Change \(target.label)"
+                })
+                #expect(change.accessibilityPerformPress())
+                #expect(recorder.target == target)
+                // Return is reserved for editing, even with Control held.
+                let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: .control, timestamp: 0, windowNumber: panel.windowNumber,
+                    context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+                _ = send?(event)
+                #expect(shows("Shortcut not accepted. " + target.formatHint))
+                #expect(recorder.target == target)
+                recorder.cancel()
+            }
+
+            controller.updateConfig {
+                $0.quilBackend = LLMBackendOption.ollama.backend
+                $0.quilModel = "test-model"
+            }
+            for shortcut in OptionalShortcut.all {
+                controller.resetShortcutDefaults()
+                #expect(controller.updateDictationHotkey(shortcut.defaultKey).didUpdate)
+                let setting = try #require(controller.settingsDefinitions().first { $0.id == shortcut.toggleID })
+                #expect(setting.shortcutCapturePreparation("on") == shortcut.target)
+                #expect(shows("None"))
+                #expect(shows("Assign " + shortcut.target.label))
+                #expect(shows(shortcut.assignmentPrompt))
+                @MainActor func pressToggle() throws {
+                    let toggle = try #require(inspector.accessibilityElements(host).first {
+                        $0.accessibilityLabel() == setting.label && $0.accessibilityRole() == .checkBox
+                    })
+                    #expect(toggle.isAccessibilityEnabled())
+                    #expect(toggle.accessibilityPerformPress())
+                    #expect(recorder.target == shortcut.target)
+                }
+                try pressToggle()
+                recorder.cancel()
+                #expect(controller.config[keyPath: shortcut.target.keyPath] == .unassigned)
+                #expect(!controller.config[keyPath: shortcut.enabled])
+                controller.testingPermissionSnapshot = .init(microphone: true, accessibility: true, inputMonitoring: true,
+                                                              systemAudio: false, screenRecording: false)
+                try pressToggle()
+                // Control–K is valid for all four features, including Vidshot.
+                for (kind, code, flags): (NSEvent.EventType, UInt16, NSEvent.ModifierFlags) in [
+                    (.flagsChanged, 62, .control), (.keyDown, 40, .control), (.keyUp, 40, .control), (.flagsChanged, 62, [])
+                ] {
+                    let event = try #require(NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: flags, timestamp: 0,
+                        windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                        isARepeat: false, keyCode: code))
+                    _ = send?(event)
+                }
+                let deadline = ContinuousClock.now + .seconds(3)
+                while !controller.config[keyPath: shortcut.enabled], ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(controller.config[keyPath: shortcut.target.keyPath] == .combination(modifiers: .control, keyCode: 40))
+                #expect(controller.config[keyPath: shortcut.enabled])
+                #expect(controller.config.dictationHotkey == shortcut.defaultKey)
+            }
+        }
+    }
+
+    @Test("Quill and Meeting Recording advertise and save digit and function-key shortcuts")
+    func expandedShortcutSettings() async throws {
+        let digitsAndFunctionKeys = Set((0...9).map(String.init) + (1...20).map { "f\($0)" })
+        for target in [ShortcutAssignment.quil, .meetingRecording] {
+            let rules = target.combinationRules
+            #expect(digitsAndFunctionKeys.isSubset(of: Set(rules.keys)))
+        }
+        let feedbackRules = ShortcutAssignment.feedbackCapture.combinationRules
+        #expect(digitsAndFunctionKeys.isDisjoint(with: Set(feedbackRules.keys)))
+        try await withShortcutSettings { controller, store in
+            try await controller.applySetting("quill_hotkey", value: "control+1")
+            try await controller.applySetting("cua_hotkey", value: "control+shift+k")
+            try await controller.applySetting("meeting_hotkey", value: "control+shift+f20")
+            let saved = store.load()
+            #expect(saved.quilHotkey == .combination(modifiers: .control, keyCode: 18))
+            #expect(saved.computerUseHotkey == .combination(modifiers: [.control, .shift], keyCode: 40))
+            #expect(saved.meetingRecordingHotkey == .combination(modifiers: [.control, .shift], keyCode: 90))
+            let paste = try #require(PasteKeyChord(keyCode: 47, modifiers: .maskControl))
+            #expect(controller.updatePasteShortcut(.custom(paste)).didUpdate)
+            for target in [ShortcutAssignment.dictation, .computerUse, .quil] {
+                let shortcut = HotkeyConfig.combination(modifiers: .control, keyCode: 47)
+                #expect(target.update(shortcut, controller: controller) == .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage))
+                #expect(store.load()[keyPath: target.keyPath] == saved[keyPath: target.keyPath])
+            }
+        }
     }
 
     @Test("settings codec and physical capture agree for each supported key and modifier mask")
@@ -1605,6 +1764,9 @@ struct ComputerUseSettingsTests {
                     }
                     let chord = HotkeyConfig.combination(modifiers: modifiers, keyCode: code)
                     let accepted = ShortcutHotkeyPolicy.allowsCombination(chord, action: action)
+                    if [.dictation, .computerUse, .quil].contains(action) {
+                        #expect(accepted == chord.isValidVoiceShortcut)
+                    }
                     let encoded = ShortcutAssignment.value(for: chord)
                     #expect(action.hotkey(for: encoded) == (accepted ? chord : nil))
                     var capture = HotkeyShortcutCaptureState(target: action)
@@ -1614,7 +1776,7 @@ struct ComputerUseSettingsTests {
                 }
             }
         }
-        let rules = try #require(ShortcutAssignment.dictation.combinationRules)
+        let rules = ShortcutAssignment.dictation.combinationRules
         let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as? [String: Any])
         #expect(json["keys"] as? [String] == rules.keys)
         #expect(rules.keys == rules.keys.sorted())
@@ -1624,6 +1786,158 @@ struct ComputerUseSettingsTests {
         }
         for malformed in ["control++d", "Control+d", "option+control+d", "control+escape", "control+return", "control+left ", "command+a", "shift+d"] {
             #expect(ShortcutAssignment.dictation.hotkey(for: malformed) == nil)
+        }
+    }
+
+    @Test("Onboarding keycaps compose a shortcut in either mode without saving live settings", arguments: [false, true])
+    func onboardingKeyboardCombos(toggle: Bool) async throws {
+        try await withShortcutSettings { controller, store in
+            _ = NSApplication.shared
+            let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = NSApp.accessibilityAttributeValue(attribute)
+            NSApp.accessibilitySetValue(true, forAttribute: attribute)
+            defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var keyboardHandler: ((NSEvent) -> NSEvent?)?
+            let recorder = HotkeyShortcutRecorder(
+                addMonitor: { keyboardHandler = $0; return NSObject() },
+                removeMonitor: { _ in keyboardHandler = nil },
+                keyWindow: { nil }
+            )
+            var selected = HotkeyConfig.default
+            let host = NSHostingView(rootView: OnboardingKeyPicker(selection: .init(get: { selected }, set: { selected = $0 }),
+                activation: .constant(toggle ? .toggle : .pushToTalk), ready: .constant(false), controller: controller, soundEnabled: false, recorder: recorder))
+            let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 450),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            panel.contentView = host
+            defer { panel.contentView = nil; panel.close() }
+            @MainActor func button(_ label: String) throws -> FeedbackCapturePillTests.PillAccessibility {
+                try #require(FeedbackCapturePillTests().accessibilityElements(host).first { $0.accessibilityLabel() == label })
+            }
+            @MainActor func press(_ label: String) throws {
+                let key = try button(label)
+                #expect(key.isAccessibilityEnabled())
+                #expect(key.accessibilityPerformPress())
+            }
+            @MainActor func visible(_ label: String) -> Bool {
+                FeedbackCapturePillTests().accessibilityElements(host).contains {
+                    $0.accessibilityLabel() == label || $0.accessibilityValue() as? String == label
+                }
+            }
+            @discardableResult @MainActor func typeKey(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws -> NSEvent? {
+                let handler = try #require(keyboardHandler)
+                let event = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
+                return handler(event)
+            }
+            #expect(!visible("A"))
+            #expect(!visible("F12"))
+            #expect(!visible("F20"))
+            #expect(try button("Fn").isAccessibilityEnabled() == !toggle)
+            for name in ["Control", "Option", "Command", "Shift"] {
+                #expect(visible("Left " + name))
+                #expect(visible("Right " + name))
+            }
+            #expect(visible("More shortcut options"))
+            if toggle {
+                if !visible("Use F13–F20 alone") { try press("More shortcut options") }
+                try press("Right Control")
+            } else {
+                #expect(!visible("Press shortcut keys…"))
+                #expect(!visible("Build a combination…"))
+                try press("Fn")
+                try press("More shortcut options")
+                #expect(visible("Press shortcut keys…"))
+                try press("Build a combination…")
+                #expect(!visible("A"))
+                try press("Right Option")
+                #expect(visible("A"))
+                try press("Back to modifiers")
+                #expect(selected.keyCode == 63)
+                try press("Press shortcut keys…")
+                try press("Cancel key capture")
+                #expect(selected.keyCode == 63)
+                try press("Left Control")
+                #expect(selected.keyCode == 59)
+                #expect(!visible("A"))
+                try press("Right Shift")
+                #expect(selected.keyCode == 60)
+                try press("Build a combination…")
+                #expect(!visible("A"))
+                try press("Left Command")
+                #expect(visible("A"))
+                try press("Right Shift")
+                #expect(!visible("A"))
+                #expect(visible("1"))
+                try press("Back to modifiers")
+                #expect(selected.keyCode == 60)
+                #expect(!visible("F12"))
+                try press("Left Control")
+                try press("Build a combination…")
+            }
+            #expect(visible("A"))
+            #expect(visible("F12"))
+            #expect(try !button("Fn").isAccessibilityEnabled())
+            // A mouse-selected Shift must survive navigation, and navigation alone must not add it.
+            if !toggle { try press("Right Shift") }
+            let shiftCode: UInt16 = toggle ? 56 : 60
+            try typeKey(.flagsChanged, shiftCode, .shift)
+            #expect(try typeKey(.keyDown, 48, .shift) != nil)
+            #expect(try typeKey(.keyUp, 48, .shift) != nil)
+            try typeKey(.flagsChanged, shiftCode, [])
+            #expect(!recorder.rejectedChord)
+            try press("F12")
+            #expect(selected == .combination(modifiers: toggle ? .control : [.control, .shift], keyCode: 111))
+            #expect(visible(toggle ? "Control + F12" : "Control + Shift + F12"))
+            #expect(!visible("A"))
+            #expect(!visible("F20"))
+            #expect(keyboardHandler == nil)
+            try press(toggle ? "Left Option" : "Build a combination…")
+            try typeKey(.flagsChanged, 59, .control)
+            #expect(visible("A"))
+            try typeKey(.keyDown, 40, .control)
+            try typeKey(.keyUp, 40, .control)
+            #expect(keyboardHandler != nil)
+            try typeKey(.flagsChanged, 59, [])
+            let expectedFlags: NSEvent.ModifierFlags = toggle ? [.option, .control] : .control
+            #expect(selected == .combination(modifiers: expectedFlags, keyCode: 40))
+            #expect(keyboardHandler == nil)
+            if toggle {
+                try press("Use F13–F20 alone")
+                #expect(!visible("A"))
+                try press("F20")
+                #expect(selected == .combination(modifiers: [], keyCode: 90))
+                #expect(visible("F20"))
+            } else {
+                try press("Fn")
+                try press("More shortcut options")
+                #expect(!visible("Build a combination…"))
+                #expect(selected.keyCode == 63)
+            }
+            #expect(store.load().dictationHotkey == .default)
+        }
+    }
+
+    @Test("Dedicated dictation keys persist only in Toggle mode and respect shortcut conflicts")
+    func dedicatedToggleKeys() async throws {
+        try await withShortcutSettings { controller, store in
+            let f20 = try #require(ShortcutAssignment.dictation.hotkey(for: "f20"))
+            await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("dictation_hotkey", value: "f20") }
+            for other in ShortcutAssignment.allCases where other != .dictation {
+                #expect(other.hotkey(for: "f20") == nil)
+            }
+            try await controller.applySetting("dictation_activation", value: "toggle", dictationToggleShortcut: f20)
+            #expect(store.load().dictationHotkey == f20)
+            #expect(store.load().isDictationCombinationToggle)
+            #expect(!controller.updateMeetingRecordingHotkey(.combination(modifiers: .control, keyCode: 90)).didUpdate)
+            await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("dictation_activation", value: "push_to_talk") }
+            #expect(store.load().isDictationCombinationToggle)
+            try await controller.applySetting("dictation_hotkey", value: "f13")
+            #expect(store.load().dictationHotkey.label == "F13")
+            try await controller.applySetting("dictation_hotkey", value: "control+f12")
+            #expect(store.load().isDictationCombinationToggle)
+            #expect(store.load().dictationHotkey.combinationKeyCode == 111)
+            try await controller.applySetting("dictation_activation", value: "push_to_talk")
+            #expect(!store.load().isDictationCombinationToggle)
         }
     }
 

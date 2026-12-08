@@ -756,19 +756,17 @@ public final class MuesliController: NSObject {
         feedbackCaptureHotkeyMonitor.configure(config.feedbackCaptureHotkey)
         feedbackCaptureHotkeyMonitor.start()
     }
-    private func feedbackCaptureConflict(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult? {
-        guard config.enableFeedbackCapture,
-              ShortcutHotkeyPolicy.feedbackCaptureHotkeysConflict(hotkey, config.feedbackCaptureHotkey) else { return nil }
-        return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Vidshot", hotkey: config.feedbackCaptureHotkey))
+    private func vidshotOrPasteConflict(for hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult? {
+        if config.enableFeedbackCapture,
+           ShortcutHotkeyPolicy.feedbackCaptureHotkeysConflict(hotkey, config.feedbackCaptureHotkey) {
+            return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Vidshot", hotkey: config.feedbackCaptureHotkey))
+        }
+        return pasteConflict(for: hotkey)
     }
     private func validateFeedbackCaptureShortcut(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
         let result = ShortcutHotkeyPolicy.validateFeedbackCaptureHotkey(hotkey, config: config)
         guard result.didUpdate else { return result }
-        if let chord = PasteKeyboardLayout.resolve(config.pasteShortcut),
-           ShortcutHotkeyPolicy.feedbackCaptureHotkeysConflict(hotkey, Self.hotkey(for: chord)) {
-            return .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
-        }
-        return result
+        return pasteConflict(for: hotkey) ?? result
     }
     @discardableResult
     func updateFeedbackCaptureHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
@@ -1267,6 +1265,8 @@ public final class MuesliController: NSObject {
         hotkeyMonitor.registersCombinationGlobally = true
         hotkeyMonitor.allowsStartsWhileEditingText = true
         configureHotkeyMonitorTiming()
+        computerUseHotkeyMonitor.combinationActivation = .pushToTalk
+        computerUseHotkeyMonitor.registersCombinationGlobally = true
         computerUseHotkeyMonitor.onPrepare = { [weak self] in self?.handleComputerUsePrepare() }
         computerUseHotkeyMonitor.onStart = { [weak self] in self?.handleComputerUseStart() }
         computerUseHotkeyMonitor.onStop = { [weak self] in self?.handleComputerUseStop() }
@@ -2312,6 +2312,7 @@ public final class MuesliController: NSObject {
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
         let previousConfig = config
         mutate(&config)
+        config.reconcileOptionalShortcuts()
         if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
             && previousConfig.customWords != config.customWords {
             config.pruneShortcutUpgradeSuggestions()
@@ -2468,7 +2469,7 @@ public final class MuesliController: NSObject {
         indicator.refreshIcon()
         hotkeyMonitor.doubleTapEnabled = config.enableDoubleTapDictation
         computerUseHotkeyMonitor.doubleTapEnabled = config.enableDoubleTapDictation
-        hotkeyMonitor.combinationActivation = config.dictationCombinationActivation
+        if !isDictationTestMode { hotkeyMonitor.combinationActivation = config.dictationCombinationActivation }
         quilHotkeyMonitor.doubleTapEnabled = config.enableDoubleTapDictation
         if hotkeyTriggerThresholdChanged {
             configureHotkeyMonitorTiming()
@@ -5666,8 +5667,18 @@ public final class MuesliController: NSObject {
         return result
     }
 
-    private func validateDictationHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
-        if let conflict = feedbackCaptureConflict(hotkey) { return conflict }
+    func validateOnboardingDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation) -> ShortcutHotkeyUpdateResult {
+        if activation == .toggle && !hotkey.isCombination {
+            return .conflict(message: "Choose a key combination or F13–F20 for Press to toggle.")
+        }
+        return validateDictationHotkey(hotkey, activation: activation)
+    }
+
+    private func validateDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation? = nil) -> ShortcutHotkeyUpdateResult {
+        if hotkey.isStandaloneDictationKey && (activation ?? config.dictationCombinationActivation) != .toggle {
+            return .conflict(message: ShortcutHotkeyPolicy.standaloneKeyModeMessage)
+        }
+        if let conflict = vidshotOrPasteConflict(for: hotkey) { return conflict }
         if config.enableQuilMode, ShortcutHotkeyPolicy.hotkeysConflict(hotkey, config.quilHotkey) {
             return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Quill", hotkey: config.quilHotkey))
         }
@@ -5682,13 +5693,13 @@ public final class MuesliController: NSObject {
             fputs("[hotkeys] rejected dictation hotkey: \(result.message ?? "invalid")\n", stderr)
             return result
         }
-        // Muesli's own paste would trigger a dictation chord registered on the same keys.
-        if hotkey.isCombination,
-           let pasteChord = PasteKeyboardLayout.resolve(config.pasteShortcut),
-           ShortcutHotkeyPolicy.hotkeysConflict(hotkey, Self.hotkey(for: pasteChord)) {
-            return .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
-        }
         return result
+    }
+
+    private func pasteConflict(for hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult? {
+        guard hotkey.isCombination, let paste = PasteKeyboardLayout.resolve(config.pasteShortcut),
+              ShortcutHotkeyPolicy.hotkeysConflict(hotkey, paste.hotkey) else { return nil }
+        return .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
     }
 
     var dictationActivationUnavailableReason: String? {
@@ -5704,14 +5715,17 @@ public final class MuesliController: NSObject {
             throw MuesliSettings.Failure.rejected(reason)
         }
         let hotkey = shortcut ?? config.dictationHotkey
+        if activation == .pushToTalk && hotkey.isStandaloneDictationKey {
+            throw MuesliSettings.Failure.rejected(ShortcutHotkeyPolicy.standaloneKeyModeMessage)
+        }
         if activation == .toggle && !hotkey.isCombination {
-            throw MuesliSettings.Failure.rejected("Toggle activation needs a dictation key combination. Assign one first.")
+            throw MuesliSettings.Failure.rejected("Choose a combination or F13–F20 before enabling Press to toggle.")
         }
         if let shortcut {
             guard activation == .toggle else {
                 throw MuesliSettings.Failure.rejected("Shortcut setup requires Toggle mode.")
             }
-            let result = validateDictationHotkey(shortcut)
+            let result = validateDictationHotkey(shortcut, activation: activation)
             guard result.didUpdate else {
                 throw MuesliSettings.Failure.rejected(result.message ?? "Choose another shortcut.")
             }
@@ -5729,7 +5743,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateComputerUseHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
-        if let conflict = feedbackCaptureConflict(hotkey) { return conflict }
+        if let conflict = vidshotOrPasteConflict(for: hotkey) { return conflict }
         if config.enableQuilMode, ShortcutHotkeyPolicy.hotkeysConflict(hotkey, config.quilHotkey) {
             return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Quill", hotkey: config.quilHotkey))
         }
@@ -5741,7 +5755,7 @@ public final class MuesliController: NSObject {
             isMeetingRecordingEnabled: config.enableMeetingRecordingHotkey
         )
         guard result.didUpdate else {
-            fputs("[hotkeys] rejected computer use hotkey because it matches dictation hotkey\n", stderr)
+            fputs("[hotkeys] rejected computer use hotkey: \(result.message ?? "invalid")\n", stderr)
             return result
         }
         updateConfig { $0.computerUseHotkey = hotkey }
@@ -5751,7 +5765,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateComputerUseHotkeyEnabled(_ enabled: Bool) -> ShortcutHotkeyUpdateResult {
-        if enabled, let conflict = feedbackCaptureConflict(config.computerUseHotkey) { return conflict }
+        if enabled, let conflict = vidshotOrPasteConflict(for: config.computerUseHotkey) { return conflict }
         let wasEnabled = config.enableComputerUseHotkey
         if enabled {
             if config.enableQuilMode,
@@ -5805,7 +5819,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateMeetingRecordingHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
-        if let conflict = feedbackCaptureConflict(hotkey) { return conflict }
+        if let conflict = vidshotOrPasteConflict(for: hotkey) { return conflict }
         if config.enableQuilMode, ShortcutHotkeyPolicy.hotkeysConflict(hotkey, config.quilHotkey) {
             return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Quill", hotkey: config.quilHotkey))
         }
@@ -5826,7 +5840,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateMeetingRecordingHotkeyEnabled(_ enabled: Bool) -> ShortcutHotkeyUpdateResult {
-        if enabled, let conflict = feedbackCaptureConflict(config.meetingRecordingHotkey) { return conflict }
+        if enabled, let conflict = vidshotOrPasteConflict(for: config.meetingRecordingHotkey) { return conflict }
         if enabled {
             if config.enableQuilMode,
                ShortcutHotkeyPolicy.hotkeysConflict(config.meetingRecordingHotkey, config.quilHotkey) {
@@ -5851,7 +5865,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateQuilHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
-        if let conflict = feedbackCaptureConflict(hotkey) { return conflict }
+        if let conflict = vidshotOrPasteConflict(for: hotkey) { return conflict }
         let result = ShortcutHotkeyPolicy.validateQuilHotkey(
             hotkey,
             dictationHotkey: config.dictationHotkey,
@@ -5868,7 +5882,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateQuilModeEnabled(_ enabled: Bool) -> ShortcutHotkeyUpdateResult {
-        if enabled, let conflict = feedbackCaptureConflict(config.quilHotkey) { return conflict }
+        if enabled, let conflict = vidshotOrPasteConflict(for: config.quilHotkey) { return conflict }
         let wasEnabled = config.enableQuilMode
         var validationResult: ShortcutHotkeyUpdateResult = .updated
         if enabled {
@@ -5878,7 +5892,8 @@ public final class MuesliController: NSObject {
                 computerUseHotkey: config.computerUseHotkey,
                 isComputerUseEnabled: config.enableComputerUseHotkey,
                 meetingRecordingHotkey: config.meetingRecordingHotkey,
-                isMeetingRecordingEnabled: config.enableMeetingRecordingHotkey
+                isMeetingRecordingEnabled: config.enableMeetingRecordingHotkey,
+                enablingSavedShortcut: true
             )
             guard result.didUpdate else { return result }
             validationResult = result
@@ -6170,6 +6185,7 @@ public final class MuesliController: NSObject {
     var isDictationTestMode: Bool { dictationTestCallback != nil }
 
     func clearDictationTestLifecycle() {
+        hotkeyMonitor.combinationActivation = config.dictationCombinationActivation
         dictationTestCallback = nil
         dictationTestFailureCallback = nil
         dictationTestRecordingStarted = nil
@@ -6196,7 +6212,8 @@ public final class MuesliController: NSObject {
         setState(.idle)
     }
 
-    func startHotkeyMonitor(hotkey: HotkeyConfig? = nil) {
+    func startHotkeyMonitor(hotkey: HotkeyConfig? = nil, activation: HotkeyMonitor.CombinationActivation? = nil) {
+        if let activation { hotkeyMonitor.combinationActivation = activation }
         if let hotkey {
             hotkeyMonitor.configure(hotkey)
         }
@@ -6238,14 +6255,9 @@ public final class MuesliController: NSObject {
         shortcutMonitors.forEach { $0.resumeAfterShortcutCapture() }
     }
 
-    private static func hotkey(for chord: PasteKeyChord) -> HotkeyConfig {
-        HotkeyConfig.combination(modifiers: NSEvent.ModifierFlags(rawValue: UInt(chord.modifiers)), keyCode: chord.keyCode)
-    }
-
-    /// Disabled shortcuts count too: re-enabling one does not revisit the paste
-    /// chord, and a registered chord would intercept Muesli's own paste.
+    /// Reserve paste against saved combinations, including those currently disabled.
     func pasteShortcutConflict(_ chord: PasteKeyChord) -> Bool {
-        let candidate = Self.hotkey(for: chord)
+        let candidate = chord.hotkey
         return [config.dictationHotkey, config.computerUseHotkey, config.quilHotkey, config.meetingRecordingHotkey, config.feedbackCaptureHotkey]
             .contains { $0.isCombination && ShortcutHotkeyPolicy.hotkeysConflict(candidate, $0) }
     }
@@ -6386,6 +6398,7 @@ public final class MuesliController: NSObject {
         backend: BackendOption,
         cohereLanguage: CohereTranscribeLanguage,
         hotkey: HotkeyConfig,
+        dictationActivation: HotkeyMonitor.CombinationActivation,
         onboardingUseCase: OnboardingUseCase,
         summaryBackend: MeetingSummaryBackendOption?,
         apiKey: String?,
@@ -6410,8 +6423,10 @@ public final class MuesliController: NSObject {
                 config.meetingTranscriptionBackend = backend.backend
                 config.meetingTranscriptionModel = backend.model
             }
-            config.dictationHotkey = hotkey
-            config.computerUseHotkey = HotkeyConfig.computerUseDefault(avoiding: hotkey)
+            if onboardingUseCase.includesPushToTalk {
+                config.dictationHotkey = hotkey
+                config.dictationCombinationActivation = hotkey.isCombination ? dictationActivation : .pushToTalk
+            }
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
             config.onboardingUseCase = onboardingUseCase.rawValue
@@ -6436,7 +6451,7 @@ public final class MuesliController: NSObject {
             }
         }
         if onboardingUseCase != .timeTurner { selectBackend(backend) }
-        hotkeyMonitor.configure(hotkey)
+        hotkeyMonitor.configure(config.dictationHotkey)
         configureComputerUseHotkeyMonitor()
         clearDictationTestLifecycle()
 
@@ -6538,6 +6553,7 @@ public final class MuesliController: NSObject {
     }
 
     enum PushToTalkEnableResult: Equatable {
+        case shortcutConflict(String)
         case alreadyEnabled
         case enabled
         case disabled
@@ -6578,6 +6594,9 @@ public final class MuesliController: NSObject {
         }
 
         if !wasEnabled {
+            if case .conflict(let message) = validateDictationHotkey(config.dictationHotkey) {
+                return .shortcutConflict(message)
+            }
             updateConfig { $0.enablePushToTalk = true }
         }
 
@@ -10924,7 +10943,7 @@ public final class MuesliController: NSObject {
     private func configureComputerUseHotkeyMonitor(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        guard config.enableComputerUseHotkey else {
+        guard config.enableComputerUseHotkey, config.computerUseHotkey != .unassigned else {
             computerUseHotkeyMonitor.stop()
             return
         }
@@ -10935,7 +10954,7 @@ public final class MuesliController: NSObject {
     private func configureQuilHotkeyMonitor(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        guard config.enableQuilMode else {
+        guard config.enableQuilMode, config.quilHotkey != .unassigned else {
             quilHotkeyMonitor.stop()
             return
         }
@@ -10980,7 +10999,7 @@ public final class MuesliController: NSObject {
     private func startComputerUseHotkeyMonitorIfNeeded(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        guard config.enableComputerUseHotkey else {
+        guard config.enableComputerUseHotkey, config.computerUseHotkey != .unassigned else {
             computerUseHotkeyMonitor.stop()
             return
         }
@@ -11013,7 +11032,7 @@ public final class MuesliController: NSObject {
     ) {
         guard ShortcutFeatureEnablementPolicy.outcome(
             hasCompletedOnboarding: config.hasCompletedOnboarding,
-            isEnabled: config.enableQuilMode,
+            isEnabled: config.enableQuilMode && config.quilHotkey != .unassigned,
             permissions: permissions ?? currentOnboardingPermissionSnapshot()
         ) == .ready else {
             quilHotkeyMonitor.stop()

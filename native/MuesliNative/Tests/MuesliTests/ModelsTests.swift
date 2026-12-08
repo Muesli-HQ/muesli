@@ -2540,7 +2540,7 @@ struct AppConfigTests {
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
 
         #expect(config.dictationHotkey == HotkeyConfig(keyCode: 54, label: "Right Cmd"))
-        #expect(config.computerUseHotkey == .default)
+        #expect(config.computerUseHotkey == .unassigned)
         #expect(config.enableComputerUseHotkey == false)
     }
 
@@ -2841,6 +2841,29 @@ struct HotkeyMonitorTests {
 
         #expect(!monitor.handleEventForTests(event))
         #expect(starts == 0)
+    }
+
+    @Test("a standalone F20 press toggles dictation and its release cannot retrigger")
+    func standaloneFunctionKeyToggle() {
+        let monitor = HotkeyMonitor()
+        monitor.combinationActivation = .toggle
+        monitor.combinationToggleRequiresHold = false
+        monitor.configure(.combination(modifiers: [], keyCode: 90))
+        var starts = 0
+        var stops = 0
+        monitor.onToggleStart = { starts += 1 }
+        monitor.onToggleStop = { stops += 1 }
+
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 90, flags: [], isRepeat: false)
+        #expect(starts == 1)
+        #expect(monitor.isToggleRecording)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 90, flags: [])
+
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 90, flags: [], isRepeat: false)
+        #expect(stops == 1)
+        #expect(!monitor.isToggleRecording)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 90, flags: [])
+        #expect(starts == 1 && stops == 1)
     }
 
     @Test("feedback starts only after every chord key releases in either Carbon/event order")
@@ -4357,10 +4380,59 @@ struct HotkeyConfigTests {
         #expect(config.label == "Right Cmd")
     }
 
-    @Test("computer use fallback avoids dictation hotkey")
-    func computerUseFallbackAvoidsDictationHotkey() {
-        #expect(HotkeyConfig.computerUseDefault(avoiding: .default) == .computerUseDefault)
-        #expect(HotkeyConfig.computerUseDefault(avoiding: .computerUseDefault) == .default)
+    @Test("Conflicting Computer Use defaults stay unassigned across restarts")
+    func unassignedComputerUseShortcut() throws {
+        let commandChord = HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 111)
+        for dictation in [HotkeyConfig.computerUseDefault, commandChord] {
+            var config = AppConfig()
+            config.dictationHotkey = dictation
+            // Older builds could persist Right Command next to a conflicting dictation shortcut.
+            let migrated = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(migrated.computerUseHotkey == .unassigned)
+            config = migrated
+            config.dictationHotkey = .default
+            config.enableComputerUseHotkey = true
+            let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored.computerUseHotkey == .unassigned)
+            #expect(!restored.enableComputerUseHotkey)
+            #expect(ShortcutAssignment.value(for: restored.computerUseHotkey) == "none")
+        }
+        var config = AppConfig()
+        config.reconcileOptionalShortcuts()
+        #expect(config.computerUseHotkey == .computerUseDefault)
+        config.enableMeetingRecordingHotkey = true
+        config.reconcileOptionalShortcuts()
+        #expect(config.computerUseHotkey == .unassigned)
+    }
+
+    @Test("Optional defaults yield to active owners and keep explicit alternatives across reloads")
+    func optionalShortcutDefaults() throws {
+        for shortcut in OptionalShortcut.all {
+            for owner in OptionalShortcut.all where owner.target != shortcut.target {
+                var config = AppConfig()
+                config[keyPath: owner.target.keyPath] = shortcut.defaultKey
+                config[keyPath: owner.enabled] = true
+                config.reconcileOptionalShortcuts()
+                let overlaps = owner.target != .feedbackCapture && shortcut.target != .feedbackCapture
+                    || shortcut.defaultKey.isCombination
+                #expect(config[keyPath: shortcut.target.keyPath] == (overlaps ? .unassigned : shortcut.defaultKey))
+                #expect(config[keyPath: owner.target.keyPath] == shortcut.defaultKey)
+            }
+            var config = AppConfig()
+            let custom = HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 40)
+            config.dictationHotkey = custom
+            config[keyPath: shortcut.target.keyPath] = custom
+            let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored[keyPath: shortcut.target.keyPath] == custom)
+            config.dictationHotkey = shortcut.defaultKey
+            config[keyPath: shortcut.target.keyPath] = shortcut.defaultKey
+            config.reconcileOptionalShortcuts()
+            config.dictationHotkey = .default
+            config[keyPath: shortcut.enabled] = true
+            let unassigned = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(unassigned[keyPath: shortcut.target.keyPath] == .unassigned)
+            #expect(!unassigned[keyPath: shortcut.enabled])
+        }
     }
 
     @Test("hotkey policy blocks active duplicate shortcuts")
@@ -4507,26 +4579,34 @@ struct HotkeyConfigTests {
 
     @Test("dictation accepts bare modifiers and chords, never Shift-only or unsupported keys")
     func dictationShortcutValidity() {
-        #expect(HotkeyConfig.default.isValidDictationShortcut)
-        #expect(HotkeyConfig(keyCode: 63, label: "Fn").isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49).isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.command, .control, .option, .shift], keyCode: 2).isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidDictationShortcut)
+        #expect(HotkeyConfig.default.isValidVoiceShortcut)
+        #expect(HotkeyConfig(keyCode: 63, label: "Fn").isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49).isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.command, .control, .option, .shift], keyCode: 2).isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidVoiceShortcut)
 
-        #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidDictationShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidVoiceShortcut)
 
-        #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidDictationShortcut)
-        // Automatic paste is Command plus whichever key types "v" in the current layout.
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 47).isValidDictationShortcut)
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 2).isValidDictationShortcut)
-        for keyCode: UInt16 in [18, 49, 123, 122, 90] {
-            #expect(HotkeyConfig.combination(modifiers: .command, keyCode: keyCode).isValidDictationShortcut)
+        // Dedicated keys are safe as single-key shortcuts for Stream Deck,
+        // foot pedals, and remappers; ordinary function keys are not.
+        for keyCode: UInt16 in [105, 107, 113, 106, 64, 79, 80, 90] {
+            #expect(HotkeyConfig.combination(modifiers: [], keyCode: keyCode).isValidDictationShortcut)
         }
-        #expect(!HotkeyConfig.combination(modifiers: [.capsLock, .function], keyCode: 2).isValidDictationShortcut)
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 36).isValidDictationShortcut)
-        #expect(!HotkeyConfig(keyCode: 0, label: "A").isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: [], keyCode: 122).isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: [], keyCode: 0).isValidDictationShortcut)
+
+        #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidVoiceShortcut)
+        // Automatic paste is Command plus whichever key types "v" in the current layout.
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 47).isValidVoiceShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 2).isValidVoiceShortcut)
+        for keyCode: UInt16 in [18, 49, 123, 122, 90] {
+            #expect(HotkeyConfig.combination(modifiers: .command, keyCode: keyCode).isValidVoiceShortcut)
+        }
+        #expect(!HotkeyConfig.combination(modifiers: [.capsLock, .function], keyCode: 2).isValidVoiceShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 36).isValidVoiceShortcut)
+        #expect(!HotkeyConfig(keyCode: 0, label: "A").isValidVoiceShortcut)
         #expect(!HotkeyConfig(keyCode: UInt16.max, label: "⌘D", combinationModifiers: nil, combinationKeyCode: 2)
-            .isValidDictationShortcut)
+            .isValidVoiceShortcut)
     }
 
     @Test("dictation policy rejects invalid chords, conflicts, and warns about common app shortcuts")
@@ -4541,7 +4621,7 @@ struct HotkeyConfigTests {
             HotkeyConfig.combination(modifiers: .shift, keyCode: 2),
             computerUseHotkey: .computerUseDefault,
             isComputerUseEnabled: false
-        ) == .conflict(message: ShortcutHotkeyPolicy.dictationShortcutMessage))
+        ) == .conflict(message: ShortcutHotkeyPolicy.voiceShortcutMessage))
         #expect(ShortcutHotkeyPolicy.validateDictationHotkey(
             .meetingRecordingDefault,
             computerUseHotkey: .computerUseDefault,

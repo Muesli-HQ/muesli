@@ -46,6 +46,8 @@ struct OnboardingView: View {
 
     // Hotkey recorder
     @State private var selectedHotkey: HotkeyConfig
+    @State private var selectedActivation: HotkeyMonitor.CombinationActivation
+    @State private var keyboardReady = false
 
     // Model selection
     @State private var showMoreModels = false
@@ -114,6 +116,7 @@ struct OnboardingView: View {
         initialBackend: BackendOption = BackendOption.onboardingDefault,
         initialCohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
         initialHotkey: HotkeyConfig = .default,
+        initialActivation: HotkeyMonitor.CombinationActivation? = nil,
         initialSystemAudioRequested: Bool = false,
         initialUseCase: OnboardingUseCase = .dictation,
         initialSummaryBackend: MeetingSummaryBackendOption = .chatGPT,
@@ -161,6 +164,7 @@ struct OnboardingView: View {
         _selectedBackend = State(initialValue: sanitizedInitialBackend)
         _selectedCohereLanguage = State(initialValue: initialCohereLanguage)
         _selectedHotkey = State(initialValue: initialHotkey)
+        _selectedActivation = State(initialValue: initialActivation ?? (initialHotkey.isCombination ? appState.config.dictationCombinationActivation : .pushToTalk))
         let claudeCodeInstalled = ClaudeCodeSummarizer.executableURL(
             configuredPath: appState.config.claudeCodeExecutablePath
         ) != nil
@@ -293,7 +297,7 @@ struct OnboardingView: View {
                 startDownload()
             }
         case 2:
-            onboardingButton("Continue", enabled: true) {
+            onboardingButton("Continue", enabled: keyboardReady) {
                 goToNextStep()
             }
         case 3:
@@ -545,7 +549,7 @@ struct OnboardingView: View {
     }
 
     private var isSelectedHotkeyToggle: Bool {
-        selectedHotkey.isCombination && appState.config.dictationCombinationActivation == .toggle
+        selectedHotkey.isCombination && selectedActivation == .toggle
     }
 
     private var dictationTestSubtitle: AttributedString {
@@ -1391,6 +1395,7 @@ struct OnboardingView: View {
             selectedModelKey: selectedBackend.model,
             selectedCohereLanguageCode: selectedCohereLanguage.rawValue,
             hotkey: selectedHotkey,
+            dictationActivation: selectedActivation,
             systemAudioRequested: systemAudioGranted,
             onboardingUseCaseRawValue: selectedUseCase.rawValue,
             modelDownloadProgress: modelDownloadProgress,
@@ -1445,7 +1450,9 @@ struct OnboardingView: View {
     // MARK: - Step 4: Hotkey Configuration
 
     private var hotkeyStep: some View {
-        OnboardingKeyPicker(selection: $selectedHotkey, soundEnabled: appState.config.soundEnabled)
+        OnboardingKeyPicker(selection: $selectedHotkey, activation: $selectedActivation, ready: $keyboardReady,
+                            controller: controller, soundEnabled: appState.config.soundEnabled)
+            .onChange(of: selectedActivation) { _, _ in saveProgress(atStep: currentStep) }
             .onChange(of: selectedHotkey) { _, _ in saveProgress(atStep: currentStep) }
     }
 
@@ -1989,7 +1996,7 @@ struct OnboardingView: View {
             dictationTestError = nil
             controller.dictationTestBackend = selectedBackend
             controller.dictationTestCohereLanguage = selectedCohereLanguage
-            controller.startHotkeyMonitor(hotkey: selectedHotkey)
+            controller.startHotkeyMonitor(hotkey: selectedHotkey, activation: selectedActivation)
             isDictationTestMonitorActive = true
         }
     }
@@ -2351,6 +2358,11 @@ struct OnboardingView: View {
     }
 
     private func finishOnboarding(withKey: Bool) {
+        if selectedUseCase.includesPushToTalk,
+           !controller.validateOnboardingDictationHotkey(selectedHotkey, activation: selectedActivation).didUpdate {
+            currentStep = OnboardingFlow.Step.hotkey.rawValue
+            return
+        }
         hasFinishedOnboarding = true
         OnboardingProgress.clear()
         let shouldContinueModelPreparation = modelDownloadTask != nil && modelReadyBackend != selectedBackend
@@ -2380,6 +2392,7 @@ struct OnboardingView: View {
             backend: selectedBackend,
             cohereLanguage: selectedCohereLanguage,
             hotkey: selectedHotkey,
+            dictationActivation: selectedActivation,
             onboardingUseCase: selectedUseCase,
             summaryBackend: summaryBackend,
             apiKey: withKey ? apiKey : nil,

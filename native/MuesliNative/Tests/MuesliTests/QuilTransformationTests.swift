@@ -218,15 +218,20 @@ struct QuilTransformationTests {
         #expect(decoded.quilModel == "gpt-5.4-mini")
     }
 
-    @Test("Quill accepts one key or exactly one modifier plus one letter")
-    func shortcutKeyCount() {
-        #expect(ShortcutHotkeyPolicy.isValidQuilShortcut(.quilDefault))
-        #expect(ShortcutHotkeyPolicy.isValidQuilShortcut(
-            .combination(modifiers: [.control], keyCode: 12)
-        ))
-        #expect(!ShortcutHotkeyPolicy.isValidQuilShortcut(
-            .combination(modifiers: [.command, .shift], keyCode: 12)
-        ))
+    @Test("Quill preserves old single-modifier letter chords only when enabling a saved assignment")
+    func legacyShortcutEnablement() {
+        func validate(_ shortcut: HotkeyConfig, saved: Bool = false) -> ShortcutHotkeyUpdateResult {
+            ShortcutHotkeyPolicy.validateQuilHotkey(shortcut, dictationHotkey: .quilDefault,
+                computerUseHotkey: .computerUseDefault, isComputerUseEnabled: false,
+                meetingRecordingHotkey: .meetingRecordingDefault, isMeetingRecordingEnabled: false,
+                enablingSavedShortcut: saved)
+        }
+        for modifier in [NSEvent.ModifierFlags.command, .shift] {
+            let legacy = HotkeyConfig.combination(modifiers: modifier, keyCode: 40)
+            #expect(!validate(legacy).didUpdate)
+            #expect(validate(legacy, saved: true).didUpdate)
+        }
+        #expect(validate(.combination(modifiers: [.command, .shift], keyCode: 40)).didUpdate)
     }
 }
 

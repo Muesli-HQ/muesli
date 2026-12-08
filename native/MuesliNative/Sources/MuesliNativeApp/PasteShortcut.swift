@@ -17,6 +17,10 @@ struct PasteKeyChord: Codable, Equatable, Sendable {
         self.modifiers = modifiers.rawValue
     }
 
+    var hotkey: HotkeyConfig {
+        .combination(modifiers: NSEvent.ModifierFlags(rawValue: UInt(modifiers)), keyCode: keyCode)
+    }
+
     var flags: CGEventFlags { CGEventFlags(rawValue: modifiers) }
 
     private enum CodingKeys: String, CodingKey { case keyCode = "key_code", modifiers }

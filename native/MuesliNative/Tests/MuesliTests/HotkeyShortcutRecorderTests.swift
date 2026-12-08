@@ -52,6 +52,31 @@ struct HotkeyShortcutRecorderTests {
         #expect(!recorder.requiresCombination)
     }
 
+    @Test("toggle setup accepts F13-F20 alone, but not other unmodified keys")
+    func toggleAcceptsStandaloneDedicatedFunctionKeys() throws {
+        for keyCode: UInt16 in [105, 107, 113, 106, 64, 79, 80, 90] {
+            var capture = HotkeyShortcutCaptureState(target: .dictation, requiresCombination: true)
+            capture.keyDown(keyCode: keyCode, flags: [], isRepeat: false)
+            capture.keyUp(keyCode: keyCode, flags: [])
+            #expect(capture.completed == .combination(modifiers: [], keyCode: keyCode))
+        }
+
+        var ordinaryFunctionKey = HotkeyShortcutCaptureState(target: .dictation, requiresCombination: true)
+        ordinaryFunctionKey.keyDown(keyCode: 122, flags: [], isRepeat: false)
+        ordinaryFunctionKey.keyUp(keyCode: 122, flags: [])
+        #expect(ordinaryFunctionKey.completed == nil)
+
+        var holdCapture = HotkeyShortcutCaptureState(target: .dictation)
+        holdCapture.keyDown(keyCode: 90, flags: [], isRepeat: false)
+        holdCapture.keyUp(keyCode: 90, flags: [])
+        #expect(holdCapture.completed == nil)
+
+        #expect(ShortcutAssignment.dictation.hotkey(for: "f20")
+                == .combination(modifiers: [], keyCode: 90))
+        #expect(ShortcutAssignment.dictation.hotkey(for: "f12") == nil)
+        #expect(ShortcutAssignment.value(for: .combination(modifiers: [], keyCode: 90)) == "f20")
+    }
+
     @Test("cancelling toggle setup clears its intent without saving")
     func cancelToggleSetup() throws {
         var handler: ((NSEvent) -> NSEvent?)?
@@ -83,6 +108,7 @@ struct HotkeyShortcutRecorderTests {
         withOtherModifier.flagsChanged(keyCode: 56, flags: .command)
         withOtherModifier.flagsChanged(keyCode: 55, flags: [])
         #expect(withOtherModifier.completed == nil)
+        #expect(withOtherModifier.rejectedChord)
 
         // A rejected chord must not fall back to recording its modifier.
         var computerUse = HotkeyShortcutCaptureState(target: .computerUse)
@@ -92,6 +118,18 @@ struct HotkeyShortcutRecorderTests {
         computerUse.flagsChanged(keyCode: 55, flags: [])
         #expect(computerUse.completed == nil)
         #expect(computerUse.rejectedChord)
+    }
+
+    @Test("an unsupported modifier shows a rejection and a fresh bare modifier can still be saved")
+    func unsupportedModifierRetry() {
+        var capture = HotkeyShortcutCaptureState(target: .computerUse)
+        capture.flagsChanged(keyCode: 57, flags: .capsLock)
+        #expect(capture.rejectedChord)
+        #expect(capture.completed == nil)
+        capture.flagsChanged(keyCode: 54, flags: [.capsLock, .command])
+        capture.flagsChanged(keyCode: 54, flags: .capsLock)
+        #expect(capture.completed == .computerUseDefault)
+        #expect(!capture.rejectedChord)
     }
 
     @Test("chord waits for every key, ignores repeats, and normalizes device flags")
@@ -156,9 +194,19 @@ struct HotkeyShortcutRecorderTests {
         ChordRule(target: .dictation, modifiers: .command, keyCode: 18, accepted: true),
         ChordRule(target: .dictation, modifiers: [.command, .shift], keyCode: 18, accepted: true),
         ChordRule(target: .quil, modifiers: .control, keyCode: 12, accepted: true),
-        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 12, accepted: false),
+        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 12, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: [.command, .shift], keyCode: 15, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: .command, keyCode: 49, accepted: false),
+        ChordRule(target: .quil, modifiers: .control, keyCode: 18, accepted: true), // Control+1
+        ChordRule(target: .quil, modifiers: .option, keyCode: 90, accepted: true), // Option+F20
+        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 18, accepted: true),
+        ChordRule(target: .quil, modifiers: .option, keyCode: 47, accepted: true),
+        ChordRule(target: .meetingRecording, modifiers: [.control, .option], keyCode: 29, accepted: true),
+        ChordRule(target: .meetingRecording, modifiers: [.command, .function], keyCode: 122, accepted: true),
+        ChordRule(target: .meetingRecording, modifiers: [], keyCode: 90, accepted: false),
+        ChordRule(target: .feedbackCapture, modifiers: .option, keyCode: 18, accepted: false),
+        ChordRule(target: .feedbackCapture, modifiers: .option, keyCode: 122, accepted: false),
+        ChordRule(target: .computerUse, modifiers: [], keyCode: 18, accepted: false),
         ChordRule(target: .computerUse, modifiers: .command, keyCode: 0, accepted: false),
     ])
     func targetRules(rule: ChordRule) {
@@ -195,6 +243,55 @@ struct HotkeyShortcutRecorderTests {
         #expect(saved == HotkeyConfig(keyCode: 61, label: "Right Option"))
         #expect(events == ["suspended", "removed", "resumed", "saved"])
         #expect(recorder.target == nil)
+    }
+
+    @Test("The builder captures physical chords, modifier taps, and a typed key after a mouse selection")
+    func combinationBuilderKeyboardInput() throws {
+        var handler: ((NSEvent) -> NSEvent?)?
+        var staged = NSEvent.ModifierFlags.option
+        var gestures: [HotkeyConfig] = []
+        var releases = 0
+        let recorder = HotkeyShortcutRecorder(addMonitor: { handler = $0; return NSObject() },
+                                              removeMonitor: { _ in }, keyWindow: { nil })
+        defer { recorder.cancel() }
+        let failure = recorder.start(.dictation, builderModifiers: { $0.isEmpty ? staged : $0 }, acquire: { true }, release: { releases += 1 }) {
+            gestures.append($0)
+        }
+        #expect(failure == nil)
+        _ = handler?(try event(.flagsChanged, key: 59, flags: .control))
+        #expect(recorder.heldModifiers == .control)
+        _ = handler?(try event(.keyDown, key: 111, flags: [.control, .function]))
+        _ = handler?(try event(.keyUp, key: 111, flags: [.control, .function]))
+        #expect(gestures.isEmpty)
+        _ = handler?(try event(.flagsChanged, key: 59))
+        #expect(gestures == [.combination(modifiers: .control, keyCode: 111)])
+        #expect(recorder.heldModifiers.isEmpty)
+
+        // Releasing Shift before Tab still leaves the next standalone Shift tap available.
+        _ = handler?(try event(.flagsChanged, key: 56, flags: .shift))
+        let tabDown = try event(.keyDown, key: 48, flags: .shift)
+        #expect(handler?(tabDown) === tabDown)
+        _ = handler?(try event(.flagsChanged, key: 56))
+        let tabUp = try event(.keyUp, key: 48)
+        #expect(handler?(tabUp) === tabUp)
+        #expect(gestures.count == 1)
+        #expect(!recorder.rejectedChord)
+
+        _ = handler?(try event(.flagsChanged, key: 56, flags: .shift))
+        _ = handler?(try event(.flagsChanged, key: 56))
+        #expect(gestures.last == HotkeyConfig(keyCode: 56, label: "Left Shift"))
+        staged = [.control, .shift]
+        _ = handler?(try event(.keyDown, key: 36))
+        #expect(recorder.rejectedChord)
+        _ = handler?(try event(.keyDown, key: 111, flags: .function))
+        _ = handler?(try event(.keyUp, key: 111, flags: .function))
+        #expect(gestures.last == .combination(modifiers: staged, keyCode: 111))
+        #expect(!recorder.rejectedChord)
+        #expect(releases == 0)
+        _ = handler?(try event(.keyDown, key: 53))
+        #expect(recorder.target == nil)
+        #expect(releases == 1)
+        #expect(gestures.count == 3)
     }
 
     @Test("Escape, teardown, and failures restore monitors without saving")

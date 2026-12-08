@@ -32,16 +32,9 @@ struct ShortcutHotkeyPolicy {
     /// Shared validation for physical recording and settings-tool values.
     /// Moved from the signed shortcut-recorder foundation.
     static func allowsCombination(_ hotkey: HotkeyConfig, action: ShortcutAssignment) -> Bool {
-        switch action {
-        case .dictation:
-            return hotkey.isValidDictationShortcut
-        case .quil:
-            return isValidQuilShortcut(hotkey)
-        case .meetingRecording, .feedbackCapture:
-            return hotkey.combinationKeyCode.flatMap(HotkeyConfig.letterLabel(for:)) != nil
-        case .computerUse:
-            return false
-        }
+        guard let keyCode = hotkey.combinationKeyCode, action.allowsCombinationKey(keyCode),
+              let modifiers = hotkey.resolvedCombinationModifiers, !modifiers.isEmpty else { return false }
+        return !action.usesVoiceShortcutRules || hotkey.isValidVoiceShortcut
     }
 
     static func dictationActivationUnavailableReason(
@@ -64,17 +57,18 @@ struct ShortcutHotkeyPolicy {
     }
     static let commonGlobalShortcutWarning = "This shortcut is commonly used by other apps. muesli listens globally, so choose a less common combination if it conflicts with your workflow."
     static let commandSpaceWarning = "Command-Space may already open Spotlight or switch input sources. Choose another shortcut, or change the conflicting shortcut in System Settings > Keyboard > Keyboard Shortcuts."
-    static let quilKeyCountMessage = "Quill supports one key or a two-key shortcut."
     static let pasteConflictMessage = "muesli uses this shortcut to paste. Choose a different shortcut."
-    static let dictationShortcutMessage = "Use a modifier key, or add Control, Option, or Shift. Command alone works only with digits, Space, arrows, and function keys."
+    static let voiceChordFormat = "Hold Control, Option, or Command–Shift with a letter, digit, punctuation key, Space, arrow, or F1–F20. With Command alone, use a digit, Space, arrow, or F1–F20."
+    static let voiceShortcutMessage = "Press a single modifier, or use a combination. " + voiceChordFormat
+    static let standaloneKeyModeMessage = "Standalone F13–F20 keys require Press to toggle. Choose a modifier or a combination for Hold to talk."
+    static let toggleShortcutMessage = "Press F13–F20 alone or use a combination. " + voiceChordFormat
 
-    static func isValidQuilShortcut(_ hotkey: HotkeyConfig) -> Bool {
-        guard hotkey.isCombination else { return HotkeyConfig.label(for: hotkey.keyCode) != nil }
-        guard let modifiers = hotkey.resolvedCombinationModifiers,
-              hotkey.combinationKeyCode.flatMap(HotkeyConfig.letterLabel(for:)) != nil else { return false }
-        return [NSEvent.ModifierFlags.command, .control, .option, .shift]
-            .filter { modifiers.contains($0) }
-            .count == 1
+    // The previous Quill policy allowed any single chord modifier.
+    // Keep an existing assignment usable when re-enabling the feature.
+    private static func isLegacyQuilShortcut(_ hotkey: HotkeyConfig) -> Bool {
+        guard let flags = hotkey.resolvedCombinationModifiers, flags == .command || flags == .shift,
+              let key = hotkey.combinationKeyCode else { return false }
+        return HotkeyConfig.letterLabel(for: key) != nil || HotkeyConfig.digitAndFunctionKeyLabels[key] != nil
     }
 
     static func validateQuilHotkey(
@@ -83,9 +77,13 @@ struct ShortcutHotkeyPolicy {
         computerUseHotkey: HotkeyConfig,
         isComputerUseEnabled: Bool,
         meetingRecordingHotkey: HotkeyConfig,
-        isMeetingRecordingEnabled: Bool
+        isMeetingRecordingEnabled: Bool,
+        enablingSavedShortcut: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
-        guard isValidQuilShortcut(hotkey) else { return .conflict(message: quilKeyCountMessage) }
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.quil.assignmentPrompt) }
+        guard hotkey.isValidVoiceShortcut || (enablingSavedShortcut && isLegacyQuilShortcut(hotkey)) else {
+            return .conflict(message: voiceShortcutMessage)
+        }
         if hotkeysConflict(hotkey, dictationHotkey) {
             return conflict(with: "Dictation", hotkey: dictationHotkey)
         }
@@ -106,9 +104,9 @@ struct ShortcutHotkeyPolicy {
     }
 
     static func validateFeedbackCaptureHotkey(_ hotkey: HotkeyConfig, config: AppConfig) -> ShortcutHotkeyUpdateResult {
-        guard hotkey.isCombination, let modifiers = hotkey.resolvedCombinationModifiers, !modifiers.isEmpty,
-              allowsCombination(hotkey, action: .feedbackCapture) else {
-            return .conflict(message: "Choose a modifier and letter chord.")
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.vidshot.assignmentPrompt) }
+        guard allowsCombination(hotkey, action: .feedbackCapture) else {
+            return .conflict(message: ShortcutAssignment.feedbackCapture.formatHint)
         }
         let others: [(String, HotkeyConfig, Bool)] = [
             ("Dictation", config.dictationHotkey, true),
@@ -123,6 +121,7 @@ struct ShortcutHotkeyPolicy {
     }
 
     static func hotkeysConflict(_ a: HotkeyConfig, _ b: HotkeyConfig) -> Bool {
+        guard a != .unassigned, b != .unassigned else { return false }
         if a.isCombination != b.isCombination {
             let bare = a.isCombination ? b : a
             let chord = a.isCombination ? a : b
@@ -143,7 +142,7 @@ struct ShortcutHotkeyPolicy {
         return a.keyCode == b.keyCode
     }
 
-    private static func modifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags? {
+    static func modifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags? {
         switch keyCode {
         case 54, 55: return .command
         case 56, 60: return .shift
@@ -161,7 +160,7 @@ struct ShortcutHotkeyPolicy {
         isMeetingRecordingEnabled: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
         guard hotkey.isValidDictationShortcut else {
-            return .conflict(message: dictationShortcutMessage)
+            return .conflict(message: voiceShortcutMessage)
         }
         if isComputerUseEnabled && hotkeysConflict(hotkey, computerUseHotkey) {
             return conflict(with: "Computer Use Command", hotkey: computerUseHotkey)
@@ -179,13 +178,15 @@ struct ShortcutHotkeyPolicy {
         meetingRecordingHotkey: HotkeyConfig = .meetingRecordingDefault,
         isMeetingRecordingEnabled: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.computerUse.assignmentPrompt) }
+        guard hotkey.isValidVoiceShortcut else { return .conflict(message: voiceShortcutMessage) }
         if hotkeysConflict(hotkey, dictationHotkey) {
             return conflict(with: "Dictation", hotkey: dictationHotkey)
         }
         if isMeetingRecordingEnabled && hotkeysConflict(hotkey, meetingRecordingHotkey) {
             return conflict(with: "Meeting Recording", hotkey: meetingRecordingHotkey)
         }
-        return .updated
+        return .updated(notice: commonGlobalShortcutWarning(for: hotkey))
     }
 
     static func validateMeetingRecordingHotkey(
@@ -194,6 +195,7 @@ struct ShortcutHotkeyPolicy {
         computerUseHotkey: HotkeyConfig,
         isComputerUseEnabled: Bool
     ) -> ShortcutHotkeyUpdateResult {
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.meeting.assignmentPrompt) }
         if hotkeysConflict(hotkey, dictationHotkey) {
             return conflict(with: "Dictation", hotkey: dictationHotkey)
         }

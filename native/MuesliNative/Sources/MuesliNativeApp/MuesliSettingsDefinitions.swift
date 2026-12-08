@@ -110,8 +110,8 @@ extension MuesliController {
                 switch Mode(rawValue: selection) {
                 case .toggle:
                     let candidate = capturedShortcut ?? self.config.dictationHotkey
-                    return candidate.isCombination ? nil : "Choose a modifier + key before enabling Press to toggle."
-                case .pushToTalk: return nil
+                    return candidate.isCombination ? nil : "Choose a combination or F13–F20 before enabling Press to toggle."
+                case .pushToTalk: return self.config.dictationHotkey.isStandaloneDictationKey ? ShortcutHotkeyPolicy.standaloneKeyModeMessage : nil
                 case nil: return "Unknown dictation recording mode."
                 }
             },
@@ -482,11 +482,27 @@ extension MuesliController {
                 }, shortcutAssignment: target))
         }
         settings.append(recordingModeDefinition(capturedShortcut: dictationToggleShortcut))
-        toggle("cua_shortcut", "Computer use shortcut enabled", \.enableComputerUseHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateComputerUseHotkeyEnabled($0)) }
-        toggle("meeting_shortcut", "Meeting recording shortcut enabled", \.enableMeetingRecordingHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateMeetingRecordingHotkeyEnabled($0)) }
+        func shortcutToggle(_ shortcut: OptionalShortcut, label: String, needsPermissions: Bool = true,
+                            apply: @escaping (Bool) -> ShortcutHotkeyUpdateResult) {
+            let requestAccess: (() -> Void)? = needsPermissions ? { self.requestSettingsPermissions() } : nil
+            func unavailable(_ enabled: Bool) -> String? {
+                if enabled && self.config[keyPath: shortcut.target.keyPath] == .unassigned { return shortcut.assignmentPrompt }
+                return needsPermissions ? shortcutPermission(enabled) : nil
+            }
+            toggle(shortcut.toggleID, label, shortcut.enabled, requestPermission: requestAccess,
+                   unavailable: unavailable, apply: { try checkShortcut(apply($0)) })
+            settings[settings.count - 1].shortcutCapturePreparation = { value in
+                value == "on" && self.config[keyPath: shortcut.target.keyPath] == .unassigned ? shortcut.target : nil
+            }
+        }
+        shortcutToggle(.computerUse, label: "Computer use shortcut enabled", apply: self.updateComputerUseHotkeyEnabled)
+        shortcutToggle(.meeting, label: "Meeting recording shortcut enabled", apply: self.updateMeetingRecordingHotkeyEnabled)
         toggle("push_to_talk", "Push to talk dictation", \.enablePushToTalk, requestPermission: self.requestPushToTalkSettingsPermissions, unavailable: { self.settingsShortcutPermission(enabled: $0, pushToTalk: true) }) { enabled in
-            if self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) == .needsPermissions {
+            switch self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) {
+            case .shortcutConflict(let message): throw MuesliSettings.Failure.rejected(message)
+            case .needsPermissions:
                 throw MuesliSettings.Failure.rejected("Push to talk needs permission. Complete setup in Settings before using the shortcut.")
+            case .enabled, .alreadyEnabled, .disabled: break
             }
         }
         toggle("double_tap_dictation", "Double tap dictation", \.enableDoubleTapDictation)
@@ -713,12 +729,12 @@ extension MuesliController {
         }
 
         toggle("transcript_cleanup", "AI transcript cleanup", \.enablePostProcessor, apply: setPostProcessorEnabled)
-        toggle("feedback_capture", "Vidshot", \.enableFeedbackCapture) { try checkShortcut(self.updateFeedbackCaptureEnabled($0)) }
+        shortcutToggle(.vidshot, label: "Vidshot", needsPermissions: false, apply: self.updateFeedbackCaptureEnabled)
         add("feedback_capture_draw_modifier", "Draw modifier", FeedbackCaptureDrawModifier.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.feedbackCaptureDrawModifier.rawValue }) { value in
                 if let modifier = FeedbackCaptureDrawModifier(rawValue: value) { self.setFeedbackCaptureDrawModifier(modifier) }
             }
-        toggle("quill", "Quill rewrite selected text", \.enableQuilMode, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateQuilModeEnabled($0)) }
+        shortcutToggle(.quil, label: "Quill rewrite selected text", apply: self.updateQuilModeEnabled)
         add("cleanup_source", "Cleanup source", TranscriptCleanupBackendOption.all.filter { !$0.isGemma4LiteRT }.map { .init(id: $0.backend, label: $0.label) },
             read: { TranscriptCleanupBackendOption.resolved($0.postProcessorBackend).isOnDevice ? TranscriptCleanupBackendOption.local.backend : $0.postProcessorBackend }) { value in
                 self.selectPostProcessorBackend(.resolved(value))

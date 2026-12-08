@@ -2092,19 +2092,23 @@ struct HotkeyConfig: Codable, Equatable {
         return letters[keyCode]
     }
 
+    static let digitAndFunctionKeyLabels: [UInt16: String] = [
+        18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
+        122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
+        101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
+        106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20",
+    ]
+
     /// US-layout labels for keys that can anchor a combination: letters, digits,
     /// Space, punctuation, arrows, and function keys. Modifiers, Escape, and
     /// editing keys such as Return, Tab, and Delete are not shortcut keys.
     static func keyLabel(for keyCode: UInt16) -> String? {
         if let letter = letterLabel(for: keyCode) { return letter }
+        if let label = digitAndFunctionKeyLabels[keyCode] { return label }
         let keys: [UInt16: String] = [
-            18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
             49: "Space",
             24: "=", 27: "-", 33: "[", 30: "]", 42: "\\", 41: ";", 39: "'", 43: ",", 47: ".", 44: "/", 50: "`",
             123: "←", 124: "→", 125: "↓", 126: "↑",
-            122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
-            101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
-            106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20",
         ]
         return keys[keyCode]
     }
@@ -2140,11 +2144,11 @@ struct HotkeyConfig: Codable, Equatable {
         return Self.supportedCombinationModifiers(from: NSEvent.ModifierFlags(rawValue: raw))
     }
 
-    /// Dictation accepts one bare modifier, or a chord of a supported key with any
+    /// Dictation, Computer Use, and Quill accept one bare modifier, or a chord of a supported key with any
     /// modifiers except Shift alone, which would capture ordinary typing. Command
     /// alone is limited to keys that never type a letter: Automatic paste sends
     /// Command plus whichever key types "v" in the current layout.
-    var isValidDictationShortcut: Bool {
+    var isValidVoiceShortcut: Bool {
         guard combinationModifiers != nil || combinationKeyCode != nil else {
             return Self.label(for: keyCode) != nil
         }
@@ -2152,19 +2156,27 @@ struct HotkeyConfig: Codable, Equatable {
               let combinationKeyCode,
               Self.keyLabel(for: combinationKeyCode) != nil else { return false }
         if modifiers == .command {
-            return Self.layoutIndependentKeyCodes.contains(combinationKeyCode)
+            return Self.digitAndFunctionKeyLabels[combinationKeyCode] != nil
+                || combinationKeyCode == 49 || (123...126).contains(combinationKeyCode)
         }
         return !modifiers.subtracting(.shift).isEmpty
     }
 
-    /// Digits, Space, arrows, and function keys.
-    private static let layoutIndependentKeyCodes: Set<UInt16> = [
-        18, 19, 20, 21, 22, 23, 25, 26, 28, 29, 49, 123, 124, 125, 126,
-        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
-    ]
+    /// F13-F20 are absent from most keyboards and commonly emitted by dedicated
+    /// hardware or remappers, so a lone press is safe for press-to-toggle.
+    static let standaloneDictationKeyCodes: Set<UInt16> = [105, 107, 113, 106, 64, 79, 80, 90]
+
+    var isStandaloneDictationKey: Bool {
+        guard combinationModifiers == 0, let combinationKeyCode else { return false }
+        return Self.standaloneDictationKeyCodes.contains(combinationKeyCode)
+    }
+
+    var isValidDictationShortcut: Bool { isValidVoiceShortcut || isStandaloneDictationKey }
 
     static let `default` = HotkeyConfig()
     static let quilDefault = HotkeyConfig(keyCode: 63, label: "Fn")
+    /// The reserved nonphysical key code with no combination represents an unassigned shortcut.
+    static let unassigned = HotkeyConfig(keyCode: .max, label: "None")
     static let computerUseDefault = HotkeyConfig(keyCode: 54, label: "Right Cmd")
     static let feedbackCaptureDefault = HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 1)
     static let meetingRecordingDefault = HotkeyConfig(
@@ -2174,9 +2186,6 @@ struct HotkeyConfig: Codable, Equatable {
         combinationKeyCode: 15
     )
 
-    static func computerUseDefault(avoiding dictationHotkey: HotkeyConfig) -> HotkeyConfig {
-        dictationHotkey.keyCode == computerUseDefault.keyCode ? .default : .computerUseDefault
-    }
 }
 
 enum OnboardingCapability: String, Codable, CaseIterable, Hashable {
@@ -2852,7 +2861,7 @@ struct AppConfig: Codable, Equatable {
         quilHotkey = (try? c.decode(HotkeyConfig.self, forKey: .quilHotkey)) ?? defaults.quilHotkey
         enableQuilMode = (try? c.decode(Bool.self, forKey: .enableQuilMode)) ?? defaults.enableQuilMode
         computerUseHotkey = (try? c.decode(HotkeyConfig.self, forKey: .computerUseHotkey))
-            ?? HotkeyConfig.computerUseDefault(avoiding: dictationHotkey)
+            ?? .computerUseDefault
         let hasAppliedComputerUseHotkeyDefaultMigration = c.contains(.computerUseHotkeyDefaultDisabledMigrationApplied)
         enableComputerUseHotkey = hasAppliedComputerUseHotkeyDefaultMigration
             ? ((try? c.decode(Bool.self, forKey: .enableComputerUseHotkey)) ?? defaults.enableComputerUseHotkey)
@@ -2950,6 +2959,9 @@ struct AppConfig: Codable, Equatable {
             HotkeyMonitor.CombinationActivation.self,
             forKey: .dictationCombinationActivation
         )) ?? defaults.dictationCombinationActivation
+        if dictationHotkey.isStandaloneDictationKey && dictationCombinationActivation != .toggle {
+            dictationHotkey = defaults.dictationHotkey
+        }
         if !dictationHotkey.isCombination {
             dictationCombinationActivation = .pushToTalk
         }
@@ -3177,6 +3189,35 @@ struct AppConfig: Codable, Equatable {
         contributionBuyMeCoffeeClicked = (try? c.decode(Bool.self, forKey: .contributionBuyMeCoffeeClicked)) ?? defaults.contributionBuyMeCoffeeClicked
         contributionTweetClicked = (try? c.decode(Bool.self, forKey: .contributionTweetClicked)) ?? defaults.contributionTweetClicked
         contributionLinkedInClicked = (try? c.decode(Bool.self, forKey: .contributionLinkedInClicked)) ?? defaults.contributionLinkedInClicked
+        reconcileOptionalShortcuts()
+    }
+
+    /// Disabled factory shortcuts yield to dictation and active owners. Custom bindings stay available for repair.
+    mutating func reconcileOptionalShortcuts() {
+        for shortcut in OptionalShortcut.all {
+            let keyPath = shortcut.target.keyPath
+            let key = self[keyPath: keyPath]
+            if key == .unassigned {
+                self[keyPath: shortcut.enabled] = false
+                continue
+            }
+            guard !self[keyPath: shortcut.enabled], key == shortcut.defaultKey else { continue }
+            func overlaps(_ other: HotkeyConfig, owner: ShortcutAssignment) -> Bool {
+                if shortcut.target == .feedbackCapture || owner == .feedbackCapture {
+                    return ShortcutHotkeyPolicy.feedbackCaptureHotkeysConflict(key, other)
+                }
+                return ShortcutHotkeyPolicy.hotkeysConflict(key, other)
+            }
+            let activeConflict = overlaps(dictationHotkey, owner: .dictation) || OptionalShortcut.all.contains { owner in
+                self[keyPath: owner.enabled] && overlaps(self[keyPath: owner.target.keyPath], owner: owner.target)
+            }
+            if activeConflict {
+                self[keyPath: keyPath] = .unassigned
+            } else if key.isCombination, case .custom(let paste) = pasteShortcut,
+                      ShortcutHotkeyPolicy.hotkeysConflict(key, paste.hotkey) {
+                self[keyPath: keyPath] = .unassigned
+            }
+        }
     }
 
     var resolvedCohereLanguage: CohereTranscribeLanguage {

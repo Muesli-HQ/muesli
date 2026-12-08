@@ -6,26 +6,34 @@ import Observation
 struct HotkeyShortcutCaptureState {
     let target: ShortcutAssignment
     let requiresCombination: Bool
+    let allowsStandaloneDictationKey: Bool
     private(set) var completed: HotkeyConfig?
     private(set) var rejectedChord = false
     private var bareModifierKeyCode: UInt16?
+    private var shiftUsedForNavigation = false
     private var pendingCombination: HotkeyConfig?
     private var combinationKeyIsDown = false
 
-    init(target: ShortcutAssignment, requiresCombination: Bool = false) {
+    init(target: ShortcutAssignment, requiresCombination: Bool = false, dictationIsToggle: Bool = false) {
+        self.allowsStandaloneDictationKey = target == .dictation && (requiresCombination || dictationIsToggle)
         self.target = target
         self.requiresCombination = requiresCombination || target == .feedbackCapture
     }
 
     private static let heldModifierFlags: NSEvent.ModifierFlags = [.command, .control, .option, .shift, .function]
 
+    mutating func navigationTabDown(shiftHeld: Bool) {
+        bareModifierKeyCode = nil
+        shiftUsedForNavigation = shiftHeld
+    }
+
     mutating func keyDown(keyCode: UInt16, flags: NSEvent.ModifierFlags, isRepeat: Bool) {
         bareModifierKeyCode = nil
         guard pendingCombination == nil, !isRepeat else { return }
         let modifiers = HotkeyConfig.supportedCombinationModifiers(from: flags)
-        guard !modifiers.isEmpty else { return }
         let candidate = HotkeyConfig.combination(modifiers: modifiers, keyCode: keyCode)
-        guard ShortcutHotkeyPolicy.allowsCombination(candidate, action: target) else {
+        guard (allowsStandaloneDictationKey && candidate.isStandaloneDictationKey)
+                || ShortcutHotkeyPolicy.allowsCombination(candidate, action: target) else {
             rejectedChord = true
             return
         }
@@ -43,7 +51,16 @@ struct HotkeyShortcutCaptureState {
 
     mutating func flagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
         defer { completeCombinationIfReleased(flags: flags) }
-        guard pendingCombination == nil, let label = HotkeyConfig.label(for: keyCode) else { return }
+        if shiftUsedForNavigation, Self.modifierFlag(for: keyCode) == .shift, !flags.contains(.shift) {
+            shiftUsedForNavigation = false
+            return
+        }
+        guard pendingCombination == nil else { return }
+        guard let label = HotkeyConfig.label(for: keyCode) else {
+            bareModifierKeyCode = nil
+            rejectedChord = true
+            return
+        }
         let otherModifiers = flags.intersection(Self.heldModifierFlags)
             .subtracting(Self.modifierFlag(for: keyCode))
         if Self.isModifierDown(keyCode: keyCode, flags: flags) {
@@ -55,11 +72,13 @@ struct HotkeyShortcutCaptureState {
                 if requiresCombination {
                     rejectedChord = true
                 } else {
+                    rejectedChord = false
                     completed = HotkeyConfig(keyCode: keyCode, label: label)
                 }
             }
         } else {
             bareModifierKeyCode = nil
+            if otherModifiers.isEmpty { rejectedChord = true }
         }
     }
 
@@ -93,6 +112,7 @@ final class HotkeyShortcutRecorder {
     static let busyMessage = "Finish recording or processing before changing shortcuts."
     static let installFailedMessage = "Could not start shortcut recording. Try again."
 
+    private(set) var heldModifiers = NSEvent.ModifierFlags()
     private(set) var target: ShortcutAssignment?
     private(set) var rejectedChord = false
     private(set) var requiresCombination = false
@@ -125,6 +145,8 @@ final class HotkeyShortcutRecorder {
     func start(
         _ target: ShortcutAssignment,
         requiresCombination: Bool = false,
+        dictationIsToggle: Bool = false,
+        builderModifiers: ((NSEvent.ModifierFlags) -> NSEvent.ModifierFlags)? = nil,
         acquire: () -> Bool,
         release: @escaping () -> Void,
         commit: @escaping (HotkeyConfig) -> Void
@@ -133,13 +155,13 @@ final class HotkeyShortcutRecorder {
         guard acquire() else { return Self.busyMessage }
         self.release = release
         self.target = target
-        let capture = HotkeyShortcutCaptureState(target: target, requiresCombination: requiresCombination)
+        let capture = HotkeyShortcutCaptureState(target: target, requiresCombination: requiresCombination, dictationIsToggle: dictationIsToggle)
         self.requiresCombination = capture.requiresCombination
         window = keyWindow()
         state = capture
         monitor = addMonitor { [weak self] event in
             guard let self else { return event }
-            return self.handle(event, commit: commit) ? nil : event
+            return self.handle(event, builderModifiers: builderModifiers, commit: commit) ? nil : event
         }
         guard monitor != nil else {
             cancel()
@@ -166,6 +188,7 @@ final class HotkeyShortcutRecorder {
         target = nil
         window = nil
         state = nil
+        heldModifiers = []
         rejectedChord = false
         requiresCombination = false
         let finish = release
@@ -174,15 +197,29 @@ final class HotkeyShortcutRecorder {
     }
 
     /// Returns true when the event belongs to the recorder and must not reach the app.
-    private func handle(_ event: NSEvent, commit: (HotkeyConfig) -> Void) -> Bool {
+    private func handle(_ event: NSEvent, builderModifiers: ((NSEvent.ModifierFlags) -> NSEvent.ModifierFlags)?, commit: (HotkeyConfig) -> Void) -> Bool {
         guard var state else { return false }
+        if let window, let eventWindow = event.window, eventWindow !== window { return false }
+        let physical = HotkeyConfig.supportedCombinationModifiers(from: event.modifierFlags)
+        if builderModifiers != nil {
+            heldModifiers = physical
+            // Tab and Shift-Tab are navigation, and never a valid shortcut anchor.
+            if event.type != .flagsChanged && event.keyCode == 48 && physical.subtracting(.shift).isEmpty {
+                if event.type == .keyDown {
+                    state.navigationTabDown(shiftHeld: physical.contains(.shift))
+                    self.state = state
+                }
+                return false
+            }
+        }
         switch event.type {
         case .keyDown:
             if event.keyCode == 53 {
                 cancel()
                 return true
             }
-            state.keyDown(keyCode: event.keyCode, flags: event.modifierFlags, isRepeat: event.isARepeat)
+            let flags = builderModifiers?(physical) ?? event.modifierFlags
+            state.keyDown(keyCode: event.keyCode, flags: flags, isRepeat: event.isARepeat)
         case .keyUp:
             state.keyUp(keyCode: event.keyCode, flags: event.modifierFlags)
         case .flagsChanged:
@@ -193,8 +230,13 @@ final class HotkeyShortcutRecorder {
         self.state = state
         rejectedChord = state.rejectedChord
         if let hotkey = state.completed {
-            // Resume monitors before saving; saving may reconfigure and start them.
-            cancel()
+            if builderModifiers != nil {
+                // Deliver each released gesture to the open builder. It ends capture when it accepts a shortcut.
+                self.state = HotkeyShortcutCaptureState(target: state.target)
+            } else {
+                // Settings saves may reconfigure and start the global monitors.
+                cancel()
+            }
             commit(hotkey)
         }
         return event.type != .flagsChanged
