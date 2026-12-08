@@ -163,7 +163,7 @@ actor MeetingChatWorker {
         var incomingIsPartialRecap = false
         var nextPage: Int?
         switch call {
-        case .library, .readSkill, .mcp: throw MeetingChatError.invalidResponse
+        case .settings, .library, .readSkill, .mcp: throw MeetingChatError.invalidResponse
         case .findMeetings(let query):
             guard let scope = query.intersecting(turn.skillRecentMeetingScope ?? turn.scope) else {
                 return (evidence, nextSourceKey, 0, nil)
@@ -326,6 +326,7 @@ enum MeetingChatPendingMutation: Equatable {
 final class MeetingChatCoordinator {
     let store: MeetingChatStore
     @ObservationIgnored private let worker: MeetingChatWorker
+    @ObservationIgnored private let settingsService: (@MainActor (ChatSettingsCall) async throws -> Data)?
     @ObservationIgnored private let generator: any MeetingTextGenerating
     @ObservationIgnored private var filePreparation: (id: UUID, task: Task<PreparedChatFiles, Error>)?
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
@@ -511,7 +512,9 @@ final class MeetingChatCoordinator {
     var isBusy: Bool { activeRequestID != nil }
     private(set) var isUpdatingChat = false
 
-    init(databaseURL: URL, generator: any MeetingTextGenerating = MeetingTextGenerationClient()) {
+    init(databaseURL: URL, generator: any MeetingTextGenerating = MeetingTextGenerationClient(),
+         settingsService: (@MainActor (ChatSettingsCall) async throws -> Data)? = nil) {
+        self.settingsService = settingsService
         store = .init(databaseURL: databaseURL); worker = .init(databaseURL: databaseURL); self.generator = generator
         reload()
         sourceMutationVersion = (try? store.sourceMutationVersion()) ?? 0
@@ -1057,11 +1060,26 @@ final class MeetingChatCoordinator {
                 let (answer, finalEvidence) = try await MeetingChatClient.run(question: turn.question,
                     evidence: evidence, history: plan.recentTurns, config: config, sessionID: turn.sessionID, generator: generator, skill: skill,
                     skillCatalog: MuesliHistoryTask.catalog(custom: config.customMeetingTemplates),
-                    discovery: (turn.skillRecentMeetingScope ?? turn.scope) != MeetingChatScopePolicy.empty, library: generalChat, mcp: mcp,
+                    discovery: (turn.skillRecentMeetingScope ?? turn.scope) != MeetingChatScopePolicy.empty, library: generalChat, settings: settingsService != nil, mcp: mcp,
                     validateContext: {
                         guard try await worker.canPublishSummary(turn: turn) else { throw MeetingChatError.sourceChanged }
                     }, execute: { call, current in
                         try Task.checkCancellation()
+                        if case .settings(let operation) = call {
+                            guard let settingsService = self.settingsService else { throw MeetingChatHarnessError.toolProtocol }
+                            guard try await worker.canPublishSummary(turn: turn), self.activeRequestID == requestID else {
+                                throw MeetingChatError.sourceChanged
+                            }
+                            try Task.checkCancellation()
+                            let output: String
+                            do {
+                                let data = try await settingsService(operation)
+                                output = String(decoding: data, as: UTF8.self)
+                            } catch let failure as MuesliSettings.Failure {
+                                output = String(decoding: try JSONEncoder().encode(["error": failure.localizedDescription]), as: UTF8.self)
+                            }
+                            return MeetingChatToolResult(evidence: current, documentOutput: output, hasSettingsContext: true)
+                        }
                         if case .mcp(let name, let arguments) = call {
                             guard let mcp, self.activeRequestID == requestID, try await worker.canPublishSummary(turn: turn) else { throw MeetingChatError.sourceChanged }
                             return try await mcp.execute(name: name, arguments: arguments, evidence: current)

@@ -50,8 +50,13 @@ struct MuesliSetting {
     }
 
     func availability(_ value: String, source: MuesliSettings.ApplySource = .voice) -> String? {
-        unavailable(value) ?? (source != .manualUI ? voiceUnavailable(value) : nil)
-            ?? (source == .voice ? activation?.unavailable(value) : nil)
+        if let reason = unavailable(value) ?? (source != .manualUI ? voiceUnavailable(value) : nil) {
+            return reason
+        }
+        if source == .cli, let activation, activation.unavailable(value) != nil {
+            return "Activate a compatible " + activation.label + " transcription model before changing " + label + "."
+        }
+        return source == .voice ? activation?.unavailable(value) : nil
     }
 
     func snapshot(config: AppConfig, source: MuesliSettings.ApplySource = .voice) -> Snapshot {
@@ -66,7 +71,7 @@ struct MuesliSetting {
 
 @MainActor
 enum MuesliSettings {
-    enum ApplySource { case voice, manualUI, confirmedPreference }
+    enum ApplySource { case voice, manualUI, confirmedPreference, cli }
     struct Selection: Codable {
         let setting: String
         let value: String
@@ -84,7 +89,7 @@ enum MuesliSettings {
         snapshots: [MuesliSetting.Snapshot],
         source: ApplySource = .voice,
         config: () -> AppConfig,
-        persistedConfig: () throws -> AppConfig,
+        persistedConfig: () async throws -> AppConfig,
         confirmDeletion: ((String) async throws -> Bool)? = nil
     ) async throws -> String {
         try Task.checkCancellation()
@@ -112,7 +117,7 @@ enum MuesliSettings {
         }
         func savedValue() async throws -> String {
             if let readPersisted = setting.readPersisted { return try await readPersisted() }
-            return setting.read(try persistedConfig())
+            return setting.read(try await persistedConfig())
         }
         // Once the setter commits, finish readback even if Stop arrives.
         do {
@@ -131,7 +136,7 @@ enum MuesliSettings {
         // ConfigStore.save historically logs write errors. Read the file back so
         // a disk failure or a setter refusing a change cannot produce green Done.
         do {
-            guard try await savedValue() == choice.id else {
+            guard try await savedValue() == choice.id, setting.read(config()) == choice.id else {
                 throw Failure.rejected("Save verification failed.")
             }
         } catch {

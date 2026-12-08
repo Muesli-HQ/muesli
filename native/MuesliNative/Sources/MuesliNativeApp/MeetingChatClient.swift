@@ -12,6 +12,7 @@ struct MeetingChatAnswer {
 enum MeetingChatToolCall: Sendable, Equatable {
     case mcp(name: String, arguments: String?)
     case library(ChatLibraryCall)
+    case settings(ChatSettingsCall)
     case readSkill(String)
     case findMeetings(MeetingDiscoveryQuery)
     case search(String, filter: MeetingDiscoveryQuery? = nil)
@@ -20,10 +21,11 @@ enum MeetingChatToolCall: Sendable, Equatable {
     case readMeeting(Int64, Int)
     case document(ChatDocumentRequest)
 
-    func checkAccess(library: Bool, meetings: Bool) throws {
+    func checkAccess(library: Bool, meetings: Bool, settings: Bool = false) throws {
         switch self {
+        case .settings where !settings: throw MeetingChatHarnessError.toolProtocol
         case .library where !library: throw MeetingChatHarnessError.toolProtocol
-        case .library, .document, .readSkill, .mcp: break
+        case .settings, .library, .document, .readSkill, .mcp: break
         default: guard meetings else { throw MeetingChatHarnessError.toolProtocol }
         }
     }
@@ -31,6 +33,7 @@ enum MeetingChatToolCall: Sendable, Equatable {
     var title: String {
         switch self {
         case .mcp(_, let arguments): arguments == nil ? "Inspect MCP tool" : "Call MCP tool"
+        case .settings(let call): call.title
         case .library(let call): call.title
         case .findMeetings, .search, .browse: "Search history"
         case .read, .readMeeting: "Read history"
@@ -41,6 +44,7 @@ enum MeetingChatToolCall: Sendable, Equatable {
     var detail: String {
         switch self {
         case .mcp(let name, _): name
+        case .settings(let call): call.key
         case .library(let call): call.detail
         case .findMeetings(let query): query.detail
         case .search(let query, let filter): [query, filter?.detail].compactMap { $0 }.joined(separator: " · ")
@@ -84,6 +88,7 @@ struct MeetingChatToolResult {
     var documentOutput: String? = nil
     var images: [ChatImageInput] = []
     var hasLibraryEvidence = false
+    var hasSettingsContext = false
     var hasExternalEvidence = false
     var nextHistoryCursor: String?
     var activitySummary: String?
@@ -213,7 +218,7 @@ enum MeetingChatClient {
     /// transports, not provider-native function calling, and grants no filesystem access.
     @MainActor static func run(question: String, evidence initial: MeetingChatEvidence,
         history: [MeetingChatTurn], config: AppConfig, sessionID: UUID,
-        generator: any MeetingTextGenerating, skill: MuesliHistoryTask? = nil, skillCatalog: [MuesliHistoryTask] = [], discovery: Bool = false, library: Bool = false, mcp: MeetingChatMCP? = nil,
+        generator: any MeetingTextGenerating, skill: MuesliHistoryTask? = nil, skillCatalog: [MuesliHistoryTask] = [], discovery: Bool = false, library: Bool = false, settings: Bool = false, mcp: MeetingChatMCP? = nil,
         validateContext: @escaping () async throws -> Void = {},
         execute: @escaping (MeetingChatToolCall, MeetingChatEvidence) async throws -> MeetingChatToolResult,
         activity: (MeetingChatToolCall, Bool) -> Void,
@@ -226,19 +231,19 @@ enum MeetingChatClient {
         defer { if control?.closed == false { control?.close() } }
         let runtime = try await MuesliTaskRunner.prepare(config: config, generator: generator, budget: contextBudget, imageCount: attachments.images.count)
         let generator = runtime.generator, budget = runtime.budget
-        if mcp == nil, !discovery, skillCatalog.isEmpty, skill == nil, attachments.isEmpty, initial.coverage.eligibleMeetingCount == 0, !hasUsableConversation(history, rollingSummary: rollingSummary) {
+        if !settings, mcp == nil, !discovery, skillCatalog.isEmpty, skill == nil, attachments.isEmpty, initial.coverage.eligibleMeetingCount == 0, !hasUsableConversation(history, rollingSummary: rollingSummary) {
             return (.init(markdown: "There are no saved meeting sources in this scope. Select a meeting with a transcript or notes to start chatting.", citations: [], insufficientEvidence: true, coverage: initial.coverage), initial)
         }
         if generator.supportsNativeTools(config: config) {
             return try await MeetingChatNativeHarness.run(question: question, evidence: initial, history: history,
-                config: config, sessionID: sessionID, generator: generator, skill: skill, skillCatalog: skillCatalog, discovery: discovery, library: library, mcp: mcp, validateContext: validateContext, execute: execute, activity: activity,
+                config: config, sessionID: sessionID, generator: generator, skill: skill, skillCatalog: skillCatalog, discovery: discovery, library: library, settings: settings, mcp: mcp, validateContext: validateContext, execute: execute, activity: activity,
                 progress: progress, reasoningSummary: reasoningSummary, control: control, rollingSummary: rollingSummary, budget: budget, attachments: attachments)
         }
         var evidence = initial
         var transcript: [[String: String]] = []
         var images = attachments.images
         let skillTools = ChatSkillToolSession(skill, catalog: skillCatalog)
-        var hasLibraryEvidence = false
+        var hasToolContext = false
         var hasExternalEvidence = false
         let toolLimit = mcp == nil && !library && skill == nil && attachments.documents.isEmpty ? 3 : MeetingChatNativeHarness.maximumToolCalls
         var calls: [MeetingChatToolCall] = []
@@ -246,7 +251,7 @@ enum MeetingChatClient {
         var pendingMeetingPage: [MeetingChatPassage] = []
         let meetings = (discovery || library || initial.coverage.eligibleMeetingCount > 0)
         let vision = [.chatGPT, .openAI, .openRouter, .anthropic].contains(MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend))
-        let definitions = MeetingChatNativeHarness.definitions(library: library, meetings: meetings, skills: skillTools, documents: !attachments.documents.isEmpty, vision: vision) + (mcp?.definitions ?? [])
+        let definitions = MeetingChatNativeHarness.definitions(library: library, meetings: meetings, skills: skillTools, documents: !attachments.documents.isEmpty, vision: vision, settings: settings) + (mcp?.definitions ?? [])
         let catalog = String(decoding: try JSONSerialization.data(withJSONObject: definitions, options: [.sortedKeys]), as: UTF8.self)
         return try await MuesliTaskRunner.runCompatibility(maximumToolCalls: toolLimit) { iteration, correction, toolsAllowed in
             try Task.checkCancellation()
@@ -266,9 +271,10 @@ enum MeetingChatClient {
                     log = String(decoding: try JSONEncoder().encode(transcript), as: UTF8.self)
                 }
             }
-            let finalOnly = !toolsAllowed || documentBudgetExhausted || correction != nil || calls.count >= toolLimit || (mcp == nil && !discovery && skillCatalog.isEmpty && skill == nil && initial.coverage.eligibleMeetingCount == 0 && attachments.documents.isEmpty)
+            let finalOnly = !toolsAllowed || documentBudgetExhausted || correction != nil || calls.count >= toolLimit || (!settings && mcp == nil && !discovery && skillCatalog.isEmpty && skill == nil && initial.coverage.eligibleMeetingCount == 0 && attachments.documents.isEmpty)
             let finalInstruction = "Retrieval tools are unavailable for this request. Return a final JSON object with exactly status and markdown. Use conversation to transform or explain supplied history or offer clearly labeled suggestions without new meeting facts. Use answered only for claims grounded in current source markers. For unsupported meeting facts use insufficient_evidence and explain the limitation. Do not request a tool."
             let systemSuffix = "\n" + (finalOnly ? finalInstruction : tools)
+                + (settings ? "\n" + ChatSettingsCall.guidance : "")
                 + (mcp == nil ? "" : "\n" + MeetingChatMCP.answerGuidance)
                 + (correction.map { "\n" + $0.correction + " Regenerate a concise answer from the current sources. Do not invent or automatically attach citations." } ?? "")
             var raw: String
@@ -311,7 +317,7 @@ enum MeetingChatClient {
                             throw MeetingChatHarnessError.toolProtocol
                         }
                         try skillTools.check(call)
-                        try call.checkAccess(library: library, meetings: meetings)
+                        try call.checkAccess(library: library, meetings: meetings, settings: settings)
                         if case .document(let request) = call {
                             guard attachments.documents.contains(where: { $0.id == request.fileID }) else { throw MeetingChatHarnessError.toolProtocol }
                             if case .render = request, !vision { throw MeetingChatHarnessError.toolProtocol }
@@ -338,7 +344,7 @@ enum MeetingChatClient {
                                     budget: budget.reservingImageTokens(images.count + result.images.count - attachments.images.count),
                                     systemSuffix: systemSuffix + String(repeating: " ", count: 512), userSuffix: "\nQUOTED TOOL HISTORY (JSON):\n" + candidate)
                                 transcript.append(entry); images += result.images
-                                hasLibraryEvidence = hasLibraryEvidence || result.hasLibraryEvidence
+                                hasToolContext = hasToolContext || result.hasLibraryEvidence || result.hasSettingsContext
                                 hasExternalEvidence = hasExternalEvidence || result.hasExternalEvidence
                                 skillTools.accept(call)
                             } catch MeetingChatError.promptTooLarge {
@@ -353,7 +359,7 @@ enum MeetingChatClient {
                                         systemSuffix: systemSuffix, userSuffix: context + control.instructions)) != nil {
                                         transcript = reduced
                                         images += result.images
-                                        hasLibraryEvidence = hasLibraryEvidence || result.hasLibraryEvidence
+                                        hasToolContext = hasToolContext || result.hasLibraryEvidence || result.hasSettingsContext
                                         hasExternalEvidence = hasExternalEvidence || result.hasExternalEvidence
                                         skillTools.accept(call)
                                         return .next
@@ -368,7 +374,7 @@ enum MeetingChatClient {
                     }
                     try skillTools.checkFinal()
                     progress("Checking source references")
-                    let answer = try validateResponse(raw, evidence: evidence, history: history, detailedErrors: true, rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasLibraryEvidence, hasExternalEvidence: hasExternalEvidence)
+                    let answer = try validateResponse(raw, evidence: evidence, history: history, detailedErrors: true, rollingSummary: rollingSummary, hasAttachmentContext: !attachments.isEmpty || hasToolContext, hasExternalEvidence: hasExternalEvidence)
                     control?.finishInference()
                     return .finished((answer, evidence))
                 } catch let error as MeetingChatHarnessError {
@@ -388,6 +394,7 @@ enum MeetingChatClient {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("```json"), text.hasSuffix("```") { text = String(text.dropFirst(7).dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines) }
         guard let payload = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any], let name = payload["tool"] as? String else { return nil }
+        if name == ChatSettingsCall.name { return .settings(try ChatSettingsCall(payload)) }
         if name == "describe_mcp_tool" || name == "call_mcp_tool" {
             guard let tool = payload["name"] as? String else { throw MeetingChatHarnessError.toolProtocol }
             if name == "describe_mcp_tool", payload.count == 2 { return .mcp(name: tool, arguments: nil) }

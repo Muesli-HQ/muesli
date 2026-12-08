@@ -43,6 +43,21 @@ Meeting list rows include `id`, `title`, `startTime`, `durationSeconds`, `wordCo
 
 `--summarize` uses the summary backend configured in muesli and may return a warning while preserving the transcript if summarization fails. Local agent analysis of a returned transcript does not require a separate muesli summary backend. `--save-meeting` stores an imported audio file as a meeting. `--output <path>` writes the selected output format to a file.
 
+## Settings and Shortcuts
+
+Use the CLI bundled with the running app. `settings` (alias `configure`) returns JSON. Use `get` to inspect the current value, choices, and prerequisites before writing.
+
+```sh
+muesli-cli settings list --filter "activation delay"
+muesli-cli settings get dictation_hotkey
+muesli-cli settings set dictation_hotkey control+option+space
+muesli-cli settings open shortcuts
+```
+
+For interactive settings, use `settings open <id>`. For example, `openai_api_key` opens native Settings so the user can edit the key privately. Each subcommand has examples in `--help` and `muesli-cli spec`.
+
+Settings success prints the result directly. For example, `settings open shortcuts` returns `{"pane":"shortcuts"}`. On failure the CLI exits nonzero and prints the failure envelope. For an unknown setting, its `command` is `"muesli-cli settings"` and its `error` is `{"code":"invalid_input","message":"Unknown setting. Run settings list in this app lane."}`.
+
 ## Vidshot results
 
 All four `captures` commands accept `--db-path` and `--support-dir`. The JSON envelope contains `data` and `meta.warnings`. CLI artifact paths are absolute; paths inside the optional version-1 manifest are relative to the bundle.

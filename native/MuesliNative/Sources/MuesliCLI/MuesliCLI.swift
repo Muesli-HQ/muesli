@@ -330,7 +330,7 @@ struct MuesliCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "muesli-cli",
         abstract: "Agent-friendly CLI for local muesli meetings, dictations, screen history, and captures.",
-        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
+        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, SettingsCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
     )
 
     static func main() async {
@@ -338,13 +338,23 @@ struct MuesliCLI: AsyncParsableCommand {
         // the app's LSEnvironment Info.plist entry does not apply.
         setenv("MLX_ENABLE_TF32", "0", 1)
         // ArgumentParser's async extension driver uses its own error exit.
-        // Route Vidshot explicitly so parser and runtime errors share our envelope.
-        if CommandLine.arguments.dropFirst().first == "captures" {
+        // These commands expose structured errors as well as ordinary --help.
+        let group = CommandLine.arguments.dropFirst().first
+        let settings = group == "settings" || group == "configure"
+        if group == "captures" || settings {
             do {
                 var command = try parseAsRoot()
                 if var asyncCommand = command as? AsyncParsableCommand { try await asyncCommand.run() }
                 else { try command.run() }
             } catch {
+                if settings {
+                    if Self.exitCode(for: error).rawValue == 0 { SettingsCommand.exit(withError: error) }
+                    // Arguments may contain private paths, values or a misplaced API key.
+                    let failure = error as? CLIError ?? .invalidInput((error as? ValidationError)?.message
+                        ?? "Invalid settings command. Run muesli-cli settings --help.")
+                    emitFailure(command: "muesli-cli settings", error: failure.errorBody, dbPath: nil)
+                    Foundation.exit(failure.exitCode)
+                }
                 if Self.exitCode(for: error).rawValue == 0 { CapturesCommand.exit(withError: error) }
                 exit(withError: error)
             }
@@ -394,7 +404,7 @@ struct MuesliCLI: AsyncParsableCommand {
     }
 
     static func specPayload() -> CommandSpecPayload {
-        CommandSpecPayload(commands: [
+        CommandSpecPayload(commands: SettingsCommand.specs + [
             .init(name: "mcp list", usage: "muesli-cli mcp list [--support-dir PATH]", summary: "List imported servers and enabled tools.", examples: []),
             .init(name: "mcp import", usage: "muesli-cli mcp import <file|-> [--support-dir PATH]", summary: "Import a server from codex mcp get NAME --json.", examples: []),
             .init(name: "mcp tools", usage: "muesli-cli mcp tools <name> [--support-dir PATH]", summary: "Inspect the live tool catalog.", examples: []),

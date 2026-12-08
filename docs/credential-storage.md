@@ -21,8 +21,15 @@ causes an actionable storage/authentication failure. Normal updates with the sam
 signing identity are intended to preserve access; signing-identity changes must
 be validated separately. The ACL uses macOS's legacy login-Keychain API because
 local-only development lanes have no provisioned shared access group.
-The standalone CLI reads existing OpenRouter credentials without migrating or
-deleting the legacy file; only the bundled CLI may perform that migration.
+The app owns credential migration. Both standalone and bundled CLI summary reads
+leave the OpenRouter Keychain record and legacy file untouched.
+
+The settings service lets CLI clients check whether provider credentials are
+configured. Only native Settings can create, replace, or clear them. This also
+covers custom headers, the credential command, the custom endpoint and API
+format (which determines the default host), and the Anthropic workspace.
+Use `muesli-cli settings open <id>` for those edits. The app enforces this
+boundary independently of the CLI’s input method and confirmation flags.
 
 Migration is automatic. Existing config/auth JSON is read, the destination is
 written and read back, and only then is the old plaintext removed. A newer valid
