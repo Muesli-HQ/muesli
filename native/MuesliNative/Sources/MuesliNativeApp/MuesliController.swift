@@ -1755,7 +1755,7 @@ public final class MuesliController: NSObject {
     }
 
     private func latestFeatureTour() -> FeatureTour {
-        FeatureTourCatalog.latest
+        FeatureTourCatalog.forVersion(AppIdentity.marketingVersion)
     }
 
     @discardableResult

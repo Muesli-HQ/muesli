@@ -348,6 +348,8 @@ struct ModelsView: View {
         switch appState.selectedModelsCategory {
         case .dictation:
             modelSearchField
+                .id(FeatureTourTarget.modelSearch.rawValue)
+                .featureTourTarget(.modelSearch)
             if modelSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 dictationModelCatalog
             } else {
