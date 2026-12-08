@@ -34,11 +34,10 @@ enum ShortcutAssignment: String, CaseIterable {
         }
     }
 
-    var maximumModifiers: Int {
+    var usesVoiceShortcutRules: Bool {
         switch self {
-        case .computerUse: 0
-        case .quil: 1
-        case .dictation, .meetingRecording, .feedbackCapture: 4
+        case .dictation, .computerUse, .quil: true
+        case .meetingRecording, .feedbackCapture: false
         }
     }
 
@@ -49,11 +48,10 @@ enum ShortcutAssignment: String, CaseIterable {
         let valueFormat: String
     }
 
-    var combinationRules: CombinationRules? {
-        guard maximumModifiers > 0 else { return nil }
+    var combinationRules: CombinationRules {
         return .init(modifiers: Self.modifiers.map(\.name), keys: availableKeyTokens.sorted(),
-                     maximumModifiers: maximumModifiers,
-                     valueFormat: self == .dictation
+                     maximumModifiers: Self.modifiers.count,
+                     valueFormat: usesVoiceShortcutRules
                         ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side."
                         : "Join modifiers in listed order and one key from the supplied list with +, e.g. control+k. Do not infer left/right for single modifier keys.")
     }
@@ -94,11 +92,10 @@ enum ShortcutAssignment: String, CaseIterable {
 
     func allowsCombinationKey(_ code: UInt16) -> Bool {
         switch self {
-        case .dictation: HotkeyConfig.keyLabel(for: code) != nil
-        case .quil, .meetingRecording:
+        case .dictation, .computerUse, .quil: HotkeyConfig.keyLabel(for: code) != nil
+        case .meetingRecording:
             HotkeyConfig.letterLabel(for: code) != nil || HotkeyConfig.digitAndFunctionKeyLabels[code] != nil
         case .feedbackCapture: HotkeyConfig.letterLabel(for: code) != nil
-        case .computerUse: false
         }
     }
 
@@ -110,9 +107,7 @@ enum ShortcutAssignment: String, CaseIterable {
 
     var formatHint: String {
         switch self {
-        case .dictation: ShortcutHotkeyPolicy.dictationShortcutMessage
-        case .computerUse: "Press and release one modifier by itself (Fn, Control, Option, Shift, or Command)."
-        case .quil: "Use a single modifier, or hold exactly one of ⌘, ⌃, ⌥, ⇧ and press \(Self.letterDigitFunctionKeyRange)."
+        case .dictation, .computerUse, .quil: ShortcutHotkeyPolicy.voiceShortcutMessage
         case .meetingRecording: "Use a single modifier, or hold one or more of ⌘, ⌃, ⌥, ⇧ and press \(Self.letterDigitFunctionKeyRange)."
         case .feedbackCapture: "Hold one or more of ⌘, ⌃, ⌥, ⇧ and press a letter (A–Z)."
         }
@@ -128,9 +123,8 @@ enum ShortcutAssignment: String, CaseIterable {
 
     func hotkey(for value: String) -> HotkeyConfig? {
         if let key = assignableSingleKeys.first(where: { Self.value(for: $0) == value }) { return key }
-        guard maximumModifiers > 0 else { return nil }
         let parts = value.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count >= 2, parts.count - 1 <= maximumModifiers,
+        guard parts.count >= 2, parts.count - 1 <= Self.modifiers.count,
               let name = parts.last, let code = Self.codeByToken[name] else { return nil }
         var flags: NSEvent.ModifierFlags = []
         for name in parts.dropLast() {

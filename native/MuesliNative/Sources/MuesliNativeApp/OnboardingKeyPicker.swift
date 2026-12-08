@@ -97,7 +97,7 @@ struct OnboardingKeyPicker: View {
                 Text("Selected: " + selection.spokenKeycapName)
                     .font(MuesliTheme.body())
             }
-            Text("After setup, open Shortcuts in the sidebar for key combinations. Pair \(ShortcutAssignment.letterDigitFunctionKeyRange) with one modifier for Quill or one or more modifiers for Meeting Recording.")
+            Text("After setup, open Shortcuts in the sidebar to choose combinations for Dictation, Computer Use, and Quill. \(ShortcutHotkeyPolicy.voiceShortcutMessage) Meeting Recording accepts modifiers with \(ShortcutAssignment.letterDigitFunctionKeyRange).")
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
                 .multilineTextAlignment(.center)

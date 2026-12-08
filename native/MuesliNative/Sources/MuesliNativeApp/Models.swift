@@ -2144,11 +2144,11 @@ struct HotkeyConfig: Codable, Equatable {
         return Self.supportedCombinationModifiers(from: NSEvent.ModifierFlags(rawValue: raw))
     }
 
-    /// Dictation accepts one bare modifier, or a chord of a supported key with any
+    /// Dictation, Computer Use, and Quill accept one bare modifier, or a chord of a supported key with any
     /// modifiers except Shift alone, which would capture ordinary typing. Command
     /// alone is limited to keys that never type a letter: Automatic paste sends
     /// Command plus whichever key types "v" in the current layout.
-    var isValidDictationShortcut: Bool {
+    var isValidVoiceShortcut: Bool {
         guard combinationModifiers != nil || combinationKeyCode != nil else {
             return Self.label(for: keyCode) != nil
         }
@@ -2455,7 +2455,7 @@ struct AppConfig: Codable, Equatable {
     /// Only applies when the dictation shortcut is a key combination.
     var dictationCombinationActivation: HotkeyMonitor.CombinationActivation = .pushToTalk
     var isDictationCombinationToggle: Bool {
-        dictationHotkey.isCombination && dictationHotkey.isValidDictationShortcut
+        dictationHotkey.isCombination && dictationHotkey.isValidVoiceShortcut
             && dictationCombinationActivation == .toggle
     }
 
@@ -2843,7 +2843,7 @@ struct AppConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AppConfig()
         dictationHotkey = (try? c.decode(HotkeyConfig.self, forKey: .dictationHotkey))
-            .flatMap { $0.isValidDictationShortcut ? $0 : nil } ?? defaults.dictationHotkey
+            .flatMap { $0.isValidVoiceShortcut ? $0 : nil } ?? defaults.dictationHotkey
         let decodedEnablePushToTalk = try? c.decode(Bool.self, forKey: .enablePushToTalk)
         feedbackCaptureHotkey = (try? c.decode(HotkeyConfig.self, forKey: .feedbackCaptureHotkey)) ?? defaults.feedbackCaptureHotkey
         feedbackCaptureDrawModifier = (try? c.decode(FeedbackCaptureDrawModifier.self, forKey: .feedbackCaptureDrawModifier)) ?? .shift

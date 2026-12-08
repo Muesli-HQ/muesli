@@ -1267,6 +1267,8 @@ public final class MuesliController: NSObject {
         hotkeyMonitor.registersCombinationGlobally = true
         hotkeyMonitor.allowsStartsWhileEditingText = true
         configureHotkeyMonitorTiming()
+        computerUseHotkeyMonitor.combinationActivation = .pushToTalk
+        computerUseHotkeyMonitor.registersCombinationGlobally = true
         computerUseHotkeyMonitor.onPrepare = { [weak self] in self?.handleComputerUsePrepare() }
         computerUseHotkeyMonitor.onStart = { [weak self] in self?.handleComputerUseStart() }
         computerUseHotkeyMonitor.onStop = { [weak self] in self?.handleComputerUseStop() }
@@ -5682,13 +5684,13 @@ public final class MuesliController: NSObject {
             fputs("[hotkeys] rejected dictation hotkey: \(result.message ?? "invalid")\n", stderr)
             return result
         }
-        // Muesli's own paste would trigger a dictation chord registered on the same keys.
-        if hotkey.isCombination,
-           let pasteChord = PasteKeyboardLayout.resolve(config.pasteShortcut),
-           ShortcutHotkeyPolicy.hotkeysConflict(hotkey, Self.hotkey(for: pasteChord)) {
-            return .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
-        }
-        return result
+        return pasteConflict(for: hotkey) ?? result
+    }
+
+    private func pasteConflict(for hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult? {
+        guard hotkey.isCombination, let paste = PasteKeyboardLayout.resolve(config.pasteShortcut),
+              ShortcutHotkeyPolicy.hotkeysConflict(hotkey, Self.hotkey(for: paste)) else { return nil }
+        return .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
     }
 
     var dictationActivationUnavailableReason: String? {
@@ -5729,7 +5731,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateComputerUseHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
-        if let conflict = feedbackCaptureConflict(hotkey) { return conflict }
+        if let conflict = feedbackCaptureConflict(hotkey) ?? pasteConflict(for: hotkey) { return conflict }
         if config.enableQuilMode, ShortcutHotkeyPolicy.hotkeysConflict(hotkey, config.quilHotkey) {
             return .conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: "Quill", hotkey: config.quilHotkey))
         }
@@ -5741,7 +5743,7 @@ public final class MuesliController: NSObject {
             isMeetingRecordingEnabled: config.enableMeetingRecordingHotkey
         )
         guard result.didUpdate else {
-            fputs("[hotkeys] rejected computer use hotkey because it matches dictation hotkey\n", stderr)
+            fputs("[hotkeys] rejected computer use hotkey: \(result.message ?? "invalid")\n", stderr)
             return result
         }
         updateConfig { $0.computerUseHotkey = hotkey }
@@ -5851,7 +5853,7 @@ public final class MuesliController: NSObject {
 
     @discardableResult
     func updateQuilHotkey(_ hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult {
-        if let conflict = feedbackCaptureConflict(hotkey) { return conflict }
+        if let conflict = feedbackCaptureConflict(hotkey) ?? pasteConflict(for: hotkey) { return conflict }
         let result = ShortcutHotkeyPolicy.validateQuilHotkey(
             hotkey,
             dictationHotkey: config.dictationHotkey,
@@ -5878,7 +5880,8 @@ public final class MuesliController: NSObject {
                 computerUseHotkey: config.computerUseHotkey,
                 isComputerUseEnabled: config.enableComputerUseHotkey,
                 meetingRecordingHotkey: config.meetingRecordingHotkey,
-                isMeetingRecordingEnabled: config.enableMeetingRecordingHotkey
+                isMeetingRecordingEnabled: config.enableMeetingRecordingHotkey,
+                enablingSavedShortcut: true
             )
             guard result.didUpdate else { return result }
             validationResult = result

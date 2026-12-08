@@ -163,7 +163,7 @@ struct OnboardingProgress: Codable {
             combinationModifiers: hotkeyCombinationModifiers,
             combinationKeyCode: hotkeyCombinationKeyCode
         )
-        return saved.isValidDictationShortcut ? saved : .default
+        return saved.isValidVoiceShortcut ? saved : .default
     }
 
     private static var fileURL: URL {

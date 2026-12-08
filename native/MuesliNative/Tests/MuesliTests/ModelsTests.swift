@@ -4507,26 +4507,26 @@ struct HotkeyConfigTests {
 
     @Test("dictation accepts bare modifiers and chords, never Shift-only or unsupported keys")
     func dictationShortcutValidity() {
-        #expect(HotkeyConfig.default.isValidDictationShortcut)
-        #expect(HotkeyConfig(keyCode: 63, label: "Fn").isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49).isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.command, .control, .option, .shift], keyCode: 2).isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidDictationShortcut)
+        #expect(HotkeyConfig.default.isValidVoiceShortcut)
+        #expect(HotkeyConfig(keyCode: 63, label: "Fn").isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49).isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.command, .control, .option, .shift], keyCode: 2).isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidVoiceShortcut)
 
-        #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidDictationShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidVoiceShortcut)
 
-        #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidVoiceShortcut)
         // Automatic paste is Command plus whichever key types "v" in the current layout.
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 47).isValidDictationShortcut)
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 2).isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 47).isValidVoiceShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 2).isValidVoiceShortcut)
         for keyCode: UInt16 in [18, 49, 123, 122, 90] {
-            #expect(HotkeyConfig.combination(modifiers: .command, keyCode: keyCode).isValidDictationShortcut)
+            #expect(HotkeyConfig.combination(modifiers: .command, keyCode: keyCode).isValidVoiceShortcut)
         }
-        #expect(!HotkeyConfig.combination(modifiers: [.capsLock, .function], keyCode: 2).isValidDictationShortcut)
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 36).isValidDictationShortcut)
-        #expect(!HotkeyConfig(keyCode: 0, label: "A").isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: [.capsLock, .function], keyCode: 2).isValidVoiceShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 36).isValidVoiceShortcut)
+        #expect(!HotkeyConfig(keyCode: 0, label: "A").isValidVoiceShortcut)
         #expect(!HotkeyConfig(keyCode: UInt16.max, label: "⌘D", combinationModifiers: nil, combinationKeyCode: 2)
-            .isValidDictationShortcut)
+            .isValidVoiceShortcut)
     }
 
     @Test("dictation policy rejects invalid chords, conflicts, and warns about common app shortcuts")
@@ -4541,7 +4541,7 @@ struct HotkeyConfigTests {
             HotkeyConfig.combination(modifiers: .shift, keyCode: 2),
             computerUseHotkey: .computerUseDefault,
             isComputerUseEnabled: false
-        ) == .conflict(message: ShortcutHotkeyPolicy.dictationShortcutMessage))
+        ) == .conflict(message: ShortcutHotkeyPolicy.voiceShortcutMessage))
         #expect(ShortcutHotkeyPolicy.validateDictationHotkey(
             .meetingRecordingDefault,
             computerUseHotkey: .computerUseDefault,

@@ -152,7 +152,7 @@ struct PasteShortcutTests {
     @Test("Command-Space stays assignable but reports its possible system shortcut conflict")
     func commandSpaceWarning() {
         let shortcut = HotkeyConfig.combination(modifiers: .command, keyCode: 49)
-        #expect(shortcut.isValidDictationShortcut)
+        #expect(shortcut.isValidVoiceShortcut)
         let result = ShortcutHotkeyPolicy.validateDictationHotkey(shortcut,
             computerUseHotkey: .computerUseDefault, isComputerUseEnabled: false)
         #expect(result.didUpdate)

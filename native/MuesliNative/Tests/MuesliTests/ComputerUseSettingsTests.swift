@@ -1421,7 +1421,7 @@ struct ComputerUseSettingsTests {
                 let snapshot = try #require(snapshots.first { $0.id == setting })
                 if setting == "quill_hotkey" {
                     #expect(snapshot.choices.contains { $0.id == "key:59" && $0.label == "Left Ctrl" })
-                    #expect(snapshot.shortcutCombination?.maximumModifiers == 1)
+                    #expect(snapshot.shortcutCombination?.maximumModifiers == 4)
                 }
                 beforeReply?()
                 let arguments = try JSONEncoder().encode(MuesliSettings.Selection(setting: setting, value: value))
@@ -1444,7 +1444,7 @@ struct ComputerUseSettingsTests {
         #expect(conflict?.status == .failed)
         #expect(conflict?.message == ShortcutHotkeyPolicy.conflictMessage(with: "Dictation", hotkey: controller.config.dictationHotkey))
         #expect(ShortcutAssignment.value(for: configStore.load().quilHotkey) == "control+k")
-        #expect(await run("quill_hotkey", "command+shift+k")?.status == .failed)
+        #expect(await run("quill_hotkey", "shift+k")?.status == .failed)
         #expect(await run("dictation_hotkey", "command+v")?.status == .failed)
         #expect(await run("cua_hotkey", "key:999")?.status == .failed)
         #expect(await run("meeting_hotkey", "command+escape")?.status == .failed)
@@ -1588,10 +1588,10 @@ struct ComputerUseSettingsTests {
                 #expect(target.hotkey(for: invalid) == nil)
             }
         }
-        #expect(ShortcutAssignment.quil.hotkey(for: "command+k") != nil)
-        #expect(ShortcutAssignment.quil.hotkey(for: "command+shift+k") == nil)
+        #expect(ShortcutAssignment.quil.hotkey(for: "command+k") == nil)
+        #expect(ShortcutAssignment.quil.hotkey(for: "command+shift+k") != nil)
         #expect(ShortcutAssignment.meetingRecording.hotkey(for: "command+control+option+shift+k") != nil)
-        #expect(ShortcutAssignment.computerUse.combinationRules == nil)
+        #expect(ShortcutAssignment.computerUse.hotkey(for: "control+option+k") != nil)
     }
 
     @Test("Shortcut cards show their format before capture and explain a rejected chord in place")
@@ -1625,10 +1625,10 @@ struct ComputerUseSettingsTests {
                 })
                 #expect(change.accessibilityPerformPress())
                 #expect(recorder.target == target)
-                // Control+Space falls outside the format for all three actions.
+                // Return is reserved for editing, even with Control held.
                 let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
                     modifierFlags: .control, timestamp: 0, windowNumber: panel.windowNumber,
-                    context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+                    context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
                 _ = send?(event)
                 #expect(shows("Shortcut not accepted. " + target.formatHint))
                 #expect(recorder.target == target)
@@ -1641,17 +1641,26 @@ struct ComputerUseSettingsTests {
     func expandedShortcutSettings() async throws {
         let digitsAndFunctionKeys = Set((0...9).map(String.init) + (1...20).map { "f\($0)" })
         for target in [ShortcutAssignment.quil, .meetingRecording] {
-            let rules = try #require(target.combinationRules)
+            let rules = target.combinationRules
             #expect(digitsAndFunctionKeys.isSubset(of: Set(rules.keys)))
         }
-        let feedbackRules = try #require(ShortcutAssignment.feedbackCapture.combinationRules)
+        let feedbackRules = ShortcutAssignment.feedbackCapture.combinationRules
         #expect(digitsAndFunctionKeys.isDisjoint(with: Set(feedbackRules.keys)))
         try await withShortcutSettings { controller, store in
             try await controller.applySetting("quill_hotkey", value: "control+1")
+            try await controller.applySetting("cua_hotkey", value: "control+shift+k")
             try await controller.applySetting("meeting_hotkey", value: "control+shift+f20")
             let saved = store.load()
             #expect(saved.quilHotkey == .combination(modifiers: .control, keyCode: 18))
+            #expect(saved.computerUseHotkey == .combination(modifiers: [.control, .shift], keyCode: 40))
             #expect(saved.meetingRecordingHotkey == .combination(modifiers: [.control, .shift], keyCode: 90))
+            let paste = try #require(PasteKeyChord(keyCode: 47, modifiers: .maskControl))
+            #expect(controller.updatePasteShortcut(.custom(paste)).didUpdate)
+            for target in [ShortcutAssignment.dictation, .computerUse, .quil] {
+                let shortcut = HotkeyConfig.combination(modifiers: .control, keyCode: 47)
+                #expect(target.update(shortcut, controller: controller) == .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage))
+                #expect(store.load()[keyPath: target.keyPath] == saved[keyPath: target.keyPath])
+            }
         }
     }
 
@@ -1666,6 +1675,9 @@ struct ComputerUseSettingsTests {
                     }
                     let chord = HotkeyConfig.combination(modifiers: modifiers, keyCode: code)
                     let accepted = ShortcutHotkeyPolicy.allowsCombination(chord, action: action)
+                    if [.dictation, .computerUse, .quil].contains(action) {
+                        #expect(accepted == chord.isValidVoiceShortcut)
+                    }
                     let encoded = ShortcutAssignment.value(for: chord)
                     #expect(action.hotkey(for: encoded) == (accepted ? chord : nil))
                     var capture = HotkeyShortcutCaptureState(target: action)
@@ -1675,7 +1687,7 @@ struct ComputerUseSettingsTests {
                 }
             }
         }
-        let rules = try #require(ShortcutAssignment.dictation.combinationRules)
+        let rules = ShortcutAssignment.dictation.combinationRules
         let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as? [String: Any])
         #expect(json["keys"] as? [String] == rules.keys)
         #expect(rules.keys == rules.keys.sorted())

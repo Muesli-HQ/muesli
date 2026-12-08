@@ -169,13 +169,13 @@ struct HotkeyShortcutRecorderTests {
         ChordRule(target: .dictation, modifiers: .command, keyCode: 18, accepted: true),
         ChordRule(target: .dictation, modifiers: [.command, .shift], keyCode: 18, accepted: true),
         ChordRule(target: .quil, modifiers: .control, keyCode: 12, accepted: true),
-        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 12, accepted: false),
+        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 12, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: [.command, .shift], keyCode: 15, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: .command, keyCode: 49, accepted: false),
         ChordRule(target: .quil, modifiers: .control, keyCode: 18, accepted: true), // Control+1
         ChordRule(target: .quil, modifiers: .option, keyCode: 90, accepted: true), // Option+F20
-        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 18, accepted: false),
-        ChordRule(target: .quil, modifiers: .option, keyCode: 47, accepted: false),
+        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 18, accepted: true),
+        ChordRule(target: .quil, modifiers: .option, keyCode: 47, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: [.control, .option], keyCode: 29, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: [.command, .function], keyCode: 122, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: [], keyCode: 90, accepted: false),
