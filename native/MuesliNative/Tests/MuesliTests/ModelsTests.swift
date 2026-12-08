@@ -3415,6 +3415,7 @@ struct HotkeyMonitorTests {
     func fnDoubleTapHandsFreeLifecycle() {
         let scheduler = ManualHotkeyScheduler()
         let monitor = scheduler.makeMonitor(doubleTapWindow: 0.35)
+        monitor.configureTriggerThreshold(milliseconds: 250)
         monitor.configure(keyCode: 63)
         var toggleStartCount = 0
         var toggleStopCount = 0
@@ -3432,6 +3433,11 @@ struct HotkeyMonitorTests {
 
         #expect(monitor.isToggleRecording)
         #expect(toggleStartCount == 1)
+
+        // Editing another shortcut reapplies the current dictation threshold.
+        monitor.configureTriggerThreshold(milliseconds: 250)
+        #expect(monitor.isToggleRecording)
+        #expect(toggleStopCount == 0)
 
         monitor.handleFlagsChanged(keyCode: 63, flags: [])
         monitor.handleFlagsChanged(keyCode: 63, flags: .function)

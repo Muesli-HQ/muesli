@@ -2366,6 +2366,24 @@ private enum LegacyAutoStopCodingKey: String, CodingKey {
 }
 
 struct AppConfig: Codable, Equatable {
+
+    var hasDefaultShortcuts: Bool {
+        dictationHotkey == .default
+            && dictationCombinationActivation == .pushToTalk
+            && computerUseHotkey == .computerUseDefault
+            && !enableComputerUseHotkey
+            && quilHotkey == .quilDefault
+            && !enableQuilMode
+            && feedbackCaptureHotkey == .feedbackCaptureDefault
+            && !enableFeedbackCapture
+            && meetingRecordingHotkey == .meetingRecordingDefault
+            && !enableMeetingRecordingHotkey
+            && hotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
+            && computerUseHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
+            && quilHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
+            && meetingRecordingHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultMeetingThresholdMilliseconds
+    }
+
     var dictationHotkey: HotkeyConfig = .default
     var enablePushToTalk: Bool = true
     var quilHotkey: HotkeyConfig = .quilDefault

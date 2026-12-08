@@ -3,10 +3,9 @@ import AppKit
 import MuesliCore
 
 struct ShortcutsView: View {
-    let appState: AppState
+    @Bindable var appState: AppState
     let controller: MuesliController
     @State private var permissionMonitoringClientID = UUID()
-    @State private var activationDelayResetRevision = 0
     @State private var recorder = HotkeyShortcutRecorder()
     @State private var dictationShortcutMessage: String?
     @State private var computerUseShortcutMessage: String?
@@ -448,7 +447,7 @@ struct ShortcutsView: View {
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
-            ActivationDelayField(value: value, resetRevision: $activationDelayResetRevision, onCommit: onChange)
+            ActivationDelayField(value: value, resetRevision: $appState.shortcutResetRevision, onCommit: onChange)
             .textFieldStyle(.plain)
             .font(.system(size: 13, weight: .semibold, design: .monospaced))
             .foregroundStyle(MuesliTheme.textPrimary)
@@ -620,7 +619,6 @@ struct ShortcutsView: View {
 
     private var resetButton: some View {
         Button {
-            activationDelayResetRevision += 1
             controller.resetShortcutDefaults()
             dictationShortcutMessage = nil
             computerUseShortcutMessage = nil
@@ -636,23 +634,7 @@ struct ShortcutsView: View {
         }
         .buttonStyle(.muesli(.quiet))
         .padding(.leading, -MuesliTheme.spacing8)
-        .disabled(
-            pendingShortcut != nil ||
-            appState.config.dictationHotkey == .default
-                && appState.config.dictationCombinationActivation == .pushToTalk
-                && appState.config.computerUseHotkey == .computerUseDefault
-                && !appState.config.enableComputerUseHotkey
-                && appState.config.quilHotkey == .quilDefault
-                && !appState.config.enableQuilMode
-                && appState.config.feedbackCaptureHotkey == .feedbackCaptureDefault
-                && !appState.config.enableFeedbackCapture
-                && appState.config.meetingRecordingHotkey == .meetingRecordingDefault
-                && !appState.config.enableMeetingRecordingHotkey
-                && appState.config.hotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
-                && appState.config.computerUseHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
-                && appState.config.quilHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
-                && appState.config.meetingRecordingHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultMeetingThresholdMilliseconds
-        )
+        .disabled(pendingShortcut != nil || appState.config.hasDefaultShortcuts)
     }
 
     private func startRecording(_ target: ShortcutTarget, activateToggle: Bool = false) {
@@ -774,8 +756,10 @@ private struct ActivationDelayField: View {
             .onChange(of: focused) { _, focused in
                 if !focused { commit() }
             }
-            .onChange(of: value) { _, value in
-                if !focused { draft = ActivationDelayDraft(value: value, resetRevision: resetRevision) }
+            .onChange(of: value) { old, value in
+                if !focused || draft.text == String(old) {
+                    draft = ActivationDelayDraft(value: value, resetRevision: resetRevision)
+                }
             }
             .onChange(of: resetRevision) { _, revision in
                 draft = ActivationDelayDraft(value: value, resetRevision: revision)
