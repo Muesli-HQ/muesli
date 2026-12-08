@@ -1755,17 +1755,36 @@ struct ComputerUseSettingsTests {
                 styleMask: [.borderless], backing: .buffered, defer: false)
             panel.contentView = host
             defer { panel.contentView = nil; panel.close() }
-            @MainActor func press(_ label: String) throws {
-                let buttons = FeedbackCapturePillTests().accessibilityElements(host)
-                let button = try #require(buttons.first { $0.accessibilityLabel() == label })
-                #expect(button.accessibilityPerformPress())
+            @MainActor func button(_ label: String) throws -> FeedbackCapturePillTests.PillAccessibility {
+                try #require(FeedbackCapturePillTests().accessibilityElements(host).first { $0.accessibilityLabel() == label })
             }
+            @MainActor func press(_ label: String) throws {
+                let key = try button(label)
+                #expect(key.isAccessibilityEnabled())
+                #expect(key.accessibilityPerformPress())
+            }
+            #expect(try !button("A").isAccessibilityEnabled())
+            #expect(try !button("1").isAccessibilityEnabled())
+            #expect(try !button("F12").isAccessibilityEnabled())
+            #expect(try button("Fn").isAccessibilityEnabled() == !toggle)
+            try press("Left Shift")
+            #expect(try !button("A").isAccessibilityEnabled())
+            try press("Left Command")
+            #expect(try button("A").isAccessibilityEnabled())
+            try press("Left Shift")
+            #expect(try !button("A").isAccessibilityEnabled())
+            #expect(try button("1").isAccessibilityEnabled())
+            try press("Left Command")
             try press("Left Control")
+            #expect(try button("A").isAccessibilityEnabled())
+            #expect(try button("F12").isAccessibilityEnabled())
             try press("Left Shift")
             try press("F12")
             #expect(selected == .combination(modifiers: [.control, .shift], keyCode: 111))
+            #expect(try !button("A").isAccessibilityEnabled())
             try press("Show F13 through F20")
-            try press("F20")
+            #expect(try button("F20").isAccessibilityEnabled() == toggle)
+            if toggle { try press("F20") }
             #expect(selected == (toggle ? .combination(modifiers: [], keyCode: 90) :
                                     .combination(modifiers: [.control, .shift], keyCode: 111)))
             #expect(store.load().dictationHotkey == .default)

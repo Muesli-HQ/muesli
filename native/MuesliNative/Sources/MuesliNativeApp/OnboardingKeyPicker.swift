@@ -80,10 +80,25 @@ struct OnboardingKeyPicker: View {
     @State private var click: NSSound?
 
     private var recording: Bool { recorder.target != nil }
+    private var stagedFlags: NSEvent.ModifierFlags {
+        modifierKeys.compactMap(ShortcutHotkeyPolicy.modifierFlag(for:))
+            .reduce(into: NSEvent.ModifierFlags()) { $0.formUnion($1) }
+    }
     private var selectingChord: Bool {
         modifierKeys.count > 1 || (!modifierKeys.isEmpty && activation == .toggle)
     }
     private var canContinue: Bool { !recording && !selectingChord && message == nil }
+
+    private var keyboardPrompt: String {
+        if recording { return "Press and release your shortcut. Esc cancels." }
+        if modifierKeys.isEmpty {
+            return activation == .toggle
+                ? "Click a modifier to start, or choose F13–F20."
+                : "Click a modifier to use it alone or start a combination."
+        }
+        if stagedFlags == .shift { return "Add Control, Option, or Command to combine Shift with a key." }
+        return "Click an available key, or add another modifier."
+    }
 
     var body: some View {
         VStack(spacing: MuesliTheme.spacing12) {
@@ -95,7 +110,7 @@ struct OnboardingKeyPicker: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 246)
-            Text("Record your shortcut, or click modifiers and then a key.")
+            Text(keyboardPrompt)
                 .font(MuesliTheme.body())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
@@ -116,7 +131,7 @@ struct OnboardingKeyPicker: View {
             .disabled(recording)
 
             HStack(spacing: MuesliTheme.spacing12) {
-                Text(selectingChord ? "Choose a key to finish the shortcut" : "Selected: " + selection.spokenKeycapName)
+                Text(selectingChord ? modifierKeys.compactMap(HotkeyConfig.symbolLabel(for:)).joined(separator: " + ") + " + …" : "Selected: " + selection.spokenKeycapName)
                     .font(MuesliTheme.body())
                 Button(recording ? "Cancel recording" : "Record shortcut") {
                     if recording { recorder.cancel() } else { record() }
@@ -171,7 +186,7 @@ struct OnboardingKeyPicker: View {
         if recorder.rejectedChord {
             return activation == .toggle ? ShortcutHotkeyPolicy.toggleShortcutMessage : ShortcutHotkeyPolicy.voiceShortcutMessage
         }
-        if recording { return "Press and release your shortcut. Esc cancels." }
+        if recording { return nil }
         return message ?? (selectingChord ? nil : ShortcutHotkeyPolicy.commonGlobalShortcutWarning(for: selection))
     }
 
@@ -180,12 +195,13 @@ struct OnboardingKeyPicker: View {
             let modifier = HotkeyConfig.label(for: code)
             let name = modifier ?? HotkeyConfig.keyLabel(for: code) ?? ""
             let legend = HotkeyConfig.symbolLabel(for: code)?.components(separatedBy: " ").last ?? name
-            let selected = isHighlighted(code)
+            let selected = held == code || modifierKeys.contains(code)
+            let enabled = canChoose(code)
             Button { choose(code) } label: {
                 Text(legend)
                     .font(MuesliTheme.font(size: 13, weight: selected ? .bold : .medium))
                     .frame(minWidth: code == 49 ? 50 : 25, maxWidth: code == 49 ? 114 : 35, minHeight: 26)
-                    .foregroundStyle(selected ? MuesliTheme.accentText : MuesliTheme.textPrimary)
+                    .foregroundStyle(selected ? MuesliTheme.accentText : enabled ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
                     .background(selected ? MuesliTheme.surfaceSelected : MuesliTheme.backgroundBase,
                                 in: RoundedRectangle(cornerRadius: 5))
                     .overlay {
@@ -195,18 +211,18 @@ struct OnboardingKeyPicker: View {
                     }
             }
             .buttonStyle(.plain)
+            .disabled(!enabled)
             .accessibilityLabel(modifier.map { HotkeyConfig(keyCode: code, label: $0).spokenKeycapName } ?? name)
             .accessibilityAddTraits(selected ? .isSelected : [])
         }
     }
 
-    private func isHighlighted(_ code: UInt16) -> Bool {
-        if held == code { return true }
-        if !modifierKeys.isEmpty { return modifierKeys.contains(code) }
-        if !selection.isCombination { return selection.keyCode == code }
-        if selection.combinationKeyCode == code { return true }
-        guard let flag = ShortcutHotkeyPolicy.modifierFlag(for: code) else { return false }
-        return selection.resolvedCombinationModifiers?.contains(flag) == true
+    private func canChoose(_ code: UInt16) -> Bool {
+        if ShortcutHotkeyPolicy.modifierFlag(for: code) != nil { return true }
+        if HotkeyConfig.label(for: code) != nil { return activation == .pushToTalk && modifierKeys.isEmpty }
+        let candidate = HotkeyConfig.combination(modifiers: stagedFlags, keyCode: code)
+        return ShortcutHotkeyPolicy.allowsCombination(candidate, action: .dictation)
+            || (activation == .toggle && candidate.isStandaloneDictationKey)
     }
 
     private func choose(_ code: UInt16) {
@@ -226,9 +242,7 @@ struct OnboardingKeyPicker: View {
             }
             return
         }
-        let flags = modifierKeys.compactMap { ShortcutHotkeyPolicy.modifierFlag(for: $0) }
-            .reduce(into: NSEvent.ModifierFlags()) { $0.formUnion($1) }
-        let candidate = HotkeyConfig.combination(modifiers: flags, keyCode: code)
+        let candidate = HotkeyConfig.combination(modifiers: stagedFlags, keyCode: code)
         if accept(candidate) { modifierKeys.removeAll() }
     }
 
