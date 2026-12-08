@@ -267,6 +267,16 @@ struct HotkeyShortcutRecorderTests {
         #expect(gestures == [.combination(modifiers: .control, keyCode: 111)])
         #expect(recorder.heldModifiers.isEmpty)
 
+        // Releasing Shift before Tab still leaves the next standalone Shift tap available.
+        _ = handler?(try event(.flagsChanged, key: 56, flags: .shift))
+        let tabDown = try event(.keyDown, key: 48, flags: .shift)
+        #expect(handler?(tabDown) === tabDown)
+        _ = handler?(try event(.flagsChanged, key: 56))
+        let tabUp = try event(.keyUp, key: 48)
+        #expect(handler?(tabUp) === tabUp)
+        #expect(gestures.count == 1)
+        #expect(!recorder.rejectedChord)
+
         _ = handler?(try event(.flagsChanged, key: 56, flags: .shift))
         _ = handler?(try event(.flagsChanged, key: 56))
         #expect(gestures.last == HotkeyConfig(keyCode: 56, label: "Left Shift"))

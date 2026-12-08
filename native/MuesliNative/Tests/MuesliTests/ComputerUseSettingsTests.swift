@@ -1823,6 +1823,12 @@ struct ComputerUseSettingsTests {
                     $0.accessibilityLabel() == label || $0.accessibilityValue() as? String == label
                 }
             }
+            @discardableResult @MainActor func typeKey(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws -> NSEvent? {
+                let handler = try #require(keyboardHandler)
+                let event = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
+                return handler(event)
+            }
             #expect(!visible("A"))
             #expect(!visible("F12"))
             #expect(!visible("F20"))
@@ -1871,20 +1877,21 @@ struct ComputerUseSettingsTests {
             #expect(visible("A"))
             #expect(visible("F12"))
             #expect(try !button("Fn").isAccessibilityEnabled())
-            try press("Right Shift")
+            // A mouse-selected Shift must survive navigation, and navigation alone must not add it.
+            if !toggle { try press("Right Shift") }
+            let shiftCode: UInt16 = toggle ? 56 : 60
+            try typeKey(.flagsChanged, shiftCode, .shift)
+            #expect(try typeKey(.keyDown, 48, .shift) != nil)
+            #expect(try typeKey(.keyUp, 48, .shift) != nil)
+            try typeKey(.flagsChanged, shiftCode, [])
+            #expect(!recorder.rejectedChord)
             try press("F12")
-            #expect(selected == .combination(modifiers: [.control, .shift], keyCode: 111))
-            #expect(visible("Control + Shift + F12"))
+            #expect(selected == .combination(modifiers: toggle ? .control : [.control, .shift], keyCode: 111))
+            #expect(visible(toggle ? "Control + F12" : "Control + Shift + F12"))
             #expect(!visible("A"))
             #expect(!visible("F20"))
             #expect(keyboardHandler == nil)
             try press(toggle ? "Left Option" : "Build a combination…")
-            let handler = try #require(keyboardHandler)
-            @MainActor func typeKey(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws {
-                let event = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
-                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
-                _ = handler(event)
-            }
             try typeKey(.flagsChanged, 59, .control)
             #expect(visible("A"))
             try typeKey(.keyDown, 40, .control)

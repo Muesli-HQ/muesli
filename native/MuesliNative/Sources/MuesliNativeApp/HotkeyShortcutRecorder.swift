@@ -10,6 +10,7 @@ struct HotkeyShortcutCaptureState {
     private(set) var completed: HotkeyConfig?
     private(set) var rejectedChord = false
     private var bareModifierKeyCode: UInt16?
+    private var shiftUsedForNavigation = false
     private var pendingCombination: HotkeyConfig?
     private var combinationKeyIsDown = false
 
@@ -20,6 +21,11 @@ struct HotkeyShortcutCaptureState {
     }
 
     private static let heldModifierFlags: NSEvent.ModifierFlags = [.command, .control, .option, .shift, .function]
+
+    mutating func navigationTabDown(shiftHeld: Bool) {
+        bareModifierKeyCode = nil
+        shiftUsedForNavigation = shiftHeld
+    }
 
     mutating func keyDown(keyCode: UInt16, flags: NSEvent.ModifierFlags, isRepeat: Bool) {
         bareModifierKeyCode = nil
@@ -45,6 +51,10 @@ struct HotkeyShortcutCaptureState {
 
     mutating func flagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
         defer { completeCombinationIfReleased(flags: flags) }
+        if shiftUsedForNavigation, Self.modifierFlag(for: keyCode) == .shift, !flags.contains(.shift) {
+            shiftUsedForNavigation = false
+            return
+        }
         guard pendingCombination == nil else { return }
         guard let label = HotkeyConfig.label(for: keyCode) else {
             bareModifierKeyCode = nil
@@ -194,7 +204,13 @@ final class HotkeyShortcutRecorder {
         if builderModifiers != nil {
             heldModifiers = physical
             // Tab and Shift-Tab are navigation, and never a valid shortcut anchor.
-            if event.type != .flagsChanged && event.keyCode == 48 && physical.subtracting(.shift).isEmpty { return false }
+            if event.type != .flagsChanged && event.keyCode == 48 && physical.subtracting(.shift).isEmpty {
+                if event.type == .keyDown {
+                    state.navigationTabDown(shiftHeld: physical.contains(.shift))
+                    self.state = state
+                }
+                return false
+            }
         }
         switch event.type {
         case .keyDown:
