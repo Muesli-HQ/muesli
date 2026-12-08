@@ -152,7 +152,7 @@ struct OnboardingView: View {
         _userName = State(initialValue: initialUserName)
         _selectedUseCase = State(initialValue: initialUseCase)
         _selectedBackend = State(initialValue: sanitizedInitialBackend)
-        _showMoreModels = State(initialValue: !sanitizedInitialBackend.recommended)
+        _showMoreModels = State(initialValue: BackendOption.onboardingOther.contains(sanitizedInitialBackend))
         _selectedCohereLanguage = State(initialValue: initialCohereLanguage)
         _selectedHotkey = State(initialValue: initialHotkey)
         _selectedActivation = State(initialValue: initialActivation ?? (initialHotkey.isCombination ? appState.config.dictationCombinationActivation : .pushToTalk))
@@ -739,8 +739,31 @@ struct OnboardingView: View {
             ScrollView {
                 VStack(spacing: MuesliTheme.spacing8) {
                     let models = BackendOption.compatibleOptions(BackendOption.onboarding)
-                    ForEach(models.filter(\.recommended), id: \.model) { option in
+                    ForEach(models.filter(BackendOption.onboardingRecommended.contains), id: \.model) { option in
                         modelCard(option: option)
+                    }
+
+                    let largerModels = models.filter(BackendOption.onboardingLarger.contains)
+                    if !largerModels.isEmpty {
+                        Menu {
+                            ForEach(largerModels, id: \.model) { option in
+                                Button {
+                                    selectedBackend = option
+                                } label: {
+                                    let title = "\(option.label) (\(option.sizeLabel))"
+                                    if selectedBackend == option {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(largerModels.contains(selectedBackend) ? selectedBackend.label : "Larger models")
+                        }
+                        .fixedSize()
+                        .accessibilityLabel("Larger models")
+                        .accessibilityValue(largerModels.contains(selectedBackend) ? selectedBackend.label : "")
                     }
 
                     Button {
@@ -763,7 +786,7 @@ struct OnboardingView: View {
                     .padding(.top, MuesliTheme.spacing4)
 
                     if showMoreModels {
-                        ForEach(models.filter { !$0.recommended }, id: \.model) { option in
+                        ForEach(models.filter(BackendOption.onboardingOther.contains), id: \.model) { option in
                             modelCard(option: option)
                         }
 
@@ -837,7 +860,7 @@ struct OnboardingView: View {
                         Text(option.label)
                             .font(MuesliTheme.headline())
                             .foregroundStyle(incompatibilityReason == nil ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
-                        if option.recommended {
+                        if BackendOption.onboardingRecommended.contains(option) {
                             Text("Recommended")
                                 .font(MuesliTheme.font(size: 9, weight: .semibold))
                                 .foregroundStyle(MuesliTheme.onAccent)
@@ -872,7 +895,6 @@ struct OnboardingView: View {
         }
         .buttonStyle(.plain)
         .disabled(incompatibilityReason != nil)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help(incompatibilityReason ?? option.label)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

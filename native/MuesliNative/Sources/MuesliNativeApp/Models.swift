@@ -252,6 +252,10 @@ struct BackendOption: Equatable {
         .nemotron35Multilingual,
     ]
 
+    static let onboardingRecommended: [BackendOption] = [.parakeetUnified, .cohereTranscribeNano, .muesliLiteASR]
+    static let onboardingLarger: [BackendOption] = [.cohereTranscribe, .muesliProASR]
+    static let onboardingOther: [BackendOption] = [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual]
+
     static func catalog(appleSpeechAvailable: Bool) -> Catalog {
         let systemManaged: [BackendOption] = appleSpeechAvailable ? [.appleSpeechAnalyzer] : []
         let muesliPro: [BackendOption] = MuesliProASR.isSupportedHardware ? muesliProASRFamily : []
@@ -267,10 +271,7 @@ struct BackendOption: Equatable {
             + bodhanFamily
             + experimental
         let onboardingDefault: BackendOption = .parakeetUnified
-        let onboarding: [BackendOption] = [
-            onboardingDefault, .cohereTranscribe, .muesliProASR,
-            .parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual,
-        ]
+        let onboarding = onboardingRecommended + onboardingLarger + onboardingOther
 
         return Catalog(
             systemManaged: systemManaged,
