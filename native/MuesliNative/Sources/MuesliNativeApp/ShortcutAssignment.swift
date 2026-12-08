@@ -106,12 +106,14 @@ enum ShortcutAssignment: String, CaseIterable {
         Self.codeByToken.compactMap { name, code in allowsCombinationKey(code) ? name : nil }
     }
 
+    static let letterDigitFunctionKeyRange = "A–Z, 0–9, or F1–F20"
+
     var formatHint: String {
         switch self {
         case .dictation: ShortcutHotkeyPolicy.dictationShortcutMessage
         case .computerUse: "Press and release one modifier by itself (Fn, Control, Option, Shift, or Command)."
-        case .quil: "Use a single modifier, or hold exactly one of ⌘, ⌃, ⌥, ⇧ and press A–Z, 0–9, or F1–F20."
-        case .meetingRecording: "Use a single modifier, or hold one or more of ⌘, ⌃, ⌥, ⇧ and press A–Z, 0–9, or F1–F20."
+        case .quil: "Use a single modifier, or hold exactly one of ⌘, ⌃, ⌥, ⇧ and press \(Self.letterDigitFunctionKeyRange)."
+        case .meetingRecording: "Use a single modifier, or hold one or more of ⌘, ⌃, ⌥, ⇧ and press \(Self.letterDigitFunctionKeyRange)."
         case .feedbackCapture: "Hold one or more of ⌘, ⌃, ⌥, ⇧ and press a letter (A–Z)."
         }
     }

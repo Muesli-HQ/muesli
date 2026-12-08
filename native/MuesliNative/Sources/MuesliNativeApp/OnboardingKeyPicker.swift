@@ -65,7 +65,6 @@ struct OnboardingKeyPicker: View {
     @FocusState private var focusedKey: UInt16?
     @State private var held: UInt16?
     @State private var click: NSSound?
-    @State private var showingShortcutFormats = false
 
     var body: some View {
         VStack(spacing: MuesliTheme.spacing24) {
@@ -98,25 +97,12 @@ struct OnboardingKeyPicker: View {
                 Text("Selected: " + selection.spokenKeycapName)
                     .font(MuesliTheme.body())
             }
-            Button("Shortcut options after setup") { showingShortcutFormats = true }
-                .buttonStyle(.link)
-                .font(MuesliTheme.callout())
-                .popover(isPresented: $showingShortcutFormats) {
-                    VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
-                        Text("Open Shortcuts in the sidebar after setup.").font(MuesliTheme.headline())
-                        ForEach(ShortcutAssignment.allCases, id: \.self) { target in
-                            VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
-                                Text(target.label).font(MuesliTheme.callout())
-                                Text(target.formatHint)
-                                    .font(MuesliTheme.caption())
-                                    .foregroundStyle(MuesliTheme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                    .frame(width: 340, alignment: .leading)
-                    .padding(MuesliTheme.spacing16)
-                }
+            Text("After setup, open Shortcuts in the sidebar for key combinations. Pair \(ShortcutAssignment.letterDigitFunctionKeyRange) with one modifier for Quill or one or more modifiers for Meeting Recording.")
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 450)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(MuesliTheme.textPrimary)
         .padding(.horizontal, MuesliTheme.spacing16)
