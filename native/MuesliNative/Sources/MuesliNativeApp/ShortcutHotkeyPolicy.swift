@@ -139,7 +139,7 @@ struct ShortcutHotkeyPolicy {
         return a.keyCode == b.keyCode
     }
 
-    private static func modifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags? {
+    static func modifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags? {
         switch keyCode {
         case 54, 55: return .command
         case 56, 60: return .shift

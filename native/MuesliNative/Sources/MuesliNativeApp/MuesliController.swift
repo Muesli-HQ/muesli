@@ -2468,7 +2468,7 @@ public final class MuesliController: NSObject {
         indicator.refreshIcon()
         hotkeyMonitor.doubleTapEnabled = config.enableDoubleTapDictation
         computerUseHotkeyMonitor.doubleTapEnabled = config.enableDoubleTapDictation
-        hotkeyMonitor.combinationActivation = config.dictationCombinationActivation
+        if !isDictationTestMode { hotkeyMonitor.combinationActivation = config.dictationCombinationActivation }
         quilHotkeyMonitor.doubleTapEnabled = config.enableDoubleTapDictation
         if hotkeyTriggerThresholdChanged {
             configureHotkeyMonitorTiming()
@@ -5666,6 +5666,13 @@ public final class MuesliController: NSObject {
         return result
     }
 
+    func validateOnboardingDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation) -> ShortcutHotkeyUpdateResult {
+        if activation == .toggle && !hotkey.isCombination {
+            return .conflict(message: "Choose a key combination or F13–F20 for Press to toggle.")
+        }
+        return validateDictationHotkey(hotkey, activation: activation)
+    }
+
     private func validateDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation? = nil) -> ShortcutHotkeyUpdateResult {
         if hotkey.isStandaloneDictationKey && (activation ?? config.dictationCombinationActivation) != .toggle {
             return .conflict(message: ShortcutHotkeyPolicy.standaloneKeyModeMessage)
@@ -6177,6 +6184,7 @@ public final class MuesliController: NSObject {
     var isDictationTestMode: Bool { dictationTestCallback != nil }
 
     func clearDictationTestLifecycle() {
+        hotkeyMonitor.combinationActivation = config.dictationCombinationActivation
         dictationTestCallback = nil
         dictationTestFailureCallback = nil
         dictationTestRecordingStarted = nil
@@ -6203,7 +6211,8 @@ public final class MuesliController: NSObject {
         setState(.idle)
     }
 
-    func startHotkeyMonitor(hotkey: HotkeyConfig? = nil) {
+    func startHotkeyMonitor(hotkey: HotkeyConfig? = nil, activation: HotkeyMonitor.CombinationActivation? = nil) {
+        if let activation { hotkeyMonitor.combinationActivation = activation }
         if let hotkey {
             hotkeyMonitor.configure(hotkey)
         }
@@ -6392,6 +6401,7 @@ public final class MuesliController: NSObject {
         backend: BackendOption,
         cohereLanguage: CohereTranscribeLanguage,
         hotkey: HotkeyConfig,
+        dictationActivation: HotkeyMonitor.CombinationActivation,
         onboardingUseCase: OnboardingUseCase,
         summaryBackend: MeetingSummaryBackendOption?,
         apiKey: String?,
@@ -6416,8 +6426,11 @@ public final class MuesliController: NSObject {
                 config.meetingTranscriptionBackend = backend.backend
                 config.meetingTranscriptionModel = backend.model
             }
-            config.dictationHotkey = hotkey
-            config.computerUseHotkey = HotkeyConfig.computerUseDefault(avoiding: hotkey)
+            if onboardingUseCase.includesPushToTalk {
+                config.dictationHotkey = hotkey
+                config.dictationCombinationActivation = hotkey.isCombination ? dictationActivation : .pushToTalk
+                config.computerUseHotkey = HotkeyConfig.computerUseDefault(avoiding: hotkey)
+            }
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
             config.onboardingUseCase = onboardingUseCase.rawValue
@@ -6442,7 +6455,7 @@ public final class MuesliController: NSObject {
             }
         }
         if onboardingUseCase != .timeTurner { selectBackend(backend) }
-        hotkeyMonitor.configure(hotkey)
+        hotkeyMonitor.configure(config.dictationHotkey)
         configureComputerUseHotkeyMonitor()
         clearDictationTestLifecycle()
 

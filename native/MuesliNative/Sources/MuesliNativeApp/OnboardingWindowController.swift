@@ -150,6 +150,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 initialBackend: backend,
                 initialCohereLanguage: cohereLanguage,
                 initialHotkey: hotkey,
+                initialActivation: progress.dictationActivation,
                 initialSystemAudioRequested: progress.systemAudioRequested,
                 initialUseCase: OnboardingUseCase.resolved(progress.onboardingUseCaseRawValue),
                 initialSummaryBackend: .chatGPT,

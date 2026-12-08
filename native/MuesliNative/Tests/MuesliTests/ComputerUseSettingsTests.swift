@@ -1740,6 +1740,38 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("Onboarding keycaps compose a shortcut in either mode without saving live settings", arguments: [false, true])
+    func onboardingKeyboardCombos(toggle: Bool) async throws {
+        try await withShortcutSettings { controller, store in
+            _ = NSApplication.shared
+            let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = NSApp.accessibilityAttributeValue(attribute)
+            NSApp.accessibilitySetValue(true, forAttribute: attribute)
+            defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var selected = HotkeyConfig.default
+            let host = NSHostingView(rootView: OnboardingKeyPicker(selection: .init(get: { selected }, set: { selected = $0 }),
+                activation: .constant(toggle ? .toggle : .pushToTalk), ready: .constant(false), controller: controller, soundEnabled: false))
+            let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 450),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            panel.contentView = host
+            defer { panel.contentView = nil; panel.close() }
+            @MainActor func press(_ label: String) throws {
+                let buttons = FeedbackCapturePillTests().accessibilityElements(host)
+                let button = try #require(buttons.first { $0.accessibilityLabel() == label })
+                #expect(button.accessibilityPerformPress())
+            }
+            try press("Left Control")
+            try press("Left Shift")
+            try press("F12")
+            #expect(selected == .combination(modifiers: [.control, .shift], keyCode: 111))
+            try press("Show F13 through F20")
+            try press("F20")
+            #expect(selected == (toggle ? .combination(modifiers: [], keyCode: 90) :
+                                    .combination(modifiers: [.control, .shift], keyCode: 111)))
+            #expect(store.load().dictationHotkey == .default)
+        }
+    }
+
     @Test("Dedicated dictation keys persist only in Toggle mode and respect shortcut conflicts")
     func dedicatedToggleKeys() async throws {
         try await withShortcutSettings { controller, store in

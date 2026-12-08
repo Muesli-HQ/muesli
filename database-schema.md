@@ -14,7 +14,9 @@ The onboarding workflow selection lives in app configuration and the local
 onboarding-progress JSON. The legacy value `everything` means Voice Notes,
 Dictation, and Meetings. New selections serialize their capability IDs in order,
 joined by `_and_`, including `time_turner` when explicitly selected. The
-Time Turner capture switch is a separate preference.
+Time Turner capture switch is a separate preference. Onboarding progress also saves the
+selected dictation shortcut and optional `dictationActivation` mode for the practice step.
+Older drafts use the configured mode for a combination and hold-to-talk for a single modifier.
 
 Personal dictionary entries live in the app configuration under `custom_words`. The boolean `use_vocabulary_in_meeting_notes` defaults to false, including for older configurations. The existing key also controls vocabulary in finalized meeting transcripts. When enabled, recording finalization, audio import, and explicit re-transcription apply exact vocabulary spellings and aliases to the speech saved in `meetings.raw_transcript`. Notes are generated from that saved text. Re-generating notes uses the existing transcript as stored. Upgrading does not rewrite historical meetings.
 The optional `aliases` string array lists additional spoken forms for an entry.
