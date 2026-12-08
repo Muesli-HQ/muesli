@@ -92,7 +92,7 @@ struct OnboardingKeyPicker: View {
     @Binding var ready: Bool
     let controller: MuesliController
     let soundEnabled: Bool
-    @State private var recorder = HotkeyShortcutRecorder()
+    @State var recorder = HotkeyShortcutRecorder()
     private enum MouseStep { case modifiers, combination, functionKey }
     @State private var optionsExpanded = false
     @State private var step = MouseStep.modifiers

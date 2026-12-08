@@ -1748,9 +1748,15 @@ struct ComputerUseSettingsTests {
             let previous = NSApp.accessibilityAttributeValue(attribute)
             NSApp.accessibilitySetValue(true, forAttribute: attribute)
             defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var keyboardHandler: ((NSEvent) -> NSEvent?)?
+            let recorder = HotkeyShortcutRecorder(
+                addMonitor: { keyboardHandler = $0; return NSObject() },
+                removeMonitor: { _ in keyboardHandler = nil },
+                keyWindow: { nil }
+            )
             var selected = HotkeyConfig.default
             let host = NSHostingView(rootView: OnboardingKeyPicker(selection: .init(get: { selected }, set: { selected = $0 }),
-                activation: .constant(toggle ? .toggle : .pushToTalk), ready: .constant(false), controller: controller, soundEnabled: false))
+                activation: .constant(toggle ? .toggle : .pushToTalk), ready: .constant(false), controller: controller, soundEnabled: false, recorder: recorder))
             let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 450),
                 styleMask: [.borderless], backing: .buffered, defer: false)
             panel.contentView = host
@@ -1822,6 +1828,23 @@ struct ComputerUseSettingsTests {
             #expect(visible("Control + Shift + F12"))
             #expect(!visible("A"))
             #expect(!visible("F20"))
+            #expect(keyboardHandler == nil)
+            try press(toggle ? "Left Option" : "Build a combination…")
+            let handler = try #require(keyboardHandler)
+            @MainActor func typeKey(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws {
+                let event = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
+                _ = handler(event)
+            }
+            try typeKey(.flagsChanged, 59, .control)
+            #expect(visible("A"))
+            try typeKey(.keyDown, 40, .control)
+            try typeKey(.keyUp, 40, .control)
+            #expect(keyboardHandler != nil)
+            try typeKey(.flagsChanged, 59, [])
+            let expectedFlags: NSEvent.ModifierFlags = toggle ? [.option, .control] : .control
+            #expect(selected == .combination(modifiers: expectedFlags, keyCode: 40))
+            #expect(keyboardHandler == nil)
             if toggle {
                 try press("Use F13–F20 alone")
                 #expect(!visible("A"))
