@@ -23,7 +23,6 @@ struct HotkeyShortcutCaptureState {
         bareModifierKeyCode = nil
         guard pendingCombination == nil, !isRepeat else { return }
         let modifiers = HotkeyConfig.supportedCombinationModifiers(from: flags)
-        guard !modifiers.isEmpty else { return }
         let candidate = HotkeyConfig.combination(modifiers: modifiers, keyCode: keyCode)
         guard ShortcutHotkeyPolicy.allowsCombination(candidate, action: target) else {
             rejectedChord = true
@@ -43,7 +42,12 @@ struct HotkeyShortcutCaptureState {
 
     mutating func flagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
         defer { completeCombinationIfReleased(flags: flags) }
-        guard pendingCombination == nil, let label = HotkeyConfig.label(for: keyCode) else { return }
+        guard pendingCombination == nil else { return }
+        guard let label = HotkeyConfig.label(for: keyCode) else {
+            bareModifierKeyCode = nil
+            rejectedChord = true
+            return
+        }
         let otherModifiers = flags.intersection(Self.heldModifierFlags)
             .subtracting(Self.modifierFlag(for: keyCode))
         if Self.isModifierDown(keyCode: keyCode, flags: flags) {
@@ -55,11 +59,13 @@ struct HotkeyShortcutCaptureState {
                 if requiresCombination {
                     rejectedChord = true
                 } else {
+                    rejectedChord = false
                     completed = HotkeyConfig(keyCode: keyCode, label: label)
                 }
             }
         } else {
             bareModifierKeyCode = nil
+            if otherModifiers.isEmpty { rejectedChord = true }
         }
     }
 

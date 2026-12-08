@@ -83,6 +83,7 @@ struct HotkeyShortcutRecorderTests {
         withOtherModifier.flagsChanged(keyCode: 56, flags: .command)
         withOtherModifier.flagsChanged(keyCode: 55, flags: [])
         #expect(withOtherModifier.completed == nil)
+        #expect(withOtherModifier.rejectedChord)
 
         // A rejected chord must not fall back to recording its modifier.
         var computerUse = HotkeyShortcutCaptureState(target: .computerUse)
@@ -92,6 +93,18 @@ struct HotkeyShortcutRecorderTests {
         computerUse.flagsChanged(keyCode: 55, flags: [])
         #expect(computerUse.completed == nil)
         #expect(computerUse.rejectedChord)
+    }
+
+    @Test("an unsupported modifier shows a rejection and a fresh bare modifier can still be saved")
+    func unsupportedModifierRetry() {
+        var capture = HotkeyShortcutCaptureState(target: .computerUse)
+        capture.flagsChanged(keyCode: 57, flags: .capsLock)
+        #expect(capture.rejectedChord)
+        #expect(capture.completed == nil)
+        capture.flagsChanged(keyCode: 54, flags: [.capsLock, .command])
+        capture.flagsChanged(keyCode: 54, flags: .capsLock)
+        #expect(capture.completed == .computerUseDefault)
+        #expect(!capture.rejectedChord)
     }
 
     @Test("chord waits for every key, ignores repeats, and normalizes device flags")
@@ -159,6 +172,16 @@ struct HotkeyShortcutRecorderTests {
         ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 12, accepted: false),
         ChordRule(target: .meetingRecording, modifiers: [.command, .shift], keyCode: 15, accepted: true),
         ChordRule(target: .meetingRecording, modifiers: .command, keyCode: 49, accepted: false),
+        ChordRule(target: .quil, modifiers: .control, keyCode: 18, accepted: true), // Control+1
+        ChordRule(target: .quil, modifiers: .option, keyCode: 90, accepted: true), // Option+F20
+        ChordRule(target: .quil, modifiers: [.control, .option], keyCode: 18, accepted: false),
+        ChordRule(target: .quil, modifiers: .option, keyCode: 47, accepted: false),
+        ChordRule(target: .meetingRecording, modifiers: [.control, .option], keyCode: 29, accepted: true),
+        ChordRule(target: .meetingRecording, modifiers: [.command, .function], keyCode: 122, accepted: true),
+        ChordRule(target: .meetingRecording, modifiers: [], keyCode: 90, accepted: false),
+        ChordRule(target: .feedbackCapture, modifiers: .option, keyCode: 18, accepted: false),
+        ChordRule(target: .feedbackCapture, modifiers: .option, keyCode: 122, accepted: false),
+        ChordRule(target: .computerUse, modifiers: [], keyCode: 18, accepted: false),
         ChordRule(target: .computerUse, modifiers: .command, keyCode: 0, accepted: false),
     ])
     func targetRules(rule: ChordRule) {

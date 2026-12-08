@@ -55,7 +55,7 @@ enum ShortcutAssignment: String, CaseIterable {
                      maximumModifiers: maximumModifiers,
                      valueFormat: self == .dictation
                         ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side."
-                        : "Join modifiers in listed order and one lowercase letter with +, e.g. control+k. Do not infer left/right for single modifier keys.")
+                        : "Join modifiers in listed order and one key from the supplied list with +, e.g. control+k. Do not infer left/right for single modifier keys.")
     }
 
     static let singleKeys: [HotkeyConfig] = (UInt16(0)...127).compactMap { code in
@@ -92,10 +92,27 @@ enum ShortcutAssignment: String, CaseIterable {
     private static let codeByToken: [String: UInt16] = Dictionary(uniqueKeysWithValues:
         (UInt16(0)...127).compactMap { code in token(for: code).map { ($0, code) } })
 
+    func allowsCombinationKey(_ code: UInt16) -> Bool {
+        switch self {
+        case .dictation: HotkeyConfig.keyLabel(for: code) != nil
+        case .quil, .meetingRecording:
+            HotkeyConfig.letterLabel(for: code) != nil || HotkeyConfig.digitAndFunctionKeyLabels[code] != nil
+        case .feedbackCapture: HotkeyConfig.letterLabel(for: code) != nil
+        case .computerUse: false
+        }
+    }
+
     private var availableKeyTokens: [String] {
-        Self.codeByToken.compactMap { name, code in
-            if self == .dictation || HotkeyConfig.letterLabel(for: code) != nil { return name }
-            return nil
+        Self.codeByToken.compactMap { name, code in allowsCombinationKey(code) ? name : nil }
+    }
+
+    var formatHint: String {
+        switch self {
+        case .dictation: ShortcutHotkeyPolicy.dictationShortcutMessage
+        case .computerUse: "Press and release one modifier by itself (Fn, Control, Option, Shift, or Command)."
+        case .quil: "Use a single modifier, or hold exactly one of ⌘, ⌃, ⌥, ⇧ and press A–Z, 0–9, or F1–F20."
+        case .meetingRecording: "Use a single modifier, or hold one or more of ⌘, ⌃, ⌥, ⇧ and press A–Z, 0–9, or F1–F20."
+        case .feedbackCapture: "Hold one or more of ⌘, ⌃, ⌥, ⇧ and press a letter (A–Z)."
         }
     }
 
@@ -112,8 +129,7 @@ enum ShortcutAssignment: String, CaseIterable {
         guard maximumModifiers > 0 else { return nil }
         let parts = value.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 2, parts.count - 1 <= maximumModifiers,
-              let name = parts.last, availableKeyTokens.contains(name),
-              let code = Self.codeByToken[name] else { return nil }
+              let name = parts.last, let code = Self.codeByToken[name] else { return nil }
         var flags: NSEvent.ModifierFlags = []
         for name in parts.dropLast() {
             guard let modifier = Self.modifiers.first(where: { $0.name == name }),

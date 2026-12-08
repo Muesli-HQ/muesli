@@ -6,7 +6,7 @@ struct ShortcutsView: View {
     @Bindable var appState: AppState
     let controller: MuesliController
     @State private var permissionMonitoringClientID = UUID()
-    @State private var recorder = HotkeyShortcutRecorder()
+    @State var recorder = HotkeyShortcutRecorder()
     @State private var dictationShortcutMessage: String?
     @State private var computerUseShortcutMessage: String?
     @State private var quilShortcutMessage: String?
@@ -185,19 +185,8 @@ struct ShortcutsView: View {
                 pushToTalkDisabledMessage
             }
 
-            if recordingTarget == .dictation, recorder.requiresCombination {
-                Text(recorder.rejectedChord
-                    ? "Toggle needs a modifier + another key. Try a different combination, or cancel."
-                    : "Press a modifier + another key to enable Toggle. Esc to cancel; your current setup stays unchanged.")
-                    .font(MuesliTheme.caption())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-            } else if recordingTarget == .dictation, recorder.rejectedChord {
-                shortcutMessage(ShortcutHotkeyPolicy.dictationShortcutMessage)
-            } else if recordingTarget == .dictation {
-                Text("Press a modifier for Hold to talk, or a modifier + key for Toggle. Esc to cancel.")
-                    .font(MuesliTheme.caption())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-            } else if let dictationShortcutMessage {
+            captureGuidance(for: .dictation)
+            if let dictationShortcutMessage {
                 shortcutMessage(dictationShortcutMessage)
             }
         }
@@ -241,6 +230,7 @@ struct ShortcutsView: View {
                 controller.updateConfig { $0.computerUseHotkeyTriggerThresholdMS = value }
             }
 
+            captureGuidance(for: .computerUse)
             if appState.config.enableComputerUseHotkey,
                ShortcutHotkeyPolicy.hotkeysConflict(appState.config.computerUseHotkey, appState.config.dictationHotkey) {
                 shortcutMessage(ShortcutHotkeyPolicy.conflictMessage(with: "Dictation", hotkey: appState.config.dictationHotkey))
@@ -278,12 +268,8 @@ struct ShortcutsView: View {
                 compactChangeButton(for: .feedbackCapture)
                 Spacer()
             }
-            if recordingTarget == .feedbackCapture {
-                Text(recorder.rejectedChord
-                    ? "Choose a modifier and letter chord"
-                    : "Press a modifier and letter chord. Esc to cancel.")
-                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
-            } else if let feedbackCaptureShortcutMessage { shortcutMessage(feedbackCaptureShortcutMessage) }
+            captureGuidance(for: .feedbackCapture)
+            if let feedbackCaptureShortcutMessage { shortcutMessage(feedbackCaptureShortcutMessage) }
         }
         .padding(MuesliTheme.spacing16).background(MuesliTheme.backgroundRaised)
         .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
@@ -319,6 +305,7 @@ struct ShortcutsView: View {
                 controller.updateConfig { $0.meetingRecordingHotkeyTriggerThresholdMS = value }
             }
 
+            captureGuidance(for: .meetingRecording)
             if let meetingRecordingShortcutMessage {
                 shortcutMessage(meetingRecordingShortcutMessage)
             } else if appState.config.enableMeetingRecordingHotkey,
@@ -371,6 +358,7 @@ struct ShortcutsView: View {
                 controller.updateConfig { $0.quilHotkeyTriggerThresholdMS = value }
             }
 
+            captureGuidance(for: .quil)
             if let quilShortcutMessage { shortcutMessage(quilShortcutMessage) }
         }
         .padding(MuesliTheme.spacing16)
@@ -485,6 +473,18 @@ struct ShortcutsView: View {
             : "Dictation wasn’t enabled during setup."
     }
 
+    private func captureGuidance(for target: ShortcutTarget) -> some View {
+        let capturing = recordingTarget == target
+        let rejected = capturing && recorder.rejectedChord
+        let format = capturing && target == .dictation && recorder.requiresCombination
+            ? ShortcutHotkeyPolicy.toggleShortcutMessage : target.formatHint
+        return Text(rejected ? "Shortcut not accepted. \(format)"
+                    : capturing ? "\(format) Esc to cancel." : format)
+            .font(MuesliTheme.caption())
+            .foregroundStyle(rejected ? MuesliTheme.warningText : MuesliTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func shortcutMessage(_ message: String) -> some View {
         Text(message)
             .font(MuesliTheme.caption())
@@ -504,7 +504,7 @@ struct ShortcutsView: View {
                     ProgressView().controlSize(.small)
                 }
                 Text(pendingShortcut?.target == target ? "Saving…"
-                     : recordingTarget == target ? recordingPrompt(for: target) : "Change…")
+                     : recordingTarget == target ? "Cancel" : "Change…")
                     .font(MuesliTheme.body())
                     .foregroundStyle(MuesliTheme.accentText)
             }
@@ -512,6 +512,7 @@ struct ShortcutsView: View {
             .frame(minHeight: 30)
         }
         .buttonStyle(.muesli(.quiet))
+        .accessibilityLabel(recordingTarget == target ? "Cancel recording" : "Change \(target.label)")
         // The text keeps its column; the invisible padding extends the target into the gap.
         .padding(.leading, -MuesliTheme.spacing8)
         // A new capture cannot start until the previous assignment is saved, so commits
@@ -572,21 +573,6 @@ struct ShortcutsView: View {
             quilShortcutMessage = quilPermissionMessage
         } else if quilShortcutMessage == permissionMessage {
             quilShortcutMessage = nil
-        }
-    }
-
-    private func recordingPrompt(for target: ShortcutTarget) -> String {
-        switch target {
-        case .meetingRecording:
-            return "Press a key or modifier..."
-        case .feedbackCapture:
-            return "Press a modifier and letter..."
-        case .quil:
-            return "Press one key or a two-key shortcut..."
-        case .dictation:
-            return recorder.requiresCombination ? "Cancel" : "Press shortcut…"
-        case .computerUse:
-            return "Press a modifier key..."
         }
     }
 

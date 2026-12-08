@@ -218,7 +218,7 @@ struct QuilTransformationTests {
         #expect(decoded.quilModel == "gpt-5.4-mini")
     }
 
-    @Test("Quill accepts one key or exactly one modifier plus one letter")
+    @Test("Quill accepts a bare modifier or exactly one modifier with a supported key")
     func shortcutKeyCount() {
         #expect(ShortcutHotkeyPolicy.isValidQuilShortcut(.quilDefault))
         #expect(ShortcutHotkeyPolicy.isValidQuilShortcut(

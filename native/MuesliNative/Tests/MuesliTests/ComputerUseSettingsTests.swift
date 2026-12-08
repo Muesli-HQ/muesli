@@ -1594,6 +1594,67 @@ struct ComputerUseSettingsTests {
         #expect(ShortcutAssignment.computerUse.combinationRules == nil)
     }
 
+    @Test("Shortcut cards show their format before capture and explain a rejected chord in place")
+    func shortcutCaptureGuidance() async throws {
+        try await withShortcutSettings { controller, _ in
+            _ = NSApplication.shared
+            let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = NSApp.accessibilityAttributeValue(attribute)
+            NSApp.accessibilitySetValue(true, forAttribute: attribute)
+            defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var send: ((NSEvent) -> NSEvent?)?
+            let recorder = HotkeyShortcutRecorder(addMonitor: { send = $0; return NSObject() },
+                                                  removeMonitor: { _ in send = nil }, keyWindow: { nil })
+            let panel = FeedbackCapturePillTests.HiddenPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 1700),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: ShortcutsView(appState: controller.appState,
+                                                             controller: controller, recorder: recorder))
+            panel.contentView = host
+            defer { recorder.cancel(); panel.contentView = nil; panel.close() }
+            let inspector = FeedbackCapturePillTests()
+            @MainActor func shows(_ text: String) -> Bool {
+                inspector.accessibilityElements(host).contains {
+                    $0.accessibilityValue() as? String == text || $0.accessibilityLabel() == text
+                }
+            }
+            for target in [ShortcutAssignment.quil, .meetingRecording, .computerUse] {
+                #expect(shows(target.formatHint))
+                let change = try #require(inspector.accessibilityElements(host).first {
+                    $0.accessibilityLabel() == "Change \(target.label)"
+                })
+                #expect(change.accessibilityPerformPress())
+                #expect(recorder.target == target)
+                // Control+Space falls outside the format for all three actions.
+                let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: .control, timestamp: 0, windowNumber: panel.windowNumber,
+                    context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+                _ = send?(event)
+                #expect(shows("Shortcut not accepted. " + target.formatHint))
+                #expect(recorder.target == target)
+                recorder.cancel()
+            }
+        }
+    }
+
+    @Test("Quill and Meeting Recording advertise and save digit and function-key shortcuts")
+    func expandedShortcutSettings() async throws {
+        let digitsAndFunctionKeys = Set((0...9).map(String.init) + (1...20).map { "f\($0)" })
+        for target in [ShortcutAssignment.quil, .meetingRecording] {
+            let rules = try #require(target.combinationRules)
+            #expect(digitsAndFunctionKeys.isSubset(of: Set(rules.keys)))
+        }
+        let feedbackRules = try #require(ShortcutAssignment.feedbackCapture.combinationRules)
+        #expect(digitsAndFunctionKeys.isDisjoint(with: Set(feedbackRules.keys)))
+        try await withShortcutSettings { controller, store in
+            try await controller.applySetting("quill_hotkey", value: "control+1")
+            try await controller.applySetting("meeting_hotkey", value: "control+shift+f20")
+            let saved = store.load()
+            #expect(saved.quilHotkey == .combination(modifiers: .control, keyCode: 18))
+            #expect(saved.meetingRecordingHotkey == .combination(modifiers: [.control, .shift], keyCode: 90))
+        }
+    }
+
     @Test("settings codec and physical capture agree for each supported key and modifier mask")
     func combinationCodecParity() throws {
         let flags: [NSEvent.ModifierFlags] = [.command, .control, .option, .shift]
