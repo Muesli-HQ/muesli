@@ -633,7 +633,7 @@ extension MuesliController {
             read: { $0.dictationProvider }) { value in
             if let provider = DictationProvider(rawValue: value) { self.selectDictationProvider(provider) }
         }
-        let compatibleBackends = BackendOption.compatibleOptions()
+        let compatibleBackends = BackendOption.discoverableOptions
         let backends = compatibleBackends.filter(\.supportsDictation)
         func backendID(_ option: BackendOption) -> String { option.backend + ":" + option.model }
         add("dictation_model", "Dictation model", backends.map { .init(id: backendID($0), label: $0.label) },

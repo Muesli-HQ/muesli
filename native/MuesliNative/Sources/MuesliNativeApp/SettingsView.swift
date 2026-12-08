@@ -154,7 +154,7 @@ struct SettingsView: View {
     @State private var isPreviewingClip = false
     @State private var customAudioError: String?
     @State private var selectedPane: SettingsPane
-    private var downloadedBackendOptions: [BackendOption] { BackendOption.compatibleOptions().filter { appState.settingsModelAvailability.contains($0) } }
+    private var downloadedBackendOptions: [BackendOption] { BackendOption.discoverableOptions.filter { appState.settingsModelAvailability.contains($0) } }
     private var downloadedPostProcOptions: [PostProcessorOption] { PostProcessorOption.all.filter { appState.settingsModelAvailability.postProcessorIDs.contains($0.id) } }
     private var downloadedMeetingLiveCaptionBackends: [MeetingLiveCaptionBackend] { MeetingLiveCaptionBackend.allCases.filter { appState.settingsModelAvailability.liveCaptionIDs.contains($0.rawValue) } }
     @State private var audioInputDevices: [AudioInputDeviceInfo] = []

@@ -178,7 +178,7 @@ enum FeatureTourCatalog {
                         message: "Give a phrase its own replacement. Say “studio link” to insert a full address when you dictate.",
                         icon: .symbol("text.quote"), target: .spokenShortcuts, poster: "shortcuts"),
         FeatureTourStep(id: "new-speech-models", eyebrow: "MODELS", title: "New models to download",
-                        message: "Explore ten new and updated speech models for dictation, speaker-labeled meeting transcripts, and translation. Choose the ones you want to download.",
+                        message: "Explore new and updated speech models for dictation, speaker-labeled meeting transcripts, and translation. Choose the ones you want to download.",
                         icon: .symbol("arrow.down.circle"), target: .modelLibrary, poster: "downloads"),
         FeatureTourStep(id: "model-search", eyebrow: "DICTATION MODELS", title: "Find a model by dialect",
                         message: "Search by input language or dialect. Try “Sichuan” to find a model that lists it.",

@@ -307,7 +307,7 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
                 label: "Cohere Transcribe 2",
                 sizeLabel: "~2.2 GB",
                 description: "High-accuracy multilingual speech recognition across 14 languages with automatic language detection, disfluency cleanup, and word timestamps.",
-                recommended: false
+                recommended: true
             )
         case .nano:
             return BackendOption(

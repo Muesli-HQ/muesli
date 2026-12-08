@@ -18,6 +18,15 @@ struct BackendOptionTests {
         #expect(FluidCatalogModel.unified.option.supportsDictation)
         let speech = FluidCatalogModel.speechPro
         #expect(BackendOption.standaloneFluidModels.first == speech.option)
+        #expect(!BackendOption.discoverableOptions.contains(FluidCatalogModel.lfm.option))
+        #expect(!BackendOption.standaloneFluidModels.contains(FluidCatalogModel.lfm.option))
+        let recommended = [BackendOption.muesliProASR, .cohereTranscribe, .parakeetUnified]
+        #expect(BackendOption.discoverableOptions.filter(\.recommended) ==
+            recommended.filter(BackendOption.compatibleOptions().contains))
+        #expect(BackendOption.incompatibleDownloadedOptions([FluidCatalogModel.lfm.rawValue]).contains(FluidCatalogModel.lfm.option))
+        #expect(MuesliProASRModel.pro.option.recommended)
+        #expect(BackendOption.cohereTranscribe.recommended)
+        #expect(BackendOption.parakeetUnified.recommended)
         #expect(!BackendOption.experimental.contains(speech.option))
         #expect(BackendOption.all.filter { $0 == speech.option }.count == 1)
         #expect(BackendOption.resolve(backend: speech.option.backend, model: speech.rawValue) == speech.option)
@@ -736,6 +745,8 @@ struct BackendOptionTests {
     @Test("meeting transcription offers supported families without experimental or oversized models")
     func meetingModelEligibility() {
         #expect(BackendOption.nemotron35Multilingual.supportsMeetingTranscription)
+        #expect(BackendOption.parakeetUnified.supportsMeetingTranscription)
+        #expect(BackendOption.muesliProASRFamily.allSatisfy { $0.supportsMeetingTranscription })
         #expect(BackendOption.parakeetMultilingual.supportsMeetingTranscription)
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
         #expect(BackendOption.cohereTranscribe.supportsMeetingTranscription)

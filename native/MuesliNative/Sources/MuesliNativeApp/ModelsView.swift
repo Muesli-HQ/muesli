@@ -368,6 +368,25 @@ struct ModelsView: View {
 
     @ViewBuilder
     private var dictationModelCatalog: some View {
+        if MuesliProASR.isSupportedHardware {
+            muesliProASRCard
+        }
+
+        if CohereTranscribeModel.isSupportedHardware {
+            cohereCard
+        }
+
+        familyCard(
+            title: "Parakeet Family",
+            subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
+            defaultBadge: "Recommended: Unified",
+            logo: "nvidia-logo",
+            selection: $selectedParakeetModel,
+            options: BackendOption.compatibleOptions(BackendOption.parakeetFamily)
+        )
+        .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
+        .featureTourTarget(.parakeetFamilyCard)
+
         ForEach(BackendOption.compatibleOptions(BackendOption.nemotronFamily).filter(\.supportsDictation), id: \.model) { option in
             modelCard(option: option, logo: logoForBackend(option))
         }
@@ -388,21 +407,6 @@ struct ModelsView: View {
             .featureTourTarget(featureTourTarget)
         }
 
-        if MuesliProASR.isSupportedHardware {
-            muesliProASRCard
-        }
-
-        familyCard(
-            title: "Parakeet Family",
-            subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
-            defaultBadge: "Recommended: Unified",
-            logo: "nvidia-logo",
-            selection: $selectedParakeetModel,
-            options: BackendOption.compatibleOptions(BackendOption.parakeetFamily)
-        )
-        .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
-        .featureTourTarget(.parakeetFamilyCard)
-
         familyCard(
             title: "Whisper",
             subtitle: "Dependable alternatives when you prefer Whisper's transcription style or need broader multilingual coverage.",
@@ -420,9 +424,6 @@ struct ModelsView: View {
             modelCard(option: .medASR, logo: "google-logo")
         }
 
-        if CohereTranscribeModel.isSupportedHardware {
-            cohereCard
-        }
         bodhanCard(selection: $selectedBodhanCoreModel, isCore: true)
         bodhanCard(selection: $selectedBodhanFlexModel, isCore: false)
             .id(FeatureTourTarget.bodhanFlexCard.rawValue)
@@ -2418,7 +2419,7 @@ struct ModelsView: View {
 
     private func refreshModelLanguageIndex() {
         modelLanguageIndex = ModelLanguageSearchIndex(
-            options: BackendOption.compatibleOptions(), appleLanguages: supportedAppleSpeechLanguages
+            options: BackendOption.discoverableOptions, appleLanguages: supportedAppleSpeechLanguages
         )
         updateModelSearchResults(modelSearch)
     }

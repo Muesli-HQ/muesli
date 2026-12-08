@@ -238,7 +238,7 @@ struct BackendOption: Equatable {
     var isMuesliProASR: Bool { backend == MuesliProASRModel.backendID }
 
     static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
-    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
+    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option]
 
     static let experimental: [BackendOption] = [
         FluidCatalogModel.canary.option,
@@ -261,7 +261,7 @@ struct BackendOption: Equatable {
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [.phonon25, .medASR]
+            + [FluidCatalogModel.lfm.option, .phonon25, .medASR]
             + cohereFamily
             + streaming
             + bodhanFamily
@@ -316,6 +316,12 @@ struct BackendOption: Equatable {
     static let comingSoon: [BackendOption] = []
 
     /// Choices offered by model pickers; retain the full catalog for saved-ID resolution.
+    static let discoverableOptions: [BackendOption] = {
+        let options = compatibleOptions().filter { $0 != FluidCatalogModel.lfm.option }
+        let recommended: [BackendOption] = [.muesliProASR, .cohereTranscribe, .parakeetUnified]
+        return recommended.filter(options.contains) + options.filter { !recommended.contains($0) }
+    }()
+
     static func compatibleOptions(
         _ options: [BackendOption] = all,
         currentOSVersion: OperatingSystemVersion = Self.currentOSVersion
@@ -330,7 +336,7 @@ struct BackendOption: Equatable {
     ) -> [BackendOption] {
         let deletableOptions = all + Gemma4LiteRTModel.allCases.filter(\.isCleanupOnly).map(Self.gemma4LiteRT)
         return deletableOptions.filter {
-            downloadedModelIDs.contains($0.model) && !$0.isCompatible(currentOSVersion: currentOSVersion)
+            downloadedModelIDs.contains($0.model) && ($0 == FluidCatalogModel.lfm.option || !$0.isCompatible(currentOSVersion: currentOSVersion))
         }
     }
 
@@ -388,7 +394,7 @@ struct BackendOption: Equatable {
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
-            || self == .phonon25 || self == .appleSpeechAnalyzer
+            || Self.muesliProASRFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 

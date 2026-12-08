@@ -16,7 +16,7 @@ enum MuesliProASRModel: String, CaseIterable {
                 label: "Muesli Pro ASR",
                 sizeLabel: "~2.1 GB",
                 description: "Muesli Pro ASR (8-bit). Transcribes and cleans up English dictation in one pass with maximum accuracy.",
-                recommended: false
+                recommended: true
             )
         case .lite:
             return BackendOption(
