@@ -419,6 +419,8 @@ struct SettingsView: View {
 
     private var settingsContent: some View {
         ScrollViewReader { scrollProxy in
+            let scrollID = SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)
+                .scrollID(timeTurnerEnabled: appState.config.timeTurnerEnabled)
             ScrollView {
                 VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
                     Text("Settings")
@@ -502,16 +504,16 @@ struct SettingsView: View {
                 withTransaction(transaction) { scrollProxy.scrollTo("settings.permissions", anchor: .top) }
                 appState.requestsPermissionsSettings = false
             }
-            .task(id: SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)) {
-                let request = SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)
+            .task(id: scrollID) {
+                guard let scrollID else { return }
                 // Give the destination pane one layout pass. Cancellation prevents an old
                 // step from scrolling a newer pane after rapid Next/Back navigation.
                 await Task.yield()
-                guard !Task.isCancelled, let target = request.scrollTarget else { return }
+                guard !Task.isCancelled else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    scrollProxy.scrollTo(target.rawValue, anchor: .center)
+                    scrollProxy.scrollTo(scrollID, anchor: .center)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

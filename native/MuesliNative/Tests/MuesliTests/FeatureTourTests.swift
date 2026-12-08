@@ -33,6 +33,17 @@ struct FeatureTourTests {
         #expect(NewFeature.setting("quill_enabled") == nil)
     }
 
+    @Test("website tour scrolls from setup to the newly mounted Website field")
+    func websiteSetupScroll() {
+        let website = SettingsTourScrollRequest(target: .excludedWebsites, pane: .experimental)
+        #expect(website.scrollID(timeTurnerEnabled: false) == SettingsTourScrollRequest.timeTurnerSetupID)
+        #expect(website.scrollID(timeTurnerEnabled: true) == FeatureTourTarget.excludedWebsites.rawValue)
+        let elsewhere = SettingsTourScrollRequest(target: .excludedWebsites, pane: .dictation)
+        #expect(elsewhere.scrollID(timeTurnerEnabled: true) == nil)
+        let mcp = SettingsTourScrollRequest(target: .mcpConnections, pane: .experimental)
+        #expect(mcp.scrollID(timeTurnerEnabled: false) == mcp.scrollID(timeTurnerEnabled: true))
+    }
+
     @Test("settings tour scrolling only targets its mounted destination pane")
     func settingsScrollOwnership() {
         #expect(SettingsTourScrollRequest(target: .meetingSummaryProvider, pane: .meetings).scrollTarget == .meetingSummaryProvider)

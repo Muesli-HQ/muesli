@@ -31,7 +31,7 @@ struct TimeTurnerSettingsView: View {
                     }
                 }
                 .featureTourTarget(appState.config.timeTurnerEnabled ? nil : .excludedWebsites)
-                .id(appState.config.timeTurnerEnabled ? "screen-history" : FeatureTourTarget.excludedWebsites.rawValue)
+                .id(SettingsTourScrollRequest.timeTurnerSetupID)
                 if appState.config.timeTurnerEnabled && (!screen || !accessibility) {
                     SettingsRow(label: "Capture needs permission", controlWidth: nil) {
                         Button("Review access…") { setup = true }

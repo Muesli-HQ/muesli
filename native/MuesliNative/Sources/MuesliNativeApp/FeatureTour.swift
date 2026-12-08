@@ -393,6 +393,13 @@ struct SettingsTourScrollRequest: Equatable {
     let target: FeatureTourTarget?
     let pane: SettingsPane
 
+    static let timeTurnerSetupID = "settings.timeTurner.setup"
+
+    func scrollID(timeTurnerEnabled: Bool) -> String? {
+        if scrollTarget == .excludedWebsites && !timeTurnerEnabled { return Self.timeTurnerSetupID }
+        return scrollTarget?.rawValue
+    }
+
     var scrollTarget: FeatureTourTarget? {
         guard let target, case .settings(let destination) = target.navigationRoute,
               destination == pane else { return nil }
