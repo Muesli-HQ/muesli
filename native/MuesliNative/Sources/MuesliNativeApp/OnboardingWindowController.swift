@@ -166,7 +166,10 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 initialSummaryBackend: .chatGPT
             )
         }
-        window.contentView = NSHostingView(rootView: rootView)
+        let host = NSHostingView(rootView: rootView)
+        // The fixed onboarding window supplies the layout proposal for each step.
+        host.sizingOptions = []
+        window.contentView = host
         self.window = window
     }
 }
