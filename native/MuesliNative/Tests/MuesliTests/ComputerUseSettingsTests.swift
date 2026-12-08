@@ -1497,6 +1497,46 @@ struct ComputerUseSettingsTests {
         #expect(setting.shortcutCapturePreparation("toggle") == nil)
     }
 
+    @Test("Each shortcut rejects a combination already used by another mode", arguments: ShortcutAssignment.allCases)
+    func shortcutConflictsAcrossModes(owner: ShortcutAssignment) async throws {
+        try await withShortcutSettings { controller, store in
+            let chord = HotkeyConfig.combination(modifiers: .control, keyCode: 40)
+            let ownerName = switch owner {
+            case .dictation: "Dictation"
+            case .computerUse: "Computer Use Command"
+            case .quil: "Quill"
+            case .meetingRecording: "Meeting Recording"
+            case .feedbackCapture: "Vidshot"
+            }
+            controller.updateConfig {
+                switch owner {
+                case .dictation:
+                    $0.dictationHotkey = chord
+                case .computerUse:
+                    $0.computerUseHotkey = chord
+                    $0.enableComputerUseHotkey = true
+                case .quil:
+                    $0.quilHotkey = chord
+                    $0.enableQuilMode = true
+                case .meetingRecording:
+                    $0.meetingRecordingHotkey = chord
+                    $0.enableMeetingRecordingHotkey = true
+                case .feedbackCapture:
+                    $0.feedbackCaptureHotkey = chord
+                    $0.enableFeedbackCapture = true
+                }
+            }
+            let saved = store.load()
+            let expected = ShortcutHotkeyUpdateResult.conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: ownerName, hotkey: chord))
+            for target in ShortcutAssignment.allCases where target != owner {
+                for candidate in [chord, .combination(modifiers: [.control, .shift], keyCode: 40)] {
+                    #expect(target.update(candidate, controller: controller) == expected)
+                }
+                #expect(store.load()[keyPath: target.keyPath] == saved[keyPath: target.keyPath])
+            }
+        }
+    }
+
     @Test("shared settings reject prefix overlaps without saving or enabling conflicting shortcuts")
     func shortcutPrefixConflictsPreserveSettings() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

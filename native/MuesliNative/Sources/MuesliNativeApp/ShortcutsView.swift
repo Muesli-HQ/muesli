@@ -529,6 +529,8 @@ struct ShortcutsView: View {
             switch result {
             case .alreadyEnabled, .enabled, .disabled:
                 dictationShortcutMessage = nil
+            case .shortcutConflict(let message):
+                dictationShortcutMessage = message
             case .needsPermissions:
                 dictationShortcutMessage = pushToTalkPermissionMessage
             }

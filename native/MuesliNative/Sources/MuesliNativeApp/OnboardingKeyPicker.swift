@@ -97,12 +97,6 @@ struct OnboardingKeyPicker: View {
                 Text("Selected: " + selection.spokenKeycapName)
                     .font(MuesliTheme.body())
             }
-            Text("After setup, open Shortcuts in the sidebar to choose combinations for Dictation, Computer Use, and Quill. \(ShortcutHotkeyPolicy.voiceShortcutMessage) Meeting Recording accepts modifiers with \(ShortcutAssignment.letterDigitFunctionKeyRange).")
-                .font(MuesliTheme.caption())
-                .foregroundStyle(MuesliTheme.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 450)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(MuesliTheme.textPrimary)
         .padding(.horizontal, MuesliTheme.spacing16)
