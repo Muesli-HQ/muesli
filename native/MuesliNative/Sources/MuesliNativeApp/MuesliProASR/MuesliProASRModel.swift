@@ -24,7 +24,7 @@ enum MuesliProASRModel: String, CaseIterable {
                 model: rawValue,
                 label: "Muesli Lite",
                 sizeLabel: "~1.2 GB",
-                description: "Muesli Lite (4-bit). Fast, lightweight one-pass English dictation and cleanup.",
+                description: "Fast, lightweight one-pass English dictation and cleanup.",
                 recommended: false
             )
         }
