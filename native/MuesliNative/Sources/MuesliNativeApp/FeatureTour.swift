@@ -35,6 +35,9 @@ struct MarketingVersion: Comparable, Equatable {
 }
 
 enum FeatureTourTarget: String, Hashable {
+    case spokenShortcuts, modelSearch, excludedWebsites, dictationRecordings
+    case mcpConnections = "settings.mcpConnections"
+    case calendarMenu
     case chatSidebar
     case timeTurnerSidebar
     case vidshotsSidebar
@@ -69,9 +72,9 @@ enum FeatureTourTarget: String, Hashable {
 
     var navigationRoute: FeatureTourNavigationRoute {
         switch self {
-        case .quillSettings, .autoTypeSettings:
+        case .mcpConnections, .excludedWebsites, .quillSettings, .autoTypeSettings:
             return .settings(.experimental)
-        case .dictationProviderSetting, .cloudCleanupSetting, .liveDictation, .appFormatting:
+        case .dictationRecordings, .dictationProviderSetting, .cloudCleanupSetting, .liveDictation, .appFormatting:
             return .settings(.dictation)
         case .chatSidebar:
             return .tab(.meetingChat)
@@ -83,7 +86,7 @@ enum FeatureTourTarget: String, Hashable {
             return .tab(.timeline)
         case .cleanupModels:
             return .models(.postProcessing)
-        case .recordingIndicatorStyle:
+        case .calendarMenu, .recordingIndicatorStyle:
             return .settings(.appearance)
         case .computerUseShortcut, .dictationRecordingMode:
             return .tab(.shortcuts)
@@ -95,13 +98,13 @@ enum FeatureTourTarget: String, Hashable {
             return .tab(.timeline)
         case .timelineApplications:
             return .timelineApplications
-        case .dictionarySuggestions:
+        case .spokenShortcuts, .dictionarySuggestions:
             return .tab(.dictionary)
         case .meetingsSidebar, .granolaImport:
             return .meetingsBrowser
         case .meetingPeople:
             return .meetingPeople
-        case .modelLibrary, .appleSpeechCard, .parakeetFamilyCard, .bodhanFlexCard, .experimentalModels:
+        case .modelSearch, .modelLibrary, .appleSpeechCard, .parakeetFamilyCard, .bodhanFlexCard, .experimentalModels:
             return .models(.dictation)
         case .streamingModels:
             return .models(.streaming)
@@ -138,6 +141,7 @@ struct FeatureTourStep: Identifiable, Equatable {
     let message: String
     let icon: FeatureTourIcon
     let target: FeatureTourTarget?
+    var poster: String? = nil
 }
 
 struct FeatureTour: Equatable {
@@ -163,7 +167,46 @@ extension AppState {
 }
 
 enum FeatureTourCatalog {
-    static var latest: FeatureTour {
+    static let latest = FeatureTour(version: "0.8.7", steps: [
+        FeatureTourStep(id: "meeting-note-images", eyebrow: "MEETING NOTES", title: "Paste images into meeting notes",
+                        message: "Paste a diagram or screenshot into your written notes. Select the image and drag its bottom-right corner to resize it.",
+                        icon: .symbol("photo"), target: .meetingsSidebar, poster: "notes"),
+        FeatureTourStep(id: "dictation-recordings", eyebrow: "DICTATIONS", title: "Replay and retranscribe a dictation",
+                        message: "Turn on Keep long dictation recordings and choose a minimum duration. In dictation history, play saved audio or choose Retranscribe with… to replace the transcript using a downloaded model.",
+                        icon: .symbol("waveform"), target: .dictationRecordings, poster: "recordings"),
+        FeatureTourStep(id: "spoken-shortcuts", eyebrow: "VOCABULARY", title: "Create a spoken shortcut",
+                        message: "Give a phrase its own replacement. Say “studio link” to insert a full address when you dictate.",
+                        icon: .symbol("text.quote"), target: .spokenShortcuts, poster: "shortcuts"),
+        FeatureTourStep(id: "new-speech-models", eyebrow: "MODELS", title: "New models to download",
+                        message: "Explore ten new and updated speech models for dictation, speaker-labeled meeting transcripts, and translation. Choose the ones you want to download.",
+                        icon: .symbol("arrow.down.circle"), target: .modelLibrary, poster: "downloads"),
+        FeatureTourStep(id: "model-search", eyebrow: "DICTATION MODELS", title: "Find a model by dialect",
+                        message: "Search by input language or dialect. Try “Sichuan” to find a model that lists it.",
+                        icon: .symbol("magnifyingglass"), target: .modelSearch, poster: "models"),
+        FeatureTourStep(id: "chat-and-cli-settings", eyebrow: "SETTINGS", title: "Change settings from Chat or the CLI",
+                        message: "Ask Chat to change a preference like dictation activation delay, or use the bundled muesli-cli settings command. Both update the same setting.",
+                        icon: .symbol("slider.horizontal.3"), target: .chatSidebar, poster: "chat-settings"),
+        FeatureTourStep(id: "mcp-connections", eyebrow: "CHAT", title: "Bring your MCP servers into Chat",
+                        message: "Import a server from Codex or Claude Code, inspect and enable its tools, then select its @mention for one message. Tool arguments can include meeting details.",
+                        icon: .symbol("puzzlepiece.extension"), target: .mcpConnections, poster: "mcp"),
+        FeatureTourStep(id: "calendar-menu", eyebrow: "MEETINGS", title: "Join from the menu bar",
+                        message: "Open a calendar meeting in the menu bar to join, start a recording, or open a document linked in the invite.",
+                        icon: .symbol("calendar"), target: .calendarMenu, poster: "calendar"),
+        FeatureTourStep(id: "timeline-todos", eyebrow: "TIMELINE", title: "Finish recap to-dos from Timeline",
+                        message: "When a Time Turner recap has open to-dos, they appear on Timeline. Complete a task there or open its linked recap for context.",
+                        icon: .timeTurner, target: .timelineSidebar, poster: "todos"),
+        FeatureTourStep(id: "excluded-websites", eyebrow: "TIME TURNER", title: "Exclude websites from screen history",
+                        message: "After setting up Time Turner, add a domain to skip future screenshots and searchable text from that site and its subdomains. Earlier history stays available.",
+                        icon: .timeTurner, target: .excludedWebsites, poster: "websites"),
+    ])
+
+    static func forVersion(_ version: String) -> FeatureTour {
+        guard let current = MarketingVersion(version), let next = MarketingVersion(latest.version),
+              current >= next else { return release086 }
+        return latest
+    }
+
+    static var release086: FeatureTour {
         FeatureTour(version: "0.8.6", steps: [
             FeatureTourStep(
                 id: "granola-import",
@@ -349,6 +392,13 @@ final class FeatureTourStore {
 struct SettingsTourScrollRequest: Equatable {
     let target: FeatureTourTarget?
     let pane: SettingsPane
+
+    static let timeTurnerSetupID = "settings.timeTurner.setup"
+
+    func scrollID(timeTurnerEnabled: Bool) -> String? {
+        if scrollTarget == .excludedWebsites && !timeTurnerEnabled { return Self.timeTurnerSetupID }
+        return scrollTarget?.rawValue
+    }
 
     var scrollTarget: FeatureTourTarget? {
         guard let target, case .settings(let destination) = target.navigationRoute,

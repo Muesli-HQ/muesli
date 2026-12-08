@@ -22,6 +22,7 @@ struct DictionaryView: View {
             VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
                 header
                 sectionToolbar
+                    .featureTourTarget(.spokenShortcuts)
                 if selection == .vocabulary, let suggestion = appState.config.shortcutUpgradeSuggestions.first {
                     shortcutUpgradeReview(suggestion)
                 }
@@ -41,6 +42,7 @@ struct DictionaryView: View {
         }
         .onChange(of: appState.activeFeatureTourTarget, initial: true) { _, target in
             if target == .dictionarySuggestions { selection = .vocabulary }
+            if target == .spokenShortcuts { selection = .shortcut }
         }
         .sheet(isPresented: $isAdding) {
             DictionaryEntryEditor(kind: selection, original: nil, controller: controller)
