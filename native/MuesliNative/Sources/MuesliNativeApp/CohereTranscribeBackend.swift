@@ -86,6 +86,136 @@ enum CohereTranscribeUtils {
         trimRepeatedSuffix(text).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func normalizedAlignmentToken(_ token: String) -> String {
+        String(token.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    /// Maps Cohere's raw CTC word timestamps onto the autoregressive decoder's
+    /// punctuated text so `BufferedTranscriptionSession` can use its 15-second
+    /// sliding window without losing capitalization or punctuation.
+    static func alignPreviewWindow(
+        text: String,
+        ctcWords: [SpeechSegment],
+        sampleCount: Int
+    ) throws -> BufferedTranscriptionWindow {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return BufferedTranscriptionWindow(text: "", words: [])
+        }
+        guard !ctcWords.isEmpty else {
+            throw BufferedTranscriptionPreviewDeferral.missingWordTimings
+        }
+        let duration = Double(max(0, sampleCount)) / Double(CohereTranscribeConfig.sampleRate)
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let n = tokens.count
+        let m = ctcWords.count
+        let decNorm = tokens.map(normalizedAlignmentToken)
+        let ctcNorm = ctcWords.map { normalizedAlignmentToken($0.text) }
+
+        // Unspaced scripts (e.g. continuous CJK) collapse into one whitespace token
+        // while CTC emits multiple timed pieces; defer to untimed continuity mode.
+        if n == 1 && m >= 2 && !tokens[0].contains("-") && !tokens[0].contains("'") {
+            throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+        }
+
+        // Exact 1:1 and exact 1:k (k = 2..3) compound concatenation DP.
+        // Every matched compound token spans the full CTC run (first.start ... last.end).
+        let maxCompoundSpan = 3
+        var dp = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        var choice = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            for j in stride(from: m - 1, through: 0, by: -1) {
+                var best = dp[i + 1][j]
+                var bestK = 0 // 0 = skip decoder token, -1 = skip CTC token, k > 0 = match k CTC tokens
+                if dp[i][j + 1] > best {
+                    best = dp[i][j + 1]
+                    bestK = -1
+                }
+                if !decNorm[i].isEmpty {
+                    var combined = ""
+                    let limit = min(maxCompoundSpan, m - j)
+                    for k in 1...limit {
+                        combined += ctcNorm[j + k - 1]
+                        if combined == decNorm[i] {
+                            let score = k + dp[i + 1][j + k]
+                            if score > best {
+                                best = score
+                                bestK = k
+                            }
+                            break
+                        }
+                        if combined.count >= decNorm[i].count { break }
+                    }
+                }
+                dp[i][j] = best
+                choice[i][j] = bestK
+            }
+        }
+
+        var matched = Array<Range<Int>?>(repeating: nil, count: n)
+        var i = 0
+        var j = 0
+        while i < n && j < m {
+            let k = choice[i][j]
+            if k > 0 {
+                matched[i] = j..<(j + k)
+                i += 1
+                j += k
+            } else if k == 0 {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+
+        var rawSpans = Array<(Double, Double)>(repeating: (0, 0), count: n)
+        var idx = 0
+        while idx < n {
+            if let range = matched[idx] {
+                rawSpans[idx] = (ctcWords[range.lowerBound].start, ctcWords[range.upperBound - 1].end)
+                idx += 1
+            } else {
+                let runStart = idx
+                while idx < n && matched[idx] == nil { idx += 1 }
+                let runEnd = idx
+                let prevAnchor: Double = runStart > 0
+                    ? rawSpans[runStart - 1].1
+                    : (ctcWords.first?.start ?? 0)
+                let nextAnchor: Double = (runEnd < n ? matched[runEnd] : nil)
+                    .map { ctcWords[$0.lowerBound].start }
+                    ?? (ctcWords.last?.end ?? duration)
+                let lo = min(prevAnchor, nextAnchor)
+                let hi = max(prevAnchor, nextAnchor)
+                let count = Double(runEnd - runStart)
+                for k in runStart..<runEnd {
+                    let frac0 = Double(k - runStart) / count
+                    let frac1 = Double(k - runStart + 1) / count
+                    rawSpans[k] = (lo + (hi - lo) * frac0, lo + (hi - lo) * frac1)
+                }
+            }
+        }
+
+        var previousStart = 0.0
+        var previewWords: [BufferedTranscriptionWord] = []
+        previewWords.reserveCapacity(n)
+        for k in 0..<n {
+            let clampedStart = min(max(rawSpans[k].0, previousStart), duration)
+            let clampedEnd = min(max(rawSpans[k].1, clampedStart), duration)
+            previousStart = clampedStart
+            previewWords.append(BufferedTranscriptionWord(
+                text: tokens[k],
+                start: clampedStart,
+                end: clampedEnd
+            ))
+        }
+
+        do {
+            return try BufferedTranscriptionWindow.aligned(text: trimmed, words: previewWords)
+        } catch {
+            throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+        }
+    }
+
     static func trimRepeatedSuffix(_ text: String) -> String {
         let sentences = text.components(separatedBy: ". ")
         guard sentences.count >= 4 else { return text }
@@ -1153,8 +1283,9 @@ actor CohereTranscribeTranscriber {
         samples: [Float],
         model: CohereTranscribeModel = .standard,
         language: CohereTranscribeLanguage = .defaultLanguage,
+        requiresWordTimings: Bool = true,
         convertChineseOutput: Bool = false
-    ) async throws -> String {
+    ) async throws -> BufferedTranscriptionWindow {
         #if arch(arm64)
         try Task.checkCancellation()
         if engine == nil || engine?.model != model {
@@ -1166,11 +1297,18 @@ actor CohereTranscribeTranscriber {
             samples: samples,
             language: language,
             mode: .clean,
-            wordTiming: false,
+            wordTiming: requiresWordTimings,
             convertChineseOutput: convertChineseOutput
         )
         try Task.checkCancellation()
-        return result.text
+        guard requiresWordTimings else {
+            return BufferedTranscriptionWindow(text: result.text, words: [])
+        }
+        return try CohereTranscribeUtils.alignPreviewWindow(
+            text: result.text,
+            ctcWords: result.words ?? [],
+            sampleCount: samples.count
+        )
         #else
         throw TranscriberError.unsupportedHardware
         #endif

@@ -275,12 +275,20 @@ actor TranscriptionCoordinator {
         }
         if backend.backend == "cohere" {
             let model = CohereTranscribeModel.resolved(backend.model)
-            return BufferedTranscriptionSession(decodeWithoutTimings: { samples in
+            return BufferedTranscriptionSession(configuration: .cohere, decode: { samples in
                 try await self.transcribeBufferedCohere(
                     samples: samples,
                     model: model,
-                    language: cohereLanguage
+                    language: cohereLanguage,
+                    requiresWordTimings: true
                 )
+            }, decodeWithoutTimings: { samples in
+                try await self.transcribeBufferedCohere(
+                    samples: samples,
+                    model: model,
+                    language: cohereLanguage,
+                    requiresWordTimings: false
+                ).text
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "bodhan" {
@@ -414,8 +422,9 @@ actor TranscriptionCoordinator {
     private func transcribeBufferedCohere(
         samples: [Float],
         model: CohereTranscribeModel,
-        language: CohereTranscribeLanguage
-    ) async throws -> String {
+        language: CohereTranscribeLanguage,
+        requiresWordTimings: Bool
+    ) async throws -> BufferedTranscriptionWindow {
         guard #available(macOS 15, *) else {
             throw NSError(domain: "CohereTranscribe", code: 32,
                           userInfo: [NSLocalizedDescriptionKey: "Cohere Transcribe 2 requires macOS 15 or later."])
@@ -424,6 +433,7 @@ actor TranscriptionCoordinator {
             samples: samples,
             model: model,
             language: language,
+            requiresWordTimings: requiresWordTimings,
             convertChineseOutput: false
         )
     }

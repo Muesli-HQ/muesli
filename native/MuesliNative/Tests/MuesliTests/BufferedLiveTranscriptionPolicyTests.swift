@@ -253,6 +253,61 @@ struct BufferedLiveTranscriptionPolicyTests {
         }
     }
 
+    @Test("Cohere CTC word timings align exact and compound words with full spans")
+    func coherePreviewWindowAlignment() throws {
+        let ctcWords = [
+            SpeechSegment(start: 0.16, end: 0.40, text: "okay"),
+            SpeechSegment(start: 0.48, end: 0.72, text: "i'm"),
+            SpeechSegment(start: 0.72, end: 1.04, text: "eating"),
+            SpeechSegment(start: 1.04, end: 1.28, text: "ice"),
+            SpeechSegment(start: 1.32, end: 1.60, text: "cream"),
+            SpeechSegment(start: 1.64, end: 1.88, text: "please"),
+        ]
+        let window = try CohereTranscribeUtils.alignPreviewWindow(
+            text: "Okay, I'm eating ice-cream please.",
+            ctcWords: ctcWords,
+            sampleCount: 32_000
+        )
+        #expect(window.text == "Okay, I'm eating ice-cream please.")
+        #expect(window.words.count == 5)
+        #expect(window.words[0].text == "Okay,")
+        #expect(window.words[0].start == 0.16)
+        // Compound "ice-cream" spans both "ice" (1.04) through "cream" (1.60).
+        #expect(window.words[3].text == " ice-cream")
+        #expect(window.words[3].start == 1.04)
+        #expect(window.words[3].end == 1.60)
+        #expect(window.words[4].text == " please.")
+        #expect(window.words[4].start == 1.64)
+        #expect(window.words[4].end == 1.88)
+
+        // Exact matching never fuzzy-matches "the" to "they".
+        let prefixCTC = [
+            SpeechSegment(start: 0.10, end: 0.30, text: "they"),
+            SpeechSegment(start: 0.40, end: 0.60, text: "the"),
+            SpeechSegment(start: 0.65, end: 0.90, text: "cat"),
+        ]
+        let exactWindow = try CohereTranscribeUtils.alignPreviewWindow(
+            text: "The cat.",
+            ctcWords: prefixCTC,
+            sampleCount: 16_000
+        )
+        #expect(exactWindow.words[0].start == 0.40)
+        #expect(exactWindow.words[1].start == 0.65)
+
+        // Unspaced CJK with multiple CTC pieces defers to untimed continuity mode.
+        let cjkCTC = [
+            SpeechSegment(start: 0.10, end: 0.40, text: "你好"),
+            SpeechSegment(start: 0.45, end: 0.80, text: "世界"),
+        ]
+        #expect(throws: BufferedTranscriptionPreviewDeferral.textAlignmentMismatch) {
+            _ = try CohereTranscribeUtils.alignPreviewWindow(text: "你好，世界。", ctcWords: cjkCTC, sampleCount: 16_000)
+        }
+
+        #expect(throws: BufferedTranscriptionPreviewDeferral.missingWordTimings) {
+            _ = try CohereTranscribeUtils.alignPreviewWindow(text: "Hello", ctcWords: [], sampleCount: 16_000)
+        }
+    }
+
     @Test("Unified previews require loaded models and release their permit after cancellation")
     func unifiedPreviewPreconditions() async {
         let transcriber = ParakeetUnifiedTranscriber()
