@@ -4398,11 +4398,41 @@ struct HotkeyConfigTests {
             #expect(ShortcutAssignment.value(for: restored.computerUseHotkey) == "none")
         }
         var config = AppConfig()
-        config.reconcileComputerUseShortcut()
+        config.reconcileOptionalShortcuts()
         #expect(config.computerUseHotkey == .computerUseDefault)
         config.enableMeetingRecordingHotkey = true
-        config.reconcileComputerUseShortcut()
+        config.reconcileOptionalShortcuts()
         #expect(config.computerUseHotkey == .unassigned)
+    }
+
+    @Test("Optional defaults yield to active owners and keep explicit alternatives across reloads")
+    func optionalShortcutDefaults() throws {
+        for shortcut in OptionalShortcut.all {
+            for owner in OptionalShortcut.all where owner.target != shortcut.target {
+                var config = AppConfig()
+                config[keyPath: owner.target.keyPath] = shortcut.defaultKey
+                config[keyPath: owner.enabled] = true
+                config.reconcileOptionalShortcuts()
+                let overlaps = owner.target != .feedbackCapture && shortcut.target != .feedbackCapture
+                    || shortcut.defaultKey.isCombination
+                #expect(config[keyPath: shortcut.target.keyPath] == (overlaps ? .unassigned : shortcut.defaultKey))
+                #expect(config[keyPath: owner.target.keyPath] == shortcut.defaultKey)
+            }
+            var config = AppConfig()
+            let custom = HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 40)
+            config.dictationHotkey = custom
+            config[keyPath: shortcut.target.keyPath] = custom
+            let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored[keyPath: shortcut.target.keyPath] == custom)
+            config.dictationHotkey = shortcut.defaultKey
+            config[keyPath: shortcut.target.keyPath] = shortcut.defaultKey
+            config.reconcileOptionalShortcuts()
+            config.dictationHotkey = .default
+            config[keyPath: shortcut.enabled] = true
+            let unassigned = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(unassigned[keyPath: shortcut.target.keyPath] == .unassigned)
+            #expect(!unassigned[keyPath: shortcut.enabled])
+        }
     }
 
     @Test("hotkey policy blocks active duplicate shortcuts")

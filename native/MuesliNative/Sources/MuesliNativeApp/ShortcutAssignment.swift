@@ -24,7 +24,7 @@ enum ShortcutAssignment: String, CaseIterable {
         }
     }
 
-    var keyPath: KeyPath<AppConfig, HotkeyConfig> {
+    var keyPath: WritableKeyPath<AppConfig, HotkeyConfig> {
         switch self {
         case .dictation: \.dictationHotkey
         case .computerUse: \.computerUseHotkey
@@ -154,4 +154,25 @@ enum ShortcutAssignment: String, CaseIterable {
         case .feedbackCapture: controller.updateFeedbackCaptureHotkey(hotkey)
         }
     }
+}
+
+/// Global shortcuts that can be enabled independently of dictation.
+struct OptionalShortcut {
+    let target: ShortcutAssignment
+    let name: String
+    let toggleID: String
+    let enabled: WritableKeyPath<AppConfig, Bool>
+    let defaultKey: HotkeyConfig
+
+    static let computerUse = Self(target: .computerUse, name: "Computer Use", toggleID: "cua_shortcut",
+                                  enabled: \.enableComputerUseHotkey, defaultKey: .computerUseDefault)
+    static let quil = Self(target: .quil, name: "Quill", toggleID: "quill",
+                           enabled: \.enableQuilMode, defaultKey: .quilDefault)
+    static let meeting = Self(target: .meetingRecording, name: "Meeting Recording", toggleID: "meeting_shortcut",
+                              enabled: \.enableMeetingRecordingHotkey, defaultKey: .meetingRecordingDefault)
+    static let vidshot = Self(target: .feedbackCapture, name: "Vidshot", toggleID: "feedback_capture",
+                              enabled: \.enableFeedbackCapture, defaultKey: .feedbackCaptureDefault)
+    static let all = [computerUse, quil, meeting, vidshot]
+
+    var assignmentPrompt: String { "Assign a shortcut to enable \(name)." }
 }

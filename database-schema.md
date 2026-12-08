@@ -18,10 +18,11 @@ Time Turner capture switch is a separate preference. Onboarding progress also sa
 selected dictation shortcut and optional `dictationActivation` mode for the practice step.
 Older drafts use the configured mode for a combination and hold-to-talk for a single modifier.
 
-The app config stores an unassigned `computer_use_hotkey` as a hotkey with the reserved
-`keyCode` 65535, label `None`, and no combination fields. A missing legacy field starts
-with Right Command. If that disabled default overlaps dictation, enabled Quill, or enabled
-Meeting Recording, it becomes unassigned. An unassigned shortcut stays off until assigned.
+The optional Computer Use, Quill, Meeting Recording, and Vidshot shortcuts store an unassigned
+binding as `keyCode` 65535, label `None`, and no combination fields. Missing legacy fields start
+with the feature default. A disabled default yields to dictation, an enabled conflicting shortcut,
+or a saved custom paste chord. Vidshot reserves only overlapping combinations. Explicit alternative
+bindings persist for repair. An unassigned shortcut stays off until the user assigns it.
 
 Personal dictionary entries live in the app configuration under `custom_words`. The boolean `use_vocabulary_in_meeting_notes` defaults to false, including for older configurations. The existing key also controls vocabulary in finalized meeting transcripts. When enabled, recording finalization, audio import, and explicit re-transcription apply exact vocabulary spellings and aliases to the speech saved in `meetings.raw_transcript`. Notes are generated from that saved text. Re-generating notes uses the existing transcript as stored. Upgrading does not rewrite historical meetings.
 The optional `aliases` string array lists additional spoken forms for an entry.

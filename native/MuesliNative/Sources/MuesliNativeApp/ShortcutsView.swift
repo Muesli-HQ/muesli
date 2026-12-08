@@ -43,9 +43,9 @@ struct ShortcutsView: View {
 
                     computerUseShortcutSection
 
-                    quilShortcutSection
+                    quilShortcutSection.id(ShortcutAssignment.quil)
 
-                    feedbackCaptureShortcutSection
+                    feedbackCaptureShortcutSection.id(ShortcutAssignment.feedbackCapture)
 
                     meetingRecordingShortcutSection
 
@@ -58,7 +58,14 @@ struct ShortcutsView: View {
                 .padding(.bottom, MuesliTheme.spacing32)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onAppear { scrollToFeatureTourTarget(using: proxy) }
+            .onAppear {
+                scrollToFeatureTourTarget(using: proxy)
+                if let target = appState.requestedShortcutAssignment {
+                    appState.requestedShortcutAssignment = nil
+                    proxy.scrollTo(target, anchor: .center)
+                    if hotkey(for: target) == .unassigned { startRecording(target, enableAfterCapture: true) }
+                }
+            }
             .onChange(of: appState.activeFeatureTourTarget) { _, _ in
                 scrollToFeatureTourTarget(using: proxy)
             }
@@ -141,6 +148,12 @@ struct ShortcutsView: View {
         appState.config.enablePushToTalk
     }
 
+    private func shortcutSwitch(_ shortcut: OptionalShortcut) -> some View {
+        MuesliSettingControl(controller: controller, id: shortcut.toggleID, onShortcutCapture: { target, _ in
+            startRecording(target, enableAfterCapture: true)
+        })
+    }
+
     private func prepareRecordingModeShortcut(_ target: ShortcutAssignment, _ value: String) {
         guard target == .dictation, value == HotkeyMonitor.CombinationActivation.toggle.rawValue else { return }
         startRecording(.dictation, enableAfterCapture: true)
@@ -211,9 +224,7 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "cua_shortcut", onShortcutCapture: { target, _ in
-                    startRecording(target, enableAfterCapture: true)
-                })
+                shortcutSwitch(.computerUse)
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -261,7 +272,7 @@ struct ShortcutsView: View {
                         .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "feedback_capture")
+                shortcutSwitch(.vidshot)
                     .toggleStyle(.switch).tint(MuesliTheme.accent).labelsHidden()
             }
             Divider().background(MuesliTheme.surfaceBorder)
@@ -290,7 +301,7 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "meeting_shortcut")
+                shortcutSwitch(.meeting)
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -344,7 +355,7 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "quill")
+                shortcutSwitch(.quil)
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -657,8 +668,8 @@ struct ShortcutsView: View {
                     try await controller.applySetting("dictation_activation", value: "toggle", dictationToggleShortcut: config)
                 } else {
                     try await controller.applySetting(target.settingID, value: ShortcutAssignment.value(for: config))
-                    if enableAfterCapture && target == .computerUse {
-                        try await controller.applySetting("cua_shortcut", value: "on")
+                    if enableAfterCapture, let shortcut = OptionalShortcut.all.first(where: { $0.target == target }) {
+                        try await controller.applySetting(shortcut.toggleID, value: "on")
                     }
                 }
                 setShortcutMessage(ShortcutHotkeyPolicy.commonGlobalShortcutWarning(for: config), for: target)

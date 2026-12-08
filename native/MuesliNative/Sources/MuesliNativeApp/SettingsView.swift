@@ -1305,7 +1305,7 @@ struct SettingsView: View {
                 "Rewrite selected text",
                 description: "Highlight text to transform it. With no selection, Quill generates and pastes at the cursor."
             ) {
-                settingsControl("quill")
+                optionalShortcutControl(.quil)
             }
             if let quilPermissionMessage = controller.independentShortcutPermissionMessageIfNeeded(
                 isEnabled: appState.config.enableQuilMode
@@ -2373,7 +2373,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             settingsSection("Vidshot", icon: VidshotIcon.image()) {
                 settingsRow("Enable Vidshot", description: "Record a window or screen region with microphone narration. Captures stay on this Mac.") {
-                    settingsControl("feedback_capture")
+                    optionalShortcutControl(.vidshot)
                 }
                 settingsRow("Draw modifier") { settingsControl("feedback_capture_draw_modifier") }
                 compactActionButton(controller.feedbackCaptureOwnsMicrophone ? "Finish Vidshot" : "Start Vidshot") { controller.toggleFeedbackCapture() }
@@ -3520,6 +3520,13 @@ struct SettingsView: View {
     }
 
     // MARK: - Controls
+
+    private func optionalShortcutControl(_ shortcut: OptionalShortcut) -> some View {
+        MuesliSettingControl(controller: controller, id: shortcut.toggleID, onShortcutCapture: { target, _ in
+            appState.requestedShortcutAssignment = target
+            appState.selectedTab = .shortcuts
+        })
+    }
 
     private func settingsControl(_ id: String) -> some View {
         MuesliSettingControl(controller: controller, id: id)

@@ -2312,7 +2312,7 @@ public final class MuesliController: NSObject {
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
         let previousConfig = config
         mutate(&config)
-        config.reconcileComputerUseShortcut()
+        config.reconcileOptionalShortcuts()
         if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
             && previousConfig.customWords != config.customWords {
             config.pruneShortcutUpgradeSuggestions()
@@ -5698,7 +5698,7 @@ public final class MuesliController: NSObject {
 
     private func pasteConflict(for hotkey: HotkeyConfig) -> ShortcutHotkeyUpdateResult? {
         guard hotkey.isCombination, let paste = PasteKeyboardLayout.resolve(config.pasteShortcut),
-              ShortcutHotkeyPolicy.hotkeysConflict(hotkey, Self.hotkey(for: paste)) else { return nil }
+              ShortcutHotkeyPolicy.hotkeysConflict(hotkey, paste.hotkey) else { return nil }
         return .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
     }
 
@@ -6255,13 +6255,9 @@ public final class MuesliController: NSObject {
         shortcutMonitors.forEach { $0.resumeAfterShortcutCapture() }
     }
 
-    private static func hotkey(for chord: PasteKeyChord) -> HotkeyConfig {
-        HotkeyConfig.combination(modifiers: NSEvent.ModifierFlags(rawValue: UInt(chord.modifiers)), keyCode: chord.keyCode)
-    }
-
     /// Reserve paste against saved combinations, including those currently disabled.
     func pasteShortcutConflict(_ chord: PasteKeyChord) -> Bool {
-        let candidate = Self.hotkey(for: chord)
+        let candidate = chord.hotkey
         return [config.dictationHotkey, config.computerUseHotkey, config.quilHotkey, config.meetingRecordingHotkey, config.feedbackCaptureHotkey]
             .contains { $0.isCombination && ShortcutHotkeyPolicy.hotkeysConflict(candidate, $0) }
     }
@@ -10958,7 +10954,7 @@ public final class MuesliController: NSObject {
     private func configureQuilHotkeyMonitor(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        guard config.enableQuilMode else {
+        guard config.enableQuilMode, config.quilHotkey != .unassigned else {
             quilHotkeyMonitor.stop()
             return
         }
@@ -11036,7 +11032,7 @@ public final class MuesliController: NSObject {
     ) {
         guard ShortcutFeatureEnablementPolicy.outcome(
             hasCompletedOnboarding: config.hasCompletedOnboarding,
-            isEnabled: config.enableQuilMode,
+            isEnabled: config.enableQuilMode && config.quilHotkey != .unassigned,
             permissions: permissions ?? currentOnboardingPermissionSnapshot()
         ) == .ready else {
             quilHotkeyMonitor.stop()

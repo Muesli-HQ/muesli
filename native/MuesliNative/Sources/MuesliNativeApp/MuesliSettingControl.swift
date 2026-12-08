@@ -73,7 +73,7 @@ struct MuesliSettingControl: View {
                                 .disabled(state.unavailable[next] != nil && !canCapture)
                                 .help(state.unavailable[next] ?? state.label)
                         }
-                        if let reason = state.unavailable["on"], setting.requestPermission != nil {
+                        if let reason = state.unavailable["on"], setting.requestPermission != nil || capture != nil {
                             Text(reason).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }

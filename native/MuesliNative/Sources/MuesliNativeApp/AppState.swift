@@ -394,6 +394,7 @@ final class AppState {
     }
     var insightsInitialSection: InsightsSection = .words
     var shortcutResetRevision = 0
+    var requestedShortcutAssignment: ShortcutAssignment?
     var selectedSettingsPane: SettingsPane = .general
     var requestsMCPSettings = false
     var requestsPermissionsSettings = false

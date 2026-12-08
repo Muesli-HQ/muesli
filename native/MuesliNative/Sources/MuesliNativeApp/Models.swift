@@ -3189,20 +3189,35 @@ struct AppConfig: Codable, Equatable {
         contributionBuyMeCoffeeClicked = (try? c.decode(Bool.self, forKey: .contributionBuyMeCoffeeClicked)) ?? defaults.contributionBuyMeCoffeeClicked
         contributionTweetClicked = (try? c.decode(Bool.self, forKey: .contributionTweetClicked)) ?? defaults.contributionTweetClicked
         contributionLinkedInClicked = (try? c.decode(Bool.self, forKey: .contributionLinkedInClicked)) ?? defaults.contributionLinkedInClicked
-        reconcileComputerUseShortcut()
+        reconcileOptionalShortcuts()
     }
 
-    /// A disabled default yields to a user-selected shortcut. Keep explicit alternatives for repair.
-    mutating func reconcileComputerUseShortcut() {
-        if !enableComputerUseHotkey, computerUseHotkey == .computerUseDefault {
-            let overlaps = ShortcutHotkeyPolicy.hotkeysConflict
-            if overlaps(computerUseHotkey, dictationHotkey)
-                || (enableMeetingRecordingHotkey && overlaps(computerUseHotkey, meetingRecordingHotkey))
-                || (enableQuilMode && overlaps(computerUseHotkey, quilHotkey)) {
-                computerUseHotkey = .unassigned
+    /// Disabled factory shortcuts yield to dictation and active owners. Custom bindings stay available for repair.
+    mutating func reconcileOptionalShortcuts() {
+        for shortcut in OptionalShortcut.all {
+            let keyPath = shortcut.target.keyPath
+            let key = self[keyPath: keyPath]
+            if key == .unassigned {
+                self[keyPath: shortcut.enabled] = false
+                continue
+            }
+            guard !self[keyPath: shortcut.enabled], key == shortcut.defaultKey else { continue }
+            func overlaps(_ other: HotkeyConfig, owner: ShortcutAssignment) -> Bool {
+                if shortcut.target == .feedbackCapture || owner == .feedbackCapture {
+                    return ShortcutHotkeyPolicy.feedbackCaptureHotkeysConflict(key, other)
+                }
+                return ShortcutHotkeyPolicy.hotkeysConflict(key, other)
+            }
+            let activeConflict = overlaps(dictationHotkey, owner: .dictation) || OptionalShortcut.all.contains { owner in
+                self[keyPath: owner.enabled] && overlaps(self[keyPath: owner.target.keyPath], owner: owner.target)
+            }
+            if activeConflict {
+                self[keyPath: keyPath] = .unassigned
+            } else if key.isCombination, case .custom(let paste) = pasteShortcut,
+                      ShortcutHotkeyPolicy.hotkeysConflict(key, paste.hotkey) {
+                self[keyPath: keyPath] = .unassigned
             }
         }
-        if computerUseHotkey == .unassigned { enableComputerUseHotkey = false }
     }
 
     var resolvedCohereLanguage: CohereTranscribeLanguage {

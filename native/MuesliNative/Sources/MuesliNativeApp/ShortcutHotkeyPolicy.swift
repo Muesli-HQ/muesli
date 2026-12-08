@@ -80,6 +80,7 @@ struct ShortcutHotkeyPolicy {
         isMeetingRecordingEnabled: Bool,
         enablingSavedShortcut: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.quil.assignmentPrompt) }
         guard hotkey.isValidVoiceShortcut || (enablingSavedShortcut && isLegacyQuilShortcut(hotkey)) else {
             return .conflict(message: voiceShortcutMessage)
         }
@@ -103,6 +104,7 @@ struct ShortcutHotkeyPolicy {
     }
 
     static func validateFeedbackCaptureHotkey(_ hotkey: HotkeyConfig, config: AppConfig) -> ShortcutHotkeyUpdateResult {
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.vidshot.assignmentPrompt) }
         guard allowsCombination(hotkey, action: .feedbackCapture) else {
             return .conflict(message: ShortcutAssignment.feedbackCapture.formatHint)
         }
@@ -169,8 +171,6 @@ struct ShortcutHotkeyPolicy {
         return .updated(notice: commonGlobalShortcutWarning(for: hotkey))
     }
 
-    static let computerUseAssignmentPrompt = "Assign a shortcut to enable Computer Use."
-
     static func validateComputerUseHotkey(
         _ hotkey: HotkeyConfig,
         dictationHotkey: HotkeyConfig,
@@ -178,7 +178,7 @@ struct ShortcutHotkeyPolicy {
         meetingRecordingHotkey: HotkeyConfig = .meetingRecordingDefault,
         isMeetingRecordingEnabled: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
-        guard hotkey != .unassigned else { return .unavailable(message: computerUseAssignmentPrompt) }
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.computerUse.assignmentPrompt) }
         guard hotkey.isValidVoiceShortcut else { return .conflict(message: voiceShortcutMessage) }
         if hotkeysConflict(hotkey, dictationHotkey) {
             return conflict(with: "Dictation", hotkey: dictationHotkey)
@@ -195,6 +195,7 @@ struct ShortcutHotkeyPolicy {
         computerUseHotkey: HotkeyConfig,
         isComputerUseEnabled: Bool
     ) -> ShortcutHotkeyUpdateResult {
+        guard hotkey != .unassigned else { return .unavailable(message: OptionalShortcut.meeting.assignmentPrompt) }
         if hotkeysConflict(hotkey, dictationHotkey) {
             return conflict(with: "Dictation", hotkey: dictationHotkey)
         }

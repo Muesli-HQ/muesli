@@ -1603,7 +1603,7 @@ struct ComputerUseSettingsTests {
             runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: store, configStore: configStore)
 
-        let prompt = ShortcutHotkeyPolicy.computerUseAssignmentPrompt
+        let prompt = OptionalShortcut.computerUse.assignmentPrompt
         #expect(controller.updateComputerUseHotkeyEnabled(true) == .unavailable(message: prompt))
         let setting = try #require(controller.settingsDefinitions().first { $0.id == "cua_shortcut" })
         #expect(setting.shortcutCapturePreparation("on") == .computerUse)
@@ -1679,39 +1679,50 @@ struct ComputerUseSettingsTests {
                 recorder.cancel()
             }
 
-            // The switch can prepare a missing assignment even before permission setup.
-            let dictation = HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 111)
-            #expect(controller.updateDictationHotkey(dictation).didUpdate)
-            #expect(shows("None"))
-            #expect(shows("Assign Computer use shortcut key"))
-            #expect(shows(ShortcutHotkeyPolicy.computerUseAssignmentPrompt))
-            let toggleLabel = "Computer use shortcut enabled"
-            @MainActor func pressToggle() throws {
-                let toggle = try #require(inspector.accessibilityElements(host).first { $0.accessibilityLabel() == toggleLabel })
-                #expect(toggle.isAccessibilityEnabled())
-                #expect(toggle.accessibilityPerformPress())
-                #expect(recorder.target == .computerUse)
+            controller.updateConfig {
+                $0.quilBackend = LLMBackendOption.ollama.backend
+                $0.quilModel = "test-model"
             }
-            try pressToggle()
-            recorder.cancel()
-            #expect(controller.config.computerUseHotkey == .unassigned)
-            #expect(!controller.config.enableComputerUseHotkey)
-            controller.testingPermissionSnapshot = .init(microphone: true, accessibility: true, inputMonitoring: true,
-                                                          systemAudio: false, screenRecording: false)
-            try pressToggle()
-            for flags: NSEvent.ModifierFlags in [.control, []] {
-                let event = try #require(NSEvent.keyEvent(with: .flagsChanged, location: .zero,
-                    modifierFlags: flags, timestamp: 0, windowNumber: panel.windowNumber, context: nil,
-                    characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 62))
-                _ = send?(event)
+            for shortcut in OptionalShortcut.all {
+                controller.resetShortcutDefaults()
+                #expect(controller.updateDictationHotkey(shortcut.defaultKey).didUpdate)
+                let setting = try #require(controller.settingsDefinitions().first { $0.id == shortcut.toggleID })
+                #expect(setting.shortcutCapturePreparation("on") == shortcut.target)
+                #expect(shows("None"))
+                #expect(shows("Assign " + shortcut.target.label))
+                #expect(shows(shortcut.assignmentPrompt))
+                @MainActor func pressToggle() throws {
+                    let toggle = try #require(inspector.accessibilityElements(host).first {
+                        $0.accessibilityLabel() == setting.label && $0.accessibilityRole() == .checkBox
+                    })
+                    #expect(toggle.isAccessibilityEnabled())
+                    #expect(toggle.accessibilityPerformPress())
+                    #expect(recorder.target == shortcut.target)
+                }
+                try pressToggle()
+                recorder.cancel()
+                #expect(controller.config[keyPath: shortcut.target.keyPath] == .unassigned)
+                #expect(!controller.config[keyPath: shortcut.enabled])
+                controller.testingPermissionSnapshot = .init(microphone: true, accessibility: true, inputMonitoring: true,
+                                                              systemAudio: false, screenRecording: false)
+                try pressToggle()
+                // Control–K is valid for all four features, including Vidshot.
+                for (kind, code, flags): (NSEvent.EventType, UInt16, NSEvent.ModifierFlags) in [
+                    (.flagsChanged, 62, .control), (.keyDown, 40, .control), (.keyUp, 40, .control), (.flagsChanged, 62, [])
+                ] {
+                    let event = try #require(NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: flags, timestamp: 0,
+                        windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                        isARepeat: false, keyCode: code))
+                    _ = send?(event)
+                }
+                let deadline = ContinuousClock.now + .seconds(3)
+                while !controller.config[keyPath: shortcut.enabled], ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(controller.config[keyPath: shortcut.target.keyPath] == .combination(modifiers: .control, keyCode: 40))
+                #expect(controller.config[keyPath: shortcut.enabled])
+                #expect(controller.config.dictationHotkey == shortcut.defaultKey)
             }
-            let deadline = ContinuousClock.now + .seconds(3)
-            while !controller.config.enableComputerUseHotkey, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            #expect(controller.config.computerUseHotkey.keyCode == 62)
-            #expect(controller.config.enableComputerUseHotkey)
-            #expect(controller.config.dictationHotkey == dictation)
         }
     }
 
