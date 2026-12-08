@@ -32,10 +32,54 @@ enum Qwen3DeletionCueDetector {
         let lower = text.lowercased()
         return deletionCues.contains { lower.contains($0) }
     }
+
+    // A later correction means an empty generation would also erase unretracted speech.
+    static func endsWithDeletionCue(_ text: String) -> Bool {
+        let spoken = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        return deletionCues.contains { cue in
+            guard let range = spoken.range(of: cue, options: [.anchored, .backwards, .caseInsensitive]) else { return false }
+            return spoken[..<range.lowerBound].last.map { !$0.isLetter && !$0.isNumber } ?? true
+        }
+    }
 }
 
 enum Qwen3PostProcessorOutputCleaner {
-    static func clean(_ text: String) -> String {
+    private static let headingLabels = "cleaned transcription|transcription|output|response"
+    private static let outputHeading = try! NSRegularExpression(
+        pattern: #"(?im)^\s*(?:[#>*-]+\s*)?(?:\*\*|__)?(\#(headingLabels))(?:\*\*|__)?\s*:\s*"#
+    )
+    private static let dictatedHeading = try! NSRegularExpression(
+        pattern: #"(?im)(?:^\h*(?:[#>*-]+\h*)?(?:\*\*|__)?(\#(headingLabels))\b|\b(\#(headingLabels))\h*:)"#
+    )
+
+    private static func removingOutputHeadings(_ text: String, preservingHeadingsFrom input: String?) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let input else {
+            return outputHeading.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        }
+        let matches = outputHeading.matches(in: text, range: range)
+        guard !matches.isEmpty else { return text }
+        let source = input as NSString
+        var remaining: [String: Int] = [:]
+        for match in dictatedHeading.matches(in: input, range: NSRange(location: 0, length: source.length)) {
+            let label = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
+            remaining[source.substring(with: label).lowercased(), default: 0] += 1
+        }
+        // A model may prepend a wrapper even to a transcript with its own heading.
+        // Consume the dictated occurrences from the end so that extra preamble is removed.
+        let result = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let label = result.substring(with: match.range(at: 1)).lowercased()
+            if remaining[label, default: 0] > 0 {
+                remaining[label, default: 0] -= 1
+            } else {
+                result.deleteCharacters(in: match.range)
+            }
+        }
+        return result as String
+    }
+
+    static func clean(_ text: String, preservingHeadingsFrom input: String? = nil) -> String {
         guard !text.isEmpty else { return text }
 
         var result = text
@@ -74,11 +118,7 @@ enum Qwen3PostProcessorOutputCleaner {
             with: " ",
             options: .regularExpression
         )
-        result = result.replacingOccurrences(
-            of: #"(?im)^\s*(?:[#>*-]+\s*)?(?:\*\*|__)?(?:transcription|cleaned transcription|output|response)(?:\*\*|__)?\s*:\s*"#,
-            with: "",
-            options: .regularExpression
-        )
+        result = removingOutputHeadings(result, preservingHeadingsFrom: input)
         // Observed model leakage from earlier prompt variants. Keep narrow so normal transcript text is not rewritten.
         result = result.replacingOccurrences(
             of: #"(?im)^\s*when the speaker is dictating a numbered list or bullet list,\s*format each item on its own line\.?\s*"#,

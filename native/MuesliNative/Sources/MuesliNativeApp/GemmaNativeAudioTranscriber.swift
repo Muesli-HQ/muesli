@@ -574,12 +574,23 @@ actor GemmaNativeAudioTranscriber {
             let guarded = MuesliCleanupV2Prompt.guardResult(result.raw, input: text, generationCompleted: result.completed)
             return (guarded.text, result.raw, result.seconds, guarded.didFallback)
         }
-        try Self.validateCompletion(result.raw, completed: result.completed)
-        let cleaned = TranscriptCleanupClient.cleanOutput(result.raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!cleaned.isEmpty || Qwen3DeletionCueDetector.containsDeletionCue(text)),
-              !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: text) else { throw GemmaNativeAudioError.invalidResponse }
+        let cleaned = try Self.validatedCleanupOutput(result.raw, completed: result.completed, input: text, model: model)
         return (cleaned, result.raw, result.seconds, false)
     }
+
+    static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel) throws -> String {
+        try validateCompletion(raw, completed: completed)
+        if model == .medGemma2, raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           Qwen3DeletionCueDetector.endsWithDeletionCue(input) {
+            return ""
+        }
+        let cleaned = TranscriptCleanupClient.cleanOutput(raw, preservingHeadingsFrom: model == .medGemma2 ? input : nil)
+        guard !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: input) else {
+            throw GemmaNativeAudioError.invalidResponse
+        }
+        return cleaned
+    }
+
     private func log(_ message: String) {
         fputs("[gemma-native-audio] \(message)\n", stderr)
         Gemma4LiteRTLogging.profile("native_audio \(message)")
