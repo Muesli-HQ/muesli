@@ -1764,7 +1764,9 @@ struct ComputerUseSettingsTests {
                 #expect(key.accessibilityPerformPress())
             }
             @MainActor func visible(_ label: String) -> Bool {
-                FeedbackCapturePillTests().accessibilityElements(host).contains { $0.accessibilityLabel() == label }
+                FeedbackCapturePillTests().accessibilityElements(host).contains {
+                    $0.accessibilityLabel() == label || $0.accessibilityValue() as? String == label
+                }
             }
             #expect(!visible("A"))
             #expect(!visible("F12"))
