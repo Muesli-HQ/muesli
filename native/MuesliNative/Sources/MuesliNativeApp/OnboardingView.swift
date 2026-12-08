@@ -60,6 +60,7 @@ struct OnboardingView: View {
     @State private var isModelStillDownloading = false
     @State private var modelReadyBackend: BackendOption?
     @State private var modelDownloadBackend: BackendOption?
+    @State private var pendingDownloadCancellation: Task<Void, Never>?
     @State private var modelDownloadTask: Task<Void, Never>?
     @State private var modelDownloadGeneration = UUID()
     @State private var modelDownloadProgress: Double?
@@ -92,16 +93,6 @@ struct OnboardingView: View {
 
     private var totalSteps: Int {
         orderedSteps.count
-    }
-
-    private var onboardingAlternativeModels: [BackendOption] {
-        var options = BackendOption.compatibleOptions(BackendOption.onboarding).filter { $0 != BackendOption.onboardingDefault }
-        if BackendOption.compatibleOptions(BackendOption.onboarding).contains(selectedBackend),
-           selectedBackend != BackendOption.onboardingDefault,
-           !options.contains(selectedBackend) {
-            options.insert(selectedBackend, at: 0)
-        }
-        return options
     }
 
     private var onboardingModelDescription: String {
@@ -162,6 +153,7 @@ struct OnboardingView: View {
         _userName = State(initialValue: initialUserName)
         _selectedUseCase = State(initialValue: initialUseCase)
         _selectedBackend = State(initialValue: sanitizedInitialBackend)
+        _showMoreModels = State(initialValue: BackendOption.onboardingOther.contains(sanitizedInitialBackend))
         _selectedCohereLanguage = State(initialValue: initialCohereLanguage)
         _selectedHotkey = State(initialValue: initialHotkey)
         _selectedActivation = State(initialValue: initialActivation ?? (initialHotkey.isCombination ? appState.config.dictationCombinationActivation : .pushToTalk))
@@ -747,7 +739,33 @@ struct OnboardingView: View {
 
             ScrollView {
                 VStack(spacing: MuesliTheme.spacing8) {
-                    modelCard(option: BackendOption.onboardingDefault)
+                    let models = BackendOption.compatibleOptions(BackendOption.onboarding)
+                    ForEach(models.filter(BackendOption.onboardingRecommended.contains), id: \.model) { option in
+                        modelCard(option: option)
+                    }
+
+                    let largerModels = models.filter(BackendOption.onboardingLarger.contains)
+                    if !largerModels.isEmpty {
+                        Menu {
+                            ForEach(largerModels, id: \.model) { option in
+                                Button {
+                                    selectedBackend = option
+                                } label: {
+                                    let title = "\(option.label) (\(option.sizeLabel))"
+                                    if selectedBackend == option {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(largerModels.contains(selectedBackend) ? selectedBackend.label : "Larger models")
+                        }
+                        .fixedSize()
+                        .accessibilityLabel("Larger models")
+                        .accessibilityValue(largerModels.contains(selectedBackend) ? selectedBackend.label : "")
+                    }
 
                     Button {
                         MuesliMotion.perform(.easeInOut(duration: 0.2)) {
@@ -769,7 +787,7 @@ struct OnboardingView: View {
                     .padding(.top, MuesliTheme.spacing4)
 
                     if showMoreModels {
-                        ForEach(onboardingAlternativeModels, id: \.model) { option in
+                        ForEach(models.filter(BackendOption.onboardingOther.contains), id: \.model) { option in
                             modelCard(option: option)
                         }
 
@@ -798,7 +816,7 @@ struct OnboardingView: View {
                 .font(MuesliTheme.headline())
                 .foregroundStyle(MuesliTheme.textPrimary)
 
-            Text("Cohere does not auto-detect language, so pick the language you want it to transcribe.")
+            Text("Choose a language or use automatic detection.")
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
@@ -843,7 +861,7 @@ struct OnboardingView: View {
                         Text(option.label)
                             .font(MuesliTheme.headline())
                             .foregroundStyle(incompatibilityReason == nil ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
-                        if option == BackendOption.onboardingDefault {
+                        if BackendOption.onboardingRecommended.contains(option) {
                             Text("Recommended")
                                 .font(MuesliTheme.font(size: 9, weight: .semibold))
                                 .foregroundStyle(MuesliTheme.onAccent)
@@ -2065,6 +2083,7 @@ struct OnboardingView: View {
             isComplete: false
         )
 
+        let pendingCancellation = pendingDownloadCancellation
         modelDownloadTask = Task {
             defer {
                 Task { @MainActor in
@@ -2075,6 +2094,8 @@ struct OnboardingView: View {
                 }
             }
             do {
+                await pendingCancellation?.value
+                try Task.checkCancellation()
                 try await controller.downloadModelForOnboarding(backend, onboardingUseCase: useCase) { progress, status in
                     Task { @MainActor in
                         guard modelDownloadGeneration == generation,
@@ -2259,8 +2280,12 @@ struct OnboardingView: View {
 
     private func cancelModelDownload(for backend: BackendOption?) {
         guard let backend else { return }
-        Task {
-            await ManagedASRModelDownloader.cancel(modelID: backend.model)
+        // Pro and Lite share an encoder. Finish cancelling the previous transfer
+        // before a replacement can start or rejoin a transfer with the same ID.
+        let previous = pendingDownloadCancellation
+        pendingDownloadCancellation = Task {
+            await previous?.value
+            await backend.cancelManagedDownloads()
         }
     }
 

@@ -238,7 +238,7 @@ struct BackendOption: Equatable {
     var isMuesliProASR: Bool { backend == MuesliProASRModel.backendID }
 
     static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
-    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
+    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option]
 
     static let experimental: [BackendOption] = [
         FluidCatalogModel.canary.option,
@@ -252,6 +252,10 @@ struct BackendOption: Equatable {
         .nemotron35Multilingual,
     ]
 
+    static let onboardingRecommended: [BackendOption] = [.parakeetUnified, .cohereTranscribeNano, .muesliLiteASR]
+    static let onboardingLarger: [BackendOption] = [.cohereTranscribe, .muesliProASR]
+    static let onboardingOther: [BackendOption] = [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual]
+
     static func catalog(appleSpeechAvailable: Bool) -> Catalog {
         let systemManaged: [BackendOption] = appleSpeechAvailable ? [.appleSpeechAnalyzer] : []
         let muesliPro: [BackendOption] = MuesliProASR.isSupportedHardware ? muesliProASRFamily : []
@@ -261,34 +265,19 @@ struct BackendOption: Equatable {
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [.phonon25, .medASR]
+            + [FluidCatalogModel.lfm.option, .phonon25, .medASR]
             + cohereFamily
             + streaming
             + bodhanFamily
             + experimental
-        // Parakeet Unified (English) and v3 (multilingual) are the preferred
-        // onboarding models; Apple Speech remains available in the catalog.
         let onboardingDefault: BackendOption = .parakeetUnified
-        let onboardingCandidates: [BackendOption] = [
-            onboardingDefault,
-            .parakeetUnified,
-            .parakeetMultilingual,
-            .whisperTiny,
-            .whisperSmall,
-            .cohereTranscribe,
-            .nemotron35Multilingual,
-        ]
-        let onboarding = onboardingCandidates.reduce(into: [BackendOption]()) { options, option in
-            if !options.contains(option) {
-                options.append(option)
-            }
-        }
+        let onboarding = onboardingRecommended + onboardingLarger + onboardingOther
 
         return Catalog(
             systemManaged: systemManaged,
             all: all,
             onboardingDefault: onboardingDefault,
-            onboarding: onboarding
+            onboarding: onboarding.filter(all.contains)
         )
     }
 
@@ -304,9 +293,6 @@ struct BackendOption: Equatable {
     /// Models available for download and use.
     static let all = currentCatalog.all
 
-    /// The first-run default is Parakeet Unified (English), with Parakeet v3
-    /// (multilingual) as the second candidate; Apple Speech remains available
-    /// in the catalog but is not the onboarding default.
     static let onboardingDefault = currentCatalog.onboardingDefault
 
     /// Curated first-run choices. Experimental models are excluded by default.
@@ -316,6 +302,12 @@ struct BackendOption: Equatable {
     static let comingSoon: [BackendOption] = []
 
     /// Choices offered by model pickers; retain the full catalog for saved-ID resolution.
+    static let discoverableOptions: [BackendOption] = {
+        let options = compatibleOptions().filter { $0 != FluidCatalogModel.lfm.option }
+        let recommended: [BackendOption] = [.muesliProASR, .cohereTranscribe, .parakeetUnified]
+        return recommended.filter(options.contains) + options.filter { !recommended.contains($0) }
+    }()
+
     static func compatibleOptions(
         _ options: [BackendOption] = all,
         currentOSVersion: OperatingSystemVersion = Self.currentOSVersion
@@ -330,7 +322,7 @@ struct BackendOption: Equatable {
     ) -> [BackendOption] {
         let deletableOptions = all + Gemma4LiteRTModel.allCases.filter(\.isCleanupOnly).map(Self.gemma4LiteRT)
         return deletableOptions.filter {
-            downloadedModelIDs.contains($0.model) && !$0.isCompatible(currentOSVersion: currentOSVersion)
+            downloadedModelIDs.contains($0.model) && ($0 == FluidCatalogModel.lfm.option || !$0.isCompatible(currentOSVersion: currentOSVersion))
         }
     }
 
@@ -385,10 +377,24 @@ struct BackendOption: Equatable {
         return compatible.contains(selected) ? selected : compatible.first
     }
 
+    var managedDownloadIDs: [String] {
+        if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
+        if backend == CohereTranscribeModel.backendID {
+            return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
+        }
+        return FluidCatalogModel.downloadIDs(for: self)
+    }
+
+    func cancelManagedDownloads(coordinator: ModelDownloadCoordinator = .shared) async {
+        for id in managedDownloadIDs {
+            await ManagedASRModelDownloader.cancelAndWait(modelID: id, coordinator: coordinator)
+        }
+    }
+
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
-            || self == .phonon25 || self == .appleSpeechAnalyzer
+            || Self.muesliProASRFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 

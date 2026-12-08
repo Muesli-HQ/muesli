@@ -170,16 +170,15 @@ For English medical dictation, we recommend pairing **MedASR** in **Models → D
 | Model family | Options | Approximate download |
 |---|---|---|
 | Muesli Pro ASR | One-pass English dictation and cleanup with key-term and app context; Muesli Pro (MLX 8-bit) or Muesli Lite (MLX 4-bit); macOS 15+ | 2.1 GB / 1.2 GB |
-| Apple Speech | System-managed dictation and live meeting transcription; macOS 26+ | Managed by macOS |
+| Cohere Transcribe 2 (2B / Nano 450M) | Multilingual transcription (14 languages, auto-detect, word timestamps) | 2.2 GB / 480 MB |
 | Parakeet | Unified, v2, v3, Redux, and Realtime EOU | 220–565 MB |
+| Apple Speech | System-managed dictation and live meeting transcription; macOS 26+ | Managed by macOS |
 | Nemotron 3.5 Multilingual | Multilingual live and final transcripts | 665 MB |
 | Nemotron Unified | Dictation and meetings in 25 European languages | 626 MB |
 | Nemotron 3.5 Transcribe Lite | Meeting transcripts with speaker labels | 1.57 GB |
 | Fluid Speech Pro (Clean) | Dictation in 25 languages with fewer fillers and repetitions | 806 MB |
 | Bark 3.0 Clean | English dictation with fewer fillers and false starts | 447 MB |
 | Canary 1B v2 | Transcription in 25 languages and translation to and from English | 570 MB |
-| LFM3 Audio 2B | Dictation with punctuation | 2.62 GB |
-| Cohere Transcribe 2 (2B / Nano 450M) | Multilingual transcription (14 languages, auto-detect, word timestamps) | 2.2 GB / 480 MB |
 | SenseVoice Small | Multilingual transcription | 240 MB |
 | Qwen3 ASR | Multilingual transcription | 1.3 GB |
 | Bodhan Core / Flex | Indic languages and English; Pro or Lite; macOS 15+ | 2.46 GB / 1.27 GB weights |

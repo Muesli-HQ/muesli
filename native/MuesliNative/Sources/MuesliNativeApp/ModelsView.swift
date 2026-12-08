@@ -368,6 +368,25 @@ struct ModelsView: View {
 
     @ViewBuilder
     private var dictationModelCatalog: some View {
+        if MuesliProASR.isSupportedHardware {
+            muesliProASRCard
+        }
+
+        if CohereTranscribeModel.isSupportedHardware {
+            cohereCard
+        }
+
+        familyCard(
+            title: "Parakeet Family",
+            subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
+            defaultBadge: "Recommended: Unified",
+            logo: "nvidia-logo",
+            selection: $selectedParakeetModel,
+            options: BackendOption.compatibleOptions(BackendOption.parakeetFamily)
+        )
+        .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
+        .featureTourTarget(.parakeetFamilyCard)
+
         ForEach(BackendOption.compatibleOptions(BackendOption.nemotronFamily).filter(\.supportsDictation), id: \.model) { option in
             modelCard(option: option, logo: logoForBackend(option))
         }
@@ -388,21 +407,6 @@ struct ModelsView: View {
             .featureTourTarget(featureTourTarget)
         }
 
-        if MuesliProASR.isSupportedHardware {
-            muesliProASRCard
-        }
-
-        familyCard(
-            title: "Parakeet Family",
-            subtitle: "The most responsive choices for everyday dictation, with multilingual and English-only options.",
-            defaultBadge: "Recommended: Unified",
-            logo: "nvidia-logo",
-            selection: $selectedParakeetModel,
-            options: BackendOption.compatibleOptions(BackendOption.parakeetFamily)
-        )
-        .id(FeatureTourTarget.parakeetFamilyCard.rawValue)
-        .featureTourTarget(.parakeetFamilyCard)
-
         familyCard(
             title: "Whisper",
             subtitle: "Dependable alternatives when you prefer Whisper's transcription style or need broader multilingual coverage.",
@@ -420,9 +424,6 @@ struct ModelsView: View {
             modelCard(option: .medASR, logo: "google-logo")
         }
 
-        if CohereTranscribeModel.isSupportedHardware {
-            cohereCard
-        }
         bodhanCard(selection: $selectedBodhanCoreModel, isCore: true)
         bodhanCard(selection: $selectedBodhanFlexModel, isCore: false)
             .id(FeatureTourTarget.bodhanFlexCard.rawValue)
@@ -2418,7 +2419,7 @@ struct ModelsView: View {
 
     private func refreshModelLanguageIndex() {
         modelLanguageIndex = ModelLanguageSearchIndex(
-            options: BackendOption.compatibleOptions(), appleLanguages: supportedAppleSpeechLanguages
+            options: BackendOption.discoverableOptions, appleLanguages: supportedAppleSpeechLanguages
         )
         updateModelSearchResults(modelSearch)
     }
@@ -2445,17 +2446,7 @@ struct ModelsView: View {
 
     private func cancelDownload(_ option: BackendOption) {
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            let ids: [String]
-            if option.isMuesliProASR {
-                ids = MuesliProASRModel.downloadIDs(for: option)
-            } else if option.backend == CohereTranscribeModel.backendID {
-                ids = [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(option.model)).modelID]
-            } else {
-                ids = FluidCatalogModel.downloadIDs(for: option)
-            }
-            for id in ids {
-                await ManagedASRModelDownloader.cancelAndWait(modelID: id)
-            }
+            await option.cancelManagedDownloads()
         } completion: {
             controller.refreshSettingsModelAvailability(force: true)
         }
@@ -2515,15 +2506,7 @@ struct ModelsView: View {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
             var tokens: [ManagedASRModelDeletionToken] = []
-            let deletionIDs: [String]
-            if option.isMuesliProASR {
-                deletionIDs = MuesliProASRModel.downloadIDs(for: option)
-            } else if option.backend == CohereTranscribeModel.backendID {
-                deletionIDs = [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(option.model)).modelID]
-            } else {
-                deletionIDs = FluidCatalogModel.downloadIDs(for: option)
-            }
-            for id in deletionIDs {
+            for id in option.managedDownloadIDs {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
             do {

@@ -1,4 +1,5 @@
 import CoreML
+import FluidAudio
 import Foundation
 #if arch(arm64)
 import MLX
@@ -16,6 +17,11 @@ enum MuesliProASR {
         if #available(macOS 15, *) { return true }
         #endif
         return false
+    }
+
+    static func loadAudioSamples(from url: URL) throws -> [Float] {
+        // Meeting replay supplies float WAV windows at the saved recording's sample rate.
+        try AudioConverter().resampleAudioFile(url)
     }
 
     static func extractKeyTerms(from customWords: [[String: Any]]) -> [String] {
@@ -233,14 +239,14 @@ actor MuesliProASRRuntime {
         }
         processing = true
         defer { processing = false }
-        let audio = try WavReader.readFloatMonoWAV(from: url)
-        guard audio.sampleRate == MuesliProASRConfig.inputSampleRate, !audio.samples.isEmpty else {
-            throw MuesliProASRError.processingFailed("Expected a nonempty 16 kHz dictation recording.")
+        let samples = try MuesliProASR.loadAudioSamples(from: url)
+        guard !samples.isEmpty else {
+            throw MuesliProASRError.processingFailed("The recording contains no audio samples.")
         }
         let runtime = try ensureLoaded(model: model)
         let logMel = MuesliProASRLogMel()
         let instructions = cleanup ? MuesliProASR.systemPrompt : "Transcribe only the spoken words."
-        let segments = MuesliProASRConfig.splitLongAudio(audio.samples, sampleRate: audio.sampleRate)
+        let segments = MuesliProASRConfig.splitLongAudio(samples, sampleRate: MuesliProASRConfig.inputSampleRate)
         var parts: [String] = []
         for segment in segments {
             try Task.checkCancellation()
