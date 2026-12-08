@@ -488,7 +488,7 @@ struct SettingsView: View {
                 guard appState.requestsMCPSettings else { return }
                 await Task.yield()
                 guard !Task.isCancelled, selectedPane == .experimental, appState.selectedTab == .settings else { return }
-                scrollProxy.scrollTo("settings.mcpConnections", anchor: .top)
+                scrollProxy.scrollTo(FeatureTourTarget.mcpConnections.rawValue, anchor: .top)
                 appState.requestsMCPSettings = false
             }
             .task(id: appState.requestsPermissionsSettings && selectedPane == .general && appState.selectedTab == .settings) {
@@ -1996,6 +1996,8 @@ struct SettingsView: View {
                     }
                 }
             }
+            .id(FeatureTourTarget.dictationRecordings.rawValue)
+            .featureTourTarget(.dictationRecordings)
 
             dictationCleanupSettingsSection
 
@@ -2381,7 +2383,9 @@ struct SettingsView: View {
             }
             settingsSection("MCP connections", icon: MCPConnectionIcon.image) {
                 MCPConnectionsSettings(controller: controller, claudePath: appState.config.claudeCodeExecutablePath)
-            }.id("settings.mcpConnections")
+            }
+            .id(FeatureTourTarget.mcpConnections.rawValue)
+            .featureTourTarget(.mcpConnections)
             TimeTurnerSettingsView(controller: controller, appState: appState)
             computerUseSettingsPane
             quilSettingsSection
@@ -2713,6 +2717,8 @@ struct SettingsView: View {
                 settingsCompactRow("Show next meeting in menu bar") {
                     settingsControl("show_next_meeting")
                 }
+                .id(FeatureTourTarget.calendarMenu.rawValue)
+                .featureTourTarget(.calendarMenu)
                 settingsRow("Meeting label") {
                     settingsControl("calendar_menu_label")
                 }

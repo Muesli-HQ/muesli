@@ -86,7 +86,7 @@ let package = Package(
                 "LocalVQEBridge",
             ],
             path: "Sources/MuesliNativeApp",
-            resources: [.copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
+            resources: [.copy("Resources/Tour087"), .copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("Contacts"),

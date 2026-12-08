@@ -30,6 +30,8 @@ struct TimeTurnerSettingsView: View {
                         Button("Set up…") { setup = true }
                     }
                 }
+                .featureTourTarget(appState.config.timeTurnerEnabled ? nil : .excludedWebsites)
+                .id(appState.config.timeTurnerEnabled ? "screen-history" : FeatureTourTarget.excludedWebsites.rawValue)
                 if appState.config.timeTurnerEnabled && (!screen || !accessibility) {
                     SettingsRow(label: "Capture needs permission", controlWidth: nil) {
                         Button("Review access…") { setup = true }
@@ -80,6 +82,8 @@ struct TimeTurnerSettingsView: View {
                                 .disabled(domainDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
+                    .featureTourTarget(.excludedWebsites)
+                    .id(FeatureTourTarget.excludedWebsites.rawValue)
                     ForEach(Array(Set(appState.config.timeTurnerExcludedDomains)).sorted(), id: \.self) { domain in
                         HStack(spacing: MuesliTheme.spacing8) {
                             Image(systemName: "globe").foregroundStyle(MuesliTheme.textSecondary)
