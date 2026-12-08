@@ -57,17 +57,17 @@ private extension HotkeyConfig {
 
 /// Physical macOS key codes in keyboard order. The caps use the same legends as saved shortcuts.
 enum OnboardingKeyboard {
-    static let leftModifiers: [UInt16] = [59, 58, 55, 56]
-    static let rightModifiers: [UInt16] = [62, 61, 54, 60]
+    static let leftBottomRow: [UInt16] = [63, 59, 58, 55]
+    static let rightBottomRow: [UInt16] = [54, 61, 62]
     static let functionRow: [UInt16] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
     static let extendedRow: [UInt16] = [105, 107, 113, 106, 64, 79, 80, 90]
     static let typingRows: [[UInt16]] = [
         [50, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24],
         [12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30, 42],
         [0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39],
-        [6, 7, 8, 9, 11, 45, 46, 43, 47, 44],
-        [49, 123, 126, 125, 124]
     ]
+    static let shiftRow: [UInt16] = [6, 7, 8, 9, 11, 45, 46, 43, 47, 44]
+    static let arrows: [UInt16] = [123, 126, 125, 124]
 }
 
 struct OnboardingKeyPicker: View {
@@ -195,19 +195,7 @@ struct OnboardingKeyPicker: View {
 
     private var modifierPicker: some View {
         VStack(spacing: MuesliTheme.spacing12) {
-            HStack(spacing: 8) {
-                if activation == .pushToTalk { modifierCap(63, sided: true) }
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(OnboardingKeyboard.leftModifiers, id: \.self) { modifierCap($0, sided: activation == .pushToTalk) }
-                    }
-                    if activation == .pushToTalk {
-                        HStack(spacing: 8) {
-                            ForEach(OnboardingKeyboard.rightModifiers, id: \.self) { modifierCap($0, sided: true) }
-                        }
-                    }
-                }
-            }
+            modifierRows
             if activation == .toggle {
                 Button("Use F13–F20 alone") { step = .functionKey; message = nil }
                     .buttonStyle(.borderless)
@@ -226,52 +214,72 @@ struct OnboardingKeyPicker: View {
         .buttonStyle(.muesli(.secondary))
     }
 
-    private func modifierCap(_ code: UInt16, sided: Bool) -> some View {
+    // The two bottom rows keep the same physical order when the letter keys appear.
+    private var modifierRows: some View {
+        let composing = step == .combination
+        return VStack(spacing: composing ? 4 : 7) {
+            HStack(spacing: 3) {
+                modifierCap(56)
+                Spacer(minLength: 0)
+                if composing { keys(OnboardingKeyboard.shiftRow) }
+                Spacer(minLength: 0)
+                modifierCap(60)
+            }
+            HStack(spacing: composing ? 3 : 5) {
+                ForEach(OnboardingKeyboard.leftBottomRow, id: \.self) { modifierCap($0) }
+                Spacer(minLength: 8)
+                if composing { keys([49]) }
+                Spacer(minLength: 8)
+                ForEach(OnboardingKeyboard.rightBottomRow, id: \.self) { modifierCap($0) }
+                if composing { keys(OnboardingKeyboard.arrows) }
+            }
+        }
+        .frame(maxWidth: 536)
+    }
+
+    private func modifierCap(_ code: UInt16) -> some View {
         let key = HotkeyConfig(keyCode: code, label: HotkeyConfig.label(for: code) ?? "")
-        let name = sided ? key.spokenKeycapName : key.modifierName
-        let selected = held == code || (sided && firstKey == code)
-        return Button { selectFirstModifier(code) } label: {
-            VStack(spacing: 3) {
-                if code == 63 {
+        let flag = ShortcutHotkeyPolicy.modifierFlag(for: code)
+        let composing = step == .combination
+        let holdOnly = code == 63 && (activation == .toggle || composing)
+        let selected = composing ? flag.map(flags.contains) == true : !holdOnly && (held == code || (activation == .pushToTalk && firstKey == code))
+        let legend = key.displayLabel.components(separatedBy: " ").last ?? key.modifierName
+        return Button {
+            if composing, let flag {
+                flags.formSymmetricDifference(flag)
+                if flags.isEmpty { resetPicker() } else { message = nil }
+            } else {
+                selectFirstModifier(code)
+            }
+        } label: {
+            VStack(spacing: 2) {
+                if code == 63 && !holdOnly {
                     Image(systemName: "globe").font(.system(size: 18))
                 } else {
-                    Text(key.displayLabel.split(separator: " ").last.map(String.init) ?? name)
-                        .font(MuesliTheme.title2())
+                    Text(legend).font(composing ? MuesliTheme.headline() : MuesliTheme.title2())
                 }
-                Text(name).font(MuesliTheme.caption())
+                if !composing {
+                    Text(holdOnly ? "Hold only" : key.modifierName).font(MuesliTheme.caption())
+                }
             }
-            .frame(width: code == 63 ? 58 : 98, height: 50)
+            .frame(width: composing ? 30 : 60, height: composing ? 26 : 49)
             .background(selected ? MuesliTheme.surfaceSelected : MuesliTheme.backgroundRaised,
-                        in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? MuesliTheme.accent : MuesliTheme.surfaceBorder, lineWidth: selected ? 2 : 1).allowsHitTesting(false) }
+                        in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(selected ? MuesliTheme.accent : MuesliTheme.surfaceBorder, lineWidth: selected ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(name)
+        .disabled(holdOnly)
+        .accessibilityLabel(key.spokenKeycapName)
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(holdOnly ? "Fn works on its own in Hold to talk." : key.spokenKeycapName)
     }
 
     private var combinationPicker: some View {
         VStack(spacing: 5) {
-            HStack(spacing: 8) {
-                ForEach(OnboardingKeyboard.leftModifiers, id: \.self) { code in
-                    if let flag = ShortcutHotkeyPolicy.modifierFlag(for: code),
-                       let label = HotkeyConfig.label(for: code) {
-                        let name = HotkeyConfig(keyCode: code, label: label).modifierName
-                        Button {
-                            flags.formSymmetricDifference(flag)
-                            if flags.isEmpty { resetPicker() } else { message = nil }
-                        } label: {
-                            Text(name).font(MuesliTheme.callout())
-                                .padding(.horizontal, 9).padding(.vertical, 4)
-                                .background(flags.contains(flag) ? MuesliTheme.surfaceSelected : MuesliTheme.backgroundBase,
-                                            in: RoundedRectangle(cornerRadius: 5))
-                                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(flags.contains(flag) ? MuesliTheme.accent : MuesliTheme.surfaceBorder).allowsHitTesting(false) }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(flags.contains(flag) ? .isSelected : [])
-                    }
-                }
-            }
             if flags != .shift {
                 HStack(spacing: 3) {
                     keys(extended ? OnboardingKeyboard.extendedRow : OnboardingKeyboard.functionRow)
@@ -283,6 +291,7 @@ struct OnboardingKeyPicker: View {
                     HStack(spacing: 3) { keys(OnboardingKeyboard.typingRows[row]) }
                 }
             }
+            modifierRows
         }
         .padding(8)
         .background(MuesliTheme.backgroundRaised, in: RoundedRectangle(cornerRadius: 10))

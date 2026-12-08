@@ -1769,9 +1769,13 @@ struct ComputerUseSettingsTests {
             #expect(!visible("A"))
             #expect(!visible("F12"))
             #expect(!visible("F20"))
-            #expect(visible("Fn") == !toggle)
+            #expect(try button("Fn").isAccessibilityEnabled() == !toggle)
+            for name in ["Control", "Option", "Command", "Shift"] {
+                #expect(visible("Left " + name))
+                #expect(visible("Right " + name))
+            }
             if toggle {
-                try press("Control")
+                try press("Right Control")
             } else {
                 try press("Left Control")
                 #expect(selected.keyCode == 59)
@@ -1780,9 +1784,9 @@ struct ComputerUseSettingsTests {
                 #expect(selected.keyCode == 60)
                 try press("Add a key…")
                 #expect(!visible("A"))
-                try press("Command")
+                try press("Left Command")
                 #expect(visible("A"))
-                try press("Shift")
+                try press("Right Shift")
                 #expect(!visible("A"))
                 #expect(visible("1"))
                 try press("Back to modifiers")
@@ -1793,7 +1797,8 @@ struct ComputerUseSettingsTests {
             }
             #expect(visible("A"))
             #expect(visible("F12"))
-            try press("Shift")
+            #expect(try !button("Fn").isAccessibilityEnabled())
+            try press("Right Shift")
             try press("F12")
             #expect(selected == .combination(modifiers: [.control, .shift], keyCode: 111))
             #expect(!visible("A"))
