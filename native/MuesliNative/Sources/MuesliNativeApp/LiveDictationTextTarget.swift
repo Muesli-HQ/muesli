@@ -1048,16 +1048,29 @@ private final class AccessibilityTarget: @unchecked Sendable {
             var rawClasses: CFTypeRef?
             let hasDOMClassList = AXUIElementCopyAttributeValue(element, "AXDOMClassList" as CFString, &rawClasses) == .success
             let domClasses = (rawClasses as? [String]) ?? []
-            let isWebContent = hasDOMClassList || (role == kAXTextAreaRole && hasWebAreaAncestor(element))
+            // Distinguish rich contenteditable web composers (which have rich-editor
+            // classes or block child nodes) from plain browser <textarea> elements,
+            // keeping plain <textarea>s on AXSelectedText so multiline edits work.
+            let isRichWebEditor: Bool
+            if role == kAXTextAreaRole {
+                let hasRichClass = !LiveDictationTextTarget.richTextEditorClasses.isDisjoint(with: domClasses)
+                let isWebElement = hasDOMClassList || hasWebAreaAncestor(element)
+                isRichWebEditor = hasRichClass || (isWebElement && hasBlockChildElements(element))
+            } else {
+                isRichWebEditor = false
+            }
             let transport = LiveDictationTextTarget.transport(
                 for: app.bundleIdentifier,
                 role: role,
                 classes: domClasses,
-                isWebContent: isWebContent,
+                isWebContent: isRichWebEditor,
                 selectedTextSettable: selectedTextSettable
             )
             let rangeSettable = settable(element, kAXSelectedTextRangeAttribute)
-            let hasValue = readText(element) != nil
+            let rawAXValue = string(element, kAXValueAttribute)
+            let supportsRangeRead = rawAXValue != nil
+                || supportsParameterizedAttribute(element, kAXStringForRangeParameterizedAttribute)
+            let hasValue = supportsRangeRead && readText(element, preferFullRange: transport == .targetedPaste) != nil
             guard supportsReplacement(
                 role: role,
                 subrole: subrole,
@@ -1092,6 +1105,35 @@ private final class AccessibilityTarget: @unchecked Sendable {
             return .init(target: nil, reason: "cancelled_or_timeout")
         }
         return result
+    }
+
+    private static let maximumFullRangeUTF16Length = 32_768
+
+    private static func hasBlockChildElements(_ element: AXUIElement) -> Bool {
+        var rawChildren: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &rawChildren) == .success,
+              let children = rawChildren as? [AnyObject], !children.isEmpty else {
+            return false
+        }
+        for child in children.prefix(4) {
+            guard CFGetTypeID(child) == AXUIElementGetTypeID() else { continue }
+            let childElement = child as! AXUIElement
+            AXUIElementSetMessagingTimeout(childElement, 0.1)
+            if let childRole = string(childElement, kAXRoleAttribute),
+               ["AXGroup", "AXParagraph"].contains(childRole) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func supportsParameterizedAttribute(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var names: CFArray?
+        guard AXUIElementCopyParameterizedAttributeNames(element, &names) == .success,
+              let list = names as? [String] else {
+            return false
+        }
+        return list.contains(attribute)
     }
 
     private static func hasWebAreaAncestor(_ element: AXUIElement, maxDepth: Int = 8) -> Bool {
@@ -1148,10 +1190,9 @@ private final class AccessibilityTarget: @unchecked Sendable {
         let rawValue = string(element, kAXValueAttribute)
         let reportedCount = characterCount(element)
         if let rawValue {
-            if preferFullRange {
-                let expectedLength = max(rangeEnd, reportedCount ?? 0)
-                if expectedLength > rawValue.utf16.count,
-                   let fullText = stringForRange(element, location: 0, length: expectedLength),
+            if preferFullRange, let reportedCount, reportedCount > rawValue.utf16.count {
+                guard reportedCount <= maximumFullRangeUTF16Length else { return nil }
+                if let fullText = stringForRange(element, location: 0, length: reportedCount),
                    fullText.utf16.count >= rawValue.utf16.count {
                     return fullText
                 }
@@ -1162,6 +1203,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
         // exposing AXNumberOfCharacters + AXStringForRange.
         guard let reportedCount else { return nil }
         let expectedLength = max(rangeEnd, reportedCount)
+        guard expectedLength <= maximumFullRangeUTF16Length else { return nil }
         if expectedLength == 0 { return "" }
         return stringForRange(element, location: 0, length: expectedLength)
     }

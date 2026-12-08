@@ -90,15 +90,6 @@ enum CohereTranscribeUtils {
         String(token.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    private static func alignmentTokensMatch(_ dec: String, _ ctc: String) -> Bool {
-        guard !dec.isEmpty, !ctc.isEmpty else { return false }
-        if dec == ctc { return true }
-        // Match hyphenated/compound decoder tokens like "2-second" -> "2second" against CTC "second".
-        if ctc.count >= 3, dec.hasSuffix(ctc) || dec.hasPrefix(ctc) { return true }
-        if dec.count >= 3, ctc.hasSuffix(dec) || ctc.hasPrefix(dec) { return true }
-        return false
-    }
-
     /// Maps Cohere's raw CTC word timestamps onto the autoregressive decoder's
     /// punctuated text so `BufferedTranscriptionSession` can use its 15-second
     /// sliding window without losing capitalization or punctuation.
@@ -121,26 +112,56 @@ enum CohereTranscribeUtils {
         let decNorm = tokens.map(normalizedAlignmentToken)
         let ctcNorm = ctcWords.map { normalizedAlignmentToken($0.text) }
 
+        // Unspaced scripts (e.g. continuous CJK) collapse into one whitespace token
+        // while CTC emits multiple timed pieces; defer to untimed continuity mode.
+        if n == 1 && m >= 2 && !tokens[0].contains("-") && !tokens[0].contains("'") {
+            throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+        }
+
+        // Exact 1:1 and exact 1:k (k = 2..3) compound concatenation DP.
+        // Every matched compound token spans the full CTC run (first.start ... last.end).
+        let maxCompoundSpan = 3
         var dp = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        var choice = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
         for i in stride(from: n - 1, through: 0, by: -1) {
             for j in stride(from: m - 1, through: 0, by: -1) {
-                if alignmentTokensMatch(decNorm[i], ctcNorm[j]) {
-                    dp[i][j] = 1 + dp[i + 1][j + 1]
-                } else {
-                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                var best = dp[i + 1][j]
+                var bestK = 0 // 0 = skip decoder token, -1 = skip CTC token, k > 0 = match k CTC tokens
+                if dp[i][j + 1] > best {
+                    best = dp[i][j + 1]
+                    bestK = -1
                 }
+                if !decNorm[i].isEmpty {
+                    var combined = ""
+                    let limit = min(maxCompoundSpan, m - j)
+                    for k in 1...limit {
+                        combined += ctcNorm[j + k - 1]
+                        if combined == decNorm[i] {
+                            let score = k + dp[i + 1][j + k]
+                            if score > best {
+                                best = score
+                                bestK = k
+                            }
+                            break
+                        }
+                        if combined.count >= decNorm[i].count { break }
+                    }
+                }
+                dp[i][j] = best
+                choice[i][j] = bestK
             }
         }
 
-        var matched = Array<Int?>(repeating: nil, count: n)
+        var matched = Array<Range<Int>?>(repeating: nil, count: n)
         var i = 0
         var j = 0
         while i < n && j < m {
-            if alignmentTokensMatch(decNorm[i], ctcNorm[j]) && dp[i][j] == 1 + dp[i + 1][j + 1] {
-                matched[i] = j
+            let k = choice[i][j]
+            if k > 0 {
+                matched[i] = j..<(j + k)
                 i += 1
-                j += 1
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                j += k
+            } else if k == 0 {
                 i += 1
             } else {
                 j += 1
@@ -150,8 +171,8 @@ enum CohereTranscribeUtils {
         var rawSpans = Array<(Double, Double)>(repeating: (0, 0), count: n)
         var idx = 0
         while idx < n {
-            if let ctcIdx = matched[idx] {
-                rawSpans[idx] = (ctcWords[ctcIdx].start, ctcWords[ctcIdx].end)
+            if let range = matched[idx] {
+                rawSpans[idx] = (ctcWords[range.lowerBound].start, ctcWords[range.upperBound - 1].end)
                 idx += 1
             } else {
                 let runStart = idx
@@ -161,7 +182,7 @@ enum CohereTranscribeUtils {
                     ? rawSpans[runStart - 1].1
                     : (ctcWords.first?.start ?? 0)
                 let nextAnchor: Double = (runEnd < n ? matched[runEnd] : nil)
-                    .map { ctcWords[$0].start }
+                    .map { ctcWords[$0.lowerBound].start }
                     ?? (ctcWords.last?.end ?? duration)
                 let lo = min(prevAnchor, nextAnchor)
                 let hi = max(prevAnchor, nextAnchor)
