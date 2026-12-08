@@ -1957,6 +1957,10 @@ struct LiveDictationTextTargetTests {
         }
         #expect(LiveDictationTextTarget.transport(for: "com.google.antigravity", role: "AXTextArea", isWebContent: true) == .targetedPaste)
         #expect(LiveDictationTextTarget.transport(for: "com.google.antigravity", role: "AXTextField", isWebContent: true) == .axSelectedText)
+        // Mac Catalyst / custom editors without settable AXSelectedText route to targetedPaste.
+        #expect(LiveDictationTextTarget.transport(for: "net.whatsapp.WhatsApp", role: "AXTextArea", selectedTextSettable: false) == .targetedPaste)
+        #expect(LiveDictationTextTarget.transport(for: "net.whatsapp.WhatsApp", role: "AXTextField", selectedTextSettable: false) == .targetedPaste)
+        #expect(LiveDictationTextTarget.transport(for: "net.whatsapp.WhatsApp", role: "AXGroup", selectedTextSettable: false) == .axSelectedText)
         // Native AppKit editors stay on silent AXSelectedText.
         for id in [nil, "com.openai.codex.beta", "com.openai.chat", "com.apple.TextEdit", "com.apple.Notes"] as [String?] {
             #expect(LiveDictationTextTarget.transport(for: id, role: "AXTextArea") == .axSelectedText)
