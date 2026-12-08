@@ -6,6 +6,27 @@
         <language>en</language>
         <!-- Items are added by scripts/release-preprod.sh -->
         <item>
+            <title>0.8.7-preprod.1</title>
+            <pubDate>Tue, 08 Dec 2026 22:15:07 +0530</pubDate>
+            <description><![CDATA[
+<h2>muesli 0.8.7 preproduction 1</h2>
+<ul>
+<li>Paste screenshots and diagrams into meeting notes and resize them in place.</li>
+<li>Keep long dictation recordings to play them back or retranscribe them with a downloaded model.</li>
+<li>Create spoken shortcuts, browse new speech models, and find models by language or dialect. MedGemma 2 E4B is also available for local cleanup.</li>
+<li>Change supported settings from Chat or the bundled muesli-cli. Import MCP connections from Codex or Claude Code and choose which tools to use in a chat.</li>
+<li>Join calendar meetings from the menu bar, complete recap to-dos in Timeline, and exclude websites from Time Turner screen history.</li>
+<li>Explore these changes in the animated What’s New tour. With Reduce Motion enabled, the tour displays still images.</li>
+</ul>
+<p>To try the update, open your existing MuesliPreprod app and choose Check for Updates. This build uses the preproduction channel.</p>
+]]></description>
+            <sparkle:version>8007001</sparkle:version>
+            <sparkle:shortVersionString>0.8.7-preprod.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/v0.8.7-preprod.1/MuesliPreprod-0.8.7-preprod.1.dmg" length="162757403" type="application/octet-stream" sparkle:edSignature="QX1YheNIcl6FRgm1qO70ZuKgoMN8DD1PUu2daK1wvp+xYIjmYWGRSCwrLTbebq6cUNixXxuuQzypDKVv/UHVBA=="/>
+        </item>
+        <item>
             <title>0.8.6-preprod.3</title>
             <pubDate>Sun, 08 Nov 2026 18:03:58 +0530</pubDate>
             <description><![CDATA[
