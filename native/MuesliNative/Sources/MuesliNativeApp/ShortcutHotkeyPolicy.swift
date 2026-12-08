@@ -119,6 +119,7 @@ struct ShortcutHotkeyPolicy {
     }
 
     static func hotkeysConflict(_ a: HotkeyConfig, _ b: HotkeyConfig) -> Bool {
+        guard a != .unassigned, b != .unassigned else { return false }
         if a.isCombination != b.isCombination {
             let bare = a.isCombination ? b : a
             let chord = a.isCombination ? a : b
@@ -168,6 +169,8 @@ struct ShortcutHotkeyPolicy {
         return .updated(notice: commonGlobalShortcutWarning(for: hotkey))
     }
 
+    static let computerUseAssignmentPrompt = "Assign a shortcut to enable Computer Use."
+
     static func validateComputerUseHotkey(
         _ hotkey: HotkeyConfig,
         dictationHotkey: HotkeyConfig,
@@ -175,6 +178,7 @@ struct ShortcutHotkeyPolicy {
         meetingRecordingHotkey: HotkeyConfig = .meetingRecordingDefault,
         isMeetingRecordingEnabled: Bool = false
     ) -> ShortcutHotkeyUpdateResult {
+        guard hotkey != .unassigned else { return .unavailable(message: computerUseAssignmentPrompt) }
         guard hotkey.isValidVoiceShortcut else { return .conflict(message: voiceShortcutMessage) }
         if hotkeysConflict(hotkey, dictationHotkey) {
             return conflict(with: "Dictation", hotkey: dictationHotkey)

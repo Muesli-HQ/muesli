@@ -2540,7 +2540,7 @@ struct AppConfigTests {
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
 
         #expect(config.dictationHotkey == HotkeyConfig(keyCode: 54, label: "Right Cmd"))
-        #expect(config.computerUseHotkey == .default)
+        #expect(config.computerUseHotkey == .unassigned)
         #expect(config.enableComputerUseHotkey == false)
     }
 
@@ -4380,10 +4380,29 @@ struct HotkeyConfigTests {
         #expect(config.label == "Right Cmd")
     }
 
-    @Test("computer use fallback avoids dictation hotkey")
-    func computerUseFallbackAvoidsDictationHotkey() {
-        #expect(HotkeyConfig.computerUseDefault(avoiding: .default) == .computerUseDefault)
-        #expect(HotkeyConfig.computerUseDefault(avoiding: .computerUseDefault) == .default)
+    @Test("Conflicting Computer Use defaults stay unassigned across restarts")
+    func unassignedComputerUseShortcut() throws {
+        let commandChord = HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 111)
+        for dictation in [HotkeyConfig.computerUseDefault, commandChord] {
+            var config = AppConfig()
+            config.dictationHotkey = dictation
+            // Older builds could persist Right Command next to a conflicting dictation shortcut.
+            let migrated = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(migrated.computerUseHotkey == .unassigned)
+            config = migrated
+            config.dictationHotkey = .default
+            config.enableComputerUseHotkey = true
+            let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored.computerUseHotkey == .unassigned)
+            #expect(!restored.enableComputerUseHotkey)
+            #expect(ShortcutAssignment.value(for: restored.computerUseHotkey) == "none")
+        }
+        var config = AppConfig()
+        config.reconcileComputerUseShortcut()
+        #expect(config.computerUseHotkey == .computerUseDefault)
+        config.enableMeetingRecordingHotkey = true
+        config.reconcileComputerUseShortcut()
+        #expect(config.computerUseHotkey == .unassigned)
     }
 
     @Test("hotkey policy blocks active duplicate shortcuts")

@@ -1603,8 +1603,12 @@ struct ComputerUseSettingsTests {
             runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: store, configStore: configStore)
 
-        #expect(!controller.updateComputerUseHotkeyEnabled(true).didUpdate)
-        // The Change button uses the shared settings path even with the toggle off.
+        let prompt = ShortcutHotkeyPolicy.computerUseAssignmentPrompt
+        #expect(controller.updateComputerUseHotkeyEnabled(true) == .unavailable(message: prompt))
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "cua_shortcut" })
+        #expect(setting.shortcutCapturePreparation("on") == .computerUse)
+        #expect(setting.snapshot(config: controller.config).unavailable["on"] == prompt)
+        // The Assign button uses the shared settings path even with the toggle off.
         let replacement = HotkeyConfig(keyCode: 61, label: "Right Option")
         try await controller.applySetting("cua_hotkey", value: ShortcutAssignment.value(for: replacement))
         let saved = configStore.load()
@@ -1674,6 +1678,40 @@ struct ComputerUseSettingsTests {
                 #expect(recorder.target == target)
                 recorder.cancel()
             }
+
+            // The switch can prepare a missing assignment even before permission setup.
+            let dictation = HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 111)
+            #expect(controller.updateDictationHotkey(dictation).didUpdate)
+            #expect(shows("None"))
+            #expect(shows("Assign Computer use shortcut key"))
+            #expect(shows(ShortcutHotkeyPolicy.computerUseAssignmentPrompt))
+            let toggleLabel = "Computer use shortcut enabled"
+            @MainActor func pressToggle() throws {
+                let toggle = try #require(inspector.accessibilityElements(host).first { $0.accessibilityLabel() == toggleLabel })
+                #expect(toggle.isAccessibilityEnabled())
+                #expect(toggle.accessibilityPerformPress())
+                #expect(recorder.target == .computerUse)
+            }
+            try pressToggle()
+            recorder.cancel()
+            #expect(controller.config.computerUseHotkey == .unassigned)
+            #expect(!controller.config.enableComputerUseHotkey)
+            controller.testingPermissionSnapshot = .init(microphone: true, accessibility: true, inputMonitoring: true,
+                                                          systemAudio: false, screenRecording: false)
+            try pressToggle()
+            for flags: NSEvent.ModifierFlags in [.control, []] {
+                let event = try #require(NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+                    modifierFlags: flags, timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                    characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 62))
+                _ = send?(event)
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !controller.config.enableComputerUseHotkey, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(controller.config.computerUseHotkey.keyCode == 62)
+            #expect(controller.config.enableComputerUseHotkey)
+            #expect(controller.config.dictationHotkey == dictation)
         }
     }
 

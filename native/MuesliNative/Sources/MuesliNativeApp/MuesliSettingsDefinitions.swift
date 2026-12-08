@@ -482,7 +482,13 @@ extension MuesliController {
                 }, shortcutAssignment: target))
         }
         settings.append(recordingModeDefinition(capturedShortcut: dictationToggleShortcut))
-        toggle("cua_shortcut", "Computer use shortcut enabled", \.enableComputerUseHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateComputerUseHotkeyEnabled($0)) }
+        toggle("cua_shortcut", "Computer use shortcut enabled", \.enableComputerUseHotkey, requestPermission: self.requestSettingsPermissions, unavailable: { enabled in
+            if enabled && self.config.computerUseHotkey == .unassigned { return ShortcutHotkeyPolicy.computerUseAssignmentPrompt }
+            return shortcutPermission(enabled)
+        }) { try checkShortcut(self.updateComputerUseHotkeyEnabled($0)) }
+        settings[settings.count - 1].shortcutCapturePreparation = { value in
+            value == "on" && self.config.computerUseHotkey == .unassigned ? .computerUse : nil
+        }
         toggle("meeting_shortcut", "Meeting recording shortcut enabled", \.enableMeetingRecordingHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateMeetingRecordingHotkeyEnabled($0)) }
         toggle("push_to_talk", "Push to talk dictation", \.enablePushToTalk, requestPermission: self.requestPushToTalkSettingsPermissions, unavailable: { self.settingsShortcutPermission(enabled: $0, pushToTalk: true) }) { enabled in
             switch self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) {

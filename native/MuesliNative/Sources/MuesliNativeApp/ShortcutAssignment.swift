@@ -115,6 +115,7 @@ enum ShortcutAssignment: String, CaseIterable {
     }
 
     static func value(for hotkey: HotkeyConfig) -> String {
+        if hotkey == .unassigned { return "none" }
         guard hotkey.isCombination, let flags = hotkey.resolvedCombinationModifiers,
               let code = hotkey.combinationKeyCode, let name = token(for: code) else {
             return "key:\(hotkey.keyCode)"

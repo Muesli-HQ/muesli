@@ -2175,6 +2175,8 @@ struct HotkeyConfig: Codable, Equatable {
 
     static let `default` = HotkeyConfig()
     static let quilDefault = HotkeyConfig(keyCode: 63, label: "Fn")
+    /// The reserved nonphysical key code with no combination represents an unassigned shortcut.
+    static let unassigned = HotkeyConfig(keyCode: .max, label: "None")
     static let computerUseDefault = HotkeyConfig(keyCode: 54, label: "Right Cmd")
     static let feedbackCaptureDefault = HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 1)
     static let meetingRecordingDefault = HotkeyConfig(
@@ -2184,9 +2186,6 @@ struct HotkeyConfig: Codable, Equatable {
         combinationKeyCode: 15
     )
 
-    static func computerUseDefault(avoiding dictationHotkey: HotkeyConfig) -> HotkeyConfig {
-        dictationHotkey.keyCode == computerUseDefault.keyCode ? .default : .computerUseDefault
-    }
 }
 
 enum OnboardingCapability: String, Codable, CaseIterable, Hashable {
@@ -2862,7 +2861,7 @@ struct AppConfig: Codable, Equatable {
         quilHotkey = (try? c.decode(HotkeyConfig.self, forKey: .quilHotkey)) ?? defaults.quilHotkey
         enableQuilMode = (try? c.decode(Bool.self, forKey: .enableQuilMode)) ?? defaults.enableQuilMode
         computerUseHotkey = (try? c.decode(HotkeyConfig.self, forKey: .computerUseHotkey))
-            ?? HotkeyConfig.computerUseDefault(avoiding: dictationHotkey)
+            ?? .computerUseDefault
         let hasAppliedComputerUseHotkeyDefaultMigration = c.contains(.computerUseHotkeyDefaultDisabledMigrationApplied)
         enableComputerUseHotkey = hasAppliedComputerUseHotkeyDefaultMigration
             ? ((try? c.decode(Bool.self, forKey: .enableComputerUseHotkey)) ?? defaults.enableComputerUseHotkey)
@@ -3190,6 +3189,20 @@ struct AppConfig: Codable, Equatable {
         contributionBuyMeCoffeeClicked = (try? c.decode(Bool.self, forKey: .contributionBuyMeCoffeeClicked)) ?? defaults.contributionBuyMeCoffeeClicked
         contributionTweetClicked = (try? c.decode(Bool.self, forKey: .contributionTweetClicked)) ?? defaults.contributionTweetClicked
         contributionLinkedInClicked = (try? c.decode(Bool.self, forKey: .contributionLinkedInClicked)) ?? defaults.contributionLinkedInClicked
+        reconcileComputerUseShortcut()
+    }
+
+    /// A disabled default yields to a user-selected shortcut. Keep explicit alternatives for repair.
+    mutating func reconcileComputerUseShortcut() {
+        if !enableComputerUseHotkey, computerUseHotkey == .computerUseDefault {
+            let overlaps = ShortcutHotkeyPolicy.hotkeysConflict
+            if overlaps(computerUseHotkey, dictationHotkey)
+                || (enableMeetingRecordingHotkey && overlaps(computerUseHotkey, meetingRecordingHotkey))
+                || (enableQuilMode && overlaps(computerUseHotkey, quilHotkey)) {
+                computerUseHotkey = .unassigned
+            }
+        }
+        if computerUseHotkey == .unassigned { enableComputerUseHotkey = false }
     }
 
     var resolvedCohereLanguage: CohereTranscribeLanguage {

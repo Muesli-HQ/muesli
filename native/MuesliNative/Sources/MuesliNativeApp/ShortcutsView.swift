@@ -143,7 +143,7 @@ struct ShortcutsView: View {
 
     private func prepareRecordingModeShortcut(_ target: ShortcutAssignment, _ value: String) {
         guard target == .dictation, value == HotkeyMonitor.CombinationActivation.toggle.rawValue else { return }
-        startRecording(.dictation, activateToggle: true)
+        startRecording(.dictation, enableAfterCapture: true)
     }
 
     private var pushToTalkPermissionMessage: String {
@@ -211,7 +211,9 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "cua_shortcut")
+                MuesliSettingControl(controller: controller, id: "cua_shortcut", onShortcutCapture: { target, _ in
+                    startRecording(target, enableAfterCapture: true)
+                })
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -492,7 +494,8 @@ struct ShortcutsView: View {
     }
 
     private func compactChangeButton(for target: ShortcutTarget) -> some View {
-        Button {
+        let verb = hotkey(for: target) == .unassigned ? "Assign" : "Change"
+        return Button {
             if recordingTarget == target {
                 stopRecording()
             } else {
@@ -504,7 +507,7 @@ struct ShortcutsView: View {
                     ProgressView().controlSize(.small)
                 }
                 Text(pendingShortcut?.target == target ? "Saving…"
-                     : recordingTarget == target ? "Cancel" : "Change…")
+                     : recordingTarget == target ? "Cancel" : "\(verb)…")
                     .font(MuesliTheme.body())
                     .foregroundStyle(MuesliTheme.accentText)
             }
@@ -512,7 +515,7 @@ struct ShortcutsView: View {
             .frame(minHeight: 30)
         }
         .buttonStyle(.muesli(.quiet))
-        .accessibilityLabel(recordingTarget == target ? "Cancel recording" : "Change \(target.label)")
+        .accessibilityLabel(recordingTarget == target ? "Cancel recording" : "\(verb) \(target.label)")
         // The text keeps its column; the invisible padding extends the target into the gap.
         .padding(.leading, -MuesliTheme.spacing8)
         // A new capture cannot start until the previous assignment is saved, so commits
@@ -625,17 +628,17 @@ struct ShortcutsView: View {
         .disabled(pendingShortcut != nil || appState.config.hasDefaultShortcuts)
     }
 
-    private func startRecording(_ target: ShortcutTarget, activateToggle: Bool = false) {
+    private func startRecording(_ target: ShortcutTarget, enableAfterCapture: Bool = false) {
         guard pendingShortcut == nil else { return }
         stopRecording()
         clearShortcutMessage(for: target)
         let failure = recorder.start(
             target,
-            requiresCombination: activateToggle,
+            requiresCombination: enableAfterCapture && target == .dictation,
             dictationIsToggle: isDictationCombinationToggle,
             acquire: { controller.beginShortcutCapture() },
             release: { controller.endShortcutCapture() },
-            commit: { commitShortcut($0, for: target, activateToggle: activateToggle) }
+            commit: { commitShortcut($0, for: target, enableAfterCapture: enableAfterCapture) }
         )
         if let failure {
             setShortcutMessage(failure, for: target)
@@ -644,16 +647,19 @@ struct ShortcutsView: View {
 
     /// The captured shortcut shows immediately as "Saving…" and blocks further captures and
     /// Reset until the verified setter finishes; errors stay beside the shortcut.
-    private func commitShortcut(_ config: HotkeyConfig, for target: ShortcutTarget, activateToggle: Bool = false) {
+    private func commitShortcut(_ config: HotkeyConfig, for target: ShortcutTarget, enableAfterCapture: Bool = false) {
         let commit = PendingShortcut(target: target, config: config)
         pendingShortcut = commit
         Task { @MainActor in
             defer { if pendingShortcut == commit { pendingShortcut = nil } }
             do {
-                if activateToggle {
+                if enableAfterCapture && target == .dictation {
                     try await controller.applySetting("dictation_activation", value: "toggle", dictationToggleShortcut: config)
                 } else {
                     try await controller.applySetting(target.settingID, value: ShortcutAssignment.value(for: config))
+                    if enableAfterCapture && target == .computerUse {
+                        try await controller.applySetting("cua_shortcut", value: "on")
+                    }
                 }
                 setShortcutMessage(ShortcutHotkeyPolicy.commonGlobalShortcutWarning(for: config), for: target)
             } catch {

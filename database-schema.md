@@ -18,6 +18,11 @@ Time Turner capture switch is a separate preference. Onboarding progress also sa
 selected dictation shortcut and optional `dictationActivation` mode for the practice step.
 Older drafts use the configured mode for a combination and hold-to-talk for a single modifier.
 
+The app config stores an unassigned `computer_use_hotkey` as a hotkey with the reserved
+`keyCode` 65535, label `None`, and no combination fields. A missing legacy field starts
+with Right Command. If that disabled default overlaps dictation, enabled Quill, or enabled
+Meeting Recording, it becomes unassigned. An unassigned shortcut stays off until assigned.
+
 Personal dictionary entries live in the app configuration under `custom_words`. The boolean `use_vocabulary_in_meeting_notes` defaults to false, including for older configurations. The existing key also controls vocabulary in finalized meeting transcripts. When enabled, recording finalization, audio import, and explicit re-transcription apply exact vocabulary spellings and aliases to the speech saved in `meetings.raw_transcript`. Notes are generated from that saved text. Re-generating notes uses the existing transcript as stored. Upgrading does not rewrite historical meetings.
 The optional `aliases` string array lists additional spoken forms for an entry.
 Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred

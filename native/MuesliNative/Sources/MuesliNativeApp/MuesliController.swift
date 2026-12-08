@@ -2312,6 +2312,7 @@ public final class MuesliController: NSObject {
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
         let previousConfig = config
         mutate(&config)
+        config.reconcileComputerUseShortcut()
         if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
             && previousConfig.customWords != config.customWords {
             config.pruneShortcutUpgradeSuggestions()
@@ -6429,7 +6430,6 @@ public final class MuesliController: NSObject {
             if onboardingUseCase.includesPushToTalk {
                 config.dictationHotkey = hotkey
                 config.dictationCombinationActivation = hotkey.isCombination ? dictationActivation : .pushToTalk
-                config.computerUseHotkey = HotkeyConfig.computerUseDefault(avoiding: hotkey)
             }
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
@@ -10947,7 +10947,7 @@ public final class MuesliController: NSObject {
     private func configureComputerUseHotkeyMonitor(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        guard config.enableComputerUseHotkey else {
+        guard config.enableComputerUseHotkey, config.computerUseHotkey != .unassigned else {
             computerUseHotkeyMonitor.stop()
             return
         }
@@ -11003,7 +11003,7 @@ public final class MuesliController: NSObject {
     private func startComputerUseHotkeyMonitorIfNeeded(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        guard config.enableComputerUseHotkey else {
+        guard config.enableComputerUseHotkey, config.computerUseHotkey != .unassigned else {
             computerUseHotkeyMonitor.stop()
             return
         }
