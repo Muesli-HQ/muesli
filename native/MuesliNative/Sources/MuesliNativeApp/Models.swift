@@ -377,6 +377,20 @@ struct BackendOption: Equatable {
         return compatible.contains(selected) ? selected : compatible.first
     }
 
+    var managedDownloadIDs: [String] {
+        if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
+        if backend == CohereTranscribeModel.backendID {
+            return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
+        }
+        return FluidCatalogModel.downloadIDs(for: self)
+    }
+
+    func cancelManagedDownloads(coordinator: ModelDownloadCoordinator = .shared) async {
+        for id in managedDownloadIDs {
+            await ManagedASRModelDownloader.cancelAndWait(modelID: id, coordinator: coordinator)
+        }
+    }
+
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)

@@ -60,6 +60,7 @@ struct OnboardingView: View {
     @State private var isModelStillDownloading = false
     @State private var modelReadyBackend: BackendOption?
     @State private var modelDownloadBackend: BackendOption?
+    @State private var pendingDownloadCancellation: Task<Void, Never>?
     @State private var modelDownloadTask: Task<Void, Never>?
     @State private var modelDownloadGeneration = UUID()
     @State private var modelDownloadProgress: Double?
@@ -2082,6 +2083,7 @@ struct OnboardingView: View {
             isComplete: false
         )
 
+        let pendingCancellation = pendingDownloadCancellation
         modelDownloadTask = Task {
             defer {
                 Task { @MainActor in
@@ -2092,6 +2094,8 @@ struct OnboardingView: View {
                 }
             }
             do {
+                await pendingCancellation?.value
+                try Task.checkCancellation()
                 try await controller.downloadModelForOnboarding(backend, onboardingUseCase: useCase) { progress, status in
                     Task { @MainActor in
                         guard modelDownloadGeneration == generation,
@@ -2276,8 +2280,12 @@ struct OnboardingView: View {
 
     private func cancelModelDownload(for backend: BackendOption?) {
         guard let backend else { return }
-        Task {
-            await ManagedASRModelDownloader.cancel(modelID: backend.model)
+        // Pro and Lite share an encoder. Finish cancelling the previous transfer
+        // before a replacement can start or rejoin a transfer with the same ID.
+        let previous = pendingDownloadCancellation
+        pendingDownloadCancellation = Task {
+            await previous?.value
+            await backend.cancelManagedDownloads()
         }
     }
 

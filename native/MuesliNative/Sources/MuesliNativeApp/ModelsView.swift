@@ -2446,17 +2446,7 @@ struct ModelsView: View {
 
     private func cancelDownload(_ option: BackendOption) {
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            let ids: [String]
-            if option.isMuesliProASR {
-                ids = MuesliProASRModel.downloadIDs(for: option)
-            } else if option.backend == CohereTranscribeModel.backendID {
-                ids = [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(option.model)).modelID]
-            } else {
-                ids = FluidCatalogModel.downloadIDs(for: option)
-            }
-            for id in ids {
-                await ManagedASRModelDownloader.cancelAndWait(modelID: id)
-            }
+            await option.cancelManagedDownloads()
         } completion: {
             controller.refreshSettingsModelAvailability(force: true)
         }
@@ -2516,15 +2506,7 @@ struct ModelsView: View {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
             var tokens: [ManagedASRModelDeletionToken] = []
-            let deletionIDs: [String]
-            if option.isMuesliProASR {
-                deletionIDs = MuesliProASRModel.downloadIDs(for: option)
-            } else if option.backend == CohereTranscribeModel.backendID {
-                deletionIDs = [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(option.model)).modelID]
-            } else {
-                deletionIDs = FluidCatalogModel.downloadIDs(for: option)
-            }
-            for id in deletionIDs {
+            for id in option.managedDownloadIDs {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
             do {
