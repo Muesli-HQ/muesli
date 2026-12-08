@@ -240,7 +240,7 @@ struct OnboardingKeyPicker: View {
                 }
                 Text(name).font(MuesliTheme.caption())
             }
-            .frame(width: 84, height: 50)
+            .frame(width: code == 63 ? 58 : 98, height: 50)
             .background(selected ? MuesliTheme.surfaceSelected : MuesliTheme.backgroundRaised,
                         in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? MuesliTheme.accent : MuesliTheme.surfaceBorder, lineWidth: selected ? 2 : 1).allowsHitTesting(false) }
