@@ -11,10 +11,8 @@ final class SettingsMutationContext {
         return current
     }
 
-    let downloadedBackends: [BackendOption]
+    var modelAvailability: SettingsModelAvailability?
     var isActive = true
-
-    init(downloadedBackends: [BackendOption]) { self.downloadedBackends = downloadedBackends }
 }
 
 @MainActor
@@ -222,6 +220,7 @@ extension MuesliController {
         let snapshot = setting.snapshot(config: config, source: .cli)
         if request.action == .set {
             guard let value = request.value else { throw MuesliSettings.Failure.rejected("Supply an option ID.") }
+            SettingsMutationContext.active?.modelAvailability = availability
             do {
                 _ = try await MuesliSettings.apply(.init(setting: id, value: value), settings: [setting],
                     snapshots: [snapshot], source: .cli, config: { self.config }, persistedConfig: { try await self.savedCLIConfig() },

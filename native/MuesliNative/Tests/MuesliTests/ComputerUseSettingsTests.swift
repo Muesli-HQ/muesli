@@ -1887,6 +1887,35 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test("An appearance write preserves a meeting model selected during discovery")
+    func appearancePreservesConcurrentMeetingModel() async throws {
+        let installed = OSAllocatedUnfairLock(initialState: [BackendOption.parakeetUnified])
+        try await withShortcutSettings(downloadedBackendOptions: { installed.withLock { $0 } }) { controller, store in
+            let release = DispatchSemaphore(value: 0)
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            controller.settingsAvailabilityScan = { _ in
+                signal.yield(())
+                signal.finish()
+                _ = release.wait(timeout: .now() + 10)
+                return SettingsModelAvailability()
+            }
+            let appearance = Task {
+                defer { signal.finish() }
+                return try await controller.handleSettingsRequest(.init(.set, id: "appearance", value: "dark"), fromMeetingChat: true)
+            }
+            for await _ in started { break }
+            installed.withLock { $0.append(.whisperSmall) }
+            controller.selectMeetingTranscriptionBackend(.whisperSmall, requireDownloaded: false)
+            release.signal()
+            _ = try await appearance.value
+            #expect(controller.appState.selectedMeetingTranscriptionBackend == .whisperSmall)
+            #expect(controller.config.meetingTranscriptionModel == BackendOption.whisperSmall.model)
+            let saved = try store.readSavedSettings()
+            #expect(saved.appearanceMode == .dark)
+            #expect(saved.meetingTranscriptionModel == BackendOption.whisperSmall.model)
+        }
+    }
+
     @Test("Meeting chat discovers settings without exposing credentials or granting native-only actions")
     func meetingChatSettingsBoundary() async throws {
         try await withShortcutSettings { controller, store in
@@ -2042,7 +2071,35 @@ struct ComputerUseSettingsTests {
         }
     }
 
-    private func withShortcutSettings(_ exercise: @MainActor (MuesliController, ConfigStore) async throws -> Void) async throws {
+    @Test("A failed template write restores the source rule and permits the same name on retry")
+    func failedFormattingTemplateCanBeRetried() async throws {
+        try await withShortcutSettings { controller, store in
+            let source = DictationAppFormattingRule(bundleID: "test.editor", appName: "Editor",
+                                                    formatting: .lowercaseChat, templateID: "lowercase_chat")
+            controller.updateConfig { $0.dictationAppFormattingRules = [source] }
+            let request = SettingsServiceRequest(.add, id: "formatting_templates", value: "My style", sourceApp: source.bundleID)
+            let path = store.configPath()
+            let backup = path.appendingPathExtension("backup")
+            try FileManager.default.moveItem(at: path, to: backup)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+            await #expect(throws: (any Error).self) { try await controller.handleSettingsRequest(request) }
+            #expect(controller.config.dictationFormattingTemplates.isEmpty)
+            #expect(controller.appState.config.dictationAppFormattingRules == [source])
+
+            #expect(throws: (any Error).self) { try store.readSavedSettings() }
+            try FileManager.default.removeItem(at: path)
+            try FileManager.default.moveItem(at: backup, to: path)
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_activation_delay_ms", value: "375"))
+            #expect(try store.readSavedSettings().dictationFormattingTemplates.isEmpty)
+            _ = try await controller.handleSettingsRequest(request)
+            let saved = try store.readSavedSettings()
+            #expect(saved.dictationFormattingTemplates.map(\.name) == ["My style"])
+            #expect(saved.dictationAppFormattingRules.first?.templateID == saved.dictationFormattingTemplates.first?.id)
+        }
+    }
+
+    private func withShortcutSettings(downloadedBackendOptions: @escaping @Sendable () -> [BackendOption] = { BackendOption.downloaded },
+                                      _ exercise: @MainActor (MuesliController, ConfigStore) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("shortcut-settings-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2051,7 +2108,8 @@ struct ComputerUseSettingsTests {
         let config = makeTestConfigStore(supportDirectory: root)
         config.save(AppConfig())
         let runtime = RuntimePaths(repoRoot: root, menuIcon: nil, appIcon: nil, bundlePath: nil)
-        let subject = MuesliController(runtime: runtime, dictationStore: database, configStore: config)
+        let subject = MuesliController(runtime: runtime, dictationStore: database, configStore: config,
+                                       downloadedBackendOptions: downloadedBackendOptions)
         try await exercise(subject, config)
     }
 

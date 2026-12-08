@@ -2331,13 +2331,7 @@ public final class MuesliController: NSObject {
         if previousFeedbackCaptureEnabled != config.enableFeedbackCapture || previousFeedbackCaptureHotkey != config.feedbackCaptureHotkey {
             configureFeedbackCaptureHotkeyMonitor()
         }
-        let mutation = SettingsMutationContext.active
-        let downloaded = mutation?.downloadedBackends ?? downloadedBackendOptions()
-        BackendOption.normalizeRestoredSelections(
-            in: &config,
-            downloadedOptions: downloaded,
-            currentOSVersion: modelOSVersion
-        )
+        reconcileChangedTranscriptionModels(previous: previousConfig)
         if previousEnableLiveStreamingPartials, !config.enableLiveStreamingPartials {
             activeMeetingSession?.stopStreamingPartials()
             clearLiveMeetingPartialTails()
@@ -2359,9 +2353,6 @@ public final class MuesliController: NSObject {
             || config.computerUseHotkeyTriggerThresholdMS != previousComputerUseHotkeyTriggerThresholdMS
             || config.meetingRecordingHotkeyTriggerThresholdMS != previousMeetingRecordingHotkeyTriggerThresholdMS
         MuesliTheme.accentOverrideHex = config.recordingColorHex == "1e1e2e" ? nil : config.recordingColorHex
-        selectedBackend = BackendOption.all.first(where: {
-            $0.backend == config.sttBackend && $0.model == config.sttModel
-        }) ?? .whisper
         selectedDictationProvider = config.resolvedDictationProvider
         let configuredPostProcessorBackend = TranscriptCleanupBackendOption.resolved(config.postProcessorBackend)
         let activePostProcessor = PostProcessorOption.resolve(id: config.activePostProcessorId)
@@ -2374,24 +2365,6 @@ public final class MuesliController: NSObject {
         if !configuredPostProcessorBackend.isCompatible(with: selectedBackend) {
             config.postProcessorBackend = TranscriptCleanupBackendOption.local.backend
             config.enablePostProcessor = false
-        }
-        let configuredMeetingTranscriptionBackend = BackendOption.all.first(where: {
-            $0.backend == config.meetingTranscriptionBackend && $0.model == config.meetingTranscriptionModel
-        })
-        selectedMeetingTranscriptionBackend = Self.availableMeetingTranscriptionBackend(
-            config: config,
-            dictationBackend: selectedBackend,
-            downloadedOptions: downloaded,
-            currentOSVersion: modelOSVersion
-        ) ?? Self.fallbackMeetingTranscriptionBackend(
-            configured: configuredMeetingTranscriptionBackend,
-            dictationBackend: selectedBackend,
-            currentOSVersion: modelOSVersion
-        )
-        if config.meetingTranscriptionBackend != selectedMeetingTranscriptionBackend.backend ||
-            config.meetingTranscriptionModel != selectedMeetingTranscriptionBackend.model {
-            config.meetingTranscriptionBackend = selectedMeetingTranscriptionBackend.backend
-            config.meetingTranscriptionModel = selectedMeetingTranscriptionBackend.model
         }
         let isUsingAppleSpeech = selectedBackend.backend == "apple-speech"
             || selectedMeetingTranscriptionBackend.backend == "apple-speech"
@@ -2417,7 +2390,7 @@ public final class MuesliController: NSObject {
                 }
             }
         }
-        if mutation != nil {
+        if SettingsMutationContext.active != nil {
             configStore.enqueueSettingsSave(config)
         } else {
             configStore.save(config)
@@ -2434,6 +2407,38 @@ public final class MuesliController: NSObject {
         if previousMeetingInputDeviceUID != config.meetingInputDeviceUID {
             dictationAudioRoutingController.selectedMeetingInputDeviceUID = config.meetingInputDeviceUID
             applyMeetingInputDevice(dictationAudioRoutingController.preferredInputDeviceIDForMeeting())
+        }
+    }
+
+    private func reconcileChangedTranscriptionModels(previous: AppConfig) {
+        let dictationChanged = config.sttBackend != previous.sttBackend || config.sttModel != previous.sttModel
+        let meetingChanged = config.meetingTranscriptionBackend != previous.meetingTranscriptionBackend
+            || config.meetingTranscriptionModel != previous.meetingTranscriptionModel
+        guard dictationChanged || meetingChanged else { return }
+
+        let downloaded = SettingsMutationContext.active?.modelAvailability.map { availability in
+            BackendOption.all.filter { availability.contains($0) }
+        } ?? downloadedBackendOptions()
+        BackendOption.normalizeRestoredSelections(in: &config, downloadedOptions: downloaded, currentOSVersion: modelOSVersion)
+        selectedBackend = BackendOption.resolve(backend: config.sttBackend, model: config.sttModel) ?? .whisper
+        guard config.meetingTranscriptionBackend != previous.meetingTranscriptionBackend
+                || config.meetingTranscriptionModel != previous.meetingTranscriptionModel else { return }
+        let configuredMeetingTranscriptionBackend = BackendOption.resolve(backend: config.meetingTranscriptionBackend,
+                                                                         model: config.meetingTranscriptionModel)
+        selectedMeetingTranscriptionBackend = Self.availableMeetingTranscriptionBackend(
+            config: config,
+            dictationBackend: selectedBackend,
+            downloadedOptions: downloaded,
+            currentOSVersion: modelOSVersion
+        ) ?? Self.fallbackMeetingTranscriptionBackend(
+            configured: configuredMeetingTranscriptionBackend,
+            dictationBackend: selectedBackend,
+            currentOSVersion: modelOSVersion
+        )
+        if config.meetingTranscriptionBackend != selectedMeetingTranscriptionBackend.backend ||
+            config.meetingTranscriptionModel != selectedMeetingTranscriptionBackend.model {
+            config.meetingTranscriptionBackend = selectedMeetingTranscriptionBackend.backend
+            config.meetingTranscriptionModel = selectedMeetingTranscriptionBackend.model
         }
     }
 
@@ -3781,11 +3786,9 @@ public final class MuesliController: NSObject {
 
     func withSettingsMutation<T>(_ operation: () async throws -> T) async throws -> T {
         if SettingsMutationContext.active != nil { return try await operation() }
-        let discover = downloadedBackendOptions
-        let backends = await Task.detached(priority: .userInitiated) { discover() }.value
         try Task.checkCancellation()
         guard !isShuttingDown else { throw CancellationError() }
-        let mutation = SettingsMutationContext(downloadedBackends: backends)
+        let mutation = SettingsMutationContext()
         defer { mutation.isActive = false }
         return try await SettingsMutationContext.$current.withValue(mutation) {
             try await operation()
