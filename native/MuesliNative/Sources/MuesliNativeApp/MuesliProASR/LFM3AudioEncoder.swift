@@ -1,5 +1,6 @@
 // Adapted from FluidInference/FluidAudio v0.18.4 for the Muesli Dev C offline experiment. Apache-2.0.
 #if arch(arm64)
+import Accelerate
 @preconcurrency import CoreML
 import Foundation
 
@@ -58,9 +59,26 @@ struct LFM3AudioEncoderPlanner {
         let first = context == nil
         let width = 8 * tokensPerCall + 8
         var mel = [Float](repeating: 0, count: 128 * width)
-        for m in 0..<128 {
-            if let c = context { for t in 0..<8 { mel[m * width + t] = c[m * 8 + t] } }
-            for t in 0..<r { mel[m * width + 8 + t] = new.data[m * r + t] }
+        mel.withUnsafeMutableBufferPointer { dst in
+            guard let d = dst.baseAddress else { return }
+            if let c = context {
+                c.withUnsafeBufferPointer { srcC in
+                    guard let sc = srcC.baseAddress else { return }
+                    let ctxBytes = 8 * MemoryLayout<Float>.stride
+                    for m in 0..<128 {
+                        memcpy(d + m * width, sc + m * 8, ctxBytes)
+                    }
+                }
+            }
+            if r > 0 {
+                new.data.withUnsafeBufferPointer { srcN in
+                    guard let sn = srcN.baseAddress else { return }
+                    let newBytes = r * MemoryLayout<Float>.stride
+                    for m in 0..<128 {
+                        memcpy(d + m * width + 8, sn + m * r, newBytes)
+                    }
+                }
+            }
         }
         let (m1, m2) = stageMasks(first: first, length: first ? r : 8 + r)
         let outputRows = final ? (r + 7) / 8 : r / 8
@@ -210,8 +228,23 @@ final class MuesliProASREncoder {
         guard source.count == array.count else {
             throw MuesliProASRError.processingFailed("encoder input size \(source.count) != \(array.count)")
         }
-        let p = array.lfm3Float16
-        for i in 0..<source.count { p[i] = Float16(source[i]) }
+        guard !source.isEmpty else { return }
+        source.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            var srcBuf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: base),
+                height: 1,
+                width: vImagePixelCount(source.count),
+                rowBytes: source.count * MemoryLayout<Float>.stride
+            )
+            var dstBuf = vImage_Buffer(
+                data: array.dataPointer,
+                height: 1,
+                width: vImagePixelCount(source.count),
+                rowBytes: source.count * MemoryLayout<Float16>.stride
+            )
+            vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0)
+        }
     }
 }
 #endif
