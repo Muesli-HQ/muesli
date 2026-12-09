@@ -1,10 +1,8 @@
-import Darwin
 import Foundation
-import MLX
 import Testing
 @testable import MuesliNativeApp
 
-@Suite("MuesliProASR Performance", .serialized)
+@Suite("MuesliProASR Performance")
 struct MuesliProASRPerformanceTests {
     #if arch(arm64)
     @Test("Encoder config uses single n96 function and causal planner covers arbitrary lengths")
@@ -79,88 +77,4 @@ struct MuesliProASRPerformanceTests {
         #expect(tok.decode(ids, skipSpecial: false) == "abc<|im_end|>ab")
     }
     #endif
-
-    private static func currentFootprintMB() -> (physMB: Double, peakMB: Double) {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let kr = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
-        guard kr == KERN_SUCCESS else { return (-1, -1) }
-        return (Double(info.phys_footprint) / (1024 * 1024), Double(info.ledger_phys_footprint_peak) / (1024 * 1024))
-    }
-
-    @Test(
-        "Benchmark Muesli Pro ASR latency and RAM",
-        .enabled(if: ProcessInfo.processInfo.environment["MUESLI_PRO_ASR_BENCH"] == "1")
-    )
-    func benchmarkProASR() async throws {
-        #if arch(arm64)
-        guard #available(macOS 15, *) else { return }
-        if let path = ProcessInfo.processInfo.environment["MUESLI_MLX_EVAL_METALLIB"] {
-            GPU.metallib = URL(fileURLWithPath: path)
-        }
-        let clips: [(String, String)] = [
-            ("short_3.84s", "/Users/pranavhari/Desktop/hacks/asr-finetune/on-device-dictation/dictation-corpus/eleven-v4-benchmark/audio/af41f43e490a4d53a671.wav"),
-            ("med_12.00s", "/Users/pranavhari/Desktop/hacks/asr-finetune/on-device-dictation/dictation-corpus/eleven-v4-benchmark/audio/aace6e0c300e7eb5a61c.wav"),
-            ("long_30.40s", "/Users/pranavhari/Desktop/hacks/asr-finetune/on-device-dictation/dictation-corpus/eleven-v4-benchmark/audio/f6f593cca89e9f9bf2fe.wav"),
-        ]
-        let model: MuesliProASRModel = .pro
-        guard model.isAvailableLocally() else {
-            Issue.record("Model not downloaded locally")
-            return
-        }
-
-        let beforeLoad = Self.currentFootprintMB()
-        let loadStart = CFAbsoluteTimeGetCurrent()
-        try await MuesliProASR.prepare(model: model)
-        let loadMs = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
-        let afterLoad = Self.currentFootprintMB()
-        print(String(
-            format: "[BENCH] load=%.0fms phys=%.1fMB->%.1fMB peak=%.1fMB mlxActive=%.1fMB mlxCache=%.1fMB",
-            loadMs, beforeLoad.physMB, afterLoad.physMB, afterLoad.peakMB,
-            Double(Memory.activeMemory) / (1024 * 1024),
-            Double(Memory.cacheMemory) / (1024 * 1024)
-        ))
-
-        // Warmup
-        _ = try await MuesliProASR.transcribe(url: URL(fileURLWithPath: clips[0].1), model: model, cleanup: true)
-
-        for (label, path) in clips {
-            let url = URL(fileURLWithPath: path)
-            var times: [Double] = []
-            var lastText = ""
-            for _ in 0..<2 {
-                let t0 = CFAbsoluteTimeGetCurrent()
-                lastText = try await MuesliProASR.transcribe(
-                    url: url,
-                    model: model,
-                    cleanup: true,
-                    appContext: "App: Antigravity",
-                    keyTerms: ["Muesli", "Mandaveli", "CoreML", "MLX"]
-                )
-                times.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-            }
-            let fp = Self.currentFootprintMB()
-            print(String(
-                format: "[BENCH] clip=%@ run1=%.0fms run2=%.0fms phys=%.1fMB peak=%.1fMB mlxActive=%.1fMB mlxCache=%.1fMB mlxPeak=%.1fMB text=%@",
-                label, times[0], times[1], fp.physMB, fp.peakMB,
-                Double(Memory.activeMemory) / (1024 * 1024),
-                Double(Memory.cacheMemory) / (1024 * 1024),
-                Double(Memory.peakMemory) / (1024 * 1024),
-                lastText
-            ))
-        }
-        await MuesliProASR.unload()
-        let afterUnload = Self.currentFootprintMB()
-        print(String(
-            format: "[BENCH] after_unload phys=%.1fMB peak=%.1fMB mlxActive=%.1fMB mlxCache=%.1fMB",
-            afterUnload.physMB, afterUnload.peakMB,
-            Double(Memory.activeMemory) / (1024 * 1024),
-            Double(Memory.cacheMemory) / (1024 * 1024)
-        ))
-        #endif
-    }
 }
