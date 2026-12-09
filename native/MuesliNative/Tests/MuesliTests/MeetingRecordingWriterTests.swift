@@ -240,6 +240,68 @@ struct MeetingRecordingWriterTests {
         #expect(file.length > 0)
     }
 
+    @Test("single-stream skew flushes excess audio to disk before stop for crash recovery")
+    func singleStreamSkewFlushesIncrementallyBeforeStop() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stagedURL = root.appendingPathComponent("staged.wav")
+        let writer = try MeetingRecordingWriter(
+            destination: stagedURL,
+            maxPendingStreamSkewSamples: 4
+        )
+        // Append 10 mic-only samples while system audio is silent/stalled.
+        // Excess (10 - 4 = 6 samples = 12 bytes) must hit disk immediately before stop().
+        writer.appendMic([100, 200, 300, 400, 500, 600, 700, 800, 900, 1000])
+
+        let unclosedSize = try FileManager.default.attributesOfItem(atPath: stagedURL.path)[.size] as? Int ?? 0
+        #expect(unclosedSize == 44 + 6 * MemoryLayout<Int16>.size)
+
+        // Simulate a hung/crashed stop by repairing the unclosed WAV directly.
+        let supportDirectory = root.appendingPathComponent("support", isDirectory: true)
+        let recoveredURL = try #require(try MeetingRecordingWriter.recoverStagedWAV(
+            from: stagedURL,
+            meetingTitle: "Stuck Stop Recovery",
+            startedAt: Date(timeIntervalSince1970: 1_711_000_000),
+            supportDirectory: supportDirectory
+        ))
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(try readMonoPCM16WAVSamples(from: recoveredURL) == [100, 200, 300, 400, 500, 600])
+        let audioFile = try AVAudioFile(forReading: recoveredURL)
+        #expect(audioFile.length == 6)
+
+        // Clean up the open writer handle safely.
+        writer.cancel()
+    }
+
+    @Test("staged writer writes recovery sidecar and removes it on cancel or empty stop")
+    func stagedWriterRecoverySidecarLifecycle() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let reference = MeetingRecordingRecoveryReference(
+            meetingID: 42,
+            startTime: "2026-12-09T12:00:00Z",
+            databasePath: "/tmp/test.sqlite",
+            pendingRetentionDecision: false
+        )
+
+        let canceledURL = root.appendingPathComponent("canceled.wav")
+        let canceledWriter = try MeetingRecordingWriter(destination: canceledURL, recoveryReference: reference)
+        let canceledSidecar = MeetingRecordingRecoveryReference.url(for: canceledURL)
+        #expect(FileManager.default.fileExists(atPath: canceledSidecar.path))
+        canceledWriter.cancel()
+        #expect(!FileManager.default.fileExists(atPath: canceledURL.path))
+        #expect(!FileManager.default.fileExists(atPath: canceledSidecar.path))
+
+        let emptyURL = root.appendingPathComponent("empty.wav")
+        let emptyWriter = try MeetingRecordingWriter(destination: emptyURL, recoveryReference: reference)
+        let emptySidecar = MeetingRecordingRecoveryReference.url(for: emptyURL)
+        #expect(FileManager.default.fileExists(atPath: emptySidecar.path))
+        #expect(emptyWriter.stop() == nil)
+        #expect(!FileManager.default.fileExists(atPath: emptyURL.path))
+        #expect(!FileManager.default.fileExists(atPath: emptySidecar.path))
+    }
+
     private func makeTemporaryDirectory() -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("meeting-writer-\(UUID().uuidString)", isDirectory: true)
