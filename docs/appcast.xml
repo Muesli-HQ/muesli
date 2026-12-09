@@ -14,7 +14,7 @@
 <p>When a screenshot explains a meeting better than a paragraph, paste it into your notes. Drag the bottom-right corner to fit it beside what you wrote.</p>
 <p>You can also join a calendar meeting from the menu bar, start recording, or open a document linked in the invite.</p>
 <h3>Give a recording another listen</h3>
-<p>Turn on <strong>Keep long dictation recordings</strong> and choose how long a dictation needs to be before muesli saves the audio. Later, play it back from dictation history or choose <strong>Retranscribe with…</strong> to try another downloaded model.</p>
+<p>Turn on Keep long dictation recordings and choose how long a dictation needs to be before muesli saves the audio. Later, play it back from dictation history or choose Retranscribe with… to try another downloaded model.</p>
 <p>For meetings, muesli Pro ASR and muesli Lite can now produce the final transcript. If you’ve saved a meeting’s audio, you can try either model on that recording too.</p>
 <h3>Make dictation sound more like you</h3>
 <ul>
@@ -26,7 +26,7 @@
 <p>If you already use MCP servers in Codex or Claude Code, import those connections into muesli, choose which tools to enable, and @mention a server when you want to use it for a message.</p>
 <h3>Pick up where you left off</h3>
 <p>Check off a Time Turner recap to-do right in Timeline, or open its recap to remember the context. You can also exclude a website and its subdomains from future screen history.</p>
-<p>The animated <strong>What’s New</strong> tour shows these changes in the app. With Reduce Motion on, it uses still images.</p>
+<p>The animated What’s New tour shows these changes in the app. With Reduce Motion on, it uses still images.</p>
 ]]></description>
             <sparkle:version>0.8.7</sparkle:version>
             <sparkle:shortVersionString>0.8.7</sparkle:shortVersionString>
