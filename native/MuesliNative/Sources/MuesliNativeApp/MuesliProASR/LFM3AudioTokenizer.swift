@@ -7,55 +7,88 @@ import Foundation
 /// Python `tokenizers` on the ASR / LiveASR / TTS prompts and transcripts.
 final class MuesliProASRTokenizer {
     private let vocab: [String: Int32]
-    private let idToToken: [Int32: String]
-    private let ranks: [String: Int]
+    private let idToToken: [String]
+    /// Packed BPE merges: `(UInt64(idA) << 32) | UInt64(idB)` -> `(UInt64(rank) << 32) | UInt64(mergedId)`.
+    private let mergeTable: [UInt64: UInt64]
     private let added: [(content: String, id: Int32)]  // longest first
     private let addedIds: Set<Int32>
     private let specialIds: Set<Int32>
     private let regex: NSRegularExpression
     private let byteToChar: [Character]
+    private let byteToSingleId: [Int32]
     private let charToByte: [Character: UInt8]
     private let ignoreMerges: Bool
     private var cache: [String: [Int32]] = [:]
 
+    private static func pairKey(_ a: Int32, _ b: Int32) -> UInt64 {
+        (UInt64(UInt32(bitPattern: a)) << 32) | UInt64(UInt32(bitPattern: b))
+    }
+
     init(url: URL) throws {
-        guard let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
-            let model = root["model"] as? [String: Any],
-            let rawVocab = model["vocab"] as? [String: Int]
-        else {
-            throw MuesliProASRError.invalidModel("\(url.lastPathComponent) is not a BPE tokenizer.json")
-        }
-        var vocab = [String: Int32](minimumCapacity: rawVocab.count + 200)
-        var inverse = [Int32: String](minimumCapacity: rawVocab.count + 200)
-        for (token, id) in rawVocab {
-            vocab[token] = Int32(id)
-            inverse[Int32(id)] = token
-        }
-        var ranks = [String: Int](minimumCapacity: 300_000)
-        if let merges = model["merges"] as? [[String]] {
-            for (rank, pair) in merges.enumerated() where pair.count == 2 { ranks[pair[0] + " " + pair[1]] = rank }
-        } else if let merges = model["merges"] as? [String] {
-            for (rank, pair) in merges.enumerated() { ranks[pair] = rank }
-        }
+        var vocab: [String: Int32] = [:]
+        var idToToken: [String] = []
+        var mergeTable: [UInt64: UInt64] = [:]
         var added: [(String, Int32)] = []
         var special = Set<Int32>()
-        for token in (root["added_tokens"] as? [[String: Any]]) ?? [] {
-            guard let content = token["content"] as? String, let id = token["id"] as? Int else { continue }
-            added.append((content, Int32(id)))
-            vocab[content] = Int32(id)
-            inverse[Int32(id)] = content
-            if (token["special"] as? Bool) ?? false { special.insert(Int32(id)) }
-        }
         var pattern =
             "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*"
             + "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
-        if let pre = root["pre_tokenizer"] as? [String: Any], let steps = pre["pretokenizers"] as? [[String: Any]] {
-            for step in steps where (step["type"] as? String) == "Split" {
-                if let split = step["pattern"] as? [String: Any], let custom = split["Regex"] as? String {
-                    pattern = custom
+        var ignoreMerges = false
+
+        try autoreleasepool {
+            guard let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+                let model = root["model"] as? [String: Any],
+                let rawVocab = model["vocab"] as? [String: Int]
+            else {
+                throw MuesliProASRError.invalidModel("\(url.lastPathComponent) is not a BPE tokenizer.json")
+            }
+            var maxId = rawVocab.values.max() ?? 0
+            let rawAdded = (root["added_tokens"] as? [[String: Any]]) ?? []
+            for token in rawAdded {
+                if let id = token["id"] as? Int, id > maxId { maxId = id }
+            }
+            vocab = [String: Int32](minimumCapacity: rawVocab.count + rawAdded.count)
+            idToToken = [String](repeating: "", count: maxId + 1)
+            for (token, id) in rawVocab where id >= 0 {
+                vocab[token] = Int32(id)
+                idToToken[id] = token
+            }
+            for token in rawAdded {
+                guard let content = token["content"] as? String, let id = token["id"] as? Int, id >= 0 else { continue }
+                added.append((content, Int32(id)))
+                vocab[content] = Int32(id)
+                idToToken[id] = content
+                if (token["special"] as? Bool) ?? false { special.insert(Int32(id)) }
+            }
+            if let merges = model["merges"] as? [[String]] {
+                mergeTable.reserveCapacity(merges.count)
+                for (rank, pair) in merges.enumerated() where pair.count == 2 {
+                    if let a = vocab[pair[0]], let b = vocab[pair[1]], let m = vocab[pair[0] + pair[1]] {
+                        mergeTable[Self.pairKey(a, b)] = (UInt64(UInt32(rank)) << 32) | UInt64(UInt32(bitPattern: m))
+                    }
+                }
+            } else if let merges = model["merges"] as? [String] {
+                mergeTable.reserveCapacity(merges.count)
+                for (rank, pair) in merges.enumerated() {
+                    if let sep = pair.firstIndex(of: " ") {
+                        let left = String(pair[..<sep])
+                        let right = String(pair[pair.index(after: sep)...])
+                        if let a = vocab[left], let b = vocab[right], let m = vocab[left + right] {
+                            mergeTable[Self.pairKey(a, b)] = (UInt64(UInt32(rank)) << 32) | UInt64(UInt32(bitPattern: m))
+                        }
+                    }
                 }
             }
+            if let pre = root["pre_tokenizer"] as? [String: Any], let steps = pre["pretokenizers"] as? [[String: Any]] {
+                for step in steps where (step["type"] as? String) == "Split" {
+                    if let split = step["pattern"] as? [String: Any], let custom = split["Regex"] as? String {
+                        pattern = custom
+                    }
+                }
+            }
+            ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
         }
+
         // GPT-2 bytes_to_unicode
         var bytes: [Int] = Array(33...126) + Array(161...172) + Array(174...255)
         var chars = bytes
@@ -66,22 +99,26 @@ final class MuesliProASRTokenizer {
             extra += 1
         }
         var byteToChar = [Character](repeating: " ", count: 256)
+        var byteToSingleId = [Int32](repeating: 0, count: 256)
         var charToByte: [Character: UInt8] = [:]
         for (b, c) in zip(bytes, chars) {
             guard let scalar = Unicode.Scalar(UInt32(c)) else { continue }
-            byteToChar[b] = Character(scalar)
-            charToByte[Character(scalar)] = UInt8(b)
+            let ch = Character(scalar)
+            byteToChar[b] = ch
+            byteToSingleId[b] = vocab[String(ch)] ?? 0
+            charToByte[ch] = UInt8(b)
         }
         self.vocab = vocab
-        self.idToToken = inverse
-        self.ranks = ranks
+        self.idToToken = idToToken
+        self.mergeTable = mergeTable
         self.added = added.sorted { $0.0.count > $1.0.count }
         self.addedIds = Set(added.map { $0.1 })
         self.specialIds = special
         self.regex = try NSRegularExpression(pattern: pattern)
         self.byteToChar = byteToChar
+        self.byteToSingleId = byteToSingleId
         self.charToByte = charToByte
-        self.ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
+        self.ignoreMerges = ignoreMerges
     }
 
     var vocabularySize: Int { idToToken.count }
@@ -112,11 +149,15 @@ final class MuesliProASRTokenizer {
 
     func decode(_ ids: [Int32], skipSpecial: Bool = true) -> String {
         var bytes: [UInt8] = []
+        bytes.reserveCapacity(ids.count * 4)
         for id in ids {
             if skipSpecial && specialIds.contains(id) { continue }
-            guard let token = idToToken[id] else { continue }
+            let idx = Int(id)
+            guard idx >= 0 && idx < idToToken.count else { continue }
+            let token = idToToken[idx]
+            guard !token.isEmpty else { continue }
             if addedIds.contains(id) {
-                bytes.append(contentsOf: Array(token.utf8))
+                bytes.append(contentsOf: token.utf8)
                 continue
             }
             for ch in token { if let b = charToByte[ch] { bytes.append(b) } }
@@ -132,48 +173,59 @@ final class MuesliProASRTokenizer {
                 out.append(contentsOf: cached)
                 continue
             }
-            let mapped = String(piece.utf8.map { byteToChar[Int($0)] })
             let ids: [Int32]
-            if ignoreMerges, let id = vocab[mapped] {
-                ids = [id]
+            if ignoreMerges {
+                let mapped = String(piece.utf8.map { byteToChar[Int($0)] })
+                if let id = vocab[mapped] {
+                    ids = [id]
+                } else {
+                    ids = bpe(piece.utf8.map { byteToSingleId[Int($0)] })
+                }
             } else {
-                ids = bpe(mapped)
+                ids = bpe(piece.utf8.map { byteToSingleId[Int($0)] })
             }
             if cache.count < 50_000 { cache[piece] = ids }
             out.append(contentsOf: ids)
         }
     }
 
-    private func bpe(_ word: String) -> [Int32] {
-        var parts = word.map { String($0) }
+    private func bpe(_ initial: [Int32]) -> [Int32] {
+        var parts = initial
+        var merged: [Int32] = []
+        merged.reserveCapacity(parts.count)
         while parts.count > 1 {
-            var bestRank = Int.max
-            var bestIndex = -1
+            var bestRank: UInt32 = .max
+            var bestA: Int32 = 0
+            var bestB: Int32 = 0
+            var bestMerged: Int32 = 0
             for i in 0..<(parts.count - 1) {
-                if let rank = ranks[parts[i] + " " + parts[i + 1]], rank < bestRank {
-                    bestRank = rank
-                    bestIndex = i
+                let a = parts[i]
+                let b = parts[i + 1]
+                if let packed = mergeTable[Self.pairKey(a, b)] {
+                    let rank = UInt32(packed >> 32)
+                    if rank < bestRank {
+                        bestRank = rank
+                        bestA = a
+                        bestB = b
+                        bestMerged = Int32(bitPattern: UInt32(truncatingIfNeeded: packed))
+                    }
                 }
             }
-            if bestIndex < 0 { break }
-            // merge every occurrence of the best pair, left to right (HF BPE per rank)
-            let a = parts[bestIndex]
-            let b = parts[bestIndex + 1]
-            var merged: [String] = []
-            merged.reserveCapacity(parts.count)
+            if bestRank == .max { break }
+            merged.removeAll(keepingCapacity: true)
             var i = 0
             while i < parts.count {
-                if i < parts.count - 1 && parts[i] == a && parts[i + 1] == b {
-                    merged.append(a + b)
+                if i < parts.count - 1 && parts[i] == bestA && parts[i + 1] == bestB {
+                    merged.append(bestMerged)
                     i += 2
                 } else {
                     merged.append(parts[i])
                     i += 1
                 }
             }
-            parts = merged
+            swap(&parts, &merged)
         }
-        return parts.map { vocab[$0] ?? 0 }
+        return parts
     }
 }
 #endif
