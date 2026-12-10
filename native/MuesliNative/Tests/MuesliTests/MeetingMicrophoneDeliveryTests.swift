@@ -686,6 +686,64 @@ struct MeetingMicrophoneDeliveryTests {
                 + Array(repeating: Float(200) / 32767, count: 2_048))
     }
 
+    @Test("a mid-session mic chunk write failure notifies the owner and retains saved PCM")
+    func meetingWriteFailureNotifiesOwnerAndRetainsChunk() async throws {
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        let session = MeetingSession(title: "Write failure", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(), templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: ContractSystemAudio(), aec: MeetingNeuralAec())
+        var pcmWrites = 0
+        session.testingChunkWriteData = { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        }
+        let reported = DispatchSemaphore(value: 0)
+        let reportedLock = OSAllocatedUnfairLock<MeetingRecordingWriteFailure?>(initialState: nil)
+        session.onRecordingWriteFailure = { failure in
+            reportedLock.withLock { $0 = failure }
+            reported.signal()
+        }
+        var consumedChunks = 0
+        session.testingConsumeChunk = { _, _, _ in consumedChunks += 1 }
+        try await session.testingStartCapture()
+        defer { session.discard() }
+
+        // The first batch reaches disk; the second append hits ENOSPC.
+        let samples = (1...1_024).map(Int16.init)
+        mic.onRawPCMSamples?(.init(samples: samples, startFrame: 100, admitted: true))
+        session.testingPipelineBarrier()
+        mic.onRawPCMSamples?(.init(samples: samples, startFrame: 1_124, admitted: true))
+        session.testingPipelineBarrier()
+
+        #expect(reported.wait(timeout: .now() + 2) == .success)
+        let failure = try #require(reportedLock.withLock { $0 })
+        let retainedURL = try #require(failure.retainedAudioURL)
+        defer { try? FileManager.default.removeItem(at: retainedURL) }
+        #expect(failure.source == "mic")
+        #expect((failure.underlyingError as NSError).code == Int(ENOSPC))
+        #expect(FileManager.default.fileExists(atPath: retainedURL.path))
+
+        // The damaged chunk is retained, never handed to transcribe-then-delete.
+        session.testingRotateMicChunk()
+        #expect(consumedChunks == 0)
+        #expect(FileManager.default.fileExists(atPath: retainedURL.path))
+        let savedPCM = try Data(contentsOf: retainedURL).dropFirst(44)
+        #expect(!savedPCM.isEmpty)
+    }
+
     @Test("session pause drains admitted PCM before chunk rotation and AEC reset",
           arguments: ["stream", "queue", "fallback"], ["paused", "resume", "rapid", "stop", "discard"])
     func sessionPauseBoundary(backend: String, ending: String) async throws {

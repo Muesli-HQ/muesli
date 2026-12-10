@@ -814,6 +814,9 @@ public final class MuesliController: NSObject {
     private var liveMeetingTranscriptGeneration: UUID?
     private var lastRecordingTemplateSelection: (meetingID: Int64, template: MeetingTemplateSnapshot)?
     private var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
+    /// A persistent chunk-write failure outranks transient mic-health warnings
+    /// and stays visible until the meeting stops.
+    private var activeMeetingWriteFailureWarning: ActiveMeetingAudioWarning?
     private var liveMeetingTitleCache: [Int64: String] = [:]
     private var liveManualNotesCache: [Int64: String] = [:]
     private var liveManualNotesLastPersistedAt: [Int64: Date] = [:]
@@ -9360,6 +9363,13 @@ public final class MuesliController: NSObject {
                         self.updateActiveMeetingAudioWarning(meetingID: meetingID, health: snapshot)
                     }
                 }
+                meetingSession.onRecordingWriteFailure = { [weak self] failure in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.activeMeetingID == meetingID || self.meetingStartMeetingID == meetingID else { return }
+                        self.showMeetingRecordingWriteFailure(failure, meetingID: meetingID)
+                    }
+                }
                 meetingSession.onMicRouteHandoff = { [weak self] outcome in
                     Task { @MainActor [weak self] in
                         guard let self, let current = self.meetingCapture,
@@ -9925,11 +9935,29 @@ public final class MuesliController: NSObject {
     }
 
     private func updateActiveMeetingAudioWarning(meetingID: Int64, health: MeetingMicHealthSnapshot) {
+        if activeMeetingWriteFailureWarning?.meetingID != meetingID {
+            activeMeetingWriteFailureWarning = nil
+        }
         let nextWarning = health.warningMessage.map {
             ActiveMeetingAudioWarning(meetingID: meetingID, message: $0)
-        }
+        } ?? activeMeetingWriteFailureWarning
         guard activeMeetingAudioWarning != nextWarning else { return }
         activeMeetingAudioWarning = nextWarning
+        syncAppState()
+    }
+
+    private func showMeetingRecordingWriteFailure(_ failure: MeetingRecordingWriteFailure, meetingID: Int64) {
+        let warning = ActiveMeetingAudioWarning(meetingID: meetingID, message: failure.userMessage)
+        activeMeetingWriteFailureWarning = warning
+        recordDiagnosticIncident(
+            kind: .meetingRecordingSaveFailed,
+            severity: .warning,
+            stage: .saveMeetingRecording,
+            error: failure.underlyingError,
+            promptUser: false
+        )
+        guard activeMeetingAudioWarning != warning else { return }
+        activeMeetingAudioWarning = warning
         syncAppState()
     }
 

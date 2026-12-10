@@ -2,13 +2,24 @@ import Foundation
 import os
 
 final class PCMChunkRecorder {
+    /// A persisted write failure. The recorder stops accepting samples for the
+    /// chunk once this is produced; `fileURL` is the chunk holding every sample
+    /// that did reach disk, so the owner can retain it for repair.
+    struct WriteFailure: Error {
+        let underlying: Error
+        let fileURL: URL?
+    }
+
     /// A completed chunk file. `headerFinalized == false` means the final WAV
     /// header rewrite failed (for example ENOSPC); the PCM bytes are on disk but
     /// the declared data size is still the initial zero, so the caller must
     /// retain the file for repair instead of transcribing and deleting it.
+    /// `writeFailed` marks a chunk whose earlier append hit ENOSPC: its audio
+    /// prefix is complete but the chunk must still be retained, not deleted.
     struct Chunk: Equatable {
         let url: URL
         let headerFinalized: Bool
+        let writeFailed: Bool
     }
 
     private struct State {
@@ -34,10 +45,15 @@ final class PCMChunkRecorder {
         }
     }
 
-    func append(_ samples: [Int16]) {
-        guard !samples.isEmpty else { return }
+    /// Returns the failure exactly once: the first append that cannot reach the
+    /// disk, after which the recorder stops writing this chunk. Callers must
+    /// surface it to the recording owner; silently advancing chunk timing would
+    /// present a dead recording as healthy.
+    @discardableResult
+    func append(_ samples: [Int16]) -> WriteFailure? {
+        guard !samples.isEmpty else { return nil }
         let pcmData = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-        let failure = lock.withLock { state -> Error? in
+        let failure = lock.withLock { state -> WriteFailure? in
             // A failed write (for example ENOSPC) is not recoverable for this
             // chunk. Stop appending and keep the bytes that reached disk.
             guard let fileHandle = state.fileHandle, state.writeFailure == nil else { return nil }
@@ -53,12 +69,13 @@ final class PCMChunkRecorder {
                     state.bytesWritten = max(state.bytesWritten, saved)
                 }
                 state.writeFailure = error
-                return error
+                return WriteFailure(underlying: error, fileURL: state.fileURL)
             }
         }
         if let failure {
-            fputs("[pcm-chunk-recorder] failed to write chunk audio: \(failure)\n", stderr)
+            fputs("[pcm-chunk-recorder] failed to write chunk audio: \(failure.underlying)\n", stderr)
         }
+        return failure
     }
 
     var writeFailure: Error? {
@@ -152,7 +169,7 @@ final class PCMChunkRecorder {
             try? FileManager.default.removeItem(at: fileURL)
             return nil
         }
-        return Chunk(url: fileURL, headerFinalized: headerFinalized)
+        return Chunk(url: fileURL, headerFinalized: headerFinalized, writeFailed: state.writeFailure != nil)
     }
 
 }

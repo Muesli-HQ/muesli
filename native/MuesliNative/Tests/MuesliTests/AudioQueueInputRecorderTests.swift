@@ -1,6 +1,7 @@
 import AudioToolbox
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import MuesliNativeApp
 
@@ -152,6 +153,54 @@ struct AudioQueueInputRecorderTests {
         #expect(driver.enqueueCalls == 3)
         recorder.cancel()
         #expect(driver.disposals == 1)
+    }
+
+    @Test("a mid-recording write failure retains saved PCM across the stop/cancel retire path")
+    func midRecordingWriteFailureRetainsSavedPCM() throws {
+        let driver = CallbackQueueDriver()
+        var pcmWrites = 0
+        let recorder = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        })
+        let published = DispatchSemaphore(value: 0)
+        let partialLock = OSAllocatedUnfairLock<PartialRecordingWriteError?>(initialState: nil)
+        recorder.onRecordingFailed = { error in
+            partialLock.withLock { $0 = error as? PartialRecordingWriteError }
+            published.signal()
+        }
+        try recorder.start()
+        driver.deliverOneBufferForTest()
+        driver.deliverOneBufferForTest()
+
+        #expect(published.wait(timeout: .now() + 2) == .success)
+        let partial = try #require(partialLock.withLock { $0 })
+        defer { try? FileManager.default.removeItem(at: partial.recoveredAudioURL) }
+        #expect(FileManager.default.fileExists(atPath: partial.recoveredAudioURL.path))
+        #expect(partial.durationSeconds > 0)
+
+        // The failure detached the file; the dictation retire path's stop and
+        // cancel must not delete audio the user already spoke.
+        #expect(recorder.stop() == nil)
+        recorder.cancel()
+        #expect(FileManager.default.fileExists(atPath: partial.recoveredAudioURL.path))
+        let data = try Data(contentsOf: partial.recoveredAudioURL)
+        #expect(data.count == 46)
+        let headerDataSize = data.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+        }
+        #expect(headerDataSize == 2)
     }
 }
 

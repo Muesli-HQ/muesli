@@ -42,8 +42,10 @@ struct PCMChunkRecorderTests {
         recorder.append([600])
 
         #expect(recorder.writeFailure != nil)
-        let chunkURL = try #require(recorder.stop()?.url)
-        defer { try? FileManager.default.removeItem(at: chunkURL) }
+        let chunk = try #require(recorder.stop())
+        defer { try? FileManager.default.removeItem(at: chunk.url) }
+        #expect(chunk.writeFailed)
+        let chunkURL = chunk.url
 
         let data = try Data(contentsOf: chunkURL)
         let headerDataSize = data.withUnsafeBytes {

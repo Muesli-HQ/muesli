@@ -5,6 +5,25 @@ import Foundation
 import MuesliCore
 import os
 
+/// A persistent chunk-write failure the meeting owner must surface. It is
+/// delivered once per meeting because the recorder stops accepting samples
+/// after the first failure; `retainedAudioURL` holds the audio saved before it.
+struct MeetingRecordingWriteFailure {
+    let source: String
+    let underlyingError: Error
+    let retainedAudioURL: URL?
+
+    var userMessage: String {
+        let label: String
+        switch source {
+        case "mic": label = "Microphone audio"
+        case "system": label = "System audio"
+        default: label = "Meeting audio"
+        }
+        return "\(label) could not be written to disk (it may be full). New audio is no longer being recorded; the audio captured so far was saved."
+    }
+}
+
 final class MeetingChunkCollector {
     private struct PendingTask {
         let id: UUID
@@ -228,6 +247,7 @@ final class MeetingSession {
     private let systemChunkCollector = MeetingChunkCollector()
     private let micChunkHealthTracker = MeetingTranscriptChunkHealthTracker()
     private let systemChunkHealthTracker = MeetingTranscriptChunkHealthTracker()
+    private let recordingWriteFailureReported = OSAllocatedUnfairLock(initialState: false)
     private let systemStreamingCoverageIsComplete = OSAllocatedUnfairLock(initialState: true)
     private let micHealthTracker = MeetingMicHealthTracker()
     private let micRecoveryCoordinator = MeetingMicRecoveryCoordinator()
@@ -257,6 +277,10 @@ final class MeetingSession {
     /// recorder failure evidence, recovered when capture resumes, unrecovered
     /// if the meeting ends dead.
     var onSystemAudioHealthEpisode: ((MeetingSystemAudioHealthEvent) -> Void)?
+    /// Fired on the chunk-rotation queue once if a chunk recorder can no longer
+    /// write audio (for example ENOSPC). The owner should stop presenting the
+    /// recording as healthy and tell the user.
+    var onRecordingWriteFailure: ((MeetingRecordingWriteFailure) -> Void)?
     var manualNotesProvider: (() async -> String?)?
     var participantNamesProvider: (() async -> [String])?
     var liveTitleProvider: (() async -> String?)?
@@ -674,6 +698,9 @@ final class MeetingSession {
     // model downloads, or ASR requests. Only capture drivers and chunk ASR are
     // substituted; production pause/resume/discard and queue ordering are used.
     var testingConsumeChunk: ((String, URL, MeetingChunkTimingSnapshot) -> Void)?
+    /// Overrides the chunk recorder's write hook so a test can fail an append
+    /// mid-session without filling the real disk.
+    var testingChunkWriteData: ((FileHandle, Data) throws -> Void)?
 
     func testingStartCapture() async throws {
         do {
@@ -1196,13 +1223,14 @@ final class MeetingSession {
         appendCleanedMicSamplesOnQueue(flushed)
     }
 
-    /// Returns the chunk URL only when its WAV header was finalized. A chunk
-    /// whose final header rewrite failed is retained on disk for repair and is
-    /// deliberately kept out of the transcribe-then-delete pipeline.
+    /// Returns the chunk URL only when its WAV header was finalized and every
+    /// append reached disk. Chunks that hit a write failure are retained on
+    /// disk for repair and are deliberately kept out of the transcribe-then-
+    /// delete pipeline.
     private func usableChunkURL(_ chunk: PCMChunkRecorder.Chunk?, source: String) -> URL? {
         guard let chunk else { return nil }
-        guard chunk.headerFinalized else {
-            fputs("[meeting] retaining unfinalized \(source) chunk for repair at \(chunk.url.path)\n", stderr)
+        guard chunk.headerFinalized, !chunk.writeFailed else {
+            fputs("[meeting] retaining damaged \(source) chunk for repair at \(chunk.url.path)\n", stderr)
             return nil
         }
         return chunk.url
@@ -1417,10 +1445,34 @@ final class MeetingSession {
     }
 
     private func prepareRealtimeAudioPipeline(vadManager: VadManager?) throws {
-        rawMicChunkRecorder = try PCMChunkRecorder(directoryName: "muesli-meeting-mic-chunks")
-        systemChunkRecorder = try PCMChunkRecorder(directoryName: "muesli-meeting-system-chunks")
+        rawMicChunkRecorder = try makeChunkRecorder(directoryName: "muesli-meeting-mic-chunks")
+        systemChunkRecorder = try makeChunkRecorder(directoryName: "muesli-meeting-system-chunks")
         setupMicDiarizationRecorderIfNeeded()
         configureRealtimeAudioCallbacks(vadManager: vadManager)
+    }
+
+    private func makeChunkRecorder(directoryName: String) throws -> PCMChunkRecorder {
+        #if DEBUG
+        if let testingChunkWriteData {
+            return try PCMChunkRecorder(directoryName: directoryName, writeData: testingChunkWriteData)
+        }
+        #endif
+        return try PCMChunkRecorder(directoryName: directoryName)
+    }
+
+    private func reportRecordingWriteFailure(_ failure: PCMChunkRecorder.WriteFailure, source: String) {
+        let shouldReport = recordingWriteFailureReported.withLock { reported in
+            guard !reported else { return false }
+            reported = true
+            return true
+        }
+        guard shouldReport else { return }
+        fputs("[meeting] recording write failed (\(source)): \(failure.underlying)\n", stderr)
+        onRecordingWriteFailure?(MeetingRecordingWriteFailure(
+            source: source,
+            underlyingError: failure.underlying,
+            retainedAudioURL: failure.fileURL
+        ))
     }
 
     private func configureRealtimeAudioCallbacks(vadManager: VadManager?) {
@@ -1492,7 +1544,9 @@ final class MeetingSession {
             self.micRecoveryCoordinator.process(healthSnapshot)
             self.screenAudioSink?(samples, false, screenStart)
             self.retainedRecordingWriter?.appendSystem(samples)
-            self.systemChunkRecorder?.append(samples)
+            if let failure = self.systemChunkRecorder?.append(samples) {
+                self.reportRecordingWriteFailure(failure, source: "system")
+            }
             self.systemChunkTimingTracker.append(sampleCount: samples.count)
 
             let floatSamples = samples.map { Float($0) / 32767.0 }
@@ -1525,8 +1579,12 @@ final class MeetingSession {
             vadController?.processAudio(sanitizedFloat)
             screenAudioSink?(samples, true, block.start)
             retainedRecordingWriter?.appendMic(samples)
-            rawMicChunkRecorder?.append(samples)
-            micDiarizationRecorder?.append(samples)
+            if let failure = rawMicChunkRecorder?.append(samples) {
+                reportRecordingWriteFailure(failure, source: "mic")
+            }
+            if let failure = micDiarizationRecorder?.append(samples) {
+                reportRecordingWriteFailure(failure, source: "mic diarization")
+            }
             chunkTimingTracker.append(sampleCount: samples.count)
             diagnostics?.appendCleanedMicSamples(samples)
         }
