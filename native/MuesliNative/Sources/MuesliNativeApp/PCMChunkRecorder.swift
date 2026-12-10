@@ -6,13 +6,19 @@ final class PCMChunkRecorder {
         var fileHandle: FileHandle?
         var fileURL: URL?
         var bytesWritten = 0
+        var writeFailure: Error?
     }
 
     private let directoryName: String
+    private let writeData: (FileHandle, Data) throws -> Void
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    init(directoryName: String) throws {
+    init(
+        directoryName: String,
+        writeData: @escaping (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
+    ) throws {
         self.directoryName = directoryName
+        self.writeData = writeData
         let initialState = try createFileState()
         lock.withLock {
             $0 = initialState
@@ -22,10 +28,32 @@ final class PCMChunkRecorder {
     func append(_ samples: [Int16]) {
         guard !samples.isEmpty else { return }
         let pcmData = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-        lock.withLock { state in
-            state.fileHandle?.write(pcmData)
-            state.bytesWritten += pcmData.count
+        let failure = lock.withLock { state -> Error? in
+            // A failed write (for example ENOSPC) is not recoverable for this
+            // chunk. Stop appending and keep the bytes that reached disk.
+            guard let fileHandle = state.fileHandle, state.writeFailure == nil else { return nil }
+            do {
+                try writeData(fileHandle, pcmData)
+                state.bytesWritten += pcmData.count
+                return nil
+            } catch {
+                // A failed write may still have stored a prefix. Count the
+                // complete samples on disk so finalization does not hide them
+                // behind a shorter header.
+                if let saved = WavWriter.savedPCMByteCount(in: fileHandle) {
+                    state.bytesWritten = max(state.bytesWritten, saved)
+                }
+                state.writeFailure = error
+                return error
+            }
         }
+        if let failure {
+            fputs("[pcm-chunk-recorder] failed to write chunk audio: \(failure)\n", stderr)
+        }
+    }
+
+    var writeFailure: Error? {
+        lock.withLock { $0.writeFailure }
     }
 
     var currentFileURL: URL? {
@@ -85,16 +113,28 @@ final class PCMChunkRecorder {
                 userInfo: [NSLocalizedDescriptionKey: "Could not open chunk recorder file for writing."]
             )
         }
-        fileHandle.write(WavWriter.header(dataSize: 0))
+        do {
+            try writeData(fileHandle, WavWriter.header(dataSize: 0))
+        } catch {
+            try? fileHandle.close()
+            try? FileManager.default.removeItem(at: fileURL)
+            throw error
+        }
         return State(fileHandle: fileHandle, fileURL: fileURL, bytesWritten: 0)
     }
 
     private func finalizeFile(_ state: State) -> URL? {
         guard let fileHandle = state.fileHandle, let fileURL = state.fileURL else { return nil }
 
-        fileHandle.seek(toFileOffset: 0)
-        fileHandle.write(WavWriter.header(dataSize: UInt32(state.bytesWritten)))
-        fileHandle.closeFile()
+        do {
+            try fileHandle.seek(toOffset: 0)
+            try writeData(fileHandle, WavWriter.header(dataSize: UInt32(state.bytesWritten)))
+        } catch {
+            // Best effort: keep the partial chunk even when the header rewrite
+            // cannot complete on a full disk so its samples are not discarded.
+            fputs("[pcm-chunk-recorder] failed to finalize chunk header: \(error)\n", stderr)
+        }
+        try? fileHandle.close()
 
         guard state.bytesWritten > 0 else {
             try? FileManager.default.removeItem(at: fileURL)

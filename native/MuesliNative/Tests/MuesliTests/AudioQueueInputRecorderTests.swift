@@ -1,4 +1,5 @@
 import AudioToolbox
+import Darwin
 import Foundation
 import Testing
 @testable import MuesliNativeApp
@@ -109,6 +110,33 @@ struct AudioQueueInputRecorderTests {
         #expect(released != nil)
         released?.cancel()
         #expect(released == nil)
+        #expect(driver.disposals == 1)
+    }
+
+    @Test("a disk-full write reports failure and finalizes without trapping")
+    func writeFailureReportsAndFinalizes() throws {
+        let driver = CallbackQueueDriver()
+        let failure = DispatchSemaphore(value: 0)
+        let recorder = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            guard data.count == 44 else {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        })
+        recorder.onRecordingFailed = { error in
+            #expect((error as NSError).code == Int(ENOSPC))
+            failure.signal()
+        }
+        try recorder.start()
+
+        let url = recorder.stop()
+        #expect(failure.wait(timeout: .now() + 1) == .success)
+        #expect(url == nil)
+        recorder.cancel()
         #expect(driver.disposals == 1)
     }
 

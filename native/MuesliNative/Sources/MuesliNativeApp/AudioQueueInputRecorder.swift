@@ -89,11 +89,19 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
         var fileURL: URL?
         var bytesWritten = 0
         var latestPowerDB: Float = -160
+        var writeFailure: Error?
     }
 
-    init(directoryName: String = "muesli-native-dictation", native: NativeOperations = NativeOperations()) {
+    private let writeData: (FileHandle, Data) throws -> Void
+
+    init(
+        directoryName: String = "muesli-native-dictation",
+        native: NativeOperations = NativeOperations(),
+        writeData: @escaping (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
+    ) {
         self.native = native
         self.directoryName = directoryName
+        self.writeData = writeData
     }
 
     deinit {
@@ -454,10 +462,28 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
         let powerDB = max(-160, min(0, rawDB))
         let pcmData = int16Samples.withUnsafeBufferPointer { Data(buffer: $0) }
 
-        stateLock.withLock { state in
-            state.fileHandle?.write(pcmData)
-            state.bytesWritten += pcmData.count
+        let writeFailure = stateLock.withLock { state -> Error? in
             state.latestPowerDB = powerDB
+            // A failed write (for example ENOSPC) is not recoverable for this
+            // recording. Stop appending and keep the bytes that reached disk.
+            guard let fileHandle = state.fileHandle, state.writeFailure == nil else { return nil }
+            do {
+                try writeData(fileHandle, pcmData)
+                state.bytesWritten += pcmData.count
+                return nil
+            } catch {
+                // A failed write may still have stored a prefix. Count the
+                // complete samples on disk so finalization does not hide them
+                // behind a shorter header.
+                if let saved = WavWriter.savedPCMByteCount(in: fileHandle) {
+                    state.bytesWritten = max(state.bytesWritten, saved)
+                }
+                state.writeFailure = error
+                return error
+            }
+        }
+        if let writeFailure {
+            reportFailure(writeFailure)
         }
         onAudioBuffer?(samples)
         onCapturedAudio?(MicrophoneCaptureAudio(samples: int16Samples, startFrame: startFrame, admitted: true))
@@ -563,15 +589,27 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
         guard let handle = FileHandle(forWritingAtPath: url.path) else {
             throw Self.runtimeError(code: 9, message: "Could not open file for writing")
         }
-        handle.write(WavWriter.header(dataSize: 0))
+        do {
+            try writeData(handle, WavWriter.header(dataSize: 0))
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         return FileState(fileHandle: handle, fileURL: url, bytesWritten: 0)
     }
 
     private func finalizeFile(_ state: FileState) -> URL? {
         guard let handle = state.fileHandle, let url = state.fileURL else { return nil }
-        handle.seek(toFileOffset: 0)
-        handle.write(WavWriter.header(dataSize: UInt32(state.bytesWritten)))
-        handle.closeFile()
+        do {
+            try handle.seek(toOffset: 0)
+            try writeData(handle, WavWriter.header(dataSize: UInt32(state.bytesWritten)))
+        } catch {
+            // Best effort: keep the partial file even when the header rewrite
+            // cannot complete on a full disk so its samples are not discarded.
+            reportFailure(error)
+        }
+        try? handle.close()
 
         if state.bytesWritten == 0 {
             try? FileManager.default.removeItem(at: url)
