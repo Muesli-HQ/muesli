@@ -63,6 +63,20 @@ struct SystemAudioCaptureDiagnosticsSnapshot: Codable {
     let sourceChannels: UInt32
     let preConversion: AudioSampleStatsSnapshot
     let postConversion: AudioSampleStatsSnapshot
+
+    /// Privacy-safe aggregate health classification for `meeting.finished` telemetry.
+    var analyticsStatus: AnalyticsValue {
+        if callbackCount == 0 {
+            return .no_callbacks
+        }
+        if unsupportedFormatCount > 0 && bytesWritten == 0 {
+            return .format_error
+        }
+        if bytesWritten == 0 || postConversion.peak == 0 {
+            return .silent
+        }
+        return .active
+    }
 }
 
 protocol SystemAudioDiagnosticsProviding {

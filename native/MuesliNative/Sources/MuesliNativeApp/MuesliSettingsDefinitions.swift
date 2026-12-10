@@ -717,8 +717,15 @@ extension MuesliController {
             ("meeting_microphone", "Meeting microphone", \AppConfig.meetingInputDeviceUID, selectMeetingInputDeviceUID)
         ] {
             let devices = cachedDictationInputDevices()
-            add(id, label, [Choice(id: "automatic", label: "Automatic")] + devices.map { .init(id: $0.uid, label: $0.name) },
-                read: { $0[keyPath: key] ?? "automatic" }, unavailable: { value in
+            let choices = [Choice(id: "automatic", label: "Automatic")] + devices.map { .init(id: $0.uid, label: $0.name) }
+            add(id, label, choices,
+                read: { cfg in
+                    guard let uid = cfg[keyPath: key], !uid.isEmpty,
+                          self.cachedDictationInputDevices().contains(where: { $0.uid == uid }) else {
+                        return "automatic"
+                    }
+                    return uid
+                }, unavailable: { value in
                     value == "automatic" || self.cachedDictationInputDevices().contains(where: { $0.uid == value }) ? nil : "This microphone is no longer available."
                 }) { setter($0 == "automatic" ? nil : $0) }
         }

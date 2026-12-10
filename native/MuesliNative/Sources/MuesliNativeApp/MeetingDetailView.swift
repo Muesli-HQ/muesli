@@ -393,7 +393,9 @@ struct MeetingDetailView: View {
                 .layoutPriority(1)
 
                 if showsManualNotesEditor(for: meeting), meeting.status != .completed {
-                    recordingRecoveryHeaderAction(for: meeting)
+                    if meeting.status != .processing {
+                        recordingRecoveryHeaderAction(for: meeting)
+                    }
                     compactRecordingControls(for: meeting)
                 } else {
                     compactHeaderActions(for: meeting, appliedTemplate: appliedTemplate)
@@ -967,6 +969,7 @@ struct MeetingDetailView: View {
     @ViewBuilder
     private func recordingRecoveryHeaderAction(for meeting: MeetingRecord) -> some View {
         retranscribeAction(for: meeting, accessibilityIdentifier: "meeting.retranscription.header.models")
+            .fixedSize(horizontal: true, vertical: false)
             .featureTourTarget(.meetingRetranscription)
     }
 
@@ -1219,7 +1222,9 @@ struct MeetingDetailView: View {
             Text(label)
                 .font(MuesliTheme.font(size: 12, weight: .semibold))
                 .foregroundStyle(MuesliTheme.textSecondary)
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, MuesliTheme.spacing8)
         .padding(.vertical, 6)
         .background(MuesliTheme.surfacePrimary)
@@ -1228,6 +1233,7 @@ struct MeetingDetailView: View {
             Capsule()
                 .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
         )
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
@@ -1798,10 +1804,10 @@ struct MeetingDetailView: View {
 
     @ViewBuilder
     private func activeMeetingAudioWarningBanner(for meeting: MeetingRecord) -> some View {
-        if meeting.status == .recording,
-           let warning = appState.activeMeetingAudioWarning,
-           warning.meetingID == meeting.id {
-            HStack(alignment: .top, spacing: MuesliTheme.spacing8) {
+        if let warning = appState.activeMeetingAudioWarning,
+           warning.meetingID == meeting.id,
+           (meeting.status == .recording || warning.showWhenCompleted) {
+            HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.orange)
@@ -1809,6 +1815,33 @@ struct MeetingDetailView: View {
                     .font(MuesliTheme.callout())
                     .foregroundStyle(MuesliTheme.textPrimary)
                 Spacer(minLength: MuesliTheme.spacing8)
+                if let action = warning.action {
+                    switch action {
+                    case .reconnectSystemAudio:
+                        Button("Reconnect audio") {
+                            controller.reconnectActiveMeetingSystemAudio()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    case .openSystemAudioSettings:
+                        Button("Open Settings") {
+                            CoreAudioSystemRecorder.openSystemAudioSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                if warning.showWhenCompleted {
+                    Button {
+                        controller.dismissActiveMeetingAudioWarning(meetingID: meeting.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss warning")
+                }
             }
             .padding(MuesliTheme.spacing12)
             .background(Color.orange.opacity(0.12))

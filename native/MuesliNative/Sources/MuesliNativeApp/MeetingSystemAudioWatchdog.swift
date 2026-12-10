@@ -303,3 +303,42 @@ final class MeetingSystemAudioWatchdog {
         )
     }
 }
+
+/// UI-only silence detector for system audio during an active meeting.
+/// Never triggers automatic tap rebuilds: it only surfaces a user-facing
+/// warning if active microphone speech continues past `thresholdSeconds`
+/// while zero non-zero system audio has ever arrived, and auto-clears the
+/// moment any non-zero system audio is observed.
+final class MeetingSystemAudioSilenceMonitor {
+    private let thresholdSeconds: TimeInterval
+    private let now: () -> Date
+    private var hasObservedNonZeroSystemAudio = false
+    private var firstMicSpeechAt: Date?
+    private(set) var isWarningActive = false
+
+    init(thresholdSeconds: TimeInterval = 45, now: @escaping () -> Date = Date.init) {
+        self.thresholdSeconds = thresholdSeconds
+        self.now = now
+    }
+
+    /// Returns `true` on the single transition from inactive -> active.
+    func noteMicSpeech() -> Bool {
+        guard !hasObservedNonZeroSystemAudio, !isWarningActive else { return false }
+        let timestamp = now()
+        if let first = firstMicSpeechAt {
+            guard timestamp.timeIntervalSince(first) >= thresholdSeconds else { return false }
+            isWarningActive = true
+            return true
+        }
+        firstMicSpeechAt = timestamp
+        return false
+    }
+
+    /// Returns `true` when an active warning was just cleared by incoming system audio.
+    func noteNonZeroSystemAudio() -> Bool {
+        hasObservedNonZeroSystemAudio = true
+        guard isWarningActive else { return false }
+        isWarningActive = false
+        return true
+    }
+}

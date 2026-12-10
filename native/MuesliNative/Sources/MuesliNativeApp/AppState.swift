@@ -151,9 +151,16 @@ enum ICloudBridgeCompanionDiscoveryState: Equatable {
     case timedOut
 }
 
+enum ActiveMeetingAudioWarningAction: Equatable {
+    case reconnectSystemAudio
+    case openSystemAudioSettings
+}
+
 struct ActiveMeetingAudioWarning: Equatable {
     let meetingID: Int64
     let message: String
+    var action: ActiveMeetingAudioWarningAction? = nil
+    var showWhenCompleted: Bool = false
 }
 
 enum OpenRouterModelCatalogLoadState: Equatable {

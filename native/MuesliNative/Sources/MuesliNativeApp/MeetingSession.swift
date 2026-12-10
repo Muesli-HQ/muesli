@@ -104,6 +104,7 @@ struct MeetingSessionResult {
     let systemRecordingURL: URL?
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
+    var systemAudioCaptureStatus: AnalyticsValue? = nil
 }
 
 extension MeetingSessionResult {
@@ -132,7 +133,8 @@ extension MeetingSessionResult {
             retainedRecordingError: retainedRecordingError,
             systemRecordingURL: systemRecordingURL,
             templateSnapshot: templateSnapshot,
-            visualContext: newVisualContext ?? visualContext
+            visualContext: newVisualContext ?? visualContext,
+            systemAudioCaptureStatus: systemAudioCaptureStatus
         )
     }
 }
@@ -253,6 +255,15 @@ final class MeetingSession {
     /// Fired at most once per meeting when confirmed degradation is classified
     /// as user-muted input (no recovery episode is opened in that case).
     var onMicHealthUserMuted: (() -> Void)?
+    /// Fires when sustained mic speech occurs with zero non-zero system audio (true),
+    /// and clears immediately (false) once non-zero system audio arrives.
+    var onSystemAudioSilenceWarningChanged: ((Bool) -> Void)?
+    private let systemAudioSilenceMonitor = MeetingSystemAudioSilenceMonitor()
+
+    @discardableResult
+    func reconnectSystemAudio() -> Bool {
+        systemAudioRecorder.rebuildForHealthRecovery(reason: "user_requested")
+    }
     /// Episode-level system-audio (tap) health events: degraded after positive
     /// recorder failure evidence, recovered when capture resumes, unrecovered
     /// if the meeting ends dead.
@@ -1127,6 +1138,7 @@ final class MeetingSession {
             )
         }
 
+        let systemCaptureSnapshot = (systemAudioRecorder as? SystemAudioDiagnosticsProviding)?.diagnosticsSnapshot
         diagnostics?.writeFinalReport(
             title: generatedTitle,
             startedAt: meetingStart,
@@ -1134,7 +1146,7 @@ final class MeetingSession {
             rawTranscript: rawTranscript,
             rawMicURL: microphoneExclusions.hasExclusions ? nil : rawStreamingMicURL,
             systemAudioURL: systemAudioURL,
-            systemCapture: (systemAudioRecorder as? SystemAudioDiagnosticsProviding)?.diagnosticsSnapshot,
+            systemCapture: systemCaptureSnapshot,
             micRecorder: meetingMicRecorder.diagnosticsSnapshot(),
             micHealth: micHealthTracker.snapshot(),
             aec: neuralAec.diagnosticsSnapshot,
@@ -1164,7 +1176,8 @@ final class MeetingSession {
             retainedRecordingError: retainedRecordingWriterError,
             systemRecordingURL: systemAudioURL,
             templateSnapshot: templateSnapshot,
-            visualContext: visualContext.isEmpty ? nil : visualContext
+            visualContext: visualContext.isEmpty ? nil : visualContext,
+            systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus
         )
     }
 
@@ -1458,6 +1471,10 @@ final class MeetingSession {
                 let healthSnapshot = self.micHealthTracker.noteRawMicSamples(rawSamples)
                 self.onMicHealthChanged?(healthSnapshot)
                 self.micRecoveryCoordinator.process(healthSnapshot)
+                if rawSamples.contains(where: { abs(Int($0)) > 500 }),
+                   self.systemAudioSilenceMonitor.noteMicSpeech() {
+                    self.onSystemAudioSilenceWarningChanged?(true)
+                }
             }
 
             let floatSamples = self.microphoneExclusions.redact(audio).samples.map { Float($0) / 32767.0 }
@@ -1479,6 +1496,10 @@ final class MeetingSession {
             let healthSnapshot = self.micHealthTracker.noteSystemSamples(samples)
             self.onMicHealthChanged?(healthSnapshot)
             self.micRecoveryCoordinator.process(healthSnapshot)
+            if samples.contains(where: { $0 != 0 }),
+               self.systemAudioSilenceMonitor.noteNonZeroSystemAudio() {
+                self.onSystemAudioSilenceWarningChanged?(false)
+            }
             self.screenAudioSink?(samples, false, screenStart)
             self.retainedRecordingWriter?.appendSystem(samples)
             self.systemChunkRecorder?.append(samples)

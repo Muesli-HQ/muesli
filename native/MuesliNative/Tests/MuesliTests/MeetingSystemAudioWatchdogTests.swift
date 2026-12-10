@@ -277,4 +277,35 @@ struct MeetingSystemAudioWatchdogTests {
         #expect(harness.events.isEmpty)
         #expect(harness.recoveryRequests.isEmpty)
     }
+
+    @Test("system audio silence monitor warns after threshold of mic speech and auto-clears on audio")
+    func silenceMonitorWarnsAndAutoClears() {
+        var now = Date(timeIntervalSince1970: 1_000)
+        let monitor = MeetingSystemAudioSilenceMonitor(thresholdSeconds: 45, now: { now })
+
+        // First mic speech starts the timer; no warning yet.
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.isWarningActive)
+
+        // Still below threshold at 44s.
+        now = now.addingTimeInterval(44)
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.isWarningActive)
+
+        // At 45s with no system audio, fires once.
+        now = now.addingTimeInterval(1)
+        #expect(monitor.noteMicSpeech())
+        #expect(monitor.isWarningActive)
+        // Repeated speech does not re-fire.
+        now = now.addingTimeInterval(10)
+        #expect(!monitor.noteMicSpeech())
+
+        // Incoming non-zero system audio immediately clears the warning.
+        #expect(monitor.noteNonZeroSystemAudio())
+        #expect(!monitor.isWarningActive)
+        // Once system audio has been heard, silence monitor never fires again.
+        now = now.addingTimeInterval(120)
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.noteNonZeroSystemAudio())
+    }
 }

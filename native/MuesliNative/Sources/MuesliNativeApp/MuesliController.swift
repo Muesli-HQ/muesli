@@ -9377,6 +9377,28 @@ public final class MuesliController: NSObject {
                         // User mute is not a product event; retain the health episode locally.
                     }
                 }
+                meetingSession.onSystemAudioSilenceWarningChanged = { [weak self] isSilent in
+                    Task { @MainActor [weak self] in
+                        guard let self, let capture = self.meetingCapture,
+                              ObjectIdentifier(capture.session) == owner,
+                              capture.id == meetingID else { return }
+                        self.updateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: isSilent)
+                    }
+                }
+                if config.useCoreAudioTap {
+                    Task { [weak self] in
+                        let granted = await Task.detached(priority: .utility) {
+                            CoreAudioSystemRecorder.checkSystemAudioPermission()
+                        }.value
+                        guard !granted else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self, let capture = self.meetingCapture,
+                                  ObjectIdentifier(capture.session) == owner,
+                                  capture.id == meetingID else { return }
+                            self.presentSystemAudioPermissionWarning(meetingID: meetingID)
+                        }
+                    }
+                }
                 meetingSession.onSystemAudioHealthEpisode = { [weak self] event in
                     Task { @MainActor in
                         guard let self, self.micEpisodeTelemetryGate.allows(meetingID) else { return }
@@ -9928,8 +9950,87 @@ public final class MuesliController: NSObject {
         let nextWarning = health.warningMessage.map {
             ActiveMeetingAudioWarning(meetingID: meetingID, message: $0)
         }
+        // Do not let a healthy-mic update clear an active system-audio warning.
+        if nextWarning == nil,
+           let current = activeMeetingAudioWarning,
+           current.meetingID == meetingID,
+           current.action != nil {
+            return
+        }
         guard activeMeetingAudioWarning != nextWarning else { return }
         activeMeetingAudioWarning = nextWarning
+        syncAppState()
+    }
+
+    private func presentSystemAudioPermissionWarning(meetingID: Int64) {
+        activeMeetingAudioWarning = ActiveMeetingAudioWarning(
+            meetingID: meetingID,
+            message: "System audio permission is off — only your microphone will be recorded until enabled.",
+            action: .openSystemAudioSettings
+        )
+        syncAppState()
+        let promptID = "meeting-system-audio-permission-\(meetingID)"
+        if !meetingNotification.isVisible {
+            _ = meetingNotification.show(
+                promptID: promptID,
+                title: "System audio permission off",
+                subtitle: "Only your microphone will be recorded until enabled.",
+                actionLabel: "Open Settings",
+                dismissAfter: 30,
+                onStartRecording: {
+                    CoreAudioSystemRecorder.openSystemAudioSettings()
+                }
+            )
+        }
+    }
+
+    private func updateSystemAudioSilenceWarning(meetingID: Int64, isSilent: Bool) {
+        let promptID = "meeting-system-audio-silent-\(meetingID)"
+        if isSilent {
+            // Preserve a more specific permission warning if already active.
+            if activeMeetingAudioWarning?.meetingID == meetingID,
+               activeMeetingAudioWarning?.action == .openSystemAudioSettings {
+                return
+            }
+            activeMeetingAudioWarning = ActiveMeetingAudioWarning(
+                meetingID: meetingID,
+                message: "No other participants' audio detected yet. Check System Audio permission or your output device.",
+                action: .reconnectSystemAudio
+            )
+            syncAppState()
+            if !meetingNotification.isVisible {
+                _ = meetingNotification.show(
+                    promptID: promptID,
+                    title: "No system audio detected",
+                    subtitle: "Only your microphone is being captured.",
+                    actionLabel: "Reconnect audio",
+                    dismissAfter: 30,
+                    onStartRecording: { [weak self] in
+                        self?.reconnectActiveMeetingSystemAudio()
+                    }
+                )
+            }
+        } else {
+            if activeMeetingAudioWarning?.meetingID == meetingID,
+               activeMeetingAudioWarning?.action == .reconnectSystemAudio || activeMeetingAudioWarning?.action == .openSystemAudioSettings {
+                activeMeetingAudioWarning = nil
+                syncAppState()
+            }
+            if meetingNotification.currentPromptID == promptID
+                || meetingNotification.currentPromptID == "meeting-system-audio-permission-\(meetingID)" {
+                meetingNotification.close()
+            }
+        }
+    }
+
+    func reconnectActiveMeetingSystemAudio() {
+        guard let capture = meetingCapture, capture.session.isRecording else { return }
+        _ = capture.session.reconnectSystemAudio()
+    }
+
+    func dismissActiveMeetingAudioWarning(meetingID: Int64) {
+        guard activeMeetingAudioWarning?.meetingID == meetingID else { return }
+        activeMeetingAudioWarning = nil
         syncAppState()
     }
 
@@ -10091,8 +10192,25 @@ public final class MuesliController: NSObject {
                 if deferredRetentionDecision, let path = preparedRecordingSave.path {
                     self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.meetingID, path: path, title: result.title)
                 }
+                var meetingFinishedFields: [AnalyticsField: AnalyticsValue] = [.saved: .yes]
+                if let systemAudioStatus = result.systemAudioCaptureStatus {
+                    meetingFinishedFields[.system_audio_status] = systemAudioStatus
+                }
                 analytics?.finish(persistenceResult.recordingSaveError == nil ? .success : .partial,
-                    fields: [.saved: .yes])
+                    fields: meetingFinishedFields)
+                if let systemAudioStatus = result.systemAudioCaptureStatus,
+                   systemAudioStatus != .active,
+                   !result.rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await MainActor.run {
+                        self.activeMeetingAudioWarning = ActiveMeetingAudioWarning(
+                            meetingID: persistenceResult.meetingID,
+                            message: "Only your microphone was recorded in this meeting — no system audio was captured.",
+                            action: .openSystemAudioSettings,
+                            showWhenCompleted: true
+                        )
+                        self.syncAppState()
+                    }
+                }
                 if let path = preparedRecordingSave.path, !deferredRetentionDecision {
                     try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path)))
                 }
