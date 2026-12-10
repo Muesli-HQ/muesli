@@ -219,6 +219,8 @@ final class MeetingSession {
 
     private var retainedRecordingWriter: MeetingRecordingWriter?
     private var retainedRecordingWriterError: Error?
+    private let retainedRecordingDestination: URL?
+    private let retainedRecordingRecoveryReference: MeetingRecordingRecoveryReference?
     /// VAD controller for speech-boundary chunk rotation
     private var vadController: StreamingVadController?
     private var systemVadController: StreamingVadController?
@@ -302,7 +304,9 @@ final class MeetingSession {
         meetingMicRecorder: MeetingMicRecording = RouteAwareMeetingMicRecorder(),
         systemAudioCapture: SystemAudioCapturing? = nil,
         aec: MeetingNeuralAec = MeetingNeuralAec(),
-        microphoneClock: @escaping () -> Int64 = { MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()) }
+        microphoneClock: @escaping () -> Int64 = { MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()) },
+        retainedRecordingDestination: URL? = nil,
+        retainedRecordingRecoveryReference: MeetingRecordingRecoveryReference? = nil
     ) {
         self.title = title
         self.calendarEventID = calendarEventID
@@ -314,6 +318,8 @@ final class MeetingSession {
         self.meetingMicRecorder = meetingMicRecorder
         self.neuralAec = aec
         self.microphoneClock = microphoneClock
+        self.retainedRecordingDestination = retainedRecordingDestination
+        self.retainedRecordingRecoveryReference = retainedRecordingRecoveryReference
         if let systemAudioCapture {
             self.systemAudioRecorder = systemAudioCapture
         } else if config.useCoreAudioTap {
@@ -1371,7 +1377,10 @@ final class MeetingSession {
         guard config.meetingRecordingSavePolicy != .never else { return }
 
         do {
-            retainedRecordingWriter = try MeetingRecordingWriter()
+            retainedRecordingWriter = try MeetingRecordingWriter(
+                destination: retainedRecordingDestination,
+                recoveryReference: retainedRecordingRecoveryReference
+            )
         } catch {
             retainedRecordingWriterError = error
             fputs("[meeting] failed to prepare retained recording writer: \(ContentPrivacy.shared.logDescription(error))\n", stderr)

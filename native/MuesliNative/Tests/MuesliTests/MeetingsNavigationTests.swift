@@ -1,5 +1,6 @@
 import Testing
 import AppKit
+import AVFoundation
 import Foundation
 import MuesliCore
 import SQLite3
@@ -1388,6 +1389,110 @@ struct MeetingsNavigationTests {
         #expect(FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: foreignAudio).path))
         #expect(try Data(contentsOf: unreadable) == malformed)
         #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
+    }
+
+    @Test("stuck meeting recovery repairs unclosed staged WAV and attaches savedRecordingPath (#829)")
+    func recoverStagedMeetingRecordingAfterStuckStop() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Stuck Stop Meeting", calendarEventID: nil, startTime: Date())
+        try store.appendLiveTranscriptCheckpoints(meetingID: id, entries: [
+            LiveTranscriptCheckpointEntry(
+                timestampLabel: "00:00:01",
+                speaker: "You",
+                startSeconds: 1,
+                endSeconds: 3,
+                text: "Recovered transcript line"
+            )
+        ])
+        let meeting = try #require(try store.meeting(id: id))
+
+        // Simulate an unclosed staged WAV (header dataSize = 0, raw PCM flushed to disk)
+        // left behind when MeetingSession.stop() hung and the app was force-quit.
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-stuck.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000, 2000, -2000, 1500, -1500]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        let reference = MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        )
+        try reference.write(beside: stagedURL)
+
+        // Also place a foreign-DB staged file and an empty 44-byte staged file to verify scoping.
+        let foreignStaged = stagingDir.appendingPathComponent("foreign.wav")
+        try unclosedWAV.write(to: foreignStaged)
+        try MeetingRecordingRecoveryReference(
+            meetingID: 999,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path + ".other"
+        ).write(beside: foreignStaged)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .always
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+        controller.recoverStaleLiveMeetings()
+
+        let recoveredMeeting = try #require(try store.meeting(id: id))
+        #expect(recoveredMeeting.status == .completed)
+        #expect(recoveredMeeting.rawTranscript.contains("Recovered transcript line"))
+        let savedPath = try #require(recoveredMeeting.savedRecordingPath)
+        let savedURL = URL(fileURLWithPath: savedPath)
+        #expect(savedURL.deletingLastPathComponent().lastPathComponent == "meeting-recordings")
+        #expect(savedURL.pathExtension == "wav")
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: savedURL).path))
+        // Foreign staged file must remain untouched.
+        #expect(FileManager.default.fileExists(atPath: foreignStaged.path))
+        // Repaired WAV header must be readable by AVAudioFile with the full PCM length.
+        let audioFile = try AVAudioFile(forReading: savedURL)
+        #expect(audioFile.length == AVAudioFramePosition(pcmSamples.count))
+    }
+
+    @Test("staged recovery discards staged audio when retention policy is switched to never")
+    func recoverStagedMeetingRecordingHonorsNeverPolicy() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Opted Out Meeting", calendarEventID: nil, startTime: Date())
+        let meeting = try #require(try store.meeting(id: id))
+
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-optout.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        try MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        ).write(beside: stagedURL)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .never
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
     }
 
     @Test("pending model deletion blocks retry until all mutation leases end")
