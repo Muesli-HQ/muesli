@@ -556,42 +556,88 @@ struct CohereTranscribeLanguageTests {
 @Suite("CohereTranscribeUtils")
 struct CohereTranscribeUtilsTests {
 
-    @Test("single transcript returns unchanged")
-    func singleTranscript() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts(["Hello world"])
-        #expect(result == "Hello world")
+    @Test("pauseAlignedChunkRanges handles empty and short audio")
+    func pauseAlignedShortAudio() {
+        #expect(CohereTranscribeUtils.pauseAlignedChunkRanges(samples: [], maxChunkSamples: 1000).isEmpty)
+        let short = [Float](repeating: 0.5, count: 800)
+        #expect(CohereTranscribeUtils.pauseAlignedChunkRanges(samples: short, maxChunkSamples: 1000) == [0..<800])
     }
 
-    @Test("empty list returns empty string")
-    func emptyList() {
-        #expect(CohereTranscribeUtils.mergeOverlappingTranscripts([]) == "")
+    @Test("pauseAlignedChunkRanges cuts at lowest-energy valley without overlap")
+    func pauseAlignedCutsAtEnergyValley() {
+        let sampleRate = 1_000
+        let maxChunk = 35 * sampleRate
+        let search = 10 * sampleRate
+        let window = sampleRate / 10 // 100 samples
+        var samples = [Float](repeating: 0.5, count: 60 * sampleRate)
+        // Plant a 400-sample silence valley centered at 29.0s (inside [25s, 35s] search window).
+        let valleyStart = 28_800
+        let valleyEnd = 29_200
+        for i in valleyStart..<valleyEnd {
+            samples[i] = 0.0
+        }
+
+        let ranges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: maxChunk,
+            searchSamples: search,
+            energyWindowSamples: window
+        )
+
+        #expect(ranges.count == 2)
+        #expect(ranges[0].lowerBound == 0)
+        #expect(ranges[0].upperBound >= valleyStart && ranges[0].upperBound <= valleyEnd)
+        #expect(ranges[1].lowerBound == ranges[0].upperBound)
+        #expect(ranges[1].upperBound == samples.count)
+        for range in ranges {
+            #expect(range.count <= maxChunk)
+        }
     }
 
-    @Test("no overlap joins with space")
-    func noOverlap() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "The quick brown fox",
-            "jumped over the lazy dog",
-        ])
-        #expect(result == "The quick brown fox jumped over the lazy dog")
+    @Test("pauseAlignedChunkRanges covers multi-chunk audio contiguously")
+    func pauseAlignedMultiChunkContiguous() {
+        let samples = [Float](repeating: 0.25, count: 10_000)
+        let ranges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: 3_500,
+            searchSamples: 1_000,
+            energyWindowSamples: 100
+        )
+
+        #expect(ranges.count >= 3)
+        #expect(ranges.first?.lowerBound == 0)
+        #expect(ranges.last?.upperBound == samples.count)
+        for idx in 0..<ranges.count {
+            #expect(ranges[idx].count > 0)
+            #expect(ranges[idx].count <= 3_500)
+            if idx > 0 {
+                #expect(ranges[idx].lowerBound == ranges[idx - 1].upperBound)
+            }
+        }
     }
 
-    @Test("exact trigram overlap deduplicates")
-    func exactOverlap() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "I went to the store and bought some milk",
-            "and bought some milk then came home",
-        ])
-        #expect(result == "I went to the store and bought some milk then came home")
+    @Test("joinChunkTranscripts preserves repeated phrases and distinct numbers")
+    func joinChunkTranscriptsSpaced() {
+        #expect(CohereTranscribeUtils.joinChunkTranscripts([]) == "")
+        #expect(CohereTranscribeUtils.joinChunkTranscripts(["Hello world"]) == "Hello world")
+        let result = CohereTranscribeUtils.joinChunkTranscripts([
+            "Ship 10 boxes.",
+            "Ship 20 boxes.",
+            "Ship 20 boxes.",
+        ], language: .english)
+        #expect(result == "Ship 10 boxes. Ship 20 boxes. Ship 20 boxes.")
     }
 
-    @Test("case-insensitive trigram matching")
-    func caseInsensitive() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "The Model Works well",
-            "the model works well on device",
-        ])
-        #expect(result == "The Model Works well on device")
+    @Test("joinChunkTranscripts omits spaces for explicit and auto-detected CJK")
+    func joinChunkTranscriptsCJK() {
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今天天气很好。", "我们去公园吧。"], language: .chinese)
+                == "今天天气很好。我们去公园吧。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今日はいい天気です。", "公園に行きましょう。"], language: .auto)
+                == "今日はいい天気です。公園に行きましょう。"
+        )
     }
 
     @Test func cohereDistinguishesModelIDsFromSpelledControls() throws {
