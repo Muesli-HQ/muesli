@@ -5,6 +5,7 @@ import Foundation
 import MuesliCore
 import SQLite3
 import Observation
+import os
 @testable import MuesliNativeApp
 
 private actor ParticipantSuggestionTransportProbe {
@@ -1299,7 +1300,7 @@ struct MeetingsNavigationTests {
     }
 
     @Test("ordinary stop retains damaged meeting chunks instead of deleting them")
-    func stopCleanupRetainsDamagedChunks() throws {
+    func stopCleanupRetainsDamagedChunks() async throws {
         let store = try makeStore()
         let support = makeSupportDirectory()
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -1320,7 +1321,7 @@ struct MeetingsNavigationTests {
             templateSnapshot: MeetingTemplates.auto.snapshot
         )
 
-        controller.testingCleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
+        await controller.testingCleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
 
         #expect(!FileManager.default.fileExists(atPath: damaged.path))
         let recoveryDirectory = MeetingChunkRecoveryStore.directory(in: support, meetingID: meetingID)
@@ -1333,6 +1334,70 @@ struct MeetingsNavigationTests {
 
         controller.deleteMeeting(id: meetingID)
         #expect(!FileManager.default.fileExists(atPath: recoveryDirectory.path))
+    }
+
+    @Test("damaged chunk transfer runs off the main thread")
+    func chunkRecoveryTransferRunsOffMainThread() async throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let controller = makeController(dictationStore: store,
+            configStore: makeTestConfigStore(supportDirectory: support))
+        let meetingID = try insertMeeting(in: store, title: "Damaged chunks", savedRecordingPath: nil)
+        let damaged = FileManager.default.temporaryDirectory
+            .appendingPathComponent("damaged-chunk-\(UUID().uuidString)")
+            .appendingPathExtension("wav")
+        try Data([1, 2, 3, 4]).write(to: damaged)
+        let result = MeetingSessionResult(
+            title: "Damaged chunks", originalTitle: "Damaged chunks", calendarEventID: nil,
+            startTime: Date(), endTime: Date(), durationSeconds: 1,
+            rawTranscript: "", formattedNotes: "",
+            retainedRecordingURL: nil, retainedRecordingError: nil,
+            systemRecordingURL: nil, retainedChunkURLs: [damaged],
+            templateSnapshot: MeetingTemplates.auto.snapshot
+        )
+        let ranOnMainThread = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        MeetingChunkRecoveryStore.testingTransferProbe = {
+            ranOnMainThread.withLock { $0 = Thread.isMainThread }
+        }
+        defer { MeetingChunkRecoveryStore.testingTransferProbe = nil }
+
+        await controller.testingCleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
+
+        #expect(ranOnMainThread.withLock { $0 } == false)
+        #expect(!FileManager.default.fileExists(atPath: damaged.path))
+    }
+
+    @Test("failed recovery-audio removal keeps the meeting and reports the delete failure")
+    func deleteMeetingKeepsRowWhenRecoveryCleanupFails() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let controller = makeController(dictationStore: store,
+            configStore: makeTestConfigStore(supportDirectory: support))
+        let meetingID = try insertMeeting(in: store, title: "Recovery cleanup", savedRecordingPath: nil)
+        let recoveryDirectory = MeetingChunkRecoveryStore.directory(in: support, meetingID: meetingID)
+        try FileManager.default.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
+        try Data([1, 2, 3, 4]).write(to: recoveryDirectory.appendingPathComponent("damaged.wav"))
+        // Removing an entry requires write access to its parent.
+        let recoveryRoot = recoveryDirectory.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: recoveryRoot.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: recoveryRoot.path)
+            try? FileManager.default.removeItem(at: support)
+        }
+        var alerts: [String] = []
+        controller.dictationOutputTestHooks = .init(
+            pasteboard: NSPasteboard.withUniqueName(),
+            presentedAlert: { alerts.append($0) }
+        )
+
+        controller.deleteMeeting(id: meetingID)
+
+        #expect(try store.meeting(id: meetingID) != nil)
+        #expect(FileManager.default.fileExists(atPath: recoveryDirectory.path))
+        #expect(alerts == ["Couldn't Delete Meeting"])
     }
 
     @Test("recording recovery leaves newer recordings and unrelated identities untouched")

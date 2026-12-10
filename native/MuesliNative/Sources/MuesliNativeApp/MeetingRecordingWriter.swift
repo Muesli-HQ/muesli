@@ -51,6 +51,18 @@ struct MeetingRecordingRecoveryReference: Codable {
 /// directory into a per-meeting folder under the meeting recordings area.
 /// Deleting the meeting or clearing meeting history removes that folder.
 enum MeetingChunkRecoveryStore {
+    /// A damaged chunk can hold the full meeting audio, and a cross-volume
+    /// fallback copies it. Keep that IO off the main actor.
+    private static let transferQueue = DispatchQueue(
+        label: "com.muesli.meeting-chunk-recovery",
+        qos: .utility
+    )
+
+    #if DEBUG
+    /// Test seam: runs on the transfer queue before the file move/copy.
+    nonisolated(unsafe) static var testingTransferProbe: (@Sendable () -> Void)?
+    #endif
+
     static func directory(in supportDirectory: URL, meetingID: Int64) -> URL {
         supportDirectory
             .appendingPathComponent("meeting-recordings", isDirectory: true)
@@ -62,7 +74,23 @@ enum MeetingChunkRecoveryStore {
     /// that were retained. A chunk that cannot be moved stays at its original
     /// location instead of being lost.
     @discardableResult
-    static func retain(_ urls: [URL], meetingID: Int64, supportDirectory: URL) -> [URL] {
+    static func retain(_ urls: [URL], meetingID: Int64, supportDirectory: URL) async -> [URL] {
+        guard !urls.isEmpty else { return [] }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<[URL], Never>) in
+            transferQueue.async {
+                #if DEBUG
+                testingTransferProbe?()
+                #endif
+                continuation.resume(returning: retainSynchronously(
+                    urls,
+                    meetingID: meetingID,
+                    supportDirectory: supportDirectory
+                ))
+            }
+        }
+    }
+
+    private static func retainSynchronously(_ urls: [URL], meetingID: Int64, supportDirectory: URL) -> [URL] {
         guard !urls.isEmpty else { return [] }
         let files = FileManager.default
         let directory = directory(in: supportDirectory, meetingID: meetingID)
@@ -96,8 +124,12 @@ enum MeetingChunkRecoveryStore {
         return retained
     }
 
-    static func removeAll(meetingID: Int64, supportDirectory: URL) {
-        try? FileManager.default.removeItem(at: directory(in: supportDirectory, meetingID: meetingID))
+    /// Throws removal failures so callers do not report a deleted meeting while
+    /// its recovery audio survives. An absent directory is already clean.
+    static func removeAll(meetingID: Int64, supportDirectory: URL) throws {
+        let directory = directory(in: supportDirectory, meetingID: meetingID)
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        try FileManager.default.removeItem(at: directory)
     }
 }
 

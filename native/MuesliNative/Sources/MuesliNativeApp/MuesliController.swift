@@ -8143,8 +8143,10 @@ public final class MuesliController: NSObject {
                try shouldDeleteSavedMeetingRecording(at: savedRecordingPath, excluding: id) {
                 try deleteSavedMeetingRecording(at: savedRecordingPath)
             }
+            // Remove recovery audio first as well; a failure must leave the
+            // meeting in place instead of orphaning files.
+            try MeetingChunkRecoveryStore.removeAll(meetingID: id, supportDirectory: configStore.supportDirectory())
             try dictationStore.deleteMeeting(id: id)
-            MeetingChunkRecoveryStore.removeAll(meetingID: id, supportDirectory: configStore.supportDirectory())
             if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
             cleanupOrphanedMeetingWaveformCacheFiles()
             scheduleICloudSyncAfterLocalChange()
@@ -10139,6 +10141,14 @@ public final class MuesliController: NSObject {
                     self.presentErrorAlert(title: "Meeting Recording", message: message)
                 }
             }
+            // Hold processing ownership until the recovery handoff settles so a
+            // delete cannot remove the folder this transfer is filling.
+            if let meetingResult {
+                await self.cleanupTemporaryMeetingAudioFiles(
+                    for: meetingResult,
+                    meetingID: completedMeetingID ?? failedLiveMeetingID
+                )
+            }
             await MainActor.run {
                 self.removeMeetingProcessing(processingID: processingID)
                 self.backgroundMeetingProcessingCount -= 1
@@ -10153,12 +10163,6 @@ public final class MuesliController: NSObject {
                 self.historyWindowController?.reload()
                 self.syncAppState()
                 self.clearLiveMeetingTranscript(ownerID: liveMeetingID)
-                if let meetingResult {
-                    self.cleanupTemporaryMeetingAudioFiles(
-                        for: meetingResult,
-                        meetingID: completedMeetingID ?? failedLiveMeetingID
-                    )
-                }
 
                 if let completedMeetingID {
                     self.enqueueOrShowMeetingCompletionNotification(meetingID: completedMeetingID, title: meetingTitle)
@@ -10753,7 +10757,7 @@ public final class MuesliController: NSObject {
         endModelFileMutation(token)
     }
 
-    private func cleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult, meetingID: Int64?) {
+    private func cleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult, meetingID: Int64?) async {
         if let retainedRecordingURL = result.retainedRecordingURL {
             try? FileManager.default.removeItem(at: retainedRecordingURL)
             try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: retainedRecordingURL))
@@ -10766,7 +10770,7 @@ public final class MuesliController: NSObject {
         // ownership on ordinary stop; deleting the meeting or clearing meeting
         // history removes them.
         if let meetingID {
-            MeetingChunkRecoveryStore.retain(
+            await MeetingChunkRecoveryStore.retain(
                 result.retainedChunkURLs,
                 meetingID: meetingID,
                 supportDirectory: configStore.supportDirectory()
@@ -14154,8 +14158,8 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func testingCleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult, meetingID: Int64?) {
-        cleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
+    func testingCleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult, meetingID: Int64?) async {
+        await cleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
     }
 
     func testingInstallMeetingCapture(_ meeting: MeetingSession?) {
