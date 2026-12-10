@@ -240,37 +240,67 @@ struct MeetingRecordingWriterTests {
         #expect(file.length > 0)
     }
 
-    @Test("single-stream skew flushes excess audio to disk before stop for crash recovery")
-    func singleStreamSkewFlushesIncrementallyBeforeStop() throws {
+    @Test("single-stream audio flushes directly to disk before stop and stays aligned on delayed catch-up")
+    func singleStreamFlushesAndDelayedCatchUpStaysAligned() throws {
         let root = makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let stagedURL = root.appendingPathComponent("staged.wav")
-        let writer = try MeetingRecordingWriter(
-            destination: stagedURL,
-            maxPendingStreamSkewSamples: 4
-        )
-        // Append 10 mic-only samples while system audio is silent/stalled.
-        // Excess (10 - 4 = 6 samples = 12 bytes) must hit disk immediately before stop().
-        writer.appendMic([100, 200, 300, 400, 500, 600, 700, 800, 900, 1000])
+        let writer = try MeetingRecordingWriter(destination: stagedURL)
 
+        // Simulate 5 seconds of system audio arriving before any mic audio.
+        let fiveSeconds = 16_000 * 5
+        writer.appendSystem(Array(repeating: Int16(1000), count: fiveSeconds))
+
+        // Full 5s payload must already be on disk before stop() (crash-safe).
         let unclosedSize = try FileManager.default.attributesOfItem(atPath: stagedURL.path)[.size] as? Int ?? 0
-        #expect(unclosedSize == 44 + 6 * MemoryLayout<Int16>.size)
+        #expect(unclosedSize == 44 + fiveSeconds * MemoryLayout<Int16>.size)
 
-        // Simulate a hung/crashed stop by repairing the unclosed WAV directly.
+        // Now 5 seconds of delayed mic audio arrives: must mix in place at offset 0
+        // (producing exact 5s of averaged 2000, NOT 8s or 10s of shifted audio).
+        writer.appendMic(Array(repeating: Int16(3000), count: fiveSeconds))
+        let finalURL = try #require(writer.stop())
+        let samples = try readMonoPCM16WAVSamples(from: finalURL)
+        #expect(samples.count == fiveSeconds)
+        #expect(samples.first == 2000 && samples.last == 2000)
+
+        // Verify recoverStagedWAV repairs an unclosed WAV and runs beforeMove BEFORE moving.
+        let stuckURL = root.appendingPathComponent("stuck.wav")
+        let stuckWriter = try MeetingRecordingWriter(destination: stuckURL)
+        stuckWriter.appendMic([100, 200, 300, 400, 500, 600])
+        defer { stuckWriter.cancel() }
+
         let supportDirectory = root.appendingPathComponent("support", isDirectory: true)
+        var beforeMoveSawStagedStillPresent = false
         let recoveredURL = try #require(try MeetingRecordingWriter.recoverStagedWAV(
-            from: stagedURL,
+            from: stuckURL,
             meetingTitle: "Stuck Stop Recovery",
             startedAt: Date(timeIntervalSince1970: 1_711_000_000),
-            supportDirectory: supportDirectory
+            supportDirectory: supportDirectory,
+            beforeMove: { _ in
+                beforeMoveSawStagedStillPresent = FileManager.default.fileExists(atPath: stuckURL.path)
+            }
         ))
-        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(beforeMoveSawStagedStillPresent)
+        #expect(!FileManager.default.fileExists(atPath: stuckURL.path))
         #expect(try readMonoPCM16WAVSamples(from: recoveredURL) == [100, 200, 300, 400, 500, 600])
         let audioFile = try AVAudioFile(forReading: recoveredURL)
         #expect(audioFile.length == 6)
 
-        // Clean up the open writer handle safely.
-        writer.cancel()
+        // If beforeMove fails, staged WAV must remain untouched for retry on next launch.
+        let retryURL = root.appendingPathComponent("retry.wav")
+        let retryWriter = try MeetingRecordingWriter(destination: retryURL)
+        retryWriter.appendMic([100, 200])
+        defer { retryWriter.cancel() }
+        #expect(throws: NSError.self) {
+            _ = try MeetingRecordingWriter.recoverStagedWAV(
+                from: retryURL,
+                meetingTitle: "Retry",
+                startedAt: Date(timeIntervalSince1970: 1_711_000_000),
+                supportDirectory: supportDirectory,
+                beforeMove: { _ in throw NSError(domain: "test", code: 99) }
+            )
+        }
+        #expect(FileManager.default.fileExists(atPath: retryURL.path))
     }
 
     @Test("staged writer writes recovery sidecar and removes it on cancel or empty stop")

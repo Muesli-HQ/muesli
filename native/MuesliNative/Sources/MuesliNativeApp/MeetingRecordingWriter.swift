@@ -90,20 +90,14 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
         var fileHandle: FileHandle?
         var fileURL: URL?
         var bytesWritten: Int = 0
-        var pendingMic: [Int16] = []
-        var pendingSystem: [Int16] = []
+        var micSampleOffset: Int = 0
+        var systemSampleOffset: Int = 0
         var firstFrame: Int64?
         var writeFailure: Error?
     }
 
-    /// Maximum lead one stream may hold in memory before excess samples flush
-    /// directly to disk. Bounds RAM loss to ~2 seconds if the sibling stream
-    /// stalls or the process hangs before `stopRecording()`.
-    static let defaultMaxPendingStreamSkewSamples = 16_000 * 2
-
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let synchronize: (FileHandle) throws -> Void
-    private let maxPendingStreamSkewSamples: Int
 
     static func stagingDirectory(in supportDirectory: URL) -> URL {
         supportDirectory
@@ -114,11 +108,9 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
     init(
         destination: URL? = nil,
         recoveryReference: MeetingRecordingRecoveryReference? = nil,
-        maxPendingStreamSkewSamples: Int = MeetingRecordingWriter.defaultMaxPendingStreamSkewSamples,
         synchronize: @escaping (FileHandle) throws -> Void = { try $0.synchronize() }
     ) throws {
         self.synchronize = synchronize
-        self.maxPendingStreamSkewSamples = max(0, maxPendingStreamSkewSamples)
         let fileURL: URL
         if let destination {
             try FileManager.default.createDirectory(
@@ -133,7 +125,7 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
             fileURL = tempDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
         }
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-        guard let fileHandle = FileHandle(forWritingAtPath: fileURL.path) else {
+        guard let fileHandle = FileHandle(forUpdatingAtPath: fileURL.path) else {
             throw NSError(
                 domain: "MeetingRecordingWriter",
                 code: 1,
@@ -207,7 +199,6 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
 
     func stopRecording() -> MeetingRecordingStopResult {
         lock.withLock { state in
-            writeMixedSamples(state: &state, flushAll: true)
             let result = closeFile(state: &state)
             guard let result else { return MeetingRecordingStopResult(recordingURL: nil, error: nil) }
             if result.bytes == 0 {
@@ -244,7 +235,9 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
 
     func markPauseBoundary() {
         lock.withLock { state in
-            writeMixedSamples(state: &state, flushAll: true)
+            let aligned = max(state.micSampleOffset, state.systemSampleOffset)
+            state.micSampleOffset = aligned
+            state.systemSampleOffset = aligned
         }
     }
 
@@ -310,13 +303,16 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
     }
 
     /// Synchronously repairs an unclosed staged WAV from a crashed/hung meeting
-    /// and moves it into `meeting-recordings/`. Returns `nil` when the file has
-    /// no recoverable PCM payload (e.g. only an empty 44-byte header).
+    /// and moves it into `meeting-recordings/`. `beforeMove` runs with the
+    /// resolved destination URL *before* the file is moved so callers can persist
+    /// a crash-safe destination recovery sidecar first. Returns `nil` when the
+    /// file has no recoverable PCM payload (e.g. only an empty 44-byte header).
     static func recoverStagedWAV(
         from stagedURL: URL,
         meetingTitle: String,
         startedAt: Date,
-        supportDirectory: URL
+        supportDirectory: URL,
+        beforeMove: (URL) throws -> Void = { _ in }
     ) throws -> URL? {
         guard try WavWriter.repairIncrementalWAV(at: stagedURL) != nil else {
             return nil
@@ -339,57 +335,72 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             destinationURL = recordingsDirectory.appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(8)).wav")
         }
-        try FileManager.default.moveItem(at: stagedURL, to: destinationURL)
+        try beforeMove(destinationURL)
+        do {
+            try FileManager.default.moveItem(at: stagedURL, to: destinationURL)
+        } catch {
+            try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: destinationURL))
+            throw error
+        }
         return destinationURL
     }
 
+    /// Writes samples directly to disk at this stream's timeline cursor.
+    /// If the sibling stream already wrote ahead at those offsets, mixes in place
+    /// so delayed catch-up stays sample-aligned with zero duration stretch and
+    /// zero audio held in RAM across a hang or crash.
     private func append(_ samples: [Int16], toMic: Bool) {
         guard !samples.isEmpty else { return }
         lock.withLock { state in
-            if toMic {
-                state.pendingMic.append(contentsOf: samples)
-            } else {
-                state.pendingSystem.append(contentsOf: samples)
+            guard let handle = state.fileHandle, state.writeFailure == nil else { return }
+            var currentOffset = toMic ? state.micSampleOffset : state.systemSampleOffset
+            let otherOffset = toMic ? state.systemSampleOffset : state.micSampleOffset
+            let overlapCount = currentOffset < otherOffset ? min(samples.count, otherOffset - currentOffset) : 0
+
+            do {
+                if overlapCount > 0 {
+                    let byteOffset = UInt64(44 + currentOffset * MemoryLayout<Int16>.size)
+                    let byteCount = overlapCount * MemoryLayout<Int16>.size
+                    try handle.seek(toOffset: byteOffset)
+                    let existingData = try handle.read(upToCount: byteCount) ?? Data()
+                    let existingCount = existingData.count / MemoryLayout<Int16>.size
+                    var mixed = [Int16]()
+                    mixed.reserveCapacity(overlapCount)
+                    existingData.withUnsafeBytes { rawBuffer in
+                        let existing = rawBuffer.bindMemory(to: Int16.self)
+                        for index in 0..<overlapCount {
+                            if index < existingCount {
+                                let prior = Int(Int16(littleEndian: existing[index]))
+                                let incoming = Int(samples[index])
+                                mixed.append(Int16(clamping: (prior + incoming) / 2).littleEndian)
+                            } else {
+                                mixed.append(samples[index].littleEndian)
+                            }
+                        }
+                    }
+                    try handle.seek(toOffset: byteOffset)
+                    try mixed.withUnsafeBufferPointer { try handle.write(contentsOf: Data(buffer: $0)) }
+                    currentOffset += overlapCount
+                }
+
+                if overlapCount < samples.count {
+                    let tailOffset = UInt64(44 + currentOffset * MemoryLayout<Int16>.size)
+                    let tail = samples[overlapCount...].map(\.littleEndian)
+                    try handle.seek(toOffset: tailOffset)
+                    try tail.withUnsafeBufferPointer { try handle.write(contentsOf: Data(buffer: $0)) }
+                    currentOffset += tail.count
+                }
+
+                if toMic {
+                    state.micSampleOffset = currentOffset
+                } else {
+                    state.systemSampleOffset = currentOffset
+                }
+                state.bytesWritten = max(state.bytesWritten, currentOffset * MemoryLayout<Int16>.size)
+            } catch {
+                state.writeFailure = error
             }
-            writeMixedSamples(state: &state, flushAll: false)
         }
-    }
-
-    private func writeMixedSamples(state: inout State, flushAll: Bool) {
-        let pairedCount = flushAll
-            ? max(state.pendingMic.count, state.pendingSystem.count)
-            : min(state.pendingMic.count, state.pendingSystem.count)
-        if pairedCount > 0 {
-            let mixedSamples = Self.mix(
-                mic: Array(state.pendingMic.prefix(pairedCount)),
-                system: Array(state.pendingSystem.prefix(pairedCount))
-            )
-            state.pendingMic.removeFirst(min(pairedCount, state.pendingMic.count))
-            state.pendingSystem.removeFirst(min(pairedCount, state.pendingSystem.count))
-            writePCM(mixedSamples, state: &state)
-        }
-
-        guard !flushAll else { return }
-        // Bound single-stream buffering when the sibling stream stalls or lags
-        // so crash/hang recovery preserves all but the trailing skew window.
-        if state.pendingMic.count > maxPendingStreamSkewSamples, state.pendingSystem.isEmpty {
-            let excess = state.pendingMic.count - maxPendingStreamSkewSamples
-            let leading = Array(state.pendingMic.prefix(excess))
-            state.pendingMic.removeFirst(excess)
-            writePCM(leading, state: &state)
-        } else if state.pendingSystem.count > maxPendingStreamSkewSamples, state.pendingMic.isEmpty {
-            let excess = state.pendingSystem.count - maxPendingStreamSkewSamples
-            let leading = Array(state.pendingSystem.prefix(excess))
-            state.pendingSystem.removeFirst(excess)
-            writePCM(leading, state: &state)
-        }
-    }
-
-    private func writePCM(_ samples: [Int16], state: inout State) {
-        guard !samples.isEmpty else { return }
-        let pcmData = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-        state.fileHandle?.write(pcmData)
-        state.bytesWritten += pcmData.count
     }
 
     private static func fileNamePrefix(for date: Date, title: String) -> String {
@@ -408,24 +419,6 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
             .lowercased()
 
         return slug.isEmpty ? timestamp : "\(timestamp)-\(slug)"
-    }
-
-    private static func mix(mic: [Int16], system: [Int16]) -> [Int16] {
-        let maxCount = max(mic.count, system.count)
-        var output = [Int16]()
-        output.reserveCapacity(maxCount)
-
-        for index in 0..<maxCount {
-            let hasMic = index < mic.count
-            let hasSystem = index < system.count
-            let micValue = hasMic ? Int(mic[index]) : 0
-            let systemValue = hasSystem ? Int(system[index]) : 0
-            let contributors = (hasMic ? 1 : 0) + (hasSystem ? 1 : 0)
-            let averaged = contributors == 0 ? 0 : (micValue + systemValue) / contributors
-            output.append(Int16(clamping: averaged))
-        }
-
-        return output
     }
 
     private static func transcodeWAVToM4AAsync(sourceURL: URL, destinationURL: URL) async throws {

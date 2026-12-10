@@ -10642,6 +10642,13 @@ public final class MuesliController: NSObject {
                 let stagedPath = String(referenceURL.path.dropLast(MeetingRecordingRecoveryReference.suffix.count))
                 let stagedURL = URL(fileURLWithPath: stagedPath)
 
+                // Honor opt-out if the user switched to "Never" before the stuck stop.
+                if config.meetingRecordingSavePolicy == .never {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    try FileManager.default.removeItem(at: referenceURL)
+                    continue
+                }
+
                 guard let meeting = try dictationStore.meeting(id: reference.meetingID),
                       meeting.startTime == reference.startTime else {
                     try? FileManager.default.removeItem(at: stagedURL)
@@ -10667,23 +10674,27 @@ public final class MuesliController: NSObject {
                 }
 
                 let startedAt = timestampFormatter.date(from: meeting.startTime) ?? Date()
-                guard let recoveredURL = try MeetingRecordingWriter.recoverStagedWAV(
+                // Persist the destination recovery sidecar BEFORE moving the WAV out of
+                // staging so a crash or write failure between steps can never orphan audio.
+                let recoveredURL = try MeetingRecordingWriter.recoverStagedWAV(
                     from: stagedURL,
                     meetingTitle: meeting.title,
                     startedAt: startedAt,
-                    supportDirectory: supportDirectory
-                ) else {
+                    supportDirectory: supportDirectory,
+                    beforeMove: { destinationURL in
+                        try MeetingRecordingRecoveryReference(
+                            meetingID: reference.meetingID,
+                            startTime: reference.startTime,
+                            databasePath: reference.databasePath,
+                            pendingRetentionDecision: reference.pendingRetentionDecision
+                        ).write(beside: destinationURL)
+                    }
+                )
+                guard recoveredURL != nil else {
                     try? FileManager.default.removeItem(at: stagedURL)
                     try FileManager.default.removeItem(at: referenceURL)
                     continue
                 }
-
-                try MeetingRecordingRecoveryReference(
-                    meetingID: reference.meetingID,
-                    startTime: reference.startTime,
-                    databasePath: reference.databasePath,
-                    pendingRetentionDecision: reference.pendingRetentionDecision
-                ).write(beside: recoveredURL)
                 try FileManager.default.removeItem(at: referenceURL)
             } catch {
                 fputs("[muesli-native] staged recording recovery deferred: \(ContentPrivacy.shared.logDescription(error))\n", stderr)

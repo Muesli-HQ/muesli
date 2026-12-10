@@ -1435,7 +1435,11 @@ struct MeetingsNavigationTests {
             databasePath: store.resolvedDatabaseURL.standardizedFileURL.path + ".other"
         ).write(beside: foreignStaged)
 
-        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .always
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
         controller.recoverRetainedMeetingRecordings()
         controller.recoverStaleLiveMeetings()
 
@@ -1454,6 +1458,41 @@ struct MeetingsNavigationTests {
         // Repaired WAV header must be readable by AVAudioFile with the full PCM length.
         let audioFile = try AVAudioFile(forReading: savedURL)
         #expect(audioFile.length == AVAudioFramePosition(pcmSamples.count))
+    }
+
+    @Test("staged recovery discards staged audio when retention policy is switched to never")
+    func recoverStagedMeetingRecordingHonorsNeverPolicy() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Opted Out Meeting", calendarEventID: nil, startTime: Date())
+        let meeting = try #require(try store.meeting(id: id))
+
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-optout.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        try MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        ).write(beside: stagedURL)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .never
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
     }
 
     @Test("pending model deletion blocks retry until all mutation leases end")
