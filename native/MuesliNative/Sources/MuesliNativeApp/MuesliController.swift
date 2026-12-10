@@ -813,10 +813,7 @@ public final class MuesliController: NSObject {
     private var micEpisodeTelemetryGate = RecentMeetingIdentityGate()
     private var liveMeetingTranscriptGeneration: UUID?
     private var lastRecordingTemplateSelection: (meetingID: Int64, template: MeetingTemplateSnapshot)?
-    private var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
-    /// A persistent chunk-write failure outranks transient mic-health warnings
-    /// and stays visible until the meeting stops.
-    private var activeMeetingWriteFailureWarning: ActiveMeetingAudioWarning?
+    private var meetingAudioWarnings = ActiveMeetingAudioWarningState()
     private var liveMeetingTitleCache: [Int64: String] = [:]
     private var liveManualNotesCache: [Int64: String] = [:]
     private var liveManualNotesLastPersistedAt: [Int64: Date] = [:]
@@ -1643,7 +1640,7 @@ public final class MuesliController: NSObject {
             capture.session.discard()
             resolveLiveMeetingAfterStopFailure(id: capture.id)
         }
-        activeMeetingAudioWarning = nil
+        meetingAudioWarnings.reset()
         endMeetingActivity()
         activeDictationAudioSessionID = nil
         dictationAudioSessionManager.cancel(reason: "shutdown")
@@ -2129,7 +2126,7 @@ public final class MuesliController: NSObject {
         appState.isMeetingRecordingPaused = isMeetingRecordingPaused()
         appState.isMeetingStarting = isStartingMeetingRecording
         appState.meetingStartStatus = meetingStartStatus
-        appState.activeMeetingAudioWarning = activeMeetingAudioWarning
+        appState.activeMeetingAudioWarning = meetingAudioWarnings.displayed
         indicator.setMeetingRecordingPaused(appState.isMeetingRecordingPaused, config: config)
         appState.isChatGPTAuthenticated = chatGPTAuth.isAuthenticated
         appState.isOpenRouterAuthenticated = openRouterAuth.isAuthenticated
@@ -8571,7 +8568,7 @@ public final class MuesliController: NSObject {
             persistCalendarAttendees(for: calendarOccurrence, meetingID: meetingID)
             installMeetingCapture(id: meetingID, title: title, calendarEventID: resolvedCalendarEventID,
                 occurrence: calendarOccurrence, backend: meetingBackend, templateSnapshot: templateSnapshot)
-            activeMeetingAudioWarning = nil
+            meetingAudioWarnings.beginCapture(meetingID: meetingID)
             syncAppState()
             if openDocument {
                 showMeetingDocument(id: meetingID)
@@ -8742,7 +8739,7 @@ public final class MuesliController: NSObject {
         // REUSE the existing row — do NOT call createLiveMeeting.
         installMeetingCapture(id: meetingID, title: meeting.title, calendarEventID: meeting.calendarEventID,
             occurrence: meeting.calendarOccurrence, backend: meetingBackend, templateSnapshot: meetingTemplateSnapshot(for: meeting))
-        activeMeetingAudioWarning = nil
+        meetingAudioWarnings.beginCapture(meetingID: meetingID)
         syncAppState()
 
         armMeetingAutoStop(
@@ -9716,9 +9713,7 @@ public final class MuesliController: NSObject {
         indicator.setMeetingRecording(false, config: config)
         // Terminal telemetry may arrive after capture has entered stopping.
         micEpisodeTelemetryGate.authorize(meetingID)
-        if activeMeetingAudioWarning?.meetingID == meetingID {
-            activeMeetingAudioWarning = nil
-        }
+        meetingAudioWarnings.endCapture(meetingID: meetingID)
         resolveLiveMeetingAfterDiscard(id: meetingID, resolution: resolution)
     }
 
@@ -9797,9 +9792,7 @@ public final class MuesliController: NSObject {
             updateMeetingStatusAndScheduleSync(id: id, status: .completed)
         }
         pendingResumePriorTranscript[id] = nil
-        if activeMeetingAudioWarning?.meetingID == id {
-            activeMeetingAudioWarning = nil
-        }
+        meetingAudioWarnings.endCapture(meetingID: id)
         syncAppState()
         return true
     }
@@ -9824,9 +9817,7 @@ public final class MuesliController: NSObject {
             clearCachedMeetingManualNotes(id: id)
             clearCachedMeetingTitle(id: id)
         }
-        if activeMeetingAudioWarning?.meetingID == id {
-            activeMeetingAudioWarning = nil
-        }
+        meetingAudioWarnings.endCapture(meetingID: id)
         syncAppState()
     }
 
@@ -9851,9 +9842,7 @@ public final class MuesliController: NSObject {
             clearCachedMeetingManualNotes(id: id)
             clearCachedMeetingTitle(id: id)
         }
-        if activeMeetingAudioWarning?.meetingID == id {
-            activeMeetingAudioWarning = nil
-        }
+        meetingAudioWarnings.endCapture(meetingID: id)
         syncAppState()
     }
 
@@ -9935,20 +9924,16 @@ public final class MuesliController: NSObject {
     }
 
     private func updateActiveMeetingAudioWarning(meetingID: Int64, health: MeetingMicHealthSnapshot) {
-        if activeMeetingWriteFailureWarning?.meetingID != meetingID {
-            activeMeetingWriteFailureWarning = nil
-        }
-        let nextWarning = health.warningMessage.map {
-            ActiveMeetingAudioWarning(meetingID: meetingID, message: $0)
-        } ?? activeMeetingWriteFailureWarning
-        guard activeMeetingAudioWarning != nextWarning else { return }
-        activeMeetingAudioWarning = nextWarning
+        let previous = meetingAudioWarnings.displayed
+        meetingAudioWarnings.noteHealth(meetingID: meetingID, health: health)
+        guard meetingAudioWarnings.displayed != previous else { return }
         syncAppState()
     }
 
     private func showMeetingRecordingWriteFailure(_ failure: MeetingRecordingWriteFailure, meetingID: Int64) {
         let warning = ActiveMeetingAudioWarning(meetingID: meetingID, message: failure.userMessage)
-        activeMeetingWriteFailureWarning = warning
+        let previous = meetingAudioWarnings.displayed
+        meetingAudioWarnings.noteWriteFailure(warning)
         recordDiagnosticIncident(
             kind: .meetingRecordingSaveFailed,
             severity: .warning,
@@ -9956,8 +9941,7 @@ public final class MuesliController: NSObject {
             error: failure.underlyingError,
             promptUser: false
         )
-        guard activeMeetingAudioWarning != warning else { return }
-        activeMeetingAudioWarning = warning
+        guard meetingAudioWarnings.displayed != previous else { return }
         syncAppState()
     }
 
@@ -10023,9 +10007,7 @@ public final class MuesliController: NSObject {
             micEpisodeTelemetryGate.authorize(liveMeetingID)
         }
 
-        if let liveMeetingID, activeMeetingAudioWarning?.meetingID == liveMeetingID {
-            activeMeetingAudioWarning = nil
-        }
+        if let liveMeetingID { meetingAudioWarnings.endCapture(meetingID: liveMeetingID) }
         backgroundMeetingProcessingCount += 1
         meetingMonitor.suppressWhileActive()
         meetingMonitor.refreshState()
@@ -10183,7 +10165,8 @@ public final class MuesliController: NSObject {
     }
 
     private func beginMeetingCaptureShutdown(session: MeetingSession) {
-        guard meetingCapture?.session === session else { return }
+        guard let capture = meetingCapture, capture.session === session else { return }
+        meetingAudioWarnings.endCapture(meetingID: capture.id)
         removeMeetingSystemStopObservers()
         session.beginStoppingCapture()
         meetingMonitor.suppressWhileActive()
@@ -10774,6 +10757,9 @@ public final class MuesliController: NSObject {
         if let systemRecordingURL = result.systemRecordingURL {
             try? FileManager.default.removeItem(at: systemRecordingURL)
         }
+        // Damaged chunks were handed over with the result; they follow the
+        // meeting audio lifecycle instead of outliving an explicit delete.
+        for url in result.retainedChunkURLs { try? FileManager.default.removeItem(at: url) }
     }
 
     private func cleanupTemporaryDirectory(named directoryName: String, logDescription: String) {
@@ -14835,28 +14821,35 @@ public final class MuesliController: NSObject {
         let privacy = dictationPrivacy
         let start = startedAt ?? Date()
         let modelName = selectedBackend.label
-        let recoveredAudioURL = failure.recoveredAudioURL
-        let durationSeconds = failure.durationSeconds
-        Task { @MainActor in
-            do {
-                let record = try await Task.detached {
-                    try ContentPrivacy.$session.withValue(privacy) {
-                        try store.save(
-                            wavURL: recoveredAudioURL,
-                            startedAt: start,
-                            durationSeconds: durationSeconds,
-                            modelName: modelName,
-                            failureMessage: "Recording stopped because the disk is full."
-                        )
-                    }
-                }.value
+        // Own the async save like any other audio import: clearing history must
+        // not race a recovery copy that could repopulate the directory, and
+        // shutdown must wait for it.
+        let saveID = UUID()
+        appState.activeAudioImportCount += 1
+        pendingDictationAudioSaves[saveID] = Task {
+            defer {
+                appState.activeAudioImportCount -= 1
+                pendingDictationAudioSaves[saveID] = nil
+            }
+            let outcome = await PartialDictationRecovery.save(
+                failure,
+                startedAt: start,
+                modelName: modelName,
+                store: store,
+                privacy: privacy,
+                permits: { ContentPrivacy.shared.permits($0) }
+            )
+            switch outcome {
+            case .saved(let record):
                 await refreshFailedDictations()
                 guard !isShuttingDown else { return }
                 presentFailedDictation(record)
-            } catch {
+            case .retainedForManualRecovery(let url):
                 guard !isShuttingDown else { return }
-                fputs("[dictation-recovery] could not save partial recording: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
-                presentUnsavedDictationRecovery(recoveredAudioURL)
+                fputs("[dictation-recovery] could not save partial recording\n", stderr)
+                presentUnsavedDictationRecovery(url)
+            case .discarded:
+                await refreshFailedDictations()
             }
         }
     }

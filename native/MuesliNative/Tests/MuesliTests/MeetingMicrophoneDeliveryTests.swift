@@ -744,6 +744,131 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(!savedPCM.isEmpty)
     }
 
+    @Test("a damaged chunk retained after rotation is deleted by an explicit discard")
+    func discardRemovesRetainedChunk() async throws {
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        let session = MeetingSession(title: "Discard retained chunk", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(), templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: ContractSystemAudio(), aec: MeetingNeuralAec())
+        var pcmWrites = 0
+        session.testingChunkWriteData = { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        }
+        let retainedLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        let reported = DispatchSemaphore(value: 0)
+        session.onRecordingWriteFailure = { failure in
+            retainedLock.withLock { $0 = failure.retainedAudioURL }
+            reported.signal()
+        }
+        try await session.testingStartCapture()
+        let samples = Array(repeating: Int16(1_000), count: 1_024)
+        mic.onRawPCMSamples?(.init(samples: samples, startFrame: 0, admitted: true))
+        session.testingPipelineBarrier()
+        mic.onRawPCMSamples?(.init(samples: samples, startFrame: 1_024, admitted: true))
+        session.testingPipelineBarrier()
+        #expect(reported.wait(timeout: .now() + 2) == .success)
+
+        // Rotation detaches the failed chunk from the recorder's cancel path.
+        session.testingRotateMicChunk()
+        let retained = try #require(retainedLock.withLock { $0 })
+        #expect(FileManager.default.fileExists(atPath: retained.path))
+
+        session.discard()
+        await session.testingWaitForDiscard()
+        #expect(!FileManager.default.fileExists(atPath: retained.path))
+    }
+
+    @Test("a failed chunk write still advances live streaming boundaries and timestamps")
+    func failedChunkWriteKeepsStreamingBoundariesAligned() async throws {
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        var config = AppConfig()
+        config.enableLiveStreamingPartials = true
+        config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.appleSpeech.rawValue
+        let session = MeetingSession(title: "Write failure boundaries", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: ContractSystemAudio(), aec: MeetingNeuralAec())
+        let failing = OSAllocatedUnfairLock(initialState: true)
+        session.testingChunkWriteData = { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            if failing.withLock({ $0 }) {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        }
+        let retainedLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        session.onRecordingWriteFailure = { failure in
+            retainedLock.withLock { $0 = failure.retainedAudioURL }
+        }
+
+        let engine = BoundaryTextPartialEngine()
+        let partial = MeetingStreamingPartialSession(engine: engine, label: "boundary")
+        await partial.connect()
+        let transcripts = OSAllocatedUnfairLock<[[SpeechSegment]]>(initialState: [])
+        let transcribed = DispatchSemaphore(value: 0)
+        session.onChunkTranscribed = { segments, speaker in
+                guard speaker == "You" else { return }
+            transcripts.withLock { $0.append(segments) }
+            transcribed.signal()
+        }
+        try await session.testingStartCapture()
+        defer {
+            session.discard()
+            partial.stop()
+            if let retained = retainedLock.withLock({ $0 }) { try? FileManager.default.removeItem(at: retained) }
+        }
+        session.testingInstallMicPartial(partial)
+
+        let samples = Array(repeating: Int16(1_000), count: MeetingStreamingPartialSession.feedSamples)
+
+        // First boundary: the chunk append failed, so the WAV is retained and
+        // cannot be transcribed. The live text boundary must still move.
+        mic.onRawPCMSamples?(.init(samples: samples, startFrame: 0, admitted: true))
+        session.testingPipelineBarrier()
+        #expect(engine.processed.wait(timeout: .now() + 5) == .success)
+        session.testingRotateMicChunk()
+        #expect(transcribed.wait(timeout: .now() + 5) == .success)
+
+        // Disk space recovers: the next chunk is written and transcribed.
+        failing.withLock { $0 = false }
+        mic.onRawPCMSamples?(.init(samples: samples, startFrame: Int64(samples.count), admitted: true))
+        session.testingPipelineBarrier()
+        #expect(engine.processed.wait(timeout: .now() + 5) == .success)
+        session.testingRotateMicChunk()
+        #expect(transcribed.wait(timeout: .now() + 5) == .success)
+
+        let captured = transcripts.withLock { $0 }
+        #expect(captured.count == 2)
+        #expect(captured[0].first?.text == "alpha")
+        #expect(captured[1].first?.text == "beta")
+        #expect(captured[0].first?.start == 0)
+        let secondStart = try #require(captured[1].first?.start)
+        #expect(secondStart > 0)
+        #expect(secondStart < 1) // The second interval, not a re-labeled first one.
+    }
+
     @Test("session pause drains admitted PCM before chunk rotation and AEC reset",
           arguments: ["stream", "queue", "fallback"], ["paused", "resume", "rapid", "stop", "discard"])
     func sessionPauseBoundary(backend: String, ending: String) async throws {
@@ -1578,5 +1703,30 @@ private actor ExclusionPartialEngine: MeetingStreamingPartialEngine {
     private(set) var samples: [Float] = []
     func setPartialHandler(_ handler: @escaping @Sendable (String) -> Void) {}
     func process(samples: [Float]) { self.samples += samples }
+    func shutdown() {}
+}
+
+/// Emits a growing inline transcript, one word per processed audio chunk.
+private final class BoundaryTextPartialEngine: MeetingStreamingPartialEngine, @unchecked Sendable {
+    private struct State {
+        var text = ""
+        var handler: (@Sendable (String) -> Void)?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    let processed = DispatchSemaphore(value: 0)
+
+    func setPartialHandler(_ handler: @escaping @Sendable (String) -> Void) async {
+        state.withLock { $0.handler = handler }
+    }
+
+    func process(samples: [Float]) async throws {
+        let update = state.withLock { s -> (String, (@Sendable (String) -> Void)?) in
+            s.text += s.text.isEmpty ? "alpha" : " beta"
+            return (s.text, s.handler)
+        }
+        update.1?(update.0)
+        processed.signal()
+    }
+
     func shutdown() {}
 }

@@ -121,6 +121,9 @@ struct MeetingSessionResult {
     let retainedRecordingURL: URL?
     let retainedRecordingError: Error?
     let systemRecordingURL: URL?
+    /// Damaged chunks retained for repair. The owner manages their cleanup;
+    /// they are never handed to the transcribe-then-delete pipeline.
+    var retainedChunkURLs: [URL] = []
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
 }
@@ -150,6 +153,7 @@ extension MeetingSessionResult {
             retainedRecordingURL: retainedRecordingURL,
             retainedRecordingError: retainedRecordingError,
             systemRecordingURL: systemRecordingURL,
+            retainedChunkURLs: retainedChunkURLs,
             templateSnapshot: templateSnapshot,
             visualContext: newVisualContext ?? visualContext
         )
@@ -248,6 +252,9 @@ final class MeetingSession {
     private let micChunkHealthTracker = MeetingTranscriptChunkHealthTracker()
     private let systemChunkHealthTracker = MeetingTranscriptChunkHealthTracker()
     private let recordingWriteFailureReported = OSAllocatedUnfairLock(initialState: false)
+    /// Damaged chunks retained for repair. Guarded by chunkRotationQueue: every
+    /// producer and consumer runs there (rotation, stop, discard).
+    private var retainedChunkURLs: [URL] = []
     private let systemStreamingCoverageIsComplete = OSAllocatedUnfairLock(initialState: true)
     private let micHealthTracker = MeetingMicHealthTracker()
     private let micRecoveryCoordinator = MeetingMicRecoveryCoordinator()
@@ -807,17 +814,19 @@ final class MeetingSession {
 
     private func discardPipeline() {
         Task { await screenContextCollector.stopAndDrain() }
-        let (rawRecorder, systemRecorder, micDiarizationRecorder) = chunkRotationQueue.sync {
-            () -> (PCMChunkRecorder?, PCMChunkRecorder?, PCMChunkRecorder?) in
+        let (rawRecorder, systemRecorder, micDiarizationRecorder, retainedChunks) = chunkRotationQueue.sync {
+            () -> (PCMChunkRecorder?, PCMChunkRecorder?, PCMChunkRecorder?, [URL]) in
             chunkTimingTracker.discard()
             systemChunkTimingTracker.discard()
             let rawRecorder = rawMicChunkRecorder
             let systemRecorder = systemChunkRecorder
             let micDiarizationRecorder = self.micDiarizationRecorder
+            let retainedChunks = retainedChunkURLs
+            retainedChunkURLs.removeAll()
             rawMicChunkRecorder = nil
             systemChunkRecorder = nil
             self.micDiarizationRecorder = nil
-            return (rawRecorder, systemRecorder, micDiarizationRecorder)
+            return (rawRecorder, systemRecorder, micDiarizationRecorder, retainedChunks)
         }
         // Same contract as stop(): the queue barrier above drains pending
         // sample callbacks; only then is episode state final.
@@ -834,6 +843,10 @@ final class MeetingSession {
         rawRecorder?.cancel()
         systemRecorder?.cancel()
         micDiarizationRecorder?.cancel()
+        // Deleting the meeting's captured audio must include chunks retained
+        // after a write failure; rotation already detached them from the
+        // recorder's cancel path.
+        for url in retainedChunks { try? FileManager.default.removeItem(at: url) }
         meetingMicRecorder.onRawPCMSamples = nil
         systemAudioRecorder.onPCMSamples = nil
         systemAudioRecorder.onRouteChange = nil
@@ -875,7 +888,7 @@ final class MeetingSession {
         systemAudioRecorder.onPCMSamples = nil
         systemAudioRecorder.onRouteChange = nil
         var micDiarizationURL: URL?
-        let (meetingStart, lastChunkTiming, lastRawMicURL, lastSystemChunkTiming, lastSystemChunkURL) = chunkRotationQueue.sync { () -> (Date, MeetingChunkTimingSnapshot?, URL?, MeetingChunkTimingSnapshot?, URL?) in
+        let (meetingStart, lastChunkTiming, lastRawMicURL, lastSystemChunkTiming, lastSystemChunkURL, retainedChunks) = chunkRotationQueue.sync { () -> (Date, MeetingChunkTimingSnapshot?, URL?, MeetingChunkTimingSnapshot?, URL?, [URL]) in
             captureLifecycle.finishMicrophoneDelivery()
 
             // Flush partial AEC frame before stopping chunk recorder
@@ -890,7 +903,11 @@ final class MeetingSession {
             micDiarizationRecorder = nil
             let lastChunkTiming = chunkTimingTracker.finish()
             let lastSystemChunkTiming = systemChunkTimingTracker.finish()
-            return (meetingStart, lastChunkTiming, lastRawMicURL, lastSystemChunkTiming, lastSystemChunkURL)
+            // Hand retained damaged chunks to the owner with the finished
+            // result; rotation detached them from recorder cleanup.
+            let retainedChunks = retainedChunkURLs
+            retainedChunkURLs.removeAll()
+            return (meetingStart, lastChunkTiming, lastRawMicURL, lastSystemChunkTiming, lastSystemChunkURL, retainedChunks)
         }
         defer {
             if let micDiarizationURL {
@@ -1190,6 +1207,7 @@ final class MeetingSession {
             retainedRecordingURL: retainedRecordingURL,
             retainedRecordingError: retainedRecordingWriterError,
             systemRecordingURL: systemAudioURL,
+            retainedChunkURLs: retainedChunks,
             templateSnapshot: templateSnapshot,
             visualContext: visualContext.isEmpty ? nil : visualContext
         )
@@ -1230,6 +1248,9 @@ final class MeetingSession {
     private func usableChunkURL(_ chunk: PCMChunkRecorder.Chunk?, source: String) -> URL? {
         guard let chunk else { return nil }
         guard chunk.headerFinalized, !chunk.writeFailed else {
+            if !retainedChunkURLs.contains(chunk.url) {
+                retainedChunkURLs.append(chunk.url)
+            }
             fputs("[meeting] retaining damaged \(source) chunk for repair at \(chunk.url.path)\n", stderr)
             return nil
         }
@@ -1251,19 +1272,20 @@ final class MeetingSession {
         guard let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
-        guard let rawChunkURL = usableChunkURL(rawMicChunkRecorder?.rotateFile(), source: "mic") else {
-            return
-        }
+        guard let micChunkRecorder = rawMicChunkRecorder else { return }
+        let rawChunkURL = micChunkRecorder.rotateFile().flatMap { usableChunkURL($0, source: "mic") }
 
         #if DEBUG
-        if let testingConsumeChunk {
+        if let testingConsumeChunk, let rawChunkURL {
             testingConsumeChunk("mic", rawChunkURL, chunkTiming)
             try? FileManager.default.removeItem(at: rawChunkURL)
             return
         }
         #endif
 
-        // Transcribe the completed chunk async
+        // Transcribe the completed chunk async. The streaming text boundary is
+        // committed even when this WAV cannot be transcribed, so later chunks
+        // do not inherit this interval's text and timestamps.
         let chunkOffset = chunkTiming.startTimeSeconds
 
         fputs("[meeting] rotating raw mic chunk at offset=\(String(format: "%.0f", chunkOffset))s\n", stderr)
@@ -1272,13 +1294,14 @@ final class MeetingSession {
         partialSession?.markSegmentBoundary(id: segmentID)
         let task = Task { [weak self] () -> [SpeechSegment] in
             defer {
-                try? FileManager.default.removeItem(at: rawChunkURL)
+                if let rawChunkURL { try? FileManager.default.removeItem(at: rawChunkURL) }
             }
             guard let self else { return [] }
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
                 await self.appleStreamingText(session: partialSession, id: segmentID)
             }, recordedAudio: {
-                await self.transcribeMicChunk(rawURL: rawChunkURL, chunkTiming: chunkTiming, isFinalChunk: false)
+                guard let rawChunkURL else { return [] }
+                return await self.transcribeMicChunk(rawURL: rawChunkURL, chunkTiming: chunkTiming, isFinalChunk: false)
             })
         }
         let (registered, retireID) = micChunkCollector.add(task, id: segmentID)
@@ -1306,7 +1329,7 @@ final class MeetingSession {
             }
         } else {
             task.cancel()
-            cleanupTemporaryChunkURLs(rawChunkURL)
+            if let rawChunkURL { cleanupTemporaryChunkURLs(rawChunkURL) }
         }
     }
 
@@ -1318,14 +1341,14 @@ final class MeetingSession {
 
     private func rotateSystemChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        guard let chunk = systemChunkRecorder?.rotateFile(),
-              let chunkTiming = systemChunkTimingTracker.rotate(),
-              let chunkURL = usableChunkURL(chunk, source: "system") else {
+        guard let systemChunkRecorder,
+              let chunkTiming = systemChunkTimingTracker.rotate() else {
             return
         }
+        let chunkURL = systemChunkRecorder.rotateFile().flatMap { usableChunkURL($0, source: "system") }
 
         #if DEBUG
-        if let testingConsumeChunk {
+        if let testingConsumeChunk, let chunkURL {
             testingConsumeChunk("system", chunkURL, chunkTiming)
             try? FileManager.default.removeItem(at: chunkURL)
             return
@@ -1337,15 +1360,18 @@ final class MeetingSession {
         fputs("[meeting] rotating system chunk at offset=\(String(format: "%.0f", chunkOffset))s\n", stderr)
         let segmentID = UUID()
         let partialSession = systemPartialSession()
+        // Keep the streaming boundary aligned with the timing tracker even when
+        // this WAV is retained for repair instead of being transcribed.
         partialSession?.markSegmentBoundary(id: segmentID)
         let task = Task { [weak self] () -> [SpeechSegment] in
             defer {
-                try? FileManager.default.removeItem(at: chunkURL)
+                if let chunkURL { try? FileManager.default.removeItem(at: chunkURL) }
             }
             guard let self else { return [] }
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
                 await self.appleStreamingText(session: partialSession, id: segmentID)
             }, recordedAudio: {
+                guard let chunkURL else { return [] }
                 self.systemStreamingCoverageIsComplete.withLock { $0 = false }
                 do {
                     let backend = self.currentBackend()

@@ -531,6 +531,75 @@ struct DictationRecoveryTests {
         #expect(!persisted)
         #expect(try store.recordings() == [record])
     }
+
+    @Test("a private session deletes a detached partial and offers no recovery")
+    @MainActor
+    func privateSessionDiscardsDetachedPartial() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DictationRecoveryStore(directory: root.appendingPathComponent("Dictation Recovery"))
+        let detached = root.appendingPathComponent("detached.wav")
+        try (WavWriter.header(dataSize: 2) + Data([1, 0])).write(to: detached)
+
+        let policy = ContentPrivacy(enabled: true)
+        let failure = PartialRecordingWriteError(
+            underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)),
+            recoveredAudioURL: detached,
+            durationSeconds: 1,
+            headerFinalized: true
+        )
+        let outcome = await PartialDictationRecovery.save(
+            failure, startedAt: Date(), modelName: "Local model", store: store,
+            privacy: policy.capture(), permits: { policy.permits($0) }
+        )
+
+        // The recorder detached the original. A private session must delete it
+        // rather than offer manual recovery or write a recovery copy.
+        #expect(outcome == .discarded)
+        #expect(!FileManager.default.fileExists(atPath: detached.path))
+        #expect(try store.recordings().isEmpty)
+    }
+
+    @Test("an unfinalized partial is repaired before a retry transcribes it")
+    @MainActor
+    func unfinalizedPartialRepairsBeforeRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DictationRecoveryStore(directory: root.appendingPathComponent("Dictation Recovery"))
+        let detached = root.appendingPathComponent("unfinalized.wav")
+        try (WavWriter.header(dataSize: 0) + Data([1, 0, 2, 0])).write(to: detached)
+
+        let privacy = ContentPrivacy.shared.capture()
+        let failure = PartialRecordingWriteError(
+            underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)),
+            recoveredAudioURL: detached,
+            durationSeconds: 1,
+            headerFinalized: false
+        )
+        let outcome = await PartialDictationRecovery.save(
+            failure, startedAt: Date(), modelName: "Local model", store: store,
+            privacy: privacy, permits: { ContentPrivacy.shared.permits($0) }
+        )
+        let record: FailedDictation
+        guard case .saved(let saved) = outcome else {
+            Issue.record("Expected a saved recovery, got \(outcome)")
+            return
+        }
+        record = saved
+        #expect(record.audioNeedsRepair == true)
+
+        var samples: [Float] = []
+        try await DictationRecoveryRetry.run(record: record, store: store, transcribe: { audio in
+            samples = try WavReader.readFloatMonoWAV(from: audio).samples
+            return samples.count == 2 ? "recovered" : ""
+        }, persist: { _ in })
+
+        // The retry rebuilt the zero-size header instead of decoding empty audio.
+        #expect(samples.count == 2)
+        #expect(try store.recordings().isEmpty)
+    }
 }
 
 private final class RecoveryWriteLockState: @unchecked Sendable {

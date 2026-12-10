@@ -155,6 +155,88 @@ struct AudioQueueInputRecorderTests {
         #expect(driver.disposals == 1)
     }
 
+    @Test("a write failure in the final stop drain is reported before stop returns")
+    func stopTimeWriteFailurePublishesPartial() throws {
+        let driver = CallbackQueueDriver()
+        var pcmWrites = 0
+        let recorder = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 { throw Self.diskFullError() }
+            try handle.write(contentsOf: data)
+        })
+        let published = DispatchSemaphore(value: 0)
+        let partialLock = OSAllocatedUnfairLock<PartialRecordingWriteError?>(initialState: nil)
+        recorder.onRecordingFailed = { error in
+            partialLock.withLock { $0 = error as? PartialRecordingWriteError }
+            published.signal()
+        }
+        try recorder.start()
+        driver.deliverOneBufferForTest()
+        recorder.drainAcceptedAudio()
+        #expect(published.wait(timeout: .now() + 0.05) == .timedOut)
+
+        // stop() drains the final buffer, whose append fails. The failure must
+        // reach its owner before stop() returns so the detached file is not
+        // stranded when stop() has no file to return.
+        #expect(recorder.stop() == nil)
+        #expect(published.wait(timeout: .now() + 1) == .success)
+        let partial = try #require(partialLock.withLock { $0 })
+        defer { try? FileManager.default.removeItem(at: partial.recoveredAudioURL) }
+        #expect(partial.headerFinalized)
+        #expect(FileManager.default.fileExists(atPath: partial.recoveredAudioURL.path))
+        recorder.cancel()
+        #expect(FileManager.default.fileExists(atPath: partial.recoveredAudioURL.path))
+    }
+
+    @Test("a failed final header rewrite reports an unfinalized, repairable partial")
+    func finalHeaderFailureReportsUnfinalizedPartial() throws {
+        let driver = CallbackQueueDriver()
+        var headerWrites = 0
+        var pcmWrites = 0
+        let recorder = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            if data.count == 44 {
+                headerWrites += 1
+                if headerWrites > 1 { throw Self.diskFullError() }
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 { throw Self.diskFullError() }
+            try handle.write(contentsOf: data)
+        })
+        let published = DispatchSemaphore(value: 0)
+        let partialLock = OSAllocatedUnfairLock<PartialRecordingWriteError?>(initialState: nil)
+        recorder.onRecordingFailed = { error in
+            partialLock.withLock { $0 = error as? PartialRecordingWriteError }
+            published.signal()
+        }
+        try recorder.start()
+        driver.deliverOneBufferForTest()
+        driver.deliverOneBufferForTest()
+
+        #expect(published.wait(timeout: .now() + 2) == .success)
+        let partial = try #require(partialLock.withLock { $0 })
+        defer { try? FileManager.default.removeItem(at: partial.recoveredAudioURL) }
+        #expect(!partial.headerFinalized)
+
+        // The initial header still declares zero samples, so the caller must
+        // retain the file for repair rather than transcribe it as empty audio.
+        var data = try Data(contentsOf: partial.recoveredAudioURL)
+        #expect(data.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+        } == 0)
+        _ = try WavWriter.repairIncrementalWAV(at: partial.recoveredAudioURL)
+        data = try Data(contentsOf: partial.recoveredAudioURL)
+        #expect(data.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+        } == 2)
+        recorder.cancel()
+    }
+
     @Test("a mid-recording write failure retains saved PCM across the stop/cancel retire path")
     func midRecordingWriteFailureRetainsSavedPCM() throws {
         let driver = CallbackQueueDriver()
@@ -201,6 +283,14 @@ struct AudioQueueInputRecorderTests {
             UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
         }
         #expect(headerDataSize == 2)
+    }
+
+    private static func diskFullError() -> NSError {
+        NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ENOSPC),
+            userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+        )
     }
 }
 

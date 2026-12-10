@@ -8,6 +8,10 @@ struct FailedDictation: Codable, Identifiable, Equatable, Sendable {
     let modelName: String
     let failureMessage: String
     var partialTranscript: String? = nil
+    /// The recording's WAV header could not be finalized when it was saved.
+    /// Retry repairs it before transcribing; optional to keep older records
+    /// decodable.
+    var audioNeedsRepair: Bool? = nil
 }
 
 /// Called only after a failed attempt or from the recovery UI. Successful
@@ -20,12 +24,14 @@ struct DictationRecoveryStore: Sendable {
     enum Failure: LocalizedError, Equatable {
         case noCapturedAudio
         case invalidRecording
+        case unfinalizedRecording
         case emptyTranscript
 
         var errorDescription: String? {
             switch self {
             case .noCapturedAudio: return "The microphone did not capture any audio to recover."
             case .invalidRecording: return "The saved recording is unavailable."
+            case .unfinalizedRecording: return "The saved recording could not be finalized and was kept for a later retry."
             case .emptyTranscript: return "No text was recognized. The recording is still available."
             }
         }
@@ -36,14 +42,16 @@ struct DictationRecoveryStore: Sendable {
     }
 
     func save(wavURL: URL, startedAt: Date, durationSeconds: Double,
-              modelName: String, failureMessage: String, partialTranscript: String? = nil) throws -> FailedDictation {
+              modelName: String, failureMessage: String, partialTranscript: String? = nil,
+              audioNeedsRepair: Bool = false) throws -> FailedDictation {
         try ContentPrivacy.shared.beginWrite()
         defer { ContentPrivacy.shared.endWrite() }
         let files = FileManager.default
         try Self.validateCapturedAudio(wavURL)
         let record = FailedDictation(id: UUID(), startedAt: startedAt,
                                     durationSeconds: durationSeconds, modelName: modelName,
-                                    failureMessage: failureMessage, partialTranscript: partialTranscript)
+                                    failureMessage: failureMessage, partialTranscript: partialTranscript,
+                                    audioNeedsRepair: audioNeedsRepair ? true : nil)
         try files.createDirectory(at: directory, withIntermediateDirectories: true,
                                   attributes: [.posixPermissions: 0o700])
         let session = sessionURL(record.id)
@@ -136,6 +144,57 @@ struct DictationRecoveryStore: Sendable {
     }
 }
 
+/// Persists audio the recorder detached before reporting a write failure.
+/// A private session may not retain that audio: the detached original is deleted
+/// and no recovery is offered.
+@MainActor
+enum PartialDictationRecovery {
+    enum Outcome: Equatable {
+        case saved(FailedDictation)
+        case retainedForManualRecovery(URL)
+        case discarded
+    }
+
+    static func save(
+        _ failure: PartialRecordingWriteError,
+        startedAt: Date,
+        modelName: String,
+        store: DictationRecoveryStore,
+        privacy: ContentPrivacy.Session?,
+        permits: (ContentPrivacy.Session?) -> Bool
+    ) async -> Outcome {
+        do {
+            let record = try await Task.detached {
+                try ContentPrivacy.$session.withValue(privacy) {
+                    try store.save(
+                        wavURL: failure.recoveredAudioURL,
+                        startedAt: startedAt,
+                        durationSeconds: failure.durationSeconds,
+                        modelName: modelName,
+                        failureMessage: "Recording stopped because the disk is full.",
+                        audioNeedsRepair: !failure.headerFinalized
+                    )
+                }
+            }.value
+            guard permits(privacy) else {
+                // Privacy was enabled while the copy was written. Keep nothing.
+                try? await Task.detached { try store.discard(record) }.value
+                try? FileManager.default.removeItem(at: failure.recoveredAudioURL)
+                return .discarded
+            }
+            return .saved(record)
+        } catch {
+            guard permits(privacy) else {
+                // The store refused to write during a private session. The
+                // recorder already detached the original, so delete it here.
+                try? FileManager.default.removeItem(at: failure.recoveredAudioURL)
+                return .discarded
+            }
+            return .retainedForManualRecovery(failure.recoveredAudioURL)
+        }
+    }
+}
+
 enum DictationRecoveryPolicy {
     static func shouldPreserve(after error: Error, taskIsCancelled: Bool,
                                isCurrentSession: Bool, isTestMode: Bool) -> Bool {
@@ -170,6 +229,12 @@ enum DictationRecoveryRetry {
         persist: (String) async throws -> Void
     ) async throws {
         let audio = try await Task.detached { try store.validatedAudioURL(for: record) }.value
+        if record.audioNeedsRepair == true {
+            // The header still declares zero samples. Rebuild it before
+            // transcribing so a repaired partial is not read as empty audio.
+            let repaired = try await Task.detached { try WavWriter.repairIncrementalWAV(at: audio) }.value
+            guard repaired != nil else { throw DictationRecoveryStore.Failure.unfinalizedRecording }
+        }
         try Task.checkCancellation()
         let text = try await transcribe(audio).trimmingCharacters(in: .whitespacesAndNewlines)
         try Task.checkCancellation()

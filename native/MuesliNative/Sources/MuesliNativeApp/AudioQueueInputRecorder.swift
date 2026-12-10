@@ -4,12 +4,16 @@ import Foundation
 import os
 
 /// A PCM write failure that happened after audio had already reached disk.
-/// The recorder detaches and finalizes the partial WAV before publishing this
-/// error, so a terminal cancel cannot delete the audio the user already spoke.
+/// The recorder detaches the partial WAV before publishing this error, so a
+/// terminal cancel cannot delete the audio the user already spoke.
+/// `headerFinalized == false` means the final header rewrite also failed: the
+/// PCM is on disk but the declared data size is still zero, so the file must be
+/// retained for repair instead of being handed to transcription.
 struct PartialRecordingWriteError: LocalizedError {
     let underlying: Error
     let recoveredAudioURL: URL
     let durationSeconds: Double
+    let headerFinalized: Bool
 
     var errorDescription: String? { underlying.localizedDescription }
 }
@@ -213,6 +217,11 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
         callbackState.withLock { $0.isDraining = false }
         emitLatency("audio_queue_processing_drain_begin")
         processingQueue.sync {}
+        // A write failure detected while draining is reported asynchronously.
+        // Deliver those notifications before stop() decides whether it has a
+        // file to return, so the owner can accept the detached partial instead
+        // of dropping both the error and the recording.
+        failureCallbackQueue.sync {}
         emitLatency("audio_queue_processing_drain_end")
         callbackState.withLock {
             $0.isPaused = false
@@ -494,13 +503,8 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
                 // Detach before publishing the failure: the dictation manager
                 // retires a failed session with cancel(), which would otherwise
                 // delete every sample that was written before this append.
-                let duration = Double(state.bytesWritten / 2) / Self.sampleRate
-                guard let recoveredURL = detachAndFinalizeFileLocked(&state) else { return error }
-                return PartialRecordingWriteError(
-                    underlying: error,
-                    recoveredAudioURL: recoveredURL,
-                    durationSeconds: duration
-                )
+                guard let partial = detachAndFinalizeFileLocked(&state, underlying: error) else { return error }
+                return partial
             }
         }
         if let writeFailure {
@@ -526,20 +530,29 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
 
     /// Finalizes and removes the file from recorder state so a later stop() or
     /// cancel() cannot delete audio that already reached disk. The header rewrite
-    /// is best effort: a full disk can block it too, and WavWriter.repairIncrementalWAV
-    /// can rebuild the header from the real length once space is available.
-    private func detachAndFinalizeFileLocked(_ state: inout FileState) -> URL? {
+    /// is best effort: a full disk can block it too. When it fails the recording
+    /// is reported as unfinalized so the owner retains it for repair;
+    /// WavWriter.repairIncrementalWAV can rebuild the header from the real length
+    /// once space is available.
+    private func detachAndFinalizeFileLocked(_ state: inout FileState, underlying: Error) -> PartialRecordingWriteError? {
         guard let handle = state.fileHandle, let url = state.fileURL else { return nil }
         state.fileHandle = nil
         state.fileURL = nil
+        var headerFinalized = true
         do {
             try handle.seek(toOffset: 0)
             try writeData(handle, WavWriter.header(dataSize: UInt32(state.bytesWritten)))
         } catch {
             // Keep the raw PCM; finalization is recoverable later.
+            headerFinalized = false
         }
         try? handle.close()
-        return url
+        return PartialRecordingWriteError(
+            underlying: underlying,
+            recoveredAudioURL: url,
+            durationSeconds: Double(state.bytesWritten / 2) / Self.sampleRate,
+            headerFinalized: headerFinalized
+        )
     }
 
     private func discardFile() {

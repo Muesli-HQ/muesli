@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 import MuesliCore
@@ -32,6 +33,45 @@ struct DictationTestLifecycleTests {
         #expect(controller.appState.failedDictations.isEmpty)
         #expect(try store.recentDictations().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: recoveries.directory.path))
+    }
+
+    @Test("clearing history cannot race a queued partial recording recovery")
+    func clearHistoryWaitsForPartialRecovery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let controller = MuesliController(runtime: RuntimePaths(repoRoot: directory,
+            menuIcon: nil, appIcon: nil, bundlePath: nil), dictationStore: store,
+            configStore: makeTestConfigStore(supportDirectory: directory))
+        controller.dictationTestCallback = { _ in }
+        controller.dictationOutputTestHooks = .init(pasteboard: NSPasteboard.withUniqueName(),
+                                                    presentedAlert: { _ in })
+
+        let sessionID = UUID()
+        controller.setDictationAudioSessionForTesting(sessionID)
+        let audio = directory.appendingPathComponent("partial.wav")
+        try (WavWriter.header(dataSize: 2) + Data([0, 1])).write(to: audio)
+        let failure = PartialRecordingWriteError(
+            underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)),
+            recoveredAudioURL: audio,
+            durationSeconds: 1,
+            headerFinalized: true
+        )
+        controller.receiveDictationAudioEventForTesting(.failed(sessionID, error: failure))
+
+        // The queued save reserves I/O ownership, so history clearing is refused
+        // instead of deleting a directory the save could recreate.
+        #expect(controller.appState.activeAudioImportCount == 1)
+        #expect(controller.clearDictationHistory() == nil)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.appState.activeAudioImportCount > 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(controller.appState.activeAudioImportCount == 0)
+        #expect(controller.appState.failedDictations.count == 1)
     }
 
     @Test("a delayed microphone failure cannot reset a newer take after its microphone has stopped")

@@ -146,6 +146,9 @@ final class DictationAudioSessionManager: @unchecked Sendable {
     private var nativeStartupSessionID: UUID?
     private var externalSessionHint = false
     private var retiringSessionID: UUID?
+    /// Set from stop() until its drain completes. A write failure raised by
+    /// that drain belongs to the stop result and must not be rejected.
+    private var stoppingSessionID: UUID?
     private let inputObserver: DictationInputObserving?
     private let startupWatchdog: DictationStartupWatchdog?
     private let startupTelemetry: ((DictationStartupReport) -> Void)?
@@ -398,10 +401,18 @@ final class DictationAudioSessionManager: @unchecked Sendable {
 
     func stop() {
         let requestedSessionID = detachSessionHint(retire: true)
+        if let requestedSessionID {
+            sessionHintLock.withLock { stoppingSessionID = requestedSessionID }
+        }
         startupWatchdog?.finish(requestedSessionID, outcome: .stopped)
         if let requestedSessionID { inputObserver?.stop(sessionID: requestedSessionID) }
         queue.async { [self] in
-            guard self.stateStorage.sessionID == nil || self.stateStorage.sessionID == requestedSessionID else { return }
+            guard self.stateStorage.sessionID == nil || self.stateStorage.sessionID == requestedSessionID else {
+                self.sessionHintLock.withLock {
+                    if self.stoppingSessionID == requestedSessionID { self.stoppingSessionID = nil }
+                }
+                return
+            }
             let sessionID = requestedSessionID
             guard sessionID != nil else {
                 self.restoreSessionAudioState(completion: nil)
@@ -726,9 +737,27 @@ final class DictationAudioSessionManager: @unchecked Sendable {
     private func handleRecordingFailure(error: Error, sessionID: UUID, recorderRunID: UUID) {
         // Callback identity was captured before start(). It must work even when
         // that native call hasn't returned its run ID or released this queue.
-        guard sessionHintLock.withLock({ sessionHint == sessionID && (recorderRunHint == nil || recorderRunHint == recorderRunID) }) else { return }
+        enum Ownership { case active, retiring }
+        let ownership = sessionHintLock.withLock { () -> Ownership? in
+            if sessionHint == sessionID {
+                guard recorderRunHint == nil || recorderRunHint == recorderRunID else { return nil }
+                return .active
+            }
+            // stop() detached the hint but still owns the recorder drain. A
+            // failure raised by that drain (for example a disk-full write in the
+            // final buffer) must reach the owner as a partial recording instead
+            // of being rejected along with the WAV stop() can no longer return.
+            if retiringSessionID == sessionID || stoppingSessionID == sessionID { return .retiring }
+            return nil
+        }
+        guard let ownership else { return }
         emitLatency("recorder_failed")
-        retireSession(sessionID, error: error)
+        switch ownership {
+        case .active:
+            retireSession(sessionID, error: error)
+        case .retiring:
+            emit(.failed(sessionID, error: error))
+        }
     }
 
     private func bindStartupCallbacks(_ id: UUID) {
@@ -807,6 +836,7 @@ final class DictationAudioSessionManager: @unchecked Sendable {
         // Clear ownership before notifying the controller that stop completed.
         sessionHintLock.withLock {
             if retiringSessionID == id { retiringSessionID = nil }
+            if stoppingSessionID == id { stoppingSessionID = nil }
         }
         startupWatchdog?.released(id)
     }

@@ -93,6 +93,59 @@ struct MeetingMicHealthTrackerTests {
 }
 
 extension MeetingMicHealthTrackerTests {
+    @Test("a saved disk-write warning stays visible while a microphone warning is present")
+    func writeFailureOutranksMicHealthWarning() {
+        var warnings = ActiveMeetingAudioWarningState()
+        let meetingID: Int64 = 7
+        warnings.noteWriteFailure(.init(meetingID: meetingID, message: "The disk is full"))
+        warnings.noteHealth(meetingID: meetingID, health: Self.snapshot(.micCallbacksMissing))
+        #expect(warnings.displayed?.message == "The disk is full")
+
+        // Mic recovery must not hide that new audio is still not reaching disk.
+        warnings.noteHealth(meetingID: meetingID, health: Self.snapshot(.healthy))
+        #expect(warnings.displayed?.message == "The disk is full")
+
+        // Without a saved write failure, microphone health is shown normally.
+        warnings.endCapture(meetingID: meetingID)
+        warnings.noteHealth(meetingID: meetingID, health: Self.snapshot(.micCallbacksMissing))
+        #expect(warnings.displayed?.message == Self.snapshot(.micCallbacksMissing).warningMessage)
+    }
+
+    @Test("a resumed capture does not restore the previous session's disk warning")
+    func resumedCaptureClearsSavedWriteFailure() {
+        var warnings = ActiveMeetingAudioWarningState()
+        let meetingID: Int64 = 9
+        warnings.noteWriteFailure(.init(meetingID: meetingID, message: "The disk is full"))
+        warnings.noteHealth(meetingID: meetingID, health: Self.snapshot(.micCallbacksMissing))
+        #expect(warnings.displayed?.message == "The disk is full")
+
+        // Resume reuses the same meeting row but starts a fresh capture.
+        warnings.beginCapture(meetingID: meetingID)
+        #expect(warnings.displayed == nil)
+        warnings.noteHealth(meetingID: meetingID, health: Self.snapshot(.micCallbacksMissing))
+        #expect(warnings.displayed?.message == Self.snapshot(.micCallbacksMissing).warningMessage)
+
+        // Once the new capture recovers, the old disk warning does not return.
+        warnings.noteHealth(meetingID: meetingID, health: Self.snapshot(.healthy))
+        #expect(warnings.displayed == nil)
+    }
+
+    private static func snapshot(_ state: MeetingMicHealthState) -> MeetingMicHealthSnapshot {
+        let stats = AudioSampleStatsSnapshot(sampleCount: 0, zeroSampleCount: 0, rms: 0, peak: 0)
+        return MeetingMicHealthSnapshot(
+            state: state,
+            rawMic: stats,
+            systemAudio: stats,
+            firstRawMicCallbackAt: nil,
+            firstNonZeroMicAt: nil,
+            firstSystemAudioAt: nil,
+            lastRawMicCallbackAt: nil,
+            lastNonZeroMicAt: nil,
+            lastSystemAudioAt: nil,
+            transitions: []
+        )
+    }
+
     @Test("route callback loss is visible without playback and a fresh callback cancels the warning")
     func routeCallbackLossWithoutPlayback() {
         let tracker = MeetingMicHealthTracker()

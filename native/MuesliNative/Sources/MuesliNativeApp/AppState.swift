@@ -156,6 +156,43 @@ struct ActiveMeetingAudioWarning: Equatable {
     let message: String
 }
 
+/// Owns the warning shown while a meeting captures audio.
+struct ActiveMeetingAudioWarningState: Equatable {
+    private(set) var savedWriteFailure: ActiveMeetingAudioWarning?
+    private(set) var displayed: ActiveMeetingAudioWarning?
+
+    /// A saved write failure outranks microphone health: a disk failure means
+    /// later audio is not being saved, even while the mic recovers.
+    mutating func noteWriteFailure(_ warning: ActiveMeetingAudioWarning) {
+        savedWriteFailure = warning
+        displayed = warning
+    }
+
+    mutating func noteHealth(meetingID: Int64, health: MeetingMicHealthSnapshot) {
+        if savedWriteFailure?.meetingID != meetingID { savedWriteFailure = nil }
+        displayed = savedWriteFailure ?? health.warningMessage.map {
+            ActiveMeetingAudioWarning(meetingID: meetingID, message: $0)
+        }
+    }
+
+    /// A fresh capture may reuse the meeting row (resume). A warning saved for
+    /// the previous capture must not return after its successor recovers.
+    mutating func beginCapture(meetingID: Int64) {
+        savedWriteFailure = nil
+        displayed = nil
+    }
+
+    mutating func endCapture(meetingID: Int64) {
+        if savedWriteFailure?.meetingID == meetingID { savedWriteFailure = nil }
+        if displayed?.meetingID == meetingID { displayed = nil }
+    }
+
+    mutating func reset() {
+        savedWriteFailure = nil
+        displayed = nil
+    }
+}
+
 enum OpenRouterModelCatalogLoadState: Equatable {
     case idle
     case loading
