@@ -72,24 +72,19 @@ enum CohereTranscribeUtils {
         }
     }
 
-    /// Join transcripts from non-overlapping pause-aligned chunks without spaces for CJK
-    /// (both explicit CJK language hints and auto-detected CJK text) and with a single
-    /// space for spaced languages.
-    static func joinChunkTranscripts(
-        _ transcripts: [String],
-        language: CohereTranscribeLanguage = .auto
-    ) -> String {
+    /// Join transcripts from non-overlapping pause-aligned chunks, omitting the
+    /// space when either side of the boundary is a CJK/kana character and keeping
+    /// a single space between spaced-script words or adjacent digit runs.
+    static func joinChunkTranscripts(_ transcripts: [String]) -> String {
         let nonEmpty = transcripts
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard let first = nonEmpty.first else { return "" }
         guard nonEmpty.count > 1 else { return first }
 
-        let forceNoSpace = language == .japanese || language == .chinese || language == .chineseTraditional
         var result = first
         for next in nonEmpty.dropFirst() {
-            let omitSpace = forceNoSpace
-                || (result.unicodeScalars.last.map(isUnspacedCJKScalar) ?? false)
+            let omitSpace = (result.unicodeScalars.last.map(isUnspacedCJKScalar) ?? false)
                 || (next.unicodeScalars.first.map(isUnspacedCJKScalar) ?? false)
             if !omitSpace {
                 result.append(" ")
@@ -1216,7 +1211,7 @@ private final class CohereV2MLXEngine {
             }
         }
 
-        let merged = CohereTranscribeUtils.joinChunkTranscripts(chunkTexts, language: language)
+        let merged = CohereTranscribeUtils.joinChunkTranscripts(chunkTexts)
         let duration = Double(samples.count) / Double(CohereTranscribeConfig.sampleRate)
         let segments = merged.isEmpty ? [] : [SpeechSegment(start: 0, end: duration, text: merged)]
         let result = SpeechTranscriptionResult(

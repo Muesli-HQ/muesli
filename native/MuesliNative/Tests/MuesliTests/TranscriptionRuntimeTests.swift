@@ -624,19 +624,27 @@ struct CohereTranscribeUtilsTests {
             "Ship 10 boxes.",
             "Ship 20 boxes.",
             "Ship 20 boxes.",
-        ], language: .english)
+        ])
         #expect(result == "Ship 10 boxes. Ship 20 boxes. Ship 20 boxes.")
     }
 
-    @Test("joinChunkTranscripts omits spaces for explicit and auto-detected CJK")
-    func joinChunkTranscriptsCJK() {
+    @Test("joinChunkTranscripts omits spaces for CJK boundaries while separating Latin and digits")
+    func joinChunkTranscriptsCJKAndMixedBoundaries() {
         #expect(
-            CohereTranscribeUtils.joinChunkTranscripts(["今天天气很好。", "我们去公园吧。"], language: .chinese)
+            CohereTranscribeUtils.joinChunkTranscripts(["今天天气很好。", "我们去公园吧。"])
                 == "今天天气很好。我们去公园吧。"
         )
         #expect(
-            CohereTranscribeUtils.joinChunkTranscripts(["今日はいい天気です。", "公園に行きましょう。"], language: .auto)
+            CohereTranscribeUtils.joinChunkTranscripts(["今日はいい天気です。", "公園に行きましょう。"])
                 == "今日はいい天気です。公園に行きましょう。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今天去New", "York出差。"])
+                == "今天去New York出差。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["编号是10", "20是备用编号。"])
+                == "编号是10 20是备用编号。"
         )
     }
 
