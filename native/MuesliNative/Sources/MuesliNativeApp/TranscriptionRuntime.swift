@@ -1046,6 +1046,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil
     ) async {
@@ -1056,6 +1057,7 @@ actor TranscriptionCoordinator {
                 includeMeetingHelpers: includeMeetingHelpers,
                 meetingHelperTrigger: meetingHelperTrigger,
                 appleSpeechLanguage: appleSpeechLanguage,
+                preserveActiveDictationModels: preserveActiveDictationModels,
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
@@ -1070,6 +1072,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil,
         permitHeld: Bool = false
@@ -1138,7 +1141,9 @@ actor TranscriptionCoordinator {
             try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
             try Task.checkCancellation()
         }
-        await releaseOtherExclusiveASRModels(before: backend)
+        if !preserveActiveDictationModels {
+            await releaseOtherExclusiveASRModels(before: backend)
+        }
         let prepare = {
             try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage,
                 progress: progress, progressSnapshot: progressSnapshot, warmup: !ManagedASRModelDownloader.localOnly)
@@ -1194,7 +1199,7 @@ actor TranscriptionCoordinator {
                 try Task.checkCancellation()
                 _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
             }
-            try await MuesliProASR.prepare(model: entry)
+            try await MuesliProASR.prepare(model: entry, warmup: warmup)
             muesliProASRLoaded = true
             return
         }

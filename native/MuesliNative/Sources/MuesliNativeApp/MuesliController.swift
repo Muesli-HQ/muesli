@@ -1499,7 +1499,8 @@ public final class MuesliController: NSObject {
                         backend: self.selectedMeetingTranscriptionBackend,
                         enablePostProcessor: false,
                         includeMeetingHelpers: false,
-                        appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage
+                        appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                        preserveActiveDictationModels: true
                     )
                 }
                 await MainActor.run {
@@ -4110,7 +4111,8 @@ public final class MuesliController: NSObject {
                 backend: option,
                 enablePostProcessor: false,
                 includeMeetingHelpers: true,
-                appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage
+                appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                preserveActiveDictationModels: true
             )
             await MainActor.run {
                 self.statusBarController?.refresh()

@@ -226,6 +226,7 @@ case "${shard}" in
       Qwen3PostProcessingOutputCleanerTests
       InferenceGateTests
       BackendOptionTests
+      MuesliProASRPerformanceTests
       OpenAIDictationProviderTests
       OpenRouterTranscriptionClientTests
       SummaryModelPresetTests
