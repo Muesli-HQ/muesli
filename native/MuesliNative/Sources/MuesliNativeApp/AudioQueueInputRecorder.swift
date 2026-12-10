@@ -193,14 +193,16 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
 
     func stop() -> URL? {
         operationLock.lock()
-        defer { operationLock.unlock() }
         let wasRunning = callbackState.withLock { state in
             guard state.isRunning else { return false }
             state.isRunning = false
             state.isDraining = true
             return true
         }
-        guard wasRunning else { return nil }
+        guard wasRunning else {
+            operationLock.unlock()
+            return nil
+        }
         if let audioQueue {
             emitLatency("audio_queue_stop_begin")
             native.stop(audioQueue, false)
@@ -217,11 +219,6 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
         callbackState.withLock { $0.isDraining = false }
         emitLatency("audio_queue_processing_drain_begin")
         processingQueue.sync {}
-        // A write failure detected while draining is reported asynchronously.
-        // Deliver those notifications before stop() decides whether it has a
-        // file to return, so the owner can accept the detached partial instead
-        // of dropping both the error and the recording.
-        failureCallbackQueue.sync {}
         emitLatency("audio_queue_processing_drain_end")
         callbackState.withLock {
             $0.isPaused = false
@@ -231,6 +228,14 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
         emitLatency("audio_queue_finalize_begin")
         let url = finalizeFile(finalState)
         emitLatency("audio_queue_finalize_end")
+        // A write failure detected while draining is reported asynchronously.
+        // Deliver those notifications before stop() returns so the owner can
+        // accept the detached partial instead of dropping both the error and
+        // the recording. The handler may synchronously cancel this recorder;
+        // release the command lock first so cancel is not blocked behind this
+        // thread while it waits for the handler.
+        operationLock.unlock()
+        failureCallbackQueue.sync {}
         return url
     }
 

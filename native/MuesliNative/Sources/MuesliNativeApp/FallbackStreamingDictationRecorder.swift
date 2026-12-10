@@ -70,6 +70,10 @@ final class FallbackStreamingDictationRecorder: StreamingDictationRecording, Str
     private let lock = NSLock()
     private var activeRecorder: ActiveRecorder? = .primary
     private var generation: UInt64 = 0
+    /// Bumped whenever a command establishes a new session. stop() releases the
+    /// command lock around the child stop, so it uses this to avoid retiring
+    /// state that a newer command installed meanwhile.
+    private var sessionEpoch: UInt64 = 0
     private var invalidated = false
     private var preferredInputDeviceIDStorage: AudioObjectID?
     private var sampleAdmissionCheck: (() -> Bool)?
@@ -87,6 +91,7 @@ final class FallbackStreamingDictationRecorder: StreamingDictationRecording, Str
         let attempt = lock.withLock { generation }
         operationLock.lock()
         defer { operationLock.unlock() }
+        lock.withLock { sessionEpoch &+= 1 }
         try checkCurrent(attempt)
         do {
             try prepare(.primary, attempt: attempt)
@@ -111,6 +116,7 @@ final class FallbackStreamingDictationRecorder: StreamingDictationRecording, Str
         let attempt = lock.withLock { generation }
         operationLock.lock()
         defer { operationLock.unlock() }
+        lock.withLock { sessionEpoch &+= 1 }
         try checkCurrent(attempt)
         let selected = lock.withLock { activeRecorder ?? .primary }
         try select(selected, attempt: attempt)
@@ -145,12 +151,23 @@ final class FallbackStreamingDictationRecorder: StreamingDictationRecording, Str
     }
 
     func stop() -> URL? {
+        // The selected child's stop waits for its stop-time failure callbacks
+        // before returning, and those callbacks may cancel this wrapper. Do not
+        // hold the command lock across that wait: cancel would take the same
+        // lock and neither call could finish.
+        let (selected, epoch) = lock.withLock { (activeRecorder ?? .primary, sessionEpoch) }
+        let url = recorder(for: selected).stop()
         operationLock.lock()
         defer { operationLock.unlock() }
-        let selected = lock.withLock { activeRecorder ?? .primary }
-        let url = recorder(for: selected).stop()
-        lock.withLock { activeRecorder = nil; generation &+= 1 }
-        recorder(for: selected == .primary ? .fallback : .primary).cancel()
+        let stillCurrent = lock.withLock { () -> Bool in
+            guard sessionEpoch == epoch else { return false }
+            activeRecorder = nil
+            generation &+= 1
+            return true
+        }
+        if stillCurrent {
+            recorder(for: selected == .primary ? .fallback : .primary).cancel()
+        }
         wireCallbacks()
         return url
     }

@@ -232,6 +232,55 @@ struct FallbackStreamingDictationRecorderTests {
         #expect(fallback.pauseCalls == 1)
         #expect(fallback.resumeCalls == 1)
     }
+
+    @Test("a stop-time failure handler that cancels the wrapper cannot deadlock stop")
+    func stopFailureHandlerCancelDoesNotDeadlock() throws {
+        let driver = CallbackQueueDriver()
+        var pcmWrites = 0
+        let primary = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        })
+        let recorder = FallbackStreamingDictationRecorder(
+            primary: primary,
+            fallback: FakeFallbackStreamingRecorder()
+        )
+        let delivered = DispatchSemaphore(value: 0)
+        recorder.onRecordingFailed = { [weak recorder] _ in
+            // Mirrors the dictation controller retiring a failed session while
+            // stop() is draining the final buffer.
+            recorder?.cancel()
+            delivered.signal()
+        }
+        try recorder.prepare()
+        try recorder.start()
+        driver.deliverOneBufferForTest()
+        primary.drainAcceptedAudio()
+
+        let stopped = DispatchSemaphore(value: 0)
+        Thread.detachNewThread { [recorder] in
+            _ = recorder.stop()
+            stopped.signal()
+        }
+        let didStop = stopped.wait(timeout: .now() + 2) == .success
+        if didStop {
+            #expect(delivered.wait(timeout: .now() + 2) == .success)
+            recorder.cancel()
+            primary.cancel()
+        }
+        #expect(didStop)
+    }
 }
 
 private final class FakeFallbackStreamingRecorder: StreamingDictationRecording, PausableStreamingDictationRecording, BufferedMicrophoneAdmissionControlling {

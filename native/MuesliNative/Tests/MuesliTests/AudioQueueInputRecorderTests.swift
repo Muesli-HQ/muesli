@@ -192,6 +192,50 @@ struct AudioQueueInputRecorderTests {
         #expect(FileManager.default.fileExists(atPath: partial.recoveredAudioURL.path))
     }
 
+    @Test("a stop-time failure handler that cancels cannot deadlock stop")
+    func stopFailureHandlerCancelDoesNotDeadlock() throws {
+        let driver = CallbackQueueDriver()
+        var pcmWrites = 0
+        let recorder = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 { throw Self.diskFullError() }
+            try handle.write(contentsOf: data)
+        })
+        let delivered = DispatchSemaphore(value: 0)
+        let partialLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        recorder.onRecordingFailed = { [weak recorder] error in
+            if let partial = error as? PartialRecordingWriteError {
+                partialLock.withLock { $0 = partial.recoveredAudioURL }
+            }
+            // The dictation manager retires a failed session by cancelling the
+            // recorder synchronously from this callback.
+            recorder?.cancel()
+            delivered.signal()
+        }
+        try recorder.start()
+        driver.deliverOneBufferForTest()
+        recorder.drainAcceptedAudio()
+
+        let stopped = DispatchSemaphore(value: 0)
+        Thread.detachNewThread { [recorder] in
+            _ = recorder.stop()
+            stopped.signal()
+        }
+        let didStop = stopped.wait(timeout: .now() + 2) == .success
+        if didStop {
+            #expect(delivered.wait(timeout: .now() + 2) == .success)
+            recorder.cancel()
+            if let partial = partialLock.withLock({ $0 }) {
+                try? FileManager.default.removeItem(at: partial)
+            }
+        }
+        #expect(didStop)
+    }
+
     @Test("a failed final header rewrite reports an unfinalized, repairable partial")
     func finalHeaderFailureReportsUnfinalizedPartial() throws {
         let driver = CallbackQueueDriver()
