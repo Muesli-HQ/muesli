@@ -919,6 +919,45 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(chunk.timing.sampleCount == Int64(first.count + second.count))
     }
 
+    @Test("a damaged system chunk without streaming text marks streaming coverage incomplete")
+    func damagedSystemChunkRequiresSystemRecovery() async throws {
+        var config = AppConfig()
+        config.enableLiveStreamingPartials = true
+        config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.appleSpeech.rawValue
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        let system = ContractSystemAudio()
+        let session = MeetingSession(title: "Damaged system chunk", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: system, aec: MeetingNeuralAec())
+        // Only the system track receives PCM here, so every PCM append fails.
+        session.testingChunkWriteData = { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(ENOSPC),
+                userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+            )
+        }
+        session.testingConsumeChunk = { _, _, _ in }
+        #expect(session.testingSystemStreamingCoverageIsComplete)
+        try await session.testingStartCapture()
+        defer { session.discard() }
+
+        system.onPCMSamples?(Array(repeating: Int16(1_000), count: 1_024))
+        session.testingPipelineBarrier()
+        session.testingRotateSystemChunk()
+        await session.testingWaitForSystemChunks()
+
+        // No WAV was handed to ASR, and no streaming text finalized this
+        // interval, so the streaming transcript cannot cover the system track.
+        #expect(!session.testingSystemStreamingCoverageIsComplete)
+    }
+
     @Test("session pause drains admitted PCM before chunk rotation and AEC reset",
           arguments: ["stream", "queue", "fallback"], ["paused", "resume", "rapid", "stop", "discard"])
     func sessionPauseBoundary(backend: String, ending: String) async throws {

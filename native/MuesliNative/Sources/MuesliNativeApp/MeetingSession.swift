@@ -728,6 +728,10 @@ final class MeetingSession {
 
     func testingRotateMicChunk() { chunkRotationQueue.sync { rotateChunkOnQueue() } }
     func testingRotateSystemChunk() { chunkRotationQueue.sync { rotateSystemChunkOnQueue() } }
+    var testingSystemStreamingCoverageIsComplete: Bool {
+        systemStreamingCoverageIsComplete.withLock { $0 }
+    }
+    func testingWaitForSystemChunks() async { await systemChunkCollector.waitUntilRetired() }
 
     func testingPipelineBarrier(_ inspect: () -> Void = {}) { chunkRotationQueue.sync(execute: inspect) }
     func testingEnqueuePipeline(_ operation: @escaping () -> Void) {
@@ -1379,8 +1383,11 @@ final class MeetingSession {
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
                 await self.appleStreamingText(session: partialSession, id: segmentID)
             }, recordedAudio: {
-                guard let chunkURL else { return [] }
+                // A missing or unusable WAV leaves this interval without either
+                // streaming or recorded coverage. Mark it before the guard so
+                // the stop path cannot treat the system transcript as complete.
                 self.systemStreamingCoverageIsComplete.withLock { $0 = false }
+                guard let chunkURL else { return [] }
                 do {
                     let backend = self.currentBackend()
                     let result = try await self.transcriptionCoordinator.transcribeMeetingChunk(
