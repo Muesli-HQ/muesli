@@ -13652,6 +13652,11 @@ public final class MuesliController: NSObject {
             if let current = dictationAudioSessionManager.currentSessionID,
                current != eventSessionID { break }
             activeDictationAudioSessionID = nil
+            if let partial = error as? PartialRecordingWriteError {
+                // The recorder detached the WAV before publishing this failure,
+                // so retire/cancel cannot delete the audio already captured.
+                recoverPartialDictationRecording(partial, startedAt: dictationStartedAt)
+            }
             fputs("[muesli-native] recorder start failed: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             cancelHostedDictation()
             if !isDictationTestMode, !(error is DictationMicrophoneStartupError) {
@@ -14793,6 +14798,39 @@ public final class MuesliController: NSObject {
         if hadStreamingInsertion { indicator.showDictationCompletion() }
         finishDictationLatencyTrace("nemotron_stop")
         syncDictationRecorderWarmup(intent: .idlePrewarm(.backendRecovery))
+    }
+
+    /// Persists audio that reached disk before a recorder write failed. The
+    /// recorder already detached the file from its cancel path.
+    private func recoverPartialDictationRecording(_ failure: PartialRecordingWriteError, startedAt: Date?) {
+        let store = dictationRecoveryStore
+        let privacy = dictationPrivacy
+        let start = startedAt ?? Date()
+        let modelName = selectedBackend.label
+        let recoveredAudioURL = failure.recoveredAudioURL
+        let durationSeconds = failure.durationSeconds
+        Task { @MainActor in
+            do {
+                let record = try await Task.detached {
+                    try ContentPrivacy.$session.withValue(privacy) {
+                        try store.save(
+                            wavURL: recoveredAudioURL,
+                            startedAt: start,
+                            durationSeconds: durationSeconds,
+                            modelName: modelName,
+                            failureMessage: "Recording stopped because the disk is full."
+                        )
+                    }
+                }.value
+                await refreshFailedDictations()
+                guard !isShuttingDown else { return }
+                presentFailedDictation(record)
+            } catch {
+                guard !isShuttingDown else { return }
+                fputs("[dictation-recovery] could not save partial recording: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                presentUnsavedDictationRecovery(recoveredAudioURL)
+            }
+        }
     }
 
     private func recoverEmptyStreamingRecording(_ recording: DictationRecordingFile, startedAt: Date, duration: TimeInterval) {

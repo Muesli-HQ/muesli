@@ -715,8 +715,8 @@ final class MeetingSession {
         return chunkRotationQueue.sync {
             captureLifecycle.finishMicrophoneDelivery()
             appendFlushedStreamingMicOnQueue()
-            let urls = (rawMicChunkRecorder?.stop(), systemChunkRecorder?.stop(), retainedRecordingWriter?.stop(),
-                        micDiarizationRecorder?.stop())
+            let urls = (rawMicChunkRecorder?.stop()?.url, systemChunkRecorder?.stop()?.url,
+                        retainedRecordingWriter?.stop(), micDiarizationRecorder?.stop()?.url)
             rawMicChunkRecorder = nil; systemChunkRecorder = nil; retainedRecordingWriter = nil
             micDiarizationRecorder = nil
             return urls
@@ -855,11 +855,11 @@ final class MeetingSession {
             appendFlushedStreamingMicOnQueue()
 
             let meetingStart = self.startTime ?? Date()
-            let lastRawMicURL = rawMicChunkRecorder?.stop()
-            let lastSystemChunkURL = systemChunkRecorder?.stop()
+            let lastRawMicURL = usableChunkURL(rawMicChunkRecorder?.stop(), source: "mic")
+            let lastSystemChunkURL = usableChunkURL(systemChunkRecorder?.stop(), source: "system")
             rawMicChunkRecorder = nil
             systemChunkRecorder = nil
-            micDiarizationURL = micDiarizationRecorder?.stop()
+            micDiarizationURL = usableChunkURL(micDiarizationRecorder?.stop(), source: "mic diarization")
             micDiarizationRecorder = nil
             let lastChunkTiming = chunkTimingTracker.finish()
             let lastSystemChunkTiming = systemChunkTimingTracker.finish()
@@ -1196,6 +1196,18 @@ final class MeetingSession {
         appendCleanedMicSamplesOnQueue(flushed)
     }
 
+    /// Returns the chunk URL only when its WAV header was finalized. A chunk
+    /// whose final header rewrite failed is retained on disk for repair and is
+    /// deliberately kept out of the transcribe-then-delete pipeline.
+    private func usableChunkURL(_ chunk: PCMChunkRecorder.Chunk?, source: String) -> URL? {
+        guard let chunk else { return nil }
+        guard chunk.headerFinalized else {
+            fputs("[meeting] retaining unfinalized \(source) chunk for repair at \(chunk.url.path)\n", stderr)
+            return nil
+        }
+        return chunk.url
+    }
+
     /// Called by VAD on speech boundaries or max-duration fallback.
     /// Rotates the streaming mic file and sends the completed chunk for transcription.
     private func rotateChunk() {
@@ -1211,14 +1223,12 @@ final class MeetingSession {
         guard let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
-        let rawChunkURL = rawMicChunkRecorder?.rotateFile()
-
-        guard rawChunkURL != nil else {
+        guard let rawChunkURL = usableChunkURL(rawMicChunkRecorder?.rotateFile(), source: "mic") else {
             return
         }
 
         #if DEBUG
-        if let testingConsumeChunk, let rawChunkURL {
+        if let testingConsumeChunk {
             testingConsumeChunk("mic", rawChunkURL, chunkTiming)
             try? FileManager.default.removeItem(at: rawChunkURL)
             return
@@ -1234,7 +1244,7 @@ final class MeetingSession {
         partialSession?.markSegmentBoundary(id: segmentID)
         let task = Task { [weak self] () -> [SpeechSegment] in
             defer {
-                if let rawChunkURL { try? FileManager.default.removeItem(at: rawChunkURL) }
+                try? FileManager.default.removeItem(at: rawChunkURL)
             }
             guard let self else { return [] }
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
@@ -1280,8 +1290,9 @@ final class MeetingSession {
 
     private func rotateSystemChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        guard let chunkURL = systemChunkRecorder?.rotateFile(),
-              let chunkTiming = systemChunkTimingTracker.rotate() else {
+        guard let chunk = systemChunkRecorder?.rotateFile(),
+              let chunkTiming = systemChunkTimingTracker.rotate(),
+              let chunkURL = usableChunkURL(chunk, source: "system") else {
             return
         }
 

@@ -2,6 +2,15 @@ import Foundation
 import os
 
 final class PCMChunkRecorder {
+    /// A completed chunk file. `headerFinalized == false` means the final WAV
+    /// header rewrite failed (for example ENOSPC); the PCM bytes are on disk but
+    /// the declared data size is still the initial zero, so the caller must
+    /// retain the file for repair instead of transcribing and deleting it.
+    struct Chunk: Equatable {
+        let url: URL
+        let headerFinalized: Bool
+    }
+
     private struct State {
         var fileHandle: FileHandle?
         var fileURL: URL?
@@ -60,7 +69,7 @@ final class PCMChunkRecorder {
         lock.withLock { $0.fileURL }
     }
 
-    func rotateFile() -> URL? {
+    func rotateFile() -> Chunk? {
         let newState: State
         do {
             newState = try createFileState()
@@ -78,7 +87,7 @@ final class PCMChunkRecorder {
         return finalizeFile(completedState)
     }
 
-    func stop() -> URL? {
+    func stop() -> Chunk? {
         let finalState = lock.withLock { state -> State in
             let completedState = state
             state = State()
@@ -123,15 +132,18 @@ final class PCMChunkRecorder {
         return State(fileHandle: fileHandle, fileURL: fileURL, bytesWritten: 0)
     }
 
-    private func finalizeFile(_ state: State) -> URL? {
+    private func finalizeFile(_ state: State) -> Chunk? {
         guard let fileHandle = state.fileHandle, let fileURL = state.fileURL else { return nil }
 
+        var headerFinalized = true
         do {
             try fileHandle.seek(toOffset: 0)
             try writeData(fileHandle, WavWriter.header(dataSize: UInt32(state.bytesWritten)))
         } catch {
-            // Best effort: keep the partial chunk even when the header rewrite
-            // cannot complete on a full disk so its samples are not discarded.
+            // The PCM bytes are already on disk. Report an explicitly
+            // unfinalized chunk so the caller retains it for repair instead of
+            // handing a zero-length WAV to transcription and deleting it.
+            headerFinalized = false
             fputs("[pcm-chunk-recorder] failed to finalize chunk header: \(error)\n", stderr)
         }
         try? fileHandle.close()
@@ -140,7 +152,7 @@ final class PCMChunkRecorder {
             try? FileManager.default.removeItem(at: fileURL)
             return nil
         }
-        return fileURL
+        return Chunk(url: fileURL, headerFinalized: headerFinalized)
     }
 
 }

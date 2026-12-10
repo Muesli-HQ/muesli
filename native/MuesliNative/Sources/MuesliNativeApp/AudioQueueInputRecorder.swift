@@ -3,6 +3,17 @@ import CoreAudio
 import Foundation
 import os
 
+/// A PCM write failure that happened after audio had already reached disk.
+/// The recorder detaches and finalizes the partial WAV before publishing this
+/// error, so a terminal cancel cannot delete the audio the user already spoke.
+struct PartialRecordingWriteError: LocalizedError {
+    let underlying: Error
+    let recoveredAudioURL: URL
+    let durationSeconds: Double
+
+    var errorDescription: String? { underlying.localizedDescription }
+}
+
 final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDictationLatencyReporting, PausableStreamingDictationRecording, MicrophoneCaptureReporting {
     var shouldAdmitSamples: (() -> Bool)?
     var nativeStopDrainRange: (() -> Range<Int64>?)?
@@ -479,7 +490,17 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
                     state.bytesWritten = max(state.bytesWritten, saved)
                 }
                 state.writeFailure = error
-                return error
+                guard state.bytesWritten > 0 else { return error }
+                // Detach before publishing the failure: the dictation manager
+                // retires a failed session with cancel(), which would otherwise
+                // delete every sample that was written before this append.
+                let duration = Double(state.bytesWritten / 2) / Self.sampleRate
+                guard let recoveredURL = detachAndFinalizeFileLocked(&state) else { return error }
+                return PartialRecordingWriteError(
+                    underlying: error,
+                    recoveredAudioURL: recoveredURL,
+                    durationSeconds: duration
+                )
             }
         }
         if let writeFailure {
@@ -501,6 +522,24 @@ final class AudioQueueInputRecorder: StreamingDictationRecording, StreamingDicta
             state = FileState()
             return old
         }
+    }
+
+    /// Finalizes and removes the file from recorder state so a later stop() or
+    /// cancel() cannot delete audio that already reached disk. The header rewrite
+    /// is best effort: a full disk can block it too, and WavWriter.repairIncrementalWAV
+    /// can rebuild the header from the real length once space is available.
+    private func detachAndFinalizeFileLocked(_ state: inout FileState) -> URL? {
+        guard let handle = state.fileHandle, let url = state.fileURL else { return nil }
+        state.fileHandle = nil
+        state.fileURL = nil
+        do {
+            try handle.seek(toOffset: 0)
+            try writeData(handle, WavWriter.header(dataSize: UInt32(state.bytesWritten)))
+        } catch {
+            // Keep the raw PCM; finalization is recoverable later.
+        }
+        try? handle.close()
+        return url
     }
 
     private func discardFile() {

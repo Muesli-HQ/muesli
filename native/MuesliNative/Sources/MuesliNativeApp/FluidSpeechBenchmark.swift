@@ -33,7 +33,7 @@ enum FluidSpeechBenchmark {
                 recorder.append(samples)
                 // Replay the release callback with the complete utterance already recorded.
                 let start = ProcessInfo.processInfo.systemUptime
-                guard let recorded = recorder.stop() else { throw CocoaError(.fileReadCorruptFile) }
+                guard let recorded = recorder.stop()?.url else { throw CocoaError(.fileReadCorruptFile) }
                 defer { try? FileManager.default.removeItem(at: recorded) }
                 let asrStart = ProcessInfo.processInfo.systemUptime
                 let result = try await TranscriptCleanupDebugLogger.$requestID.withValue("fluid-bench-\(trial)-\(url.lastPathComponent)") {

@@ -11,9 +11,9 @@ struct PCMChunkRecorderTests {
         let recorder = try PCMChunkRecorder(directoryName: "pcm-chunk-recorder-tests")
         recorder.append([100, 200, 300])
 
-        let firstChunkURL = try #require(recorder.rotateFile())
+        let firstChunkURL = try #require(recorder.rotateFile()?.url)
         recorder.append([400, 500])
-        let secondChunkURL = try #require(recorder.stop())
+        let secondChunkURL = try #require(recorder.stop()?.url)
 
         #expect(try readMonoPCM16WAVSamples(from: firstChunkURL) == [100, 200, 300])
         #expect(try readMonoPCM16WAVSamples(from: secondChunkURL) == [400, 500])
@@ -42,7 +42,7 @@ struct PCMChunkRecorderTests {
         recorder.append([600])
 
         #expect(recorder.writeFailure != nil)
-        let chunkURL = try #require(recorder.stop())
+        let chunkURL = try #require(recorder.stop()?.url)
         defer { try? FileManager.default.removeItem(at: chunkURL) }
 
         let data = try Data(contentsOf: chunkURL)
@@ -70,7 +70,7 @@ struct PCMChunkRecorderTests {
 
         recorder.append([100, 200, 300])
         #expect(recorder.writeFailure != nil)
-        let chunkURL = try #require(recorder.stop())
+        let chunkURL = try #require(recorder.stop()?.url)
         defer { try? FileManager.default.removeItem(at: chunkURL) }
 
         let data = try Data(contentsOf: chunkURL)
@@ -79,6 +79,37 @@ struct PCMChunkRecorderTests {
         }
         #expect(headerDataSize == 2)
         #expect(try readMonoPCM16WAVSamples(from: chunkURL) == [100])
+    }
+
+    @Test("a failed final header rewrite returns an unfinalized chunk that can be repaired")
+    func finalHeaderFailureRetainsChunkForRepair() throws {
+        var headerWrites = 0
+        let recorder = try PCMChunkRecorder(
+            directoryName: "pcm-chunk-recorder-tests",
+            writeData: { handle, data in
+                if data.count == 44 {
+                    headerWrites += 1
+                    if headerWrites > 1 { throw Self.diskFullError() }
+                }
+                try handle.write(contentsOf: data)
+            }
+        )
+
+        recorder.append([100, 200, 300])
+        let chunk = try #require(recorder.stop())
+        defer { try? FileManager.default.removeItem(at: chunk.url) }
+
+        #expect(!chunk.headerFinalized)
+        let data = try Data(contentsOf: chunk.url)
+        #expect(data.count == 50)
+        let headerDataSize = data.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+        }
+        #expect(headerDataSize == 0, "the initial header is left in place; the caller must not transcribe it yet")
+
+        // Once the header can be written again, the retained PCM is recoverable.
+        _ = try WavWriter.repairIncrementalWAV(at: chunk.url)
+        #expect(try readMonoPCM16WAVSamples(from: chunk.url) == [100, 200, 300])
     }
 
     @Test("setup throws instead of trapping when the header write fails")

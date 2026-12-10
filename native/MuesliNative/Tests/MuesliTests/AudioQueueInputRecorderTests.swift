@@ -158,7 +158,7 @@ struct AudioQueueInputRecorderTests {
 /// stop/dispose synchronously wait for a callback delivered on another thread,
 /// as native AudioQueue disposal did in the captured failure. Buffers and user
 /// data stay valid until all callbacks finish; no real audio device is opened.
-private final class CallbackQueueDriver: @unchecked Sendable {
+final class CallbackQueueDriver: @unchecked Sendable {
     let queue = AudioQueueRef(bitPattern: 1)!
     let callbacks = DispatchGroup()
     var callback: AudioQueueInputCallback?
@@ -214,6 +214,9 @@ private final class CallbackQueueDriver: @unchecked Sendable {
         result.isRunning = { _ in false }
         return result
     }
+
+    /// Delivers one captured buffer on a native-style callback thread.
+    func deliverOneBufferForTest() { deliverAndWait() }
 
     private func deliverAndWait() {
         guard let callback, let buffer = buffers.first else { return }

@@ -875,7 +875,7 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(!emit([15], at: 239)) // A disposed pool cannot produce another real callback.
         driver.emitLate([0.9], host: AVAudioTime.hostTime(forSeconds: 239.0 / 16_000))
         let expected = expectedValues.map { Int16(Float($0) / 16 * 32767) }
-        for url in [result.microphone, writer.stop(), chunks.stop()] {
+        for url in [result.microphone, writer.stop(), chunks.stop()?.url] {
             let url = try #require(url)
             defer { try? FileManager.default.removeItem(at: url) }
             let data = try Data(contentsOf: url)
@@ -930,7 +930,7 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(driver.queuedBufferCount == 0)
         #expect(!driver.emit([0.9], host: AVAudioTime.hostTime(forSeconds: 110.0 / 16_000)))
         let expected: [Int16] = discard ? [] : [4095, 8191]
-        for url in [result.microphone, writer.stop(), chunks.stop()] {
+        for url in [result.microphone, writer.stop(), chunks.stop()?.url] {
             if let url {
                 defer { try? FileManager.default.removeItem(at: url) }
                 let data = try Data(contentsOf: url)
@@ -1039,7 +1039,7 @@ struct MeetingMicrophoneDeliveryTests {
         let audio = sink.sync { delivered }
         #expect(audio.flatMap(\.samples) == expected)
         for pair in zip(audio, audio.dropFirst()) { #expect(pair.0.endFrame <= pair.1.startFrame) }
-        for url in [writer.stop(), chunks.stop()] {
+        for url in [writer.stop(), chunks.stop()?.url] {
             if let url {
                 defer { try? FileManager.default.removeItem(at: url) }
                 let data = try Data(contentsOf: url)
@@ -1109,7 +1109,7 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(!result.timedOut)
         sink.sync { capture.finishMicrophoneDelivery() }
         driver.emitLate([0.5, 0.5], host: AVAudioTime.hostTime(forSeconds: 102.0 / 16_000))
-        let urls = [result.microphone, writer.stop(), chunks.stop()]
+        let urls = [result.microphone, writer.stop(), chunks.stop()?.url]
         let allowed = ["before", "spanning", "resumed", "repeat"].contains(ending)
         let expected: [Int16] = allowed ? [2047, 4095] : []
         for url in urls {
@@ -1221,7 +1221,7 @@ struct MeetingMicrophoneDeliveryTests {
         if ending.hasSuffix("Fence") { #expect(sink.sync { boundaryAudio } == expected) }
         for pair in zip(audio, audio.dropFirst()) { #expect(pair.0.endFrame <= pair.1.startFrame) }
         let saved = writer.stop()
-        let transcription = chunks.stop()
+        let transcription = chunks.stop()?.url
         for url in [saved, transcription].compactMap({ $0 }) {
             defer { try? FileManager.default.removeItem(at: url) }
             let data = try Data(contentsOf: url)

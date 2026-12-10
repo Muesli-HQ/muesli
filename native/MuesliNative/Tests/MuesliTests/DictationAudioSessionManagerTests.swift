@@ -729,6 +729,71 @@ struct DictationAudioSessionManagerTests {
         #expect(!harness.events.contains { if case .failed = $0 { return true }; return false })
     }
 
+    @Test("a mid-recording disk-full write survives the real dictation retire/cancel path")
+    func partialRecordingSurvivesDictationCancel() throws {
+        let driver = CallbackQueueDriver()
+        var pcmWrites = 0
+        let audioQueue = AudioQueueInputRecorder(native: driver.operations, writeData: { handle, data in
+            if data.count == 44 {
+                try handle.write(contentsOf: data)
+                return
+            }
+            pcmWrites += 1
+            if pcmWrites > 1 {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOSPC),
+                    userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                )
+            }
+            try handle.write(contentsOf: data)
+        })
+        let recorder = AppScopedDictationRecorder(recorder: audioQueue)
+        let managerQueue = DispatchQueue(label: "test.partial-recording.manager")
+        let eventQueue = DispatchQueue(label: "test.partial-recording.events")
+        let manager = DictationAudioSessionManager(
+            recorder: recorder,
+            duckingController: FakeDuckingManager(),
+            mediaPlaybackController: FakeMediaPlaybackManager(),
+            routingController: FakeDictationRoute(routeKind: .speakerLike, preferredInputDeviceID: nil),
+            queue: managerQueue,
+            eventQueue: eventQueue,
+            inputObserver: FakeDictationInputObserver(),
+            startupScheduler: StartupTestScheduler().schedule,
+            startupTelemetry: StartupTestReports().record
+        )
+        let failed = DispatchSemaphore(value: 0)
+        var partial: PartialRecordingWriteError?
+        manager.onEvent = { event in
+            guard case .failed(_, let error) = event,
+                  let error = error as? PartialRecordingWriteError else { return }
+            partial = error
+            failed.signal()
+        }
+
+        manager.beginRecording(mode: "test", duckingEnabled: false, mediaPauseEnabled: false)
+        managerQueue.sync {}
+        driver.deliverOneBufferForTest()
+        driver.deliverOneBufferForTest()
+
+        #expect(failed.wait(timeout: .now() + 2) == .success)
+        managerQueue.sync {}
+        eventQueue.sync {}
+        let failure = try #require(partial)
+        defer { try? FileManager.default.removeItem(at: failure.recoveredAudioURL) }
+
+        // retireSession -> recorder.cancel() must not have removed the audio
+        // that was successfully written before the failed append.
+        #expect(FileManager.default.fileExists(atPath: failure.recoveredAudioURL.path))
+        #expect(manager.currentSessionID == nil)
+        let data = try Data(contentsOf: failure.recoveredAudioURL)
+        #expect(data.count == 46)
+        let headerDataSize = data.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+        }
+        #expect(headerDataSize == 2)
+    }
+
     @Test("media pause is requested with current route after threshold")
     func mediaPauseRequestedWithCurrentRoute() {
         let harness = Harness(routeKind: .speakerLike)
