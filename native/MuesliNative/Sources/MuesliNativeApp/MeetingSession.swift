@@ -727,6 +727,7 @@ final class MeetingSession {
     }
 
     func testingRotateMicChunk() { chunkRotationQueue.sync { rotateChunkOnQueue() } }
+    func testingRotateSystemChunk() { chunkRotationQueue.sync { rotateSystemChunkOnQueue() } }
 
     func testingPipelineBarrier(_ inspect: () -> Void = {}) { chunkRotationQueue.sync(execute: inspect) }
     func testingEnqueuePipeline(_ operation: @escaping () -> Void) {
@@ -1269,11 +1270,15 @@ final class MeetingSession {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
         // A live file boundary leaves pending AEC frames for the next chunk.
         // Pause and stop explicitly drain the stream before closing it.
-        guard let chunkTiming = chunkTimingTracker.rotate() else {
+        guard let micChunkRecorder = rawMicChunkRecorder else { return }
+        // Commit the file and timing boundaries together: when the next file
+        // cannot be created, the current file keeps recording, so its timing
+        // must cover the whole chunk on the next rotation.
+        let rotation = micChunkRecorder.rotateFileReportingSwap()
+        guard rotation.installedNewFile, let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
-        guard let micChunkRecorder = rawMicChunkRecorder else { return }
-        let rawChunkURL = micChunkRecorder.rotateFile().flatMap { usableChunkURL($0, source: "mic") }
+        let rawChunkURL = rotation.chunk.flatMap { usableChunkURL($0, source: "mic") }
 
         #if DEBUG
         if let testingConsumeChunk, let rawChunkURL {
@@ -1341,11 +1346,14 @@ final class MeetingSession {
 
     private func rotateSystemChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        guard let systemChunkRecorder,
-              let chunkTiming = systemChunkTimingTracker.rotate() else {
+        guard let systemChunkRecorder else { return }
+        // Keep the file and its timing together: a failed file swap leaves the
+        // current file recording and must not advance the timing tracker.
+        let rotation = systemChunkRecorder.rotateFileReportingSwap()
+        guard rotation.installedNewFile, let chunkTiming = systemChunkTimingTracker.rotate() else {
             return
         }
-        let chunkURL = systemChunkRecorder.rotateFile().flatMap { usableChunkURL($0, source: "system") }
+        let chunkURL = rotation.chunk.flatMap { usableChunkURL($0, source: "system") }
 
         #if DEBUG
         if let testingConsumeChunk, let chunkURL {

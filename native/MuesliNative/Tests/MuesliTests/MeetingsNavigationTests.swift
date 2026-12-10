@@ -1298,6 +1298,43 @@ struct MeetingsNavigationTests {
         #expect(try store.meeting(id: id)?.savedRecordingPath == recoveredPath)
     }
 
+    @Test("ordinary stop retains damaged meeting chunks instead of deleting them")
+    func stopCleanupRetainsDamagedChunks() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let controller = makeController(dictationStore: store,
+            configStore: makeTestConfigStore(supportDirectory: support))
+        let meetingID = try insertMeeting(in: store, title: "Damaged chunks", savedRecordingPath: nil)
+        let damaged = FileManager.default.temporaryDirectory
+            .appendingPathComponent("damaged-chunk-\(UUID().uuidString)")
+            .appendingPathExtension("wav")
+        try Data([1, 2, 3, 4]).write(to: damaged)
+        let result = MeetingSessionResult(
+            title: "Damaged chunks", originalTitle: "Damaged chunks", calendarEventID: nil,
+            startTime: Date(), endTime: Date(), durationSeconds: 1,
+            rawTranscript: "", formattedNotes: "",
+            retainedRecordingURL: nil, retainedRecordingError: nil,
+            systemRecordingURL: nil, retainedChunkURLs: [damaged],
+            templateSnapshot: MeetingTemplates.auto.snapshot
+        )
+
+        controller.testingCleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
+
+        #expect(!FileManager.default.fileExists(atPath: damaged.path))
+        let recoveryDirectory = MeetingChunkRecoveryStore.directory(in: support, meetingID: meetingID)
+        let retained = try FileManager.default.contentsOfDirectory(
+            at: recoveryDirectory,
+            includingPropertiesForKeys: nil
+        )
+        #expect(retained.count == 1)
+        #expect(try Data(contentsOf: #require(retained.first)) == Data([1, 2, 3, 4]))
+
+        controller.deleteMeeting(id: meetingID)
+        #expect(!FileManager.default.fileExists(atPath: recoveryDirectory.path))
+    }
+
     @Test("recording recovery leaves newer recordings and unrelated identities untouched")
     func recordingReferenceIdentityGuards() throws {
         let store = try makeStore()

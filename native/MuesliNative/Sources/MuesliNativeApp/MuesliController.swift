@@ -8144,6 +8144,7 @@ public final class MuesliController: NSObject {
                 try deleteSavedMeetingRecording(at: savedRecordingPath)
             }
             try dictationStore.deleteMeeting(id: id)
+            MeetingChunkRecoveryStore.removeAll(meetingID: id, supportDirectory: configStore.supportDirectory())
             if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
             cleanupOrphanedMeetingWaveformCacheFiles()
             scheduleICloudSyncAfterLocalChange()
@@ -10153,7 +10154,10 @@ public final class MuesliController: NSObject {
                 self.syncAppState()
                 self.clearLiveMeetingTranscript(ownerID: liveMeetingID)
                 if let meetingResult {
-                    self.cleanupTemporaryMeetingAudioFiles(for: meetingResult)
+                    self.cleanupTemporaryMeetingAudioFiles(
+                        for: meetingResult,
+                        meetingID: completedMeetingID ?? failedLiveMeetingID
+                    )
                 }
 
                 if let completedMeetingID {
@@ -10749,7 +10753,7 @@ public final class MuesliController: NSObject {
         endModelFileMutation(token)
     }
 
-    private func cleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult) {
+    private func cleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult, meetingID: Int64?) {
         if let retainedRecordingURL = result.retainedRecordingURL {
             try? FileManager.default.removeItem(at: retainedRecordingURL)
             try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: retainedRecordingURL))
@@ -10757,9 +10761,19 @@ public final class MuesliController: NSObject {
         if let systemRecordingURL = result.systemRecordingURL {
             try? FileManager.default.removeItem(at: systemRecordingURL)
         }
-        // Damaged chunks were handed over with the result; they follow the
-        // meeting audio lifecycle instead of outliving an explicit delete.
-        for url in result.retainedChunkURLs { try? FileManager.default.removeItem(at: url) }
+        // Damaged chunks are the only surviving copy of that audio unless a
+        // separate recording was saved. Hand them to durable recovery
+        // ownership on ordinary stop; deleting the meeting or clearing meeting
+        // history removes them.
+        if let meetingID {
+            MeetingChunkRecoveryStore.retain(
+                result.retainedChunkURLs,
+                meetingID: meetingID,
+                supportDirectory: configStore.supportDirectory()
+            )
+        } else {
+            for url in result.retainedChunkURLs { try? FileManager.default.removeItem(at: url) }
+        }
     }
 
     private func cleanupTemporaryDirectory(named directoryName: String, logDescription: String) {
@@ -14138,6 +14152,10 @@ public final class MuesliController: NSObject {
         manager.onEvent = { [weak self] event in
             Task { @MainActor in self?.handleDictationAudioSessionEvent(event) }
         }
+    }
+
+    func testingCleanupTemporaryMeetingAudioFiles(for result: MeetingSessionResult, meetingID: Int64?) {
+        cleanupTemporaryMeetingAudioFiles(for: result, meetingID: meetingID)
     }
 
     func testingInstallMeetingCapture(_ meeting: MeetingSession?) {

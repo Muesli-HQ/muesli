@@ -124,6 +124,32 @@ struct PCMChunkRecorderTests {
         }
     }
 
+    @Test("a failed rotation keeps the current file active and reports no swap")
+    func failedRotationRetainsCurrentFile() throws {
+        var headerWrites = 0
+        let recorder = try PCMChunkRecorder(
+            directoryName: "pcm-chunk-recorder-tests",
+            writeData: { handle, data in
+                if data.count == 44 {
+                    headerWrites += 1
+                    if headerWrites == 2 { throw Self.diskFullError() }
+                }
+                try handle.write(contentsOf: data)
+            }
+        )
+
+        recorder.append([100, 200, 300])
+        let failed = recorder.rotateFileReportingSwap()
+        #expect(!failed.installedNewFile)
+        #expect(failed.chunk == nil)
+
+        // The same file keeps accepting audio after the failed swap.
+        recorder.append([400, 500])
+        let chunk = try #require(recorder.stop())
+        defer { try? FileManager.default.removeItem(at: chunk.url) }
+        #expect(try readMonoPCM16WAVSamples(from: chunk.url) == [100, 200, 300, 400, 500])
+    }
+
     @Test("cancel removes the in-progress chunk file")
     func cancelRemovesTempFile() throws {
         let recorder = try PCMChunkRecorder(directoryName: "pcm-chunk-recorder-tests")

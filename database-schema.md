@@ -226,7 +226,12 @@ Failure-only recovery uses private `Dictation Recovery/<UUID>/` folders inside
 Application Support. Each contains `audio.wav` and `failure.json` with the ID,
 start time, duration, model label, and failure message. Streaming failures also
 save the available text in `transcript.txt` and the optional `partialTranscript`
-metadata field; records written without that field continue to decode. A recovery
+metadata field; records written without that field continue to decode. The
+optional boolean `audioNeedsRepair` in `failure.json` marks a recording whose
+final WAV header rewrite failed: the PCM bytes are on disk but the declared data
+size still reads zero. Missing or `null` means the header was finalized, so
+retry can transcribe the WAV directly; `true` makes retry repair the header
+before transcription. Records written without the field behave as `false`. A recovery
 folder is published only after all its files are written, and a failed copy keeps
 the original WAV. Successful dictation and explicit cancellation create no backup.
 Older buffered-streaming recovery folders without `failure.json` are left intact.

@@ -45,6 +45,62 @@ struct MeetingRecordingRecoveryReference: Codable {
     }
 }
 
+/// Durable recovery ownership for meeting chunks whose writes failed. The
+/// default recording policy keeps no separate copy, so ordinary stop must not
+/// delete the only surviving audio. Retained chunks move out of the temporary
+/// directory into a per-meeting folder under the meeting recordings area.
+/// Deleting the meeting or clearing meeting history removes that folder.
+enum MeetingChunkRecoveryStore {
+    static func directory(in supportDirectory: URL, meetingID: Int64) -> URL {
+        supportDirectory
+            .appendingPathComponent("meeting-recordings", isDirectory: true)
+            .appendingPathComponent("chunk-recovery", isDirectory: true)
+            .appendingPathComponent("meeting-\(meetingID)", isDirectory: true)
+    }
+
+    /// Moves each existing chunk into recovery ownership and returns the files
+    /// that were retained. A chunk that cannot be moved stays at its original
+    /// location instead of being lost.
+    @discardableResult
+    static func retain(_ urls: [URL], meetingID: Int64, supportDirectory: URL) -> [URL] {
+        guard !urls.isEmpty else { return [] }
+        let files = FileManager.default
+        let directory = directory(in: supportDirectory, meetingID: meetingID)
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+        } catch {
+            fputs("[meeting] could not create chunk recovery directory: \(error)\n", stderr)
+            return []
+        }
+
+        var retained: [URL] = []
+        for url in urls where files.fileExists(atPath: url.path) {
+            let destination = directory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(url.pathExtension)
+            do {
+                try files.moveItem(at: url, to: destination)
+                retained.append(destination)
+            } catch {
+                // A cross-volume move can still be completed by copying.
+                do {
+                    try files.copyItem(at: url, to: destination)
+                    try? files.removeItem(at: url)
+                    retained.append(destination)
+                } catch {
+                    fputs("[meeting] could not retain damaged chunk \(url.path): \(error)\n", stderr)
+                }
+            }
+        }
+        return retained
+    }
+
+    static func removeAll(meetingID: Int64, supportDirectory: URL) {
+        try? FileManager.default.removeItem(at: directory(in: supportDirectory, meetingID: meetingID))
+    }
+}
+
 enum MeetingRecordingFileFormat: String, CaseIterable, Sendable {
     case m4a
     case wav

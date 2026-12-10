@@ -87,12 +87,20 @@ final class PCMChunkRecorder {
     }
 
     func rotateFile() -> Chunk? {
+        rotateFileReportingSwap().chunk
+    }
+
+    /// Rotates the chunk file and reports whether a new file was installed.
+    /// `installedNewFile == false` means the current chunk file is still
+    /// active because the new one could not be created, so callers that mirror
+    /// file boundaries in a timing tracker must not advance it.
+    func rotateFileReportingSwap() -> (chunk: Chunk?, installedNewFile: Bool) {
         let newState: State
         do {
             newState = try createFileState()
         } catch {
             fputs("[pcm-chunk-recorder] failed to rotate file: \(error)\n", stderr)
-            return nil
+            return (nil, false)
         }
 
         let completedState = lock.withLock { state -> State in
@@ -101,7 +109,7 @@ final class PCMChunkRecorder {
             return oldState
         }
 
-        return finalizeFile(completedState)
+        return (finalizeFile(completedState), true)
     }
 
     func stop() -> Chunk? {

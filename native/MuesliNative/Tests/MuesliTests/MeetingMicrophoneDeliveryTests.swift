@@ -869,6 +869,56 @@ struct MeetingMicrophoneDeliveryTests {
         #expect(secondStart < 1) // The second interval, not a re-labeled first one.
     }
 
+    @Test("a failed system chunk file swap keeps the current file and its timing")
+    func failedSystemRotationKeepsTimingWithFile() async throws {
+        let mic = StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)
+        let system = ContractSystemAudio()
+        let session = MeetingSession(title: "System rotation timing", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(), templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: TranscriptionCoordinator(), meetingMicRecorder: mic,
+            systemAudioCapture: system, aec: MeetingNeuralAec())
+        var headerWrites = 0
+        session.testingChunkWriteData = { handle, data in
+            if data.count == 44 {
+                headerWrites += 1
+                // Mic and system initial headers succeed; the first system
+                // rotation cannot create its next file.
+                if headerWrites == 3 {
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain,
+                        code: Int(ENOSPC),
+                        userInfo: [NSLocalizedDescriptionKey: "No space left on device"]
+                    )
+                }
+            }
+            try handle.write(contentsOf: data)
+        }
+        let consumed = OSAllocatedUnfairLock<[(source: String, url: URL, timing: MeetingChunkTimingSnapshot)]>(initialState: [])
+        session.testingConsumeChunk = { source, url, timing in
+            consumed.withLock { $0.append((source, url, timing)) }
+        }
+        try await session.testingStartCapture()
+        defer { session.discard() }
+
+        let first = Array(repeating: Int16(1_000), count: 1_024)
+        let second = Array(repeating: Int16(2_000), count: 1_024)
+        system.onPCMSamples?(first)
+        session.testingPipelineBarrier()
+        session.testingRotateSystemChunk()
+        #expect(consumed.withLock { $0.isEmpty })
+
+        // The current file kept recording; the next successful rotation must
+        // report the whole chunk on its original timeline.
+        system.onPCMSamples?(second)
+        session.testingPipelineBarrier()
+        session.testingRotateSystemChunk()
+        let chunks = consumed.withLock { $0 }
+        let chunk = try #require(chunks.first { $0.source == "system" })
+        #expect(chunk.timing.startSampleIndex == 0)
+        #expect(chunk.timing.sampleCount == Int64(first.count + second.count))
+    }
+
     @Test("session pause drains admitted PCM before chunk rotation and AEC reset",
           arguments: ["stream", "queue", "fallback"], ["paused", "resume", "rapid", "stop", "discard"])
     func sessionPauseBoundary(backend: String, ending: String) async throws {
