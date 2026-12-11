@@ -118,14 +118,15 @@ enum WordTimes {
                     let label = i % 2 == 0 ? blank : targets[i / 2]
                     // in CTC, the optional blank between two same labels is not allowed
                     if i % 2 != 0 && i != 1 && targets[i / 2] != targets[i / 2 - 1] { x2 = alphas[prev][i - 2] }
-                    let result: Float
-                    if x2 > x1 && x2 > x0 {
-                        result = x2; back[t * S + i] = 2
-                    } else if x1 > x0 && x1 > x2 {
-                        result = x1; back[t * S + i] = 1
-                    } else {
-                        result = x0; back[t * S + i] = 0
+                    var result = x0
+                    var step: Int8 = 0
+                    if x1 > result {
+                        result = x1; step = 1
                     }
+                    if x2 > result {
+                        result = x2; step = 2
+                    }
+                    back[t * S + i] = step
                     alphas[cur][i] = result + lp[row + label]
                 }
             }

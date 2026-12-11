@@ -637,9 +637,6 @@ enum CohereTranscribeModelStore {
         let targetPlan = plan(for: model)
         let fallbackMLXPlan = CohereTranscribeModel.prefersMetal4Runtime ? model.mlxPlan() : nil
         if targetPlan.isAvailableLocally() {
-            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-                try? fallbackMLXPlan.delete()
-            }
             return targetPlan.cacheDirectory
         }
         if !allowDownload {
@@ -651,15 +648,11 @@ enum CohereTranscribeModelStore {
             ])
         }
         do {
-            let downloaded = try await ManagedASRModelDownloader.downloadIfNeeded(
+            return try await ManagedASRModelDownloader.downloadIfNeeded(
                 targetPlan,
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
-            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-                try? fallbackMLXPlan.delete()
-            }
-            return downloaded
         } catch {
             if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
                 return fallbackMLXPlan.cacheDirectory
@@ -1482,7 +1475,20 @@ actor CohereTranscribeTranscriber {
         try Task.checkCancellation()
         let fresh: LoadedEngine
         if CohereTranscribeModel.supportsMetal4Runtime && CohereTranscribeModelStore.isMetalBundle(at: directory) {
-            fresh = .metal(try CohereV2MetalEngine(model: model, directory: directory))
+            do {
+                fresh = .metal(try CohereV2MetalEngine(model: model, directory: directory))
+                let supersededMLX = model.mlxPlan()
+                if supersededMLX.isAvailableLocally() {
+                    try? supersededMLX.delete()
+                }
+            } catch {
+                let fallbackMLX = model.mlxPlan()
+                if fallbackMLX.isAvailableLocally() {
+                    fresh = .mlx(try CohereV2MLXEngine(model: model, directory: fallbackMLX.cacheDirectory))
+                } else {
+                    throw error
+                }
+            }
         } else {
             fresh = .mlx(try CohereV2MLXEngine(model: model, directory: directory))
         }
