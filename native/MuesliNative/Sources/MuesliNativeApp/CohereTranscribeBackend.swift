@@ -1316,6 +1316,13 @@ private final class CohereV2MetalEngine {
 
     func warmup() throws {
         try engine.keepWarm()
+        // Pre-compile Alignment.metal and load alignment.json during background warmup
+        // so the first live dictation or timestamped transcription has zero lazy-init stall.
+        _ = try? engine.align([Float](repeating: 0.01, count: 1600), text: "a", language: "en")
+    }
+
+    func keepWarm() throws {
+        try engine.keepWarm()
     }
 
     func transcribe(
@@ -1391,6 +1398,13 @@ actor CohereTranscribeTranscriber {
             }
         }
 
+        func keepWarm() throws {
+            switch self {
+            case .metal(let e): try e.keepWarm()
+            case .mlx: break
+            }
+        }
+
         func transcribe(
             samples: [Float],
             language: CohereTranscribeLanguage,
@@ -1430,7 +1444,12 @@ actor CohereTranscribeTranscriber {
         warmup: Bool = false
     ) async throws {
         #if arch(arm64)
-        if let engine, engine.model == model { return }
+        if let engine, engine.model == model {
+            if warmup {
+                try? engine.keepWarm()
+            }
+            return
+        }
         engine = nil
         Memory.clearCache()
         let directory = try await CohereTranscribeModelStore.resolvedDirectory(
