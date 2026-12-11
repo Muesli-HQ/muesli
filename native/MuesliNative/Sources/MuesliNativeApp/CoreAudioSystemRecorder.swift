@@ -464,13 +464,33 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         return buffers
     }
 
+    private func buffersMatchFormat(_ buffers: [CapturedAudioBuffer], format: AudioStreamBasicDescription) -> Bool {
+        guard !buffers.isEmpty, format.mChannelsPerFrame > 0 else { return false }
+        let isNonInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let totalChannels = buffers.reduce(UInt32(0)) { $0 + $1.numberChannels }
+        guard totalChannels == format.mChannelsPerFrame else { return false }
+        if isNonInterleaved {
+            return buffers.allSatisfy { $0.numberChannels == 1 }
+        }
+        return buffers.count == 1 && buffers[0].numberChannels == format.mChannelsPerFrame
+    }
+
     private func processAudioBuffers(_ buffers: [CapturedAudioBuffer], format: AudioStreamBasicDescription) {
         guard isRecording, !isPaused else { return }
-        guard let mono = mixToMonoFloat(buffers: buffers, format: format), !mono.isEmpty else { return }
+        var effectiveFormat = format
+        if !buffersMatchFormat(buffers, format: effectiveFormat) {
+            if refreshTapFormatIfChanged(), buffersMatchFormat(buffers, format: sourceFormat) {
+                effectiveFormat = sourceFormat
+            } else {
+                // Drop ambiguous format-transition buffer rather than distorting samples.
+                return
+            }
+        }
+        guard let mono = mixToMonoFloat(buffers: buffers, format: effectiveFormat), !mono.isEmpty else { return }
         diagnosticsLock.withLock { $0.preConversion.addFloats(mono) }
 
-        var int16Samples = resampleMonoFloatToInt16(mono, sourceSampleRate: format.mSampleRate)
-        if int16Samples == nil, refreshTapFormatIfChanged() {
+        var int16Samples = resampleMonoFloatToInt16(mono, sourceSampleRate: effectiveFormat.mSampleRate)
+        if int16Samples == nil, refreshTapFormatIfChanged(), buffersMatchFormat(buffers, format: sourceFormat) {
             if let retriedMono = mixToMonoFloat(buffers: buffers, format: sourceFormat), !retriedMono.isEmpty {
                 int16Samples = resampleMonoFloatToInt16(retriedMono, sourceSampleRate: sourceFormat.mSampleRate)
             }

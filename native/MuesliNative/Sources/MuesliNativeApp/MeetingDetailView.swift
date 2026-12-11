@@ -1804,9 +1804,12 @@ struct MeetingDetailView: View {
 
     @ViewBuilder
     private func activeMeetingAudioWarningBanner(for meeting: MeetingRecord) -> some View {
-        if let warning = appState.activeMeetingAudioWarning,
-           warning.meetingID == meeting.id,
-           (meeting.status == .recording || warning.showWhenCompleted) {
+        let isCompletedNotice = meeting.status != .recording
+        let candidateWarning = isCompletedNotice
+            ? appState.completedMeetingAudioWarning
+            : appState.activeMeetingAudioWarning
+        if let warning = candidateWarning,
+           warning.meetingID == meeting.id {
             HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 13, weight: .semibold))
@@ -1819,10 +1822,11 @@ struct MeetingDetailView: View {
                     switch action {
                     case .reconnectSystemAudio:
                         Button("Reconnect audio") {
-                            controller.reconnectActiveMeetingSystemAudio()
+                            controller.reconnectActiveMeetingSystemAudio(meetingID: meeting.id)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(appState.isMeetingRecordingPaused)
                     case .openSystemAudioSettings:
                         Button("Open Settings") {
                             CoreAudioSystemRecorder.openSystemAudioSettings()
@@ -1831,9 +1835,9 @@ struct MeetingDetailView: View {
                         .controlSize(.small)
                     }
                 }
-                if warning.showWhenCompleted {
+                if isCompletedNotice {
                     Button {
-                        controller.dismissActiveMeetingAudioWarning(meetingID: meeting.id)
+                        controller.dismissCompletedMeetingAudioWarning(meetingID: meeting.id)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .semibold))

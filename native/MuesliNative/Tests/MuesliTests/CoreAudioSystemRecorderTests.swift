@@ -204,6 +204,11 @@ struct CoreAudioSystemRecorderTests {
         #expect(secondOutput.allSatisfy { $0 > 15_000 })
         #expect(recorder.diagnosticsSnapshot.unsupportedFormatCount == 0)
         #expect(recorder.diagnosticsSnapshot.postConversion.peak > 0)
+
+        // An old-format stereo buffer arriving after switching to mono is dropped
+        // rather than decoded with the wrong channel layout.
+        let mismatchedOutput = recorder.testing_processFloatBuffer(stereoSamples, channels: 2)
+        #expect(mismatchedOutput == nil)
     }
 
     @Test("system audio diagnostics snapshot classifies privacy-safe analytics status")

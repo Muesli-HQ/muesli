@@ -753,6 +753,7 @@ final class MeetingSession {
         }
         guard shouldPause else { return }
         systemAudioWatchdog.suspendVerification()
+        systemAudioSilenceMonitor.resetPendingSpeechWindow()
 
         Task { await screenContextCollector.setPaused(true) }
         fputs("[meeting] recording paused\n", stderr)
@@ -768,6 +769,7 @@ final class MeetingSession {
         guard shouldResume else { return }
 
         systemAudioWatchdog.noteRouteChange()
+        systemAudioSilenceMonitor.resetPendingSpeechWindow()
         Task { await screenContextCollector.setPaused(false) }
         fputs("[meeting] recording resumed\n", stderr)
     }
