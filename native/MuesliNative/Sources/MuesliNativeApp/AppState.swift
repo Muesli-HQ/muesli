@@ -151,9 +151,15 @@ enum ICloudBridgeCompanionDiscoveryState: Equatable {
     case timedOut
 }
 
+enum ActiveMeetingAudioWarningAction: Equatable {
+    case reconnectSystemAudio
+    case openSystemAudioSettings
+}
+
 struct ActiveMeetingAudioWarning: Equatable {
     let meetingID: Int64
     let message: String
+    var action: ActiveMeetingAudioWarningAction? = nil
 }
 
 enum OpenRouterModelCatalogLoadState: Equatable {
@@ -235,6 +241,7 @@ final class AppState {
     var liveMeetingPartialYou: String = ""
     var liveMeetingPartialOthers: String = ""
     var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
+    var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
     var dictationState: DictationState = .idle
     var isVoiceNoteRecording: Bool = false
     var isChatGPTAuthenticated: Bool = false

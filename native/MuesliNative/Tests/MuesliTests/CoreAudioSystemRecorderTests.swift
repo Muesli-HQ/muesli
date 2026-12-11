@@ -2,7 +2,7 @@ import CoreAudio
 import Testing
 @testable import MuesliNativeApp
 
-@Suite("CoreAudioSystemRecorder")
+@Suite("CoreAudioSystemRecorder", .serialized)
 struct CoreAudioSystemRecorderTests {
 
     @Test("global tap description captures process mix except Muesli")
@@ -155,6 +155,94 @@ struct CoreAudioSystemRecorderTests {
         shouldFail = false
         try await waitForCondition { !recorder.captureIsDead && !recorder.isRebuilding }
         #expect(attempts >= 4)
+    }
+
+    @Test("dynamic tap format change reconfigures resampler for AirPods A2DP to HFP transition")
+    func dynamicTapFormatChangeUpdatesResampler() throws {
+        let recorder = CoreAudioSystemRecorder()
+        recorder.testing_setRecording(true)
+
+        let a2dpFormat = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        #expect(recorder.handleTapFormatChange(a2dpFormat))
+        #expect(recorder.diagnosticsSnapshot.sourceSampleRate == 48_000)
+        #expect(recorder.diagnosticsSnapshot.sourceChannels == 2)
+
+        let stereoSamples = [Float](repeating: 0.25, count: 480 * 2)
+        let firstOutput = try #require(recorder.testing_processFloatBuffer(stereoSamples, channels: 2))
+        #expect(!firstOutput.isEmpty)
+        #expect(recorder.diagnosticsSnapshot.unsupportedFormatCount == 0)
+
+        let hfpFormat = AudioStreamBasicDescription(
+            mSampleRate: 16_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        #expect(recorder.handleTapFormatChange(hfpFormat))
+        #expect(!recorder.handleTapFormatChange(hfpFormat))
+        #expect(recorder.diagnosticsSnapshot.sourceSampleRate == 16_000)
+        #expect(recorder.diagnosticsSnapshot.sourceChannels == 1)
+
+        let monoSamples = [Float](repeating: 0.5, count: 160)
+        let secondOutput = try #require(recorder.testing_processFloatBuffer(monoSamples, channels: 1))
+        #expect(secondOutput.count == 160)
+        #expect(secondOutput.allSatisfy { $0 > 15_000 })
+        #expect(recorder.diagnosticsSnapshot.unsupportedFormatCount == 0)
+        #expect(recorder.diagnosticsSnapshot.postConversion.peak > 0)
+
+        // An old-format stereo buffer arriving after switching to mono is dropped
+        // rather than decoded with the wrong channel layout.
+        let mismatchedOutput = recorder.testing_processFloatBuffer(stereoSamples, channels: 2)
+        #expect(mismatchedOutput == nil)
+    }
+
+    @Test("system audio diagnostics snapshot classifies privacy-safe analytics status")
+    func systemAudioAnalyticsStatusClassification() {
+        let silentStats = AudioSampleStatsSnapshot(sampleCount: 160, zeroSampleCount: 160, rms: 0, peak: 0)
+        let activeStats = AudioSampleStatsSnapshot(sampleCount: 160, zeroSampleCount: 0, rms: 0.25, peak: 0.5)
+
+        let noCallbacks = SystemAudioCaptureDiagnosticsSnapshot(
+            backend: "CoreAudioTapIOProc", callbackCount: 0, bufferCount: 0, emptyBufferCount: 0,
+            unsupportedFormatCount: 0, inputByteCount: 0, bytesWritten: 0,
+            sourceSampleRate: 48_000, sourceChannels: 2, preConversion: silentStats, postConversion: silentStats
+        )
+        #expect(noCallbacks.analyticsStatus == .no_callbacks)
+
+        let formatError = SystemAudioCaptureDiagnosticsSnapshot(
+            backend: "CoreAudioTapIOProc", callbackCount: 10, bufferCount: 10, emptyBufferCount: 0,
+            unsupportedFormatCount: 10, inputByteCount: 1024, bytesWritten: 0,
+            sourceSampleRate: 48_000, sourceChannels: 2, preConversion: activeStats, postConversion: silentStats
+        )
+        #expect(formatError.analyticsStatus == .format_error)
+
+        let silent = SystemAudioCaptureDiagnosticsSnapshot(
+            backend: "CoreAudioTapIOProc", callbackCount: 10, bufferCount: 10, emptyBufferCount: 0,
+            unsupportedFormatCount: 0, inputByteCount: 1024, bytesWritten: 320,
+            sourceSampleRate: 48_000, sourceChannels: 2, preConversion: silentStats, postConversion: silentStats
+        )
+        #expect(silent.analyticsStatus == .silent)
+
+        let active = SystemAudioCaptureDiagnosticsSnapshot(
+            backend: "CoreAudioTapIOProc", callbackCount: 10, bufferCount: 10, emptyBufferCount: 0,
+            unsupportedFormatCount: 0, inputByteCount: 1024, bytesWritten: 320,
+            sourceSampleRate: 48_000, sourceChannels: 2, preConversion: activeStats, postConversion: activeStats
+        )
+        #expect(active.analyticsStatus == .active)
     }
 
     private func waitForCondition(

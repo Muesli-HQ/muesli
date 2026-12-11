@@ -44,22 +44,29 @@ final class SettingsPresentationCatalog {
     private var calendarKey: [[String]] = []
     private var modelChoices: [[String]] = []
     private var speechLanguages: [AppleSpeechLanguageOption] = []
+    private var inputDevices: [[String]] = []
     private var summaryBackend: MeetingSummaryBackendOption?
     private var definitions: [MuesliSetting] = []
     private(set) var rebuildCount = 0
 
-    func definitions(for controller: MuesliController) -> [MuesliSetting] {
+    func definitions(
+        for controller: MuesliController,
+        inputDevices explicitInputDevices: [AudioInputDeviceInfo]? = nil
+    ) -> [MuesliSetting] {
         let state = controller.appState
         let currentQuietAppIDs = AutoTypeQuietApps.chosen + AutoTypeQuietApps.running(excluding: []).map(\.bundleID)
         let calendars = state.availableEventKitCalendars.map { [$0.id, $0.sourceTitle, $0.title] }
         let choices = [state.openRouterSummaryModels, state.openRouterTranscriptionModels]
             .map { $0.flatMap { [$0.id, $0.label] } }
+        let currentInputDevices = explicitInputDevices?.map { [$0.uid, $0.name] } ?? []
         if config != state.config || availability != state.settingsModelAvailability
             || calendarKey != calendars || quietAppIDs != currentQuietAppIDs
             || summaryBackend != state.selectedMeetingSummaryBackend
-            || modelChoices != choices || speechLanguages != state.settingsAppleSpeechLanguages {
+            || modelChoices != choices || speechLanguages != state.settingsAppleSpeechLanguages
+            || inputDevices != currentInputDevices {
             modelChoices = choices
             speechLanguages = state.settingsAppleSpeechLanguages
+            inputDevices = currentInputDevices
             config = state.config
             availability = state.settingsModelAvailability
             calendarKey = calendars
