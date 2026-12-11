@@ -610,7 +610,13 @@ enum CohereTranscribeModelStore {
             return isMetalBundle(at: dir, fileManager: fileManager)
                 || isMLXBundle(at: dir, fileManager: fileManager)
         }
-        return plan(for: model, modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+        if plan(for: model, modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            return true
+        }
+        if CohereTranscribeModel.prefersMetal4Runtime {
+            return model.mlxPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+        }
+        return false
     }
 
     static func resolvedDirectory(
@@ -629,25 +635,37 @@ enum CohereTranscribeModelStore {
             return dir
         }
         let targetPlan = plan(for: model)
-        if !allowDownload {
-            if targetPlan.isAvailableLocally() {
-                return targetPlan.cacheDirectory
+        let fallbackMLXPlan = CohereTranscribeModel.prefersMetal4Runtime ? model.mlxPlan() : nil
+        if targetPlan.isAvailableLocally() {
+            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+                try? fallbackMLXPlan.delete()
             }
-            if CohereTranscribeModel.prefersMetal4Runtime {
-                let fallbackPlan = model.mlxPlan()
-                if fallbackPlan.isAvailableLocally() {
-                    return fallbackPlan.cacheDirectory
-                }
+            return targetPlan.cacheDirectory
+        }
+        if !allowDownload {
+            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+                return fallbackMLXPlan.cacheDirectory
             }
             throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
             ])
         }
-        return try await ManagedASRModelDownloader.downloadIfNeeded(
-            targetPlan,
-            progress: progress,
-            progressSnapshot: progressSnapshot
-        )
+        do {
+            let downloaded = try await ManagedASRModelDownloader.downloadIfNeeded(
+                targetPlan,
+                progress: progress,
+                progressSnapshot: progressSnapshot
+            )
+            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+                try? fallbackMLXPlan.delete()
+            }
+            return downloaded
+        } catch {
+            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+                return fallbackMLXPlan.cacheDirectory
+            }
+            throw error
+        }
     }
 
     static func deleteArtifacts(
@@ -1341,7 +1359,10 @@ private final class CohereV2MetalEngine {
 
         let rawText: String
         let words: [SpeechSegment]?
-        if wordTiming {
+        // CohereMetal's word-level aligner splits on spaces and explicitly rejects "zh" and "ja".
+        // Fall back to untimed transcription for CJK so meetings and timed callers still succeed.
+        let supportsMetalTimestamps = langCode != "zh" && langCode != "ja"
+        if wordTiming && supportsMetalTimestamps {
             let timed = try engine.transcribe(samples, mode: metalMode, language: langCode, timestamps: true)
             rawText = CohereTranscribeUtils.cleanTranscript(timed.text)
             let mapped = timed.words.map { SpeechSegment(start: $0.start, end: $0.end, text: $0.text) }

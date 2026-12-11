@@ -40,9 +40,26 @@ final class AlignmentHeads {
         guard model.config.encoder.dim == 768 || model.config.encoder.dim == 1280 else {
             throw EngineError.badModel("word timestamps and forced alignment support Nano (768) and Full 2.0 (1280) only")
         }
-        guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align,
-              model.entries["align.ctc.w"] != nil else {
+        guard let align = try JSONDecoder().decode(Index.self, from: Data(contentsOf: model.folder.appendingPathComponent("index.json"))).config.align else {
             throw EngineError.badModel("this export has no word timestamp heads; run tools/export.py again")
+        }
+        var requiredTensors = [
+            "align.ctc.w", "align.ctc.b",
+            "align.proj.enc.w", "align.proj.enc.b", "align.proj.sub",
+            "align.proj.mel.w", "align.proj.mel.b",
+            "align.cls.w", "align.cls.b",
+        ]
+        for i in 0..<align.dilations.count {
+            let o = "align.wb.\(i)."
+            requiredTensors.append(contentsOf: [
+                o + "norm.w", o + "norm.b",
+                o + "conv.w", o + "conv.b",
+                o + "pw.w", o + "pw.b",
+            ])
+        }
+        let missing = requiredTensors.filter { model.entries[$0] == nil }
+        guard missing.isEmpty else {
+            throw EngineError.badModel("this export is missing word timestamp tensors: \(missing.joined(separator: ", "))")
         }
         guard align.hidden == 256, align.kernel == 5, align.subsampling == 8, align.dilations.count == 4,
               model.config.mel.bins == 128 else {

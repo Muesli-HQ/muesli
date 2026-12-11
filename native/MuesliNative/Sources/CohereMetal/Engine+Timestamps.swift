@@ -45,6 +45,7 @@ extension Engine {
         // Each chunk's times start where the frames of the chunks before it end, as transformers offsets them.
         var offset = 0
         for chunk in chunks {
+            try Task.checkCancellation()
             try timeChunk(chunk, mode: mode, language: language, offset: offset, depth: 0, into: &out)
             offset += chunk.count / mel.hop
         }

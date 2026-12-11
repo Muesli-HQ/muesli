@@ -498,6 +498,7 @@ public final class Engine {
         var timing = Timing()
         var texts: [String] = []
         for chunk in chunks {
+            try Task.checkCancellation()
             let (text, t) = try transcribeGuarded(chunk, mode: mode, language: language, depth: 0)
             timing.add(t)
             if !text.isEmpty { texts.append(text) }
@@ -752,8 +753,9 @@ public final class Engine {
         var encodedSteps = 0
         var inflight: [MTLCommandBuffer] = [cb]
         while encodedSteps < maxSteps && st[1] == 0 {
+            if Task.isCancelled { break }
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
-            if st[1] != 0 { break }
+            if st[1] != 0 || Task.isCancelled { break }
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
@@ -764,10 +766,12 @@ public final class Engine {
             encodedSteps += n
         }
         for c in inflight { c.waitUntilCompleted() }
+        try Task.checkCancellation()
         if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
         let count = Int(st[0]) + 2
         let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        let hitCap = ids.count >= maxSteps && ids.last != cfg.eos
+        return (ids, cb, encodedSteps, cpuEncode, hitCap)
     }
 
     // MARK: - the Neural Engine path
