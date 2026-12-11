@@ -6,11 +6,14 @@ import os
 
 final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing, SystemAudioDiagnosticsProviding {
     var onPCMSamples: (([Int16]) -> Void)?
+    var onWriteFailure: ((Error) -> Void)?
 
     private var stream: SCStream?
     private var outputFile: FileHandle?
     private var outputURL: URL?
     private var totalBytesWritten = 0
+    private var writeFailure: Error?
+    private let writeData: (FileHandle, Data) throws -> Void
     private(set) var isRecording = false
     private(set) var isPaused = false
 
@@ -49,7 +52,8 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
         }
     }
 
-    override init() {
+    init(writeData: @escaping (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }) {
+        self.writeData = writeData
         super.init()
     }
 
@@ -67,10 +71,17 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
                 NSLocalizedDescriptionKey: "Could not open output file",
             ])
         }
-        file.write(WavWriter.header(dataSize: 0))
+        do {
+            try writeData(file, WavWriter.header(dataSize: 0))
+        } catch {
+            try? file.close()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         outputFile = file
         outputURL = url
         totalBytesWritten = 0
+        writeFailure = nil
         isRecording = true
         isPaused = false
 
@@ -107,6 +118,7 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
         isRecording = false
         isPaused = false
         onPCMSamples = nil
+        onWriteFailure = nil
 
         if let stream {
             let semaphore = DispatchSemaphore(value: 0)
@@ -121,15 +133,27 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
         // Finalize WAV
         if let outputFile {
             let header = WavWriter.header(dataSize: totalBytesWritten)
-            outputFile.seek(toFileOffset: 0)
-            outputFile.write(header)
-            outputFile.closeFile()
+            do {
+                try outputFile.seek(toOffset: 0)
+                try writeData(outputFile, header)
+            } catch {
+                fputs("[system-audio] failed to finalize WAV header: \(error)\n", stderr)
+            }
+            try? outputFile.close()
         }
         outputFile = nil
         let writtenBytes = totalBytesWritten
         let completedURL = outputURL
+        let hadWriteFailure = writeFailure != nil
         outputURL = nil
         totalBytesWritten = 0
+        writeFailure = nil
+
+        if hadWriteFailure {
+            if let completedURL { try? FileManager.default.removeItem(at: completedURL) }
+            fputs("[system-audio] capture stopped after write failure, \(writtenBytes) bytes written\n", stderr)
+            return nil
+        }
 
         fputs("[system-audio] capture stopped, \(writtenBytes) bytes written\n", stderr)
         return completedURL
@@ -251,11 +275,9 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
             let int16Samples = int16Data.withUnsafeBytes { rawBuffer in
                 Array(rawBuffer.bindMemory(to: Int16.self))
             }
-            let bytesToWrite = int16Data.count
+            let bytesToWrite = appendOutputPCM(int16Data)
             let preConversionSamples = preConversion
 
-            outputFile?.write(int16Data)
-            totalBytesWritten += bytesToWrite
             diagnosticsLock.withLock { state in
                 state.bytesWritten += bytesToWrite
                 state.preConversion.addFloats(preConversionSamples)
@@ -292,14 +314,31 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
                 }
             }
             let int16Data = int16Samples.withUnsafeBufferPointer { Data(buffer: $0) }
-            outputFile?.write(int16Data)
-            totalBytesWritten += int16Data.count
+            let bytesToWrite = appendOutputPCM(int16Data)
             diagnosticsLock.withLock { state in
-                state.bytesWritten += int16Data.count
+                state.bytesWritten += bytesToWrite
                 state.preConversion.addInt16(interleavedSamples)
                 state.postConversion.addInt16(int16Samples)
             }
             onPCMSamples?(int16Samples)
+        }
+    }
+
+    @discardableResult
+    private func appendOutputPCM(_ data: Data) -> Int {
+        guard let outputFile, writeFailure == nil else { return 0 }
+        do {
+            try writeData(outputFile, data)
+            totalBytesWritten += data.count
+            return data.count
+        } catch {
+            if let saved = WavWriter.savedPCMByteCount(in: outputFile) {
+                totalBytesWritten = max(totalBytesWritten, saved)
+            }
+            writeFailure = error
+            fputs("[system-audio] failed to write system audio: \(error)\n", stderr)
+            onWriteFailure?(error)
+            return 0
         }
     }
 
@@ -308,11 +347,13 @@ final class SystemAudioRecorder: NSObject, SCStreamOutput, SystemAudioCapturing,
         isPaused = false
         stream = nil
         onPCMSamples = nil
+        onWriteFailure = nil
 
         if let outputFile {
-            outputFile.closeFile()
+            try? outputFile.close()
         }
         outputFile = nil
+        writeFailure = nil
 
         if let outputURL {
             try? FileManager.default.removeItem(at: outputURL)

@@ -125,6 +125,54 @@ struct AudioQueueInputRecorderTests {
         recorder.cancel()
         #expect(driver.disposals == 1)
     }
+
+    @Test("start throws cleanly when initial WAV header write fails with ENOSPC")
+    func startThrowsOnHeaderWriteFailure() {
+        let enospc = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        let driver = CallbackQueueDriver()
+        let recorder = AudioQueueInputRecorder(
+            directoryName: "audio-queue-recorder-tests",
+            native: driver.operations
+        ) { _, _ in
+            throw enospc
+        }
+
+        #expect(throws: NSError.self) {
+            try recorder.start()
+        }
+        recorder.cancel()
+    }
+
+    @Test("PCM write failure reports once via onRecordingFailed and stop finalizes without trapping")
+    func pcmWriteFailureReportsOnceAndStopSurvives() throws {
+        let enospc = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        let driver = CallbackQueueDriver()
+        var writeCount = 0
+        let recorder = AudioQueueInputRecorder(
+            directoryName: "audio-queue-recorder-tests",
+            native: driver.operations
+        ) { handle, data in
+            writeCount += 1
+            if writeCount == 2 {
+                // Simulate ENOSPC on the first PCM buffer after header creation.
+                throw enospc
+            }
+            try handle.write(contentsOf: data)
+        }
+
+        let failureSeen = DispatchSemaphore(value: 0)
+        var reportedErrors: [Error] = []
+        recorder.onRecordingFailed = { error in
+            reportedErrors.append(error)
+            failureSeen.signal()
+        }
+
+        try recorder.start()
+        _ = recorder.stop()
+        #expect(failureSeen.wait(timeout: .now() + 2) == .success)
+        #expect(reportedErrors.count == 1)
+        #expect((reportedErrors.first as NSError?)?.code == Int(ENOSPC))
+    }
 }
 
 /// stop/dispose synchronously wait for a callback delivered on another thread,

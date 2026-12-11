@@ -24,6 +24,8 @@ protocol SystemAudioCapturing: AnyObject {
     /// Fired when a rebuild fails permanently (all retries exhausted). Capture
     /// is dead from this point unless a later recovery attempt succeeds.
     var onCaptureFailure: ((Error) -> Void)? { get set }
+    /// Fired once when writing captured system audio to disk fails (for example ENOSPC).
+    var onWriteFailure: ((Error) -> Void)? { get set }
     /// True while a failure-recovery rebuild (including retries) is in flight.
     var isRebuilding: Bool { get }
     /// Positive recorder state set only after tap rebuild attempts exhaust.
@@ -49,6 +51,10 @@ extension SystemAudioCapturing {
     var supportsFailureRecovery: Bool { false }
     var isRouteSettling: Bool { false }
     var onCaptureFailure: ((Error) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onWriteFailure: ((Error) -> Void)? {
         get { nil }
         set {}
     }
@@ -107,12 +113,15 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
     private var outputFile: FileHandle?
     private var outputURL: URL?
     private var totalBytesWritten = 0
+    private var writeFailure: Error?
     private var activeCaptureGeneration: UInt64 = 0
     private let recordingFlag = ManagedAtomic(false)
     private let pausedFlag = ManagedAtomic(false)
     /// Fired when a failure-recovery rebuild exhausts its retry budget and
     /// capture is dead. Bridged to episode telemetry by MeetingSession.
     var onCaptureFailure: ((Error) -> Void)?
+    /// Fired once when writing captured system audio to disk fails (for example ENOSPC).
+    var onWriteFailure: ((Error) -> Void)?
     /// True while a failure-recovery rebuild (including retries) is in flight.
     private(set) var isRebuilding = false
     var supportsFailureRecovery: Bool { true }
@@ -220,10 +229,17 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         guard let file = FileHandle(forWritingAtPath: url.path) else {
             throw RecorderError.fileCreationFailed
         }
-        file.write(WavWriter.header(dataSize: 0))
+        do {
+            try file.write(contentsOf: WavWriter.header(dataSize: 0))
+        } catch {
+            try? file.close()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         outputFile = file
         outputURL = url
         totalBytesWritten = 0
+        writeFailure = nil
         isRecording = true
         isPaused = false
 
@@ -259,20 +275,33 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
             isRebuilding = false
             teardownTapAndAudioDevice()
             onPCMSamples = nil
+            onWriteFailure = nil
         }
 
         if let file = outputFile {
             let header = WavWriter.header(dataSize: totalBytesWritten)
-            file.seek(toFileOffset: 0)
-            file.write(header)
-            file.closeFile()
+            do {
+                try file.seek(toOffset: 0)
+                try file.write(contentsOf: header)
+            } catch {
+                fputs("[system-audio] failed to finalize CoreAudio tap WAV header: \(error)\n", stderr)
+            }
+            try? file.close()
         }
         outputFile = nil
 
         let bytes = totalBytesWritten
         let url = outputURL
+        let hadWriteFailure = writeFailure != nil
         outputURL = nil
         totalBytesWritten = 0
+        writeFailure = nil
+
+        if hadWriteFailure {
+            if let url { try? FileManager.default.removeItem(at: url) }
+            fputs("[system-audio] CoreAudio tap stopped after write failure, \(bytes) bytes written\n", stderr)
+            return nil
+        }
 
         fputs("[system-audio] CoreAudio tap stopped, \(bytes) bytes written\n", stderr)
         return url
@@ -504,10 +533,26 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         let rawData = int16Samples.withUnsafeBufferPointer { buf in
             Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<Int16>.size)
         }
-        outputFile?.write(rawData)
-        totalBytesWritten += rawData.count
+        let writtenBytes: Int
+        if let outputFile, writeFailure == nil {
+            do {
+                try outputFile.write(contentsOf: rawData)
+                totalBytesWritten += rawData.count
+                writtenBytes = rawData.count
+            } catch {
+                if let saved = WavWriter.savedPCMByteCount(in: outputFile) {
+                    totalBytesWritten = max(totalBytesWritten, saved)
+                }
+                writeFailure = error
+                fputs("[system-audio] failed to write CoreAudio tap audio: \(error)\n", stderr)
+                onWriteFailure?(error)
+                writtenBytes = 0
+            }
+        } else {
+            writtenBytes = 0
+        }
         diagnosticsLock.withLock { state in
-            state.bytesWritten += rawData.count
+            state.bytesWritten += writtenBytes
             state.postConversion.addInt16(int16Samples)
         }
         onPCMSamples?(int16Samples)
@@ -1161,6 +1206,7 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         isRecording = false
         isPaused = false
         onPCMSamples = nil
+        onWriteFailure = nil
 
         processingQueue.sync {
             removeDefaultOutputDeviceListener()
@@ -1168,9 +1214,10 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         }
 
         if let file = outputFile {
-            file.closeFile()
+            try? file.close()
         }
         outputFile = nil
+        writeFailure = nil
 
         if let url = outputURL {
             try? FileManager.default.removeItem(at: url)

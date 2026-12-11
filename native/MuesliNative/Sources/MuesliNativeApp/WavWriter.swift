@@ -31,6 +31,15 @@ enum WavWriter {
         return header
     }
 
+    /// Complete PCM bytes already in an incremental WAV, excluding the fixed
+    /// 44-byte header. Used after a failed write: `write(contentsOf:)` may have
+    /// stored a prefix before throwing, and the finalized header must describe
+    /// what actually reached disk. Nil when the file length cannot be read.
+    static func savedPCMByteCount(in handle: FileHandle) -> Int? {
+        guard let end = try? handle.seekToEnd(), end >= 44 else { return nil }
+        return Int((end - 44) / 2) * 2
+    }
+
     /// Our incremental PCM files have a fixed 44-byte header. Keep only complete samples.
     static func repairIncrementalWAV(at url: URL) throws -> Int64? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
