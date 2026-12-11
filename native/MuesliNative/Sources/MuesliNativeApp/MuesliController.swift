@@ -813,10 +813,11 @@ public final class MuesliController: NSObject {
     private var micEpisodeTelemetryGate = RecentMeetingIdentityGate()
     private var liveMeetingTranscriptGeneration: UUID?
     private var lastRecordingTemplateSelection: (meetingID: Int64, template: MeetingTemplateSnapshot)?
+    private var activeRecordingWriteWarning: ActiveMeetingAudioWarning?
     private var activeMicAudioWarning: ActiveMeetingAudioWarning?
     private var activeSystemAudioWarning: ActiveMeetingAudioWarning?
     private var activeMeetingAudioWarning: ActiveMeetingAudioWarning? {
-        activeMicAudioWarning ?? activeSystemAudioWarning
+        activeRecordingWriteWarning ?? activeMicAudioWarning ?? activeSystemAudioWarning
     }
     private var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
     private var meetingSystemAudioPermissionDenied: Set<Int64> = []
@@ -9399,6 +9400,14 @@ public final class MuesliController: NSObject {
                         self.updateSystemAudioSilenceWarning(meetingID: meetingID, owner: owner, isSilent: isSilent)
                     }
                 }
+                meetingSession.onRecordingWriteFailure = { [weak self] failure in
+                    Task { @MainActor [weak self] in
+                        guard let self, let capture = self.meetingCapture,
+                              ObjectIdentifier(capture.session) == owner,
+                              capture.id == meetingID else { return }
+                        self.showMeetingRecordingWriteFailure(failure, meetingID: meetingID)
+                    }
+                }
                 if config.useCoreAudioTap {
                     Task { [weak self] in
                         let granted = await Task.detached(priority: .utility) {
@@ -9955,12 +9964,29 @@ public final class MuesliController: NSObject {
 
     private func clearActiveMeetingAudioWarnings(for meetingID: Int64? = nil) {
         if let meetingID {
+            if activeRecordingWriteWarning?.meetingID == meetingID { activeRecordingWriteWarning = nil }
             if activeMicAudioWarning?.meetingID == meetingID { activeMicAudioWarning = nil }
             if activeSystemAudioWarning?.meetingID == meetingID { activeSystemAudioWarning = nil }
         } else {
+            activeRecordingWriteWarning = nil
             activeMicAudioWarning = nil
             activeSystemAudioWarning = nil
         }
+    }
+
+    private func showMeetingRecordingWriteFailure(_ failure: MeetingRecordingWriteFailure, meetingID: Int64) {
+        let warning = ActiveMeetingAudioWarning(meetingID: meetingID, message: failure.userMessage)
+        let previous = activeMeetingAudioWarning
+        activeRecordingWriteWarning = warning
+        recordDiagnosticIncident(
+            kind: .meetingRecordingSaveFailed,
+            severity: .warning,
+            stage: .saveMeetingRecording,
+            error: failure.underlyingError,
+            promptUser: false
+        )
+        guard activeMeetingAudioWarning != previous else { return }
+        syncAppState()
     }
 
     private func updateActiveMeetingAudioWarning(meetingID: Int64, health: MeetingMicHealthSnapshot) {

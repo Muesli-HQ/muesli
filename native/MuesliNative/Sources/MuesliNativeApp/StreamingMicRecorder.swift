@@ -799,8 +799,14 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
                 NSLocalizedDescriptionKey: "Could not open file for writing",
             ])
         }
-        // Write placeholder WAV header (will be finalized on close)
-        handle.write(WavWriter.header(dataSize: 0))
+        do {
+            // Write placeholder WAV header (will be finalized on close)
+            try handle.write(contentsOf: WavWriter.header(dataSize: 0))
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         return FileState(fileHandle: handle, fileURL: url, bytesWritten: 0)
     }
 
@@ -808,9 +814,13 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
         guard let handle = state.fileHandle, let url = state.fileURL else { return nil }
 
         // Rewrite WAV header with correct data size
-        handle.seek(toFileOffset: 0)
-        handle.write(WavWriter.header(dataSize: UInt32(state.bytesWritten)))
-        handle.closeFile()
+        do {
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: WavWriter.header(dataSize: UInt32(state.bytesWritten)))
+        } catch {
+            fputs("[streaming-mic-recorder] failed to finalize WAV header: \(error)\n", stderr)
+        }
+        try? handle.close()
 
         if state.bytesWritten == 0 {
             try? FileManager.default.removeItem(at: url)
