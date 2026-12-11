@@ -404,6 +404,8 @@ extension MuesliController {
         toggle("open_dashboard", "Open dashboard on launch", \.openDashboardOnLaunch)
         settings.append(appearanceDefinition())
         toggle("sound", "Sound effects", \.soundEnabled)
+        menu("dictation_start_sound", "Dictation start sound", DictationSound.allCases, \.dictationStartSound, title: \.title)
+        menu("dictation_stop_sound", "Dictation stop sound", DictationSound.allCases, \.dictationStopSound, title: \.title)
         toggle("quill_sound", "Quill sounds", \.quilSoundEnabled)
         toggle("pause_media", "Pause media during dictation", \.pauseMediaDuringDictation)
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)

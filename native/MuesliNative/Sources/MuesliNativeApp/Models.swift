@@ -2579,6 +2579,8 @@ struct AppConfig: Codable, Equatable {
     var folderOrder: [Int64] = []
     var soundEnabled: Bool = true
     var quilSoundEnabled: Bool = true
+    var dictationStartSound: DictationSound = .tink
+    var dictationStopSound: DictationSound = .purr
     var pauseMediaDuringDictation: Bool = false
     var muteSystemAudioDuringDictation: Bool = false
     var recordingColorHex: String = "1e1e2e"   // Catppuccin Mocha base, without #
@@ -2785,6 +2787,8 @@ struct AppConfig: Codable, Equatable {
         case folderOrder = "folder_order"
         case soundEnabled = "sound_enabled"
         case quilSoundEnabled = "quil_sound_enabled"
+        case dictationStartSound = "dictation_start_sound"
+        case dictationStopSound = "dictation_stop_sound"
         case pauseMediaDuringDictation = "pause_media_during_dictation"
         case muteSystemAudioDuringDictation = "mute_system_audio_during_dictation"
         case recordingColorHex = "recording_color_hex"
@@ -3111,6 +3115,10 @@ struct AppConfig: Codable, Equatable {
         folderOrder = (try? c.decode([Int64].self, forKey: .folderOrder)) ?? defaults.folderOrder
         soundEnabled = (try? c.decode(Bool.self, forKey: .soundEnabled)) ?? defaults.soundEnabled
         quilSoundEnabled = (try? c.decode(Bool.self, forKey: .quilSoundEnabled)) ?? defaults.quilSoundEnabled
+        dictationStartSound = (try? c.decode(String.self, forKey: .dictationStartSound))
+            .flatMap(DictationSound.init(rawValue:)) ?? defaults.dictationStartSound
+        dictationStopSound = (try? c.decode(String.self, forKey: .dictationStopSound))
+            .flatMap(DictationSound.init(rawValue:)) ?? defaults.dictationStopSound
         pauseMediaDuringDictation = (try? c.decode(Bool.self, forKey: .pauseMediaDuringDictation)) ?? defaults.pauseMediaDuringDictation
         muteSystemAudioDuringDictation = (try? c.decode(Bool.self, forKey: .muteSystemAudioDuringDictation)) ?? defaults.muteSystemAudioDuringDictation
         recordingColorHex = (try? c.decode(String.self, forKey: .recordingColorHex)) ?? defaults.recordingColorHex

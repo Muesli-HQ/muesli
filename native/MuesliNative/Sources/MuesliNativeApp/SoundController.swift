@@ -6,22 +6,62 @@ import AVFAudio
 /// Sounds are skipped when `soundEnabled` is false.
 @MainActor
 enum SoundController {
+    /// Every lifecycle sound loaded at launch, so changing a dictation sound never
+    /// delays the first cue.
+    static let prewarmedSounds: [LifecycleSound] = {
+        var seen = Set<LifecycleSound>()
+        let all = DictationSound.allCases.compactMap(\.lifecycleSound)
+            + [.system("Glass"), .bundled("quill-activate"), .bundled("quill-release")]
+        return all.filter { seen.insert($0).inserted }
+    }()
+
     static func prewarmLifecycleSounds() {
-        SystemSoundPlayer.prewarm(names: ["Tink", "Purr", "Glass"])
-        let quillSounds = ["quill-activate", "quill-release"].compactMap { name in
-            bundledLifecycleSoundURL(named: name).map { (name, $0) }
+        var systemNames: [String] = []
+        var bundledNames: [String] = []
+        for sound in prewarmedSounds {
+            switch sound {
+            case .system(let name): systemNames.append(name)
+            case .bundled(let name): bundledNames.append(name)
+            }
         }
-        SystemSoundPlayer.prewarmBundled(quillSounds)
+        SystemSoundPlayer.prewarm(names: systemNames)
+        SystemSoundPlayer.prewarmBundled(names: bundledNames)
     }
 
-    static func playDictationStart(enabled: Bool) {
-        guard enabled else { return }
-        SystemSoundPlayer.play(named: "Tink")
+    static func playDictationStart(enabled: Bool, sound: DictationSound) {
+        guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
+        play(lifecycleSound)
     }
 
-    static func playDictationInsert(enabled: Bool) {
-        guard enabled else { return }
-        SystemSoundPlayer.play(named: "Purr")
+    static func playDictationInsert(enabled: Bool, sound: DictationSound) {
+        guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
+        play(lifecycleSound)
+    }
+
+    /// Settings plays this when the person asks for a preview, so it skips the
+    /// sound-effects and headphone checks that gate dictation cues.
+    static func previewDictationSound(_ sound: DictationSound) {
+        guard let lifecycleSound = sound.lifecycleSound else { return }
+        play(lifecycleSound)
+    }
+
+    nonisolated static func soundURL(for sound: LifecycleSound) -> URL? {
+        switch sound {
+        case .system(let name):
+            let url = SystemSoundPlayer.systemSoundURL(named: name)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        case .bundled(let name):
+            return bundledLifecycleSoundURL(named: name)
+        }
+    }
+
+    static func play(_ sound: LifecycleSound) {
+        switch sound {
+        case .system(let name):
+            SystemSoundPlayer.play(named: name)
+        case .bundled(let name):
+            SystemSoundPlayer.playBundled(named: name)
+        }
     }
 
     static func playQuillStart(enabled: Bool) {
@@ -189,11 +229,13 @@ private enum SystemSoundPlayer {
         }
     }
 
-    static func prewarmBundled(_ sounds: [(name: String, url: URL)]) {
+    /// Bundled sounds are found on this queue too, so a dictation cue never waits on a
+    /// bundle or file lookup on the main actor.
+    static func prewarmBundled(names: [String]) {
         queue.async {
             registerCleanupIfNeeded()
-            for sound in sounds {
-                _ = loadSoundID(at: sound.url, cacheKey: "bundled:\(sound.name)")
+            for name in names {
+                _ = loadBundledSoundID(named: name)
             }
         }
     }
@@ -202,6 +244,14 @@ private enum SystemSoundPlayer {
         queue.async {
             registerCleanupIfNeeded()
             guard let soundID = loadSystemSoundID(named: name) else { return }
+            AudioServicesPlaySystemSound(soundID)
+        }
+    }
+
+    static func playBundled(named name: String) {
+        queue.async {
+            registerCleanupIfNeeded()
+            guard let soundID = loadBundledSoundID(named: name) else { return }
             AudioServicesPlaySystemSound(soundID)
         }
     }
@@ -231,9 +281,19 @@ private enum SystemSoundPlayer {
         }
     }
 
+    static func systemSoundURL(named name: String) -> URL {
+        URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
+    }
+
+    private static func loadBundledSoundID(named name: String) -> SystemSoundID? {
+        let cacheKey = "bundled:\(name)"
+        if let soundID = soundIDs[cacheKey] { return soundID }
+        guard let url = SoundController.bundledLifecycleSoundURL(named: name) else { return nil }
+        return loadSoundID(at: url, cacheKey: cacheKey)
+    }
+
     private static func loadSystemSoundID(named name: String) -> SystemSoundID? {
-        let url = URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
-        return loadSoundID(at: url, cacheKey: "system:\(name)")
+        loadSoundID(at: systemSoundURL(named: name), cacheKey: "system:\(name)")
     }
 
     private static func loadSoundID(at url: URL, cacheKey: String) -> SystemSoundID? {

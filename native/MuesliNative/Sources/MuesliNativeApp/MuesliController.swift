@@ -13707,7 +13707,8 @@ public final class MuesliController: NSObject {
                   computerUseCommandStartedAt != nil else { break }
             setState(.recording)
             SoundController.playDictationStart(
-                enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode
+                enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode,
+                sound: config.dictationStartSound
             )
         case .speechDetected(let sessionID, _):
             guard activeComputerUseAudioSessionID == sessionID else { break }
@@ -13864,7 +13865,7 @@ public final class MuesliController: NSObject {
             guard dictationAudioSessionManager.currentSessionID == nil else { break }
             // Reuse the insert cue as the hotkey-release cue once ducked audio has
             // been restored; waiting for transcription would make release feedback lag.
-            SoundController.playDictationInsert(enabled: shouldPlayDictationLifecycleSounds)
+            SoundController.playDictationInsert(enabled: shouldPlayDictationLifecycleSounds, sound: config.dictationStopSound)
         case .cancelled(let sessionID, _):
             endMeetingDictationExclusion(sessionID: sessionID)
         case .failed(let eventSessionID, let error):
@@ -13981,7 +13982,8 @@ public final class MuesliController: NSObject {
         capturedDictationContext = nil
         activateDictationRecordingIndicator()
         markDictationLatency("sound_start_requested:stream-active")
-        SoundController.playDictationStart(enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode)
+        SoundController.playDictationStart(enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode,
+                                           sound: config.dictationStartSound)
         markDictationLatency("ui_stream_active")
         prepareCleanupForDictation()
         logDictationPowerSample(label: "ui_power_sample_350ms", delay: 0.35)
@@ -14734,7 +14736,8 @@ public final class MuesliController: NSObject {
                 dictationCaptureSessionID = sessionID
                 if let exclusion { meetingDictationExclusions[sessionID] = exclusion }
                 markDictationLatency("sound_start_requested:nemotron-toggle")
-                SoundController.playDictationStart(enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode)
+                SoundController.playDictationStart(enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode,
+                                                   sound: config.dictationStartSound)
                 activeDictationAudioSessionID = nil
                 dictationAudioSessionManager.beginExternalSession(
                     source: "nemotron-toggle",
