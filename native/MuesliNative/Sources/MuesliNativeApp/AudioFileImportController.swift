@@ -35,34 +35,24 @@ enum AudioFileImportController {
 
     // MARK: - File Selection
 
-    /// Presents an NSOpenPanel for selecting an audio file and returns the chosen URL.
-    static func selectFile() async -> URL? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                let panel = NSOpenPanel()
-                panel.title = "Import Audio File for Transcription"
-                panel.message = "Choose an audio file (m4a, mp4, wav, mp3)"
-                panel.allowedContentTypes = allowedTypes
-                panel.allowsMultipleSelection = false
-                panel.canChooseDirectories = false
-                panel.canCreateDirectories = false
+    @MainActor
+    static func selectFiles() async -> [URL] {
+        let panel = NSOpenPanel()
+        panel.title = "Import Audio Files"
+        panel.message = "Choose one or more files (m4a, mp4, wav, mp3). Each file becomes a separate meeting."
+        panel.allowedContentTypes = allowedTypes
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canCreateDirectories = false
 
-                NSApp.activate()
-                if let window = NSApp.keyWindow {
-                    panel.beginSheetModal(for: window) { response in
-                        continuation.resume(
-                            returning: response == .OK ? panel.url : nil
-                        )
-                    }
-                } else {
-                    panel.begin { response in
-                        continuation.resume(
-                            returning: response == .OK ? panel.url : nil
-                        )
-                    }
-                }
-            }
+        NSApp.activate()
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow {
+            response = await panel.beginSheetModal(for: window)
+        } else {
+            response = await panel.begin()
         }
+        return response == .OK ? panel.urls : []
     }
 
     // MARK: - Audio Conversion
