@@ -260,6 +260,7 @@ case "${shard}" in
       AudioAttributionServiceTests
       CameraActivityMonitorTests
       MicrophoneActivityMonitorTests
+      AudioFileImportBatchTests
       AudioFileImportControllerTests
       MeetingHookIntegrationTests
       # Spawns /bin/sh hooks, including a 1 s timeout kill.
