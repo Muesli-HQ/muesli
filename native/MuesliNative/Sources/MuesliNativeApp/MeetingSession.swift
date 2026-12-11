@@ -1249,15 +1249,14 @@ final class MeetingSession {
               let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
-        guard let rawChunkURL = rotation.url else {
-            micPartialSession()?.markSegmentBoundary(id: UUID())
-            return
-        }
+        let rawChunkURL = rotation.url
 
         #if DEBUG
         if let testingConsumeChunk {
-            testingConsumeChunk("mic", rawChunkURL, chunkTiming)
-            try? FileManager.default.removeItem(at: rawChunkURL)
+            if let rawChunkURL {
+                testingConsumeChunk("mic", rawChunkURL, chunkTiming)
+                try? FileManager.default.removeItem(at: rawChunkURL)
+            }
             return
         }
         #endif
@@ -1271,7 +1270,7 @@ final class MeetingSession {
         partialSession?.markSegmentBoundary(id: segmentID)
         let task = Task { [weak self] () -> [SpeechSegment] in
             defer {
-                try? FileManager.default.removeItem(at: rawChunkURL)
+                if let rawChunkURL { try? FileManager.default.removeItem(at: rawChunkURL) }
             }
             guard let self else { return [] }
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
@@ -1323,16 +1322,14 @@ final class MeetingSession {
               let chunkTiming = systemChunkTimingTracker.rotate() else {
             return
         }
-        guard let chunkURL = rotation.url else {
-            systemPartialSession()?.markSegmentBoundary(id: UUID())
-            systemStreamingCoverageIsComplete.withLock { $0 = false }
-            return
-        }
+        let chunkURL = rotation.url
 
         #if DEBUG
         if let testingConsumeChunk {
-            testingConsumeChunk("system", chunkURL, chunkTiming)
-            try? FileManager.default.removeItem(at: chunkURL)
+            if let chunkURL {
+                testingConsumeChunk("system", chunkURL, chunkTiming)
+                try? FileManager.default.removeItem(at: chunkURL)
+            }
             return
         }
         #endif
@@ -1345,13 +1342,14 @@ final class MeetingSession {
         partialSession?.markSegmentBoundary(id: segmentID)
         let task = Task { [weak self] () -> [SpeechSegment] in
             defer {
-                try? FileManager.default.removeItem(at: chunkURL)
+                if let chunkURL { try? FileManager.default.removeItem(at: chunkURL) }
             }
             guard let self else { return [] }
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
                 await self.appleStreamingText(session: partialSession, id: segmentID)
             }, recordedAudio: {
                 self.systemStreamingCoverageIsComplete.withLock { $0 = false }
+                guard let chunkURL else { return [] }
                 do {
                     let backend = self.currentBackend()
                     let result = try await self.transcriptionCoordinator.transcribeMeetingChunk(
