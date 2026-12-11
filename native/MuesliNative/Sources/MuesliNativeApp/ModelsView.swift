@@ -120,6 +120,7 @@ struct ModelsView: View {
     }
     @State private var postProcModelToDelete: PostProcessorOption?
     @State private var postProcModelToUpdate: PostProcessorOption?
+    @State private var dictationModelToUpdate: BackendOption?
 
     // AutoType
     @ObservedObject private var autoType = AutoTypeSetup.shared
@@ -203,6 +204,7 @@ struct ModelsView: View {
             syncSelectionsFromActiveBackend()
             checkNemotron35Update()
             controller.checkCleanupModelUpdates()
+            controller.checkDictationModelUpdates()
             loadAppleSpeechLanguageOptions()
         }
         .onChange(of: modelSearch) { _, query in
@@ -273,6 +275,24 @@ struct ModelsView: View {
             }
         } message: {
             Text(postProcessorUpdateMessage)
+        }
+        .alert(
+            dictationUpdateTitle,
+            isPresented: Binding(
+                get: { dictationModelToUpdate != nil },
+                set: { if !$0 { dictationModelToUpdate = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                dictationModelToUpdate = nil
+            }
+            Button("Update") {
+                guard let option = dictationModelToUpdate else { return }
+                startDictationReleaseUpdate(option)
+                dictationModelToUpdate = nil
+            }
+        } message: {
+            Text(dictationUpdateMessage)
         }
         .alert(
             "Delete \"\(MeetingLiveCaptionModelStore.label)\"?",
@@ -352,6 +372,20 @@ struct ModelsView: View {
         let size = ByteCountFormatter.string(fromByteCount: update.downloadByteCount(replacing: installed), countStyle: .file)
         return (update.notes.map { $0 + "\n\n" } ?? "")
             + "\(size) download. Cleanup keeps using the current model until the update finishes."
+    }
+
+    private var dictationUpdateTitle: String {
+        guard let option = dictationModelToUpdate else { return "" }
+        return "Update \(option.label)?"
+    }
+
+    private var dictationUpdateMessage: String {
+        guard let option = dictationModelToUpdate,
+              let update = appState.modelLibrary.dictationModelUpdates[option.model] else { return "" }
+        let installed = appState.modelLibrary.installedDictationReleases[option.model]
+        let size = ByteCountFormatter.string(fromByteCount: update.downloadByteCount(replacing: installed), countStyle: .file)
+        return (update.notes.map { $0 + "\n\n" } ?? "")
+            + "\(size) download. Dictation keeps using the current model until the update finishes."
     }
 
     private var postProcessorDeleteMessage: String {
@@ -2058,6 +2092,21 @@ struct ModelsView: View {
                 }
             }
 
+            if isDownloaded && !isDownloading && appState.pendingModelFileOperations[option.model] == nil,
+               let availableDictationUpdate = appState.modelLibrary.dictationModelUpdates[option.model] {
+                HStack(spacing: MuesliTheme.spacing8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MuesliTheme.accent)
+                    Text("A newer model build is available.")
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                    modelCardButton("Update", prominent: true) { dictationModelToUpdate = option }
+                        .disabled(incompatibilityReason != nil || !controller.canModifyModelFiles)
+                        .help(incompatibilityReason ?? availableDictationUpdate.notes ?? "Update \(option.label)")
+                }
+            }
+
             // Progress bar when downloading.
             if showsDownloadStatus, incompatibilityReason == nil {
                 downloadProgressView(
@@ -2518,6 +2567,98 @@ struct ModelsView: View {
         } completion: {
             controller.refreshSettingsModelAvailability(force: true)
         }
+    }
+
+    /// Downloads a signed dictation model release beside the live folder and swaps it in
+    /// atomically only after every file verifies, so dictation keeps working until the swap.
+    private func startDictationReleaseUpdate(_ option: BackendOption) {
+        guard option.isCompatible(),
+              let slot = DictationModelSlot.slot(id: option.model),
+              slot.isSupportedOnCurrentOS,
+              let release = appState.modelLibrary.dictationModelUpdates[option.model],
+              appState.modelLibrary.canStartDownload(option.model, kind: .backend),
+              appState.pendingModelFileOperations[option.model] == nil else { return }
+
+        withAnimation { _ = downloadingModels.insert(option.model) }
+        downloadProgress[option.model] = 0.02
+        downloadMessages.removeValue(forKey: option.model)
+        downloadSnapshots.removeValue(forKey: option.model)
+        let generation = UUID()
+        downloadGenerations[option.model] = generation
+        let live = slot.liveDirectory()
+        let installed = appState.modelLibrary.installedDictationReleases[option.model]
+
+        let task = Task {
+            defer { controller.refreshSettingsModelAvailability(force: true) }
+            do {
+                let staging = try await Task.detached(priority: .userInitiated) {
+                    try DictationModelInstallation.prepareStaging(
+                        for: release,
+                        liveDirectory: live,
+                        installed: installed
+                    )
+                }.value
+                try await ModelDownloadCoordinator.shared.download(
+                    release.manifest(id: slot.cacheFolderName),
+                    to: staging
+                ) { snapshot in
+                    DispatchQueue.main.async {
+                        guard downloadGenerations[option.model] == generation else { return }
+                        downloadSnapshots[option.model] = snapshot
+                        downloadProgress[option.model] = max(snapshot.fractionCompleted ?? 0.02, 0.02)
+                    }
+                }
+                try Task.checkCancellation()
+                try await controller.transcriptionCoordinator.commitCohereModelUpdate(
+                    release,
+                    staging: staging,
+                    liveDirectory: live
+                )
+                try Task.checkCancellation()
+                await MainActor.run {
+                    guard downloadGenerations[option.model] == generation, !Task.isCancelled else { return }
+                    withAnimation {
+                        downloadingModels.remove(option.model)
+                        downloadedModels.insert(option.model)
+                        downloadProgress.removeValue(forKey: option.model)
+                        downloadMessages.removeValue(forKey: option.model)
+                        downloadSnapshots.removeValue(forKey: option.model)
+                        downloadGenerations.removeValue(forKey: option.model)
+                        downloadTasks.removeValue(forKey: option.model)
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard downloadGenerations[option.model] == generation else { return }
+                    withAnimation {
+                        downloadingModels.remove(option.model)
+                        downloadProgress.removeValue(forKey: option.model)
+                        downloadMessages[option.model] = "Paused — select Update to resume"
+                        if let snapshot = downloadSnapshots[option.model] {
+                            downloadSnapshots[option.model] = snapshot.replacing(
+                                phase: .paused,
+                                message: "Paused — select Update to resume"
+                            )
+                        }
+                        downloadGenerations.removeValue(forKey: option.model)
+                        downloadTasks.removeValue(forKey: option.model)
+                    }
+                }
+            } catch {
+                fputs("[muesli-native] dictation model update failed for \(option.model): \(error)\n", stderr)
+                await MainActor.run {
+                    guard downloadGenerations[option.model] == generation else { return }
+                    withAnimation {
+                        downloadingModels.remove(option.model)
+                        downloadProgress.removeValue(forKey: option.model)
+                        downloadMessages[option.model] = "Update failed: \(error.localizedDescription)"
+                        downloadGenerations.removeValue(forKey: option.model)
+                        downloadTasks.removeValue(forKey: option.model)
+                    }
+                }
+            }
+        }
+        downloadTasks[option.model] = task
     }
 
     /// Re-download Nemotron 3.5 to pick up a newer upstream build: delete the cached

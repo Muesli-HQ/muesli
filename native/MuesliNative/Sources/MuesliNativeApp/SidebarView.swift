@@ -67,16 +67,24 @@ struct SidebarView: View {
         let tooltip: String
     }
 
-    /// Cleanup models update outside app releases; surface them on the Models row.
+    /// Managed cleanup and dictation models update outside app releases; surface them on the Models row.
     private var modelsUpdateCTA: UpdateCTA? {
         let count = appState.modelLibrary.cleanupModelUpdates.count
+            + appState.modelLibrary.dictationModelUpdates.count
         guard count > 0 else { return nil }
         return UpdateCTA(
             label: "Update",
             icon: "arrow.down",
-            accessibilityLabel: count == 1 ? "Cleanup model update available" : "\(count) cleanup model updates available",
-            tooltip: "A newer cleanup model is ready to install"
+            accessibilityLabel: count == 1 ? "Model update available" : "\(count) model updates available",
+            tooltip: count == 1 ? "A newer model is ready to install" : "\(count) newer models are ready to install"
         )
+    }
+
+    private var modelsUpdateTargetCategory: ModelsCategory {
+        if !appState.modelLibrary.dictationModelUpdates.isEmpty && appState.modelLibrary.cleanupModelUpdates.isEmpty {
+            return .dictation
+        }
+        return .postProcessing
     }
 
     private var pendingUpdateCTA: UpdateCTA? {
@@ -178,7 +186,7 @@ struct SidebarView: View {
                 } else if tab == .meetingChat {
                     controller.showMeetingChatIndex()
                 } else if tab == .models, modelsUpdateCTA != nil, appState.selectedTab != .models {
-                    controller.showModels(category: .postProcessing)
+                    controller.showModels(category: modelsUpdateTargetCategory)
                 } else {
                     appState.selectedTab = tab
                 }
@@ -572,7 +580,7 @@ struct SidebarView: View {
                 } else if tab == .meetingChat {
                     controller.showMeetingChatIndex()
                 } else if tab == .models, updateCTA != nil, appState.selectedTab != .models {
-                    controller.showModels(category: .postProcessing)
+                    controller.showModels(category: modelsUpdateTargetCategory)
                 } else {
                     appState.selectedTab = tab
                 }

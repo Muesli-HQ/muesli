@@ -837,6 +837,36 @@ public final class MuesliController: NSObject {
     private var cleanupAvailabilityIDs: Set<String> = []
     private var cleanupDownloadNoticeIDs: Set<String> = []
     private var cleanupSwapRecoveryTask: Task<Void, Never>?
+    private var dictationSwapRecoveryTask: Task<Void, Never>?
+
+    /// Refreshes the signed dictation model catalog at most every six hours unless forced.
+    /// Never downloads weights: the Models page and sidebar offer each update.
+    func checkDictationModelUpdates(force: Bool = false) {
+        let library = appState.modelLibrary
+        guard library.dictationCatalogTask == nil else { return }
+        if !force, let checkedAt = library.dictationCatalogCheckedAt, Date().timeIntervalSince(checkedAt) < 6 * 3600 { return }
+        library.dictationCatalogTask = Task { [weak self] in
+            let latest = await DictationModelCatalog.fetchLatest()
+            guard let self else { return }
+            let library = self.appState.modelLibrary
+            library.dictationCatalogTask = nil
+            guard let latest else { return }
+            library.dictationCatalogCheckedAt = Date()
+            if library.latestDictationReleases != latest { library.latestDictationReleases = latest }
+        }
+    }
+
+    /// Runs once at launch, before any update can start, so it never races a swap in progress.
+    private func recoverInterruptedDictationModelSwaps() -> Task<Void, Never> {
+        let folders = DictationModelSlot.supported.map { ($0, $0.liveDirectory()) }
+        return Task.detached { [weak self] in
+            let restored = folders.reduce(false) { restored, folder in
+                DictationModelInstallation.recoverInterruptedSwap(for: folder.0, liveDirectory: folder.1) || restored
+            }
+            guard restored else { return }
+            await MainActor.run { self?.refreshSettingsModelAvailability(force: true) }
+        }
+    }
 
     /// Refreshes the signed cleanup model catalog at most every six hours unless forced.
     /// Never downloads weights: the Models page and sidebar offer each update.
@@ -1395,8 +1425,10 @@ public final class MuesliController: NSObject {
         }
         installICloudPersistentSyncObservers()
         cleanupSwapRecoveryTask = recoverInterruptedCleanupModelSwaps()
+        dictationSwapRecoveryTask = recoverInterruptedDictationModelSwaps()
         refreshSettingsModelAvailability()
         checkCleanupModelUpdates()
+        checkDictationModelUpdates()
 
         statusBarController = StatusBarController(controller: self, runtime: runtime)
         preferencesWindowController = PreferencesWindowController(controller: self)
@@ -1481,8 +1513,9 @@ public final class MuesliController: NSObject {
             let preparation = beginDictationBackendPreparation()
             let task = Task { [weak self] in
                 guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
-                // A restored model must be in place before the cleanup option is read.
+                // A restored model must be in place before the cleanup or dictation option is read.
                 await self.cleanupSwapRecoveryTask?.value
+                await self.dictationSwapRecoveryTask?.value
                 let includesMeetings = self.config.resolvedOnboardingUseCase.includesMeetings
                 let ppOption = self.runtimePostProcessorOption()
                 if #available(macOS 15, *) {
@@ -3948,6 +3981,7 @@ public final class MuesliController: NSObject {
         let task = Task { [weak self] in
             guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
             await self.cleanupSwapRecoveryTask?.value
+            await self.dictationSwapRecoveryTask?.value
             guard self.dictationBackendPreparation.owns(preparation) else { return }
             await self.configureTranscriptCleanupForRuntime()
             await self.transcriptionCoordinator.setNemotron35Language(self.config.resolvedNemotron35Language)

@@ -666,7 +666,11 @@ enum CohereTranscribeModelStore {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) throws {
+        let metalDir = model.metalPlan(modelsRoot: modelsRoot).cacheDirectory
         try model.metalPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        for auxiliary in DictationModelInstallation.auxiliaryDirectories(of: metalDir, fileManager: fileManager) {
+            try? fileManager.removeItem(at: auxiliary)
+        }
         try model.mlxPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
         if model == .standard {
             let legacy = legacyV1CacheDirectory()
