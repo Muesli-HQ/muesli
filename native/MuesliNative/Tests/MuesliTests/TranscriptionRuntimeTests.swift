@@ -648,6 +648,36 @@ struct CohereTranscribeUtilsTests {
         )
     }
 
+    @Test("metalPlan and bundle detection distinguish Metal 4 and MLX bundles")
+    func metalPlanAndBundleDetection() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fullMetal = CohereTranscribeModel.standard.metalPlan(modelsRoot: root)
+        let nanoMetal = CohereTranscribeModel.nano.metalPlan(modelsRoot: root)
+        #expect(fullMetal.repository == "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4")
+        #expect(nanoMetal.repository == "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4")
+        #expect(CohereTranscribeLanguage.chineseTraditional.metalLanguageCode == "zh")
+        #expect(CohereTranscribeLanguage.auto.metalLanguageCode == "auto")
+
+        let metalDir = root.appendingPathComponent("metal", isDirectory: true)
+        try FileManager.default.createDirectory(at: metalDir, withIntermediateDirectories: true)
+        for name in ["weights.bin", "index.json", "vocab.json", "alignment.json"] {
+            try Data().write(to: metalDir.appendingPathComponent(name))
+        }
+        #expect(CohereTranscribeModelStore.isMetalBundle(at: metalDir))
+        #expect(!CohereTranscribeModelStore.isMLXBundle(at: metalDir))
+
+        let mlxDir = root.appendingPathComponent("mlx", isDirectory: true)
+        try FileManager.default.createDirectory(at: mlxDir, withIntermediateDirectories: true)
+        for name in ["model.safetensors", "config.json"] {
+            try Data().write(to: mlxDir.appendingPathComponent(name))
+        }
+        #expect(CohereTranscribeModelStore.isMLXBundle(at: mlxDir))
+        #expect(!CohereTranscribeModelStore.isMetalBundle(at: mlxDir))
+    }
+
     @Test func cohereDistinguishesModelIDsFromSpelledControls() throws {
         let json = """
         {

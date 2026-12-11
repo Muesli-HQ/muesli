@@ -84,6 +84,7 @@ let package = Package(
                 .product(name: "DTLNAec512", package: "dtln-aec-coreml"),
                 "AudioGraphExceptionBridge",
                 "LocalVQEBridge",
+                "CohereMetal",
             ],
             path: "Sources/MuesliNativeApp",
             resources: [.copy("Resources/Tour087"), .copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
@@ -142,6 +143,12 @@ let package = Package(
             name: "AudioGraphTestSupport",
             path: "Tests/AudioGraphTestSupport",
             publicHeadersPath: "include"
+        ),
+        // Vendored MIT pure-Swift Metal 4 engine for Cohere Transcribe 2.0 / Nano (macOS 26+ fast path).
+        .target(
+            name: "CohereMetal",
+            path: "Sources/CohereMetal",
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("LICENSE")]
         ),
         // Native E-series audio encoder, with separate opt-in reference-parity tests.
         .target(name: "GemmaAudioEvaluation",
