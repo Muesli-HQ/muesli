@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import MuesliCore
 #if arch(arm64)
+import CohereMetal
 import MLX
 import MLXNN
 #endif
@@ -310,6 +311,18 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         return false
     }
 
+    static var supportsMetal4Runtime: Bool {
+        #if arch(arm64)
+        if #available(macOS 26, *) { return true }
+        #endif
+        return false
+    }
+
+    static var prefersMetal4Runtime: Bool {
+        supportsMetal4Runtime
+            && ProcessInfo.processInfo.environment["MUESLI_COHERE_RUNTIME"]?.lowercased() != "mlx"
+    }
+
     var option: BackendOption {
         switch self {
         case .standard:
@@ -354,6 +367,27 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         }
     }
 
+    var metalRepository: String {
+        switch self {
+        case .standard: return "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4"
+        case .nano: return "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4"
+        }
+    }
+
+    var metalCacheFolderName: String {
+        switch self {
+        case .standard: return "cohere-transcribe-2.0-metal-q8q4"
+        case .nano: return "cohere-transcribe-2.0-nano-metal-q8q4"
+        }
+    }
+
+    var metalRevision: String {
+        switch self {
+        case .standard: return "28653b354d35fb964ddb6d894d9990d6422f0dc0"
+        case .nano: return "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8"
+        }
+    }
+
     static func resolved(_ rawValue: String?) -> CohereTranscribeModel {
         guard let raw = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return .standard
@@ -365,7 +399,7 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         return .standard
     }
 
-    func plan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+    func mlxPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
         let files = [
             "config.json",
             "model.safetensors",
@@ -383,6 +417,27 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
             selections: [.init(includedPaths: Set(files))],
             requiredArtifactAlternatives: files.map { [$0] }
         )
+    }
+
+    func metalPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+        let files = [
+            "weights.bin",
+            "index.json",
+            "vocab.json",
+            "alignment.json",
+        ]
+        return ManagedASRModelPlan(
+            modelID: metalCacheFolderName,
+            repository: metalRepository,
+            revision: metalRevision,
+            cacheDirectory: modelsRoot.appendingPathComponent(metalCacheFolderName),
+            selections: [.init(includedPaths: Set(files))],
+            requiredArtifactAlternatives: files.map { [$0] }
+        )
+    }
+
+    func plan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+        Self.prefersMetal4Runtime ? metalPlan(modelsRoot: modelsRoot) : mlxPlan(modelsRoot: modelsRoot)
     }
 }
 
@@ -473,6 +528,13 @@ enum CohereTranscribeLanguage: String, CaseIterable, Codable, Sendable {
         return language
     }
 
+    var metalLanguageCode: String {
+        switch self {
+        case .chineseTraditional: return "zh"
+        default: return rawValue
+        }
+    }
+
     static func resolvedCode(_ rawValue: String?) -> String {
         resolved(rawValue).rawValue
     }
@@ -526,6 +588,18 @@ enum CohereTranscribeModelStore {
             .appendingPathComponent("cohere-transcribe-coreml-mixed-precision", isDirectory: true)
     }
 
+    static func isMetalBundle(at directory: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: directory.appendingPathComponent("weights.bin").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("index.json").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("vocab.json").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("alignment.json").path)
+    }
+
+    static func isMLXBundle(at directory: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: directory.appendingPathComponent("model.safetensors").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("config.json").path)
+    }
+
     static func isAvailableLocally(
         model: CohereTranscribeModel = .standard,
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
@@ -533,8 +607,8 @@ enum CohereTranscribeModelStore {
     ) -> Bool {
         if let override = ProcessInfo.processInfo.environment[CohereTranscribeConfig.envOverride], !override.isEmpty {
             let dir = URL(fileURLWithPath: override, isDirectory: true)
-            return fileManager.fileExists(atPath: dir.appendingPathComponent("model.safetensors").path)
-                && fileManager.fileExists(atPath: dir.appendingPathComponent("config.json").path)
+            return isMetalBundle(at: dir, fileManager: fileManager)
+                || isMLXBundle(at: dir, fileManager: fileManager)
         }
         return plan(for: model, modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
     }
@@ -556,12 +630,18 @@ enum CohereTranscribeModelStore {
         }
         let targetPlan = plan(for: model)
         if !allowDownload {
-            guard targetPlan.isAvailableLocally() else {
-                throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
-                ])
+            if targetPlan.isAvailableLocally() {
+                return targetPlan.cacheDirectory
             }
-            return targetPlan.cacheDirectory
+            if CohereTranscribeModel.prefersMetal4Runtime {
+                let fallbackPlan = model.mlxPlan()
+                if fallbackPlan.isAvailableLocally() {
+                    return fallbackPlan.cacheDirectory
+                }
+            }
+            throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
+            ])
         }
         return try await ManagedASRModelDownloader.downloadIfNeeded(
             targetPlan,
@@ -575,7 +655,8 @@ enum CohereTranscribeModelStore {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) throws {
-        try plan(for: model, modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        try model.metalPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        try model.mlxPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
         if model == .standard {
             let legacy = legacyV1CacheDirectory()
             if fileManager.fileExists(atPath: legacy.path) {
@@ -1224,6 +1305,53 @@ private final class CohereV2MLXEngine {
             : result
     }
 }
+private final class CohereV2MetalEngine {
+    let model: CohereTranscribeModel
+    private let engine: CohereMetal.Engine
+
+    init(model: CohereTranscribeModel, directory: URL) throws {
+        self.model = model
+        self.engine = try CohereMetal.Engine(folder: directory)
+    }
+
+    func warmup() throws {
+        try engine.keepWarm()
+    }
+
+    func transcribe(
+        samples: [Float],
+        language: CohereTranscribeLanguage,
+        mode: CohereTranscribeMode,
+        wordTiming: Bool,
+        convertChineseOutput: Bool = true
+    ) throws -> SpeechTranscriptionResult {
+        guard !samples.isEmpty else {
+            return SpeechTranscriptionResult(text: "", segments: [])
+        }
+        let metalMode: CohereMetal.Engine.Mode = mode == .verbatim ? .verbatim : .clean
+        let langCode = language.metalLanguageCode
+        let duration = Double(samples.count) / Double(CohereTranscribeConfig.sampleRate)
+
+        let rawText: String
+        let words: [SpeechSegment]?
+        if wordTiming {
+            let timed = try engine.transcribe(samples, mode: metalMode, language: langCode, timestamps: true)
+            rawText = CohereTranscribeUtils.cleanTranscript(timed.text)
+            let mapped = timed.words.map { SpeechSegment(start: $0.start, end: $0.end, text: $0.text) }
+            words = mapped.isEmpty ? nil : mapped
+        } else {
+            let (text, _) = try engine.transcribe(samples, mode: metalMode, language: langCode)
+            rawText = CohereTranscribeUtils.cleanTranscript(text)
+            words = nil
+        }
+
+        let segments = rawText.isEmpty ? [] : [SpeechSegment(start: 0, end: duration, text: rawText)]
+        let result = SpeechTranscriptionResult(text: rawText, segments: segments, words: words)
+        return convertChineseOutput
+            ? result.convertingChineseOutput(language: language.rawValue)
+            : result
+    }
+}
 #endif
 
 // MARK: - Transcriber Actor
@@ -1245,7 +1373,53 @@ actor CohereTranscribeTranscriber {
     }
 
     #if arch(arm64)
-    private var engine: CohereV2MLXEngine?
+    private enum LoadedEngine {
+        case metal(CohereV2MetalEngine)
+        case mlx(CohereV2MLXEngine)
+
+        var model: CohereTranscribeModel {
+            switch self {
+            case .metal(let e): return e.model
+            case .mlx(let e): return e.model
+            }
+        }
+
+        func warmup() throws {
+            switch self {
+            case .metal(let e): try e.warmup()
+            case .mlx(let e): try e.warmup()
+            }
+        }
+
+        func transcribe(
+            samples: [Float],
+            language: CohereTranscribeLanguage,
+            mode: CohereTranscribeMode,
+            wordTiming: Bool,
+            convertChineseOutput: Bool = true
+        ) throws -> SpeechTranscriptionResult {
+            switch self {
+            case .metal(let e):
+                return try e.transcribe(
+                    samples: samples,
+                    language: language,
+                    mode: mode,
+                    wordTiming: wordTiming,
+                    convertChineseOutput: convertChineseOutput
+                )
+            case .mlx(let e):
+                return try e.transcribe(
+                    samples: samples,
+                    language: language,
+                    mode: mode,
+                    wordTiming: wordTiming,
+                    convertChineseOutput: convertChineseOutput
+                )
+            }
+        }
+    }
+
+    private var engine: LoadedEngine?
     #endif
 
     func prepare(
@@ -1266,7 +1440,12 @@ actor CohereTranscribeTranscriber {
             progressSnapshot: progressSnapshot
         )
         try Task.checkCancellation()
-        let fresh = try CohereV2MLXEngine(model: model, directory: directory)
+        let fresh: LoadedEngine
+        if CohereTranscribeModel.supportsMetal4Runtime && CohereTranscribeModelStore.isMetalBundle(at: directory) {
+            fresh = .metal(try CohereV2MetalEngine(model: model, directory: directory))
+        } else {
+            fresh = .mlx(try CohereV2MLXEngine(model: model, directory: directory))
+        }
         if warmup {
             try Task.checkCancellation()
             try fresh.warmup()
