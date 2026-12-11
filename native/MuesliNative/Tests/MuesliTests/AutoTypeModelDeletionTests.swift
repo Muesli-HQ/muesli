@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -78,5 +79,55 @@ struct AutoTypeModelDeletionTests {
         let ids = AutoTypeModel.allCases.map(\.downloadID)
         #expect(Set(ids).count == AutoTypeModel.allCases.count)
         #expect(ids.allSatisfy { $0.hasPrefix("cotypist-") })
+    }
+
+    @Test("pending deletions are excluded from AutoType availability and fallback planning")
+    @MainActor
+    func pendingDeletionsExcludedFromEligibility() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("autotype-eligibility-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store,
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let availability = SettingsModelAvailability(
+            autoTypeAvailable: true,
+            autoTypeModelIDs: [AutoTypeModel.qwen35_0_8b.rawValue, AutoTypeModel.qwen35_2b.rawValue]
+        )
+
+        #expect(controller.eligibleAutoTypeModels(availability: availability) == [.qwen35_0_8b, .qwen35_2b])
+
+        // Reserving deletion of Qwen 0.8B excludes it immediately, before the background Task runs.
+        let tokenA = try #require(controller.beginModelFileOperation(.deleting, modelID: AutoTypeModel.qwen35_0_8b.downloadID))
+        #expect(controller.eligibleAutoTypeModels(availability: availability) == [.qwen35_2b])
+        let firstPlan = AutoTypeModelDeletionPlan.plan(
+            deleting: .qwen35_0_8b,
+            selectedModel: .qwen35_0_8b,
+            autoTypeState: .on,
+            downloadedModels: Set(controller.eligibleAutoTypeModels(availability: availability))
+        )
+        #expect(firstPlan == AutoTypeModelDeletionPlan(fallbackModel: .qwen35_2b, shouldTurnOffAutoType: false))
+
+        // Overlapping deletion of Qwen 2B cannot fall back to Qwen 0.8B; AutoType must turn off.
+        let tokenB = try #require(controller.beginModelFileOperation(.deleting, modelID: AutoTypeModel.qwen35_2b.downloadID))
+        #expect(controller.eligibleAutoTypeModels(availability: availability).isEmpty)
+        let secondPlan = AutoTypeModelDeletionPlan.plan(
+            deleting: .qwen35_2b,
+            selectedModel: .qwen35_2b,
+            autoTypeState: .on,
+            downloadedModels: Set(controller.eligibleAutoTypeModels(availability: availability))
+        )
+        #expect(secondPlan == AutoTypeModelDeletionPlan(fallbackModel: nil, shouldTurnOffAutoType: true))
+
+        // Live validation (availability == nil) also rejects a model whose deletion is pending.
+        #expect(!controller.isAutoTypeModelAvailable(.qwen35_0_8b))
+        #expect(!controller.isAutoTypeModelAvailable(.qwen35_2b))
+
+        controller.endModelFileOperation(tokenA, modelID: AutoTypeModel.qwen35_0_8b.downloadID)
+        controller.endModelFileOperation(tokenB, modelID: AutoTypeModel.qwen35_2b.downloadID)
     }
 }

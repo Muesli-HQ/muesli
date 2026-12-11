@@ -2040,7 +2040,7 @@ struct SettingsView: View {
     /// AutoType (experimental, dev builds): on means its input source is active. Turning it on
     /// selects it, or opens Keyboard settings with a guide until the user has added it.
     private var autoTypeSettingsSection: some View {
-        let downloadedModels = autoType.downloadedModels
+        let downloadedModels = controller.eligibleAutoTypeModels(availability: appState.settingsModelAvailability)
         return settingsSection("AutoType", newFeature: .autoType) {
             settingsCompactRow("Typeahead suggestions", description: autoTypeStatus) {
                 settingsControl("cotypist_enabled")

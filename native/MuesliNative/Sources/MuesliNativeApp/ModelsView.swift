@@ -365,7 +365,7 @@ struct ModelsView: View {
         guard let model = autoTypeModelToDelete else {
             return "The downloaded model files will be removed from this Mac. You can download the model again later."
         }
-        let downloaded = Set(AutoTypeModel.allCases.filter { autoType.state(of: $0) == .ready })
+        let downloaded = eligibleAutoTypeModelsForDeletion
         let plan = AutoTypeModelDeletionPlan.plan(
             deleting: model,
             selectedModel: appState.config.autoTypeModel,
@@ -379,6 +379,12 @@ struct ModelsView: View {
             return "The downloaded model files will be removed from this Mac. AutoType will switch to \(fallback.label). You can download the model again later."
         }
         return "The downloaded model files will be removed from this Mac. You can download the model again later."
+    }
+
+    private var eligibleAutoTypeModelsForDeletion: Set<AutoTypeModel> {
+        Set(AutoTypeModel.allCases.filter {
+            autoType.state(of: $0) == .ready && appState.pendingModelFileOperations[$0.downloadID] != .deleting
+        })
     }
 
     @ViewBuilder
@@ -1119,12 +1125,11 @@ struct ModelsView: View {
     private func deleteAutoTypeModel(_ model: AutoTypeModel) {
         let modelID = model.downloadID
         guard let mutation = controller.beginModelFileOperation(.deleting, modelID: modelID) else { return }
-        let downloaded = Set(AutoTypeModel.allCases.filter { autoType.state(of: $0) == .ready })
         let plan = AutoTypeModelDeletionPlan.plan(
             deleting: model,
             selectedModel: appState.config.autoTypeModel,
             autoTypeState: autoType.state,
-            downloadedModels: downloaded
+            downloadedModels: eligibleAutoTypeModelsForDeletion
         )
         if let fallback = plan.fallbackModel {
             controller.updateConfig { $0.autoTypeModel = fallback }

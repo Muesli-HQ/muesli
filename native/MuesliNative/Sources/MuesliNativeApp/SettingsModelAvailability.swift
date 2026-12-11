@@ -11,6 +11,7 @@ struct SettingsModelAvailability: Equatable, Sendable {
     var gemmaIDs: Set<String> = []
     var claudeCodeAvailable = false
     var autoTypeAvailable = false
+    var autoTypeModelIDs: Set<String> = []
     var localPlannerIDs: Set<String> = []
 
     func contains(_ option: BackendOption) -> Bool {
@@ -29,6 +30,7 @@ struct SettingsModelAvailability: Equatable, Sendable {
             gemmaIDs: Set(Gemma4LiteRTModel.allCases.filter { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }.map(\.rawValue)),
             claudeCodeAvailable: ClaudeCodeSummarizer.executableURL(configuredPath: claudeCodePath) != nil,
             autoTypeAvailable: FileManager.default.fileExists(atPath: AutoTypeSetup.embeddedInputMethodURL.path),
+            autoTypeModelIDs: Set(AutoTypeModel.allCases.filter(\.isDownloaded).map(\.rawValue)),
             localPlannerIDs: Set(ComputerUseLocalPlanner.models.filter(\.available).map(\.id))
         )
     }

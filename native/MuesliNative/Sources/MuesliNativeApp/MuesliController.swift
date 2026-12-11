@@ -1202,6 +1202,7 @@ public final class MuesliController: NSObject {
             AutoTypeService.shared.isScreenCaptureAllowed = { [weak self] in self?.meetingCapture == nil }
             AutoTypeService.shared.config = { [weak self] in self?.config ?? AppConfig() }
             AutoTypeSetup.shared.selectedModel = { [weak self] in self?.config.autoTypeModel ?? .defaultModel }
+            AutoTypeSetup.shared.onModelsChanged = { [weak self] in self?.refreshSettingsModelAvailability(force: true) }
             AutoTypeService.shared.store = dictationStore
             AutoTypeService.shared.onAccepted = { [weak self] in self?.scheduleAutoTypeTimelineRefresh() }
             AutoTypeService.shared.start()
@@ -10910,6 +10911,15 @@ public final class MuesliController: NSObject {
         appState.pendingModelFileOperations[modelID] = operation
         appState.modelFileOperationErrors[modelID] = nil
         return token
+    }
+
+    func isAutoTypeModelAvailable(_ model: AutoTypeModel, availability: SettingsModelAvailability? = nil) -> Bool {
+        guard appState.pendingModelFileOperations[model.downloadID] != .deleting else { return false }
+        return availability.map { $0.autoTypeModelIDs.contains(model.rawValue) } ?? model.isDownloaded
+    }
+
+    func eligibleAutoTypeModels(availability: SettingsModelAvailability? = nil) -> [AutoTypeModel] {
+        AutoTypeModel.allCases.filter { isAutoTypeModelAvailable($0, availability: availability) }
     }
 
     func endModelFileOperation(_ token: UUID, modelID: String, failure: String? = nil) {

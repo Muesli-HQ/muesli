@@ -59,6 +59,8 @@ final class AutoTypeSetup: ObservableObject {
     }
     /// Set by MuesliController: the model the user selected.
     var selectedModel: () -> AutoTypeModel = { .defaultModel }
+    /// Set by MuesliController: refreshes shared `SettingsModelAvailability` after downloads settle.
+    var onModelsChanged: () -> Void = {}
     @Published private(set) var modelStates: [AutoTypeModel: ModelState] = Dictionary(
         uniqueKeysWithValues: AutoTypeModel.allCases.map { ($0, AutoTypeSetup.diskState($0)) })
     private var modelDownloads: [AutoTypeModel: Task<Void, Never>] = [:]
@@ -70,9 +72,8 @@ final class AutoTypeSetup: ObservableObject {
     /// The selected model's state, for Settings.
     var modelState: ModelState { state(of: selectedModel()) }
 
-    /// All AutoType models currently downloaded on this Mac.
+    /// All AutoType models whose cached state is ready on this Mac.
     var downloadedModels: [AutoTypeModel] { AutoTypeModel.allCases.filter { state(of: $0) == .ready } }
-    var hasDownloadedModel: Bool { !downloadedModels.isEmpty }
 
     func state(of model: AutoTypeModel) -> ModelState { modelStates[model] ?? Self.diskState(model) }
 
@@ -170,7 +171,10 @@ final class AutoTypeSetup: ObservableObject {
         modelStates[model] = .downloading(0)
         let analytics = AnalyticsAttempt(.model_setup, fields: [.stage: .download], model: .catalog(provider: "local", model: model.rawValue))
         modelDownloads[model] = Task { @MainActor [weak self] in
-            defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+            defer {
+                analytics.finish(Task.isCancelled ? .cancelled : .failed)
+                self?.onModelsChanged()
+            }
             do {
                 // Pause cancels this task; with no one left observing, the transfer itself stops
                 // (the partial download is kept for resuming).

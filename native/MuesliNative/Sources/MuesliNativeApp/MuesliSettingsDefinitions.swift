@@ -581,12 +581,12 @@ extension MuesliController {
         // on before the user has added the input source opens Keyboard settings with a guide.
         add("cotypist_enabled", "AutoType typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
             read: { _ in AutoTypeSetup.shared.state == .on ? "on" : "off" },
-            voiceUnavailable: { $0 == "on" && !AutoTypeSetup.shared.hasDownloadedModel ? "Download an AutoType model from Models first." : nil },
+            voiceUnavailable: { $0 == "on" && self.eligibleAutoTypeModels(availability: availability).isEmpty ? "Download an AutoType model from Models first." : nil },
             unavailable: { $0 == "on" ? autoTypeMissing : nil }) { value in
             if value == "on" {
                 let selected = self.config.autoTypeModel
-                if AutoTypeSetup.shared.state(of: selected) != .ready {
-                    if let fallback = AutoTypeSetup.shared.downloadedModels.first {
+                if !self.isAutoTypeModelAvailable(selected) {
+                    if let fallback = self.eligibleAutoTypeModels().first {
                         self.updateConfig { $0.autoTypeModel = fallback }
                     } else {
                         self.showModels(category: .autoType)
@@ -618,7 +618,7 @@ extension MuesliController {
             unavailable: { value in
                 if let autoTypeMissing { return autoTypeMissing }
                 guard let model = AutoTypeModel(rawValue: value) else { return "Unknown AutoType model." }
-                return AutoTypeSetup.shared.state(of: model) == .ready ? nil : "Download \(model.label) from Models first."
+                return self.isAutoTypeModelAvailable(model, availability: availability) ? nil : "Download \(model.label) from Models first."
             }) { value in
             guard let model = AutoTypeModel(rawValue: value) else { return }
             self.updateConfig { $0.autoTypeModel = model }
