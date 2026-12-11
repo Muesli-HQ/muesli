@@ -576,11 +576,24 @@ extension MuesliController {
         // AutoType (experimental): its Settings section and input method exist only in builds that bundle it.
         // Builds without it refuse every AutoType change, so nothing (a model download included) runs there.
         let autoTypeMissing: String? = (availability?.autoTypeAvailable ?? AutoTypeSetup.isAvailable) ? nil : "AutoType isn't included in this build."
-        // On only once the AutoType input source is selected. Turning it on before the user has added
-        // the input source opens Keyboard settings with a guide, and says so instead of claiming "On".
+        // On only once the AutoType input source is selected. Turning it on before any model is
+        // downloaded takes the user to Models › AutoType (matching Cleanup and Quill); turning it
+        // on before the user has added the input source opens Keyboard settings with a guide.
         add("cotypist_enabled", "AutoType typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
             read: { _ in AutoTypeSetup.shared.state == .on ? "on" : "off" },
+            voiceUnavailable: { $0 == "on" && self.eligibleAutoTypeModels(availability: availability).isEmpty ? "Download an AutoType model from Models first." : nil },
             unavailable: { $0 == "on" ? autoTypeMissing : nil }) { value in
+            if value == "on" {
+                let selected = self.config.autoTypeModel
+                if !self.isAutoTypeModelAvailable(selected) {
+                    if let fallback = self.eligibleAutoTypeModels().first {
+                        self.updateConfig { $0.autoTypeModel = fallback }
+                    } else {
+                        self.showModels(category: .autoType)
+                        throw CancellationError()
+                    }
+                }
+            }
             AutoTypeSetup.shared.setOn(value == "on")
             if value == "on", AutoTypeSetup.shared.state == .addingInputSource {
                 throw MuesliSettings.Failure.rejected(
@@ -605,11 +618,10 @@ extension MuesliController {
             unavailable: { value in
                 if let autoTypeMissing { return autoTypeMissing }
                 guard let model = AutoTypeModel(rawValue: value) else { return "Unknown AutoType model." }
-                return AutoTypeSetup.shared.state(of: model) == .unavailable ? "\(model.label) isn't available to download yet." : nil
+                return self.isAutoTypeModelAvailable(model, availability: availability) ? nil : "Download \(model.label) from Models first."
             }) { value in
             guard let model = AutoTypeModel(rawValue: value) else { return }
             self.updateConfig { $0.autoTypeModel = model }
-            AutoTypeSetup.shared.download(model)
             AutoTypeService.shared.modelChanged()
         }
         menu("cotypist_length", "AutoType suggestion length", AutoTypeSuggestionLength.allCases,
