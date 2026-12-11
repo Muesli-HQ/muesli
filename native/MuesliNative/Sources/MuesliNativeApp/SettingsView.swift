@@ -2040,7 +2040,8 @@ struct SettingsView: View {
     /// AutoType (experimental, dev builds): on means its input source is active. Turning it on
     /// selects it, or opens Keyboard settings with a guide until the user has added it.
     private var autoTypeSettingsSection: some View {
-        settingsSection("AutoType", newFeature: .autoType) {
+        let downloadedModels = autoType.downloadedModels
+        return settingsSection("AutoType", newFeature: .autoType) {
             settingsCompactRow("Typeahead suggestions", description: autoTypeStatus) {
                 settingsControl("cotypist_enabled")
             }
@@ -2050,9 +2051,20 @@ struct SettingsView: View {
                 }
                 .padding(.bottom, MuesliTheme.spacing12)
             }
-            if autoType.modelState != .ready {
-                autoTypeModelRow
-                    .padding(.bottom, MuesliTheme.spacing12)
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Typeahead model", controlWidth: meetingControlWidth) {
+                if downloadedModels.isEmpty {
+                    compactActionButton("View AutoType models", systemImage: "arrow.right") {
+                        controller.showModels(category: .autoType)
+                    }
+                } else {
+                    MuesliSettingControl(
+                        controller: controller,
+                        id: "cotypist_model",
+                        allowedChoiceIDs: Set(downloadedModels.map(\.rawValue))
+                    )
+                    .frame(height: 24)
+                }
             }
             if autoType.state == .on {
                 autoTypeKeyHints
@@ -2067,8 +2079,6 @@ struct SettingsView: View {
     /// Shown only while AutoType is on: off, none of them do anything.
     @ViewBuilder
     private var autoTypeOptions: some View {
-        Divider().background(MuesliTheme.surfaceBorder)
-        autoTypeModelLine
         Divider().background(MuesliTheme.surfaceBorder)
         settingsRow("Suggestion length") {
             settingsControl("cotypist_length")
@@ -2107,55 +2117,6 @@ struct SettingsView: View {
                 : "Add \(AutoTypeSetup.displayName) in Keyboard settings. It turns on as soon as it's added."
         case .off:
             "Local typeahead in every app, running on this Mac."
-        }
-    }
-
-    /// The selected typeahead model, until it's on this Mac: its size, download progress, or what
-    /// went wrong. Models › AutoType has the full choice.
-    private var autoTypeModelRow: some View {
-        let model = appState.config.autoTypeModel
-        return HStack(spacing: MuesliTheme.spacing12) {
-            Image(systemName: "cpu")
-                .font(.system(size: 14))
-                .foregroundStyle(MuesliTheme.accent)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Typeahead model: \(model.label)")
-                    .font(MuesliTheme.font(size: 13, weight: .medium))
-                    .foregroundStyle(MuesliTheme.textPrimary)
-                switch autoType.modelState {
-                case .downloading(let fraction):
-                    ProgressView(value: fraction).tint(MuesliTheme.accent)
-                    SettingsNote("Downloading… \(Int(fraction * 100))% of \(model.sizeLabel)")
-                case .failed(let message):
-                    SettingsNote("Download failed: \(message)", tone: .error)
-                case .unavailable:
-                    SettingsNote("Coming soon. Choose another model in Models.")
-                default:
-                    SettingsNote("\(model.sizeLabel). Runs on this Mac; downloaded when you turn AutoType on.")
-                }
-            }
-            Spacer(minLength: 0)
-            switch autoType.modelState {
-            case .missing, .failed:
-                compactActionButton("Download", systemImage: "arrow.down.circle") { autoType.downloadModelIfNeeded() }
-            default:
-                compactActionButton("Models", systemImage: "square.stack.3d.up") { controller.showModels(category: .autoType) }
-            }
-        }
-        .padding(MuesliTheme.spacing12)
-        .background(MuesliTheme.surfacePrimary.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
-    }
-
-    /// The model in use, with a way to change it, once AutoType is set up.
-    private var autoTypeModelLine: some View {
-        settingsCompactRow("Model") {
-            HStack(spacing: MuesliTheme.spacing8) {
-                Text(appState.config.autoTypeModel.label)
-                    .font(MuesliTheme.callout())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-                compactActionButton("Change", systemImage: "square.stack.3d.up") { controller.showModels(category: .autoType) }
-            }
         }
     }
 

@@ -285,6 +285,24 @@ struct ModelsView: View {
         } message: {
             Text("Live meetings will fall back to standard chunk-by-chunk captions until this model is downloaded again.")
         }
+        .alert(
+            "Delete \"\(autoTypeModelToDelete?.label ?? "")\"?",
+            isPresented: Binding(
+                get: { autoTypeModelToDelete != nil },
+                set: { if !$0 { autoTypeModelToDelete = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                autoTypeModelToDelete = nil
+            }
+            Button("Delete", role: .destructive) {
+                guard let model = autoTypeModelToDelete else { return }
+                deleteAutoTypeModel(model)
+                autoTypeModelToDelete = nil
+            }
+        } message: {
+            Text(autoTypeDeleteMessage)
+        }
 
     }
 
@@ -341,6 +359,26 @@ struct ModelsView: View {
             return "The downloaded model files will be removed from this Mac. You can download the model again later."
         }
         return "The downloaded model files will be removed from this Mac. This legacy model is no longer available to download, so deleting it is permanent."
+    }
+
+    private var autoTypeDeleteMessage: String {
+        guard let model = autoTypeModelToDelete else {
+            return "The downloaded model files will be removed from this Mac. You can download the model again later."
+        }
+        let downloaded = Set(AutoTypeModel.allCases.filter { autoType.state(of: $0) == .ready })
+        let plan = AutoTypeModelDeletionPlan.plan(
+            deleting: model,
+            selectedModel: appState.config.autoTypeModel,
+            autoTypeState: autoType.state,
+            downloadedModels: downloaded
+        )
+        if plan.shouldTurnOffAutoType {
+            return "The downloaded model files will be removed from this Mac and AutoType will turn off. You can download the model again later."
+        }
+        if let fallback = plan.fallbackModel {
+            return "The downloaded model files will be removed from this Mac. AutoType will switch to \(fallback.label). You can download the model again later."
+        }
+        return "The downloaded model files will be removed from this Mac. You can download the model again later."
     }
 
     @ViewBuilder
@@ -974,18 +1012,6 @@ struct ModelsView: View {
                 }
             }
         }
-        .alert("Delete \(autoTypeModelToDelete?.label ?? "model")?", isPresented: Binding(
-            get: { autoTypeModelToDelete != nil },
-            set: { if !$0 { autoTypeModelToDelete = nil } }
-        )) {
-            Button("Delete", role: .destructive) {
-                if let model = autoTypeModelToDelete { autoType.delete(model) }
-                autoTypeModelToDelete = nil
-            }
-            Button("Cancel", role: .cancel) { autoTypeModelToDelete = nil }
-        } message: {
-            Text("Its files are removed from this Mac. You can download it again later.")
-        }
     }
 
     private func autoTypeModelCard(_ model: AutoTypeModel) -> some View {
@@ -1041,32 +1067,44 @@ struct ModelsView: View {
             }
 
             if case .downloading(let fraction) = state {
-                downloadProgressView(for: "cotypist-" + model.rawValue, fallbackProgress: fraction,
+                downloadProgressView(for: model.downloadID, fallbackProgress: fraction,
                                      snapshot: autoType.downloadSnapshots[model])
             }
             if case .failed(let message) = state {
-                Text("Download failed: \(message)")
+                Label("Download failed: \(message)", systemImage: "exclamationmark.triangle")
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.destructiveText)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: MuesliTheme.spacing8) {
-                switch state {
-                case .downloading:
-                    autoTypeCardButton("Pause", prominent: false) { autoType.cancelDownload(model) }
-                case .ready:
-                    if !isSelected {
-                        autoTypeCardButton("Use for AutoType") { controller.setSettingFromUI("cotypist_model", value: model.rawValue) }
-                        modelDeleteButton("Delete \(model.label)") { autoTypeModelToDelete = model }
+            VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                HStack(spacing: MuesliTheme.spacing8) {
+                    if let operation = appState.pendingModelFileOperations[model.downloadID] {
+                        modelOperationStatus(operation)
+                    } else {
+                        switch state {
+                        case .downloading:
+                            modelCardButton("Pause", prominent: false) { autoType.cancelDownload(model) }
+                        case .ready:
+                            if !isSelected {
+                                modelCardButton("Use for AutoType") {
+                                    controller.setSettingFromUI("cotypist_model", value: model.rawValue)
+                                }
+                            }
+                            modelDeleteButton("Delete \(model.label)") {
+                                autoTypeModelToDelete = model
+                            }
+                            .disabled(!controller.canModifyModelFiles)
+                        case .missing, .failed:
+                            modelCardButton("Download") { autoType.download(model) }
+                        case .unavailable:
+                            Text("Coming soon")
+                                .font(MuesliTheme.caption())
+                                .foregroundStyle(MuesliTheme.textTertiary)
+                        }
                     }
-                case .missing, .failed:
-                    autoTypeCardButton("Download") { autoType.download(model) }
-                case .unavailable:
-                    Text("Coming soon")
-                        .font(MuesliTheme.caption())
-                        .foregroundStyle(MuesliTheme.textTertiary)
                 }
+                modelOperationFailure(for: model.downloadID)
             }
         }
         .padding(MuesliTheme.spacing16)
@@ -1078,8 +1116,33 @@ struct ModelsView: View {
         )
     }
 
-    private func autoTypeCardButton(_ title: String, prominent: Bool = true, action: @escaping () -> Void) -> some View {
-        modelCardButton(title, prominent: prominent, action: action)
+    private func deleteAutoTypeModel(_ model: AutoTypeModel) {
+        let modelID = model.downloadID
+        guard let mutation = controller.beginModelFileOperation(.deleting, modelID: modelID) else { return }
+        let downloaded = Set(AutoTypeModel.allCases.filter { autoType.state(of: $0) == .ready })
+        let plan = AutoTypeModelDeletionPlan.plan(
+            deleting: model,
+            selectedModel: appState.config.autoTypeModel,
+            autoTypeState: autoType.state,
+            downloadedModels: downloaded
+        )
+        if let fallback = plan.fallbackModel {
+            controller.updateConfig { $0.autoTypeModel = fallback }
+            AutoTypeService.shared.modelChanged()
+        } else if plan.shouldTurnOffAutoType {
+            autoType.setOn(false)
+        }
+        AutoTypeService.shared.unloadEngineIfLoaded(model)
+        Task {
+            var failure: String?
+            defer { controller.endModelFileOperation(mutation, modelID: modelID, failure: failure) }
+            do {
+                try await autoType.deleteFiles(for: model)
+            } catch {
+                fputs("[muesli-native] AutoType model delete failed for \(model.rawValue): \(error)\n", stderr)
+                failure = "Couldn’t delete \(model.label): \(error.localizedDescription)"
+            }
+        }
     }
 
     /// Card actions keep their pill inside the label, so the whole pill is clickable.

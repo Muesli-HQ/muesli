@@ -17,6 +17,7 @@ enum AutoTypeModel: String, Codable, CaseIterable, Identifiable, Sendable {
     static let defaultModel: AutoTypeModel = .qwen35_0_8b
 
     var id: String { rawValue }
+    var downloadID: String { "cotypist-" + rawValue }
 
     var label: String {
         switch self {

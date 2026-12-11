@@ -116,6 +116,7 @@ case "${shard}" in
       AutoTypeSetupGuideLayoutTests
       AutoTypeModelComparisonTests
       AutoTypeInputMethodInstallTests
+      AutoTypeModelDeletionTests
     )
     ;;
   dictation-transcription)
