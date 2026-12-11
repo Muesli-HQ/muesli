@@ -17,17 +17,15 @@ enum SoundController {
 
     static func prewarmLifecycleSounds() {
         var systemNames: [String] = []
-        var bundledSounds: [(name: String, url: URL)] = []
+        var bundledNames: [String] = []
         for sound in prewarmedSounds {
             switch sound {
-            case .system(let name):
-                systemNames.append(name)
-            case .bundled(let name):
-                if let url = bundledLifecycleSoundURL(named: name) { bundledSounds.append((name, url)) }
+            case .system(let name): systemNames.append(name)
+            case .bundled(let name): bundledNames.append(name)
             }
         }
         SystemSoundPlayer.prewarm(names: systemNames)
-        SystemSoundPlayer.prewarmBundled(bundledSounds)
+        SystemSoundPlayer.prewarmBundled(names: bundledNames)
     }
 
     static func playDictationStart(enabled: Bool, sound: DictationSound) {
@@ -62,8 +60,7 @@ enum SoundController {
         case .system(let name):
             SystemSoundPlayer.play(named: name)
         case .bundled(let name):
-            guard let url = bundledLifecycleSoundURL(named: name) else { return }
-            SystemSoundPlayer.playBundled(named: name, url: url)
+            SystemSoundPlayer.playBundled(named: name)
         }
     }
 
@@ -232,11 +229,13 @@ private enum SystemSoundPlayer {
         }
     }
 
-    static func prewarmBundled(_ sounds: [(name: String, url: URL)]) {
+    /// Bundled sounds are found on this queue too, so a dictation cue never waits on a
+    /// bundle or file lookup on the main actor.
+    static func prewarmBundled(names: [String]) {
         queue.async {
             registerCleanupIfNeeded()
-            for sound in sounds {
-                _ = loadSoundID(at: sound.url, cacheKey: "bundled:\(sound.name)")
+            for name in names {
+                _ = loadBundledSoundID(named: name)
             }
         }
     }
@@ -245,6 +244,14 @@ private enum SystemSoundPlayer {
         queue.async {
             registerCleanupIfNeeded()
             guard let soundID = loadSystemSoundID(named: name) else { return }
+            AudioServicesPlaySystemSound(soundID)
+        }
+    }
+
+    static func playBundled(named name: String) {
+        queue.async {
+            registerCleanupIfNeeded()
+            guard let soundID = loadBundledSoundID(named: name) else { return }
             AudioServicesPlaySystemSound(soundID)
         }
     }
@@ -276,6 +283,13 @@ private enum SystemSoundPlayer {
 
     static func systemSoundURL(named name: String) -> URL {
         URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
+    }
+
+    private static func loadBundledSoundID(named name: String) -> SystemSoundID? {
+        let cacheKey = "bundled:\(name)"
+        if let soundID = soundIDs[cacheKey] { return soundID }
+        guard let url = SoundController.bundledLifecycleSoundURL(named: name) else { return nil }
+        return loadSoundID(at: url, cacheKey: cacheKey)
     }
 
     private static func loadSystemSoundID(named name: String) -> SystemSoundID? {
