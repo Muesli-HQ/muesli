@@ -2679,6 +2679,16 @@ struct SettingsView: View {
                 settingsCompactRow("Play sound effects") {
                     settingsControl("sound")
                 }
+                if appState.config.soundEnabled {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Dictation start sound", description: "Dictation sounds play through speakers only, not headphones.") {
+                        dictationSoundControl("dictation_start_sound", sound: appState.config.dictationStartSound)
+                    }
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Dictation stop sound") {
+                        dictationSoundControl("dictation_stop_sound", sound: appState.config.dictationStopSound)
+                    }
+                }
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Show next meeting in menu bar") {
                     settingsControl("show_next_meeting")
@@ -3036,6 +3046,24 @@ struct SettingsView: View {
         }
     }
 
+
+    private func dictationSoundControl(_ id: String, sound: DictationSound) -> some View {
+        HStack(spacing: MuesliTheme.spacing8) {
+            settingsControl(id)
+            Button {
+                SoundController.previewDictationSound(sound)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 11))
+                    .foregroundColor(MuesliTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.muesli(.quiet))
+            .disabled(sound == .none)
+            .help("Preview \(sound.title)")
+            .accessibilityLabel("Preview \(sound.title)")
+        }
+    }
 
     @ViewBuilder private var maraudersMapControl: some View {
         HStack(spacing: MuesliTheme.spacing8) {

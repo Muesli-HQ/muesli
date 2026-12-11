@@ -6,22 +6,65 @@ import AVFAudio
 /// Sounds are skipped when `soundEnabled` is false.
 @MainActor
 enum SoundController {
+    /// Every lifecycle sound loaded at launch, so changing a dictation sound never
+    /// delays the first cue.
+    static let prewarmedSounds: [LifecycleSound] = {
+        var seen = Set<LifecycleSound>()
+        let all = DictationSound.allCases.compactMap(\.lifecycleSound)
+            + [.system("Glass"), .bundled("quill-activate"), .bundled("quill-release")]
+        return all.filter { seen.insert($0).inserted }
+    }()
+
     static func prewarmLifecycleSounds() {
-        SystemSoundPlayer.prewarm(names: ["Tink", "Purr", "Glass"])
-        let quillSounds = ["quill-activate", "quill-release"].compactMap { name in
-            bundledLifecycleSoundURL(named: name).map { (name, $0) }
+        var systemNames: [String] = []
+        var bundledSounds: [(name: String, url: URL)] = []
+        for sound in prewarmedSounds {
+            switch sound {
+            case .system(let name):
+                systemNames.append(name)
+            case .bundled(let name):
+                if let url = bundledLifecycleSoundURL(named: name) { bundledSounds.append((name, url)) }
+            }
         }
-        SystemSoundPlayer.prewarmBundled(quillSounds)
+        SystemSoundPlayer.prewarm(names: systemNames)
+        SystemSoundPlayer.prewarmBundled(bundledSounds)
     }
 
-    static func playDictationStart(enabled: Bool) {
-        guard enabled else { return }
-        SystemSoundPlayer.play(named: "Tink")
+    static func playDictationStart(enabled: Bool, sound: DictationSound) {
+        guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
+        play(lifecycleSound)
     }
 
-    static func playDictationInsert(enabled: Bool) {
-        guard enabled else { return }
-        SystemSoundPlayer.play(named: "Purr")
+    static func playDictationInsert(enabled: Bool, sound: DictationSound) {
+        guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
+        play(lifecycleSound)
+    }
+
+    /// Settings plays this when the person asks for a preview, so it skips the
+    /// sound-effects and headphone checks that gate dictation cues.
+    static func previewDictationSound(_ sound: DictationSound) {
+        guard let lifecycleSound = sound.lifecycleSound else { return }
+        play(lifecycleSound)
+    }
+
+    nonisolated static func soundURL(for sound: LifecycleSound) -> URL? {
+        switch sound {
+        case .system(let name):
+            let url = SystemSoundPlayer.systemSoundURL(named: name)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        case .bundled(let name):
+            return bundledLifecycleSoundURL(named: name)
+        }
+    }
+
+    static func play(_ sound: LifecycleSound) {
+        switch sound {
+        case .system(let name):
+            SystemSoundPlayer.play(named: name)
+        case .bundled(let name):
+            guard let url = bundledLifecycleSoundURL(named: name) else { return }
+            SystemSoundPlayer.playBundled(named: name, url: url)
+        }
     }
 
     static func playQuillStart(enabled: Bool) {
@@ -231,9 +274,12 @@ private enum SystemSoundPlayer {
         }
     }
 
+    static func systemSoundURL(named name: String) -> URL {
+        URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
+    }
+
     private static func loadSystemSoundID(named name: String) -> SystemSoundID? {
-        let url = URL(fileURLWithPath: "/System/Library/Sounds/\(name).aiff")
-        return loadSoundID(at: url, cacheKey: "system:\(name)")
+        loadSoundID(at: systemSoundURL(named: name), cacheKey: "system:\(name)")
     }
 
     private static func loadSoundID(at url: URL, cacheKey: String) -> SystemSoundID? {
