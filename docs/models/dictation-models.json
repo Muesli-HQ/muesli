@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "releases": [
+    {
+      "slot": "Muesli-HQ/cohere-transcribe-2.0-mlx-8bit",
+      "version": "Cohere Transcribe 2",
+      "sequence": 1,
+      "runtime": "cohere-metal4",
+      "repo": "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4",
+      "revision": "28653b354d35fb964ddb6d894d9990d6422f0dc0",
+      "minimum_app_version": "0.8.7",
+      "minimum_macos_version": 26,
+      "notes": "Native Metal 4 q8/q4 engine with 10 ms word timestamps (2x faster on Apple Silicon, macOS 26+).",
+      "files": [
+        {
+          "path": "weights.bin",
+          "size": 2192146432,
+          "sha256": "86679bb806e381f26bdfd236b4a13e85e1845bccf8cea9a63557d2a0a9503a36"
+        },
+        {
+          "path": "index.json",
+          "size": 181231,
+          "sha256": "2d61820cee343bec6c8cc7f587ccc87dd4fb8d1ba2fa9dd4dc4095bdf3ce2838"
+        },
+        {
+          "path": "vocab.json",
+          "size": 170589,
+          "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+        },
+        {
+          "path": "alignment.json",
+          "size": 599106,
+          "sha256": "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"
+        }
+      ]
+    },
+    {
+      "slot": "Muesli-HQ/cohere-transcribe-2.0-nano-mlx-8bit",
+      "version": "Cohere Transcribe 2 Nano",
+      "sequence": 1,
+      "runtime": "cohere-metal4",
+      "repo": "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
+      "revision": "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8",
+      "minimum_app_version": "0.8.7",
+      "minimum_macos_version": 26,
+      "notes": "Native Metal 4 q8/q4 engine with 10 ms word timestamps (2.3x faster on Apple Silicon, macOS 26+).",
+      "files": [
+        {
+          "path": "weights.bin",
+          "size": 484884480,
+          "sha256": "c32f944353bd0b442c26bc0d7d7488d3707e336854e6038283236fb64047bd91"
+        },
+        {
+          "path": "index.json",
+          "size": 93690,
+          "sha256": "de8e0889760a76b8f28f29ce78341ef1bde7f123b2ca338f1ef4935d7de87bb3"
+        },
+        {
+          "path": "vocab.json",
+          "size": 170589,
+          "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+        },
+        {
+          "path": "alignment.json",
+          "size": 599106,
+          "sha256": "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"
+        }
+      ]
+    }
+  ]
+}

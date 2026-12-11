@@ -67,15 +67,16 @@ struct SidebarView: View {
         let tooltip: String
     }
 
-    /// Cleanup models update outside app releases; surface them on the Models row.
+    /// Managed cleanup and dictation models update outside app releases; surface them on the Models row.
     private var modelsUpdateCTA: UpdateCTA? {
         let count = appState.modelLibrary.cleanupModelUpdates.count
+            + appState.modelLibrary.dictationModelUpdates.count
         guard count > 0 else { return nil }
         return UpdateCTA(
             label: "Update",
             icon: "arrow.down",
-            accessibilityLabel: count == 1 ? "Cleanup model update available" : "\(count) cleanup model updates available",
-            tooltip: "A newer cleanup model is ready to install"
+            accessibilityLabel: count == 1 ? "Model update available" : "\(count) model updates available",
+            tooltip: count == 1 ? "A newer model is ready to install" : "\(count) newer models are ready to install"
         )
     }
 

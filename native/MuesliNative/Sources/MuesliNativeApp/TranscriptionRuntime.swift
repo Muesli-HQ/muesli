@@ -1907,6 +1907,14 @@ actor TranscriptionCoordinator {
         }
     }
 
+    /// Drops the loaded Cohere transcriber after an atomic weight swap so the next
+    /// dictation or meeting loads the newly installed build.
+    func invalidateCohereTranscriber() async {
+        if #available(macOS 15, *) {
+            _ = try? await withModelReservation(for: "cohere") { await cohereTranscriber.shutdown() }
+        }
+    }
+
     private func removeFillers(_ result: SpeechTranscriptionResult) -> SpeechTranscriptionResult {
         let filtered = FillerWordFilter.apply(result.text)
         return SpeechTranscriptionResult(text: filtered, segments: result.segments)

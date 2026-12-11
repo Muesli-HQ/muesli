@@ -7,6 +7,8 @@ struct SettingsModelAvailability: Equatable, Sendable {
     var postProcessorIDs: Set<String> = []
     /// Installed build of each Muesli-published cleanup model, keyed by option id.
     var postProcessorReleases: [String: CleanupModelRelease] = [:]
+    /// Installed build of each Muesli-published dictation model, keyed by BackendOption.model.
+    var dictationReleases: [String: DictationModelRelease] = [:]
     var liveCaptionIDs: Set<String> = []
     var gemmaIDs: Set<String> = []
     var claudeCodeAvailable = false
@@ -22,10 +24,14 @@ struct SettingsModelAvailability: Equatable, Sendable {
         let releases = PostProcessorOption.all.reduce(into: [String: CleanupModelRelease]()) { result, option in
             result[option.id] = option.installedRelease
         }
+        let dictationReleases = DictationModelSlot.supported.reduce(into: [String: DictationModelRelease]()) { result, slot in
+            result[slot.id] = DictationModelInstallation.installedRelease(for: slot, in: slot.liveDirectory())
+        }
         return Self(
             backendIDs: Set(BackendOption.all.filter(\.isDownloaded).map { $0.backend + ":" + $0.model }),
             postProcessorIDs: Set(PostProcessorOption.downloaded.map(\.id)),
             postProcessorReleases: releases,
+            dictationReleases: dictationReleases,
             liveCaptionIDs: Set(MeetingLiveCaptionBackend.allCases.filter(\.isDownloaded).map(\.rawValue)),
             gemmaIDs: Set(Gemma4LiteRTModel.allCases.filter { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }.map(\.rawValue)),
             claudeCodeAvailable: ClaudeCodeSummarizer.executableURL(configuredPath: claudeCodePath) != nil,
