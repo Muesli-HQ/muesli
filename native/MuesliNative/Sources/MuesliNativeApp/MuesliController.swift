@@ -813,7 +813,11 @@ public final class MuesliController: NSObject {
     private var micEpisodeTelemetryGate = RecentMeetingIdentityGate()
     private var liveMeetingTranscriptGeneration: UUID?
     private var lastRecordingTemplateSelection: (meetingID: Int64, template: MeetingTemplateSnapshot)?
-    private var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
+    private var activeMicAudioWarning: ActiveMeetingAudioWarning?
+    private var activeSystemAudioWarning: ActiveMeetingAudioWarning?
+    private var activeMeetingAudioWarning: ActiveMeetingAudioWarning? {
+        activeMicAudioWarning ?? activeSystemAudioWarning
+    }
     private var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
     private var meetingSystemAudioPermissionDenied: Set<Int64> = []
     private var liveMeetingTitleCache: [Int64: String] = [:]
@@ -1642,7 +1646,7 @@ public final class MuesliController: NSObject {
             capture.session.discard()
             resolveLiveMeetingAfterStopFailure(id: capture.id)
         }
-        activeMeetingAudioWarning = nil
+        clearActiveMeetingAudioWarnings()
         completedMeetingAudioWarning = nil
         meetingSystemAudioPermissionDenied.removeAll()
         endMeetingActivity()
@@ -8573,7 +8577,7 @@ public final class MuesliController: NSObject {
             persistCalendarAttendees(for: calendarOccurrence, meetingID: meetingID)
             installMeetingCapture(id: meetingID, title: title, calendarEventID: resolvedCalendarEventID,
                 occurrence: calendarOccurrence, backend: meetingBackend, templateSnapshot: templateSnapshot)
-            activeMeetingAudioWarning = nil
+            clearActiveMeetingAudioWarnings()
             syncAppState()
             if openDocument {
                 showMeetingDocument(id: meetingID)
@@ -8744,7 +8748,7 @@ public final class MuesliController: NSObject {
         // REUSE the existing row — do NOT call createLiveMeeting.
         installMeetingCapture(id: meetingID, title: meeting.title, calendarEventID: meeting.calendarEventID,
             occurrence: meeting.calendarOccurrence, backend: meetingBackend, templateSnapshot: meetingTemplateSnapshot(for: meeting))
-        activeMeetingAudioWarning = nil
+        clearActiveMeetingAudioWarnings()
         syncAppState()
 
         armMeetingAutoStop(
@@ -9739,9 +9743,7 @@ public final class MuesliController: NSObject {
         // Terminal telemetry may arrive after capture has entered stopping.
         micEpisodeTelemetryGate.authorize(meetingID)
         meetingSystemAudioPermissionDenied.remove(meetingID)
-        if activeMeetingAudioWarning?.meetingID == meetingID {
-            activeMeetingAudioWarning = nil
-        }
+        clearActiveMeetingAudioWarnings(for: meetingID)
         resolveLiveMeetingAfterDiscard(id: meetingID, resolution: resolution)
     }
 
@@ -9820,9 +9822,7 @@ public final class MuesliController: NSObject {
             updateMeetingStatusAndScheduleSync(id: id, status: .completed)
         }
         pendingResumePriorTranscript[id] = nil
-        if activeMeetingAudioWarning?.meetingID == id {
-            activeMeetingAudioWarning = nil
-        }
+        clearActiveMeetingAudioWarnings(for: id)
         syncAppState()
         return true
     }
@@ -9847,9 +9847,7 @@ public final class MuesliController: NSObject {
             clearCachedMeetingManualNotes(id: id)
             clearCachedMeetingTitle(id: id)
         }
-        if activeMeetingAudioWarning?.meetingID == id {
-            activeMeetingAudioWarning = nil
-        }
+        clearActiveMeetingAudioWarnings(for: id)
         syncAppState()
     }
 
@@ -9874,9 +9872,7 @@ public final class MuesliController: NSObject {
             clearCachedMeetingManualNotes(id: id)
             clearCachedMeetingTitle(id: id)
         }
-        if activeMeetingAudioWarning?.meetingID == id {
-            activeMeetingAudioWarning = nil
-        }
+        clearActiveMeetingAudioWarnings(for: id)
         syncAppState()
     }
 
@@ -9957,25 +9953,28 @@ public final class MuesliController: NSObject {
         )
     }
 
+    private func clearActiveMeetingAudioWarnings(for meetingID: Int64? = nil) {
+        if let meetingID {
+            if activeMicAudioWarning?.meetingID == meetingID { activeMicAudioWarning = nil }
+            if activeSystemAudioWarning?.meetingID == meetingID { activeSystemAudioWarning = nil }
+        } else {
+            activeMicAudioWarning = nil
+            activeSystemAudioWarning = nil
+        }
+    }
+
     private func updateActiveMeetingAudioWarning(meetingID: Int64, health: MeetingMicHealthSnapshot) {
         let nextWarning = health.warningMessage.map {
             ActiveMeetingAudioWarning(meetingID: meetingID, message: $0)
         }
-        // Do not let a healthy-mic update clear an active system-audio warning.
-        if nextWarning == nil,
-           let current = activeMeetingAudioWarning,
-           current.meetingID == meetingID,
-           current.action != nil {
-            return
-        }
-        guard activeMeetingAudioWarning != nextWarning else { return }
-        activeMeetingAudioWarning = nextWarning
+        guard activeMicAudioWarning != nextWarning else { return }
+        activeMicAudioWarning = nextWarning
         syncAppState()
     }
 
     private func presentSystemAudioPermissionWarning(meetingID: Int64) {
         meetingSystemAudioPermissionDenied.insert(meetingID)
-        activeMeetingAudioWarning = ActiveMeetingAudioWarning(
+        activeSystemAudioWarning = ActiveMeetingAudioWarning(
             meetingID: meetingID,
             message: "System audio permission is off — only your microphone will be recorded until enabled.",
             action: .openSystemAudioSettings
@@ -10000,11 +9999,11 @@ public final class MuesliController: NSObject {
         let promptID = "meeting-system-audio-silent-\(meetingID)"
         if isSilent {
             // Preserve a more specific permission warning if already active.
-            if activeMeetingAudioWarning?.meetingID == meetingID,
-               activeMeetingAudioWarning?.action == .openSystemAudioSettings {
+            if activeSystemAudioWarning?.meetingID == meetingID,
+               activeSystemAudioWarning?.action == .openSystemAudioSettings {
                 return
             }
-            activeMeetingAudioWarning = ActiveMeetingAudioWarning(
+            activeSystemAudioWarning = ActiveMeetingAudioWarning(
                 meetingID: meetingID,
                 message: "No other participants' audio detected yet. Check System Audio permission or your output device.",
                 action: .reconnectSystemAudio
@@ -10023,9 +10022,8 @@ public final class MuesliController: NSObject {
                 )
             }
         } else {
-            if activeMeetingAudioWarning?.meetingID == meetingID,
-               activeMeetingAudioWarning?.action == .reconnectSystemAudio || activeMeetingAudioWarning?.action == .openSystemAudioSettings {
-                activeMeetingAudioWarning = nil
+            if activeSystemAudioWarning?.meetingID == meetingID {
+                activeSystemAudioWarning = nil
                 syncAppState()
             }
             if meetingNotification.currentPromptID == promptID
@@ -10114,8 +10112,8 @@ public final class MuesliController: NSObject {
             micEpisodeTelemetryGate.authorize(liveMeetingID)
         }
 
-        if let liveMeetingID, activeMeetingAudioWarning?.meetingID == liveMeetingID {
-            activeMeetingAudioWarning = nil
+        if let liveMeetingID {
+            clearActiveMeetingAudioWarnings(for: liveMeetingID)
         }
         backgroundMeetingProcessingCount += 1
         meetingMonitor.suppressWhileActive()
@@ -10240,6 +10238,13 @@ public final class MuesliController: NSObject {
                             action: .openSystemAudioSettings
                         )
                         self.syncAppState()
+                    }
+                } else if isResumedMeeting, result.systemAudioCaptureStatus == .active {
+                    await MainActor.run {
+                        if self.completedMeetingAudioWarning?.meetingID == persistenceResult.meetingID {
+                            self.completedMeetingAudioWarning = nil
+                            self.syncAppState()
+                        }
                     }
                 }
                 if let path = preparedRecordingSave.path, !deferredRetentionDecision {

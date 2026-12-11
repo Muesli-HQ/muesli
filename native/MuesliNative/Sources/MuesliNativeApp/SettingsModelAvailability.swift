@@ -58,7 +58,7 @@ final class SettingsPresentationCatalog {
         let calendars = state.availableEventKitCalendars.map { [$0.id, $0.sourceTitle, $0.title] }
         let choices = [state.openRouterSummaryModels, state.openRouterTranscriptionModels]
             .map { $0.flatMap { [$0.id, $0.label] } }
-        let currentInputDevices = (explicitInputDevices ?? controller.cachedDictationInputDevices()).map { [$0.uid, $0.name] }
+        let currentInputDevices = explicitInputDevices?.map { [$0.uid, $0.name] } ?? []
         if config != state.config || availability != state.settingsModelAvailability
             || calendarKey != calendars || quietAppIDs != currentQuietAppIDs
             || summaryBackend != state.selectedMeetingSummaryBackend
