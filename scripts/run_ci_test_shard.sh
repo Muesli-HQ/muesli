@@ -176,6 +176,7 @@ case "${shard}" in
       ManagedCleanupV12Tests
       CleanupMLXEvaluationTests
       CleanupModelUpdateTests
+      DictationModelUpdateTests
       QwenMLXDownloadTests
       GemmaAudioEvaluationTests
       GemmaAudioEndToEndTests

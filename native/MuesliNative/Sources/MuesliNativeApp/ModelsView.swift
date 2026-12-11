@@ -2609,10 +2609,11 @@ struct ModelsView: View {
                     }
                 }
                 try Task.checkCancellation()
-                try await Task.detached(priority: .userInitiated) {
-                    try DictationModelInstallation.commit(release, staging: staging, liveDirectory: live)
-                }.value
-                await controller.transcriptionCoordinator.invalidateCohereTranscriber()
+                try await controller.transcriptionCoordinator.commitCohereModelUpdate(
+                    release,
+                    staging: staging,
+                    liveDirectory: live
+                )
                 try Task.checkCancellation()
                 await MainActor.run {
                     guard downloadGenerations[option.model] == generation, !Task.isCancelled else { return }

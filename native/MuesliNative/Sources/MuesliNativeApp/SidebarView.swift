@@ -80,6 +80,13 @@ struct SidebarView: View {
         )
     }
 
+    private var modelsUpdateTargetCategory: ModelsCategory {
+        if !appState.modelLibrary.dictationModelUpdates.isEmpty && appState.modelLibrary.cleanupModelUpdates.isEmpty {
+            return .dictation
+        }
+        return .postProcessing
+    }
+
     private var pendingUpdateCTA: UpdateCTA? {
         switch appState.sparkleUpdateStatus {
         case .available:
@@ -179,7 +186,7 @@ struct SidebarView: View {
                 } else if tab == .meetingChat {
                     controller.showMeetingChatIndex()
                 } else if tab == .models, modelsUpdateCTA != nil, appState.selectedTab != .models {
-                    controller.showModels(category: .postProcessing)
+                    controller.showModels(category: modelsUpdateTargetCategory)
                 } else {
                     appState.selectedTab = tab
                 }
@@ -573,7 +580,7 @@ struct SidebarView: View {
                 } else if tab == .meetingChat {
                     controller.showMeetingChatIndex()
                 } else if tab == .models, updateCTA != nil, appState.selectedTab != .models {
-                    controller.showModels(category: .postProcessing)
+                    controller.showModels(category: modelsUpdateTargetCategory)
                 } else {
                     appState.selectedTab = tab
                 }

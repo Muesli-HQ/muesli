@@ -1907,11 +1907,22 @@ actor TranscriptionCoordinator {
         }
     }
 
-    /// Drops the loaded Cohere transcriber after an atomic weight swap so the next
-    /// dictation or meeting loads the newly installed build.
-    func invalidateCohereTranscriber() async {
-        if #available(macOS 15, *) {
-            _ = try? await withModelReservation(for: "cohere") { await cohereTranscriber.shutdown() }
+    /// Atomically swaps a verified Cohere dictation update into place and shuts down
+    /// the loaded transcriber under the shared Cohere model-use reservation so no
+    /// concurrent `prepare` or transcription can observe a half-swapped directory.
+    func commitCohereModelUpdate(
+        _ release: DictationModelRelease,
+        staging: URL,
+        liveDirectory: URL
+    ) async throws {
+        try await withModelReservation(for: "cohere") {
+            try Task.checkCancellation()
+            try await Task.detached(priority: .userInitiated) {
+                try DictationModelInstallation.commit(release, staging: staging, liveDirectory: liveDirectory)
+            }.value
+            if #available(macOS 15, *) {
+                await cohereTranscriber.shutdown()
+            }
         }
     }
 

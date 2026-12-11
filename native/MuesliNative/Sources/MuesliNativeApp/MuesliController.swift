@@ -1513,8 +1513,9 @@ public final class MuesliController: NSObject {
             let preparation = beginDictationBackendPreparation()
             let task = Task { [weak self] in
                 guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
-                // A restored model must be in place before the cleanup option is read.
+                // A restored model must be in place before the cleanup or dictation option is read.
                 await self.cleanupSwapRecoveryTask?.value
+                await self.dictationSwapRecoveryTask?.value
                 let includesMeetings = self.config.resolvedOnboardingUseCase.includesMeetings
                 let ppOption = self.runtimePostProcessorOption()
                 if #available(macOS 15, *) {
@@ -3980,6 +3981,7 @@ public final class MuesliController: NSObject {
         let task = Task { [weak self] in
             guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
             await self.cleanupSwapRecoveryTask?.value
+            await self.dictationSwapRecoveryTask?.value
             guard self.dictationBackendPreparation.owns(preparation) else { return }
             await self.configureTranscriptCleanupForRuntime()
             await self.transcriptionCoordinator.setNemotron35Language(self.config.resolvedNemotron35Language)
