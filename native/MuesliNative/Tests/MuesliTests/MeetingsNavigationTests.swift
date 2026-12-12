@@ -176,6 +176,59 @@ struct MeetingsNavigationTests {
     }
 
 
+    @Test("a final audio save after cancellation refreshes meetings without taking over the UI")
+    func cancelledAudioImportFinishesSaving() async throws {
+        let store = try makeStore()
+        let controller = makeController(dictationStore: store)
+        let state = controller.appState
+        controller.syncAppState()
+        let revision = state.timelineHistoryRevision
+        let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 1)
+
+        let savedID = try await Task { @MainActor in
+            // Cancel already refreshed the list, but the recording copy was still running.
+            withUnsafeCurrentTask { $0?.cancel() }
+            state.meetingStartStatus = "Newer progress"
+            let id = try insertMeeting(in: store, title: "Late save", savedRecordingPath: nil)
+            await controller.refreshAfterAudioImport(item)
+            return id
+        }.value
+
+        #expect(state.meetingRows.map(\.id) == [savedID])
+        #expect(state.totalMeetingCount == 1)
+        #expect(state.meetingStartStatus == "Newer progress")
+        #expect(state.selectedMeetingID == nil)
+        #expect(state.timelineHistoryRevision == revision)
+    }
+
+    @Test("between audio files only the current meeting list and folder counts refresh")
+    func intermediateAudioImportRefresh() async throws {
+        let store = try makeStore()
+        let folder = try store.createFolder(name: "Project")
+        let child = try store.createFolder(name: "Calls", parentID: folder)
+        let controller = makeController(dictationStore: store)
+        controller.showMeetingsHome(folderID: folder)
+        let state = controller.appState
+        let revision = state.timelineHistoryRevision
+        let id = try insertMeeting(in: store, title: "Project call", savedRecordingPath: nil)
+        try store.moveMeeting(id: id, toFolder: child)
+        try insertMeeting(in: store, title: "Outside project", savedRecordingPath: nil)
+        let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 2)
+        await controller.refreshAfterAudioImport(item)
+
+        #expect(state.meetingRows.map(\.id) == [id])
+        #expect(state.totalMeetingCount == 2)
+        #expect(state.meetingCountsByFolder[folder] == 1)
+        #expect(state.directMeetingCountsByFolder[child] == 1)
+        #expect(state.timelineHistoryRevision == revision)
+
+        state.meetingOriginFilter = .fromIPhone
+        await controller.refreshAfterAudioImport(item)
+        #expect(state.meetingRows.isEmpty)
+        #expect(state.totalMeetingCount == 0)
+        #expect(state.meetingCountsByFolder[folder] == 0)
+    }
+
     @Test("UI refresh publishes history once regardless of windows", arguments: [false, true], [false, true])
     func refreshUIPublishesHistoryOnce(hasHistoryWindow: Bool, hasPreferencesWindow: Bool) async throws {
         let directory = makeSupportDirectory()

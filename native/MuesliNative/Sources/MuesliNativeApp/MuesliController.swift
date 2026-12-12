@@ -1010,7 +1010,7 @@ public final class MuesliController: NSObject {
     private var iCloudWakeObserver: NSObjectProtocol?
     private var permissionSettingsActivationObserver: NSObjectProtocol?
     private var isStartingMeetingRecording: Bool {
-        meetingCapture?.session.capturePhase == .preparing || importSessionID != nil
+        meetingCapture?.session.capturePhase == .preparing || importTask != nil
     }
     private var meetingStartStatus: String?
     private var isShowingCalendarNotification = false
@@ -1061,7 +1061,8 @@ public final class MuesliController: NSObject {
     private var meetingStartAttempt: (id: Int64, owner: ObjectIdentifier, task: Task<Void, Never>)?
     private var meetingStartMeetingID: Int64? { meetingStartAttempt?.id }
     private var importTask: Task<Void, Never>?
-    private var importSessionID: UUID?
+    private var importFileID: UUID?
+    private var meetingListRevision: UInt = 0
     /// Prior transcript captured when resuming a finished meeting, keyed by meeting id.
     /// Present only while a resume is in flight; consumed at stop to merge old + new
     /// transcript, and cleared on success or restored-on-failure.
@@ -2105,6 +2106,17 @@ public final class MuesliController: NSObject {
         }
     }
 
+    private func publishMeetingList(
+        _ rows: [MeetingRecord],
+        counts: (total: Int, byFolder: [Int64: Int], directByFolder: [Int64: Int])
+    ) {
+        meetingListRevision &+= 1
+        appState.meetingRows = rows
+        appState.totalMeetingCount = counts.total
+        appState.meetingCountsByFolder = counts.byFolder
+        appState.directMeetingCountsByFolder = counts.directByFolder
+    }
+
     func syncAppState() {
         refreshICloudBridgeDeviceState()
         if hasStarted && !hasCheckedMobileHistory { refreshMobileHistoryEvidence() }
@@ -2132,16 +2144,14 @@ public final class MuesliController: NSObject {
         appState.hasMoreDictations = rows.count >= appState.dictationPageSize
         appState.dictationTargetApplications = (try? dictationStore.dictationTargetApplications()) ?? []
         appState.timelineTargetApplications = (try? dictationStore.timelineTargetApplications()) ?? []
-        appState.meetingRows = (try? dictationStore.recentMeetings(
+        let meetings = (try? dictationStore.recentMeetings(
             limit: 200,
             folderID: appState.selectedFolderID,
             origin: appState.meetingOriginFilter
         )) ?? []
         let counts = (try? dictationStore.meetingCounts(origin: appState.meetingOriginFilter))
             ?? (total: 0, byFolder: [:], directByFolder: [:])
-        appState.totalMeetingCount = counts.total
-        appState.meetingCountsByFolder = counts.byFolder
-        appState.directMeetingCountsByFolder = counts.directByFolder
+        publishMeetingList(meetings, counts: counts)
         if let selectedMeetingID = appState.selectedMeetingID {
             appState.selectedMeetingRecord = appState.meetingRows.first(where: { $0.id == selectedMeetingID })
                 ?? meeting(id: selectedMeetingID)
@@ -8863,10 +8873,10 @@ public final class MuesliController: NSObject {
         return true
     }
 
-    /// Presents a file picker and imports an audio file for offline transcription.
-    func importAudioFile(folderID: Int64? = nil) {
+    /// Use the same import session for a Finder drop or a selection from the open panel.
+    func importAudioFiles(_ droppedFiles: [URL]? = nil, folderID: Int64? = nil) {
         guard ensureNoMeetingRetranscription() else { return }
-        guard !isMeetingRecording(), !isStartingMeetingRecording, appState.modelFileMutationCount == 0 else { return }
+        guard !isMeetingRecording(), appState.modelFileMutationCount == 0 else { return }
         guard normalizeMeetingTranscriptionSelectionForAvailability() != nil else {
             presentErrorAlert(
                 title: "Import Failed",
@@ -8875,121 +8885,92 @@ public final class MuesliController: NSObject {
             return
         }
 
-        let sessionID = UUID()
-        importSessionID = sessionID
-
         importTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let sourceURL = await AudioFileImportController.selectFile() else {
-
+            guard let self, !Task.isCancelled else { return }
+            let files = if let droppedFiles {
+                droppedFiles
+            } else {
+                await AudioFileImportController.selectFiles()
+            }
+            guard !Task.isCancelled else { return }
+            guard !files.isEmpty else {
                 self.importTask = nil
-                self.importSessionID = nil
                 self.syncAppState()
                 return
             }
-            await self.importAudioFile(from: sourceURL, sessionID: sessionID, folderID: folderID)
+            await self.runAudioImport(files, folderID: folderID)
         }
     }
 
-    /// Imports an audio file from a URL (drag-and-drop or file picker).
-    func importAudioFileFromURL(_ url: URL, folderID: Int64? = nil) {
-        guard ensureNoMeetingRetranscription() else { return }
-        guard !isMeetingRecording(), !isStartingMeetingRecording, appState.modelFileMutationCount == 0 else { return }
-        guard AudioFileImportController.isSupportedFileURL(url) else {
-            presentErrorAlert(
-                title: "Import Failed",
-                message: "This audio file format is not supported."
-            )
-            return
-        }
-        guard normalizeMeetingTranscriptionSelectionForAvailability() != nil else {
-            presentErrorAlert(
-                title: "Import Failed",
-                message: "Download a transcription model before importing audio files."
-            )
-            return
-        }
-
-        let sessionID = UUID()
-        importSessionID = sessionID
-
-        importTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.importAudioFile(from: url, sessionID: sessionID, folderID: folderID)
-        }
-    }
-
-    private func importAudioFile(from sourceURL: URL, sessionID: UUID, folderID: Int64?) async {
-        let analytics = AnalyticsAttempt(.workflow, fields: [.feature: .imported])
-        defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+    private func runAudioImport(_ files: [URL], folderID: Int64?) async {
         // Cancellation may clear UI ownership before an in-flight model call
         // returns. Keep its runtime protected until the operation really exits.
         appState.activeAudioImportCount += 1
         defer { appState.activeAudioImportCount -= 1 }
-        let filename = sourceURL.deletingPathExtension().lastPathComponent
-        let title = filename.isEmpty ? "Imported Recording" : filename
+        beginMeetingActivity(reason: "Importing audio files for transcription")
 
-        self.updateImportProgressStatus("Importing audio file...", sessionID: sessionID)
-        self.beginMeetingActivity(reason: "Importing audio file for transcription")
-
-        do {
-            let result = try await AudioFileImportController.importAudioFile(
-                sourceURL: sourceURL,
-                title: title,
-                folderID: folderID,
-                controller: self,
-                progress: { [weak self] status in
-                    Task { @MainActor in
-                        guard let self,
-                              self.importSessionID == sessionID else { return }
-                        self.updateImportProgressStatus(status, sessionID: sessionID)
+        let batch = await AudioFileImportBatch.run(files) { item in
+            // Late progress from a finished file must not overwrite the next one.
+            self.importFileID = item.id
+            self.updateImportProgressStatus("Importing audio file...", item: item)
+            let result = try await AnalyticsAttempt.measure(.workflow, fields: [.feature: .imported]) {
+                try await AudioFileImportController.importAudioFile(
+                    sourceURL: item.url,
+                    title: item.title,
+                    folderID: folderID,
+                    controller: self,
+                    progress: { [weak self] status in
+                        Task { @MainActor in
+                            self?.updateImportProgressStatus(status, item: item)
+                        }
                     }
-                }
-            )
-
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-                analytics.finish(.success)
-                self.historyWindowController?.reload()
-                self.showMeetingDocument(id: result.meetingID)
-            }
-        } catch is CancellationError {
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-            }
-        } catch {
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-                self.presentErrorAlert(
-                    title: "Import Failed",
-                    message: error.localizedDescription
                 )
             }
+            await self.refreshAfterAudioImport(item)
+            return result.meetingID
         }
+
+        // cancelMeetingPreparation already cleared the UI for a cancelled task.
+        guard !Task.isCancelled else { return }
+        importTask = nil
+        importFileID = nil
+        updateMeetingStartStatus(nil)
+        indicator.hideLoading()
+        endMeetingActivity()
+        statusBarController?.setStatus("Idle")
+        statusBarController?.refresh()
+        syncAppState()
+        if files.count == 1, let id = batch.meetingIDs.first {
+            showMeetingDocument(id: id)
+        }
+        if let message = batch.failureMessage {
+            presentErrorAlert(
+                title: batch.meetingIDs.isEmpty ? "Import Failed" : "Some Files Couldn’t Be Imported",
+                message: message
+            )
+        }
+    }
+
+    func refreshAfterAudioImport(_ item: AudioFileImportBatch.Item) async {
+        // The last file normally gets a full refresh at batch completion. A save
+        // can also finish after Cancel has refreshed the list and released the UI.
+        guard item.number < item.total || Task.isCancelled else { return }
+        let fileID = importFileID
+        let revision = meetingListRevision
+        let folderID = appState.selectedFolderID
+        let origin = appState.meetingOriginFilter
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let snapshot = try? await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL, readOnly: true)
+            let rows = try store.recentMeetings(limit: 200, folderID: folderID, origin: origin)
+            return (rows, try store.meetingCounts(origin: origin))
+        }.value
+
+        // Navigation, cancellation or a newer history refresh may have won the race.
+        guard let (rows, counts) = snapshot, !isShuttingDown,
+              importFileID == fileID, meetingListRevision == revision,
+              appState.selectedFolderID == folderID, appState.meetingOriginFilter == origin else { return }
+        publishMeetingList(rows, counts: counts)
     }
 
     func audioFileImportContext() -> AudioFileImportController.ImportContext {
@@ -9062,7 +9043,7 @@ public final class MuesliController: NSObject {
             // Audio import cancellation
             importTask?.cancel()
             importTask = nil
-            importSessionID = nil
+            importFileID = nil
             indicator.hideLoading()
         }
 
@@ -11439,14 +11420,13 @@ public final class MuesliController: NSObject {
         appState.meetingStartStatus = status
     }
 
-    private func updateImportProgressStatus(_ status: String, sessionID: UUID) {
-        guard importTask != nil,
-              importSessionID == sessionID,
-              isStartingMeetingRecording else { return }
+    private func updateImportProgressStatus(_ stage: String, item: AudioFileImportBatch.Item) {
+        guard importFileID == item.id else { return }
+        let status = item.progressLabel(stage)
         updateMeetingStartStatus(status)
         statusBarController?.setStatus(status)
         statusBarController?.refresh()
-        indicator.showLoading(AudioFileImportController.floatingProgressLabel(status))
+        indicator.showLoading(item.progressLabel(AudioFileImportController.floatingProgressLabel(stage)))
     }
 
     private func blockDictationForMeetingActivityIfNeeded() -> Bool {
