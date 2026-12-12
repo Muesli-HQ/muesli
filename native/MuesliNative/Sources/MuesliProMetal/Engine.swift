@@ -117,9 +117,15 @@ private final class MetalGPU {
         if let err = firstError { throw err }
         if archiveDirty, let archive, let archiveURL {
             let tmp = archiveURL.appendingPathExtension("tmp-\(UUID().uuidString)")
-            if (try? archive.serialize(to: tmp)) != nil {
-                _ = try? FileManager.default.replaceItemAt(archiveURL, withItemAt: tmp)
-            } else {
+            do {
+                try archive.serialize(to: tmp)
+                let fm = FileManager.default
+                if fm.fileExists(atPath: archiveURL.path) {
+                    _ = try fm.replaceItemAt(archiveURL, withItemAt: tmp)
+                } else {
+                    try fm.moveItem(at: tmp, to: archiveURL)
+                }
+            } catch {
                 try? FileManager.default.removeItem(at: tmp)
             }
             archiveDirty = false
@@ -220,8 +226,12 @@ private final class MetalLFM3Model {
               index.config.head_dim == 128,
               index.config.num_attention_heads == 16,
               index.config.num_key_value_heads == 4,
+              index.config.intermediate_size == 7680,
               index.config.conv_L_cache == 7,
-              index.config.layer_types.count == index.config.num_hidden_layers
+              index.config.vocab_size >= 125_015,
+              index.config.num_hidden_layers > 0,
+              index.config.layer_types.count == index.config.num_hidden_layers,
+              index.config.layer_types.allSatisfy({ $0 == "conv" || $0 == "sliding_attention" || $0 == "full_attention" })
         else {
             throw MuesliProMetalError.invalidBundle("Unsupported LFM3 geometry in index.json.")
         }
@@ -252,9 +262,38 @@ private final class MetalLFM3Model {
         self.buffer = buf
     }
 
+    private static func bytesPerElement(for dtype: String) -> Int? {
+        switch dtype {
+        case "f32": return 4
+        case "f16": return 2
+        case "i8", "q4", "q4_g64": return 1
+        default: return nil
+        }
+    }
+
     func offset(_ name: String) throws -> Int {
-        guard let e = entries[name], e.offset >= 0, e.offset < buffer.length else {
-            throw MuesliProMetalError.invalidBundle("Missing or out-of-bounds tensor '\(name)'.")
+        guard let e = entries[name],
+              e.offset >= 0,
+              !e.shape.isEmpty,
+              let bpe = Self.bytesPerElement(for: e.dtype)
+        else {
+            throw MuesliProMetalError.invalidBundle("Missing or invalid tensor metadata '\(name)'.")
+        }
+        var elementCount = 1
+        for dim in e.shape {
+            guard dim > 0 else {
+                throw MuesliProMetalError.invalidBundle("Non-positive dimension in tensor '\(name)'.")
+            }
+            let (prod, overflow) = elementCount.multipliedReportingOverflow(by: dim)
+            guard !overflow else {
+                throw MuesliProMetalError.invalidBundle("Overflow in tensor '\(name)' shape.")
+            }
+            elementCount = prod
+        }
+        let (byteLen, mulOverflow) = elementCount.multipliedReportingOverflow(by: bpe)
+        let (endOff, addOverflow) = e.offset.addingReportingOverflow(byteLen)
+        guard !mulOverflow, !addOverflow, endOff <= buffer.length else {
+            throw MuesliProMetalError.invalidBundle("Tensor '\(name)' exceeds weights.bin size (\(buffer.length) bytes).")
         }
         return e.offset
     }
@@ -321,16 +360,19 @@ public final class MuesliProMetalEngine {
     private let opQuant: MetalLFM3Model.QuantKind
     private let ffnQuant: MetalLFM3Model.QuantKind
 
-    private let maxSeqLen = 2048
-    private let maxPrefillLen = 1024
+    public static let maxSupportedSequenceLength = 8192
+
+    private static let initialMaxSeqLen = 2048
+    private var maxSeqLen = MuesliProMetalEngine.initialMaxSeqLen
+    private let maxPrefillChunk = 512
     private let lmHeadVocabN = 125_015 // includes <|im_end|> (124900) and <|text_end|> (125014), excludes >=125015 audio tokens
     private let stepsPerBatch = 8
 
-    // Precomputed RoPE tables: [maxSeqLen, 64] float2
-    private let cosSinFull: MTLBuffer
-    private let cosSinSliding: MTLBuffer
+    // Precomputed RoPE tables: [maxSeqLen, 64] float2 (grown on demand up to maxSupportedSequenceLength)
+    private var cosSinFull: MTLBuffer
+    private var cosSinSliding: MTLBuffer
 
-    // Persistent scratch + state buffers
+    // Persistent scratch + state buffers (sized for maxPrefillChunk)
     private let xBuf: MTLBuffer
     private let xNormBuf: MTLBuffer
     private let qkvgBuf: MTLBuffer
@@ -340,13 +382,14 @@ public final class MuesliProMetalEngine {
     private let residTmpBuf: MTLBuffer
     private let dequantBuf: MTLBuffer?
 
-    // Staging buffers
-    private let tokenBuf: MTLBuffer
-    private let audioStageBuf: MTLBuffer
+    // Staging buffers (grown on demand)
+    private var tokenBuf: MTLBuffer
+    private var audioStageBuf: MTLBuffer
+    private var audioStageCapacity: Int
 
-    // Layer caches
-    private let cacheK: [MTLBuffer]
-    private let cacheV: [MTLBuffer]
+    // Layer caches (KV caches grown on demand with maxSeqLen)
+    private var cacheK: [MTLBuffer]
+    private var cacheV: [MTLBuffer]
     private let convState: [MTLBuffer]
 
     // System-prompt KV + ShortConv prefix snapshot cache (capped at 4 entries)
@@ -456,17 +499,18 @@ public final class MuesliProMetalEngine {
         )
 
         let D = cfg.hidden_size
-        self.xBuf = try gpu.buffer(bytes: maxPrefillLen * D * 4)
-        self.xNormBuf = try gpu.buffer(bytes: maxPrefillLen * D * 2, privateOnly: true)
-        self.qkvgBuf = try gpu.buffer(bytes: maxPrefillLen * 3088 * 2, privateOnly: true)
-        self.bcxBuf = try gpu.buffer(bytes: maxPrefillLen * 6144 * 2, privateOnly: true)
-        self.opOutBuf = try gpu.buffer(bytes: maxPrefillLen * D * 2, privateOnly: true)
-        self.ffnMidBuf = try gpu.buffer(bytes: maxPrefillLen * cfg.intermediate_size * 2, privateOnly: true)
-        self.residTmpBuf = try gpu.buffer(bytes: maxPrefillLen * D * 4, privateOnly: true)
+        self.xBuf = try gpu.buffer(bytes: maxPrefillChunk * D * 4)
+        self.xNormBuf = try gpu.buffer(bytes: maxPrefillChunk * D * 2, privateOnly: true)
+        self.qkvgBuf = try gpu.buffer(bytes: maxPrefillChunk * 3088 * 2, privateOnly: true)
+        self.bcxBuf = try gpu.buffer(bytes: maxPrefillChunk * 6144 * 2, privateOnly: true)
+        self.opOutBuf = try gpu.buffer(bytes: maxPrefillChunk * D * 2, privateOnly: true)
+        self.ffnMidBuf = try gpu.buffer(bytes: maxPrefillChunk * cfg.intermediate_size * 2, privateOnly: true)
+        self.residTmpBuf = try gpu.buffer(bytes: maxPrefillChunk * D * 4, privateOnly: true)
         self.dequantBuf = anyQ4 ? try gpu.buffer(bytes: 15360 * D * 2, privateOnly: true) : nil
 
         self.tokenBuf = try gpu.buffer(bytes: maxSeqLen * 4)
-        self.audioStageBuf = try gpu.buffer(bytes: maxPrefillLen * D * 2)
+        self.audioStageCapacity = maxPrefillChunk
+        self.audioStageBuf = try gpu.buffer(bytes: audioStageCapacity * D * 2)
 
         var kBufs: [MTLBuffer] = []
         var vBufs: [MTLBuffer] = []
@@ -1051,14 +1095,61 @@ public final class MuesliProMetalEngine {
         }
     }
 
+    // MARK: - Dynamic Capacity Management
+
+    private func ensureSequenceCapacity(required: Int) throws {
+        guard required <= Self.maxSupportedSequenceLength else {
+            throw MuesliProMetalError.sequenceTooLong(required: required, limit: Self.maxSupportedSequenceLength)
+        }
+        guard required > maxSeqLen else { return }
+
+        var nextCap = maxSeqLen
+        while nextCap < required {
+            nextCap = min(nextCap * 2, Self.maxSupportedSequenceLength)
+        }
+        let cfg = model.config
+        let newCosFull = try Self.makeCosSin(
+            device: gpu.device, maxLen: nextCap, headDim: cfg.head_dim,
+            theta: cfg.full_rope_theta, partialFactor: cfg.full_partial_rotary_factor
+        )
+        let newCosSliding = try Self.makeCosSin(
+            device: gpu.device, maxLen: nextCap, headDim: cfg.head_dim,
+            theta: cfg.sliding_rope_theta, partialFactor: 1.0
+        )
+        let newTokenBuf = try gpu.buffer(bytes: nextCap * 4)
+        var newCacheK: [MTLBuffer] = []
+        var newCacheV: [MTLBuffer] = []
+        newCacheK.reserveCapacity(cacheK.count)
+        newCacheV.reserveCapacity(cacheV.count)
+        let kvBytes = cfg.num_key_value_heads * nextCap * cfg.head_dim * 2
+        for _ in 0..<cacheK.count {
+            newCacheK.append(try gpu.buffer(bytes: kvBytes, privateOnly: true))
+            newCacheV.append(try gpu.buffer(bytes: kvBytes, privateOnly: true))
+        }
+        self.cosSinFull = newCosFull
+        self.cosSinSliding = newCosSliding
+        self.tokenBuf = newTokenBuf
+        self.cacheK = newCacheK
+        self.cacheV = newCacheV
+        self.maxSeqLen = nextCap
+    }
+
+    private func ensureAudioStageCapacity(tokens: Int) throws {
+        guard tokens > audioStageCapacity else { return }
+        let newBuf = try gpu.buffer(bytes: tokens * model.config.hidden_size * 2)
+        self.audioStageBuf = newBuf
+        self.audioStageCapacity = tokens
+    }
+
     // MARK: - System-Prompt Prefix Snapshot
 
     private func ensurePrefixSnapshot(for prefixIds: [Int32]) throws -> PrefixSnapshot {
         if let existing = prefixSnapshots[prefixIds] { return existing }
         let n = prefixIds.count
-        guard n > 0, n <= maxPrefillLen else {
-            throw MuesliProMetalError.sequenceTooLong(required: n, limit: maxPrefillLen)
+        guard n > 0 else {
+            throw MuesliProMetalError.invalidBundle("System prompt prefix cannot be empty.")
         }
+        try ensureSequenceCapacity(required: n + 1)
         let D = model.config.hidden_size
 
         let cb = gpu.queue.makeCommandBuffer()!
@@ -1072,8 +1163,13 @@ public final class MuesliProMetalEngine {
         for (i, id) in prefixIds.enumerated() { tPtr[i] = id }
 
         let enc = cb.makeComputeCommandEncoder()!
-        encodeEmbedTokens(enc, count: n, tokenByteOffset: 0, xFloatOffset: 0)
-        encodePrefillLayers(enc, M: n, startPos: 0)
+        var chunkStart = 0
+        while chunkStart < n {
+            let chunkLen = min(maxPrefillChunk, n - chunkStart)
+            encodeEmbedTokens(enc, count: chunkLen, tokenByteOffset: chunkStart * 4, xFloatOffset: 0)
+            encodePrefillLayers(enc, M: chunkLen, startPos: chunkStart)
+            chunkStart += chunkLen
+        }
         enc.endEncoding()
 
         let snapBlit = cb.makeBlitCommandEncoder()!
@@ -1151,24 +1247,19 @@ public final class MuesliProMetalEngine {
         let audioTokens = audioRows.count / D
         guard audioTokens > 0, maxOutputTokens > 0 else { return [] }
 
-        let snap = try ensurePrefixSnapshot(for: systemPrefixIds)
+        let startPos = systemPrefixIds.count
         let prefillLen = contextIds.count + audioTokens + suffixPrefixIds.count
-        guard prefillLen <= maxPrefillLen else {
-            throw MuesliProMetalError.sequenceTooLong(required: prefillLen, limit: maxPrefillLen)
-        }
-        let startPos = snap.len
         let firstDecodePos = startPos + prefillLen
-        guard firstDecodePos + 2 < maxSeqLen else {
-            throw MuesliProMetalError.sequenceTooLong(required: firstDecodePos + 2, limit: maxSeqLen)
-        }
-        let maxLen = min(maxSeqLen, firstDecodePos + maxOutputTokens + 1)
+        let maxLen = firstDecodePos + maxOutputTokens + 1
+        try ensureSequenceCapacity(required: maxLen)
+        try ensureAudioStageCapacity(tokens: audioTokens)
+
+        let snap = try ensurePrefixSnapshot(for: systemPrefixIds)
 
         // Stage tokens [contextIds..., suffixPrefixIds..., lastSuffixToken]
         let tPtr = tokenBuf.contents().assumingMemoryBound(to: Int32.self)
         var tCursor = 0
-        let ctxTokOff = 0
         for id in contextIds { tPtr[tCursor] = id; tCursor += 1 }
-        let suffixTokOff = tCursor * 4
         for id in suffixPrefixIds { tPtr[tCursor] = id; tCursor += 1 }
         let lastTokOff = tCursor * 4
         tPtr[tCursor] = lastSuffixToken
@@ -1189,7 +1280,7 @@ public final class MuesliProMetalEngine {
         let indPtr = indirectBuf.contents().assumingMemoryBound(to: DispatchIndirectArgs.self)
         for (i, arg) in indirectBaseArgs.enumerated() { indPtr[i] = arg }
 
-        // 1. Restore prefix snapshot + prefill [context, audio, suffixPrefix] + load lastSuffixToken
+        // 1. Restore prefix snapshot + chunked prefill [context, audio, suffixPrefix] + load lastSuffixToken
         let cbPrefill = gpu.queue.makeCommandBuffer()!
         let blit = cbPrefill.makeBlitCommandEncoder()!
         let kvh = model.config.num_key_value_heads
@@ -1208,26 +1299,56 @@ public final class MuesliProMetalEngine {
         }
         blit.endEncoding()
 
+        let ctxEnd = contextIds.count
+        let audioEnd = ctxEnd + audioTokens
         let encPrefill = cbPrefill.makeComputeCommandEncoder()!
-        if !contextIds.isEmpty {
-            encodeEmbedTokens(encPrefill, count: contextIds.count, tokenByteOffset: ctxTokOff, xFloatOffset: 0)
+        var chunkStart = 0
+        while chunkStart < prefillLen {
+            let chunkLen = min(maxPrefillChunk, prefillLen - chunkStart)
+            let chunkEnd = chunkStart + chunkLen
+
+            let c0 = max(chunkStart, 0)
+            let c1 = min(chunkEnd, ctxEnd)
+            if c1 > c0 {
+                encodeEmbedTokens(
+                    encPrefill,
+                    count: c1 - c0,
+                    tokenByteOffset: c0 * 4,
+                    xFloatOffset: (c0 - chunkStart) * D
+                )
+            }
+
+            let a0 = max(chunkStart, ctxEnd)
+            let a1 = min(chunkEnd, audioEnd)
+            if a1 > a0 {
+                let audioRowStart = a0 - ctxEnd
+                let audioElemCount = (a1 - a0) * D
+                encPrefill.setComputePipelineState(pCopyHalfToFloat)
+                encPrefill.setBuffer(audioStageBuf, offset: audioRowStart * D * 2, index: 0)
+                encPrefill.setBuffer(xBuf, offset: (a0 - chunkStart) * D * 4, index: 1)
+                var audioCount32 = Int32(audioElemCount)
+                encPrefill.setBytes(&audioCount32, length: 4, index: 2)
+                encPrefill.dispatchThreads(
+                    MTLSize(width: audioElemCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+            }
+
+            let s0 = max(chunkStart, audioEnd)
+            let s1 = min(chunkEnd, prefillLen)
+            if s1 > s0 {
+                let suffixTokIndex = contextIds.count + (s0 - audioEnd)
+                encodeEmbedTokens(
+                    encPrefill,
+                    count: s1 - s0,
+                    tokenByteOffset: suffixTokIndex * 4,
+                    xFloatOffset: (s0 - chunkStart) * D
+                )
+            }
+
+            encodePrefillLayers(encPrefill, M: chunkLen, startPos: startPos + chunkStart)
+            chunkStart = chunkEnd
         }
-        encPrefill.setComputePipelineState(pCopyHalfToFloat)
-        encPrefill.setBuffer(audioStageBuf, offset: 0, index: 0)
-        encPrefill.setBuffer(xBuf, offset: contextIds.count * D * 4, index: 1)
-        var audioCount32 = Int32(audioRows.count)
-        encPrefill.setBytes(&audioCount32, length: 4, index: 2)
-        encPrefill.dispatchThreads(
-            MTLSize(width: audioRows.count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-        )
-        if !suffixPrefixIds.isEmpty {
-            encodeEmbedTokens(
-                encPrefill, count: suffixPrefixIds.count, tokenByteOffset: suffixTokOff,
-                xFloatOffset: (contextIds.count + audioTokens) * D
-            )
-        }
-        encodePrefillLayers(encPrefill, M: prefillLen, startPos: startPos)
         encodeEmbedTokens(encPrefill, count: 1, tokenByteOffset: lastTokOff, xFloatOffset: 0)
         encPrefill.endEncoding()
         cbPrefill.commit()
@@ -1235,7 +1356,7 @@ public final class MuesliProMetalEngine {
         // 2. Pipelined 8-step GPU decode batches
         var encodedSteps = 0
         var inFlight: [MTLCommandBuffer] = []
-        let maxSteps = maxLen - firstDecodePos
+        let maxSteps = maxOutputTokens
 
         func enqueueBatch() {
             guard encodedSteps < maxSteps else { return }
@@ -1292,7 +1413,7 @@ public final class MuesliProMetalEngine {
                 generated.append(id)
             }
         }
-        if throwOnOutputLimit && !hitEOS && generated.count >= maxOutputTokens {
+        if throwOnOutputLimit && !hitEOS {
             throw MuesliProMetalError.outputLimitExceeded
         }
         return generated

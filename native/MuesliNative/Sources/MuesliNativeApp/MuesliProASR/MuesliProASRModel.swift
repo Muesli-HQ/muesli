@@ -222,10 +222,20 @@ enum MuesliProASRModel: String, CaseIterable {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) -> [ManagedASRModelPlan] {
-        if Self.materializeOwnedEncoderIfPossible(modelsRoot: modelsRoot, fileManager: fileManager) {
-            return [decoderPlan(modelsRoot: modelsRoot)]
+        // Keep an already-installed MLX decoder working offline / without forcing a surprise
+        // 1-2 GB Metal download during startup or dictation; fresh downloads on macOS 26+ get Metal 4.
+        let activeDecoderPlan: ManagedASRModelPlan
+        if Self.prefersMetal4Runtime,
+           !metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager),
+           mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            activeDecoderPlan = mlxDecoderPlan(modelsRoot: modelsRoot)
+        } else {
+            activeDecoderPlan = decoderPlan(modelsRoot: modelsRoot)
         }
-        return [decoderPlan(modelsRoot: modelsRoot), Self.encoderPlan(modelsRoot: modelsRoot)]
+        if Self.materializeOwnedEncoderIfPossible(modelsRoot: modelsRoot, fileManager: fileManager) {
+            return [activeDecoderPlan]
+        }
+        return [activeDecoderPlan, Self.encoderPlan(modelsRoot: modelsRoot)]
     }
 
     func isAvailableLocally(
@@ -242,9 +252,13 @@ enum MuesliProASRModel: String, CaseIterable {
     ) throws {
         try metalDecoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
         try mlxDecoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
-        // Remove the shared encoder only if no sibling Muesli Pro ASR variant remains installed.
+        // Remove the shared encoder only if no sibling Muesli Pro ASR variant remains installed
+        // under either runtime format (Metal or MLX), regardless of runtime override env vars.
         let anySiblingInstalled = Self.allCases.contains { sibling in
-            sibling != self && sibling.resolvedDecoderDirectory(modelsRoot: modelsRoot, fileManager: fileManager) != nil
+            sibling != self && (
+                sibling.metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+                    || sibling.mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+            )
         }
         if !anySiblingInstalled {
             try? Self.encoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)

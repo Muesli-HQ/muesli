@@ -27,12 +27,22 @@ final class MuesliProASRTokenizer {
 
     private static let binaryCacheMagic: UInt32 = 0x4D544F4B // "MTOK"
     private static let binaryCacheVersion: UInt32 = 1
+    private static let maxCachedBinaryFiles = 8
 
-    private static func cacheURL(for url: URL, fileSize: UInt64, mtimeMs: Int64) -> URL? {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+    static func cacheURL(
+        for url: URL,
+        fileSize: UInt64,
+        mtimeMs: Int64,
+        cacheDirectory: URL? = nil
+    ) -> URL? {
+        let dir: URL
+        if let cacheDirectory {
+            dir = cacheDirectory
+        } else if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            dir = caches.appendingPathComponent("Muesli/TokenizerCache", isDirectory: true)
+        } else {
             return nil
         }
-        let dir = caches.appendingPathComponent("Muesli/TokenizerCache", isDirectory: true)
         var hasher = SHA256()
         hasher.update(data: Data(url.standardizedFileURL.path.utf8))
         var sz = fileSize.littleEndian
@@ -178,15 +188,46 @@ final class MuesliProASRTokenizer {
             appendU64(v)
         }
         let tmp = cacheURL.appendingPathExtension("tmp-\(UUID().uuidString)")
+        let fm = FileManager.default
         do {
             try out.write(to: tmp)
-            _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: tmp)
+            if fm.fileExists(atPath: cacheURL.path) {
+                _ = try fm.replaceItemAt(cacheURL, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: cacheURL)
+            }
+            pruneCacheDirectory(dir, keeping: cacheURL)
         } catch {
-            try? FileManager.default.removeItem(at: tmp)
+            try? fm.removeItem(at: tmp)
         }
     }
 
-    init(url: URL) throws {
+    private static func pruneCacheDirectory(_ dir: URL, keeping current: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let binFiles = items.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix("lfm3-tok-") && name.hasSuffix(".bin")
+        }
+        guard binFiles.count > maxCachedBinaryFiles else { return }
+        let sorted = binFiles.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        let currentPath = current.standardizedFileURL.path
+        for stale in sorted.dropFirst(maxCachedBinaryFiles) {
+            if stale.standardizedFileURL.path != currentPath {
+                try? fm.removeItem(at: stale)
+            }
+        }
+    }
+
+    init(url: URL, cacheDirectory: URL? = nil) throws {
         var vocab: [String: Int32] = [:]
         var idToToken: [String] = []
         var mergeTable: [UInt64: UInt64] = [:]
@@ -200,9 +241,14 @@ final class MuesliProASRTokenizer {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let sourceSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
         let sourceMtimeMs = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0)
-        let binURL = sourceSize > 0 ? Self.cacheURL(for: url, fileSize: sourceSize, mtimeMs: sourceMtimeMs) : nil
+        let binURL = sourceSize > 0
+            ? Self.cacheURL(for: url, fileSize: sourceSize, mtimeMs: sourceMtimeMs, cacheDirectory: cacheDirectory)
+            : nil
 
-        if let binURL, let cached = Self.loadBinaryCache(at: binURL, expectedSize: sourceSize, expectedMtimeMs: sourceMtimeMs) {
+        let compiledRegex: NSRegularExpression
+        if let binURL,
+           let cached = Self.loadBinaryCache(at: binURL, expectedSize: sourceSize, expectedMtimeMs: sourceMtimeMs),
+           let cachedRegex = try? NSRegularExpression(pattern: cached.pattern) {
             vocab = cached.vocab
             idToToken = cached.idToToken
             mergeTable = cached.mergeTable
@@ -210,6 +256,7 @@ final class MuesliProASRTokenizer {
             special = cached.special
             pattern = cached.pattern
             ignoreMerges = cached.ignoreMerges
+            compiledRegex = cachedRegex
         } else {
             try autoreleasepool {
                 guard let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
@@ -264,6 +311,7 @@ final class MuesliProASRTokenizer {
                 }
                 ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
             }
+            compiledRegex = try NSRegularExpression(pattern: pattern)
             if let binURL {
                 Self.saveBinaryCache(
                     LoadedTables(
@@ -307,7 +355,7 @@ final class MuesliProASRTokenizer {
         self.added = added.sorted { $0.0.count > $1.0.count }
         self.addedIds = Set(added.map { $0.1 })
         self.specialIds = special
-        self.regex = try NSRegularExpression(pattern: pattern)
+        self.regex = compiledRegex
         self.byteToChar = byteToChar
         self.byteToSingleId = byteToSingleId
         self.charToByte = charToByte

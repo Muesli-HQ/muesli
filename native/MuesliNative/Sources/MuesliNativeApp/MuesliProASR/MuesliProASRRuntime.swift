@@ -310,9 +310,29 @@ private final class MuesliProMetalDecoder {
         let outputLimit = min(MuesliProASRConfig.maxTranscriptTokens, audioTokens * 2 + 32)
         guard outputLimit > 0 else { return "" }
 
+        let prefixIds = systemPrefixIds(for: instructions)
+        let maxContextTokens = max(
+            0,
+            MuesliProMetalEngine.maxSupportedSequenceLength
+                - prefixIds.count
+                - audioTokens
+                - suffixPrefixIds.count
+                - outputLimit
+                - 1
+        )
         let contextIds: [Int32]
-        if let ctx = contextBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
-            contextIds = tokenizer.encode(ctx + "\n\n")
+        if let ctx = contextBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty, maxContextTokens > 0 {
+            let encoded = tokenizer.encode(ctx + "\n\n")
+            if encoded.count <= maxContextTokens {
+                contextIds = encoded
+            } else {
+                let closingTag = tokenizer.encode("\n</APP-CONTEXT>\n\n")
+                if maxContextTokens > closingTag.count {
+                    contextIds = Array(encoded.prefix(maxContextTokens - closingTag.count)) + closingTag
+                } else {
+                    contextIds = Array(encoded.prefix(maxContextTokens))
+                }
+            }
         } else {
             contextIds = []
         }
@@ -320,7 +340,7 @@ private final class MuesliProMetalDecoder {
         do {
             let output = try engine.decode(
                 audioRows: rows,
-                systemPrefixIds: systemPrefixIds(for: instructions),
+                systemPrefixIds: prefixIds,
                 contextIds: contextIds,
                 suffixPrefixIds: suffixPrefixIds,
                 lastSuffixToken: lastSuffixToken,
