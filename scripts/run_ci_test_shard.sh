@@ -360,6 +360,7 @@ case "${shard}" in
       CalendarPermissionStateTests
       DisabledCalendarFilterTests
       GoogleCalendarTests
+      PlannedCalendarFolderTests
       CalendarMenuPresentationTests
       CalendarMenuActionTests
       CalendarInviteDocumentTests
