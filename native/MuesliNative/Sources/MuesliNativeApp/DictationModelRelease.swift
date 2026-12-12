@@ -13,11 +13,23 @@ struct DictationModelRelease: Codable, Equatable, Sendable {
     /// slot does not use is ignored so weights can never be pointed at the wrong engine.
     enum Runtime: String, Codable, Sendable {
         case cohereMetal4 = "cohere-metal4"
+        case muesliProMetal4 = "muesli-pro-metal4"
 
         var requiredFilenames: Set<String> {
             switch self {
             case .cohereMetal4:
                 return ["weights.bin", "index.json", "vocab.json", "alignment.json"]
+            case .muesliProMetal4:
+                return ["weights.bin", "index.json", "tokenizer.json", "LICENSE"]
+            }
+        }
+
+        var backendReservationKey: String {
+            switch self {
+            case .cohereMetal4:
+                return CohereTranscribeModel.backendID
+            case .muesliProMetal4:
+                return MuesliProASRModel.backendID
             }
         }
     }
@@ -172,6 +184,8 @@ struct DictationModelSlot: Sendable {
 
     static let cohereStandardID = CohereTranscribeModel.standard.rawValue
     static let cohereNanoID = CohereTranscribeModel.nano.rawValue
+    static let muesliProID = MuesliProASRModel.pro.rawValue
+    static let muesliLiteID = MuesliProASRModel.lite.rawValue
 
     static let all: [DictationModelSlot] = [
         DictationModelSlot(
@@ -186,6 +200,18 @@ struct DictationModelSlot: Sendable {
             bundled: .cohereNanoMetalV1,
             cacheFolderName: CohereTranscribeModel.nano.metalCacheFolderName
         ),
+        DictationModelSlot(
+            id: muesliProID,
+            runtime: .muesliProMetal4,
+            bundled: .muesliProMetalV1,
+            cacheFolderName: MuesliProASRModel.pro.metalCacheFolderName
+        ),
+        DictationModelSlot(
+            id: muesliLiteID,
+            runtime: .muesliProMetal4,
+            bundled: .muesliLiteMetalV1,
+            cacheFolderName: MuesliProASRModel.lite.metalCacheFolderName
+        ),
     ]
 
     /// Whether this slot's catalog runtime is runnable on the current hardware/OS.
@@ -193,6 +219,8 @@ struct DictationModelSlot: Sendable {
         switch runtime {
         case .cohereMetal4:
             return CohereTranscribeModel.prefersMetal4Runtime
+        case .muesliProMetal4:
+            return MuesliProASRModel.prefersMetal4Runtime
         }
     }
 
@@ -202,6 +230,23 @@ struct DictationModelSlot: Sendable {
 
     func liveDirectory(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> URL {
         modelsRoot.appendingPathComponent(cacheFolderName, isDirectory: true)
+    }
+
+    /// True when the user has a complete legacy MLX install for this slot on disk
+    /// (and no Metal 4 bundle yet), so the Models UI can offer an opt-in upgrade.
+    func hasLegacyMLXInstall(
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        fileManager: FileManager = .default
+    ) -> Bool {
+        switch runtime {
+        case .cohereMetal4:
+            guard let model = CohereTranscribeModel(rawValue: id) else { return false }
+            return model.mlxPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+        case .muesliProMetal4:
+            guard let model = MuesliProASRModel(rawValue: id) else { return false }
+            return model.mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+                && MuesliProASRModel.resolvedEncoderDirectory(modelsRoot: modelsRoot, fileManager: fileManager) != nil
+        }
     }
 
     static func slot(id: String) -> DictationModelSlot? {
@@ -222,6 +267,7 @@ enum DictationModelInstallation {
     static func installedRelease(
         for slot: DictationModelSlot,
         in directory: URL,
+        includeLegacyMLX: Bool = false,
         fileManager: FileManager = .default
     ) -> DictationModelRelease? {
         if let data = try? Data(contentsOf: directory.appendingPathComponent(markerFilename)),
@@ -234,6 +280,14 @@ enum DictationModelInstallation {
         // before marker stamping existed so we don't offer a redundant same-sequence update.
         if slot.bundled.isPresent(at: directory, fileManager: fileManager) {
             return slot.bundled
+        }
+        // Recognize a legacy MLX install on macOS 26+ as sequence 0 so the Models UI
+        // offers an explicit opt-in upgrade to Metal 4 without auto-downloading at launch.
+        if includeLegacyMLX {
+            let modelsRoot = directory.deletingLastPathComponent()
+            if slot.hasLegacyMLXInstall(modelsRoot: modelsRoot, fileManager: fileManager) {
+                return DictationModelRelease.legacyMLXPlaceholder(for: slot)
+            }
         }
         return nil
     }
@@ -323,7 +377,9 @@ enum DictationModelInstallation {
         guard !retired.isEmpty else { return false }
         var restored = false
         if !fileManager.fileExists(atPath: liveDirectory.path),
-           let complete = retired.first(where: { installedRelease(for: slot, in: $0, fileManager: fileManager) != nil }) {
+           let complete = retired.first(where: {
+               installedRelease(for: slot, in: $0, includeLegacyMLX: false, fileManager: fileManager) != nil
+           }) {
             restored = (try? fileManager.moveItem(at: complete, to: liveDirectory)) != nil
         }
         if fileManager.fileExists(atPath: liveDirectory.path) {
@@ -350,12 +406,27 @@ enum DictationModelInstallation {
 // MARK: - Releases known to this build
 
 extension DictationModelRelease {
+    /// Synthetic sequence-0 release representing a cached legacy MLX install on macOS 26+.
+    /// Its empty file list ensures `downloadByteCount` reports the full Metal 4 bundle size
+    /// and `prepareStaging` downloads every Metal file fresh without disturbing MLX until swap.
+    static func legacyMLXPlaceholder(for slot: DictationModelSlot) -> Self {
+        Self(
+            slot: slot.id,
+            version: "Legacy (MLX)",
+            sequence: 0,
+            runtime: slot.runtime,
+            slot.bundled.repo,
+            String(repeating: "0", count: 40),
+            []
+        )
+    }
+
     static let cohereStandardMetalV1 = Self(
         slot: DictationModelSlot.cohereStandardID,
         version: "Cohere Transcribe 2",
         sequence: 1,
         runtime: .cohereMetal4,
-        notes: "Native Metal 4 q8/q4 engine with 10 ms word timestamps (2× faster on Apple Silicon, macOS 26+).",
+        notes: "Native Metal 4 engine with 10 ms word timestamps — 2× faster on Apple Silicon (macOS 26+).",
         minimumAppVersion: "0.8.7",
         minimumMacOSVersion: 26,
         "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4",
@@ -373,7 +444,7 @@ extension DictationModelRelease {
         version: "Cohere Transcribe 2 Nano",
         sequence: 1,
         runtime: .cohereMetal4,
-        notes: "Native Metal 4 q8/q4 engine with 10 ms word timestamps (2.3× faster on Apple Silicon, macOS 26+).",
+        notes: "Native Metal 4 engine with 10 ms word timestamps — 2.3× faster on Apple Silicon (macOS 26+).",
         minimumAppVersion: "0.8.7",
         minimumMacOSVersion: 26,
         "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
@@ -383,6 +454,42 @@ extension DictationModelRelease {
             ("index.json", 93_690, "de8e0889760a76b8f28f29ce78341ef1bde7f123b2ca338f1ef4935d7de87bb3"),
             ("vocab.json", 170_589, "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"),
             ("alignment.json", 599_106, "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"),
+        ]
+    )
+
+    static let muesliProMetalV1 = Self(
+        slot: DictationModelSlot.muesliProID,
+        version: "Muesli Pro ASR",
+        sequence: 1,
+        runtime: .muesliProMetal4,
+        notes: "Native Metal 4 engine — faster dictation and 5× lower RAM (~500 MB vs ~2.5 GB) with identical accuracy (macOS 26+).",
+        minimumAppVersion: "0.8.7",
+        minimumMacOSVersion: 26,
+        "Muesli-HQ/muesli-pro-asr-v1-metal-q8",
+        "238d5fe9677c49c6a971d067ae0cc3e7171cf356",
+        [
+            ("weights.bin", 1_732_804_608, "82148c31ce556b87706702135554308d7464ab6085c1df88dd97923517dfa48a"),
+            ("index.json", 41_341, "6f6fb230641f572f6ee910e6110e43246d053b9076af9b597e008fcd33f34c4f"),
+            ("tokenizer.json", 17_908_634, "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"),
+            ("LICENSE", 10_574, "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"),
+        ]
+    )
+
+    static let muesliLiteMetalV1 = Self(
+        slot: DictationModelSlot.muesliLiteID,
+        version: "Muesli Lite",
+        sequence: 1,
+        runtime: .muesliProMetal4,
+        notes: "Native Metal 4 engine — ~1.7× faster dictation and ~3× lower RAM (~580 MB) with identical accuracy (macOS 26+).",
+        minimumAppVersion: "0.8.7",
+        minimumMacOSVersion: 26,
+        "Muesli-HQ/muesli-lite-asr-v1-metal-q4",
+        "37dc1995272658c42c59e2066adf24b6bdd38a0d",
+        [
+            ("weights.bin", 973_799_424, "da632c9e5ec01946dc98107a927e5479e6768deb2765aa36fcf3ffc09cd7e360"),
+            ("index.json", 44_916, "1e8fcaf6618c409cb669dca2c663af3331e8b6152c092ac1403bfc9be2ccea69"),
+            ("tokenizer.json", 17_908_634, "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"),
+            ("LICENSE", 10_574, "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"),
         ]
     )
 }
