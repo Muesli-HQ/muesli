@@ -1032,6 +1032,7 @@ public final class MuesliController: NSObject {
     private var meetingStartMeetingID: Int64? { meetingStartAttempt?.id }
     private var importTask: Task<Void, Never>?
     private var importFileID: UUID?
+    private var meetingListRevision: UInt = 0
     /// Prior transcript captured when resuming a finished meeting, keyed by meeting id.
     /// Present only while a resume is in flight; consumed at stop to merge old + new
     /// transcript, and cleared on success or restored-on-failure.
@@ -2072,6 +2073,17 @@ public final class MuesliController: NSObject {
         }
     }
 
+    private func publishMeetingList(
+        _ rows: [MeetingRecord],
+        counts: (total: Int, byFolder: [Int64: Int], directByFolder: [Int64: Int])
+    ) {
+        meetingListRevision &+= 1
+        appState.meetingRows = rows
+        appState.totalMeetingCount = counts.total
+        appState.meetingCountsByFolder = counts.byFolder
+        appState.directMeetingCountsByFolder = counts.directByFolder
+    }
+
     func syncAppState() {
         refreshICloudBridgeDeviceState()
         if hasStarted && !hasCheckedMobileHistory { refreshMobileHistoryEvidence() }
@@ -2099,16 +2111,14 @@ public final class MuesliController: NSObject {
         appState.hasMoreDictations = rows.count >= appState.dictationPageSize
         appState.dictationTargetApplications = (try? dictationStore.dictationTargetApplications()) ?? []
         appState.timelineTargetApplications = (try? dictationStore.timelineTargetApplications()) ?? []
-        appState.meetingRows = (try? dictationStore.recentMeetings(
+        let meetings = (try? dictationStore.recentMeetings(
             limit: 200,
             folderID: appState.selectedFolderID,
             origin: appState.meetingOriginFilter
         )) ?? []
         let counts = (try? dictationStore.meetingCounts(origin: appState.meetingOriginFilter))
             ?? (total: 0, byFolder: [:], directByFolder: [:])
-        appState.totalMeetingCount = counts.total
-        appState.meetingCountsByFolder = counts.byFolder
-        appState.directMeetingCountsByFolder = counts.directByFolder
+        publishMeetingList(meetings, counts: counts)
         if let selectedMeetingID = appState.selectedMeetingID {
             appState.selectedMeetingRecord = appState.meetingRows.first(where: { $0.id == selectedMeetingID })
                 ?? meeting(id: selectedMeetingID)
@@ -8882,7 +8892,7 @@ public final class MuesliController: NSObject {
                     }
                 )
             }
-            if !Task.isCancelled, item.number < item.total { self.syncAppState() }
+            await self.refreshAfterAudioImport(item)
             return result.meetingID
         }
 
@@ -8905,6 +8915,28 @@ public final class MuesliController: NSObject {
                 message: message
             )
         }
+    }
+
+    func refreshAfterAudioImport(_ item: AudioFileImportBatch.Item) async {
+        // The last file normally gets a full refresh at batch completion. A save
+        // can also finish after Cancel has refreshed the list and released the UI.
+        guard item.number < item.total || Task.isCancelled else { return }
+        let fileID = importFileID
+        let revision = meetingListRevision
+        let folderID = appState.selectedFolderID
+        let origin = appState.meetingOriginFilter
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let snapshot = try? await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL, readOnly: true)
+            let rows = try store.recentMeetings(limit: 200, folderID: folderID, origin: origin)
+            return (rows, try store.meetingCounts(origin: origin))
+        }.value
+
+        // Navigation, cancellation or a newer history refresh may have won the race.
+        guard let (rows, counts) = snapshot, !isShuttingDown,
+              importFileID == fileID, meetingListRevision == revision,
+              appState.selectedFolderID == folderID, appState.meetingOriginFilter == origin else { return }
+        publishMeetingList(rows, counts: counts)
     }
 
     func audioFileImportContext() -> AudioFileImportController.ImportContext {
