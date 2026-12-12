@@ -75,6 +75,71 @@ struct MuesliProASRPerformanceTests {
         #expect(ids == [Int32(nextId + 1), Int32(nextId + 2), Int32(nextId)])
         #expect(tok.decode(ids, skipSpecial: true) == "abcab")
         #expect(tok.decode(ids, skipSpecial: false) == "abc<|im_end|>ab")
+
+        // Second load hits the OS-invariant binary cache and must produce identical tokens.
+        let tokCached = try MuesliProASRTokenizer(url: url)
+        #expect(tokCached.encode("abc<|im_end|>ab") == ids)
+        #expect(tokCached.decode(ids, skipSpecial: true) == "abcab")
+        #expect(tokCached.decode(ids, skipSpecial: false) == "abc<|im_end|>ab")
+    }
+
+    @Test("MuesliProASRModel bifurcates Metal 4 vs MLX plans and preserves MLX fallback")
+    func metalAndMLXPlanBifurcation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-pro-metal-plan-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // Verify pinned repos & cache folder naming
+        #expect(MuesliProASRModel.pro.metalRepository == "Muesli-HQ/muesli-pro-asr-v1-metal-q8")
+        #expect(MuesliProASRModel.lite.metalRepository == "Muesli-HQ/muesli-lite-asr-v1-metal-q4")
+        #expect(MuesliProASRModel.pro.metalRevision.count == 40)
+        #expect(MuesliProASRModel.lite.metalRevision.count == 40)
+
+        let encPlan = MuesliProASRModel.encoderPlan(modelsRoot: root)
+        for rel in [
+            "coreml/AudioEncoder-fp16.mlmodelc/coremldata.bin",
+            "coreml/AudioEncoder-fp16.mlmodelc/metadata.json",
+            "coreml/AudioEncoder-fp16.mlmodelc/model.mil",
+            "coreml/AudioEncoder-fp16.mlmodelc/weights/weight.bin",
+            "assets/config.json",
+        ] {
+            let fileURL = encPlan.cacheDirectory.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0x01]).write(to: fileURL)
+        }
+
+        // Populate only the legacy MLX Pro bundle: must be detected as locally available on all macOS versions.
+        let mlxPro = MuesliProASRModel.pro.mlxDecoderPlan(modelsRoot: root)
+        try FileManager.default.createDirectory(at: mlxPro.cacheDirectory, withIntermediateDirectories: true)
+        for f in ["config.json", "model.safetensors", "tokenizer.json", "LICENSE"] {
+            try Data([0x01]).write(to: mlxPro.cacheDirectory.appendingPathComponent(f))
+        }
+        #expect(MuesliProASRModel.pro.isAvailableLocally(modelsRoot: root))
+        #expect(MuesliProASRModel.pro.resolvedDecoderDirectory(modelsRoot: root)?.standardizedFileURL.path == mlxPro.cacheDirectory.standardizedFileURL.path)
+        #expect(!MuesliProASRModel.isMetalBundle(at: mlxPro.cacheDirectory))
+
+        // Populate Metal Pro bundle too: on macOS 26+ (when prefersMetal4Runtime is true), Metal takes precedence.
+        let metalPro = MuesliProASRModel.pro.metalDecoderPlan(modelsRoot: root)
+        try FileManager.default.createDirectory(at: metalPro.cacheDirectory, withIntermediateDirectories: true)
+        for f in ["weights.bin", "index.json", "tokenizer.json", "LICENSE"] {
+            try Data([0x01]).write(to: metalPro.cacheDirectory.appendingPathComponent(f))
+        }
+        #expect(MuesliProASRModel.isMetalBundle(at: metalPro.cacheDirectory))
+        if MuesliProASRModel.prefersMetal4Runtime {
+            #expect(MuesliProASRModel.pro.resolvedDecoderDirectory(modelsRoot: root)?.standardizedFileURL.path == metalPro.cacheDirectory.standardizedFileURL.path)
+            #expect(MuesliProASRModel.pro.decoderPlan(modelsRoot: root).modelID == metalPro.modelID)
+        } else {
+            #expect(MuesliProASRModel.pro.resolvedDecoderDirectory(modelsRoot: root)?.standardizedFileURL.path == mlxPro.cacheDirectory.standardizedFileURL.path)
+            #expect(MuesliProASRModel.pro.decoderPlan(modelsRoot: root).modelID == mlxPro.modelID)
+        }
+
+        // Deleting Pro cleans up both Metal and MLX artifacts and removes the encoder since Lite is not installed.
+        try MuesliProASRModel.pro.deleteOwnedArtifacts(modelsRoot: root)
+        #expect(!MuesliProASRModel.pro.isAvailableLocally(modelsRoot: root))
+        #expect(!FileManager.default.fileExists(atPath: metalPro.cacheDirectory.path))
+        #expect(!FileManager.default.fileExists(atPath: mlxPro.cacheDirectory.path))
+        #expect(!FileManager.default.fileExists(atPath: encPlan.cacheDirectory.path))
     }
     #endif
 }

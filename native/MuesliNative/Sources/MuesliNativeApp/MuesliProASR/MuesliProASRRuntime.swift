@@ -4,6 +4,7 @@ import Foundation
 #if arch(arm64)
 import MLX
 import MLXLMCommon
+import MuesliProMetal
 #endif
 
 enum MuesliProASR {
@@ -264,14 +265,116 @@ final class MuesliProASRDecoder {
     }
 }
 
+@available(macOS 26, *)
+private final class MuesliProMetalDecoder {
+    private let engine: MuesliProMetalEngine
+    private let tokenizer: MuesliProASRTokenizer
+    private let suffixPrefixIds: [Int32]
+    private let lastSuffixToken: Int32
+    private var prefixIdsByInstructions: [String: [Int32]] = [:]
+
+    init(directory: URL) throws {
+        self.engine = try MuesliProMetalEngine(folder: directory)
+        self.tokenizer = try MuesliProASRTokenizer(url: directory.appendingPathComponent("tokenizer.json"))
+        let suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n")
+        guard let last = suffix.last else {
+            throw MuesliProASRError.invalidModel("Failed to tokenize assistant prompt suffix.")
+        }
+        self.suffixPrefixIds = Array(suffix.dropLast())
+        self.lastSuffixToken = last
+    }
+
+    private func systemPrefixIds(for instructions: String) -> [Int32] {
+        if let cached = prefixIdsByInstructions[instructions] { return cached }
+        let systemPrefix = "<|startoftext|><|im_start|>system\n" + instructions + "<|im_end|>\n<|im_start|>user\n"
+        let ids = tokenizer.encode(systemPrefix)
+        if prefixIdsByInstructions.count >= 4 {
+            prefixIdsByInstructions.removeAll(keepingCapacity: true)
+        }
+        prefixIdsByInstructions[instructions] = ids
+        return ids
+    }
+
+    func warmup(encoderRows: [Float16], instructions: String) throws {
+        try engine.warmup(
+            audioRows: encoderRows,
+            systemPrefixIds: systemPrefixIds(for: instructions),
+            suffixPrefixIds: suffixPrefixIds,
+            lastSuffixToken: lastSuffixToken,
+            eosTokens: (MuesliProASRConfig.Token.imEnd, MuesliProASRConfig.Token.textEnd)
+        )
+    }
+
+    func decode(_ rows: [Float16], instructions: String, contextBlock: String? = nil) throws -> String {
+        let audioTokens = rows.count / MuesliProASRConfig.hiddenSize
+        let outputLimit = min(MuesliProASRConfig.maxTranscriptTokens, audioTokens * 2 + 32)
+        guard outputLimit > 0 else { return "" }
+
+        let contextIds: [Int32]
+        if let ctx = contextBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+            contextIds = tokenizer.encode(ctx + "\n\n")
+        } else {
+            contextIds = []
+        }
+
+        do {
+            let output = try engine.decode(
+                audioRows: rows,
+                systemPrefixIds: systemPrefixIds(for: instructions),
+                contextIds: contextIds,
+                suffixPrefixIds: suffixPrefixIds,
+                lastSuffixToken: lastSuffixToken,
+                eosTokens: (MuesliProASRConfig.Token.imEnd, MuesliProASRConfig.Token.textEnd),
+                maxOutputTokens: outputLimit
+            )
+            return tokenizer.decode(output, skipSpecial: false).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch MuesliProMetalError.outputLimitExceeded {
+            throw MuesliProASRError.processingFailed("The dictation exceeded the output limit.")
+        }
+    }
+}
+
 @available(macOS 15, *)
 actor MuesliProASRRuntime {
     static let shared = MuesliProASRRuntime()
 
+    private enum LoadedDecoder {
+        case metal(AnyObject) // MuesliProMetalDecoder (macOS 26+)
+        case mlx(MuesliProASRDecoder)
+
+        var isMLX: Bool {
+            if case .mlx = self { return true }
+            return false
+        }
+
+        func warmup(encoderRows: [Float16], instructions: String) throws {
+            switch self {
+            case .metal(let obj):
+                if #available(macOS 26, *), let decoder = obj as? MuesliProMetalDecoder {
+                    try decoder.warmup(encoderRows: encoderRows, instructions: instructions)
+                }
+            case .mlx(let decoder):
+                try decoder.warmup(encoderRows: encoderRows, instructions: instructions)
+            }
+        }
+
+        func decode(_ rows: [Float16], instructions: String, contextBlock: String? = nil) throws -> String {
+            switch self {
+            case .metal(let obj):
+                if #available(macOS 26, *), let decoder = obj as? MuesliProMetalDecoder {
+                    return try decoder.decode(rows, instructions: instructions, contextBlock: contextBlock)
+                }
+                throw MuesliProASRError.processingFailed("Metal 4 decoder unavailable on this macOS version.")
+            case .mlx(let decoder):
+                return try decoder.decode(rows, instructions: instructions, contextBlock: contextBlock)
+            }
+        }
+    }
+
     private struct Loaded {
         let model: MuesliProASRModel
         let encoder: MuesliProASREncoder
-        let decoder: MuesliProASRDecoder
+        let decoder: LoadedDecoder
         var warmedUp = false
     }
 
@@ -296,12 +399,41 @@ actor MuesliProASRRuntime {
         }
     }
 
+    private func loadDecoder(for model: MuesliProASRModel) throws -> LoadedDecoder {
+        guard let decoderDir = model.resolvedDecoderDirectory() else {
+            throw MuesliProASRError.modelNotFound(model.decoderPlan().modelID)
+        }
+        if #available(macOS 26, *),
+           MuesliProASRModel.prefersMetal4Runtime,
+           MuesliProASRModel.isMetalBundle(at: decoderDir) {
+            do {
+                let metalDecoder = try MuesliProMetalDecoder(directory: decoderDir)
+                let supersededMLX = model.mlxDecoderPlan()
+                if supersededMLX.isAvailableLocally() {
+                    try? supersededMLX.delete()
+                }
+                return .metal(metalDecoder)
+            } catch {
+                let fallbackMLX = model.mlxDecoderPlan()
+                if fallbackMLX.isAvailableLocally() {
+                    return .mlx(try MuesliProASRDecoder(directory: fallbackMLX.cacheDirectory))
+                }
+                throw error
+            }
+        }
+        return .mlx(try MuesliProASRDecoder(directory: decoderDir))
+    }
+
     private func ensureLoaded(model: MuesliProASRModel) throws -> Loaded {
         if let loaded, loaded.model == model { return loaded }
         let existingEncoder = loaded?.encoder
+        let previousWasMLX = loaded?.decoder.isMLX ?? false
         loaded = nil
-        let decoderDir = model.decoderPlan().cacheDirectory
-        let decoder = try MuesliProASRDecoder(directory: decoderDir)
+        if previousWasMLX {
+            Stream.gpu.synchronize()
+            Memory.clearCache()
+        }
+        let decoder = try loadDecoder(for: model)
         let encoder = try existingEncoder ?? loadEncoder()
         let fresh = Loaded(model: model, encoder: encoder, decoder: decoder)
         loaded = fresh
@@ -321,9 +453,14 @@ actor MuesliProASRRuntime {
 
     func unload() {
         autoreleasepool {
-            Stream.gpu.synchronize()
+            let wasMLX = loaded?.decoder.isMLX ?? false
+            if wasMLX {
+                Stream.gpu.synchronize()
+            }
             loaded = nil
-            Memory.clearCache()
+            if wasMLX {
+                Memory.clearCache()
+            }
         }
     }
 

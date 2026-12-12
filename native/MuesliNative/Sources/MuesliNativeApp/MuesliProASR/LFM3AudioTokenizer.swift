@@ -1,5 +1,6 @@
 // Adapted from FluidInference/FluidAudio v0.18.4 for the Muesli Dev C offline experiment. Apache-2.0.
 #if arch(arm64)
+import CryptoKit
 import Foundation
 
 /// Byte-level BPE tokenizer for the LFM3 `tokenizer.json` (HF tokenizers: Split(regex, Isolated) + ByteLevel
@@ -24,6 +25,167 @@ final class MuesliProASRTokenizer {
         (UInt64(UInt32(bitPattern: a)) << 32) | UInt64(UInt32(bitPattern: b))
     }
 
+    private static let binaryCacheMagic: UInt32 = 0x4D544F4B // "MTOK"
+    private static let binaryCacheVersion: UInt32 = 1
+
+    private static func cacheURL(for url: URL, fileSize: UInt64, mtimeMs: Int64) -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("Muesli/TokenizerCache", isDirectory: true)
+        var hasher = SHA256()
+        hasher.update(data: Data(url.standardizedFileURL.path.utf8))
+        var sz = fileSize.littleEndian
+        var mt = mtimeMs.littleEndian
+        withUnsafeBytes(of: &sz) { hasher.update(bufferPointer: $0) }
+        withUnsafeBytes(of: &mt) { hasher.update(bufferPointer: $0) }
+        let digest = hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("lfm3-tok-\(digest).bin")
+    }
+
+    private struct LoadedTables {
+        var vocab: [String: Int32]
+        var idToToken: [String]
+        var mergeTable: [UInt64: UInt64]
+        var added: [(String, Int32)]
+        var special: Set<Int32>
+        var pattern: String
+        var ignoreMerges: Bool
+    }
+
+    private static func loadBinaryCache(at cacheURL: URL, expectedSize: UInt64, expectedMtimeMs: Int64) -> LoadedTables? {
+        guard let data = try? Data(contentsOf: cacheURL, options: .mappedIfSafe), data.count >= 25 else {
+            return nil
+        }
+        return data.withUnsafeBytes { raw -> LoadedTables? in
+            guard let base = raw.baseAddress else { return nil }
+            let end = raw.count
+            var off = 0
+            func readU32() -> UInt32? {
+                guard off + 4 <= end else { return nil }
+                var v: UInt32 = 0
+                memcpy(&v, base.advanced(by: off), 4)
+                off += 4
+                return UInt32(littleEndian: v)
+            }
+            func readU64() -> UInt64? {
+                guard off + 8 <= end else { return nil }
+                var v: UInt64 = 0
+                memcpy(&v, base.advanced(by: off), 8)
+                off += 8
+                return UInt64(littleEndian: v)
+            }
+            func readString() -> String? {
+                guard let len = readU32() else { return nil }
+                let n = Int(len)
+                guard n >= 0, off + n <= end else { return nil }
+                let s = String(decoding: UnsafeRawBufferPointer(start: base.advanced(by: off), count: n), as: UTF8.self)
+                off += n
+                return s
+            }
+            guard readU32() == binaryCacheMagic,
+                  readU32() == binaryCacheVersion,
+                  readU64() == expectedSize,
+                  let mtRaw = readU64(), Int64(bitPattern: mtRaw) == expectedMtimeMs,
+                  off + 1 <= end
+            else { return nil }
+            let ignoreMerges = raw[off] != 0
+            off += 1
+            guard let pattern = readString(),
+                  let vocabCountU32 = readU32()
+            else { return nil }
+            let vocabCount = Int(vocabCountU32)
+            guard vocabCount <= 512_000 else { return nil }
+            var idToToken = [String](repeating: "", count: vocabCount)
+            var vocab = [String: Int32](minimumCapacity: vocabCount)
+            for id in 0..<vocabCount {
+                guard let tok = readString() else { return nil }
+                idToToken[id] = tok
+                if !tok.isEmpty { vocab[tok] = Int32(id) }
+            }
+            guard let addedCountU32 = readU32() else { return nil }
+            let addedCount = Int(addedCountU32)
+            guard addedCount <= 65_536 else { return nil }
+            var added: [(String, Int32)] = []
+            added.reserveCapacity(addedCount)
+            var special = Set<Int32>()
+            for _ in 0..<addedCount {
+                guard let idRaw = readU32(), off + 1 <= end else { return nil }
+                let id = Int32(bitPattern: idRaw)
+                let isSpecial = raw[off] != 0
+                off += 1
+                guard let content = readString() else { return nil }
+                added.append((content, id))
+                vocab[content] = id
+                if id >= 0 && Int(id) < idToToken.count { idToToken[Int(id)] = content }
+                if isSpecial { special.insert(id) }
+            }
+            guard let mergeCountU32 = readU32() else { return nil }
+            let mergeCount = Int(mergeCountU32)
+            guard mergeCount <= 1_000_000, off + mergeCount * 16 == end else { return nil }
+            var mergeTable = [UInt64: UInt64](minimumCapacity: mergeCount)
+            for _ in 0..<mergeCount {
+                guard let k = readU64(), let v = readU64() else { return nil }
+                mergeTable[k] = v
+            }
+            return LoadedTables(
+                vocab: vocab,
+                idToToken: idToToken,
+                mergeTable: mergeTable,
+                added: added,
+                special: special,
+                pattern: pattern,
+                ignoreMerges: ignoreMerges
+            )
+        }
+    }
+
+    private static func saveBinaryCache(_ tables: LoadedTables, to cacheURL: URL, sourceSize: UInt64, sourceMtimeMs: Int64) {
+        let dir = cacheURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var out = Data()
+        out.reserveCapacity(tables.idToToken.count * 12 + tables.mergeTable.count * 16 + 4096)
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        func appendU64(_ v: UInt64) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        func appendString(_ s: String) {
+            let utf8 = s.utf8
+            appendU32(UInt32(utf8.count))
+            out.append(contentsOf: utf8)
+        }
+        appendU32(binaryCacheMagic)
+        appendU32(binaryCacheVersion)
+        appendU64(sourceSize)
+        appendU64(UInt64(bitPattern: sourceMtimeMs))
+        out.append(tables.ignoreMerges ? 1 : 0)
+        appendString(tables.pattern)
+        appendU32(UInt32(tables.idToToken.count))
+        for tok in tables.idToToken { appendString(tok) }
+        appendU32(UInt32(tables.added.count))
+        for (content, id) in tables.added {
+            appendU32(UInt32(bitPattern: id))
+            out.append(tables.special.contains(id) ? 1 : 0)
+            appendString(content)
+        }
+        appendU32(UInt32(tables.mergeTable.count))
+        for (k, v) in tables.mergeTable {
+            appendU64(k)
+            appendU64(v)
+        }
+        let tmp = cacheURL.appendingPathExtension("tmp-\(UUID().uuidString)")
+        do {
+            try out.write(to: tmp)
+            _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: tmp)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
     init(url: URL) throws {
         var vocab: [String: Int32] = [:]
         var idToToken: [String] = []
@@ -35,58 +197,89 @@ final class MuesliProASRTokenizer {
             + "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
         var ignoreMerges = false
 
-        try autoreleasepool {
-            guard let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
-                let model = root["model"] as? [String: Any],
-                let rawVocab = model["vocab"] as? [String: Int]
-            else {
-                throw MuesliProASRError.invalidModel("\(url.lastPathComponent) is not a BPE tokenizer.json")
-            }
-            var maxId = rawVocab.values.max() ?? 0
-            let rawAdded = (root["added_tokens"] as? [[String: Any]]) ?? []
-            for token in rawAdded {
-                if let id = token["id"] as? Int, id > maxId { maxId = id }
-            }
-            vocab = [String: Int32](minimumCapacity: rawVocab.count + rawAdded.count)
-            idToToken = [String](repeating: "", count: maxId + 1)
-            for (token, id) in rawVocab where id >= 0 {
-                vocab[token] = Int32(id)
-                idToToken[id] = token
-            }
-            for token in rawAdded {
-                guard let content = token["content"] as? String, let id = token["id"] as? Int, id >= 0 else { continue }
-                added.append((content, Int32(id)))
-                vocab[content] = Int32(id)
-                idToToken[id] = content
-                if (token["special"] as? Bool) ?? false { special.insert(Int32(id)) }
-            }
-            if let merges = model["merges"] as? [[String]] {
-                mergeTable.reserveCapacity(merges.count)
-                for (rank, pair) in merges.enumerated() where pair.count == 2 {
-                    if let a = vocab[pair[0]], let b = vocab[pair[1]], let m = vocab[pair[0] + pair[1]] {
-                        mergeTable[Self.pairKey(a, b)] = (UInt64(UInt32(rank)) << 32) | UInt64(UInt32(bitPattern: m))
-                    }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let sourceSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        let sourceMtimeMs = Int64(((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0)
+        let binURL = sourceSize > 0 ? Self.cacheURL(for: url, fileSize: sourceSize, mtimeMs: sourceMtimeMs) : nil
+
+        if let binURL, let cached = Self.loadBinaryCache(at: binURL, expectedSize: sourceSize, expectedMtimeMs: sourceMtimeMs) {
+            vocab = cached.vocab
+            idToToken = cached.idToToken
+            mergeTable = cached.mergeTable
+            added = cached.added
+            special = cached.special
+            pattern = cached.pattern
+            ignoreMerges = cached.ignoreMerges
+        } else {
+            try autoreleasepool {
+                guard let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+                    let model = root["model"] as? [String: Any],
+                    let rawVocab = model["vocab"] as? [String: Int]
+                else {
+                    throw MuesliProASRError.invalidModel("\(url.lastPathComponent) is not a BPE tokenizer.json")
                 }
-            } else if let merges = model["merges"] as? [String] {
-                mergeTable.reserveCapacity(merges.count)
-                for (rank, pair) in merges.enumerated() {
-                    if let sep = pair.firstIndex(of: " ") {
-                        let left = String(pair[..<sep])
-                        let right = String(pair[pair.index(after: sep)...])
-                        if let a = vocab[left], let b = vocab[right], let m = vocab[left + right] {
+                var maxId = rawVocab.values.max() ?? 0
+                let rawAdded = (root["added_tokens"] as? [[String: Any]]) ?? []
+                for token in rawAdded {
+                    if let id = token["id"] as? Int, id > maxId { maxId = id }
+                }
+                vocab = [String: Int32](minimumCapacity: rawVocab.count + rawAdded.count)
+                idToToken = [String](repeating: "", count: maxId + 1)
+                for (token, id) in rawVocab where id >= 0 {
+                    vocab[token] = Int32(id)
+                    idToToken[id] = token
+                }
+                for token in rawAdded {
+                    guard let content = token["content"] as? String, let id = token["id"] as? Int, id >= 0 else { continue }
+                    added.append((content, Int32(id)))
+                    vocab[content] = Int32(id)
+                    idToToken[id] = content
+                    if (token["special"] as? Bool) ?? false { special.insert(Int32(id)) }
+                }
+                if let merges = model["merges"] as? [[String]] {
+                    mergeTable.reserveCapacity(merges.count)
+                    for (rank, pair) in merges.enumerated() where pair.count == 2 {
+                        if let a = vocab[pair[0]], let b = vocab[pair[1]], let m = vocab[pair[0] + pair[1]] {
                             mergeTable[Self.pairKey(a, b)] = (UInt64(UInt32(rank)) << 32) | UInt64(UInt32(bitPattern: m))
                         }
                     }
-                }
-            }
-            if let pre = root["pre_tokenizer"] as? [String: Any], let steps = pre["pretokenizers"] as? [[String: Any]] {
-                for step in steps where (step["type"] as? String) == "Split" {
-                    if let split = step["pattern"] as? [String: Any], let custom = split["Regex"] as? String {
-                        pattern = custom
+                } else if let merges = model["merges"] as? [String] {
+                    mergeTable.reserveCapacity(merges.count)
+                    for (rank, pair) in merges.enumerated() {
+                        if let sep = pair.firstIndex(of: " ") {
+                            let left = String(pair[..<sep])
+                            let right = String(pair[pair.index(after: sep)...])
+                            if let a = vocab[left], let b = vocab[right], let m = vocab[left + right] {
+                                mergeTable[Self.pairKey(a, b)] = (UInt64(UInt32(rank)) << 32) | UInt64(UInt32(bitPattern: m))
+                            }
+                        }
                     }
                 }
+                if let pre = root["pre_tokenizer"] as? [String: Any], let steps = pre["pretokenizers"] as? [[String: Any]] {
+                    for step in steps where (step["type"] as? String) == "Split" {
+                        if let split = step["pattern"] as? [String: Any], let custom = split["Regex"] as? String {
+                            pattern = custom
+                        }
+                    }
+                }
+                ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
             }
-            ignoreMerges = (model["ignore_merges"] as? Bool) ?? false
+            if let binURL {
+                Self.saveBinaryCache(
+                    LoadedTables(
+                        vocab: vocab,
+                        idToToken: idToToken,
+                        mergeTable: mergeTable,
+                        added: added,
+                        special: special,
+                        pattern: pattern,
+                        ignoreMerges: ignoreMerges
+                    ),
+                    to: binURL,
+                    sourceSize: sourceSize,
+                    sourceMtimeMs: sourceMtimeMs
+                )
+            }
         }
 
         // GPT-2 bytes_to_unicode
