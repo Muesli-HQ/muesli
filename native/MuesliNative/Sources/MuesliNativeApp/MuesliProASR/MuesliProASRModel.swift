@@ -250,7 +250,11 @@ enum MuesliProASRModel: String, CaseIterable {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) throws {
+        let metalDir = metalDecoderPlan(modelsRoot: modelsRoot).cacheDirectory
         try metalDecoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        for auxiliary in DictationModelInstallation.auxiliaryDirectories(of: metalDir, fileManager: fileManager) {
+            try? fileManager.removeItem(at: auxiliary)
+        }
         try mlxDecoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
         // Remove the shared encoder only if no sibling Muesli Pro ASR variant remains installed
         // under either runtime format (Metal or MLX), regardless of runtime override env vars.

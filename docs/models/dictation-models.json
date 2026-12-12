@@ -10,7 +10,7 @@
       "revision": "28653b354d35fb964ddb6d894d9990d6422f0dc0",
       "minimum_app_version": "0.8.7",
       "minimum_macos_version": 26,
-      "notes": "Native Metal 4 q8/q4 engine with 10 ms word timestamps (2x faster on Apple Silicon, macOS 26+).",
+      "notes": "Native Metal 4 engine with 10 ms word timestamps — 2× faster on Apple Silicon (macOS 26+).",
       "files": [
         {
           "path": "weights.bin",
@@ -43,7 +43,7 @@
       "revision": "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8",
       "minimum_app_version": "0.8.7",
       "minimum_macos_version": 26,
-      "notes": "Native Metal 4 q8/q4 engine with 10 ms word timestamps (2.3x faster on Apple Silicon, macOS 26+).",
+      "notes": "Native Metal 4 engine with 10 ms word timestamps — 2.3× faster on Apple Silicon (macOS 26+).",
       "files": [
         {
           "path": "weights.bin",
@@ -64,6 +64,72 @@
           "path": "alignment.json",
           "size": 599106,
           "sha256": "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"
+        }
+      ]
+    },
+    {
+      "slot": "Muesli-HQ/muesli-pro-asr-v1-mlx-8bit",
+      "version": "Muesli Pro ASR",
+      "sequence": 1,
+      "runtime": "muesli-pro-metal4",
+      "repo": "Muesli-HQ/muesli-pro-asr-v1-metal-q8",
+      "revision": "238d5fe9677c49c6a971d067ae0cc3e7171cf356",
+      "minimum_app_version": "0.8.7",
+      "minimum_macos_version": 26,
+      "notes": "Native Metal 4 engine — faster dictation and 5× lower RAM (~500 MB vs ~2.5 GB) with identical accuracy (macOS 26+).",
+      "files": [
+        {
+          "path": "weights.bin",
+          "size": 1732804608,
+          "sha256": "82148c31ce556b87706702135554308d7464ab6085c1df88dd97923517dfa48a"
+        },
+        {
+          "path": "index.json",
+          "size": 41341,
+          "sha256": "6f6fb230641f572f6ee910e6110e43246d053b9076af9b597e008fcd33f34c4f"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 17908634,
+          "sha256": "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"
+        },
+        {
+          "path": "LICENSE",
+          "size": 10574,
+          "sha256": "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"
+        }
+      ]
+    },
+    {
+      "slot": "Muesli-HQ/muesli-lite-asr-v1-mlx-4bit",
+      "version": "Muesli Lite",
+      "sequence": 1,
+      "runtime": "muesli-pro-metal4",
+      "repo": "Muesli-HQ/muesli-lite-asr-v1-metal-q4",
+      "revision": "37dc1995272658c42c59e2066adf24b6bdd38a0d",
+      "minimum_app_version": "0.8.7",
+      "minimum_macos_version": 26,
+      "notes": "Native Metal 4 engine — ~1.7× faster dictation and ~3× lower RAM (~580 MB) with identical accuracy (macOS 26+).",
+      "files": [
+        {
+          "path": "weights.bin",
+          "size": 973799424,
+          "sha256": "da632c9e5ec01946dc98107a927e5479e6768deb2765aa36fcf3ffc09cd7e360"
+        },
+        {
+          "path": "index.json",
+          "size": 44916,
+          "sha256": "1e8fcaf6618c409cb669dca2c663af3331e8b6152c092ac1403bfc9be2ccea69"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 17908634,
+          "sha256": "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"
+        },
+        {
+          "path": "LICENSE",
+          "size": 10574,
+          "sha256": "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"
         }
       ]
     }

@@ -138,8 +138,15 @@ struct ModelsView: View {
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
         _selectedBodhanFlexModel = State(initialValue: bodhan?.isCore == false ? active.model : BodhanModel.flexInt8.rawValue)
-        _selectedMuesliProASRModel = State(initialValue: BackendOption.muesliProASRFamily.contains(active) ? active.model : BackendOption.muesliProASR.model)
-        _selectedCohereModel = State(initialValue: BackendOption.cohereFamily.contains(active) ? active.model : BackendOption.cohereTranscribe.model)
+        let dictationUpdates = appState.modelLibrary.dictationModelUpdates
+        let defaultMuesliPro = BackendOption.muesliProASRFamily.contains(active)
+            ? active.model
+            : (BackendOption.muesliProASRFamily.first { dictationUpdates[$0.model] != nil }?.model ?? BackendOption.muesliProASR.model)
+        let defaultCohere = BackendOption.cohereFamily.contains(active)
+            ? active.model
+            : (BackendOption.cohereFamily.first { dictationUpdates[$0.model] != nil }?.model ?? BackendOption.cohereTranscribe.model)
+        _selectedMuesliProASRModel = State(initialValue: defaultMuesliPro)
+        _selectedCohereModel = State(initialValue: defaultCohere)
         _showExperimental = State(initialValue: appState.activeFeatureTourTarget == .experimentalModels)
     }
 
@@ -1693,6 +1700,7 @@ struct ModelsView: View {
         isDownloaded: Bool,
         isDownloading: Bool,
         actionTitle: String = "Set Active",
+        availableUpdate: DictationModelRelease? = nil,
         activationDisabledReason: String? = nil,
         incompatibilityReason: String? = nil,
         onSetActive: (() -> Void)? = nil
@@ -1709,9 +1717,17 @@ struct ModelsView: View {
                     }
                     .disabled(appState.modelLibrary.cancellingDownloads.contains(option.model))
                 } else if isDownloaded {
+                    if let availableUpdate {
+                        modelCardButton("Update", prominent: true) {
+                            dictationModelToUpdate = option
+                        }
+                        .disabled(incompatibilityReason != nil || !controller.canModifyModelFiles)
+                        .help(incompatibilityReason ?? availableUpdate.notes ?? "Update \(option.label)")
+                    }
                     if !isActive {
                         let disabledReason = incompatibilityReason ?? activationDisabledReason
-                        modelCardButton(actionTitle) {
+                        let activateTitle = availableUpdate != nil ? "Use Legacy" : actionTitle
+                        modelCardButton(activateTitle, prominent: availableUpdate == nil) {
                             if let onSetActive {
                                 onSetActive()
                             } else {
@@ -1719,7 +1735,7 @@ struct ModelsView: View {
                             }
                         }
                         .disabled(disabledReason != nil)
-                        .help(disabledReason ?? actionTitle)
+                        .help(disabledReason ?? activateTitle)
                     }
 
                     if !option.isSystemManaged {
@@ -1930,7 +1946,9 @@ struct ModelsView: View {
 
                         Picker("Precision", selection: precisionSelection) {
                             ForEach(CohereTranscribeModel.allCases, id: \.rawValue) { variant in
-                                Text(variant.tierLabel).tag(variant.rawValue)
+                                let hasUpdate = appState.modelLibrary.dictationModelUpdates[variant.rawValue] != nil
+                                Text(hasUpdate ? "\(variant.tierLabel) (Update)" : variant.tierLabel)
+                                    .tag(variant.rawValue)
                             }
                         }
                         .labelsHidden()
@@ -1962,7 +1980,9 @@ struct ModelsView: View {
 
                     Picker("Precision", selection: precisionSelection) {
                         ForEach(MuesliProASRModel.allCases, id: \.rawValue) { variant in
-                            Text(variant.tierLabel).tag(variant.rawValue)
+                            let hasUpdate = appState.modelLibrary.dictationModelUpdates[variant.rawValue] != nil
+                            Text(hasUpdate ? "\(variant.tierLabel) (Update)" : variant.tierLabel)
+                                .tag(variant.rawValue)
                         }
                     }
                     .labelsHidden()
@@ -2092,18 +2112,20 @@ struct ModelsView: View {
                 }
             }
 
-            if isDownloaded && !isDownloading && appState.pendingModelFileOperations[option.model] == nil,
-               let availableDictationUpdate = appState.modelLibrary.dictationModelUpdates[option.model] {
-                HStack(spacing: MuesliTheme.spacing8) {
+            let availableDictationUpdate = isDownloaded && !isDownloading && appState.pendingModelFileOperations[option.model] == nil
+                ? appState.modelLibrary.dictationModelUpdates[option.model]
+                : nil
+
+            if let availableDictationUpdate {
+                HStack(alignment: .top, spacing: MuesliTheme.spacing8) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 11))
                         .foregroundStyle(MuesliTheme.accent)
-                    Text("A newer model build is available.")
+                        .padding(.top, 2)
+                    Text(availableDictationUpdate.notes ?? "A newer model build is available.")
                         .font(MuesliTheme.caption())
                         .foregroundStyle(MuesliTheme.textSecondary)
-                    modelCardButton("Update", prominent: true) { dictationModelToUpdate = option }
-                        .disabled(incompatibilityReason != nil || !controller.canModifyModelFiles)
-                        .help(incompatibilityReason ?? availableDictationUpdate.notes ?? "Update \(option.label)")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -2133,6 +2155,7 @@ struct ModelsView: View {
                 isDownloaded: isDownloaded,
                 isDownloading: isDownloading,
                 actionTitle: actionTitle,
+                availableUpdate: availableDictationUpdate,
                 activationDisabledReason: activationDisabledReason,
                 incompatibilityReason: incompatibilityReason,
                 onSetActive: onSetActive
@@ -2609,7 +2632,7 @@ struct ModelsView: View {
                     }
                 }
                 try Task.checkCancellation()
-                try await controller.transcriptionCoordinator.commitCohereModelUpdate(
+                try await controller.transcriptionCoordinator.commitDictationModelUpdate(
                     release,
                     staging: staging,
                     liveDirectory: live
