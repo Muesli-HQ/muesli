@@ -85,6 +85,7 @@ let package = Package(
                 "AudioGraphExceptionBridge",
                 "LocalVQEBridge",
                 "CohereMetal",
+                "MuesliProMetal",
             ],
             path: "Sources/MuesliNativeApp",
             resources: [.copy("Resources/Tour087"), .copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
@@ -149,6 +150,12 @@ let package = Package(
             name: "CohereMetal",
             path: "Sources/CohereMetal",
             resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("LICENSE")]
+        ),
+        // Pure-Swift Metal 4 engine for Muesli Pro / Lite ASR (LFM3-Audio-2B, macOS 26+ fast path).
+        .target(
+            name: "MuesliProMetal",
+            path: "Sources/MuesliProMetal",
+            resources: [.copy("Kernels.metal")]
         ),
         // Native E-series audio encoder, with separate opt-in reference-parity tests.
         .target(name: "GemmaAudioEvaluation",

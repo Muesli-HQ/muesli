@@ -7,6 +7,18 @@ enum MuesliProASRModel: String, CaseIterable {
 
     static let backendID = "muesli-pro-asr"
 
+    static var supportsMetal4Runtime: Bool {
+        #if arch(arm64)
+        if #available(macOS 26, *) { return true }
+        #endif
+        return false
+    }
+
+    static var prefersMetal4Runtime: Bool {
+        supportsMetal4Runtime
+            && ProcessInfo.processInfo.environment["MUESLI_PRO_ASR_RUNTIME"]?.lowercased() != "mlx"
+    }
+
     var option: BackendOption {
         switch self {
         case .pro:
@@ -14,7 +26,7 @@ enum MuesliProASRModel: String, CaseIterable {
                 backend: Self.backendID,
                 model: rawValue,
                 label: "Muesli Pro ASR",
-                sizeLabel: "~2.1 GB",
+                sizeLabel: "~2.0 GB",
                 description: "Muesli Pro ASR (8-bit). Transcribes and cleans up English dictation in one pass with maximum accuracy.",
                 recommended: true
             )
@@ -51,16 +63,76 @@ enum MuesliProASRModel: String, CaseIterable {
         }
     }
 
-    func decoderPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+    var metalRepository: String {
+        switch self {
+        case .pro: return "Muesli-HQ/muesli-pro-asr-v1-metal-q8"
+        case .lite: return "Muesli-HQ/muesli-lite-asr-v1-metal-q4"
+        }
+    }
+
+    var metalCacheFolderName: String {
+        switch self {
+        case .pro: return "muesli-pro-asr-v1-metal-q8"
+        case .lite: return "muesli-lite-asr-v1-metal-q4"
+        }
+    }
+
+    var metalRevision: String {
+        switch self {
+        case .pro: return "238d5fe9677c49c6a971d067ae0cc3e7171cf356"
+        case .lite: return "37dc1995272658c42c59e2066adf24b6bdd38a0d"
+        }
+    }
+
+    func mlxDecoderPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
         let files = ["config.json", "model.safetensors", "tokenizer.json", "LICENSE"]
         return ManagedASRModelPlan(
             modelID: cacheFolderName,
             repository: rawValue,
             revision: revision,
-            cacheDirectory: modelsRoot.appendingPathComponent(cacheFolderName),
+            cacheDirectory: modelsRoot.appendingPathComponent(cacheFolderName, isDirectory: true),
             selections: [.init(includedPaths: Set(files))],
             requiredArtifactAlternatives: files.map { [$0] }
         )
+    }
+
+    func metalDecoderPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+        let files = ["weights.bin", "index.json", "tokenizer.json", "LICENSE"]
+        return ManagedASRModelPlan(
+            modelID: metalCacheFolderName,
+            repository: metalRepository,
+            revision: metalRevision,
+            cacheDirectory: modelsRoot.appendingPathComponent(metalCacheFolderName, isDirectory: true),
+            selections: [.init(includedPaths: Set(files))],
+            requiredArtifactAlternatives: files.map { [$0] }
+        )
+    }
+
+    func decoderPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+        Self.prefersMetal4Runtime ? metalDecoderPlan(modelsRoot: modelsRoot) : mlxDecoderPlan(modelsRoot: modelsRoot)
+    }
+
+    static func isMetalBundle(at directory: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: directory.appendingPathComponent("weights.bin").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("index.json").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("tokenizer.json").path)
+    }
+
+    func resolvedDecoderDirectory(
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let preferred = decoderPlan(modelsRoot: modelsRoot)
+        if preferred.isAvailableLocally(fileManager: fileManager) {
+            return preferred.cacheDirectory
+        }
+        if Self.prefersMetal4Runtime {
+            let fallbackMLX = mlxDecoderPlan(modelsRoot: modelsRoot)
+            if fallbackMLX.isAvailableLocally(fileManager: fileManager) {
+                return fallbackMLX.cacheDirectory
+            }
+        }
+        return nil
     }
 
     private static let requiredEncoderRelativePaths = [
@@ -150,17 +222,27 @@ enum MuesliProASRModel: String, CaseIterable {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) -> [ManagedASRModelPlan] {
-        if Self.materializeOwnedEncoderIfPossible(modelsRoot: modelsRoot, fileManager: fileManager) {
-            return [decoderPlan(modelsRoot: modelsRoot)]
+        // Keep an already-installed MLX decoder working offline / without forcing a surprise
+        // 1-2 GB Metal download during startup or dictation; fresh downloads on macOS 26+ get Metal 4.
+        let activeDecoderPlan: ManagedASRModelPlan
+        if Self.prefersMetal4Runtime,
+           !metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager),
+           mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            activeDecoderPlan = mlxDecoderPlan(modelsRoot: modelsRoot)
+        } else {
+            activeDecoderPlan = decoderPlan(modelsRoot: modelsRoot)
         }
-        return [decoderPlan(modelsRoot: modelsRoot), Self.encoderPlan(modelsRoot: modelsRoot)]
+        if Self.materializeOwnedEncoderIfPossible(modelsRoot: modelsRoot, fileManager: fileManager) {
+            return [activeDecoderPlan]
+        }
+        return [activeDecoderPlan, Self.encoderPlan(modelsRoot: modelsRoot)]
     }
 
     func isAvailableLocally(
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) -> Bool {
-        decoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+        resolvedDecoderDirectory(modelsRoot: modelsRoot, fileManager: fileManager) != nil
             && Self.resolvedEncoderDirectory(modelsRoot: modelsRoot, fileManager: fileManager) != nil
     }
 
@@ -168,10 +250,15 @@ enum MuesliProASRModel: String, CaseIterable {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) throws {
-        try decoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
-        // Remove the shared encoder only if no sibling Muesli Pro ASR variant remains installed.
+        try metalDecoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        try mlxDecoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        // Remove the shared encoder only if no sibling Muesli Pro ASR variant remains installed
+        // under either runtime format (Metal or MLX), regardless of runtime override env vars.
         let anySiblingInstalled = Self.allCases.contains { sibling in
-            sibling != self && sibling.decoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+            sibling != self && (
+                sibling.metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+                    || sibling.mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+            )
         }
         if !anySiblingInstalled {
             try? Self.encoderPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
