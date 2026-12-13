@@ -648,6 +648,106 @@ struct WindowAppearanceTests {
         #expect(image?.size.height == DashboardWindowLayout.minimumContentHeight)
     }
 
+    @Test("sidebar width defaults, clamps drags, persists across collapse and relaunch, and caps in narrow windows")
+    func sidebarWidthPresentationAndPersistence() throws {
+        let suite = "muesli.sidebar.width.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let presentation = DashboardSidebarPresentation(defaults: defaults)
+        #expect(presentation.preferredExpandedWidth == 240)
+        #expect(presentation.displayedWidth(in: 1000) == 240)
+        #expect(defaults.object(forKey: DashboardSidebarPresentation.widthPreferenceKey) == nil)
+
+        // Dragging past the upper limit previews clamped to 480 and commits once on release.
+        presentation.updateDrag(translation: 500, in: 1000)
+        #expect(presentation.displayedWidth(in: 1000) == 480)
+        #expect(presentation.preferredExpandedWidth == 240)
+        #expect(defaults.object(forKey: DashboardSidebarPresentation.widthPreferenceKey) == nil)
+        presentation.endDrag(translation: 500, in: 1000)
+        #expect(presentation.preferredExpandedWidth == 480)
+        #expect(presentation.displayedWidth(in: 1000) == 480)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 480)
+
+        // Dragging past the lower limit previews clamped to 240 and commits once on release.
+        presentation.updateDrag(translation: -500, in: 1000)
+        #expect(presentation.displayedWidth(in: 1000) == 240)
+        #expect(presentation.preferredExpandedWidth == 480)
+        presentation.endDrag(translation: -500, in: 1000)
+        #expect(presentation.preferredExpandedWidth == 240)
+        #expect(presentation.displayedWidth(in: 1000) == 240)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 240)
+
+        // Dragging to 380 survives collapse, disabled drag/adjust while collapsed, expansion, and relaunch.
+        presentation.updateDrag(translation: 140, in: 1000)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
+        presentation.endDrag(translation: 140, in: 1000)
+        #expect(presentation.preferredExpandedWidth == 380)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
+
+        presentation.toggle()
+        #expect(presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 68)
+        #expect(presentation.preferredExpandedWidth == 380)
+
+        presentation.updateDrag(translation: 100, in: 1000)
+        presentation.endDrag(translation: 100, in: 1000)
+        presentation.adjustExpandedWidth(by: DashboardSidebarPresentation.accessibilityResizeStep, in: 1000)
+        #expect(presentation.displayedWidth(in: 1000) == 68)
+        #expect(presentation.preferredExpandedWidth == 380)
+
+        presentation.toggle()
+        #expect(!presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
+        #expect(presentation.preferredExpandedWidth == 380)
+
+        let reopened = DashboardSidebarPresentation(defaults: defaults)
+        #expect(reopened.preferredExpandedWidth == 380)
+        #expect(reopened.displayedWidth(in: 1000) == 380)
+
+        // Shrinking to the 520 pt minimum temporarily shows 240; widening restores 380.
+        #expect(reopened.displayedWidth(in: DashboardWindowLayout.minimumContentWidth) == 240)
+        #expect(reopened.preferredExpandedWidth == 380)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 380)
+        #expect(reopened.displayedWidth(in: 600) == 320)
+        #expect(reopened.displayedWidth(in: 1000) == 380)
+    }
+
+    @Test("sidebar width drag preview starts from displayed width and accessibility adjustments obey bounds")
+    func sidebarWidthConstrainedDragAndAccessibilityAdjustment() throws {
+        let suite = "muesli.sidebar.width.bounds.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Out-of-range stored values clamp on load.
+        defaults.set(999.0, forKey: DashboardSidebarPresentation.widthPreferenceKey)
+        #expect(DashboardSidebarPresentation(defaults: defaults).preferredExpandedWidth == 480)
+        defaults.set(100.0, forKey: DashboardSidebarPresentation.widthPreferenceKey)
+        #expect(DashboardSidebarPresentation(defaults: defaults).preferredExpandedWidth == 240)
+
+        defaults.set(380.0, forKey: DashboardSidebarPresentation.widthPreferenceKey)
+        let presentation = DashboardSidebarPresentation(defaults: defaults)
+
+        // At 600 pt window width, displayed width is capped to 320; dragging starts from 320.
+        #expect(presentation.displayedWidth(in: 600) == 320)
+        presentation.updateDrag(translation: -20, in: 600)
+        #expect(presentation.displayedWidth(in: 600) == 300)
+        #expect(presentation.preferredExpandedWidth == 380)
+        presentation.endDrag(translation: -20, in: 600)
+        #expect(presentation.preferredExpandedWidth == 300)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 300)
+
+        // Accessibility adjustments use the same available and global bounds.
+        presentation.adjustExpandedWidth(by: DashboardSidebarPresentation.accessibilityResizeStep, in: 600)
+        #expect(presentation.preferredExpandedWidth == 320)
+        presentation.adjustExpandedWidth(by: DashboardSidebarPresentation.accessibilityResizeStep, in: 600)
+        #expect(presentation.preferredExpandedWidth == 320)
+        presentation.adjustExpandedWidth(by: 500, in: 1000)
+        #expect(presentation.preferredExpandedWidth == 480)
+        presentation.adjustExpandedWidth(by: -500, in: 1000)
+        #expect(presentation.preferredExpandedWidth == 240)
+    }
+
 }
 
 @MainActor
