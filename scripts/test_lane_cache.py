@@ -19,7 +19,7 @@ class LaneCacheTests(unittest.TestCase):
         for tree in self.trees:
             (tree / "native/MuesliXcode").mkdir(parents=True)
             (tree / "scripts").mkdir()
-            for script in ("dev-test", "local-test", "build_native_app", "muesli_spm_cache",
+            for script in ("dev-test", "canary-test", "local-test", "build_native_app", "muesli_spm_cache",
                            "muesli_telemetry_channels", "localvqe_runtime", "muesli_build_badge"):
                 shutil.copy(Path(__file__).with_name(script + ".sh"), tree / "scripts")
         tools = self.home / "bin"
@@ -27,7 +27,7 @@ class LaneCacheTests(unittest.TestCase):
         self.env = dict(HOME=str(self.home), PATH=str(tools) + ":" + os.environ["PATH"])
         for name, body in {
             "pkill": 'touch "$HOME/stop-attempt"',
-            "open": "exit 99", "sleep": ":", "xcodegen": ":",
+            "launchctl": ":", "open": "exit 99", "sleep": ":", "xcodegen": ":",
             "xcodebuild": 'echo "$@"; exit 42',
             "swift": 'echo "$@"; exit 42',
         }.items():
@@ -40,6 +40,60 @@ class LaneCacheTests(unittest.TestCase):
                                 env={**self.env, **env}, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_canary_claims_default_before_stopping_app(self):
+        locks = self.cache / ".lane-locks"
+        locks.mkdir(parents=True)
+        with (locks / "default.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("busy", self.invoke("canary-test.sh", "--no-seed", status=1))
+            self.assertFalse((self.home / "stop-attempt").exists())
+        out = self.invoke("canary-test.sh", "--no-seed")
+        self.assertIn(f"--scratch-path {self.cache}/lanes/default", out)
+
+    def test_cli_follows_installed_lane_even_with_cached_binaries(self):
+        tree = self.trees[0]
+        relative = Path("skills/muesli-agent/scripts/resolve_muesli_cli.sh")
+        runner = tree / relative
+        runner.parent.mkdir(parents=True)
+        source = (Path(__file__).resolve().parents[1] / relative).read_text()
+        self.assertIn("/Applications/MuesliDev", source)
+        runner.write_text(source.replace("/Applications/", "$HOME/Applications/"))
+        runner.chmod(0o755)
+        for config in ("debug", "release"):
+            cached = self.cache / "lanes/default" / config / "muesli-cli"
+            cached.parent.mkdir(parents=True)
+            cached.write_text("#!/bin/bash\nexit 99\n")
+            cached.chmod(0o755)
+        missing = self.invoke("../" + str(relative), "--", "info", status=1)
+        self.assertIn("Missing development CLI", missing)
+        for lane in ("", "A", "B", "C"):
+            app = "MuesliDev" + lane
+            installed = self.home / "Applications" / (app + ".app/Contents/MacOS/muesli-cli")
+            installed.parent.mkdir(parents=True)
+            installed.write_text('#!/bin/bash\necho "$0|$MUESLI_SUPPORT_DIR|$MUESLI_DB_PATH|$*"\n')
+            installed.chmod(0o755)
+            args = ["--lane", lane] if lane else []
+            out = self.invoke("../" + str(relative), *args, "--", "info", status=0)
+            support = self.home / "Library/Application Support" / app
+            self.assertEqual(out.strip(), f"{installed}|{support}|{support}/muesli.db|info")
+        self.invoke("../" + str(relative), "--", "info", "--db-path=other", status=2)
+
+    def test_catalog_signers_find_lane_tool(self):
+        root = Path(__file__).resolve().parents[1]
+        tree = self.trees[0]
+        (tree / "docs/models").mkdir(parents=True)
+        shutil.copy(root / "scripts/cleanup_model_catalog.py", tree / "scripts")
+        signer = self.cache / "lanes/A/artifacts/sparkle/Sparkle/bin/sign_update"
+        signer.parent.mkdir(parents=True)
+        signer.write_text('#!/bin/bash\necho "$3" >&2\nexit 42\n')
+        signer.chmod(0o755)
+        for kind in ("cleanup", "dictation"):
+            name = f"sign_{kind}_model_catalog.sh"
+            shutil.copy(root / "scripts" / name, tree / "scripts")
+            catalog = f"docs/models/{kind}-models.json"
+            shutil.copy(root / catalog, tree / catalog)
+            self.assertIn(str(tree / catalog), self.invoke(name))
 
     def test_lanes_across_checkouts(self):
         for slot in ("default", "A", "B", "C"):
