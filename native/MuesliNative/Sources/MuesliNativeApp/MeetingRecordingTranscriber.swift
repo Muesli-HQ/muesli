@@ -264,7 +264,12 @@ actor MeetingRecordingTranscriber {
                 transcript += separator + addition
                 if preserveWordTimes, let words = Self.timedWords(for: addition, in: result.segments, offset: window.start) {
                     segments.append(contentsOf: words)
-                } else if let tokens = Self.alignedTokens(result.segments, to: addition, offset: window.start) {
+                } else if let tokens = Self.alignedTokens(
+                    result.segments,
+                    to: addition,
+                    offset: window.start,
+                    prependSpaceToFirstWord: !joinsHanRun
+                ) {
                     segments.append(contentsOf: tokens)
                     hasTokenTimedSegments = true
                 } else {
@@ -289,7 +294,12 @@ actor MeetingRecordingTranscriber {
     /// keeps punctuation and signs, so the tokens rebuild the text exactly. Returns
     /// nil when they cannot, such as whole phrases, tokens missing the text's
     /// punctuation, or the untimed placeholders most backends return.
-    static func alignedTokens(_ tokens: [SpeechSegment], to text: String, offset: Double) -> [SpeechSegment]? {
+    static func alignedTokens(
+        _ tokens: [SpeechSegment],
+        to text: String,
+        offset: Double,
+        prependSpaceToFirstWord: Bool = true
+    ) -> [SpeechSegment]? {
         let originals = text.split(whereSeparator: \.isWhitespace).map(String.init)
         var words = originals.map { $0.lowercased() }
         var aligned: [SpeechSegment] = []
@@ -319,7 +329,8 @@ actor MeetingRecordingTranscriber {
                 let cased = casedTokens(Array(wordTokens.reversed()), from: originals[words.count - 1])
                 let first = cased[0]
                 aligned.append(contentsOf: cased.dropFirst().reversed())
-                aligned.append(SpeechSegment(start: first.start, end: first.end, text: " " + first.text))
+                let prefix = (words.count > 1 || prependSpaceToFirstWord) ? " " : ""
+                aligned.append(SpeechSegment(start: first.start, end: first.end, text: prefix + first.text))
                 wordTokens = []
                 matched = ""
                 words.removeLast()

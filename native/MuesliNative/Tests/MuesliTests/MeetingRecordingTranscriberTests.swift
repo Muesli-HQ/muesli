@@ -325,6 +325,33 @@ struct MeetingRecordingTranscriberTests {
         #expect(result.segments.map(\.end) == [5, 9.6])
     }
 
+    @Test("Traditional replay with token-timed Han windows preserves cross-window phrase context")
+    func traditionalReplayTokenTimedHanBoundary() async throws {
+        let url = try recording(seconds: 8)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let probe = ReplayResultProbe(results: [
+            SpeechTranscriptionResult(text: "头", segments: [
+                SpeechSegment(start: 4.3, end: 4.6, text: "头"),
+            ]),
+            SpeechTranscriptionResult(text: "发", segments: [
+                SpeechSegment(start: 0.1, end: 0.4, text: "发"),
+            ]),
+        ])
+
+        let result = try await MeetingRecordingTranscriber().transcribe(
+            url: url,
+            outputLanguage: "zh-TW",
+            infer: { _ in await probe.next() },
+            progress: { _, _ in }
+        )
+
+        #expect(result.hasTokenTimedSegments)
+        #expect(result.text == "頭髮")
+        #expect(result.segments.map(\.text) == [" 頭", "髮"])
+        #expect(abs(result.segments[0].start - 4.3) < 0.001)
+        #expect(abs(result.segments[1].start - 4.7) < 0.001)
+    }
+
     @Test("Simplified replay deduplicates and joins Han window boundaries")
     func simplifiedReplayWindowBoundary() async throws {
         let url = try recording(seconds: 11)
@@ -655,5 +682,19 @@ private actor ReplayPhraseProbe {
         defer { index += 1 }
         let text = index < texts.count ? texts[index] : ""
         return SpeechTranscriptionResult(text: text, segments: [])
+    }
+}
+
+private actor ReplayResultProbe {
+    private let results: [SpeechTranscriptionResult]
+    private var index = 0
+
+    init(results: [SpeechTranscriptionResult]) {
+        self.results = results
+    }
+
+    func next() -> SpeechTranscriptionResult {
+        defer { index += 1 }
+        return index < results.count ? results[index] : SpeechTranscriptionResult(text: "", segments: [])
     }
 }
