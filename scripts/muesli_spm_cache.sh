@@ -62,15 +62,17 @@ muesli_slot_path() {
 # descriptor on entry from a parent holding the same lock (macOS has no flock CLI).
 muesli_lock_slot() {
   local lock="$HOME/Library/Caches/muesli-spm/.lane-locks/$1.lock"
-  mkdir -p "$(dirname "$lock")"
+  mkdir -p "$(dirname "$lock")" || return 1
   if ! python3 -c 'import os,sys; sys.exit(not os.path.samefile(9, sys.argv[1]))' "$lock" 2>/dev/null; then
-    exec 9>>"$lock"
+    exec 9>>"$lock" || return 1
   fi
-  python3 - "$1" <<'PYLOCK'
+  python3 - "$1" "${2:-}" <<'PYLOCK'
 import fcntl, sys
 try:
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
+    if sys.argv[2] == "--try":
+        sys.exit(75)  # EX_TEMPFAIL. Only lock contention should be retried.
     sys.exit(f"Muesli slot {sys.argv[1]} is busy. Wait or choose a different slot.")
 PYLOCK
 }

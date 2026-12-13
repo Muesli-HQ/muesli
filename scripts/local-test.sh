@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Local SwiftPM tests. A second independent invocation can opt into test2.
+# Local SwiftPM tests. Reuse the first free slot across all checkouts.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/muesli_spm_cache.sh"
-slot=test
+slots=(test test2)
 if [[ "${1:-}" == --second ]]; then
-  slot=test2
+  slots=(test2)
   shift
 fi
 for arg in "$@"; do
@@ -15,7 +15,26 @@ for arg in "$@"; do
       exit 2 ;;
   esac
 done
-muesli_lock_slot "$slot"
+# Explicit overrides can point both logical slots at the same directory.
+if muesli_spm_scratch_disabled || [[ -n "${MUESLI_SWIFTPM_SCRATCH_PATH:-}${MUESLI_SWIFTPM_SCRATCH_CHANNEL:-}" ]]; then
+  slots=(test)
+fi
+waiting=0
+while true; do
+  for slot in "${slots[@]}"; do
+    if muesli_lock_slot "$slot" --try; then
+      break 2
+    else
+      status=$?
+      [[ "$status" == 75 ]] || exit "$status"
+    fi
+  done
+  if [[ "$waiting" == 0 ]]; then
+    echo "Waiting for a free SwiftPM test slot. Retrying every 5 seconds." >&2
+    waiting=1
+  fi
+  sleep 5
+done
 args=(test --package-path "$ROOT/native/MuesliNative")
 if ! muesli_spm_scratch_disabled; then
   scratch="$(muesli_slot_path "$slot")"

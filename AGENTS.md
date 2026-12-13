@@ -67,15 +67,15 @@ Local development uses four app slots and two test slots across all checkouts. T
 ```bash
 ./scripts/dev-test.sh                  # lanes/default
 ./scripts/dev-test.sh --lane A         # lanes/A, likewise B and C
-./scripts/local-test.sh --filter Foo   # lanes/test
-./scripts/local-test.sh --second       # lanes/test2 for an overlapping invocation
+./scripts/local-test.sh --filter Foo   # first available of lanes/test and lanes/test2
+./scripts/local-test.sh --second       # optional, wait specifically for lanes/test2
 ./scripts/build_native_app.sh release  # release
 ./scripts/release-preprod.sh           # preprod
 ```
 
 Each dev slot reuses SwiftPM scratch and keeps Xcode DerivedData under `xcodebuild/<app>-<configuration>` inside the slot. Dev `--release` stays in its lane. Explicit `MUESLI_XCODEBUILD_DERIVED_DATA` wins. To reuse an existing warm directory, create a symlink at the unused `lanes/<slot>` pointing to it. The resolver uses the physical path. Preserve those targets across worktree cleanup.
 
-A busy slot fails immediately. Wait or choose another available slot. Avoid concurrent packaging in the same checkout. Never point different slots at the same scratch or DerivedData directory. The locks coordinate these scripts only. Direct SwiftPM commands require an explicit `--scratch-path` and exclusive use. Rebuild when switching checkouts to avoid running a stale binary. Do not allocate a cache per PR.
+Tests try both slots automatically and retry every five seconds when both are occupied. An explicit scratch override uses the primary lock only. A busy dev app lane still fails immediately. Avoid concurrent packaging in the same checkout. Never point different slots at the same scratch or DerivedData directory. The locks coordinate these scripts only. Direct SwiftPM commands require an explicit `--scratch-path` and exclusive use. Rebuild when switching checkouts to avoid running a stale binary. Do not allocate a cache per PR.
 
 Run `python3 scripts/test_lane_cache.py` to check routing, overrides and locking without installing an app.
 

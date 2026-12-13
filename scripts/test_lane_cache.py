@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ class LaneCacheTests(unittest.TestCase):
 
     def invoke(self, *cmd, tree=0, status=42, **env):
         result = subprocess.run(["./scripts/" + cmd[0], *cmd[1:]], cwd=self.trees[tree],
-                                env={**self.env, **env}, text=True, capture_output=True)
+                                env={**self.env, **env}, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -86,11 +87,29 @@ class LaneCacheTests(unittest.TestCase):
             self.assertIn("busy", self.invoke("dev-test.sh", "--lane", "A", status=1))
             self.assertFalse((self.home / "stop-attempt").exists())
             self.invoke("dev-test.sh", "--lane", "B")
-        with (locks / "test.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertIn("busy", self.invoke("local-test.sh", status=1))
-            self.invoke("local-test.sh", "--second")
-        self.invoke("local-test.sh")
+
+    def test_automatic_fallback_and_retry(self):
+        locks = self.cache / ".lane-locks"
+        locks.mkdir(parents=True)
+        with (locks / "test.lock").open("a") as first, (locks / "test2.lock").open("a") as second:
+            fcntl.flock(first, fcntl.LOCK_EX)
+            out = self.invoke("local-test.sh", "--filter", "Foo", tree=1)
+            self.assertIn(f"--scratch-path {self.cache}/lanes/test2 --filter Foo", out)
+            fcntl.flock(second, fcntl.LOCK_EX)
+            with subprocess.Popen(["./scripts/local-test.sh"], cwd=self.trees[0], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stderr], [], [], 10)[0])
+                    self.assertIn("Waiting", proc.stderr.readline())
+                    self.assertIsNone(proc.poll())
+                    fcntl.flock(first, fcntl.LOCK_UN)
+                    out, err = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 42, err)
+                    self.assertIn(f"--scratch-path {self.cache}/lanes/test\n", out)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        self.assertEqual({p.name for p in locks.iterdir()}, {"test.lock", "test2.lock"})
 
 
 if __name__ == "__main__":
