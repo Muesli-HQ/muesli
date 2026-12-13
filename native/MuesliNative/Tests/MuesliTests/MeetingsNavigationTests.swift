@@ -1,5 +1,6 @@
 import Testing
 import AppKit
+import AVFoundation
 import Foundation
 import MuesliCore
 import SQLite3
@@ -1390,6 +1391,110 @@ struct MeetingsNavigationTests {
         #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
     }
 
+    @Test("stuck meeting recovery repairs unclosed staged WAV and attaches savedRecordingPath (#829)")
+    func recoverStagedMeetingRecordingAfterStuckStop() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Stuck Stop Meeting", calendarEventID: nil, startTime: Date())
+        try store.appendLiveTranscriptCheckpoints(meetingID: id, entries: [
+            LiveTranscriptCheckpointEntry(
+                timestampLabel: "00:00:01",
+                speaker: "You",
+                startSeconds: 1,
+                endSeconds: 3,
+                text: "Recovered transcript line"
+            )
+        ])
+        let meeting = try #require(try store.meeting(id: id))
+
+        // Simulate an unclosed staged WAV (header dataSize = 0, raw PCM flushed to disk)
+        // left behind when MeetingSession.stop() hung and the app was force-quit.
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-stuck.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000, 2000, -2000, 1500, -1500]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        let reference = MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        )
+        try reference.write(beside: stagedURL)
+
+        // Also place a foreign-DB staged file and an empty 44-byte staged file to verify scoping.
+        let foreignStaged = stagingDir.appendingPathComponent("foreign.wav")
+        try unclosedWAV.write(to: foreignStaged)
+        try MeetingRecordingRecoveryReference(
+            meetingID: 999,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path + ".other"
+        ).write(beside: foreignStaged)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .always
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+        controller.recoverStaleLiveMeetings()
+
+        let recoveredMeeting = try #require(try store.meeting(id: id))
+        #expect(recoveredMeeting.status == .completed)
+        #expect(recoveredMeeting.rawTranscript.contains("Recovered transcript line"))
+        let savedPath = try #require(recoveredMeeting.savedRecordingPath)
+        let savedURL = URL(fileURLWithPath: savedPath)
+        #expect(savedURL.deletingLastPathComponent().lastPathComponent == "meeting-recordings")
+        #expect(savedURL.pathExtension == "wav")
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: savedURL).path))
+        // Foreign staged file must remain untouched.
+        #expect(FileManager.default.fileExists(atPath: foreignStaged.path))
+        // Repaired WAV header must be readable by AVAudioFile with the full PCM length.
+        let audioFile = try AVAudioFile(forReading: savedURL)
+        #expect(audioFile.length == AVAudioFramePosition(pcmSamples.count))
+    }
+
+    @Test("staged recovery discards staged audio when retention policy is switched to never")
+    func recoverStagedMeetingRecordingHonorsNeverPolicy() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Opted Out Meeting", calendarEventID: nil, startTime: Date())
+        let meeting = try #require(try store.meeting(id: id))
+
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-optout.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        try MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        ).write(beside: stagedURL)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .never
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
+    }
+
     @Test("pending model deletion blocks retry until all mutation leases end")
     func modelMutationExcludesRetry() throws {
         let store = try makeStore()
@@ -2014,19 +2119,199 @@ struct MeetingsNavigationTests {
         #expect(storedMeeting.formattedNotes == "## Summary\nFollow-up items discussed.")
     }
 
-    @Test("resummary context strips appended written notes section")
-    func resummaryContextStripsWrittenNotesSection() {
-        let meeting = makeMeeting(
-            id: 909,
-            title: "Resummarize",
-            formattedNotes: "## Summary\n- Decision captured\n\n### Written notes\n\n- User typed this",
-            status: .completed,
-            manualNotes: "- User typed this"
-        )
+    @Test("legacy combined documents remain unchanged and are not matched")
+    func legacyNotesRemainIntact() {
+        let combined = "## Summary\nDiscussed pricing tiers\n\n### Written notes\n\nPricing"
+        let meeting = makeMeeting(id: 909, title: "Legacy", formattedNotes: combined, manualNotes: "Pricing")
+        #expect(MuesliController.notesContextForResummary(meeting) == combined)
+        #expect(MuesliController.manualNotesForResummary(meeting).isEmpty)
+        #expect(!meeting.hasSeparateUserNotes)
+    }
 
-        let context = MuesliController.notesContextForResummary(meeting)
+    @Test("replacing a legacy summary retains both documents and never replays deleted references")
+    func replacingLegacySummaryPreservesSources() throws {
+        let store = try makeStore()
+        let activeImage = "![Image](muesli-note-image:\(UUID().uuidString)?width=320)"
+        let oldImage = "![Image](muesli-note-image:\(UUID().uuidString))"
+        let visible = "## Notes\r\nDiscussed pricing tiers\r\n" + activeImage
+        let historical = "Pricing\n" + oldImage
+        let date = Date()
+        let record = SyncTextRecord(id: UUID().uuidString, kind: .meeting, title: "Legacy",
+            text: "Transcript", summaryText: visible, manualNotes: historical, createdAt: date,
+            updatedAt: date, durationSeconds: 1, wordCount: 1)
+        _ = try store.upsertSyncedTextRecord(record)
+        let id = try #require(try store.recentMeetings().first?.id)
+        func save(_ summary: String) throws {
+            try store.updateMeetingSummary(id: id, title: "Legacy", formattedNotes: summary,
+                selectedTemplateID: "auto", selectedTemplateName: "Auto", selectedTemplateKind: .auto, selectedTemplatePrompt: "")
+        }
+        try save("Provider returned text only")
+        let first = try #require(try store.meeting(id: id))
+        #expect(first.hasSeparateUserNotes)
+        #expect(first.formattedNotes == "Provider returned text only")
+        #expect(first.manualNotes == visible)
+        #expect(first.previousNotes == historical)
+        #expect(MuesliController.notesContextForResummary(first) == nil)
+        #expect(MuesliController.manualNotesForResummary(first) == visible)
+        let export = MeetingExporter.buildMarkdown(meeting: first, content: .fullMeeting)
+        #expect(export.contains(visible) && export.contains(historical))
+        try store.updateMeetingManualNotes(id: id, manualNotes: "Edited source with no images")
+        try save("Another summary")
+        let next = try #require(try store.meeting(id: id))
+        #expect(next.previousNotes == historical)
+        #expect(MuesliController.manualNotesForResummary(next) == "Edited source with no images")
+        #expect(MuesliController.notesContextForResummary(next) == nil)
+    }
 
-        #expect(context == "## Summary\n- Decision captured")
+    @Test("re-transcription retains the completed document even while processing")
+    func retranscriptionRetainsLegacyDocument() throws {
+        let store = try makeStore()
+        let date = Date()
+        let visible = "Old notes\n![Image](muesli-note-image:\(UUID().uuidString))"
+        let legacy = SyncTextRecord(id: UUID().uuidString, kind: .meeting, title: "Legacy",
+            text: "Transcript", summaryText: visible, manualNotes: "", createdAt: date,
+            updatedAt: date, durationSeconds: 1, wordCount: 1)
+        _ = try store.upsertSyncedTextRecord(legacy)
+        let id = try #require(try store.recentMeetings().first?.id)
+        try store.updateMeetingStatus(id: id, status: .processing)
+        try store.updateMeetingTranscriptAndSummary(id: id, rawTranscript: "Updated transcript",
+            formattedNotes: "Generated replacement", selectedTemplateID: "auto", selectedTemplateName: "Auto",
+            selectedTemplateKind: .auto, selectedTemplatePrompt: "", originalStatus: .completed)
+        let stored = try #require(try store.meeting(id: id))
+        #expect(stored.status == .completed)
+        #expect(stored.manualNotes == visible)
+        #expect(stored.previousNotes == "")
+        #expect(MuesliController.manualNotesForResummary(stored) == visible)
+    }
+
+    @Test("finishing a legacy resume keeps live written notes editable and the previous document accessible")
+    func completingLegacyResumePreservesSources() throws {
+        let store = try makeStore()
+        let date = Date()
+        let combined = "Original combined doc\n![Image](muesli-note-image:\(UUID().uuidString))"
+        let live = "Written during resume\r\n![Image](muesli-note-image:\(UUID().uuidString)?width=240)"
+        let record = SyncTextRecord(id: UUID().uuidString, kind: .meeting, title: "Legacy",
+            text: "Prior transcript", summaryText: combined, manualNotes: "Prior manual notes",
+            createdAt: date, updatedAt: date, durationSeconds: 1, wordCount: 1)
+        _ = try store.upsertSyncedTextRecord(record)
+        let id = try #require(try store.recentMeetings().first?.id)
+        _ = try store.prepareMeetingForResume(id: id)
+        try store.updateMeetingSummary(id: id, title: "Legacy", formattedNotes: combined,
+            selectedTemplateID: "auto", selectedTemplateName: "Auto", selectedTemplateKind: .auto,
+            selectedTemplatePrompt: "", replacingSummary: false)
+        #expect(try store.meeting(id: id)?.hasSeparateUserNotes == false)
+        try store.updateMeetingManualNotes(id: id, manualNotes: live)
+        try store.completeLiveMeeting(id: id, title: "Resumed", calendarEventID: nil, startTime: date, endTime: date,
+            rawTranscript: "Prior and new transcript", formattedNotes: "New AI summary", micAudioPath: nil, systemAudioPath: nil)
+        let finished = try #require(try store.meeting(id: id))
+        #expect(finished.hasSeparateUserNotes)
+        #expect(finished.status == .completed)
+        #expect(finished.manualNotes == live)
+        #expect(finished.previousNotes == combined)
+        #expect(finished.formattedNotes == "New AI summary")
+        #expect(MuesliController.manualNotesForResummary(finished) == live)
+        #expect(MeetingDetailView.copyContent(for: finished, content: .userNotes).contains(live))
+        let export = MeetingExporter.buildMarkdown(meeting: finished, content: .fullMeeting)
+        #expect(export.contains(combined) && export.contains(live) && export.contains("New AI summary"))
+    }
+
+    @Test("new summaries use exact current user notes and exclude older generated content")
+    func separateNotesAreAuthoritative() {
+        let removed = "![Image](muesli-note-image:\(UUID().uuidString))"
+        let current = "Pricing\r\nSecond  line\n![Image](muesli-note-image:\(UUID().uuidString))"
+        let meeting = makeMeeting(id: 910, title: "New", formattedNotes: "## Summary\nDiscussed pricing tiers\n" + removed,
+            manualNotes: current, notesLayoutVersion: 1)
+        #expect(MuesliController.notesContextForResummary(meeting) == nil)
+        #expect(MuesliController.manualNotesForResummary(meeting) == current)
+        #expect(!MuesliController.manualNotesForResummary(meeting).contains(removed))
+        #expect(MeetingDetailView.copyContent(for: meeting, content: .userNotes).contains(current))
+        let exported = MeetingExporter.buildMarkdown(meeting: meeting, content: .fullMeeting)
+        #expect(exported.contains("## Your notes\n" + current))
+        #expect(exported.contains(meeting.formattedNotes))
+    }
+
+    @Test("cleared user notes stay empty after summarization")
+    func separateNotesStayDeleted() throws {
+        let store = try makeStore()
+        let id = try store.createLiveMeeting(title: "Test", calendarEventID: nil, startTime: Date())
+        let original = "First line\nSecond line\n![Image](muesli-note-image:\(UUID().uuidString))"
+        try store.updateMeetingManualNotes(id: id, manualNotes: original)
+        try store.updateMeetingSummary(id: id, title: "Test", formattedNotes: "## Summary\n" + original,
+            selectedTemplateID: "auto", selectedTemplateName: "Auto", selectedTemplateKind: .auto, selectedTemplatePrompt: "")
+        #expect(try store.meeting(id: id)?.manualNotes == original)
+        try store.updateMeetingManualNotes(id: id, manualNotes: "")
+        let meeting = try #require(try store.meeting(id: id))
+        #expect(meeting.hasSeparateUserNotes)
+        #expect(MuesliController.manualNotesForResummary(meeting).isEmpty)
+        #expect(MuesliController.notesContextForResummary(meeting) == nil)
+    }
+
+    @Test("sync preserves separated notes and accepts legacy metadata")
+    func separatedNotesSync() throws {
+        let store = try makeStore()
+        let date = Date()
+        var record = SyncTextRecord(id: UUID().uuidString, kind: .meeting, title: "Synced",
+            text: "Transcript", summaryText: "Generated", manualNotes: "User notes",
+            previousNotes: "Preserved document", notesLayoutVersion: 1, createdAt: date, updatedAt: date, durationSeconds: 1, wordCount: 1)
+        #expect(try store.upsertSyncedTextRecord(record))
+        let first = try #require(try store.recentMeetings().first)
+        #expect(first.hasSeparateUserNotes)
+        #expect(first.manualNotes == "User notes")
+        record.updatedAt = date.addingTimeInterval(1)
+        record.notesLayoutVersion = nil
+        record.previousNotes = nil
+        record.summaryText = "Updated summary"
+        #expect(try store.upsertSyncedTextRecord(record))
+        let updated = try #require(try store.meeting(id: first.id))
+        #expect(updated.hasSeparateUserNotes)
+        #expect(updated.manualNotes == "User notes")
+        #expect(updated.formattedNotes == "Updated summary")
+        #expect(updated.previousNotes == "Preserved document")
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any])
+        object["notesLayoutVersion"] = "unknown"
+        let decoded = try JSONDecoder().decode(SyncTextRecord.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(decoded.notesLayoutVersion == nil)
+        #expect(decoded.manualNotes == record.manualNotes)
+    }
+
+    @Test("schema upgrade leaves legacy meeting documents byte-for-byte intact")
+    func legacyNotesMigration() throws {
+        let store = try makeStore()
+        let id = try store.createLiveMeeting(title: "Legacy fixture", calendarEventID: nil, startTime: Date())
+        let original = "Pricing\r\n![Image](muesli-note-image:\(UUID().uuidString))"
+        let combined = "## Summary\nDiscussed pricing tiers\n" + original
+        try store.updateMeetingManualNotes(id: id, manualNotes: original)
+        try store.updateMeetingNotes(id: id, formattedNotes: combined)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        // Synthetic fixture only: emulate the pre-column schema.
+        #expect(sqlite3_exec(db, "ALTER TABLE meetings DROP COLUMN notes_layout_version", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let reopened = DictationStore(databaseURL: store.resolvedDatabaseURL)
+        try reopened.migrateIfNeeded()
+        let legacy = try #require(try reopened.meeting(id: id))
+        #expect(!legacy.hasSeparateUserNotes)
+        #expect(legacy.manualNotes == original)
+        #expect(legacy.formattedNotes == combined)
+    }
+
+    @Test("legacy serialized meetings decode without the layout marker")
+    func legacyMeetingDecoding() throws {
+        let legacy = makeMeeting(id: 911, title: "Legacy", manualNotes: "Original")
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
+        object.removeValue(forKey: "notesLayoutVersion")
+        let decoded = try JSONDecoder().decode(MeetingRecord.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(!decoded.hasSeparateUserNotes)
+        #expect(decoded.manualNotes == legacy.manualNotes)
+        #expect(decoded.formattedNotes == legacy.formattedNotes)
+        object["notesLayoutVersion"] = "invalid"
+        #expect(try JSONDecoder().decode(MeetingRecord.self, from: JSONSerialization.data(withJSONObject: object)).notesLayoutVersion == 0)
+    }
+
+    @Test("unfinished meeting resummary retains current manual notes")
+    func unfinishedMeetingUsesManualNotes() {
+        let meeting = makeMeeting(id: 913, title: "Draft", formattedNotes: "", status: .failed, manualNotes: "Current draft")
+        #expect(MuesliController.manualNotesForResummary(meeting) == "Current draft")
     }
 
     @Test("startup recovery preserves stale live meetings with notes")
@@ -2265,6 +2550,33 @@ struct MeetingsNavigationTests {
         #expect(persisted.quilModel == controller.config.quilModel)
         #expect(persisted.resolvedDictationProvider == .local)
         #expect(persisted.openRouterDictationModel == "provider/transcribe")
+    }
+
+    @Test("Settings loads OpenRouter presets before the first picker visit")
+    func settingsLoadsOpenRouterPresets() async throws {
+        let directory = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = makeTestConfigStore(supportDirectory: directory)
+        store.save(AppConfig())
+        let probe = OpenRouterCatalogVisibilityProbe()
+        let client = OpenRouterModelCatalogClient { request in
+            await probe.recordRequest()
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let data = Data(#"{"data":[{"id":"test/text","name":"Test","context_length":128000,"pricing":{"prompt":"0","completion":"0"},"architecture":{"output_modalities":["text"]}}]}"#.utf8)
+            return (data, response)
+        }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: try makeStore(), configStore: store, openRouterModelCatalogClient: client
+        )
+        let id = "summary_openrouter_model"
+        #expect(controller.appState.openRouterSummaryModels.isEmpty)
+        _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "test/text"))
+        #expect(try store.readSavedSettings().openRouterModel == "test/text")
+        let result = try await controller.handleSettingsRequest(.init(.get, id: id), fromMeetingChat: true)
+        let detail = try #require(try JSONSerialization.jsonObject(with: result) as? [String: Any])
+        #expect((detail["choices"] as? [[String: Any]])?.first?["id"] as? String == "test/text")
+        #expect(await probe.requestCount == 1)
     }
 
     @Test("OpenRouter transcription catalog stays hidden until authentication")
@@ -2515,13 +2827,13 @@ struct MeetingsNavigationTests {
         controller.updateConfig {
             $0.sttBackend = BackendOption.parakeetMultilingual.backend
             $0.sttModel = BackendOption.parakeetMultilingual.model
-            $0.meetingTranscriptionBackend = BackendOption.cohereTranscribe.backend
-            $0.meetingTranscriptionModel = BackendOption.cohereTranscribe.model
+            $0.meetingTranscriptionBackend = BackendOption.medASR.backend
+            $0.meetingTranscriptionModel = BackendOption.medASR.model
         }
 
         #expect(controller.appState.selectedMeetingTranscriptionBackend.supportsMeetingTranscription)
-        #expect(controller.appState.config.meetingTranscriptionBackend != BackendOption.cohereTranscribe.backend)
-        #expect(controller.appState.config.meetingTranscriptionModel != BackendOption.cohereTranscribe.model)
+        #expect(controller.appState.config.meetingTranscriptionBackend != BackendOption.medASR.backend)
+        #expect(controller.appState.config.meetingTranscriptionModel != BackendOption.medASR.model)
         #expect(controller.config.meetingTranscriptionBackend == controller.appState.selectedMeetingTranscriptionBackend.backend)
         #expect(controller.config.meetingTranscriptionModel == controller.appState.selectedMeetingTranscriptionBackend.model)
     }
@@ -2531,7 +2843,8 @@ struct MeetingsNavigationTests {
         title: String,
         formattedNotes: String = "## Summary",
         status: MeetingStatus = .completed,
-        manualNotes: String = ""
+        manualNotes: String = "",
+        notesLayoutVersion: Int = 0
     ) -> MeetingRecord {
         MeetingRecord(
             id: id,
@@ -2547,6 +2860,7 @@ struct MeetingsNavigationTests {
             systemAudioPath: nil,
             status: status,
             manualNotes: manualNotes,
+            notesLayoutVersion: notesLayoutVersion,
             selectedTemplateID: MeetingTemplates.autoID,
             selectedTemplateName: "Auto",
             selectedTemplateKind: .auto,

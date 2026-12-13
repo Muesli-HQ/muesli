@@ -335,6 +335,9 @@ struct MeetingsView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .accessibilityLabel("Meetings view")
+                .onChange(of: showsPeople) { _, opened in
+                    if opened { ProductAnalytics.event(.meeting_people, .opened) }
+                }
                 .frame(maxWidth: 240)
                 .frame(maxWidth: .infinity, alignment: .center)
 
@@ -724,7 +727,7 @@ struct MeetingsView: View {
                 calendarOccurrence: event.resolvedCalendarOccurrence
             )
         case .joinOnly:
-            controller.joinOnly(meetingURL: meetingURL, endDate: event.endDate)
+            controller.joinOnly(meetingURL: meetingURL, endDate: event.endDate, calendarOccurrence: event.resolvedCalendarOccurrence)
         case .recordOnly:
             controller.recordOnly(
                 title: event.title,

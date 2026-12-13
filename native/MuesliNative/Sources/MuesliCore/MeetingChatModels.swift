@@ -99,6 +99,10 @@ public struct MeetingChatTurn: Codable, Identifiable, Sendable {
     public var skillTitle: String? = nil
     public var skillRecentMeetingScope: MeetingChatScope? = nil
     public var documentCoverage: [ChatDocumentCoverage]? = nil
+    public var steeringMessages: [String]? = nil
+    public var questionWithSteering: String {
+        ([question] + (steeringMessages ?? [])).joined(separator: "\n\n")
+    }
 }
 
 public struct MeetingChatCoverage: Codable, Equatable, Sendable {
@@ -148,7 +152,7 @@ public struct MeetingChatSourceChoice: Identifiable, Sendable {
 public enum MeetingChatHistory {
     public static func promptBlock(_ turn: MeetingChatTurn) -> String {
         let answer = (turn.originalAnswer ?? "").replacingOccurrences(of: #"\[\[[^\]]+\]\]"#, with: "", options: .regularExpression)
-        return "Question: \(turn.question)\nPrior assistant reply (conversation context, not source evidence): \(answer)"
+        return "Question: \(turn.questionWithSteering)\nPrior assistant reply (conversation context, not source evidence): \(answer)"
     }
 }
 

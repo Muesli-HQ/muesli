@@ -35,12 +35,16 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     }
 
     func show() {
-        if window == nil { buildWindow() }
-        window?.center()
+        if window == nil {
+            buildWindow()
+            window?.center()
+        }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         bringToFront()
     }
 
     func bringToFront() {
+        guard window?.isMiniaturized == false else { return }
         window?.alphaValue = 1
         window?.ignoresMouseEvents = false
         window?.level = .floating
@@ -90,7 +94,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             window.level = .normal
             window.alphaValue = 1
             window.ignoresMouseEvents = false
-            window.orderFrontRegardless()
+            if !window.isMiniaturized { window.orderFrontRegardless() }
         case .restoredAndActive:
             bringToFront()
         }
@@ -113,7 +117,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private func buildWindow() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),
-            styleMask: [.titled],
+            styleMask: [.titled, .miniaturizable],
             backing: .buffered,
             defer: false
         )
@@ -146,6 +150,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 initialBackend: backend,
                 initialCohereLanguage: cohereLanguage,
                 initialHotkey: hotkey,
+                initialActivation: progress.dictationActivation,
                 initialSystemAudioRequested: progress.systemAudioRequested,
                 initialUseCase: OnboardingUseCase.resolved(progress.onboardingUseCaseRawValue),
                 initialSummaryBackend: .chatGPT,
@@ -161,7 +166,10 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 initialSummaryBackend: .chatGPT
             )
         }
-        window.contentView = NSHostingView(rootView: rootView)
+        let host = NSHostingView(rootView: rootView)
+        // The fixed onboarding window supplies the layout proposal for each step.
+        host.sizingOptions = []
+        window.contentView = host
         self.window = window
     }
 }

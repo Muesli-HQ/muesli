@@ -1,3 +1,4 @@
+import FluidAudio
 import AppKit
 import MuesliCore
 
@@ -5,15 +6,47 @@ import MuesliCore
 /// once; MuesliSettingControl renders it and CUA discovers it automatically.
 @MainActor
 extension MuesliController {
+    /// This permission belongs to the connection manifest shared with the CLI.
+    /// Construct definitions only for the tools displayed in the manual inspector.
+    static func mcpGrantDefinition(store: MCPConnectionStore, item: MCPConnection, tool: MCPToolInfo,
+                                   current: @escaping () -> MCPConnection?,
+                                   didSave: @escaping (MCPConnection) -> Void,
+                                   refresh: @escaping () -> Void) -> MuesliSetting {
+        func value(in connection: MCPConnection?) -> String {
+            connection?.tools.contains(where: { $0.name == tool.name }) == true ? "on" : "off"
+        }
+        return MuesliSetting(publicDiscovery: .init(id: "mcp_tool_grants", label: "MCP tool permissions"),
+            id: "mcp_grant:\(item.id):\(tool.name)", label: tool.name,
+            choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in value(in: current()) }, unavailable: { _ in nil },
+            apply: { choice in
+                do {
+                    let saved = try await store.perform { store in
+                        let tools = item.tools.filter { $0.name != tool.name } + (choice == "on" ? [tool] : [])
+                        return try store.setTools(tools, for: item)
+                    }
+                    didSave(saved)
+                } catch {
+                    refresh()
+                    throw error
+                }
+            }, readPersisted: {
+                defer { refresh() }
+                let saved = try await store.perform { try $0.connection(item.id) }
+                return value(in: saved)
+            }, voiceRestriction: "Change MCP tool permissions manually in Settings.")
+    }
+
     func setPrivateMode(_ enabled: Bool) {
         guard ContentPrivacy.shared.isEnabled != enabled else { return }
         ContentPrivacy.shared.setEnabled(enabled)
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         UserDefaults.standard.set(enabled, forKey: ContentPrivacy.preferenceKey)
         resetChatForPrivacyTransition()
         appState.privateMode = enabled
         configureRecapClock()
         visualMemory.configureAmbient(config, audioFallbackActive: isMeetingRecording() && !config.useCoreAudioTap)
-        CotypistService.shared.privacyChanged()
+        AutoTypeService.shared.privacyChanged()
     }
 
     func privateModeDefinition() -> MuesliSetting {
@@ -21,7 +54,8 @@ extension MuesliController {
             choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
             read: { _ in self.appState.privateMode ? "on" : "off" },
             unavailable: { _ in nil },
-            apply: { self.setPrivateMode($0 == "on") })
+            apply: { self.setPrivateMode($0 == "on") },
+            readPersisted: { UserDefaults.standard.bool(forKey: ContentPrivacy.preferenceKey) ? "on" : "off" })
     }
 
     func setAnonymousAnalyticsDisabled(_ disabled: Bool) {
@@ -76,8 +110,8 @@ extension MuesliController {
                 switch Mode(rawValue: selection) {
                 case .toggle:
                     let candidate = capturedShortcut ?? self.config.dictationHotkey
-                    return candidate.isCombination ? nil : "Choose a modifier + key before enabling Press to toggle."
-                case .pushToTalk: return nil
+                    return candidate.isCombination ? nil : "Choose a combination or F13–F20 before enabling Press to toggle."
+                case .pushToTalk: return self.config.dictationHotkey.isStandaloneDictationKey ? ShortcutHotkeyPolicy.standaloneKeyModeMessage : nil
                 case nil: return "Unknown dictation recording mode."
                 }
             },
@@ -99,7 +133,7 @@ extension MuesliController {
     /// Voice applies to selected transcription models; manual model cards can
     /// also configure a shared preference before switching to another model.
     private func voiceTranscriptionModels() -> [(backend: String, model: String)] {
-        var models = [(config.sttBackend, config.sttModel)]
+        var models = selectedDictationProvider == .local ? [(config.sttBackend, config.sttModel)] : []
         // The saved meeting model is only a recovery fallback when live speech
         // produces the final transcript; it must not restrict active dictation.
         if !(config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript) {
@@ -164,9 +198,7 @@ extension MuesliController {
                 switch model {
                 case .gguf(let option): return (availability.map { $0.postProcessorIDs.contains(option.id) } ?? option.isDownloaded) && option.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible cleanup model first."
                 case .gemma4(let model):
-                    guard BackendOption.gemma4LiteRT(model).isCompatible() else {
-                        return "Gemma cleanup requires macOS 15 or later."
-                    }
+                    if let prerequisite = self.modelSetupPrerequisite(for: .gemma4LiteRT(model)) { return prerequisite.message }
                     return (availability.map { $0.gemmaIDs.contains(model.rawValue) } ?? Gemma4LiteRTModelStore.isAvailableLocally(model: model)) && TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible Gemma cleanup model first."
                 }
             }) { value in
@@ -179,7 +211,9 @@ extension MuesliController {
         return settings
     }
 
-    func settingsDefinitions(dictationToggleShortcut: HotkeyConfig? = nil, availability: SettingsModelAvailability? = nil) -> [MuesliSetting] {
+    func settingsDefinitions(dictationToggleShortcut: HotkeyConfig? = nil, availability: SettingsModelAvailability? = nil,
+                             manualRecordingMinutes: Int? = nil,
+                             selectedDisplays: [String: String]? = nil) -> [MuesliSetting] {
         typealias Choice = MuesliSetting.Choice
         var settings: [MuesliSetting] = []
         func add(_ id: String, _ label: String, _ choices: [Choice],
@@ -285,11 +319,14 @@ extension MuesliController {
             read: { $0.timeTurnerEnabled ? "on" : "off" },
             voiceRestriction: "Enable continuous screen history manually in Timeline.") { value in
                 if value == "on" {
-                    guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+                    guard self.timeTurnerPermissionsAreGranted() else {
                         throw MuesliSettings.Failure.rejected("Complete Time Turner setup: Screen Recording and Accessibility are required.")
                     }
+                    try self.persistTimeTurnerCaptureSettings { $0.timeTurnerEnabled = true }
+                } else {
+                    // Stop a live capture immediately, even when persistence fails.
+                    self.updateConfig { $0.timeTurnerEnabled = false }
                 }
-                self.updateConfig { $0.timeTurnerEnabled = value == "on" }
             }
         toggle("time_turner_pause_on_inactivity", "Pause when inactive", \.timeTurnerPauseOnInactivity)
         let recapConfig = config.timeTurnerGenerationConfig
@@ -336,6 +373,16 @@ extension MuesliController {
             toggle(source.settingID, "Daily recap: " + source.label, source.configKey)
         }
 
+        add("time_turner_capture_scope", "Capture", TimeTurnerCaptureScope.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+            read: { $0.timeTurnerCaptureScope }, unavailable: { value in
+                value == "selected_displays" && (selectedDisplays ?? self.config.timeTurnerSelectedDisplays).isEmpty
+                    ? "Choose displays in Time Turner settings first." : nil
+            }) { value in
+                try self.persistTimeTurnerCaptureSettings {
+                    $0.timeTurnerCaptureScope = value
+                    if let selectedDisplays { $0.timeTurnerSelectedDisplays = selectedDisplays }
+                }
+            }
         textMenu("time_turner_interval", "Check screen every", ["2", "5", "10", "30", "60"].map {
             Choice(id: $0, label: "\($0) seconds")
         }, \.timeTurnerInterval)
@@ -362,6 +409,14 @@ extension MuesliController {
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)
+        toggle("fetch_invite_document_titles", "Fetch titles from document providers", \.fetchInviteDocumentTitles)
+        toggle("show_invite_documents", "Links from the invite", \.showInviteDocuments)
+        add("calendar_menu_label", "Meeting label", CalendarMenuLabelStyle.allCases.map {
+            Choice(id: $0.rawValue, label: $0.title)
+        }, read: { $0.calendarMenuLabelStyle.rawValue }) { value in
+            guard let style = CalendarMenuLabelStyle(rawValue: value) else { return }
+            self.updateConfig { $0.calendarMenuLabelStyle = style }
+        }
         toggle("show_floating_indicator", "Always show floating indicator", \.showFloatingIndicator) { enabled in
             self.updateConfig { $0.showFloatingIndicator = enabled }
             self.refreshIndicatorVisibility()
@@ -425,11 +480,27 @@ extension MuesliController {
                 }, shortcutAssignment: target))
         }
         settings.append(recordingModeDefinition(capturedShortcut: dictationToggleShortcut))
-        toggle("cua_shortcut", "Computer use shortcut enabled", \.enableComputerUseHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateComputerUseHotkeyEnabled($0)) }
-        toggle("meeting_shortcut", "Meeting recording shortcut enabled", \.enableMeetingRecordingHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateMeetingRecordingHotkeyEnabled($0)) }
+        func shortcutToggle(_ shortcut: OptionalShortcut, label: String, needsPermissions: Bool = true,
+                            apply: @escaping (Bool) -> ShortcutHotkeyUpdateResult) {
+            let requestAccess: (() -> Void)? = needsPermissions ? { self.requestSettingsPermissions() } : nil
+            func unavailable(_ enabled: Bool) -> String? {
+                if enabled && self.config[keyPath: shortcut.target.keyPath] == .unassigned { return shortcut.assignmentPrompt }
+                return needsPermissions ? shortcutPermission(enabled) : nil
+            }
+            toggle(shortcut.toggleID, label, shortcut.enabled, requestPermission: requestAccess,
+                   unavailable: unavailable, apply: { try checkShortcut(apply($0)) })
+            settings[settings.count - 1].shortcutCapturePreparation = { value in
+                value == "on" && self.config[keyPath: shortcut.target.keyPath] == .unassigned ? shortcut.target : nil
+            }
+        }
+        shortcutToggle(.computerUse, label: "Computer use shortcut enabled", apply: self.updateComputerUseHotkeyEnabled)
+        shortcutToggle(.meeting, label: "Meeting recording shortcut enabled", apply: self.updateMeetingRecordingHotkeyEnabled)
         toggle("push_to_talk", "Push to talk dictation", \.enablePushToTalk, requestPermission: self.requestPushToTalkSettingsPermissions, unavailable: { self.settingsShortcutPermission(enabled: $0, pushToTalk: true) }) { enabled in
-            if self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) == .needsPermissions {
+            switch self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) {
+            case .shortcutConflict(let message): throw MuesliSettings.Failure.rejected(message)
+            case .needsPermissions:
                 throw MuesliSettings.Failure.rejected("Push to talk needs permission. Complete setup in Settings before using the shortcut.")
+            case .enabled, .alreadyEnabled, .disabled: break
             }
         }
         toggle("double_tap_dictation", "Double tap dictation", \.enableDoubleTapDictation)
@@ -475,6 +546,15 @@ extension MuesliController {
             }) { value in
                 self.updateConfig { $0.computerUsePlannerModel = value == ComputerUsePlannerClient.defaultModel ? "" : value }
             }
+        toggle("retain_long_dictation_audio", "Keep long dictation recordings", \.retainLongDictationAudio)
+        let recordingMinutes = Set([1, 2, 3, 4, 5, 10, 15, 30, 60, config.dictationAudioThresholdMinutes]
+            + [manualRecordingMinutes].compactMap { $0 }.filter { $0 >= 1 }).sorted()
+        add("dictation_audio_threshold_minutes", "Keep dictation audio longer than",
+            recordingMinutes.map { Choice(id: String($0), label: $0 == 1 ? "1 minute" : "\($0) minutes") },
+            read: { String($0.dictationAudioThresholdMinutes) }) { value in
+                guard let minutes = Int(value), minutes >= 1 else { return }
+                self.updateConfig { $0.dictationAudioThresholdMinutes = minutes }
+            }
         toggle("dictionary_suggestions", "Dictionary correction suggestions", \.enableDictionaryCorrectionPrompts,
                requestPermission: self.showPermissionsSettings,
                unavailable: { $0 && !AXIsProcessTrusted() ? "Grant Accessibility in System Settings to enable dictionary suggestions." : nil }) {
@@ -493,77 +573,87 @@ extension MuesliController {
             if !self.config.enableScreenContext { return "Enable app context first." }
             return CGPreflightScreenCaptureAccess() ? nil : "Grant Screen Recording in System Settings to enable screen OCR context."
         })
-        // Cotypist (experimental): its Settings section and input method exist only in builds that bundle it.
-        // Builds without it refuse every Cotypist change, so nothing (a model download included) runs there.
-        let cotypistMissing: String? = (availability?.cotypistAvailable ?? CotypistSetup.isAvailable) ? nil : "Cotypist isn't included in this build."
-        // On only once the Cotypist input source is selected. Turning it on before the user has added
-        // the input source opens Keyboard settings with a guide, and says so instead of claiming "On".
-        add("cotypist_enabled", "Cotypist typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
-            read: { _ in CotypistSetup.shared.state == .on ? "on" : "off" },
-            unavailable: { $0 == "on" ? cotypistMissing : nil }) { value in
-            CotypistSetup.shared.setOn(value == "on")
-            if value == "on", CotypistSetup.shared.state == .addingInputSource {
+        // AutoType (experimental): its Settings section and input method exist only in builds that bundle it.
+        // Builds without it refuse every AutoType change, so nothing (a model download included) runs there.
+        let autoTypeMissing: String? = (availability?.autoTypeAvailable ?? AutoTypeSetup.isAvailable) ? nil : "AutoType isn't included in this build."
+        // On only once the AutoType input source is selected. Turning it on before any model is
+        // downloaded takes the user to Models › AutoType (matching Cleanup and Quill); turning it
+        // on before the user has added the input source opens Keyboard settings with a guide.
+        add("cotypist_enabled", "AutoType typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in AutoTypeSetup.shared.state == .on ? "on" : "off" },
+            voiceUnavailable: { $0 == "on" && self.eligibleAutoTypeModels(availability: availability).isEmpty ? "Download an AutoType model from Models first." : nil },
+            unavailable: { $0 == "on" ? autoTypeMissing : nil }) { value in
+            if value == "on" {
+                let selected = self.config.autoTypeModel
+                if !self.isAutoTypeModelAvailable(selected) {
+                    if let fallback = self.eligibleAutoTypeModels().first {
+                        self.updateConfig { $0.autoTypeModel = fallback }
+                    } else {
+                        self.showModels(category: .autoType)
+                        throw CancellationError()
+                    }
+                }
+            }
+            AutoTypeSetup.shared.setOn(value == "on")
+            if value == "on", AutoTypeSetup.shared.state == .addingInputSource {
                 throw MuesliSettings.Failure.rejected(
-                    "Add \(CotypistSetup.displayName) in Keyboard settings to finish turning Cotypist on. It turns on as soon as it's added.")
+                    "Add \(AutoTypeSetup.displayName) in Keyboard settings to finish turning AutoType on. It turns on as soon as it's added.")
             }
         }
-        for app in CotypistQuietApps.candidates(quiet: config.cotypistDisabledApps) {
-            add(CotypistQuietApps.settingID(app.bundleID), "Cotypist quiet in \(app.name)",
+        for app in AutoTypeQuietApps.candidates(quiet: config.autoTypeDisabledApps) {
+            add(AutoTypeQuietApps.settingID(app.bundleID), "AutoType quiet in \(app.name)",
                 [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
-                read: { $0.cotypistDisabledApps.contains(app.bundleID) ? "on" : "off" },
+                read: { $0.autoTypeDisabledApps.contains(app.bundleID) ? "on" : "off" },
                 // App names and bundle IDs are private: voice sees one group until it inspects it.
-                discovery: .init(id: "cotypist_quiet_apps", label: "Keep Cotypist quiet in an app"),
-                unavailable: { _ in cotypistMissing }) { value in
+                discovery: .init(id: "cotypist_quiet_apps", label: "Keep AutoType quiet in an app"),
+                unavailable: { _ in autoTypeMissing }) { value in
                 self.updateConfig { config in
-                    config.cotypistDisabledApps.removeAll { $0 == app.bundleID }
-                    if value == "on" { config.cotypistDisabledApps.append(app.bundleID) }
+                    config.autoTypeDisabledApps.removeAll { $0 == app.bundleID }
+                    if value == "on" { config.autoTypeDisabledApps.append(app.bundleID) }
                 }
             }
         }
-        add("cotypist_model", "Cotypist model", CotypistModel.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
-            read: { $0.cotypistModel.rawValue },
+        add("cotypist_model", "AutoType model", AutoTypeModel.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+            read: { $0.autoTypeModel.rawValue },
             unavailable: { value in
-                if let cotypistMissing { return cotypistMissing }
-                guard let model = CotypistModel(rawValue: value) else { return "Unknown Cotypist model." }
-                return CotypistSetup.shared.state(of: model) == .unavailable ? "\(model.label) isn't available to download yet." : nil
+                if let autoTypeMissing { return autoTypeMissing }
+                guard let model = AutoTypeModel(rawValue: value) else { return "Unknown AutoType model." }
+                return self.isAutoTypeModelAvailable(model, availability: availability) ? nil : "Download \(model.label) from Models first."
             }) { value in
-            guard let model = CotypistModel(rawValue: value) else { return }
-            self.updateConfig { $0.cotypistModel = model }
-            CotypistSetup.shared.download(model)
-            CotypistService.shared.modelChanged()
+            guard let model = AutoTypeModel(rawValue: value) else { return }
+            self.updateConfig { $0.autoTypeModel = model }
+            AutoTypeService.shared.modelChanged()
         }
-        menu("cotypist_length", "Cotypist suggestion length", CotypistSuggestionLength.allCases,
-             \.cotypistSuggestionLength, title: \.label, unavailable: { _ in cotypistMissing })
-        add("cotypist_frequency", "Cotypist suggestion frequency",
-            CotypistFrequency.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
-            read: { $0.cotypistFrequency.rawValue }, presentation: .discreteSlider,
-            unavailable: { _ in cotypistMissing }) { value in
-            guard let frequency = CotypistFrequency(rawValue: value) else { return }
-            self.updateConfig { $0.cotypistFrequency = frequency }
+        menu("cotypist_length", "AutoType suggestion length", AutoTypeSuggestionLength.allCases,
+             \.autoTypeSuggestionLength, title: \.label, unavailable: { _ in autoTypeMissing })
+        add("cotypist_frequency", "AutoType suggestion frequency",
+            AutoTypeFrequency.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+            read: { $0.autoTypeFrequency.rawValue }, presentation: .discreteSlider,
+            unavailable: { _ in autoTypeMissing }) { value in
+            guard let frequency = AutoTypeFrequency(rawValue: value) else { return }
+            self.updateConfig { $0.autoTypeFrequency = frequency }
         }
-        toggle("cotypist_complete_words", "Cotypist finishes half-typed words", \.cotypistCompleteWords,
-               unavailable: { _ in cotypistMissing })
-        menu("cotypist_word_pause", "Cotypist pause before completing a word", CotypistWordPause.allCases,
-             \.cotypistWordPause, title: \.label, unavailable: { _ in cotypistMissing })
-        toggle("cotypist_screen_context", "Cotypist uses on-screen text", \.cotypistUseScreenContext,
+        toggle("cotypist_complete_words", "AutoType finishes half-typed words", \.autoTypeCompleteWords,
+               unavailable: { _ in autoTypeMissing })
+        menu("cotypist_word_pause", "AutoType pause before completing a word", AutoTypeWordPause.allCases,
+             \.autoTypeWordPause, title: \.label, unavailable: { _ in autoTypeMissing })
+        toggle("cotypist_screen_context", "AutoType uses on-screen text", \.autoTypeUseScreenContext,
                requestPermission: self.showPermissionsSettings,
-               unavailable: { cotypistMissing ?? ($0 && !CGPreflightScreenCaptureAccess() ? "Grant Screen Recording in System Settings so Cotypist can read on-screen text." : nil) })
+               unavailable: { autoTypeMissing ?? ($0 && !CGPreflightScreenCaptureAccess() ? "Grant Screen Recording in System Settings so AutoType can read on-screen text." : nil) })
 
         add("dictation_provider", "Dictation provider", DictationProvider.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.dictationProvider }) { value in
             if let provider = DictationProvider(rawValue: value) { self.selectDictationProvider(provider) }
         }
-        let backends = BackendOption.compatibleOptions()
+        let compatibleBackends = BackendOption.discoverableOptions
+        let backends = compatibleBackends.filter(\.supportsDictation)
         func backendID(_ option: BackendOption) -> String { option.backend + ":" + option.model }
         add("dictation_model", "Dictation model", backends.map { .init(id: backendID($0), label: $0.label) },
             read: { ($0.dictationProvider == DictationProvider.local.rawValue ? "" : "fallback:") + $0.sttBackend + ":" + $0.sttModel }, unavailable: { value in
                 guard let option = backends.first(where: { backendID($0) == value }) else {
                     return "Unknown dictation model."
                 }
-                if let reason = option.incompatibilityReason() { return reason }
-                if option == .medASR, !self.medASRTerms.isAccepted {
-                    return "Review and accept MedASR's terms in Models first."
-                }
+                if let prerequisite = self.modelSetupPrerequisite(for: option) { return prerequisite.message }
                 guard (availability?.contains(option) ?? option.isDownloaded) else { return "Download this dictation model from Models first." }
                 if !TranscriptCleanupBackendOption.resolved(self.config.postProcessorBackend).isCompatible(with: option) {
                     return "This model conflicts with the selected cleanup backend. Change cleanup first."
@@ -574,6 +664,24 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        var pairs = [Choice(id: "en-en", label: "English transcription")]
+        for language in CanaryLanguage.allCases where language != .english {
+            let code = language.rawValue
+            let name = Locale.current.localizedString(forLanguageCode: code) ?? code
+            pairs.append(.init(id: code + "-" + code, label: name + " transcription"))
+            pairs.append(.init(id: "en-" + code, label: "English → " + name))
+            pairs.append(.init(id: code + "-en", label: name + " → English"))
+        }
+        let canary = FluidCatalogModel.canary.option
+        add("canary_language_pair", "Canary transcription and translation", pairs, read: { $0.canaryPair },
+            activation: .init(label: canary.label, targets: [.init(id: "dictation_model", label: "Dictation")],
+                              compatibleChoices: { _ in [backendID(canary)] },
+                              unavailable: { _ in
+                                  self.selectedDictationProvider == .local && self.selectedBackend == canary
+                                      ? nil : "Activate Canary for dictation or save this language choice for later."
+                              })) { value in
+            self.updateConfig { $0.canaryPair = value }
+        }
         textMenu("parakeet_language", "Parakeet language", ParakeetLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.parakeetLanguage)
         textMenu("qwen_language", "Qwen language", Qwen3AsrLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.qwen3AsrLanguage)
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },
@@ -621,19 +729,26 @@ extension MuesliController {
             ("meeting_microphone", "Meeting microphone", \AppConfig.meetingInputDeviceUID, selectMeetingInputDeviceUID)
         ] {
             let devices = cachedDictationInputDevices()
-            add(id, label, [Choice(id: "automatic", label: "Automatic")] + devices.map { .init(id: $0.uid, label: $0.name) },
-                read: { $0[keyPath: key] ?? "automatic" }, unavailable: { value in
+            let choices = [Choice(id: "automatic", label: "Automatic")] + devices.map { .init(id: $0.uid, label: $0.name) }
+            add(id, label, choices,
+                read: { cfg in
+                    guard let uid = cfg[keyPath: key], !uid.isEmpty,
+                          self.cachedDictationInputDevices().contains(where: { $0.uid == uid }) else {
+                        return "automatic"
+                    }
+                    return uid
+                }, unavailable: { value in
                     value == "automatic" || self.cachedDictationInputDevices().contains(where: { $0.uid == value }) ? nil : "This microphone is no longer available."
                 }) { setter($0 == "automatic" ? nil : $0) }
         }
 
         toggle("transcript_cleanup", "AI transcript cleanup", \.enablePostProcessor, apply: setPostProcessorEnabled)
-        toggle("feedback_capture", "Vidshot", \.enableFeedbackCapture) { try checkShortcut(self.updateFeedbackCaptureEnabled($0)) }
+        shortcutToggle(.vidshot, label: "Vidshot", needsPermissions: false, apply: self.updateFeedbackCaptureEnabled)
         add("feedback_capture_draw_modifier", "Draw modifier", FeedbackCaptureDrawModifier.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.feedbackCaptureDrawModifier.rawValue }) { value in
                 if let modifier = FeedbackCaptureDrawModifier(rawValue: value) { self.setFeedbackCaptureDrawModifier(modifier) }
             }
-        toggle("quill", "Quill rewrite selected text", \.enableQuilMode, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateQuilModeEnabled($0)) }
+        shortcutToggle(.quil, label: "Quill rewrite selected text", apply: self.updateQuilModeEnabled)
         add("cleanup_source", "Cleanup source", TranscriptCleanupBackendOption.all.filter { !$0.isGemma4LiteRT }.map { .init(id: $0.backend, label: $0.label) },
             read: { TranscriptCleanupBackendOption.resolved($0.postProcessorBackend).isOnDevice ? TranscriptCleanupBackendOption.local.backend : $0.postProcessorBackend }) { value in
                 self.selectPostProcessorBackend(.resolved(value))
@@ -643,6 +758,7 @@ extension MuesliController {
             voiceRestriction: "Prompt settings can only be changed manually in Settings.") { self.selectTranscriptCleanupPrompt(id: $0) }
         settings.append(contentsOf: cleanupModelDefinitions(availability: availability))
 
+        toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting transcripts and notes", \.useVocabularyInMeetingTranscripts)
         toggle("meeting_hover_transcript", "Show meeting transcript on hover", \.showMeetingTranscriptOnIndicatorHover)
         toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings)
         toggle("auto_export_meetings", "Auto-export meetings", \.autoExportMarkdownEnabled)
@@ -668,15 +784,12 @@ extension MuesliController {
         add("dictation_fallback_model", "Hosted dictation fallback model", backends.filter(\.supportsHostedDictationFallback).map { .init(id: backendID($0), label: $0.label) },
             read: { $0.sttBackend + ":" + $0.sttModel }, unavailable: { value in
                 guard let option = backends.first(where: { backendID($0) == value }) else { return "Unknown dictation model." }
-                if let reason = option.incompatibilityReason() { return reason }
-                if option == .medASR, !self.medASRTerms.isAccepted {
-                    return "Review and accept MedASR's terms in Models first."
-                }
+                if let prerequisite = self.modelSetupPrerequisite(for: option) { return prerequisite.message }
                 return (availability?.contains(option) ?? option.isDownloaded) ? nil : "Download this model first."
             }) { value in
             if let option = backends.first(where: { backendID($0) == value }) { self.selectBackend(option) }
         }
-        let meetingModels = backends.filter(\.supportsMeetingTranscription)
+        let meetingModels = compatibleBackends.filter(\.supportsMeetingTranscription)
         add("meeting_model", "Final meeting transcript model", meetingModels.map { .init(id: backendID($0), label: $0.label) },
             read: { $0.meetingTranscriptionBackend + ":" + $0.meetingTranscriptionModel }, unavailable: { value in
                 if self.config.enableLiveStreamingPartials && self.config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript {
@@ -784,29 +897,38 @@ extension MuesliController {
             self.updateConfig { $0.quilBackend = model.quilBackend.backend; $0.quilModel = model.quilModelID }
             if self.config.enableQuilMode { _ = self.ensureQuilModelIsAvailable() }
         }
-        func thinking(_ id: String, _ label: String, model: @escaping (AppConfig) -> String, key: WritableKeyPath<AppConfig, ReasoningEffort?>) {
-            let efforts = ReasoningEffortPolicy.selectableEfforts(for: model(config))
+        func thinking(
+            _ id: String, _ label: String,
+            policy: @escaping (AppConfig) -> ReasoningEffortPolicy?,
+            model: @escaping (AppConfig) -> String,
+            key: WritableKeyPath<AppConfig, ReasoningEffort?>
+        ) {
+            func choices(_ config: AppConfig) -> [ReasoningEffort] {
+                policy(config)?.selectableEfforts(for: model(config)) ?? []
+            }
+            let efforts = choices(config)
             guard !efforts.isEmpty else { return }
             add(id, label, efforts.map { .init(id: $0.rawValue, label: $0.label) },
-                read: { ReasoningEffortPolicy.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
+                read: { policy($0)?.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
                 presentation: .discreteSlider,
                 unavailable: { value in
-                    ReasoningEffortPolicy.selectableEfforts(for: model(self.config)).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
+                    choices(self.config).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
                 }) { value in self.updateConfig { $0[keyPath: key] = ReasoningEffort(rawValue: value) } }
         }
-        thinking("cua_thinking", "Computer use thinking", model: { ComputerUsePlannerClient.plannerModel(for: $0) }, key: \.computerUseReasoningEffort)
-        thinking("cleanup_thinking", "Transcript cleanup thinking", model: {
-            TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0)
-        }, key: \.transcriptCleanupReasoningEffort)
-        thinking("summary_thinking", "Meeting summary thinking", model: {
-            if $0.meetingSummaryBackend == MeetingSummaryBackendOption.chatGPT.backend {
-                return $0.chatGPTModel.isEmpty ? SummaryModelPreset.chatGPTModels.first?.id ?? "" : $0.chatGPTModel
+        func settingsPolicy(_ backend: String) -> ReasoningEffortPolicy? {
+            switch backend {
+            case LLMBackendOption.openAI.backend: return .openAI
+            case LLMBackendOption.chatGPT.backend: return .chatGPT
+            default: return nil
             }
-            if $0.meetingSummaryBackend == MeetingSummaryBackendOption.openAI.backend {
-                return $0.openAIModel.isEmpty ? SummaryModelPreset.openAIModels.first?.id ?? "" : $0.openAIModel
-            }
-            return ""
-        }, key: \.meetingSummaryReasoningEffort)
+        }
+        thinking("cua_thinking", "Computer use thinking", policy: { _ in .chatGPT },
+            model: ComputerUsePlannerClient.plannerModel(for:), key: \.computerUseReasoningEffort)
+        thinking("cleanup_thinking", "Transcript cleanup thinking", policy: { settingsPolicy($0.postProcessorBackend) },
+            model: { TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0) },
+            key: \.transcriptCleanupReasoningEffort)
+        thinking("summary_thinking", "Meeting summary thinking", policy: { settingsPolicy($0.meetingSummaryBackend) },
+            model: MeetingTextGenerationClient.model, key: \.meetingSummaryReasoningEffort)
         let summaryLimits = Set(MeetingSummaryOutputPolicy.presets + [config.meetingSummaryMaxOutputTokens].compactMap { $0 }).sorted()
         add("summary_output_limit", "Meeting summary output token limit",
             [Choice(id: "0", label: "No added limit (default)")] + summaryLimits.map {

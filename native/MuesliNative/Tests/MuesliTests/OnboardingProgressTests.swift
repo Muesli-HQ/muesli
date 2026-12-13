@@ -5,8 +5,26 @@ import Testing
 @Suite("OnboardingProgress")
 struct OnboardingProgressTests {
 
-    @Test("missing Cohere language defaults to english")
-    func missingCohereLanguageDefaultsToEnglish() throws {
+    @Test("Time Turner uses screen and Accessibility grants, with meeting audio shared on the legacy backend")
+    func timeTurnerPermissionUnion() {
+        var grants = OnboardingPermissionSnapshot(microphone: false, accessibility: true, inputMonitoring: false,
+                                                   systemAudio: false, screenRecording: true)
+        #expect(OnboardingPermissionGate.hasRequiredPermissions(grants, for: .timeTurner))
+        grants.accessibility = false
+        #expect(!OnboardingPermissionGate.hasRequiredPermissions(grants, for: .timeTurner))
+        grants.accessibility = true
+        grants.microphone = true
+        let both = OnboardingUseCase.timeTurner.toggling(.meetings)
+        #expect(OnboardingPermissionGate.hasRequiredPermissions(grants, for: both, useCoreAudioTap: false))
+        #expect(!OnboardingPermissionGate.hasRequiredPermissions(grants, for: both, useCoreAudioTap: true))
+        grants.systemAudio = true
+        #expect(OnboardingPermissionGate.hasRequiredPermissions(grants, for: both, useCoreAudioTap: true))
+        grants.screenRecording = false
+        #expect(!OnboardingPermissionGate.hasRequiredPermissions(grants, for: both, useCoreAudioTap: true))
+    }
+
+    @Test("missing Cohere language defaults to auto")
+    func missingCohereLanguageDefaultsToAuto() throws {
         let json = """
         {
           "schemaVersion": 2,
@@ -24,11 +42,11 @@ struct OnboardingProgressTests {
 
         #expect(progress.selectedBackendKey == BackendOption.cohereTranscribe.backend)
         #expect(progress.selectedModelKey == BackendOption.cohereTranscribe.model)
-        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.english.rawValue)
+        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.auto.rawValue)
     }
 
     @Test("unsupported Cohere language is normalized")
-    func unsupportedCohereLanguageFallsBackToEnglish() throws {
+    func unsupportedCohereLanguageFallsBackToAuto() throws {
         let json = """
         {
           "schemaVersion": 3,
@@ -44,7 +62,7 @@ struct OnboardingProgressTests {
 
         let progress = try JSONDecoder().decode(OnboardingProgress.self, from: Data(json.utf8))
 
-        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.english.rawValue)
+        #expect(progress.selectedCohereLanguageCode == CohereTranscribeLanguage.auto.rawValue)
     }
 
     @Test("missing onboarding use case defaults to dictation")
@@ -100,6 +118,16 @@ struct OnboardingProgressTests {
 
         #expect(decoded.hotkey == chord)
         #expect(decoded.hotkey.label == "⌃⌥Space")
+    }
+
+    @Test("A standalone function key resumes in toggle mode")
+    func standaloneToggleRoundTrip() throws {
+        let key = HotkeyConfig.combination(modifiers: [], keyCode: 90)
+        let draft = OnboardingProgress(currentStep: 4, userName: "", selectedBackendKey: "fluidaudio",
+                                       selectedModelKey: "", hotkey: key, dictationActivation: .toggle)
+        let decoded = try JSONDecoder().decode(OnboardingProgress.self, from: JSONEncoder().encode(draft))
+        #expect(decoded.dictationActivation == .toggle)
+        #expect(decoded.hotkey == key)
     }
 
     @Test("legacy and invalid onboarding shortcuts resume with a live hotkey")
@@ -403,6 +431,9 @@ struct OnboardingProgressTests {
 
         var everythingGranted = everythingWithoutAccessibility
         everythingGranted.accessibility = true
+        #expect(!OnboardingPermissionGate.hasRequiredPermissions(everythingGranted, for: .everything))
+        #expect(OnboardingPermissionGate.hasRequiredPermissions(everythingGranted, for: .resolved("everything")))
+        everythingGranted.screenRecording = true
         #expect(OnboardingPermissionGate.hasRequiredPermissions(everythingGranted, for: .everything))
     }
 }

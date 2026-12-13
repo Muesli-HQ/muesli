@@ -5,9 +5,18 @@ import MuesliCore
 /// File-transcription models whose implementations live in the app library.
 /// Stable command-line names are separate from provider repository identifiers.
 public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
+    case muesliPro = "muesli-pro"
+    case muesliLite = "muesli-lite"
+    case fluidSpeechPro = "fluid-speech-pro"
+    case nemotronUnified = "nemotron-unified"
+    case nemotronLite = "nemotron-3.5-transcribe-lite"
+    case barkClean = "bark-3.0-clean"
+    case canary = "canary-1b-v2"
+    case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
+    case cohereNano = "cohere-transcribe-nano"
     case bodhanCore = "bodhan-core"
     case bodhanFlex = "bodhan-flex"
     case bodhanCoreInt8 = "bodhan-core-int8"
@@ -17,9 +26,18 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
 
     var backend: BackendOption {
         switch self {
+        case .muesliPro: .muesliProASR
+        case .muesliLite: .muesliLiteASR
+        case .fluidSpeechPro: FluidCatalogModel.speechPro.option
+        case .nemotronUnified: FluidCatalogModel.unified.option
+        case .nemotronLite: FluidCatalogModel.lite.option
+        case .barkClean: FluidCatalogModel.barkClean.option
+        case .canary: FluidCatalogModel.canary.option
+        case .lfmAudio: FluidCatalogModel.lfm.option
         case .appleSpeech: .appleSpeechAnalyzer
         case .medASR: .medASR
         case .cohere: .cohereTranscribe
+        case .cohereNano: .cohereTranscribeNano
         case .bodhanCore: .bodhanCore
         case .bodhanFlex: .bodhanFlex
         case .bodhanCoreInt8: .bodhanCoreInt8
@@ -29,12 +47,20 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
         }
     }
 
+    public static func supportsCanaryPair(_ value: String) -> Bool { CanaryLanguagePair.parse(value) != nil }
+
     public var modelID: String { backend.model }
 
     public func unavailabilityReason(
         currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     ) -> String? {
-        backend.incompatibilityReason(currentOSVersion: currentOSVersion)
+        if (self == .muesliPro || self == .muesliLite) && !MuesliProASR.isSupportedHardware {
+            return "\(backend.label) requires Apple Silicon on macOS 15 or later."
+        }
+        if (self == .cohere || self == .cohereNano) && !CohereTranscribeModel.isSupportedHardware {
+            return "\(backend.label) requires Apple Silicon on macOS 15 or later."
+        }
+        return backend.incompatibilityReason(currentOSVersion: currentOSVersion)
     }
 }
 
@@ -55,7 +81,10 @@ public enum NativeFileTranscriber {
         wavURL: URL,
         model: NativeFileTranscriptionModel,
         progress: @escaping (String) -> Void,
-        medASRLicense: MedASRLicense = .shared
+        medASRLicense: MedASRLicense = .shared,
+        canaryPair: String = "en-en",
+        diarize: Bool = false,
+        language: String? = nil
     ) async throws -> String {
         try Task.checkCancellation()
         if let reason = model.unavailabilityReason() {
@@ -65,16 +94,53 @@ public enum NativeFileTranscriber {
             if let message { progress(message) }
         }
         switch model {
+        case .muesliPro, .muesliLite:
+            guard #available(macOS 15, *), MuesliProASR.isSupportedHardware,
+                  let entry = MuesliProASRModel(rawValue: model.modelID) else {
+                throw unsupported(model)
+            }
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: report)
+            }
+            try Task.checkCancellation()
+            do {
+                let text = try await MuesliProASR.transcribe(url: wavURL, model: entry, cleanup: true)
+                await MuesliProASR.unload()
+                return text
+            } catch {
+                await MuesliProASR.unload()
+                throw error
+            }
+        case .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio:
+            guard #available(macOS 15, *), let entry = FluidCatalogModel(rawValue: model.modelID) else {
+                throw unsupported(model)
+            }
+            let runtime = try await ManagedASRModelDownloader.loadValidated(entry.plan, progress: report) {
+                try await FluidCatalogRuntime(entry, directory: $0)
+            }
+            try Task.checkCancellation()
+            guard entry == .lite else { return try await runtime.decode(wavURL, canaryPair).text }
+            let result = try await MeetingRecordingTranscriber().transcribe(
+                url: wavURL, preserveWordTimes: true, infer: { try await runtime.decode($0, canaryPair) },
+                progress: { _, _ in })
+            if diarize && !result.text.isEmpty {
+                let speakers = try await FluidCatalogRuntime.diarize(wavURL) { _ in }
+                return AudioFileImportController.formatTranscriptWithSpeakers(
+                    transcription: result, diarizationSegments: speakers, meetingStart: Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 0)))
+            }
+            return result.text
         case .appleSpeech:
             guard #available(macOS 26, *), AppleSpeechAnalyzerTranscriber.isSupportedOnCurrentSystem else {
                 throw NativeFileTranscriptionError.unavailable(AppleSpeechAnalyzerError.unavailable.localizedDescription)
             }
             let transcriber = AppleSpeechAnalyzerTranscriber.shared
-            _ = try await transcriber.prepare(progress: report)
+            let locale = language.map { Locale(identifier: $0 == "zh" ? "zh-CN" : $0) } ?? .current
+            _ = try await transcriber.prepare(requestedLocale: locale, progress: report)
             try Task.checkCancellation()
             // SpeechAnalyzer streams the file directly; don't impose the small
             // replay windows required by fixed-context transcription engines.
-            return try await transcriber.transcribe(wavURL: wavURL).text
+            return try await transcriber.transcribe(wavURL: wavURL, requestedLocale: locale).text
         case .medASR:
             let transcriber = MedASRTranscriber(license: medASRLicense)
             do {
@@ -86,13 +152,27 @@ public enum NativeFileTranscriber {
                 await transcriber.shutdown()
                 throw error
             }
-        case .cohere:
-            guard #available(macOS 15, *) else { throw unsupported(model) }
+        case .cohere, .cohereNano:
+            guard #available(macOS 15, *), CohereTranscribeModel.isSupportedHardware else {
+                throw unsupported(model)
+            }
+            let cohereModel = CohereTranscribeModel.resolved(model.modelID)
             return try await transcribeCohereRecording(wavURL: wavURL) { url in
                 let transcriber = CohereTranscribeTranscriber()
-                try await transcriber.prepare(progress: report)
-                try Task.checkCancellation()
-                return try await transcriber.transcribe(wavURL: url).text
+                do {
+                    try await transcriber.prepare(model: cohereModel, progress: report)
+                    try Task.checkCancellation()
+                    let result = try await transcriber.transcribe(
+                        wavURL: url,
+                        model: cohereModel,
+                        language: .resolved(language)
+                    )
+                    await transcriber.shutdown()
+                    return result.text
+                } catch {
+                    await transcriber.shutdown()
+                    throw error
+                }
             }
         case .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8:
             guard #available(macOS 15, *) else { throw unsupported(model) }

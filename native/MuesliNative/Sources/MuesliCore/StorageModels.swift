@@ -52,6 +52,8 @@ public struct SyncTextRecord: Identifiable, Codable, Sendable, Equatable {
     public var speakerTranscript: String?
     public var summaryText: String?
     public var manualNotes: String?
+    public var previousNotes: String?
+    public var notesLayoutVersion: Int?
     public var source: String?
     /// Platform origin for UI badges lives in `source`; this preserves the
     /// local capture subtype such as dictation, cua, meeting, or audio_import.
@@ -71,6 +73,37 @@ public struct SyncTextRecord: Identifiable, Codable, Sendable, Equatable {
     public var cloudSystemFields: Data?
     public var followUpToRecordName: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, title, text, speakerTranscript, summaryText, manualNotes, previousNotes, notesLayoutVersion, source, localSource, meetingStatus, engineIdentifier, createdAt, updatedAt, startedAt, endedAt, durationSeconds, wordCount, isDeleted, cloudChangeTag, cloudSystemFields, followUpToRecordName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.kind = try c.decode(SyncTextRecordKind.self, forKey: .kind)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.speakerTranscript = try c.decodeIfPresent(String.self, forKey: .speakerTranscript)
+        self.summaryText = try c.decodeIfPresent(String.self, forKey: .summaryText)
+        self.manualNotes = try c.decodeIfPresent(String.self, forKey: .manualNotes)
+        self.previousNotes = try c.decodeIfPresent(String.self, forKey: .previousNotes)
+        self.notesLayoutVersion = (try? c.decode(Int.self, forKey: .notesLayoutVersion))
+        self.source = try c.decodeIfPresent(String.self, forKey: .source)
+        self.localSource = try c.decodeIfPresent(String.self, forKey: .localSource)
+        self.meetingStatus = try c.decodeIfPresent(MeetingStatus.self, forKey: .meetingStatus)
+        self.engineIdentifier = try c.decodeIfPresent(String.self, forKey: .engineIdentifier)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt)
+        self.endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt)
+        self.durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        self.wordCount = try c.decode(Int.self, forKey: .wordCount)
+        self.isDeleted = try c.decode(Bool.self, forKey: .isDeleted)
+        self.cloudChangeTag = try c.decodeIfPresent(String.self, forKey: .cloudChangeTag)
+        self.cloudSystemFields = try c.decodeIfPresent(Data.self, forKey: .cloudSystemFields)
+        self.followUpToRecordName = try c.decodeIfPresent(String.self, forKey: .followUpToRecordName)
+    }
+
     public init(
         id: String,
         kind: SyncTextRecordKind,
@@ -79,6 +112,8 @@ public struct SyncTextRecord: Identifiable, Codable, Sendable, Equatable {
         speakerTranscript: String? = nil,
         summaryText: String? = nil,
         manualNotes: String? = nil,
+        previousNotes: String? = nil,
+        notesLayoutVersion: Int? = nil,
         source: String? = nil,
         localSource: String? = nil,
         meetingStatus: MeetingStatus? = nil,
@@ -101,6 +136,8 @@ public struct SyncTextRecord: Identifiable, Codable, Sendable, Equatable {
         self.speakerTranscript = speakerTranscript
         self.summaryText = summaryText
         self.manualNotes = manualNotes
+        self.previousNotes = previousNotes
+        self.notesLayoutVersion = notesLayoutVersion
         self.source = source
         self.localSource = localSource
         self.meetingStatus = meetingStatus
@@ -168,6 +205,13 @@ public struct DictationRecord: Identifiable, Codable, Sendable {
     public let targetAppName: String?
     public let targetAppBundleID: String?
     public let computerUseTrace: ComputerUseTraceRecord?
+    public internal(set) var hasRetainedAudio = false
+    public internal(set) var waveformPreview: Data?
+    // Recording availability is local to this database, including after a text sync.
+    private enum CodingKeys: String, CodingKey {
+        case id, timestamp, durationSeconds, rawText, appContext, wordCount, source
+        case targetAppName, targetAppBundleID, computerUseTrace
+    }
 
     public init(
         id: Int64,
@@ -194,8 +238,8 @@ public struct DictationRecord: Identifiable, Codable, Sendable {
     }
 }
 
-/// One Cotypist typeahead suggestion shown to the user and what happened to it.
-public struct CotypistSuggestionEvent: Sendable, Equatable {
+/// One AutoType typeahead suggestion shown to the user and what happened to it.
+public struct AutoTypeSuggestionEvent: Sendable, Equatable {
     public enum Outcome: String, Sendable {
         /// Tab took all of it (possibly after some words were taken one at a time).
         case accepted
@@ -244,7 +288,7 @@ public struct CotypistSuggestionEvent: Sendable, Equatable {
 }
 
 /// Accepted suggestion text and the sentence it completed.
-public struct CotypistAcceptance: Sendable, Equatable {
+public struct AutoTypeAcceptance: Sendable, Equatable {
     public let contextBefore: String
     public let text: String
 
@@ -254,22 +298,22 @@ public struct CotypistAcceptance: Sendable, Equatable {
     }
 }
 
-/// A run of Cotypist use in one app: what was accepted there, for the timeline. A session stays
+/// A run of AutoType use in one app: what was accepted there, for the timeline. A session stays
 /// open while suggestions keep coming in that app; a quiet spell starts a new one.
-public struct CotypistSessionRecord: Identifiable, Sendable, Equatable {
+public struct AutoTypeSessionRecord: Identifiable, Sendable, Equatable {
     public let id: Int64
     public let timestamp: String
     public let lastActivityAt: String
     public let targetAppName: String
     public let targetAppBundleID: String
     /// Accepted suggestions in order, each with the sentence it completed.
-    public let acceptances: [CotypistAcceptance]
+    public let acceptances: [AutoTypeAcceptance]
     public let wordsAccepted: Int
     public let suggestionsShown: Int
     public let suggestionsAccepted: Int
 
     public init(id: Int64, timestamp: String, lastActivityAt: String, targetAppName: String, targetAppBundleID: String,
-                acceptances: [CotypistAcceptance], wordsAccepted: Int, suggestionsShown: Int, suggestionsAccepted: Int) {
+                acceptances: [AutoTypeAcceptance], wordsAccepted: Int, suggestionsShown: Int, suggestionsAccepted: Int) {
         self.id = id
         self.timestamp = timestamp
         self.lastActivityAt = lastActivityAt
@@ -308,7 +352,7 @@ public struct QuillConversationRecord: Identifiable, Sendable {
 public enum TimelineEntry: Identifiable, Sendable {
     case dictation(DictationRecord)
     case meeting(MeetingRecord)
-    case cotypist(CotypistSessionRecord)
+    case autoType(AutoTypeSessionRecord)
     case quill(QuillConversationRecord)
     case vidshot(FeedbackCaptureRecord)
 
@@ -318,7 +362,7 @@ public enum TimelineEntry: Identifiable, Sendable {
             return "dictation:\(record.id)"
         case .meeting(let record):
             return "meeting:\(record.id)"
-        case .cotypist(let record):
+        case .autoType(let record):
             return "cotypist:\(record.id)"
         case .quill(let record):
             return "quill:\(record.id)"
@@ -333,7 +377,7 @@ public enum TimelineEntry: Identifiable, Sendable {
             return record.timestamp
         case .meeting(let record):
             return record.startTime
-        case .cotypist(let record):
+        case .autoType(let record):
             return record.timestamp
         case .quill(let record):
             return record.timestamp
@@ -459,6 +503,11 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
     public let savedRecordingPath: String?
     public let status: MeetingStatus
     public let manualNotes: String
+    /// Inactive legacy document retained on first generation, never used as provider input.
+    public let previousNotes: String?
+    /// 0 preserves legacy combined notes; 1 keeps user notes separate from summaries.
+    public let notesLayoutVersion: Int
+    public var hasSeparateUserNotes: Bool { notesLayoutVersion == 1 }
     public let selectedTemplateID: String?
     public let selectedTemplateName: String?
     public let selectedTemplateKind: MeetingTemplateKind?
@@ -490,6 +539,8 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
         savedRecordingPath: String? = nil,
         status: MeetingStatus = .completed,
         manualNotes: String = "",
+        previousNotes: String? = nil,
+        notesLayoutVersion: Int = 0,
         selectedTemplateID: String? = nil,
         selectedTemplateName: String? = nil,
         selectedTemplateKind: MeetingTemplateKind? = nil,
@@ -514,6 +565,8 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
         self.savedRecordingPath = savedRecordingPath
         self.status = status
         self.manualNotes = manualNotes
+        self.previousNotes = previousNotes
+        self.notesLayoutVersion = notesLayoutVersion
         self.selectedTemplateID = selectedTemplateID
         self.selectedTemplateName = selectedTemplateName
         self.selectedTemplateKind = selectedTemplateKind
@@ -540,6 +593,7 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
         case savedRecordingPath
         case status
         case manualNotes
+        case previousNotes, notesLayoutVersion
         case selectedTemplateID
         case selectedTemplateName
         case selectedTemplateKind
@@ -568,6 +622,8 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
             savedRecordingPath: try c.decodeIfPresent(String.self, forKey: .savedRecordingPath),
             status: (try? c.decode(MeetingStatus.self, forKey: .status)) ?? .completed,
             manualNotes: (try? c.decode(String.self, forKey: .manualNotes)) ?? "",
+            previousNotes: try c.decodeIfPresent(String.self, forKey: .previousNotes),
+            notesLayoutVersion: (try? c.decode(Int.self, forKey: .notesLayoutVersion)) ?? 0,
             selectedTemplateID: try c.decodeIfPresent(String.self, forKey: .selectedTemplateID),
             selectedTemplateName: try c.decodeIfPresent(String.self, forKey: .selectedTemplateName),
             selectedTemplateKind: try c.decodeIfPresent(MeetingTemplateKind.self, forKey: .selectedTemplateKind),
@@ -853,8 +909,8 @@ public struct InsightsSnapshot: Codable, Sendable, Equatable {
     public let meetingWords: [InsightsWordFrequency]
     public let modelUsage: [InsightsUsage]
     public let appUsage: [InsightsUsage]
-    /// Nil when Cotypist accepted nothing in the range.
-    public let cotypist: InsightsCotypistTotals?
+    /// Nil when AutoType accepted nothing in the range.
+    public let autoType: InsightsAutoTypeTotals?
 
     public init(
         range: InsightsRange,
@@ -869,7 +925,7 @@ public struct InsightsSnapshot: Codable, Sendable, Equatable {
         meetingWords: [InsightsWordFrequency],
         modelUsage: [InsightsUsage] = [],
         appUsage: [InsightsUsage] = [],
-        cotypist: InsightsCotypistTotals? = nil
+        autoType: InsightsAutoTypeTotals? = nil
     ) {
         self.range = range
         self.generatedAt = generatedAt
@@ -883,12 +939,12 @@ public struct InsightsSnapshot: Codable, Sendable, Equatable {
         self.modelUsage = modelUsage
         self.appUsage = appUsage
         self.meetingWords = meetingWords
-        self.cotypist = cotypist
+        self.autoType = autoType
     }
 }
 
-/// Cotypist across an Insights range: what it wrote for the user, and how often a suggestion was taken.
-public struct InsightsCotypistTotals: Codable, Sendable, Equatable {
+/// AutoType across an Insights range: what it wrote for the user, and how often a suggestion was taken.
+public struct InsightsAutoTypeTotals: Codable, Sendable, Equatable {
     public let wordsAccepted: Int
     public let suggestionsAccepted: Int
     /// Share of shown suggestions that were taken, at least partly. Untaken suggestions are kept

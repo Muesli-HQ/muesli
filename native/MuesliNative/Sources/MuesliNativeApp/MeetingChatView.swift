@@ -3,6 +3,18 @@ import UniformTypeIdentifiers
 import MuesliCore
 import AIElementsSwift
 
+/// Present dock suggestions in the dashboard, outside the dock's clipped bounds.
+struct DockedChatSuggestions: PreferenceKey {
+    struct Popup {
+        let anchor: Anchor<CGRect>
+        let content: AnyView
+    }
+    static var defaultValue: Popup? { nil }
+    static func reduce(value: inout Popup?, nextValue: () -> Popup?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
 struct MeetingChatView: View {
     let appState: AppState
     let controller: MuesliController
@@ -21,10 +33,14 @@ struct MeetingChatView: View {
         return query
     }
     @State private var showScope = false
+    @State private var showMCPPicker = false
     @State private var showModelPicker = false
     @State private var showFilePicker = false
     @State private var citation: MeetingChatCitation?
-    @State private var deletingChat: UUID?
+    @State private var deletingChats: Set<UUID>?
+    @State private var selectingRecentChats = false
+    @State private var selectedRecentChats: Set<UUID> = []
+    @State private var recentSelectionAnchor: UUID?
     @State private var renamingChat: UUID?
     @State private var newTitle = ""
     private var scrollAnchor: Binding<UUID?> {
@@ -36,6 +52,7 @@ struct MeetingChatView: View {
     @State private var preparedIsDraft = false
     @State private var composerSelection = NSRange(location: 0, length: 0)
     @State private var mentionIndex = 0
+    @State private var connectionChoices: [MeetingChatMCPSelection] = []
     @State private var dismissedMention: MeetingChatMentionQuery?
     @State private var composerFocused = false
     @State private var composerFocusRequest = UUID()
@@ -43,14 +60,31 @@ struct MeetingChatView: View {
     private var mention: MeetingChatMentionQuery? {
         guard !coordinator.isBusy, !coordinator.isUpdatingChat,
               let query = MeetingChatMentionQuery.find(in: coordinator.composerDraft, selection: composerSelection),
+              query.range.location != coordinator.composerMCPSelection?.inlineRange?.location,
               query != dismissedMention else { return nil }
         return query
     }
-    private var mentionMatches: [MeetingChatSourceChoice] {
+    private enum MentionChoice: Identifiable {
+        case connection(MeetingChatMCPSelection)
+        case meeting(MeetingChatSourceChoice)
+
+        var id: String {
+            switch self {
+            case .connection(let selection): "mcp-" + selection.name
+            case .meeting(let meeting): "meeting-" + String(meeting.id)
+            }
+        }
+    }
+
+    private var mentionMatches: [MentionChoice] {
         guard let mention else { return [] }
-        return coordinator.sourceChoices.filter {
+        let connections = connectionChoices.filter {
+            mention.query.isEmpty || $0.name.localizedCaseInsensitiveContains(mention.query)
+        }
+        let meetings = coordinator.sourceChoices.filter {
             mention.query.isEmpty || $0.title.localizedCaseInsensitiveContains(mention.query)
         }
+        return connections.map(MentionChoice.connection) + meetings.map(MentionChoice.meeting)
     }
     private var attachedMeetingIDs: [Int64]? {
         if case .meetings(let ids) = coordinator.scope.selection { return ids }
@@ -59,7 +93,8 @@ struct MeetingChatView: View {
     private var requestConfig: AppConfig { appState.config }
     private var thinkingLabel: String? {
         guard [MeetingSummaryBackendOption.chatGPT.backend, MeetingSummaryBackendOption.openAI.backend].contains(requestConfig.meetingSummaryBackend) else { return nil }
-        return ReasoningEffortPolicy.resolvedEffort(for: MeetingTextGenerationClient.model(requestConfig), preferred: requestConfig.meetingSummaryReasoningEffort)?.label
+        let policy = ReasoningEffortPolicy(rawValue: requestConfig.meetingSummaryBackend)
+        return policy?.resolvedEffort(for: MeetingTextGenerationClient.model(requestConfig), preferred: requestConfig.meetingSummaryReasoningEffort)?.label
     }
     private var scopeLabel: String {
         switch coordinator.scope.selection {
@@ -76,6 +111,10 @@ struct MeetingChatView: View {
         return MeetingChatScopePolicy.suggestedScope(tab: appState.selectedTab,
             navigation: appState.meetingsNavigationState, returnDestination: appState.meetingDetailReturnDestination,
             searchActive: appState.isSearchActive, folderID: appState.selectedFolderID)
+    }
+    private var openMeetingID: Int64? {
+        if case .meetings(let ids) = suggestedScope.selection { return ids.first }
+        return nil
     }
     var body: some View {
         // Share one canonical catalog across every setting control on this surface.
@@ -103,34 +142,47 @@ struct MeetingChatView: View {
             if !docked && coordinator.selectedSessionID == nil {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Chat").font(MuesliTheme.title1())
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24)
+                        HStack {
+                            Text("Chat").font(MuesliTheme.title1())
+                            Spacer()
+                            Menu("Suggested prompts") {
+                                ForEach(MeetingChatQuickAction.allCases) { action in
+                                    Button(action.label) { Task { await prepare(action, name: appState.config.userName) } }
+                                }
+                            }
+                            .menuStyle(.borderlessButton).fixedSize()
+                            .font(MuesliTheme.callout()).disabled(footerControlsDisabled)
+                        }.padding(.horizontal, 24)
                         recentChats
                     }.frame(maxWidth: 752).frame(maxWidth: .infinity)
                         .padding(.top, 40)
                 }
             } else {
                 if !docked || (expanded && (!coordinator.turns.isEmpty || coordinator.isLoadingConversation)) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 28) {
-                            if coordinator.isLoadingConversation {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Loading conversation…").font(MuesliTheme.callout()).foregroundStyle(MuesliTheme.textSecondary)
-                                }.accessibilityElement(children: .combine)
-                            }
-                            ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
-                                if (index == 0 && turn.scope != scope) ||
-                                    (index > 0 && turns[index - 1].scope != turn.scope) {
-                                    Text(turn.scopeLabel ?? "Meeting context changed")
-                                        .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
+                    let liveTurn = coordinator.activeSessionID == coordinator.selectedSessionID ? coordinator.activeTurnID : nil
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 28) {
+                                if coordinator.isLoadingConversation {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Loading conversation…").font(MuesliTheme.callout()).foregroundStyle(MuesliTheme.textSecondary)
+                                    }.accessibilityElement(children: .combine)
                                 }
-                                turnView(turn).id(turn.id)
-                            }
-                        }.scrollTargetLayout().padding(24)
-                            .frame(maxWidth: 752, alignment: .leading).frame(maxWidth: .infinity)
-                    }.scrollPosition(id: scrollAnchor)
-                        .frame(height: docked ? 260 : nil)
+                                ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
+                                    if (index == 0 && turn.scope != scope) ||
+                                        (index > 0 && turns[index - 1].scope != turn.scope) {
+                                        Text(turn.scopeLabel ?? "Meeting context changed")
+                                            .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
+                                    }
+                                    turnView(turn).id(turn.id)
+                                }
+                            }.scrollTargetLayout().padding(24)
+                                .frame(maxWidth: 752, alignment: .leading).frame(maxWidth: .infinity)
+                                .modifier(FollowStreamingAnswer(turnID: liveTurn, scroll: reader))
+                        }.scrollPosition(id: scrollAnchor, anchor: liveTurn == nil ? nil : .bottom)
+                    }
+                        .frame(minHeight: 0, idealHeight: docked ? 260 : nil, maxHeight: docked ? 260 : .infinity)
                         .contentShape(Rectangle())
                         .clipped()
                 }
@@ -168,9 +220,11 @@ struct MeetingChatView: View {
                 citation = nil; controller.showMeetingChatSource(.init(citation: source, sessionID: sessionID))
             }
         }
-        .alert("Delete this chat?", isPresented: Binding(get: { deletingChat != nil }, set: { if !$0 { deletingChat = nil } })) {
-            Button("Delete", role: .destructive) { if let id = deletingChat { Task { await coordinator.deleteChat(id: id) } }; deletingChat = nil }
-            Button("Cancel", role: .cancel) { deletingChat = nil }
+        .alert((deletingChats?.count ?? 0) > 1 ? "Delete \(deletingChats?.count ?? 0) chats?" : "Delete this chat?",
+               isPresented: Binding(get: { deletingChats != nil }, set: { if !$0 { deletingChats = nil } }),
+               presenting: deletingChats) { ids in
+            Button("Delete", role: .destructive) { Task { await coordinator.deleteChats(ids: ids) } }
+            Button("Cancel", role: .cancel) {}
         }
         .alert("Rename chat", isPresented: Binding(get: { renamingChat != nil }, set: { if !$0 { renamingChat = nil } })) {
             TextField("Chat title", text: $newTitle)
@@ -182,7 +236,11 @@ struct MeetingChatView: View {
             Button("Prepare question") { let name = participantName; Task { await prepare(.myNextSteps, name: name) } }.disabled(participantName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { }
         }
-        .onChange(of: coordinator.selectedSessionID) { _, _ in citation = nil; preparedIsDraft = false }
+        .onChange(of: coordinator.selectedSessionID) { _, selection in
+            citation = nil
+            preparedIsDraft = false
+            if selection == nil { coordinator.prepareContextualDraft(scope: suggestedScope) }
+        }
         .onChange(of: coordinator.composerDraft) { _, _ in dismissedMention = nil }
         .fileImporter(isPresented: $showFilePicker, allowedContentTypes: ChatFileReader.supportedContentTypes, allowsMultipleSelection: true) { result in
             if case let .success(urls) = result {
@@ -194,6 +252,14 @@ struct MeetingChatView: View {
                     focusComposer()
                 }
             } else if case let .failure(error) = result { coordinator.errorMessage = error.localizedDescription }
+        }
+        .task(id: mention != nil) {
+            guard mention != nil else { return }
+            let store = coordinator.mcpStore
+            let choices = await Task.detached(priority: .userInitiated) {
+                (try? store.list().filter { !$0.tools.isEmpty }.map(MeetingChatMCPSelection.init)) ?? []
+            }.value
+            if !Task.isCancelled { connectionChoices = choices }
         }
         .onChange(of: mention) { _, _ in mentionIndex = 0 }
         .onChange(of: skillQuery) { _, _ in skillIndex = 0 }
@@ -233,19 +299,6 @@ struct MeetingChatView: View {
             }
                 .buttonStyle(.muesli(.quiet)).help("Recent chats").accessibilityLabel("Recent chats")
                 .popover(isPresented: $showHistory) { history.frame(width: 280, height: 340) }
-            Menu {
-                ForEach(catalog) { skill in
-                    Button(skill.title) { tagSkill(skill, draft: coordinator.composerDraft) }
-                }
-                Divider()
-                Button("New skill…") { skillEditor = SkillEditorDraft() }
-                Button("Import SKILL.md…") { importSkill() }
-            } label: {
-                Label("Skills", systemImage: "sparkles")
-            }
-            .buttonStyle(.muesli(.quiet))
-            .disabled(coordinator.isBusy)
-            .accessibilityIdentifier("chat.historyTasks")
             if docked {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Chat").font(MuesliTheme.font(size: 13, weight: .semibold))
@@ -307,12 +360,9 @@ struct MeetingChatView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 9)
                                 .contentShape(Rectangle())
                         }.buttonStyle(.muesli(coordinator.selectedSessionID == session.id ? .raised : .quiet, shape: .rounded(7), bordered: false, compresses: false))
-                            .disabled(pending != nil)
                             .accessibilityAddTraits(coordinator.selectedSessionID == session.id ? .isSelected : [])
-                            .contextMenu {
-                                Button { renamingChat = session.id; newTitle = session.title } label: { Label { Text("Rename") } icon: { AIIcon(.squarePen) } }
-                                Button(role: .destructive) { deletingChat = session.id } label: { Label { Text("Delete") } icon: { AIIcon(.trash) } }
-                            }
+                            .contextMenu { chatActions(for: session) }
+                            .disabled(pending != nil)
                     }
                 }.padding(.horizontal, 6).padding(.bottom, 12)
             }
@@ -325,25 +375,90 @@ struct MeetingChatView: View {
                 Text("Your conversations will appear here.")
                     .foregroundStyle(MuesliTheme.textSecondary)
             } else {
-                Text("Recent chats").font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary).padding(.top, 16)
+                HStack {
+                    Text("Recent chats").font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
+                    Spacer()
+                    if !selectedRecentChats.isEmpty {
+                        Text("\(selectedRecentChats.count) selected")
+                            .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+                    }
+                    Button(selectingRecentChats ? "Done" : "Select") {
+                        selectingRecentChats.toggle()
+                        selectedRecentChats.removeAll()
+                        recentSelectionAnchor = nil
+                    }
+                    .buttonStyle(.muesli(.quiet)).font(MuesliTheme.callout())
+                    .help("Select chats individually or Shift-click to select a range")
+                }.padding(.top, 16)
                 ForEach(coordinator.sessions) { session in
                     let pending = coordinator.pendingChatMutations[session.id]
-                    Button { coordinator.selectChat(id: session.id) } label: {
+                    let selected = selectedRecentChats.contains(session.id)
+                    Button { clickRecentChat(session.id) } label: {
                         HStack(spacing: 12) {
-                            AIIcon(.clock).foregroundStyle(MuesliTheme.textSecondary)
+                            AIIcon(selected ? .check : .clock)
+                                .foregroundStyle(selected ? MuesliTheme.accentText : MuesliTheme.textSecondary)
                             Text(session.title).lineLimit(1)
                             Spacer()
                             if pending != nil { ProgressView().controlSize(.mini) }
                             Text(pending.map(Self.pendingLabel) ?? session.updatedAt.formatted(.dateTime.month(.abbreviated).day()))
                                 .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textTertiary)
-                        }.padding(.vertical, 8).padding(.horizontal, 8).contentShape(Rectangle())
+                        }.padding(.vertical, 8).padding(.horizontal, 8)
+                            .background(selected ? MuesliTheme.accentSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
                     }.buttonStyle(.muesli(.quiet, compresses: false))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .contextMenu { chatActions(for: session, targets: selected ? selectedRecentChats : [session.id]) }
                         // The fill extends past the text column without shifting it.
                         .padding(.horizontal, -8)
                         .disabled(pending != nil)
                 }
             }
         }.padding(.horizontal, 24).padding(.bottom, 24)
+            .onChange(of: coordinator.sessions.map(\.id)) { _, ids in
+                let hadSelection = !selectedRecentChats.isEmpty
+                selectedRecentChats.formIntersection(ids)
+                if let anchor = recentSelectionAnchor, !ids.contains(anchor) { recentSelectionAnchor = nil }
+                if ids.isEmpty || (hadSelection && selectedRecentChats.isEmpty) { selectingRecentChats = false }
+            }
+            .onDisappear {
+                selectingRecentChats = false
+                selectedRecentChats.removeAll()
+                recentSelectionAnchor = nil
+            }
+    }
+
+    private func clickRecentChat(_ id: UUID) {
+        let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+        guard selectingRecentChats || modifiers.contains(.command) || modifiers.contains(.shift) else {
+            coordinator.selectChat(id: id)
+            return
+        }
+        selectingRecentChats = true
+        if modifiers.contains(.shift), let anchor = recentSelectionAnchor {
+            let order = coordinator.sessions.map(\.id)
+            if let start = order.firstIndex(of: anchor), let end = order.firstIndex(of: id) {
+                let range = order[min(start, end)...max(start, end)].filter { coordinator.pendingChatMutations[$0] == nil }
+                if modifiers.contains(.command) { selectedRecentChats.formUnion(range) }
+                else { selectedRecentChats = Set(range) }
+                return
+            }
+        }
+        if !selectedRecentChats.insert(id).inserted { selectedRecentChats.remove(id) }
+        recentSelectionAnchor = id
+    }
+
+    @ViewBuilder private func chatActions(for session: MeetingChatSession, targets: Set<UUID>? = nil) -> some View {
+        let ids = targets ?? [session.id]
+        if ids.count == 1 {
+            Button {
+                renamingChat = session.id
+                newTitle = session.title
+            } label: { Label { Text("Rename") } icon: { AIIcon(.squarePen) } }
+        }
+        Button(role: .destructive) {
+            deletingChats = ids
+        } label: { Label { Text(ids.count == 1 ? "Delete" : "Delete \(ids.count) chats") } icon: { AIIcon(.trash) } }
+        .disabled(ids.contains { coordinator.pendingChatMutations[$0] != nil })
     }
 
     static func pendingLabel(_ mutation: MeetingChatPendingMutation) -> String {
@@ -356,25 +471,44 @@ struct MeetingChatView: View {
     private var footerControlsDisabled: Bool { coordinator.isBusy || coordinator.isUpdatingChat || coordinator.isPreparingFiles }
 
     private var composerIsCompact: Bool {
-        !composerFocused && coordinator.composerDraft.isEmpty && coordinator.composerFiles.isEmpty && !coordinator.isPreparingFiles
-            && !coordinator.isBusy && !expanded && !showScope && !showModelPicker
+        !composerFocused && coordinator.composerDraft.isEmpty && coordinator.composerFiles.isEmpty
+            && coordinator.composerMCPSelection == nil && !coordinator.isPreparingFiles
+            && !coordinator.isBusy && !expanded && !showScope && !showModelPicker && !showMCPPicker && !showFilePicker
             && coordinator.errorMessage == nil
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let error = coordinator.errorMessage {
-                Text(error).foregroundStyle(MuesliTheme.warningText).font(MuesliTheme.font(.callout)).textSelection(.enabled)
+                if coordinator.needsMeetingSelection, let id = openMeetingID {
+                    Button("Ask about this meeting") {
+                        let draft = coordinator.composerDraft
+                        let selection = coordinator.selectedSessionID
+                        Task {
+                            guard selection == coordinator.selectedSessionID, openMeetingID == id,
+                                  draft == coordinator.composerDraft,
+                                  await coordinator.addMeetingToScope(id: id),
+                                  openMeetingID == id, draft == coordinator.composerDraft else { return }
+                            send()
+                        }
+                    }.buttonStyle(.muesli(.quiet)).disabled(footerControlsDisabled)
+                } else {
+                    Text(error).foregroundStyle(MuesliTheme.warningText).font(MuesliTheme.font(.callout)).textSelection(.enabled)
+                }
             }
-            if let skillQuery { skillSuggestions(skillQuery) }
-            else if let mention { mentionSuggestions(mention) }
-            if coordinator.isBusy && coordinator.activeTurnID == nil {
+            if !docked { composerSuggestions }
+            if coordinator.isBusy && coordinator.activeSessionID == coordinator.selectedSessionID && coordinator.activeTurnID == nil {
                 AIShimmer(coordinator.phase.isEmpty ? "Saving question" : coordinator.phase)
                     .padding(.horizontal, 4).padding(.bottom, 3)
             }
             AIPromptInput(isFocused: composerFocused, isCompact: composerIsCompact, header: {
                 VStack(alignment: .leading, spacing: 6) {
-                    if let ids = attachedMeetingIDs, !ids.isEmpty { attachmentChips(ids) }
+                    let chips = (attachedMeetingIDs ?? []).filter { $0 != openMeetingID }
+                    if !chips.isEmpty { attachmentChips(chips) }
+                    if let selection = coordinator.composerMCPSelection, selection.inlineRange == nil {
+                        AIAttachment(title: selection.name, onRemove: { coordinator.composerMCPSelection = nil })
+                            .help("MCP connection for this message").disabled(footerControlsDisabled)
+                    }
                     if !coordinator.composerFiles.isEmpty { fileChips }
                     if coordinator.isPreparingFiles { ProgressView("Checking attachments…").controlSize(.small) }
                 }
@@ -384,32 +518,22 @@ struct MeetingChatView: View {
                         Text("What’s on your mind? Type / for skills.")
                             .foregroundStyle(MuesliTheme.textTertiary).padding(.leading, 5).padding(.top, 8).allowsHitTesting(false)
                     }
-                    MeetingChatComposerEditor(catalog: catalog, text: $coordinator.composerDraft, selection: $composerSelection,
+                    MeetingChatComposerEditor(catalog: catalog, inlineRange: coordinator.composerMCPSelection?.inlineRange, text: Binding(get: { coordinator.composerDraft },
+                                              set: { coordinator.editComposerDraft($0, pageScope: suggestedScope) }), selection: $composerSelection,
                                               focusRequest: hasRequestedComposerFocus ? composerFocusRequest : nil, undoIdentity: coordinator.composerUndoIdentity, onFocus: { composerFocused = $0 }, onKey: handleComposerKey)
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("Question about saved meetings. Type @ to attach a meeting or / to choose a skill.")
+                        .accessibilityLabel("Question about saved meetings. Type @ for meetings and MCP connections or / for skills.")
+                        .help("Type @ for meetings and connections, or / for skills. Shift-Return inserts a new line.")
                 }
             }, footer: {
                 // Footer actions share a 28pt hit height; padding sits inside each label so
                 // icon/text gaps are clickable and neighbors stay separate targets.
                 HStack(spacing: 2) {
-                    Button { insertMentionTrigger() } label: {
-                        AIIcon(.atSign).frame(width: 28, height: 28)
+                    addContextMenu
+                    if let scopeSummary {
+                        Text(scopeSummary).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+                            .lineLimit(1).help(scopeSummary)
                     }
-                        .buttonStyle(.muesli(.quiet)).help("Attach a meeting with @")
-                        .accessibilityLabel("Attach a meeting").disabled(footerControlsDisabled)
-                    Button { showScope = true } label: {
-                        HStack(spacing: 5) {
-                            AIIcon(.slidersHorizontal)
-                            if attachedMeetingIDs?.isEmpty != false { Text(scopeLabel).font(MuesliTheme.font(.caption)).lineLimit(1) }
-                            if let dates = MeetingChatScopePresentation.dateLabel(coordinator.scope) {
-                                Text(dates).font(MuesliTheme.font(.caption)).lineLimit(1)
-                            }
-                        }.padding(.horizontal, 6).frame(height: 28)
-                    }
-                        .buttonStyle(.muesli(.quiet)).help("Search scope: " + scopeLabel)
-                        .accessibilityLabel("Choose meeting context").accessibilityIdentifier("meeting-chat-scope")
-                        .disabled(footerControlsDisabled)
                     Spacer(minLength: 4)
                     Button { showModelPicker = true } label: {
                         HStack(spacing: 5) {
@@ -425,22 +549,12 @@ struct MeetingChatView: View {
                         .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
                             MeetingChatModelPicker(appState: appState, controller: controller)
                         }
-                    Group {
-                        Menu {
-                            ForEach(MeetingChatQuickAction.allCases) { action in
-                                Button(action.label) { Task { await prepare(action, name: appState.config.userName) } }
-                            }
-                        } label: { AIIcon(.plus) }
-                            .menuStyle(.borderlessButton).fixedSize().help("Prepare a question")
-                            .accessibilityLabel("Prepare a question").disabled(footerControlsDisabled)
-                    }
-                    Button { showFilePicker = true } label: { AIIcon(.paperclip).frame(width: 28, height: 28) }
-                        .buttonStyle(.muesli(.quiet)).foregroundStyle(MuesliTheme.textSecondary)
-                        .help("Attach images, PDFs, Markdown or text without copying the originals")
-                        .accessibilityLabel("Attach files").accessibilityIdentifier("meeting-chat-attach-files")
-                        .disabled(footerControlsDisabled)
                     // Send and Stop share one 32pt circular slot so the footer does not shift.
                     if coordinator.isBusy {
+                        if coordinator.canSteerSelection, !coordinator.composerDraft.isEmpty {
+                            Button("Steer") { steer() }.buttonStyle(.muesli(.quiet))
+                                .help("Return to add guidance · Shift-Return for a new line")
+                        }
                         Button { coordinator.stop() } label: { AIIcon(.square).frame(width: 32, height: 32) }
                             .buttonStyle(.muesli(.secondary, shape: .circle))
                             .help("Stop answer").accessibilityLabel("Stop answer")
@@ -451,13 +565,16 @@ struct MeetingChatView: View {
                         }
                             .buttonStyle(.muesli(.primary, shape: .circle))
                             .accessibilityIdentifier("meeting-chat-send")
-                            .help("Send question").accessibilityLabel("Send question")
+                            .help("Return to send · Shift-Return for a new line").accessibilityLabel("Send question")
                             .disabled(footerControlsDisabled || (coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && coordinator.composerFiles.isEmpty))
                     }
                 }
-                // The @ glyph stays optically aligned with the editor text; its target extends into the inset.
                 .padding(.leading, -6)
             })
+            .anchorPreference(key: DockedChatSuggestions.self, value: .bounds) { anchor in
+                guard docked, skillQuery != nil || mention != nil else { return nil }
+                return .init(anchor: anchor, content: AnyView(composerSuggestions))
+            }
             if !coordinator.composerFiles.isEmpty {
                 Text(MeetingSummaryBackendOption.resolved(appState.config.meetingSummaryBackend) == .gemmaMLX
                     ? "Originals stay in place. Gemma reads requested document text entirely on this Mac."
@@ -465,14 +582,55 @@ struct MeetingChatView: View {
                     .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
                     .lineLimit(nil).layoutPriority(1)
             }
-            if !composerIsCompact {
-                Text("↵ Send · ⇧↵ New line")
-                    .font(MuesliTheme.font(size: 10)).foregroundStyle(MuesliTheme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
         }.frame(maxWidth: .infinity).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 12)
             .frame(maxWidth: .infinity)
     }
+    // Individual meetings already have chips, and the open note supplies its own title.
+    private var scopeSummary: String? {
+        let dates = MeetingChatScopePresentation.dateLabel(coordinator.scope)
+        if case .meetings = coordinator.scope.selection { return dates }
+        return [scopeLabel, dates].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var addContextMenu: some View {
+        Menu {
+            Button { showFilePicker = true } label: {
+                Label("Attach files…", systemImage: "paperclip")
+            }.accessibilityIdentifier("meeting-chat-attach-files")
+            Button { showScope = true } label: {
+                Label("Meeting context…", systemImage: "slider.horizontal.3")
+            }.accessibilityIdentifier("meeting-chat-scope")
+            Button { showMCPPicker = true } label: {
+                Label { Text("MCP connections…") } icon: {
+                    Image(nsImage: MCPConnectionIcon.menuImage)
+                }
+            }.accessibilityIdentifier("meeting-chat-mcp-connections")
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(MuesliTheme.textPrimary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help("Add files, choose meeting context, or use an MCP connection. Current scope: " + scopeLabel)
+        .accessibilityLabel("Add context").accessibilityValue(scopeLabel)
+        .accessibilityIdentifier("meeting-chat-add-context")
+        .disabled(footerControlsDisabled)
+        .popover(isPresented: $showMCPPicker, arrowEdge: .bottom) {
+            MeetingChatMCPPicker(store: coordinator.mcpStore, selected: coordinator.composerMCPSelection?.name, manage: {
+                showMCPPicker = false
+                appState.selectedSettingsPane = .experimental
+                appState.requestsMCPSettings = true
+                controller.openSettingsTab()
+            }) { connection in
+                coordinator.composerMCPSelection = MeetingChatMCPSelection(connection)
+                showMCPPicker = false
+                focusComposer()
+            }
+        }
+    }
+
     private var fileChips: some View {
         filePreviews(coordinator.composerFiles, editable: true)
     }
@@ -510,6 +668,11 @@ struct MeetingChatView: View {
             }
 
         }
+    }
+
+    @ViewBuilder private var composerSuggestions: some View {
+        if let skillQuery { skillSuggestions(skillQuery) }
+        else if let mention { mentionSuggestions(mention) }
     }
 
     private func skillSuggestions(_ query: MuesliSkillQuery) -> some View {
@@ -600,7 +763,7 @@ struct MeetingChatView: View {
     private func tagSkill(_ skill: MuesliHistoryTask, draft: String) {
         let prompt = MuesliSkillInvocation(draft: draft, catalog: catalog)?.prompt ?? draft
         let text = "$" + skill.id + " " + prompt
-        coordinator.composerDraft = text
+        coordinator.editComposerDraft(text, pageScope: suggestedScope)
         composerSelection = NSRange(location: (text as NSString).length, length: 0)
         dismissedSkill = nil
         focusComposer()
@@ -609,41 +772,44 @@ struct MeetingChatView: View {
     private func mentionSuggestions(_ mention: MeetingChatMentionQuery) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Label { Text("Attach a meeting") } icon: { AIIcon(.atSign) }.font(MuesliTheme.font(.caption).weight(.semibold))
+                Label { Text("Meetings and connections") } icon: { AIIcon(.atSign) }.font(MuesliTheme.font(.caption).weight(.semibold))
                 Spacer()
-                Text("↑↓ Choose · ↵ Attach · Esc Close").font(MuesliTheme.font(size: 10)).foregroundStyle(MuesliTheme.textSecondary)
+                Text("↑↓ Choose · ↵ Select · Esc Close").font(MuesliTheme.font(size: 10)).foregroundStyle(MuesliTheme.textSecondary)
             }.padding(12)
             Divider()
             if mentionMatches.isEmpty {
-                Text("No saved meetings match “\(mention.query)”.")
+                Text("No meetings or connections match “\(mention.query)”.")
                     .font(MuesliTheme.font(.callout)).foregroundStyle(MuesliTheme.textSecondary).padding(14)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                ForEach(Array(mentionMatches.enumerated()), id: \.element.id) { index, meeting in
-                    Button { attachMeeting(meeting, mention: mention) } label: {
-                        HStack(spacing: 10) {
-                            AIIcon(.fileText).foregroundStyle(MuesliTheme.textSecondary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(meeting.title).font(MuesliTheme.font(size: 13, weight: .medium)).lineLimit(1)
-                                Text(meeting.startDate, format: .dateTime.month(.abbreviated).day().year())
-                                    .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
+                            ForEach(Array(mentionMatches.enumerated()), id: \.element.id) { index, choice in
+                                Button { chooseMention(choice, query: mention) } label: {
+                                    HStack(spacing: 10) {
+                                        switch choice {
+                                        case .meeting(let meeting):
+                                            AIIcon(.fileText)
+                                            mentionLabel(meeting.title, detail: meeting.startDate.formatted(date: .abbreviated, time: .omitted))
+                                            Spacer()
+                                            if attachedMeetingIDs?.contains(meeting.id) == true { AIIcon(.check) }
+                                        case .connection(let selection):
+                                            Image(nsImage: MCPConnectionIcon.image).resizable().renderingMode(.template)
+                                                .scaledToFit().frame(width: 17, height: 17)
+                                            mentionLabel(selection.name, detail: "MCP connection")
+                                            Spacer()
+                                            if coordinator.composerMCPSelection?.name == selection.name { AIIcon(.check) }
+                                        }
+                                    }.padding(.horizontal, 12).padding(.vertical, 9).contentShape(Rectangle())
+                                        .background(index == mentionIndex ? MuesliTheme.surfaceSelected : Color.clear)
+                                }.id(index).buttonStyle(.plain)
                             }
-                            Spacer()
-                            if attachedMeetingIDs?.contains(meeting.id) == true {
-                                AIIcon(.check).foregroundStyle(MuesliTheme.textSecondary)
-                            }
-                        }.padding(.horizontal, 12).padding(.vertical, 9).contentShape(Rectangle())
-                            .background(index == mentionIndex ? MuesliTheme.surfaceSelected : Color.clear)
-                    }.id(index).buttonStyle(.plain).accessibilityLabel("Attach \(meeting.title), \(meeting.startDate.formatted(date: .abbreviated, time: .omitted))")
-                }
                         }
                     }.frame(height: CGFloat(min(mentionMatches.count, 3)) * 53)
                         .onChange(of: mentionIndex) { _, index in proxy.scrollTo(index, anchor: .center) }
                 }
             }
-            if attachedMeetingIDs == nil {
+            if attachedMeetingIDs == nil, mentionMatches.contains(where: { if case .meeting = $0 { true } else { false } }) {
                 Divider()
                 Text("Attaching a meeting narrows this chat to attached meetings and clears date filters.")
                     .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary).padding(10)
@@ -654,21 +820,36 @@ struct MeetingChatView: View {
             .accessibilityIdentifier("meeting-chat-mention-suggestions")
     }
 
+    private func mentionLabel(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(MuesliTheme.callout()).lineLimit(1)
+            Text(detail).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+        }
+    }
+
+    private func chooseMention(_ choice: MentionChoice, query: MeetingChatMentionQuery) {
+        guard mention == query else { return }
+        switch choice {
+        case .meeting(let meeting): attachMeeting(meeting, mention: query)
+        case .connection(var connection):
+            let draft = coordinator.composerDraft as NSString
+            let token = "@" + connection.name
+            let end = NSMaxRange(query.range)
+            let following = draft.substring(from: end)
+            let separator = following.first?.isWhitespace == true ? "" : " "
+            coordinator.composerDraft = draft.replacingCharacters(in: query.range, with: token + separator)
+            connection.inlineRange = NSRange(location: query.range.location, length: token.utf16.count)
+            coordinator.composerMCPSelection = connection
+            let spaceLength = following.first.map { $0.isWhitespace ? String($0).utf16.count : 0 } ?? 0
+            composerSelection = NSRange(location: query.range.location + token.utf16.count + separator.utf16.count + spaceLength, length: 0)
+            focusComposer()
+        }
+    }
+
     private func focusComposer() {
         hasRequestedComposerFocus = true
         composerFocused = true
         composerFocusRequest = UUID()
-    }
-
-    private func insertMentionTrigger() {
-        let text = coordinator.composerDraft
-        let ns = text as NSString
-        let location = min(max(0, composerSelection.location), ns.length)
-        let prefix = ns.substring(to: location)
-        let trigger = prefix.isEmpty || prefix.last?.isWhitespace == true ? "@" : " @"
-        coordinator.composerDraft = ns.replacingCharacters(in: NSRange(location: location, length: 0), with: trigger)
-        composerSelection = NSRange(location: location + (trigger as NSString).length, length: 0)
-        dismissedMention = nil; focusComposer()
     }
 
     private func attachMeeting(_ meeting: MeetingChatSourceChoice, mention: MeetingChatMentionQuery) {
@@ -686,7 +867,7 @@ struct MeetingChatView: View {
     }
 
     private func handleComposerKey(_ key: MeetingChatComposerEditor.Key) -> Bool {
-        if let query = skillQuery, query.interceptsSubmission(in: catalog) {
+        if let query = skillQuery, key == .escape || query.interceptsSubmission(in: catalog) {
             switch key {
             case .up: skillIndex = max(0, skillIndex - 1)
             case .down: skillIndex = min(max(0, query.matches(in: catalog).count - 1), skillIndex + 1)
@@ -705,7 +886,7 @@ struct MeetingChatView: View {
             case .escape:
                 dismissedMention = mention; return true
             case .submit, .tab:
-                if mentionMatches.indices.contains(mentionIndex) { attachMeeting(mentionMatches[mentionIndex], mention: mention) }
+                if mentionMatches.indices.contains(mentionIndex) { chooseMention(mentionMatches[mentionIndex], query: mention) }
                 return true
             }
         }
@@ -718,7 +899,14 @@ struct MeetingChatView: View {
         return appState.openRouterSummaryModels.first { $0.id == appState.config.openRouterModel }?.contextWindowTokens
     }
 
+    private func steer() {
+        guard coordinator.canSteerSelection else { return }
+        if coordinator.turnControl?.steer(coordinator.composerDraft) == true { coordinator.composerDraft = "" }
+        else { coordinator.errorMessage = "This update could not be added. Your draft is still here." }
+    }
+
     private func send() {
+        if coordinator.isBusy { steer(); return }
         if let query = skillQuery, query.interceptsSubmission(in: catalog) {
             if query.matches(in: catalog).indices.contains(skillIndex) { chooseSkill(query.matches(in: catalog)[skillIndex], query: query) }
             return
@@ -738,9 +926,10 @@ struct MeetingChatView: View {
             return
         }
         let question = coordinator.composerDraft; let config = appState.config; let draft = preparedIsDraft; let sessionID = coordinator.selectedSessionID
+        let selection = coordinator.composerMCPSelection
         Task {
             guard coordinator.selectedSessionID == sessionID else { return }
-            await coordinator.send(question: question, config: config, isDraft: draft, contextWindowTokens: modelContextWindow)
+            await coordinator.send(question: question, config: config, isDraft: draft, contextWindowTokens: modelContextWindow, mcpSelection: selection)
             if coordinator.selectedSessionID == sessionID { scrollAnchor.wrappedValue = coordinator.turns.last?.id }
             else if let turnID = coordinator.activeTurnID, coordinator.turns.contains(where: { $0.id == turnID }) { scrollAnchor.wrappedValue = turnID }
         }
@@ -759,6 +948,10 @@ struct MeetingChatView: View {
                             filePreviews(files, editable: false, allowsPreview: turn.state != .sourceDeleted)
                         }
                         Text(questionText).font(MuesliTheme.body()).lineSpacing(4).textSelection(.enabled)
+                        let updates = turn.id == coordinator.activeTurnID ? coordinator.turnControl?.updates : turn.steeringMessages
+                        ForEach(Array((updates ?? []).enumerated()), id: \.offset) { _, update in
+                            Text(update).font(MuesliTheme.body()).lineSpacing(4).textSelection(.enabled)
+                        }
                     }
                 }
             } actions: {
@@ -768,41 +961,38 @@ struct MeetingChatView: View {
             HoverMessageActions(alignment: .leading) {
                 AIMessage(role: .assistant) {
                     VStack(alignment: .leading, spacing: 14) {
-                        if turn.state.isPending {
-                            VStack(alignment: .leading, spacing: 10) {
-                                // Streaming reasoning already provides its own thinking indicator.
-                                if !(turn.id == coordinator.activityTurnID && coordinator.reasoningIsStreaming && !visibleReasoningSummaries.isEmpty) {
-                                    MeetingChatWaitingLabel(phase: turn.id == coordinator.activeTurnID && !coordinator.phase.isEmpty
-                                         ? coordinator.phase
-                                         : (turn.state == .finding ? "Finding meeting context" : "Writing answer"))
-                                        .font(MuesliTheme.font(.callout)).foregroundStyle(MuesliTheme.textSecondary)
-                                }
-                                if turn.id == coordinator.activeTurnID && !coordinator.activities.isEmpty {
-                                    AIDisclosure(title: "\(coordinator.activities.count) research steps", icon: .search) {
-                                        activityRows
-                                    }
-                                }
-                            }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if turn.id == coordinator.activityTurnID {
-                            if !turn.state.isPending && !coordinator.activities.isEmpty {
-                                AIDisclosure(title: "Research · \(coordinator.activities.count) steps", icon: .search) {
-                                    activityRows
-                                }
-                            }
-                            if !visibleReasoningSummaries.isEmpty {
-                                AIReasoning(summary: visibleReasoningSummaries.joined(separator: "\n\n"),
-                                            state: coordinator.reasoningIsStreaming ? .streaming : .completed)
+                        let live = turn.state.isPending && turn.id == coordinator.activeTurnID
+                        let preview = live ? coordinator.turnControl?.answerPreview ?? "" : ""
+                        let activities = turn.id == coordinator.activityTurnID ? coordinator.activities : []
+                        let runningTool = live && activities.last?.state == .running
+                        let summaries = turn.id == coordinator.activityTurnID ? visibleReasoningSummaries : []
+                        let liveReasoning = live && !runningTool && preview.isEmpty && coordinator.reasoningIsStreaming && !summaries.isEmpty
+
+                        if let latest = activities.last {
+                            let count = activities.count
+                            let title = live && preview.isEmpty ? latest.title : "\(count) research step\(count == 1 ? "" : "s")"
+                            AIDisclosure(title: title, icon: .wrench, isActive: runningTool) {
+                                activityRows
                             }
                         }
-                        if let answer = turn.originalAnswer {
-                            MeetingChatAnswerView(answer: answer, citations: turn.citations)
+                        if !summaries.isEmpty {
+                            AIReasoning(summary: summaries.joined(separator: "\n\n"), state: liveReasoning ? .streaming : .completed)
+                        }
+                        if live && !runningTool && !liveReasoning && preview.isEmpty {
+                            MeetingChatWaitingLabel(phase: coordinator.phase.isEmpty ? "Preparing answer" : coordinator.phase)
+                                .font(MuesliTheme.callout()).foregroundStyle(MuesliTheme.textSecondary)
+                        }
+                        if let answer = turn.originalAnswer ?? (preview.isEmpty ? nil : preview) {
+                            MeetingChatAnswerView(answer: answer, citations: turn.originalAnswer == nil ? [] : turn.citations)
                                 .environment(\.openURL, OpenURLAction { url in
                                     let key = String(url.path.dropFirst())
-                                    guard url.scheme == "muesli-citation", let source = turn.citations.first(where: { $0.sourceKey == key }) else { return .discarded }
+                                    guard turn.originalAnswer != nil, url.scheme == "muesli-citation",
+                                          let source = turn.citations.first(where: { $0.sourceKey == key }) else { return .discarded }
                                     ProductAnalytics.event(.chat, .result_action, fields: [.action: .citation_open])
                                     citation = source; return .handled
                                 })
+                        }
+                        if turn.originalAnswer != nil {
                             if !turn.citations.isEmpty {
                                 MeetingChatSourcesView(citations: turn.citations) {
                                     ProductAnalytics.event(.chat, .result_action, fields: [.action: .citation_open])
@@ -915,6 +1105,7 @@ struct MeetingChatMentionQuery: Equatable {
 private struct MeetingChatComposerEditor: NSViewRepresentable {
     enum Key { case up, down, escape, submit, tab }
     var catalog: [MuesliHistoryTask]
+    var inlineRange: NSRange?
     @Binding var text: String
     @Binding var selection: NSRange
     var focusRequest: UUID?
@@ -948,7 +1139,7 @@ private struct MeetingChatComposerEditor: NSViewRepresentable {
         editor.autoresizingMask = [.width]
         editor.textContainer?.widthTracksTextView = true
         editor.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        editor.setAccessibilityLabel("Question about saved meetings. Type @ to attach a meeting or / to choose a skill.")
+        editor.setAccessibilityLabel("Question about saved meetings. Type @ for meetings and MCP connections or / for skills.")
         editor.string = SkillTagPresentation.displayText(text, catalog: catalog)
         editor.styleSkillTag(in: text, accent: NSColor(MuesliTheme.accentText))
         scroll.documentView = editor
@@ -973,6 +1164,15 @@ private struct MeetingChatComposerEditor: NSViewRepresentable {
         guard !editor.hasMarkedText() else { return }
         MeetingChatComposerTextSync.apply(SkillTagPresentation.displayText(text, catalog: catalog), to: editor, resetUndo: context.coordinator.undoIdentity != undoIdentity)
         editor.styleSkillTag(in: text, accent: NSColor(MuesliTheme.accentText))
+        if let layout = editor.layoutManager {
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: editor.string.utf16.count))
+            if let inlineRange {
+                let visible = SkillTagPresentation(draft: text, catalog: catalog)?.displayRange(for: inlineRange) ?? inlineRange
+                if NSMaxRange(visible) <= editor.string.utf16.count {
+                    layout.addTemporaryAttribute(.foregroundColor, value: NSColor(MuesliTheme.accentText), forCharacterRange: visible)
+                }
+            }
+        }
         context.coordinator.undoIdentity = undoIdentity
         let length = (text as NSString).length
         let safe = NSRange(location: min(selection.location, length), length: min(selection.length, max(0, length - selection.location)))
@@ -1168,23 +1368,71 @@ private struct MeetingChatCopyButton: View {
     }
 }
 
-/// Vary only a genuine provider-wait phase; retrieval/tool events retain their real labels.
-private struct MeetingChatWaitingLabel: View {
-    let phase: String
-    @State private var startedAt = Date()
-    @State private var phrases = MeetingChatWaitingStatus.phrases.shuffled()
-    var body: some View {
-        SwiftUI.TimelineView(.periodic(from: startedAt, by: 5)) { timeline in
-            AIShimmer(MeetingChatWaitingStatus.label(phase: phase, elapsed: timeline.date.timeIntervalSince(startedAt), phrases: phrases))
-        }.onChange(of: phase) { _, _ in startedAt = Date() }
+/// Follow growing content only while the reader is already at the end. The same
+/// check runs against the actual viewport of the full thread and the smaller dock.
+private struct FollowStreamingAnswer: ViewModifier {
+    let turnID: UUID?
+    let scroll: ScrollViewProxy
+    private struct Layout: Equatable {
+        let height: CGFloat
+        let bottomGap: CGFloat
+    }
+    @State private var previous: Layout?
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: Layout.self) { geometry in
+            let viewportBottom = geometry.bounds(of: .scrollView)?.maxY ?? 0
+            return Layout(height: geometry.size.height, bottomGap: geometry.size.height - viewportBottom)
+        } action: { layout in
+            let last = previous
+            previous = layout
+            if let last, let turnID, last.bottomGap <= 25, layout.bottomGap > 25, layout.height > last.height {
+                scroll.scrollTo(turnID, anchor: .bottom)
+            }
+        }
     }
 }
 
-enum MeetingChatWaitingStatus {
-    static let phrases = ["Thinking", "Working through your question", "Preparing your answer", "Putting the answer together"]
-    static func label(phase: String, elapsed: TimeInterval, phrases: [String] = MeetingChatWaitingStatus.phrases) -> String {
-        guard ["Contacting meeting AI", "Writing answer", "Preparing answer"].contains(phase), !phrases.isEmpty else { return phase }
-        return phrases[Int(max(0, elapsed) / 5) % phrases.count] + "…"
+/// Vary only a genuine provider-wait phase; retrieval/tool events retain their real labels.
+private struct MeetingChatWaitingLabel: View {
+    let phase: String
+    @State private var rotation = MeetingChatWaitingStatus()
+
+    var body: some View {
+        let isProviderWait = MeetingChatWaitingStatus.isProviderWait(phase)
+        AIShimmer(isProviderWait ? rotation.label : phase)
+            .task(id: isProviderWait) {
+                guard isProviderWait else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    rotation.advance()
+                }
+            }
+    }
+}
+
+struct MeetingChatWaitingStatus {
+    static let phrases = [
+        "Thinking", "Working through your question", "Preparing your answer",
+        "Putting the answer together", "Thinking it through", "Finding the words",
+        "Working on a reply", "Giving this some thought", "Forming a response",
+        "Getting an answer ready", "Thinking about your question", "Drafting a reply",
+        "Working it out", "Putting thoughts into words", "Considering your question",
+        "Taking a moment", "Composing an answer", "Gathering thoughts",
+        "Shaping a reply", "Putting it into words"
+    ]
+
+    private let order = phrases.shuffled()
+    private var index = 0
+
+    var label: String { order[index] + "…" }
+
+    mutating func advance() {
+        index = (index + 1) % order.count
+    }
+
+    static func isProviderWait(_ phase: String) -> Bool {
+        ["Contacting meeting AI", "Writing answer", "Preparing answer"].contains(phase)
     }
 }
 

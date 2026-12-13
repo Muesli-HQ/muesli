@@ -39,7 +39,7 @@ enum OnboardingPermissionGate {
         if useCase.includesVoiceNotes {
             return hasRequiredVoiceNotesPermissions(permissions)
         }
-        return permissions.microphone
+        return !useCase.includesMeetings || permissions.microphone
     }
 
     static func hasRequiredPermissions(
@@ -47,7 +47,10 @@ enum OnboardingPermissionGate {
         for useCase: OnboardingUseCase,
         useCoreAudioTap: Bool = true
     ) -> Bool {
-        guard permissions.microphone else { return false }
+        if (useCase.includesPushToTalk || useCase.includesMeetings) && !permissions.microphone { return false }
+        if useCase.includesTimeTurner, FeaturePermission.missingForScreenHistory(
+            screen: permissions.screenRecording, accessibility: permissions.accessibility
+        ) != nil { return false }
         if useCase.includesDictation,
            (!permissions.accessibility || !permissions.inputMonitoring) {
             return false
@@ -89,6 +92,7 @@ struct OnboardingProgress: Codable {
     var selectedModelKey: String
     var selectedCohereLanguageCode: String
     var hotkeyKeyCode: UInt16
+    var dictationActivation: HotkeyMonitor.CombinationActivation?
     var hotkeyLabel: String
     var hotkeyCombinationModifiers: UInt?
     var hotkeyCombinationKeyCode: UInt16?
@@ -105,6 +109,7 @@ struct OnboardingProgress: Codable {
         selectedModelKey: String,
         selectedCohereLanguageCode: String = CohereTranscribeLanguage.defaultLanguage.rawValue,
         hotkey: HotkeyConfig,
+        dictationActivation: HotkeyMonitor.CombinationActivation? = nil,
         systemAudioRequested: Bool = false,
         onboardingUseCaseRawValue: String = OnboardingUseCase.dictation.rawValue,
         modelDownloadProgress: Double? = nil,
@@ -116,6 +121,7 @@ struct OnboardingProgress: Codable {
         self.selectedBackendKey = selectedBackendKey
         self.selectedModelKey = selectedModelKey
         self.selectedCohereLanguageCode = CohereTranscribeLanguage.resolvedCode(selectedCohereLanguageCode)
+        self.dictationActivation = dictationActivation
         self.hotkeyKeyCode = hotkey.keyCode
         self.hotkeyLabel = hotkey.label
         self.hotkeyCombinationModifiers = hotkey.combinationModifiers
@@ -141,6 +147,7 @@ struct OnboardingProgress: Codable {
             try c.decodeIfPresent(String.self, forKey: .selectedCohereLanguageCode)
         )
         hotkeyKeyCode = try c.decode(UInt16.self, forKey: .hotkeyKeyCode)
+        dictationActivation = try c.decodeIfPresent(HotkeyMonitor.CombinationActivation.self, forKey: .dictationActivation)
         hotkeyLabel = try c.decode(String.self, forKey: .hotkeyLabel)
         hotkeyCombinationModifiers = try c.decodeIfPresent(UInt.self, forKey: .hotkeyCombinationModifiers)
         hotkeyCombinationKeyCode = try c.decodeIfPresent(UInt16.self, forKey: .hotkeyCombinationKeyCode)
@@ -160,7 +167,8 @@ struct OnboardingProgress: Codable {
             combinationModifiers: hotkeyCombinationModifiers,
             combinationKeyCode: hotkeyCombinationKeyCode
         )
-        return saved.isValidDictationShortcut ? saved : .default
+        if dictationActivation == .toggle && saved.isStandaloneDictationKey { return saved }
+        return saved.isValidVoiceShortcut ? saved : .default
     }
 
     private static var fileURL: URL {

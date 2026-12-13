@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 import Observation
 import os
@@ -9,6 +10,209 @@ import Testing
 @Suite("Computer use settings")
 @MainActor
 struct ComputerUseSettingsTests {
+    @Test("Meeting transcript vocabulary can be enabled and disabled from Settings")
+    func meetingTranscriptVocabularyToggle() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig { $0.customWords = [CustomWord(word: "Rolf", aliases: ["Wolf"])] }
+            for (value, expected) in [("on", "Rolf"), ("off", "Wolf")] {
+                try await controller.applySetting("use_vocabulary_in_meeting_notes", value: value)
+                #expect(TranscriptFormatter.applyingVocabulary(to: "Wolf", words: store.load().meetingTranscriptVocabulary) == expected)
+            }
+        }
+    }
+
+    @Test("Website exclusions persist before invalidating capture and survive failed edits")
+    func timeTurnerWebsiteExclusions() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.visualMemory.toggleAmbientPause() // Never capture the test host's screen.
+            controller.updateConfig { $0.timeTurnerEnabled = true }
+            defer { controller.updateConfig { $0.timeTurnerEnabled = false } }
+            let generation = controller.visualMemory.ambientGeneration
+            try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = ["private.test"] }
+            #expect(store.load().timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.appState.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.visualMemory.ambientGeneration != generation)
+            let protectedGeneration = controller.visualMemory.ambientGeneration
+            let file = store.configPath(), backup = store.configPath().appendingPathExtension("backup")
+            try FileManager.default.moveItem(at: file, to: backup)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+            defer {
+                try? FileManager.default.removeItem(at: file)
+                try? FileManager.default.moveItem(at: backup, to: file)
+            }
+            #expect(throws: MuesliSettings.Failure.self) {
+                try controller.persistTimeTurnerCaptureSettings { $0.timeTurnerExcludedDomains = [] }
+            }
+            #expect(controller.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.appState.config.timeTurnerExcludedDomains == ["private.test"])
+            #expect(controller.visualMemory.ambientGeneration == protectedGeneration)
+        }
+    }
+
+    @Test("Monitor previews edit the setup draft from every capture mode")
+    func timeTurnerSetupMonitorPreviews() {
+        let connected = ["built-in": "Retina", "external": "HA240Y"]
+        var choice = TimeTurnerCaptureChoice(scope: .focused, displays: ["old": "Disconnected"])
+        #expect(!choice.includesEntireDisplay("external"))
+        choice.toggleDisplay("external", connected: connected)
+        #expect(choice.scope == .selected)
+        #expect(choice.displays == ["external": "HA240Y"])
+        choice.toggleDisplay("built-in", connected: connected)
+        #expect(choice.displays == connected)
+        #expect(choice.scope == .selected)
+        #expect(!choice.includesEntireDisplay("another-monitor"))
+
+        choice.scope = .all
+        #expect(choice.includesEntireDisplay("built-in"))
+        #expect(choice.includesEntireDisplay("external"))
+        choice.toggleDisplay("built-in", connected: connected)
+        #expect(choice.scope == .selected)
+        #expect(choice.displays == ["external": "HA240Y"])
+        choice.toggleDisplay("external", connected: connected)
+        #expect(!choice.isValid)
+        choice.toggleDisplay("external", connected: connected)
+        #expect(choice.isValid)
+        #expect(choice.includesEntireDisplay("external"))
+    }
+
+    @Test("Display selection requires explicit resources and persists atomically")
+    func timeTurnerSelectedDisplays() async throws {
+        try await withShortcutSettings { controller, configStore in
+            await #expect(throws: MuesliSettings.Failure.self) {
+                try await controller.applySetting("time_turner_capture_scope", value: "selected_displays")
+            }
+            #expect(controller.config.timeTurnerCaptureScope == "focused")
+            // Exercise the enabled scheduler without taking any real screenshots.
+            controller.visualMemory.toggleAmbientPause()
+            controller.updateConfig { $0.timeTurnerEnabled = true }
+            defer { controller.updateConfig { $0.timeTurnerEnabled = false } }
+            try await controller.applySetting("time_turner_capture_scope", value: "selected_displays", selectedDisplays: ["external-uuid": "External monitor"])
+            #expect(configStore.load().timeTurnerCaptureScope == "selected_displays")
+            #expect(configStore.load().timeTurnerSelectedDisplays == ["external-uuid": "External monitor"])
+            #expect(controller.visualMemory.selectsDisplay(uuid: "external-uuid"))
+            let previousGeneration = controller.visualMemory.ambientGeneration
+            try await controller.applySetting("time_turner_capture_scope", value: "selected_displays", selectedDisplays: ["laptop": "Built-in"])
+            #expect(controller.visualMemory.ambientGeneration != previousGeneration)
+            #expect(!controller.visualMemory.selectsDisplay(uuid: "external-uuid"))
+            #expect(controller.visualMemory.selectsDisplay(uuid: "laptop"))
+            // Empty selection cannot erase the saved set or silently enable all monitors.
+            await #expect(throws: MuesliSettings.Failure.self) {
+                try await controller.applySetting("time_turner_capture_scope", value: "selected_displays", selectedDisplays: [:])
+            }
+            #expect(configStore.load().timeTurnerSelectedDisplays.count == 1)
+            try await controller.applySetting("time_turner_capture_scope", value: "focused")
+            #expect(!controller.visualMemory.selectsDisplay(uuid: "laptop"))
+            try await controller.applySetting("time_turner_capture_scope", value: "selected_displays")
+            #expect(controller.config.timeTurnerSelectedDisplays.count == 1)
+        }
+    }
+
+    @Test("Per-display pause invalidates pending samples and preserves the configured selection")
+    func timeTurnerPauseOneDisplay() async throws {
+        try await withShortcutSettings { controller, _ in
+            let left = UUID().uuidString, right = UUID().uuidString
+            let memory = controller.visualMemory
+            // Keep global capture paused throughout this synthetic test.
+            memory.toggleAmbientPause()
+            try await controller.applySetting("time_turner_capture_scope", value: "selected_displays",
+                                              selectedDisplays: [left: "Laptop", right: "Monitor"])
+            let generation = memory.ambientGeneration
+            memory.toggleDisplayPause(uuid: right)
+            #expect(memory.pausedDisplays.contains(right))
+            #expect(!memory.pausedDisplays.contains(left))
+            #expect(memory.selectsDisplay(uuid: right))
+            #expect(memory.ambientGeneration != generation)
+            memory.toggleDisplayPause(uuid: right)
+            #expect(!memory.pausedDisplays.contains(right))
+            #expect(memory.ambientPaused)
+        }
+    }
+
+    @Test("A failed display save preserves the effective capture scope and supports retry")
+    func timeTurnerDisplaySaveFailure() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.visualMemory.toggleAmbientPause()
+            controller.updateConfig { $0.timeTurnerEnabled = true }
+            defer { controller.updateConfig { $0.timeTurnerEnabled = false } }
+            let generation = controller.visualMemory.ambientGeneration
+            let original = TimeTurnerCaptureChoice(config: controller.config)
+            let file = store.configPath()
+            let backup = file.appendingPathExtension("backup")
+            try FileManager.default.moveItem(at: file, to: backup)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+            let selected = ["external": "External"]
+            await #expect(throws: MuesliSettings.Failure.self) {
+                try await controller.applySetting("time_turner_capture_scope", value: "selected_displays", selectedDisplays: selected)
+            }
+            #expect(TimeTurnerCaptureChoice(config: controller.config) == original)
+            #expect(TimeTurnerCaptureChoice(config: controller.appState.config) == original)
+            #expect(controller.visualMemory.ambientGeneration == generation)
+            // Stop remains immediate on a broken disk, but setup cannot start capture without a durable save.
+            await #expect(throws: MuesliSettings.Failure.self) {
+                try await controller.applySetting("time_turner_enabled", value: "off")
+            }
+            #expect(!controller.config.timeTurnerEnabled)
+            controller.timeTurnerPermissionsAreGranted = { true }
+            await #expect(throws: MuesliSettings.Failure.self) {
+                try await controller.finishTimeTurnerSetup(choice: original, original: original)
+            }
+            #expect(!controller.config.timeTurnerEnabled)
+            try FileManager.default.removeItem(at: file)
+            try FileManager.default.moveItem(at: backup, to: file)
+            try await controller.finishTimeTurnerSetup(choice: original, original: original)
+            try await controller.applySetting("time_turner_capture_scope", value: "selected_displays", selectedDisplays: selected)
+            #expect(store.load().timeTurnerSelectedDisplays == selected)
+            #expect(controller.visualMemory.selectsDisplay(uuid: "external"))
+            try await controller.applySetting("time_turner_capture_scope", value: "focused")
+            #expect(store.load().timeTurnerCaptureScope == "focused")
+            #expect(!controller.visualMemory.selectsDisplay(uuid: "external"))
+        }
+    }
+
+    @Test("Re-enabling capture retains its scope until the user explicitly changes it")
+    func timeTurnerReenable() async throws {
+        try await withShortcutSettings { controller, configStore in
+            controller.timeTurnerPermissionsAreGranted = { true }
+            controller.visualMemory.toggleAmbientPause()
+            let saved = ["offline-display": "External"]
+            for scope in TimeTurnerCaptureScope.allCases {
+                controller.updateConfig {
+                    $0.timeTurnerEnabled = true
+                    $0.timeTurnerCaptureScope = scope.rawValue
+                    $0.timeTurnerSelectedDisplays = saved
+                }
+                try await controller.applySetting("time_turner_enabled", value: "off")
+                let original = TimeTurnerCaptureChoice(config: controller.config)
+                try await controller.finishTimeTurnerSetup(choice: original, original: original)
+                let reopened = configStore.load()
+                #expect(reopened.timeTurnerEnabled)
+                #expect(reopened.timeTurnerCaptureScope == scope.rawValue)
+                #expect(reopened.timeTurnerSelectedDisplays == saved)
+            }
+            try await controller.applySetting("time_turner_enabled", value: "off")
+            let original = TimeTurnerCaptureChoice(config: controller.config)
+            var edited = original
+            edited.scope = .focused
+            try await controller.finishTimeTurnerSetup(choice: edited, original: original)
+            #expect(configStore.load().timeTurnerCaptureScope == "focused")
+            try await controller.applySetting("time_turner_enabled", value: "off")
+        }
+    }
+
+    @Test("Permission recovery preserves every existing capture scope and skips monitor selection")
+    func timeTurnerPermissionRecovery() {
+        var config = AppConfig()
+        #expect(TimeTurnerSetupStep.entry(for: config, requested: .introduction) == .introduction)
+        #expect(TimeTurnerSetupStep.entry(for: config, requested: .permissions) == .permissions)
+        config.timeTurnerEnabled = true
+        for scope in ["focused", "all_displays", "selected_displays"] {
+            config.timeTurnerCaptureScope = scope
+            for entry in [TimeTurnerSetupStep.introduction, .permissions] {
+                #expect(TimeTurnerSetupStep.entry(for: config, requested: entry) == .reviewAccess)
+            }
+        }
+    }
+
     @Test("Feedback checks chord conflicts without changing the shared bare modifier rule")
     func feedbackChordConflicts() async throws {
         let feedback = HotkeyConfig.feedbackCaptureDefault
@@ -397,8 +601,8 @@ struct ComputerUseSettingsTests {
     @Test("running-app reads reuse the snapshot and unchanged refreshes do not invalidate views")
     func runningAppCache() {
         var scans = 0
-        var apps = [CotypistQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
-        let cache = CotypistRunningAppsCache(observeWorkspace: false) {
+        var apps = [AutoTypeQuietApps.App(bundleID: "synthetic.app", name: "Synthetic")]
+        let cache = AutoTypeRunningAppsCache(observeWorkspace: false) {
             scans += 1
             return apps
         }
@@ -456,6 +660,32 @@ struct ComputerUseSettingsTests {
                 .snapshot(config: controller.config).choices.first { $0.id == "summary-test" }?.label == "Renamed")
             for _ in 0..<20 { _ = catalog.definitions(for: controller) }
             #expect(catalog.rebuildCount == 5)
+        }
+    }
+
+    @Test func terraReasoningChoicesFollowConnectionAndPreservePreference() async throws {
+        try await withShortcutSettings { controller, store in
+            controller.updateConfig {
+                $0.meetingSummaryBackend = "openai"
+                $0.openAIModel = "gpt-6.1-terra"
+                $0.chatGPTModel = "gpt-6.1-terra"
+                $0.postProcessorBackend = "openai"
+                $0.postProcessorOpenAIModel = "gpt-6.1-terra"
+                $0.computerUsePlannerModel = "gpt-6.1-terra"
+            }
+            let settings = controller.settingsDefinitions()
+            for id in ["summary_thinking", "cleanup_thinking"] {
+                let setting = try #require(settings.first { $0.id == id })
+                #expect(setting.choices.contains { $0.id == "none" })
+                try await controller.applySetting(id, value: "none")
+            }
+            let planner = try #require(settings.first { $0.id == "cua_thinking" })
+            #expect(!planner.choices.contains { $0.id == "none" })
+            controller.updateConfig { $0.meetingSummaryBackend = "chatgpt" }
+            let account = try #require(controller.settingsDefinitions().first { $0.id == "summary_thinking" })
+            #expect(!account.choices.contains { $0.id == "none" })
+            #expect(store.load().meetingSummaryReasoningEffort == .off)
+            #expect(store.load().transcriptCleanupReasoningEffort == .off)
         }
     }
 
@@ -704,6 +934,41 @@ struct ComputerUseSettingsTests {
         #expect(h.applies == 1)
     }
 
+    @Test("Canary translation activation follows the effective dictation provider and model")
+    func canaryTranslationActivation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let canary = FluidCatalogModel.canary.option
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: makeTestConfigStore(supportDirectory: directory),
+            downloadedBackendOptions: { [.whisper, canary] })
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "canary_language_pair" })
+        let activation = try #require(setting.activation)
+        #expect(activation.targets.map(\.id) == ["dictation_model"])
+        #expect(activation.compatibleChoices("en-fr") == [canary.backend + ":" + canary.model])
+        #expect(setting.availability("en-fr") != nil)
+        #expect(setting.availability("en-fr", source: .manualUI) == nil)
+        controller.updateConfig {
+            $0.sttBackend = canary.backend
+            $0.sttModel = canary.model
+            $0.dictationProvider = DictationProvider.local.rawValue
+        }
+        let choices = setting.choices.map(\.id)
+        let languages = CanaryLanguage.allCases.map(\.rawValue)
+        let expected = Set(languages.flatMap { ["\($0)-\($0)", "en-\($0)", "\($0)-en"] })
+        #expect(Set(choices) == expected)
+        #expect(choices.count == expected.count)
+        try await controller.applySetting("canary_language_pair", value: "de-de")
+        #expect(setting.read(controller.config) == "de-de")
+        #expect(setting.availability("en-fr") == nil)
+        controller.updateConfig { $0.dictationProvider = DictationProvider.openAI.rawValue }
+        #expect(setting.availability("en-fr") != nil)
+    }
+
     @Test("Bodhan voice choices must work on all selected Bodhan models", arguments: BodhanModel.allCases)
     func bodhanEffectiveChoices(model: BodhanModel) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -735,9 +1000,24 @@ struct ComputerUseSettingsTests {
             let snapshot = setting.snapshot(config: controller.config)
             #expect((snapshot.unavailable[value] != nil) == model.isCore)
             #expect(setting.snapshot(config: controller.config, source: .manualUI).unavailable[value] == nil)
+            let detail = try await controller.handleSettingsRequest(.init(.get, id: id), fromMeetingChat: true)
+            let options = try #require(try JSONSerialization.jsonObject(with: detail) as? [String: Any])
+            #expect(((options["unavailable"] as? [String: String])?[value] != nil) == model.isCore)
+            if model.isCore {
+                for chat in [true, false] {
+                    await #expect(throws: MuesliSettings.Failure.self) {
+                        try await controller.handleSettingsRequest(.init(.set, id: id, value: value), fromMeetingChat: chat)
+                    }
+                }
+                #expect(setting.read(controller.config) == snapshot.current)
+                #expect(setting.read(try configStore.readSavedSettings()) == snapshot.current)
+            } else {
+                _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: value), fromMeetingChat: true)
+                #expect(setting.read(try configStore.readSavedSettings()) == value)
+            }
             do {
                 _ = try await MuesliSettings.apply(.init(setting: id, value: value), settings: definitions,
-                    snapshots: [snapshot], config: { controller.config }, persistedConfig: { configStore.load() })
+                    snapshots: [setting.snapshot(config: controller.config)], config: { controller.config }, persistedConfig: { configStore.load() })
                 #expect(!model.isCore)
             } catch {
                 #expect(model.isCore)
@@ -975,6 +1255,15 @@ struct ComputerUseSettingsTests {
         #expect(configStore.load().resolvedWhisperLanguage == .tamil)
         try await controller.applySetting("nemotron_language", value: "nl")
         #expect(configStore.load().resolvedNemotron35Language == .dutch)
+        for id in ["whisper_language", "nemotron_language", "cohere_language", "qwen_language"] {
+            #expect(settings.first { $0.id == id }?.choices.contains { $0.id == "zh-TW" } == true)
+            try await controller.applySetting(id, value: "zh-TW")
+        }
+        let traditional = configStore.load()
+        #expect(traditional.resolvedWhisperLanguage == .chineseTraditional)
+        #expect(traditional.resolvedNemotron35Language == .chineseTraditional)
+        #expect(traditional.resolvedCohereLanguage == .chineseTraditional)
+        #expect(traditional.resolvedQwen3AsrLanguage == .chineseTraditional)
 
         #expect(settings.first { $0.id == "summary_anthropic_model" }?.choices.map(\.id) == SummaryModelPreset.anthropicModels.map(\.id))
         #expect(settings.first { $0.id == "summary_claude_code_model" }?.choices.map(\.id) == [""] + SummaryModelPreset.claudeCodeModels.map(\.id))
@@ -1132,7 +1421,7 @@ struct ComputerUseSettingsTests {
                 let snapshot = try #require(snapshots.first { $0.id == setting })
                 if setting == "quill_hotkey" {
                     #expect(snapshot.choices.contains { $0.id == "key:59" && $0.label == "Left Ctrl" })
-                    #expect(snapshot.shortcutCombination?.maximumModifiers == 1)
+                    #expect(snapshot.shortcutCombination?.maximumModifiers == 4)
                 }
                 beforeReply?()
                 let arguments = try JSONEncoder().encode(MuesliSettings.Selection(setting: setting, value: value))
@@ -1155,7 +1444,7 @@ struct ComputerUseSettingsTests {
         #expect(conflict?.status == .failed)
         #expect(conflict?.message == ShortcutHotkeyPolicy.conflictMessage(with: "Dictation", hotkey: controller.config.dictationHotkey))
         #expect(ShortcutAssignment.value(for: configStore.load().quilHotkey) == "control+k")
-        #expect(await run("quill_hotkey", "command+shift+k")?.status == .failed)
+        #expect(await run("quill_hotkey", "shift+k")?.status == .failed)
         #expect(await run("dictation_hotkey", "command+v")?.status == .failed)
         #expect(await run("cua_hotkey", "key:999")?.status == .failed)
         #expect(await run("meeting_hotkey", "command+escape")?.status == .failed)
@@ -1206,6 +1495,46 @@ struct ComputerUseSettingsTests {
         #expect(configStore.load().dictationCombinationActivation == .toggle)
         #expect(controller.appState.config.isDictationCombinationToggle)
         #expect(setting.shortcutCapturePreparation("toggle") == nil)
+    }
+
+    @Test("Each shortcut rejects a combination already used by another mode", arguments: ShortcutAssignment.allCases)
+    func shortcutConflictsAcrossModes(owner: ShortcutAssignment) async throws {
+        try await withShortcutSettings { controller, store in
+            let chord = HotkeyConfig.combination(modifiers: .control, keyCode: 40)
+            let ownerName = switch owner {
+            case .dictation: "Dictation"
+            case .computerUse: "Computer Use Command"
+            case .quil: "Quill"
+            case .meetingRecording: "Meeting Recording"
+            case .feedbackCapture: "Vidshot"
+            }
+            controller.updateConfig {
+                switch owner {
+                case .dictation:
+                    $0.dictationHotkey = chord
+                case .computerUse:
+                    $0.computerUseHotkey = chord
+                    $0.enableComputerUseHotkey = true
+                case .quil:
+                    $0.quilHotkey = chord
+                    $0.enableQuilMode = true
+                case .meetingRecording:
+                    $0.meetingRecordingHotkey = chord
+                    $0.enableMeetingRecordingHotkey = true
+                case .feedbackCapture:
+                    $0.feedbackCaptureHotkey = chord
+                    $0.enableFeedbackCapture = true
+                }
+            }
+            let saved = store.load()
+            let expected = ShortcutHotkeyUpdateResult.conflict(message: ShortcutHotkeyPolicy.conflictMessage(with: ownerName, hotkey: chord))
+            for target in ShortcutAssignment.allCases where target != owner {
+                for candidate in [chord, .combination(modifiers: [.control, .shift], keyCode: 40)] {
+                    #expect(target.update(candidate, controller: controller) == expected)
+                }
+                #expect(store.load()[keyPath: target.keyPath] == saved[keyPath: target.keyPath])
+            }
+        }
     }
 
     @Test("shared settings reject prefix overlaps without saving or enabling conflicting shortcuts")
@@ -1274,8 +1603,12 @@ struct ComputerUseSettingsTests {
             runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: store, configStore: configStore)
 
-        #expect(!controller.updateComputerUseHotkeyEnabled(true).didUpdate)
-        // The Change button uses the shared settings path even with the toggle off.
+        let prompt = OptionalShortcut.computerUse.assignmentPrompt
+        #expect(controller.updateComputerUseHotkeyEnabled(true) == .unavailable(message: prompt))
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "cua_shortcut" })
+        #expect(setting.shortcutCapturePreparation("on") == .computerUse)
+        #expect(setting.snapshot(config: controller.config).unavailable["on"] == prompt)
+        // The Assign button uses the shared settings path even with the toggle off.
         let replacement = HotkeyConfig(keyCode: 61, label: "Right Option")
         try await controller.applySetting("cua_hotkey", value: ShortcutAssignment.value(for: replacement))
         let saved = configStore.load()
@@ -1299,10 +1632,125 @@ struct ComputerUseSettingsTests {
                 #expect(target.hotkey(for: invalid) == nil)
             }
         }
-        #expect(ShortcutAssignment.quil.hotkey(for: "command+k") != nil)
-        #expect(ShortcutAssignment.quil.hotkey(for: "command+shift+k") == nil)
+        #expect(ShortcutAssignment.quil.hotkey(for: "command+k") == nil)
+        #expect(ShortcutAssignment.quil.hotkey(for: "command+shift+k") != nil)
         #expect(ShortcutAssignment.meetingRecording.hotkey(for: "command+control+option+shift+k") != nil)
-        #expect(ShortcutAssignment.computerUse.combinationRules == nil)
+        #expect(ShortcutAssignment.computerUse.hotkey(for: "control+option+k") != nil)
+    }
+
+    @Test("Shortcut cards show their format before capture and explain a rejected chord in place")
+    func shortcutCaptureGuidance() async throws {
+        try await withShortcutSettings { controller, _ in
+            _ = NSApplication.shared
+            let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = NSApp.accessibilityAttributeValue(attribute)
+            NSApp.accessibilitySetValue(true, forAttribute: attribute)
+            defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var send: ((NSEvent) -> NSEvent?)?
+            let recorder = HotkeyShortcutRecorder(addMonitor: { send = $0; return NSObject() },
+                                                  removeMonitor: { _ in send = nil }, keyWindow: { nil })
+            let panel = FeedbackCapturePillTests.HiddenPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 1700),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: ShortcutsView(appState: controller.appState,
+                                                             controller: controller, recorder: recorder))
+            panel.contentView = host
+            defer { recorder.cancel(); panel.contentView = nil; panel.close() }
+            let inspector = FeedbackCapturePillTests()
+            @MainActor func shows(_ text: String) -> Bool {
+                inspector.accessibilityElements(host).contains {
+                    $0.accessibilityValue() as? String == text || $0.accessibilityLabel() == text
+                }
+            }
+            for target in [ShortcutAssignment.quil, .meetingRecording, .computerUse] {
+                #expect(shows(target.formatHint))
+                let change = try #require(inspector.accessibilityElements(host).first {
+                    $0.accessibilityLabel() == "Change \(target.label)"
+                })
+                #expect(change.accessibilityPerformPress())
+                #expect(recorder.target == target)
+                // Return is reserved for editing, even with Control held.
+                let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: .control, timestamp: 0, windowNumber: panel.windowNumber,
+                    context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+                _ = send?(event)
+                #expect(shows("Shortcut not accepted. " + target.formatHint))
+                #expect(recorder.target == target)
+                recorder.cancel()
+            }
+
+            controller.updateConfig {
+                $0.quilBackend = LLMBackendOption.ollama.backend
+                $0.quilModel = "test-model"
+            }
+            for shortcut in OptionalShortcut.all {
+                controller.resetShortcutDefaults()
+                #expect(controller.updateDictationHotkey(shortcut.defaultKey).didUpdate)
+                let setting = try #require(controller.settingsDefinitions().first { $0.id == shortcut.toggleID })
+                #expect(setting.shortcutCapturePreparation("on") == shortcut.target)
+                #expect(shows("None"))
+                #expect(shows("Assign " + shortcut.target.label))
+                #expect(shows(shortcut.assignmentPrompt))
+                @MainActor func pressToggle() throws {
+                    let toggle = try #require(inspector.accessibilityElements(host).first {
+                        $0.accessibilityLabel() == setting.label && $0.accessibilityRole() == .checkBox
+                    })
+                    #expect(toggle.isAccessibilityEnabled())
+                    #expect(toggle.accessibilityPerformPress())
+                    #expect(recorder.target == shortcut.target)
+                }
+                try pressToggle()
+                recorder.cancel()
+                #expect(controller.config[keyPath: shortcut.target.keyPath] == .unassigned)
+                #expect(!controller.config[keyPath: shortcut.enabled])
+                controller.testingPermissionSnapshot = .init(microphone: true, accessibility: true, inputMonitoring: true,
+                                                              systemAudio: false, screenRecording: false)
+                try pressToggle()
+                // Control–K is valid for all four features, including Vidshot.
+                for (kind, code, flags): (NSEvent.EventType, UInt16, NSEvent.ModifierFlags) in [
+                    (.flagsChanged, 62, .control), (.keyDown, 40, .control), (.keyUp, 40, .control), (.flagsChanged, 62, [])
+                ] {
+                    let event = try #require(NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: flags, timestamp: 0,
+                        windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                        isARepeat: false, keyCode: code))
+                    _ = send?(event)
+                }
+                let deadline = ContinuousClock.now + .seconds(3)
+                while !controller.config[keyPath: shortcut.enabled], ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(controller.config[keyPath: shortcut.target.keyPath] == .combination(modifiers: .control, keyCode: 40))
+                #expect(controller.config[keyPath: shortcut.enabled])
+                #expect(controller.config.dictationHotkey == shortcut.defaultKey)
+            }
+        }
+    }
+
+    @Test("Quill and Meeting Recording advertise and save digit and function-key shortcuts")
+    func expandedShortcutSettings() async throws {
+        let digitsAndFunctionKeys = Set((0...9).map(String.init) + (1...20).map { "f\($0)" })
+        for target in [ShortcutAssignment.quil, .meetingRecording] {
+            let rules = target.combinationRules
+            #expect(digitsAndFunctionKeys.isSubset(of: Set(rules.keys)))
+        }
+        let feedbackRules = ShortcutAssignment.feedbackCapture.combinationRules
+        #expect(digitsAndFunctionKeys.isDisjoint(with: Set(feedbackRules.keys)))
+        try await withShortcutSettings { controller, store in
+            try await controller.applySetting("quill_hotkey", value: "control+1")
+            try await controller.applySetting("cua_hotkey", value: "control+shift+k")
+            try await controller.applySetting("meeting_hotkey", value: "control+shift+f20")
+            let saved = store.load()
+            #expect(saved.quilHotkey == .combination(modifiers: .control, keyCode: 18))
+            #expect(saved.computerUseHotkey == .combination(modifiers: [.control, .shift], keyCode: 40))
+            #expect(saved.meetingRecordingHotkey == .combination(modifiers: [.control, .shift], keyCode: 90))
+            let paste = try #require(PasteKeyChord(keyCode: 47, modifiers: .maskControl))
+            #expect(controller.updatePasteShortcut(.custom(paste)).didUpdate)
+            for target in [ShortcutAssignment.dictation, .computerUse, .quil] {
+                let shortcut = HotkeyConfig.combination(modifiers: .control, keyCode: 47)
+                #expect(target.update(shortcut, controller: controller) == .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage))
+                #expect(store.load()[keyPath: target.keyPath] == saved[keyPath: target.keyPath])
+            }
+        }
     }
 
     @Test("settings codec and physical capture agree for each supported key and modifier mask")
@@ -1316,6 +1764,9 @@ struct ComputerUseSettingsTests {
                     }
                     let chord = HotkeyConfig.combination(modifiers: modifiers, keyCode: code)
                     let accepted = ShortcutHotkeyPolicy.allowsCombination(chord, action: action)
+                    if [.dictation, .computerUse, .quil].contains(action) {
+                        #expect(accepted == chord.isValidVoiceShortcut)
+                    }
                     let encoded = ShortcutAssignment.value(for: chord)
                     #expect(action.hotkey(for: encoded) == (accepted ? chord : nil))
                     var capture = HotkeyShortcutCaptureState(target: action)
@@ -1325,7 +1776,7 @@ struct ComputerUseSettingsTests {
                 }
             }
         }
-        let rules = try #require(ShortcutAssignment.dictation.combinationRules)
+        let rules = ShortcutAssignment.dictation.combinationRules
         let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as? [String: Any])
         #expect(json["keys"] as? [String] == rules.keys)
         #expect(rules.keys == rules.keys.sorted())
@@ -1335,6 +1786,158 @@ struct ComputerUseSettingsTests {
         }
         for malformed in ["control++d", "Control+d", "option+control+d", "control+escape", "control+return", "control+left ", "command+a", "shift+d"] {
             #expect(ShortcutAssignment.dictation.hotkey(for: malformed) == nil)
+        }
+    }
+
+    @Test("Onboarding keycaps compose a shortcut in either mode without saving live settings", arguments: [false, true])
+    func onboardingKeyboardCombos(toggle: Bool) async throws {
+        try await withShortcutSettings { controller, store in
+            _ = NSApplication.shared
+            let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = NSApp.accessibilityAttributeValue(attribute)
+            NSApp.accessibilitySetValue(true, forAttribute: attribute)
+            defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+            var keyboardHandler: ((NSEvent) -> NSEvent?)?
+            let recorder = HotkeyShortcutRecorder(
+                addMonitor: { keyboardHandler = $0; return NSObject() },
+                removeMonitor: { _ in keyboardHandler = nil },
+                keyWindow: { nil }
+            )
+            var selected = HotkeyConfig.default
+            let host = NSHostingView(rootView: OnboardingKeyPicker(selection: .init(get: { selected }, set: { selected = $0 }),
+                activation: .constant(toggle ? .toggle : .pushToTalk), ready: .constant(false), controller: controller, soundEnabled: false, recorder: recorder))
+            let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 450),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            panel.contentView = host
+            defer { panel.contentView = nil; panel.close() }
+            @MainActor func button(_ label: String) throws -> FeedbackCapturePillTests.PillAccessibility {
+                try #require(FeedbackCapturePillTests().accessibilityElements(host).first { $0.accessibilityLabel() == label })
+            }
+            @MainActor func press(_ label: String) throws {
+                let key = try button(label)
+                #expect(key.isAccessibilityEnabled())
+                #expect(key.accessibilityPerformPress())
+            }
+            @MainActor func visible(_ label: String) -> Bool {
+                FeedbackCapturePillTests().accessibilityElements(host).contains {
+                    $0.accessibilityLabel() == label || $0.accessibilityValue() as? String == label
+                }
+            }
+            @discardableResult @MainActor func typeKey(_ type: NSEvent.EventType, _ code: UInt16, _ flags: NSEvent.ModifierFlags) throws -> NSEvent? {
+                let handler = try #require(keyboardHandler)
+                let event = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
+                return handler(event)
+            }
+            #expect(!visible("A"))
+            #expect(!visible("F12"))
+            #expect(!visible("F20"))
+            #expect(try button("Fn").isAccessibilityEnabled() == !toggle)
+            for name in ["Control", "Option", "Command", "Shift"] {
+                #expect(visible("Left " + name))
+                #expect(visible("Right " + name))
+            }
+            #expect(visible("More shortcut options"))
+            if toggle {
+                if !visible("Use F13–F20 alone") { try press("More shortcut options") }
+                try press("Right Control")
+            } else {
+                #expect(!visible("Press shortcut keys…"))
+                #expect(!visible("Build a combination…"))
+                try press("Fn")
+                try press("More shortcut options")
+                #expect(visible("Press shortcut keys…"))
+                try press("Build a combination…")
+                #expect(!visible("A"))
+                try press("Right Option")
+                #expect(visible("A"))
+                try press("Back to modifiers")
+                #expect(selected.keyCode == 63)
+                try press("Press shortcut keys…")
+                try press("Cancel key capture")
+                #expect(selected.keyCode == 63)
+                try press("Left Control")
+                #expect(selected.keyCode == 59)
+                #expect(!visible("A"))
+                try press("Right Shift")
+                #expect(selected.keyCode == 60)
+                try press("Build a combination…")
+                #expect(!visible("A"))
+                try press("Left Command")
+                #expect(visible("A"))
+                try press("Right Shift")
+                #expect(!visible("A"))
+                #expect(visible("1"))
+                try press("Back to modifiers")
+                #expect(selected.keyCode == 60)
+                #expect(!visible("F12"))
+                try press("Left Control")
+                try press("Build a combination…")
+            }
+            #expect(visible("A"))
+            #expect(visible("F12"))
+            #expect(try !button("Fn").isAccessibilityEnabled())
+            // A mouse-selected Shift must survive navigation, and navigation alone must not add it.
+            if !toggle { try press("Right Shift") }
+            let shiftCode: UInt16 = toggle ? 56 : 60
+            try typeKey(.flagsChanged, shiftCode, .shift)
+            #expect(try typeKey(.keyDown, 48, .shift) != nil)
+            #expect(try typeKey(.keyUp, 48, .shift) != nil)
+            try typeKey(.flagsChanged, shiftCode, [])
+            #expect(!recorder.rejectedChord)
+            try press("F12")
+            #expect(selected == .combination(modifiers: toggle ? .control : [.control, .shift], keyCode: 111))
+            #expect(visible(toggle ? "Control + F12" : "Control + Shift + F12"))
+            #expect(!visible("A"))
+            #expect(!visible("F20"))
+            #expect(keyboardHandler == nil)
+            try press(toggle ? "Left Option" : "Build a combination…")
+            try typeKey(.flagsChanged, 59, .control)
+            #expect(visible("A"))
+            try typeKey(.keyDown, 40, .control)
+            try typeKey(.keyUp, 40, .control)
+            #expect(keyboardHandler != nil)
+            try typeKey(.flagsChanged, 59, [])
+            let expectedFlags: NSEvent.ModifierFlags = toggle ? [.option, .control] : .control
+            #expect(selected == .combination(modifiers: expectedFlags, keyCode: 40))
+            #expect(keyboardHandler == nil)
+            if toggle {
+                try press("Use F13–F20 alone")
+                #expect(!visible("A"))
+                try press("F20")
+                #expect(selected == .combination(modifiers: [], keyCode: 90))
+                #expect(visible("F20"))
+            } else {
+                try press("Fn")
+                try press("More shortcut options")
+                #expect(!visible("Build a combination…"))
+                #expect(selected.keyCode == 63)
+            }
+            #expect(store.load().dictationHotkey == .default)
+        }
+    }
+
+    @Test("Dedicated dictation keys persist only in Toggle mode and respect shortcut conflicts")
+    func dedicatedToggleKeys() async throws {
+        try await withShortcutSettings { controller, store in
+            let f20 = try #require(ShortcutAssignment.dictation.hotkey(for: "f20"))
+            await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("dictation_hotkey", value: "f20") }
+            for other in ShortcutAssignment.allCases where other != .dictation {
+                #expect(other.hotkey(for: "f20") == nil)
+            }
+            try await controller.applySetting("dictation_activation", value: "toggle", dictationToggleShortcut: f20)
+            #expect(store.load().dictationHotkey == f20)
+            #expect(store.load().isDictationCombinationToggle)
+            #expect(!controller.updateMeetingRecordingHotkey(.combination(modifiers: .control, keyCode: 90)).didUpdate)
+            await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("dictation_activation", value: "push_to_talk") }
+            #expect(store.load().isDictationCombinationToggle)
+            try await controller.applySetting("dictation_hotkey", value: "f13")
+            #expect(store.load().dictationHotkey.label == "F13")
+            try await controller.applySetting("dictation_hotkey", value: "control+f12")
+            #expect(store.load().isDictationCombinationToggle)
+            #expect(store.load().dictationHotkey.combinationKeyCode == 111)
+            try await controller.applySetting("dictation_activation", value: "push_to_talk")
+            #expect(!store.load().isDictationCombinationToggle)
         }
     }
 
@@ -1407,7 +2010,410 @@ struct ComputerUseSettingsTests {
         }
     }
 
-    private func withShortcutSettings(_ exercise: @MainActor (MuesliController, ConfigStore) async throws -> Void) async throws {
+    @Test("CLI discovers the live Settings catalog and saves through the app")
+    func cliSettingsCatalogAndMutations() async throws {
+        try await withShortcutSettings { controller, store in
+            let data = try await controller.handleSettingsRequest(.init(.list))
+            let catalog = try JSONDecoder().decode([[String: String]].self, from: data)
+            let ids = catalog.compactMap { $0["id"] }
+            #expect(Set(ids).count == ids.count)
+            #expect(Set(controller.settingsDefinitions().map(\.id)).isSubset(of: Set(ids)))
+            let enabled = !controller.config.openDashboardOnLaunch
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "open_dashboard", value: enabled ? "on" : "off"))
+            #expect(controller.appState.config.openDashboardOnLaunch == enabled)
+            #expect(try store.readSavedSettings().openDashboardOnLaunch == enabled)
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_audio_threshold_minutes", value: "23"))
+            #expect(try store.readSavedSettings().dictationAudioThresholdMinutes == 23)
+            for (id, value) in [("summary_retries", "-1"), ("open_dashboard", "invalid"),
+                                ("cleanup_prompt", "invalid"), ("hasCompletedOnboarding", "true")] {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: value))
+                }
+            }
+            let restricted = try #require(controller.settingsDefinitions().first { $0.voiceRestriction != nil && !$0.choices.isEmpty })
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: restricted.id, value: restricted.choices[0].id))
+            }
+        }
+    }
+
+    @Test("CLI reads and saves the dictation shortcut and push-to-talk activation delay")
+    func cliDictationShortcutAndDelay() async throws {
+        try await withShortcutSettings { controller, store in
+            let shortcut = "control+option+space"
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_hotkey", value: shortcut))
+            #expect(try ShortcutAssignment.value(for: store.readSavedSettings().dictationHotkey) == shortcut)
+
+            let id = "dictation_activation_delay_ms"
+            for ms in [HotkeyTriggerTiming.minThresholdMilliseconds, 350, HotkeyTriggerTiming.maxThresholdMilliseconds] {
+                _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: String(ms)))
+                let reply = try await controller.handleSettingsRequest(.init(.get, id: id))
+                #expect(try JSONDecoder().decode([String: String].self, from: reply)["current"] == String(ms))
+                #expect(controller.appState.config.hotkeyTriggerThresholdMS == ms)
+                #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == ms)
+            }
+            for invalid in [HotkeyTriggerTiming.minThresholdMilliseconds - 1, HotkeyTriggerTiming.maxThresholdMilliseconds + 1] {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: String(invalid)))
+                }
+            }
+            #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == HotkeyTriggerTiming.maxThresholdMilliseconds)
+        }
+    }
+
+    @Test("Every Shortcuts hold delay is discoverable, independently saved, and reset to its native default")
+    func cliShortcutDelaysAndReset() async throws {
+        try await withShortcutSettings { controller, store in
+            let keys: [String: KeyPath<AppConfig, Int>] = [
+                "dictation_activation_delay_ms": \.hotkeyTriggerThresholdMS,
+                "cua_activation_delay_ms": \.computerUseHotkeyTriggerThresholdMS,
+                "quill_activation_delay_ms": \.quilHotkeyTriggerThresholdMS,
+                "meeting_activation_delay_ms": \.meetingRecordingHotkeyTriggerThresholdMS,
+            ]
+            for filter in ["ACTIVATION DELAY", "activation_delay_ms"] {
+                let result = try await controller.handleSettingsRequest(.init(.list, filter: filter))
+                let ids = try JSONDecoder().decode([[String: String]].self, from: result).compactMap { $0["id"] }
+                #expect(ids == keys.keys.sorted())
+            }
+            let original = try store.readSavedSettings()
+            for (offset, id) in keys.keys.sorted().enumerated() {
+                let ms = 850 + offset
+                for invalid in ["49", "2001", "1.5"] {
+                    await #expect(throws: (any Error).self) {
+                        try await controller.handleSettingsRequest(.init(.set, id: id, value: invalid))
+                    }
+                }
+                let reply = try await controller.handleSettingsRequest(.init(.set, id: id, value: String(ms)))
+                #expect(try JSONDecoder().decode([String: String].self, from: reply)["current"] == String(ms))
+            }
+            let saved = try store.readSavedSettings()
+            for (offset, id) in keys.keys.sorted().enumerated() {
+                let key = try #require(keys[id])
+                #expect(saved[keyPath: key] == 850 + offset)
+            }
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.reset, id: "openai_api_key"))
+            }
+            try #require(controller.beginShortcutCapture())
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.reset, id: "shortcuts"))
+            }
+            controller.endShortcutCapture()
+            #expect(try store.readSavedSettings() == saved)
+            _ = try await controller.handleSettingsRequest(.init(.reset, id: "shortcuts"))
+            #expect(try store.readSavedSettings() == original)
+            #expect(controller.appState.shortcutResetRevision == 1)
+        }
+    }
+
+    @Test("Countdown reset is only available after the feature has been unlocked")
+    func cliCountdownReset() async throws {
+        try await withShortcutSettings { controller, store in
+            let reset = SettingsServiceRequest(.reset, id: "marauders_map")
+            await #expect(throws: (any Error).self) { try await controller.handleSettingsRequest(reset) }
+            controller.updateConfig {
+                $0.maraudersMapUnlocked = true
+                $0.maraudersMapAudioClip = "custom"
+                $0.maraudersMapCustomAudioPath = "/tmp/example.wav"
+            }
+            let data = try await controller.handleSettingsRequest(.init(.get, id: reset.id))
+            #expect(try JSONDecoder().decode([String: String].self, from: data)["input"] == "reset")
+            _ = try await controller.handleSettingsRequest(reset)
+            let saved = try store.readSavedSettings()
+            #expect(!saved.maraudersMapUnlocked)
+            #expect(saved.maraudersMapCustomAudioPath == nil)
+            #expect(saved.maraudersMapAudioClip == AppConfig().maraudersMapAudioClip)
+        }
+    }
+
+    @Test("CLI opens the requested native dashboard destination")
+    func cliSettingsDestinations() async throws {
+        try await withShortcutSettings { controller, _ in
+            controller.updateConfig { $0.hasCompletedOnboarding = true }
+            for (id, tab, pane) in [("shortcuts", DashboardTab.shortcuts, "shortcuts"),
+                                    ("recap_schedule", .timeTurner, "timeTurner"),
+                                    ("meeting_templates", .meetings, "meetings"),
+                                    ("openai_api_key", .settings, "meetings")] {
+                let data = try await controller.handleSettingsRequest(.init(.open, id: id))
+                let result = try JSONDecoder().decode([String: String].self, from: data)
+                #expect(result["pane"] == pane)
+                #expect(controller.appState.selectedTab == tab)
+            }
+            #expect(controller.appState.timeTurnerSection == .recap)
+            #expect(controller.appState.isMeetingTemplatesManagerPresented)
+        }
+    }
+
+    @Test("Freeform recap models use the selected recap provider and leave meeting settings alone")
+    func cliCustomRecapModel() async throws {
+        try await withShortcutSettings { controller, store in
+            let id = "recap_model_id"
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: id, value: "test-model"))
+            }
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "recap_provider", value: "ollama"))
+            let meetingModel = controller.config.ollamaModel
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "  test-model  "))
+            for value in [" ", String(repeating: "é", count: 129)] {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: value))
+                }
+            }
+            let saved = try store.readSavedSettings()
+            #expect(saved.recapModelSelection == .init(backend: "ollama", model: "test-model"))
+            #expect(saved.ollamaModel == meetingModel)
+        }
+    }
+
+    @Test("Meeting chat replays the verified settings result for native and compatibility providers",
+          arguments: ["openai", "ollama", "compatibility"])
+    func meetingChatSettingsReplay(transport: String) async throws {
+        try await withShortcutSettings { controller, store in
+            var config = AppConfig()
+            config.meetingSummaryBackend = transport == "openai" ? "openai" : "ollama"
+            let generator = SettingsChatProbe(native: transport != "compatibility")
+            let evidence = MeetingChatEvidence(scope: .init(), passages: [], dependencies: [],
+                coverage: .init(eligibleMeetingCount: 0, evidenceMeetingCount: 0, isPartialRecap: false))
+            let (answer, _) = try await MeetingChatClient.run(question: "Set the dictation delay to 375 ms.",
+                evidence: evidence, history: [], config: config, sessionID: UUID(), generator: generator, settings: true,
+                execute: { call, current in
+                    guard case .settings(let operation) = call else { throw MeetingChatHarnessError.toolProtocol }
+                    let saved = try await controller.handleSettingsRequest(operation.request, fromMeetingChat: true)
+                    return .init(evidence: current, documentOutput: String(decoding: saved, as: UTF8.self), hasSettingsContext: true)
+                }, activity: { _, _ in })
+            #expect(!answer.insufficientEvidence && answer.citations.isEmpty)
+            #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == 375)
+        }
+    }
+
+    @Test("A settings model scan runs off the UI thread and scalar preferences skip the catalog")
+    func settingsMutationScansOffMain() async throws {
+        try await withShortcutSettings { controller, _ in
+            let scans = OSAllocatedUnfairLock(initialState: [Bool]())
+            controller.settingsAvailabilityScan = { _ in
+                scans.withLock { $0.append(Thread.isMainThread) }
+                return SettingsModelAvailability()
+            }
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_activation_delay_ms", value: "375"))
+            #expect(scans.withLock { $0.isEmpty })
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "appearance", value: "dark"))
+            #expect(scans.withLock { $0 } == [false])
+        }
+    }
+
+    @Test("An appearance write preserves a meeting model selected during discovery")
+    func appearancePreservesConcurrentMeetingModel() async throws {
+        let installed = OSAllocatedUnfairLock(initialState: [BackendOption.parakeetUnified])
+        try await withShortcutSettings(downloadedBackendOptions: { installed.withLock { $0 } }) { controller, store in
+            let release = DispatchSemaphore(value: 0)
+            let (started, signal) = AsyncStream<Void>.makeStream()
+            controller.settingsAvailabilityScan = { _ in
+                signal.yield(())
+                signal.finish()
+                _ = release.wait(timeout: .now() + 10)
+                return SettingsModelAvailability()
+            }
+            let appearance = Task {
+                defer { signal.finish() }
+                return try await controller.handleSettingsRequest(.init(.set, id: "appearance", value: "dark"), fromMeetingChat: true)
+            }
+            for await _ in started { break }
+            installed.withLock { $0.append(.whisperSmall) }
+            controller.selectMeetingTranscriptionBackend(.whisperSmall, requireDownloaded: false)
+            release.signal()
+            _ = try await appearance.value
+            #expect(controller.appState.selectedMeetingTranscriptionBackend == .whisperSmall)
+            #expect(controller.config.meetingTranscriptionModel == BackendOption.whisperSmall.model)
+            let saved = try store.readSavedSettings()
+            #expect(saved.appearanceMode == .dark)
+            #expect(saved.meetingTranscriptionModel == BackendOption.whisperSmall.model)
+        }
+    }
+
+    @Test("Meeting chat discovers settings without exposing credentials or granting native-only actions")
+    func meetingChatSettingsBoundary() async throws {
+        try await withShortcutSettings { controller, store in
+            let marker = "synthetic-settings-secret"
+            controller.updateConfig { $0.openAIAPIKey = marker }
+            let found = try await controller.handleSettingsRequest(.init(.list, filter: "activation delay"), fromMeetingChat: true)
+            #expect(String(decoding: found, as: UTF8.self).contains("dictation_activation_delay_ms"))
+            let detail = try await controller.handleSettingsRequest(.init(.get, id: "openai_api_key"), fromMeetingChat: true)
+            #expect(!String(decoding: detail, as: UTF8.self).contains(marker))
+            #expect(String(decoding: detail, as: UTF8.self).contains("configured"))
+            let protected = NativeProviderSetting.allCases.map(\.rawValue) +
+                ["meeting_hook_path", "meeting_hook", "cleanup_preset", "ollama_url", "auto_export_folder"]
+            for id in protected {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: ""), fromMeetingChat: true)
+                }
+            }
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: "dictation_activation_delay_ms", value: "2001"), fromMeetingChat: true)
+            }
+            #expect(try store.readSavedSettings().hotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds)
+            #expect(controller.config.openAIAPIKey == marker)
+            #expect(throws: (any Error).self) {
+                try MeetingChatClient.parseToolCall(#"{"tool":"muesli_settings","action":"set","key":"x","value":"y","confirmDeletion":true}"#)
+            }
+            #expect(throws: (any Error).self) {
+                try MeetingChatToolCall.settings(.get("appearance")).checkAccess(library: true, meetings: true)
+            }
+        }
+    }
+
+    @Test("CLI provider settings allow status reads and require native edits")
+    func cliSettingsProtectedInputs() async throws {
+        try await withShortcutSettings { controller, store in
+            let marker = "synthetic-private-settings-value"
+            let statusIDs = ["openai_api_key", "anthropic_api_key", "custom_llm_api_key", "openrouter_api_key",
+                             "custom_llm_headers", "custom_llm_key_command", "custom_llm_url"]
+            func checkStatus(_ expected: String) async throws {
+                for id in statusIDs {
+                    let reply = try await controller.handleSettingsRequest(.init(.get, id: id))
+                    let field = try JSONDecoder().decode([String: String].self, from: reply)
+                    #expect(field["current"] == expected)
+                    #expect(field["input"] == "interactive")
+                    #expect(field["manual"]?.contains("settings open " + id) == true)
+                    #expect(!String(decoding: reply, as: UTF8.self).contains(marker))
+                }
+            }
+            try await checkStatus("unset")
+            for id in statusIDs {
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: marker, fromStdin: true))
+                }
+            }
+            try await checkStatus("unset")
+
+            controller.updateConfig {
+                $0.openAIAPIKey = marker
+                $0.anthropicAPIKey = marker
+                $0.customLLMAPIKey = marker
+                $0.customLLMHeaders = [.init(name: "X-Test", value: marker)]
+                $0.customLLMURL = "https://example.invalid/" + marker
+                $0.customLLMAPIKeyCommand = marker
+                $0.anthropicWorkspaceID = "workspace-original"
+            }
+            #expect(controller.storeManualOpenRouterAPIKey(marker, selectMeetingSummaryBackend: false) == nil)
+            try await checkStatus("configured")
+            let provider = try #require(try store.credentialVault.read(ConfigCredentials.account))
+            let router = try #require(try store.credentialVault.read("openrouter-auth"))
+            let saved = try store.readSavedSettings()
+            let list = try await controller.handleSettingsRequest(.init(.list))
+            let entries = try JSONDecoder().decode([[String: String]].self, from: list)
+            #expect(!String(decoding: list, as: UTF8.self).contains(marker))
+            for setting in NativeProviderSetting.allCases {
+                let id = setting.rawValue
+                #expect(entries.first { $0["id"] == id }?["manual"]?.contains("settings open " + id) == true)
+                for value in ["replacement", ""] {
+                    for stdin in [false, true] {
+                        do {
+                            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: value,
+                                                                                 fromStdin: stdin, confirmDeletion: true))
+                            Issue.record("CLI changed native-only setting \(id)")
+                        } catch {
+                            #expect(error.localizedDescription == setting.editInstruction)
+                        }
+                    }
+                }
+            }
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "summary_retries", value: "2"))
+            #expect(try store.credentialVault.read(ConfigCredentials.account) == provider)
+            #expect(try store.credentialVault.read("openrouter-auth") == router)
+            #expect(controller.config.customLLMURL == saved.customLLMURL)
+            #expect(controller.config.customLLMFormat == saved.customLLMFormat)
+            #expect(controller.config.anthropicWorkspaceID == saved.anthropicWorkspaceID)
+            try await checkStatus("configured")
+        }
+    }
+
+    @Test("CLI retention changes require explicit deletion confirmation")
+    func cliRetentionConfirmation() async throws {
+        try await withShortcutSettings { controller, store in
+            let id = "time_turner_history_retention"
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "forever"))
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: id, value: "7"))
+            }
+            #expect(try store.readSavedSettings().timeTurnerHistoryRetention == "forever")
+            _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "7", confirmDeletion: true))
+            #expect(try store.readSavedSettings().timeTurnerHistoryRetention == "7")
+        }
+    }
+
+    @Test("Executable settings can only open native Settings from the CLI")
+    func cliSettingsManualExecutablePaths() async throws {
+        try await withShortcutSettings { controller, _ in
+            for id in ["meeting_hook_path", "claude_code_executable", "custom_llm_key_command"] {
+                let reply = try await controller.handleSettingsRequest(.init(.get, id: id))
+                let field = try JSONDecoder().decode([String: String].self, from: reply)
+                #expect(field["input"] == "interactive")
+                #expect(field["manual"]?.contains("settings open " + id) == true)
+                await #expect(throws: (any Error).self) {
+                    try await controller.handleSettingsRequest(.init(.set, id: id, value: "synthetic", fromStdin: true, confirmDeletion: true))
+                }
+            }
+            #expect(controller.config.meetingHookPath.isEmpty)
+            #expect(controller.config.customLLMAPIKeyCommand.isEmpty)
+            #expect(controller.config.claudeCodeExecutablePath.isEmpty)
+        }
+    }
+
+    @Test("CLI resource settings use validated inputs and expose app-specific options")
+    func cliSettingsResources() async throws {
+        try await withShortcutSettings { controller, store in
+            let domains = "time_turner_excluded_domains"
+            _ = try await controller.handleSettingsRequest(.init(.set, id: domains, value: #"["https://example.org/path", "example.org"]"#))
+            #expect(try store.readSavedSettings().timeTurnerExcludedDomains == ["example.org"])
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.set, id: domains, value: #"[""]"#))
+            }
+            #expect(try store.readSavedSettings().timeTurnerExcludedDomains == ["example.org"])
+            let app = "com.apple.TextEdit"
+            _ = try await controller.handleSettingsRequest(.init(.add, id: "formatting_apps", value: app))
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_format_period_" + app, value: "remove"))
+            let reply = try await controller.handleSettingsRequest(.init(.add, id: "formatting_templates", value: "Test template", sourceApp: app))
+            let savedAtReply = try JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: store.configPath()))
+            let template = try #require(savedAtReply.dictationFormattingTemplates.first { $0.name == "Test template" })
+            #expect(try JSONDecoder().decode([DictationFormattingTemplate].self, from: reply).contains(template))
+            _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_templates", value: template.id))
+            _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_apps", value: app))
+            #expect(try store.readSavedSettings().dictationAppFormattingRules.allSatisfy { $0.bundleID != app })
+            await #expect(throws: (any Error).self) {
+                try await controller.handleSettingsRequest(.init(.get, id: "dictation_format_period_" + app))
+            }
+        }
+    }
+
+    @Test("A failed template write restores the source rule and permits the same name on retry")
+    func failedFormattingTemplateCanBeRetried() async throws {
+        try await withShortcutSettings { controller, store in
+            let source = DictationAppFormattingRule(bundleID: "test.editor", appName: "Editor",
+                                                    formatting: .lowercaseChat, templateID: "lowercase_chat")
+            controller.updateConfig { $0.dictationAppFormattingRules = [source] }
+            let request = SettingsServiceRequest(.add, id: "formatting_templates", value: "My style", sourceApp: source.bundleID)
+            let path = store.configPath()
+            let backup = path.appendingPathExtension("backup")
+            try FileManager.default.moveItem(at: path, to: backup)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+            await #expect(throws: (any Error).self) { try await controller.handleSettingsRequest(request) }
+            #expect(controller.config.dictationFormattingTemplates.isEmpty)
+            #expect(controller.appState.config.dictationAppFormattingRules == [source])
+
+            #expect(throws: (any Error).self) { try store.readSavedSettings() }
+            try FileManager.default.removeItem(at: path)
+            try FileManager.default.moveItem(at: backup, to: path)
+            _ = try await controller.handleSettingsRequest(.init(.set, id: "dictation_activation_delay_ms", value: "375"))
+            #expect(try store.readSavedSettings().dictationFormattingTemplates.isEmpty)
+            _ = try await controller.handleSettingsRequest(request)
+            let saved = try store.readSavedSettings()
+            #expect(saved.dictationFormattingTemplates.map(\.name) == ["My style"])
+            #expect(saved.dictationAppFormattingRules.first?.templateID == saved.dictationFormattingTemplates.first?.id)
+        }
+    }
+
+    private func withShortcutSettings(downloadedBackendOptions: @escaping @Sendable () -> [BackendOption] = { BackendOption.downloaded },
+                                      _ exercise: @MainActor (MuesliController, ConfigStore) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("shortcut-settings-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1416,7 +2422,8 @@ struct ComputerUseSettingsTests {
         let config = makeTestConfigStore(supportDirectory: root)
         config.save(AppConfig())
         let runtime = RuntimePaths(repoRoot: root, menuIcon: nil, appIcon: nil, bundlePath: nil)
-        let subject = MuesliController(runtime: runtime, dictationStore: database, configStore: config)
+        let subject = MuesliController(runtime: runtime, dictationStore: database, configStore: config,
+                                       downloadedBackendOptions: downloadedBackendOptions)
         try await exercise(subject, config)
     }
 
@@ -1844,4 +2851,38 @@ struct ComputerUseSettingsTests {
         }
     }
 
+}
+
+private actor SettingsChatProbe: MeetingTextGenerating {
+    let native: Bool
+    private var requested = false
+    private let arguments = #"{"action":"set","key":"dictation_activation_delay_ms","value":"375"}"#
+    private let answer = #"{"status":"conversation","markdown":"Saved 375 ms."}"#
+
+    init(native: Bool) { self.native = native }
+    nonisolated func supportsNativeTools(config: AppConfig) -> Bool { native }
+
+    func generate(_ request: MeetingTextGenerationRequest) async throws -> String {
+        if requested {
+            #expect(request.user.contains("current") && request.user.contains("375"))
+            return answer
+        }
+        #expect(request.system.contains(ChatSettingsCall.name))
+        requested = true
+        return #"{"tool":"muesli_settings","# + arguments.dropFirst()
+    }
+
+    func generateNative(_ request: MeetingNativeToolRequest) async throws -> MeetingNativeToolResponse {
+        if requested {
+            #expect(request.allowedAnswerStatuses.contains("conversation"))
+            let replay = try #require(JSONSerialization.jsonObject(with: request.inputItems) as? [[String: Any]])
+            let output = try #require(replay.first { $0["call_id"] as? String == "pref" && $0["type"] as? String == "function_call_output" }?["output"] as? String)
+            #expect(output.contains("375") && output.contains("current"))
+            return .init(outputItems: Data("[]".utf8), calls: [], text: answer)
+        }
+        #expect(String(decoding: request.tools, as: UTF8.self).contains(ChatSettingsCall.name))
+        requested = true
+        let item = ["type": "function_call", "name": ChatSettingsCall.name, "call_id": "pref", "arguments": arguments]
+        return .init(outputItems: try JSONEncoder().encode([item]), calls: [.init(id: "pref", name: ChatSettingsCall.name, arguments: arguments)], text: "")
+    }
 }

@@ -32,10 +32,79 @@ enum Qwen3DeletionCueDetector {
         let lower = text.lowercased()
         return deletionCues.contains { lower.contains($0) }
     }
+
+    // An empty generation supplies no surviving text to verify. Only honor a standalone
+    // command or a command following one dictated clause. Keep ASR on ambiguous scope.
+    static func isFullRetraction(_ text: String) -> Bool {
+        let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?…")).lowercased()
+        if deletionCues.contains(spoken) { return true }
+        for cue in deletionCues {
+            guard let range = spoken.range(of: cue, options: [.anchored, .backwards]) else { continue }
+            var prefix = spoken[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            guard let separator = prefix.last, ",.!?;:—–\n".contains(separator) else { return false }
+            prefix.removeLast()
+            // Ignore decimal points in quantities but retain sentence, list and clause boundaries.
+            let clause = prefix.replacingOccurrences(of: #"(?<=\d)\.(?=\d)"#, with: "", options: .regularExpression)
+            return !clause.isEmpty && clause.range(of: #"[.,;:!?…—–\r\n\"“”]|\b(?:and|but|then)\b"#, options: .regularExpression) == nil
+        }
+        return false
+    }
 }
 
 enum Qwen3PostProcessorOutputCleaner {
-    static func clean(_ text: String) -> String {
+    private static let headingLabels = "cleaned transcription|transcription|output|response"
+    private static let headingPattern = #"(?:[#>*-]+\s*)?(?:\*\*|__)?(\#(headingLabels))(?:\*\*|__)?\s*:\s*"#
+    private static let outputHeading = try! NSRegularExpression(pattern: #"(?im)^\s*"# + headingPattern)
+    // \G also matches immediately after the previous prefix, as in "Output: Output: 300 mL".
+    private static let consecutiveHeadings = try! NSRegularExpression(pattern: #"(?im)(?:^\s*|\G)"# + headingPattern)
+    private static let dictatedHeading = try! NSRegularExpression(
+        pattern: #"(?im)(?:^\h*(?:[#>*-]+\h*)?(?:\*\*|__)?(\#(headingLabels))\b|\b(\#(headingLabels))\h*:)"#
+    )
+
+    private static let headingsOnly = try! NSRegularExpression(
+        pattern: #"(?i)\A[\s#>*_-]*(?:(?:"# + headingLabels + #")[\h*_]*:[\s#>*_-]*)+\z"#
+    )
+
+    enum HeadingPolicy {
+        case remove
+        case preserveDictated(String)
+        case preserveAll
+    }
+
+    private static func applyingHeadingPolicy(_ policy: HeadingPolicy, to text: String) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        let input: String
+        switch policy {
+        case .preserveAll:
+            // A heading without any body is an empty cleanup result; the caller keeps the ASR text.
+            return headingsOnly.firstMatch(in: text, range: range) == nil ? text : ""
+        case .remove: return outputHeading.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        case .preserveDictated(let transcript): input = transcript
+        }
+        let matches = consecutiveHeadings.matches(in: text, range: range)
+        guard !matches.isEmpty else { return text }
+        let source = input as NSString
+        var remaining: [String: Int] = [:]
+        for match in dictatedHeading.matches(in: input, range: NSRange(location: 0, length: source.length)) {
+            let label = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
+            remaining[source.substring(with: label).lowercased(), default: 0] += 1
+        }
+        // A model may prepend a wrapper even to a transcript with its own heading.
+        // Consume the dictated occurrences from the end so that extra preamble is removed.
+        let result = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let label = result.substring(with: match.range(at: 1)).lowercased()
+            if remaining[label, default: 0] > 0 {
+                remaining[label, default: 0] -= 1
+            } else {
+                result.deleteCharacters(in: match.range)
+            }
+        }
+        return result as String
+    }
+
+    static func clean(_ text: String, headings: HeadingPolicy = .remove) -> String {
         guard !text.isEmpty else { return text }
 
         var result = text
@@ -74,11 +143,7 @@ enum Qwen3PostProcessorOutputCleaner {
             with: " ",
             options: .regularExpression
         )
-        result = result.replacingOccurrences(
-            of: #"(?im)^\s*(?:[#>*-]+\s*)?(?:\*\*|__)?(?:transcription|cleaned transcription|output|response)(?:\*\*|__)?\s*:\s*"#,
-            with: "",
-            options: .regularExpression
-        )
+        result = applyingHeadingPolicy(headings, to: result)
         // Observed model leakage from earlier prompt variants. Keep narrow so normal transcript text is not rewritten.
         result = result.replacingOccurrences(
             of: #"(?im)^\s*when the speaker is dictating a numbered list or bullet list,\s*format each item on its own line\.?\s*"#,
@@ -326,19 +391,24 @@ private actor Qwen3PostProcessorManager {
 
     func warm() async throws {
         if modelURL.pathExtension == "safetensors" {
-            guard inputFormat == .muesliTrainedV12Qwen || inputFormat == .muesliTrainedV12Qwen08 else {
-                throw NSError(domain: "Qwen3PostProcessor", code: 5,
-                    userInfo: [NSLocalizedDescriptionKey: "Unsupported MLX cleanup model"])
-            }
             if mlx == nil {
                 let start = Date()
-                let small = inputFormat == .muesliTrainedV12Qwen08
+                let slotID: String
+                let model: CleanupMLXEvaluation.Model
+                switch inputFormat {
+                case .muesliTrainedV12LFM: (slotID, model) = (CleanupModelSlot.proLFMID, .lfm3)
+                case .muesliTrainedV12Qwen08: (slotID, model) = (CleanupModelSlot.liteID, .qwen08)
+                case .muesliTrainedV12Qwen: (slotID, model) = (CleanupModelSlot.proQwenID, .qwen)
+                default:
+                    throw NSError(domain: "Qwen3PostProcessor", code: 5,
+                        userInfo: [NSLocalizedDescriptionKey: "Unsupported MLX cleanup model"])
+                }
                 let directory = modelURL.deletingLastPathComponent()
                 // Validate against whichever build is installed; models update without an app release.
-                let slot = CleanupModelSlot.slot(id: small ? CleanupModelSlot.liteID : CleanupModelSlot.proQwenID)!
+                let slot = CleanupModelSlot.slot(id: slotID)!
                 let release = CleanupModelInstallation.installedRelease(for: slot, in: directory) ?? slot.bundled
                 mlx = try await CleanupMLXEvaluation(directory: directory,
-                    descriptor: release.artifact, model: small ? .qwen08 : .qwen)
+                    descriptor: release.artifact, model: model)
                 Qwen3PostProcessorLogging.logVerbose("cleanup release=\(release.repo)@\(release.revision) version=\(release.version)")
                 Qwen3PostProcessorLogging.logVerbose("cleanup runtime=mlx model=\(inputFormat) load_seconds=\(Date().timeIntervalSince(start))")
             }
@@ -396,7 +466,6 @@ private actor Qwen3PostProcessorManager {
                 return Qwen3PostProcessor.Result(text: result.output, rawOutput: result.raw, didFallback: result.didFallback)
             }
             let bot = try loadBot()
-            defer { if !inputFormat.isTrainedV12 { bot.reset() } }
             let formattedInput: String
             switch inputFormat {
             case .configurable:
@@ -418,11 +487,16 @@ private actor Qwen3PostProcessorManager {
                 await inferenceGate.release()
                 return Qwen3PostProcessor.Result(text: cleaned, rawOutput: raw, didFallback: guarded.didFallback)
             }
-            await bot.respond(to: formattedInput, thinking: .suppressed)
-
-            let raw = bot.output
+            let prompt = bot.preprocess(formattedInput, [], .suppressed)
+            let completion = await bot.getCompletionResult(from: prompt, thinking: .suppressed)
+            try Task.checkCancellation()
+            let raw = completion.text
+            guard completion.stopReason == .endOfSequence else {
+                await inferenceGate.release()
+                return Qwen3PostProcessor.Result(text: text, rawOutput: raw, didFallback: true)
+            }
             let cleaned = Qwen3PostProcessorOutputCleaner.clean(raw)
-            Qwen3PostProcessorLogging.logVerbose("Qwen3 GGUF prompt chars=\(bot.preprocess(formattedInput, [], .suppressed).count)")
+            Qwen3PostProcessorLogging.logVerbose("Qwen3 GGUF prompt chars=\(prompt.count)")
             let result: String
             let acceptsS1MiniEmptyOutput = inputFormat == .s1Mini && (
                 cleaned.isEmpty || Qwen3PostProcessorOutputCleaner.isS1MiniEmptyOutput(cleaned)
@@ -461,10 +535,8 @@ private actor Qwen3PostProcessorManager {
 
     private func loadBot() throws -> LLM {
         if let bot { return bot }
-        let lfmSlot = CleanupModelSlot.slot(id: CleanupModelSlot.proLFMID)!
         let descriptor: ManagedCleanupModel? = switch inputFormat {
-        case .muesliTrainedV12LFM: (CleanupModelInstallation.installedRelease(
-            for: lfmSlot, in: modelURL.deletingLastPathComponent()) ?? lfmSlot.bundled).artifact
+        case .muesliTrainedV12LFM: .lfm
         case .muesliTrainedV12Qwen: .qwen
         case .muesliTrainedV12Qwen08: .qwen08
         default: nil
@@ -633,11 +705,20 @@ actor Qwen3PostProcessor {
         if let manager = managers[configuration] { return manager }
         if let loadTask = loadTasks[configuration] { return try await finishLoad(loadTask) }
 
-        let url = configuration.modelURL
+        let requestedURL = configuration.modelURL
         let prompt = configuration.systemPrompt
         let inputFormat = configuration.inputFormat
         let maxTokenCount = configuration.maxTokenCount
         let task = Task<Qwen3PostProcessorManager, Error> {
+            // The configured URL stays stable across the atomic GGUF → MLX swap.
+            // Resolve the installed artifact each time a fresh engine loads.
+            let url: URL
+            if inputFormat == .muesliTrainedV12LFM, requestedURL.lastPathComponent == CleanupModelRelease.lfm3.artifact.modelFilename,
+               let slot = CleanupModelSlot.slot(id: CleanupModelSlot.proLFMID) {
+                url = slot.runtimeModelURL(in: requestedURL.deletingLastPathComponent())
+            } else {
+                url = requestedURL
+            }
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw NSError(domain: "Qwen3PostProcessor", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "Post-processor model not found at \(url.path). Download it from the Models tab.",

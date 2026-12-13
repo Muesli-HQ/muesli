@@ -6,6 +6,7 @@ public enum DictationStoreError: Error, LocalizedError {
     case dictationNotFound(id: Int64)
     case meetingNotFound(id: Int64)
     case invalidParticipantIdentifier
+    case staleDictationTranscript
     case staleParticipantSuggestion
     case invalidPeopleMerge
     case peopleMergeUndoOrder
@@ -22,6 +23,8 @@ public enum DictationStoreError: Error, LocalizedError {
             return "These people changed. Refresh the list and try again."
         case .peopleMergeUndoOrder:
             return "Undo newer merges involving these people first."
+        case .staleDictationTranscript:
+            return "This dictation changed or was deleted before retranscription finished."
         case .staleParticipantSuggestion:
             return "The meeting changed. Find participants again to review current evidence."
         }
@@ -59,8 +62,21 @@ public final class DictationStore {
     d.target_app_name, d.target_app_bundle_id,
     t.id, t.final_status, t.final_message, t.trace_json, t.created_at
     """
+    private func recordingColumns(db: OpaquePointer?) -> String {
+        // A read-only history reader can open a profile before its app has migrated it.
+        if readOnly, sqlite3_table_column_metadata(db, nil, "dictation_audio", "dictation_id",
+                                                  nil, nil, nil, nil, nil) != SQLITE_OK {
+            return "0, NULL"
+        }
+        let hasAudio = "EXISTS (SELECT 1 FROM dictation_audio WHERE dictation_id = d.id)"
+        if readOnly, sqlite3_table_column_metadata(db, nil, "dictation_waveforms", "preview",
+                                                  nil, nil, nil, nil, nil) != SQLITE_OK {
+            return hasAudio + ", NULL"
+        }
+        return hasAudio + ", (SELECT preview FROM dictation_waveforms WHERE dictation_id = d.id)"
+    }
     private static let meetingColumns = """
-    id, title, start_time, duration_seconds, raw_transcript, formatted_notes, word_count, folder_id, calendar_event_id, mic_audio_path, system_audio_path, saved_recording_path, meeting_status, manual_notes, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, follow_up_to_id, follow_up_to_record_name, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context
+    id, title, start_time, duration_seconds, raw_transcript, formatted_notes, word_count, folder_id, calendar_event_id, mic_audio_path, system_audio_path, saved_recording_path, meeting_status, manual_notes, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, follow_up_to_id, follow_up_to_record_name, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, notes_layout_version, previous_notes
     """
 
     public init() {
@@ -138,6 +154,8 @@ public final class DictationStore {
             saved_recording_path TEXT,
             meeting_status TEXT NOT NULL DEFAULT 'completed',
             manual_notes TEXT NOT NULL DEFAULT '',
+            notes_layout_version INTEGER NOT NULL DEFAULT 0,
+            previous_notes TEXT,
             word_count INTEGER NOT NULL DEFAULT 0,
             selected_template_id TEXT,
             selected_template_name TEXT,
@@ -264,6 +282,12 @@ public final class DictationStore {
         if sqlite3_exec(db, "ALTER TABLE meetings ADD COLUMN manual_notes TEXT NOT NULL DEFAULT ''", nil, nil, nil) != SQLITE_OK {
             // Column may already exist.
         }
+        if sqlite3_exec(db, "ALTER TABLE meetings ADD COLUMN previous_notes TEXT", nil, nil, nil) != SQLITE_OK {
+            // Column may already exist.
+        }
+        if sqlite3_exec(db, "ALTER TABLE meetings ADD COLUMN notes_layout_version INTEGER NOT NULL DEFAULT 0", nil, nil, nil) != SQLITE_OK {
+            // Existing rows deliberately remain legacy; never rewrite their content.
+        }
         if sqlite3_exec(db, "ALTER TABLE meetings ADD COLUMN source TEXT NOT NULL DEFAULT 'meeting'", nil, nil, nil) != SQLITE_OK {
             // Column may already exist.
         }
@@ -311,6 +335,19 @@ public final class DictationStore {
                 throw lastError(db)
             }
         }
+        try exec("""
+            CREATE TABLE IF NOT EXISTS dictation_audio (
+                dictation_id INTEGER PRIMARY KEY REFERENCES dictations(id) ON DELETE CASCADE,
+                wav BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dictation_waveforms (
+                dictation_id INTEGER PRIMARY KEY REFERENCES dictation_audio(dictation_id) ON DELETE CASCADE,
+                preview BLOB NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS dictation_audio_tombstone
+            AFTER UPDATE OF deleted_at ON dictations WHEN NEW.deleted_at IS NOT NULL
+            BEGIN DELETE FROM dictation_audio WHERE dictation_id = NEW.id; END;
+            """, db: db)
         // Partial indexes keep the one-time legacy mobile-history check bounded.
         try exec("""
             CREATE INDEX IF NOT EXISTS idx_dictations_mobile_origin ON dictations(id)
@@ -442,12 +479,13 @@ public final class DictationStore {
         try MeetingVideoStore.migrate(db: db)
         try FeedbackCaptureStore.migrate(db: db)
         try migrateWordsBeforeCodeSwitchCache(db: db)
-        try migrateCotypist(db: db)
+        try migrateAutoType(db: db)
         try migrateQuillHistory(db: db)
         try backfillQuillStatisticsIfNeeded(db: db)
         try repairLegacyMacOriginSources(db: db)
         try renameLegacyGranolaImportFolder(db: db)
         _ = try purgeSoftDeletedTextRecords(olderThan: Self.defaultTombstoneRetentionInterval, db: db)
+        try removeOrphanedRecordings(db: db)
     }
 
     private func renameLegacyGranolaImportFolder(db: OpaquePointer?) throws {
@@ -580,17 +618,17 @@ public final class DictationStore {
         try exec("BEGIN IMMEDIATE", db: db)
         do {
             try withStatement("INSERT OR IGNORE INTO quill_conversations(session_id, timestamp) VALUES (?, ?)", db: db, bind: {
-                self.bindCotypistText(sessionID.uuidString, at: 1, statement: $0)
-                self.bindCotypistText(turn.timestamp, at: 2, statement: $0)
+                self.bindAutoTypeText(sessionID.uuidString, at: 1, statement: $0)
+                self.bindAutoTypeText(turn.timestamp, at: 2, statement: $0)
             })
             let body = String(decoding: try JSONEncoder().encode(turn), as: UTF8.self)
             try withStatement("""
             INSERT OR IGNORE INTO quill_conversation_turns(turn_id, conversation_id, body)
             SELECT ?, id, ? FROM quill_conversations WHERE session_id = ? AND deleted_at IS NULL
             """, db: db, bind: {
-                self.bindCotypistText(turn.id.uuidString, at: 1, statement: $0)
-                self.bindCotypistText(body, at: 2, statement: $0)
-                self.bindCotypistText(sessionID.uuidString, at: 3, statement: $0)
+                self.bindAutoTypeText(turn.id.uuidString, at: 1, statement: $0)
+                self.bindAutoTypeText(body, at: 2, statement: $0)
+                self.bindAutoTypeText(sessionID.uuidString, at: 3, statement: $0)
             })
             try exec("COMMIT", db: db)
         } catch { try? exec("ROLLBACK", db: db); throw error }
@@ -608,7 +646,7 @@ public final class DictationStore {
             try withStatement("""
             SELECT t.body FROM quill_conversation_turns t JOIN quill_conversations c ON c.id = t.conversation_id
             WHERE t.turn_id = ? AND c.deleted_at IS NULL
-            """, db: db, bind: { self.bindCotypistText(turnID.uuidString, at: 1, statement: $0) }, row: {
+            """, db: db, bind: { self.bindAutoTypeText(turnID.uuidString, at: 1, statement: $0) }, row: {
                 body = String(cString: sqlite3_column_text($0, 0))
             })
             if let body {
@@ -616,8 +654,8 @@ public final class DictationStore {
                 turn.question = question
                 let updated = String(decoding: try JSONEncoder().encode(turn), as: UTF8.self)
                 try withStatement("UPDATE quill_conversation_turns SET body = ? WHERE turn_id = ?", db: db, bind: {
-                    self.bindCotypistText(updated, at: 1, statement: $0)
-                    self.bindCotypistText(turnID.uuidString, at: 2, statement: $0)
+                    self.bindAutoTypeText(updated, at: 1, statement: $0)
+                    self.bindAutoTypeText(turnID.uuidString, at: 2, statement: $0)
                 })
             }
             try exec("COMMIT", db: db)
@@ -670,14 +708,14 @@ public final class DictationStore {
         return QuillConversationRecord(id: id, sessionID: identity.0, timestamp: identity.1, turns: turns, turnCount: turnCount)
     }
 
-    // MARK: - Cotypist
+    // MARK: - AutoType
 
-    /// Cotypist typeahead history, local only (see database-schema.md). `cotypist_suggestions` has
+    /// AutoType typeahead history, local only (see database-schema.md). `cotypist_suggestions` has
     /// one row per suggestion shown: the suggestion and what was accepted of it, plus the sentence
     /// it continued (`context_before`) for accepted suggestions only. `cotypist_sessions` groups
     /// accepted suggestions by app into runs for the timeline; its columns are named like the
     /// dictation ones so timeline filters apply to both.
-    private func migrateCotypist(db: OpaquePointer?) throws {
+    private func migrateAutoType(db: OpaquePointer?) throws {
         try exec("""
         CREATE TABLE IF NOT EXISTS cotypist_sessions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -727,29 +765,29 @@ public final class DictationStore {
         // Early development builds kept the user's sentence for suggestions that weren't taken.
         try exec("UPDATE cotypist_suggestions SET context_before = '' WHERE accepted_text = '' AND context_before <> ''", db: db)
         // Retention holds even when no new suggestions arrive to trigger pruning.
-        try pruneUnacceptedCotypistSuggestions(now: Date(), db: db)
+        try pruneUnacceptedAutoTypeSuggestions(now: Date(), db: db)
     }
 
     /// Applies the retention for suggestions that weren't taken. Runs at startup, after each
-    /// recorded suggestion and daily while Cotypist is running.
-    public func pruneCotypistHistory(now: Date = Date()) throws {
+    /// recorded suggestion and daily while AutoType is running.
+    public func pruneAutoTypeHistory(now: Date = Date()) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
-        try pruneUnacceptedCotypistSuggestions(now: now, db: db)
+        try pruneUnacceptedAutoTypeSuggestions(now: now, db: db)
     }
 
     /// Suggestions that weren't taken are kept this long, and at most this many, for tuning;
     /// accepted ones live as long as their timeline session.
-    public static let cotypistUnacceptedRetention: TimeInterval = 90 * 24 * 60 * 60
-    public static let cotypistUnacceptedLimit = 5_000
+    public static let autoTypeUnacceptedRetention: TimeInterval = 90 * 24 * 60 * 60
+    public static let autoTypeUnacceptedLimit = 5_000
 
-    /// A quiet spell this long in an app ends its Cotypist session.
-    public static let cotypistSessionGap: TimeInterval = 10 * 60
+    /// A quiet spell this long in an app ends its AutoType session.
+    public static let autoTypeSessionGap: TimeInterval = 10 * 60
 
     /// Records a suggestion's outcome. An acceptance joins the app's open session or starts one;
     /// a suggestion that wasn't taken only counts toward an open session. Returns the session id.
     @discardableResult
-    public func recordCotypistSuggestion(_ event: CotypistSuggestionEvent) throws -> Int64? {
+    public func recordAutoTypeSuggestion(_ event: AutoTypeSuggestionEvent) throws -> Int64? {
         try ContentPrivacy.shared.beginWrite()
         defer { ContentPrivacy.shared.endWrite() }
 
@@ -758,9 +796,9 @@ public final class DictationStore {
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
         do {
             let accepted = event.outcome == .accepted || event.outcome == .partial
-            var sessionID = try openCotypistSession(bundleID: event.appBundleID, at: event.date, db: db)
+            var sessionID = try openAutoTypeSession(bundleID: event.appBundleID, at: event.date, db: db)
             if sessionID == nil && accepted {
-                sessionID = try insertCotypistSession(event, db: db)
+                sessionID = try insertAutoTypeSession(event, db: db)
             }
             if let sessionID {
                 try withStatement("UPDATE cotypist_sessions SET last_activity_at = ? WHERE id = ?", db: db, bind: { statement in
@@ -775,26 +813,26 @@ public final class DictationStore {
              context_before)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, db: db, bind: { statement in
-                bindCotypistText(formatISODate(event.date), at: 1, statement: statement)
+                bindAutoTypeText(formatISODate(event.date), at: 1, statement: statement)
                 if let sessionID { sqlite3_bind_int64(statement, 2, sessionID) } else { sqlite3_bind_null(statement, 2) }
                 // Which app the user typed in is kept only for suggestions they took.
-                bindCotypistText(accepted ? event.appName : "", at: 3, statement: statement)
-                bindCotypistText(accepted ? event.appBundleID : "", at: 4, statement: statement)
-                bindCotypistText(event.trigger, at: 5, statement: statement)
-                bindCotypistText(event.suggestionText, at: 6, statement: statement)
-                bindCotypistText(event.acceptedText, at: 7, statement: statement)
-                bindCotypistText(event.outcome.rawValue, at: 8, statement: statement)
+                bindAutoTypeText(accepted ? event.appName : "", at: 3, statement: statement)
+                bindAutoTypeText(accepted ? event.appBundleID : "", at: 4, statement: statement)
+                bindAutoTypeText(event.trigger, at: 5, statement: statement)
+                bindAutoTypeText(event.suggestionText, at: 6, statement: statement)
+                bindAutoTypeText(event.acceptedText, at: 7, statement: statement)
+                bindAutoTypeText(event.outcome.rawValue, at: 8, statement: statement)
                 sqlite3_bind_int(statement, 9, Int32(Self.countWords(in: event.suggestionText)))
                 sqlite3_bind_int(statement, 10, Int32(Self.countWords(in: event.acceptedText)))
                 bindOptionalDouble(event.firstWordLogProb, at: 11, statement: statement)
                 bindOptionalDouble(event.firstMs.map(Double.init), at: 12, statement: statement)
                 bindOptionalDouble(event.fullMs.map(Double.init), at: 13, statement: statement)
-                bindCotypistText(event.contextSource, at: 14, statement: statement)
-                bindCotypistText(event.model, at: 15, statement: statement)
+                bindAutoTypeText(event.contextSource, at: 14, statement: statement)
+                bindAutoTypeText(event.model, at: 15, statement: statement)
                 // The user's own sentence is kept only where the timeline shows it.
-                bindCotypistText(accepted ? event.contextBefore : "", at: 16, statement: statement)
+                bindAutoTypeText(accepted ? event.contextBefore : "", at: 16, statement: statement)
             })
-            try pruneUnacceptedCotypistSuggestions(now: event.date, db: db)
+            try pruneUnacceptedAutoTypeSuggestions(now: event.date, db: db)
             try exec("COMMIT", db: db)
             return sessionID
         } catch {
@@ -803,15 +841,15 @@ public final class DictationStore {
         }
     }
 
-    public func cotypistSession(id: Int64) throws -> CotypistSessionRecord? {
+    public func autoTypeSession(id: Int64) throws -> AutoTypeSessionRecord? {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
-        return try cotypistSession(id: id, db: db)
+        return try autoTypeSession(id: id, db: db)
     }
 
-    /// Removes a session and every suggestion recorded in it, text included. Cotypist history is
+    /// Removes a session and every suggestion recorded in it, text included. AutoType history is
     /// local-only with no sync tombstones, so removal is immediate.
-    public func deleteCotypistSession(id: Int64) throws {
+    public func deleteAutoTypeSession(id: Int64) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
@@ -826,46 +864,46 @@ public final class DictationStore {
         }
     }
 
-    private func pruneUnacceptedCotypistSuggestions(now: Date, db: OpaquePointer?) throws {
+    private func pruneUnacceptedAutoTypeSuggestions(now: Date, db: OpaquePointer?) throws {
         try withStatement("DELETE FROM cotypist_suggestions WHERE accepted_text = '' AND timestamp < ?", db: db, bind: {
-            bindCotypistText(formatISODate(now.addingTimeInterval(-Self.cotypistUnacceptedRetention)), at: 1, statement: $0)
+            bindAutoTypeText(formatISODate(now.addingTimeInterval(-Self.autoTypeUnacceptedRetention)), at: 1, statement: $0)
         })
         try withStatement("""
         DELETE FROM cotypist_suggestions WHERE accepted_text = '' AND id NOT IN
             (SELECT id FROM cotypist_suggestions WHERE accepted_text = '' ORDER BY id DESC LIMIT ?)
-        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.cotypistUnacceptedLimit)) })
+        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.autoTypeUnacceptedLimit)) })
     }
 
-    private func openCotypistSession(bundleID: String, at date: Date, db: OpaquePointer?) throws -> Int64? {
+    private func openAutoTypeSession(bundleID: String, at date: Date, db: OpaquePointer?) throws -> Int64? {
         var sessionID: Int64?
         try withStatement("""
         SELECT id FROM cotypist_sessions
         WHERE target_app_bundle_id = ? AND deleted_at IS NULL AND last_activity_at >= ?
         ORDER BY last_activity_at DESC LIMIT 1
         """, db: db, bind: { statement in
-            bindCotypistText(bundleID, at: 1, statement: statement)
-            sqlite3_bind_double(statement, 2, date.timeIntervalSince1970 - Self.cotypistSessionGap)
+            bindAutoTypeText(bundleID, at: 1, statement: statement)
+            sqlite3_bind_double(statement, 2, date.timeIntervalSince1970 - Self.autoTypeSessionGap)
         }, row: { statement in
             sessionID = sqlite3_column_int64(statement, 0)
         })
         return sessionID
     }
 
-    private func insertCotypistSession(_ event: CotypistSuggestionEvent, db: OpaquePointer?) throws -> Int64 {
+    private func insertAutoTypeSession(_ event: AutoTypeSuggestionEvent, db: OpaquePointer?) throws -> Int64 {
         try withStatement("""
         INSERT INTO cotypist_sessions (timestamp, last_activity_at, target_app_name, target_app_bundle_id)
         VALUES (?, ?, ?, ?)
         """, db: db, bind: { statement in
-            bindCotypistText(formatISODate(event.date), at: 1, statement: statement)
+            bindAutoTypeText(formatISODate(event.date), at: 1, statement: statement)
             sqlite3_bind_double(statement, 2, event.date.timeIntervalSince1970)
-            bindCotypistText(event.appName, at: 3, statement: statement)
-            bindCotypistText(event.appBundleID, at: 4, statement: statement)
+            bindAutoTypeText(event.appName, at: 3, statement: statement)
+            bindAutoTypeText(event.appBundleID, at: 4, statement: statement)
         })
         return sqlite3_last_insert_rowid(db)
     }
 
-    private func cotypistSession(id: Int64, db: OpaquePointer?) throws -> CotypistSessionRecord? {
-        var record: CotypistSessionRecord?
+    private func autoTypeSession(id: Int64, db: OpaquePointer?) throws -> AutoTypeSessionRecord? {
+        var record: AutoTypeSessionRecord?
         try withStatement("""
         SELECT s.id, s.timestamp, s.last_activity_at, s.target_app_name, s.target_app_bundle_id,
                COUNT(e.id),
@@ -876,7 +914,7 @@ public final class DictationStore {
         WHERE s.id = ? AND s.deleted_at IS NULL
         GROUP BY s.id
         """, db: db, bind: { sqlite3_bind_int64($0, 1, id) }, row: { statement in
-            record = CotypistSessionRecord(
+            record = AutoTypeSessionRecord(
                 id: sqlite3_column_int64(statement, 0),
                 timestamp: stringColumn(statement, index: 1),
                 lastActivityAt: formatISODate(Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))),
@@ -889,14 +927,14 @@ public final class DictationStore {
             )
         })
         guard let base = record else { return nil }
-        var acceptances: [CotypistAcceptance] = []
+        var acceptances: [AutoTypeAcceptance] = []
         try withStatement("""
         SELECT context_before, accepted_text FROM cotypist_suggestions
         WHERE session_id = ? AND accepted_text <> '' ORDER BY id
         """, db: db, bind: { sqlite3_bind_int64($0, 1, id) }, row: {
-            acceptances.append(CotypistAcceptance(contextBefore: stringColumn($0, index: 0), text: stringColumn($0, index: 1)))
+            acceptances.append(AutoTypeAcceptance(contextBefore: stringColumn($0, index: 0), text: stringColumn($0, index: 1)))
         })
-        return CotypistSessionRecord(
+        return AutoTypeSessionRecord(
             id: base.id, timestamp: base.timestamp, lastActivityAt: base.lastActivityAt,
             targetAppName: base.targetAppName, targetAppBundleID: base.targetAppBundleID, acceptances: acceptances,
             wordsAccepted: base.wordsAccepted, suggestionsShown: base.suggestionsShown,
@@ -905,7 +943,7 @@ public final class DictationStore {
     }
 
     /// Binds a copy: these values are temporaries, gone before the statement steps.
-    private func bindCotypistText(_ value: String, at index: Int32, statement: OpaquePointer?) {
+    private func bindAutoTypeText(_ value: String, at index: Int32, statement: OpaquePointer?) {
         sqlite3_bind_text(statement, index, value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
     }
 
@@ -972,6 +1010,169 @@ public final class DictationStore {
         }
         if source == "dictation" { onLocalDictationWords?(id, savedWords) }
         return id
+    }
+
+    /// Attach only to a still-live row. In particular, a delayed audio write cannot
+    /// restore a recording after a local clear or a deletion synced from another device.
+    public func saveDictationAudio(_ data: Data, id: Int64) throws {
+        try saveDictationAudio(id: id) { try data.write(to: $0, options: .atomic) }
+    }
+
+    public func saveDictationAudio(from source: URL, id: Int64) throws {
+        try saveDictationAudio(id: id) { try FileManager.default.copyItem(at: source, to: $0) }
+    }
+
+    private var dictationRecordingDirectory: URL {
+        databaseURL.deletingLastPathComponent().appendingPathComponent("\(databaseURL.lastPathComponent) Recordings", isDirectory: true)
+    }
+
+    private func recordingURL(id: Int64) -> URL {
+        dictationRecordingDirectory.appendingPathComponent("Dictation-\(id).wav")
+    }
+
+    private func createRecordingDirectory() throws {
+        try FileManager.default.createDirectory(at: dictationRecordingDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    private func saveDictationAudio(id: Int64, write: (URL) throws -> Void) throws {
+        try ContentPrivacy.shared.beginWrite()
+        defer { ContentPrivacy.shared.endWrite() }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        let url = recordingURL(id: id)
+        var created = false
+        do {
+            try withStatement("INSERT INTO dictation_audio SELECT id, X'' FROM dictations WHERE id = ? AND deleted_at IS NULL",
+                              db: db, bind: { sqlite3_bind_int64($0, 1, id) })
+            guard sqlite3_changes(db) == 1 else { throw DictationStoreError.dictationNotFound(id: id) }
+            try createRecordingDirectory()
+            try write(url)
+            created = true
+            try exec("COMMIT", db: db)
+        } catch {
+            if created { try? FileManager.default.removeItem(at: url) }
+            try? exec("ROLLBACK", db: db)
+            throw error
+        }
+    }
+
+    /// Resolve the original WAV, promoting an older inline recording once.
+    public func dictationRecordingURL(id: Int64) throws -> URL {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        defer { if sqlite3_get_autocommit(db) == 0 { try? exec("ROLLBACK", db: db) } }
+        var length: Int64?
+        try withStatement("SELECT length(wav) FROM dictation_audio WHERE dictation_id = ?", db: db,
+                          bind: { sqlite3_bind_int64($0, 1, id) }, row: { length = sqlite3_column_int64($0, 0) })
+        guard let length else { throw DictationStoreError.dictationNotFound(id: id) }
+        let url = recordingURL(id: id)
+        if length > 0 {
+            var data: Data?
+            try withStatement("SELECT wav FROM dictation_audio WHERE dictation_id = ?", db: db,
+                              bind: { sqlite3_bind_int64($0, 1, id) }, row: { data = optionalDataColumn($0, index: 0) })
+            guard let data else { throw CocoaError(.fileReadCorruptFile) }
+            try createRecordingDirectory()
+            try data.write(to: url, options: .atomic)
+            try withStatement("UPDATE dictation_audio SET wav = X'' WHERE dictation_id = ?", db: db,
+                              bind: { sqlite3_bind_int64($0, 1, id) })
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileNoSuchFile) }
+        try exec("COMMIT", db: db)
+        return url
+    }
+
+    public func dictationAudio(id: Int64) throws -> Data {
+        if readOnly {
+            let db = try openDatabase()
+            defer { sqlite3_close(db) }
+            var present = false
+            var inline: Data?
+            try withStatement("SELECT wav FROM dictation_audio WHERE dictation_id = ?", db: db,
+                              bind: { sqlite3_bind_int64($0, 1, id) }, row: {
+                present = true
+                inline = optionalDataColumn($0, index: 0)
+            })
+            guard present else { throw DictationStoreError.dictationNotFound(id: id) }
+            if let inline, !inline.isEmpty { return inline }
+            return try Data(contentsOf: recordingURL(id: id))
+        }
+        return try Data(contentsOf: dictationRecordingURL(id: id))
+    }
+
+    // Serialize reconciliation with attachment and legacy promotion. Also cleans
+    // up an interrupted write or a deletion committed just before process exit.
+    private func removeOrphanedRecordings(db: OpaquePointer?) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: dictationRecordingDirectory.path) else { return }
+        try exec("BEGIN IMMEDIATE", db: db)
+        defer { if sqlite3_get_autocommit(db) == 0 { try? exec("ROLLBACK", db: db) } }
+        var live = Set<Int64>()
+        try withStatement("SELECT dictation_id FROM dictation_audio", db: db, row: { live.insert(sqlite3_column_int64($0, 0)) })
+        for url in try files.contentsOfDirectory(at: dictationRecordingDirectory, includingPropertiesForKeys: nil) {
+            let name = url.deletingPathExtension().lastPathComponent
+            guard name.hasPrefix("Dictation-"), let id = Int64(name.dropFirst("Dictation-".count)),
+                  url.lastPathComponent == recordingURL(id: id).lastPathComponent, !live.contains(id) else { continue }
+            try files.removeItem(at: url)
+        }
+        try exec("COMMIT", db: db)
+    }
+
+    public func dictationWaveform(id: Int64) throws -> Data? {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT preview FROM dictation_waveforms WHERE dictation_id = ?", -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, id)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return optionalDataColumn(statement, index: 0)
+        case SQLITE_DONE: return nil
+        default: throw lastError(db)
+        }
+    }
+
+    public func saveDictationWaveform(_ preview: Data, id: Int64) throws {
+        try ContentPrivacy.shared.beginWrite()
+        defer { ContentPrivacy.shared.endWrite() }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        let sql = "INSERT OR REPLACE INTO dictation_waveforms(dictation_id, preview) SELECT dictation_id, ? FROM dictation_audio WHERE dictation_id = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bindOptionalBlob(preview, at: 1, statement: statement)
+        sqlite3_bind_int64(statement, 2, id)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError(db) }
+    }
+
+    public func replaceDictationTranscript(id: Int64, originalText: String, text: String, model: DictationModelIdentity) throws {
+        try ContentPrivacy.shared.beginWrite()
+        defer { ContentPrivacy.shared.endWrite() }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        let sql = """
+            UPDATE dictations SET raw_text = ?, word_count = ?, transcription_backend = ?, transcription_model = ?,
+                transcription_model_name = ?, transcription_endpoint = ?, updated_at = ?, sync_dirty = 1
+            WHERE id = ? AND deleted_at IS NULL AND raw_text = ?
+              AND EXISTS (SELECT 1 FROM dictation_audio WHERE dictation_id = dictations.id)
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bindOptionalText(text, at: 1, statement: statement)
+        sqlite3_bind_int64(statement, 2, Int64(Self.countWords(in: text)))
+        bindOptionalText(model.backend, at: 3, statement: statement)
+        bindOptionalText(model.model, at: 4, statement: statement)
+        bindOptionalText(model.name, at: 5, statement: statement)
+        bindOptionalText(model.endpoint, at: 6, statement: statement)
+        sqlite3_bind_double(statement, 7, Date().timeIntervalSince1970)
+        sqlite3_bind_int64(statement, 8, id)
+        bindOptionalText(originalText, at: 9, statement: statement)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+        guard sqlite3_changes(db) == 1 else { throw DictationStoreError.staleDictationTranscript }
     }
 
     /// Recovery-only persistence: commit the history row and its local retry key
@@ -1213,7 +1414,7 @@ public final class DictationStore {
         let whereClause = "WHERE " + filter.conditions.joined(separator: " AND ")
 
         let sql = """
-        SELECT \(Self.dictationColumns)
+        SELECT \(Self.dictationColumns), \(recordingColumns(db: db))
         FROM dictations d
         LEFT JOIN computer_use_traces t ON t.dictation_id = d.id
         \(whereClause)
@@ -1277,7 +1478,7 @@ public final class DictationStore {
         return applications
     }
 
-    /// The timeline's application filter choices: apps with dictations or with Cotypist sessions.
+    /// The timeline's application filter choices: apps with dictations or with AutoType sessions.
     public func timelineTargetApplications() throws -> [DictationTargetApplication] {
         var applications = try dictationTargetApplications()
         let db = try openDatabase()
@@ -1324,7 +1525,7 @@ public final class DictationStore {
     private func dictation(id: Int64, db: OpaquePointer?) throws -> DictationRecord? {
 
         let sql = """
-        SELECT \(Self.dictationColumns)
+        SELECT \(Self.dictationColumns), \(recordingColumns(db: db))
         FROM dictations d
         LEFT JOIN computer_use_traces t ON t.dictation_id = d.id
         WHERE d.id = ? AND d.deleted_at IS NULL
@@ -1375,7 +1576,7 @@ public final class DictationStore {
         if targetApplication != nil {
             meetingFilter.conditions.append("0 = 1")
         }
-        let cotypistFilter = historyFilterConditions(
+        let autoTypeFilter = historyFilterConditions(
             alias: "c",
             dateColumn: "timestamp",
             fromDate: fromDate,
@@ -1403,7 +1604,7 @@ public final class DictationStore {
             UNION ALL
             SELECT 2, c.id, c.timestamp
             FROM cotypist_sessions c
-            WHERE \(cotypistFilter.conditions.joined(separator: " AND "))
+            WHERE \(autoTypeFilter.conditions.joined(separator: " AND "))
             UNION ALL
             SELECT 3, q.id, q.timestamp FROM quill_conversations q
             WHERE \(quillFilter.conditions.joined(separator: " AND "))
@@ -1421,7 +1622,7 @@ public final class DictationStore {
         }
         defer { sqlite3_finalize(statement) }
 
-        let boundValues = dictationFilter.boundValues + meetingFilter.boundValues + cotypistFilter.boundValues + quillFilter.boundValues + captureValues
+        let boundValues = dictationFilter.boundValues + meetingFilter.boundValues + autoTypeFilter.boundValues + quillFilter.boundValues + captureValues
         for (index, value) in boundValues.enumerated() {
             sqlite3_bind_text(statement, Int32(index + 1), (value as NSString).utf8String, -1, nil)
         }
@@ -1435,13 +1636,13 @@ public final class DictationStore {
             try Task.checkCancellation()
             let kind = sqlite3_column_int(statement, 0)
             let id = sqlite3_column_int64(statement, 1)
-            let labels = ["Dictations", "Meetings", "Cotypist", "Quill", "Vidshots"]
+            let labels = ["Dictations", "Meetings", "AutoType", "Quill", "Vidshots"]
             guard activity == "All activity" || (kind >= 0 && Int(kind) < labels.count && labels[Int(kind)] == activity) else { continue }
             let entry: TimelineEntry?
             switch kind {
             case 0: entry = try dictation(id: id, db: db).map(TimelineEntry.dictation)
             case 1: entry = try meeting(id: id, db: db).map(TimelineEntry.meeting)
-            case 2: entry = try cotypistSession(id: id, db: db).map(TimelineEntry.cotypist)
+            case 2: entry = try autoTypeSession(id: id, db: db).map(TimelineEntry.autoType)
             case 3: entry = try quillConversation(id: id, db: db, previewOnly: query.isEmpty).map(TimelineEntry.quill)
             case 4:
                 guard let rawID = sqlite3_column_text(statement, 1) else { continue }
@@ -1461,7 +1662,7 @@ public final class DictationStore {
                 case .meeting(let record): text = [record.title, record.rawTranscript, record.formattedNotes, record.manualNotes].joined(separator: "\n")
                 case .dictation(let record): text = record.rawText
                 case .quill(let record): text = record.turns.map { ($0.question ?? "") + " " + $0.answer }.joined(separator: "\n")
-                case .cotypist(let record): text = record.acceptances.map { $0.contextBefore + $0.text }.joined(separator: "\n")
+                case .autoType(let record): text = record.acceptances.map { $0.contextBefore + $0.text }.joined(separator: "\n")
                 case .vidshot(let record):
                     let transcript = try? captureStore?.manifest(id: record.id).transcript?.text
                     text = [record.title, transcript ?? ""].joined(separator: "\n")
@@ -1716,7 +1917,7 @@ public final class DictationStore {
         defer { sqlite3_close(db) }
 
         let sql = """
-        SELECT \(Self.dictationColumns)
+        SELECT \(Self.dictationColumns), \(recordingColumns(db: db))
         FROM dictations d
         LEFT JOIN computer_use_traces t ON t.dictation_id = d.id
         WHERE d.deleted_at IS NULL AND (
@@ -1881,8 +2082,8 @@ public final class DictationStore {
 
         let sql = """
         INSERT INTO meetings
-        (title, calendar_event_id, start_time, end_time, duration_seconds, raw_transcript, formatted_notes, mic_audio_path, system_audio_path, saved_recording_path, word_count, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, updated_at, sync_dirty, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, folder_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, (SELECT id FROM meeting_folders WHERE id = ?))
+        (title, calendar_event_id, start_time, end_time, duration_seconds, raw_transcript, formatted_notes, mic_audio_path, system_audio_path, saved_recording_path, word_count, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, updated_at, sync_dirty, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, folder_id, notes_layout_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, (SELECT id FROM meeting_folders WHERE id = ?), 1)
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -2685,8 +2886,8 @@ public final class DictationStore {
 
         let sql = """
         INSERT INTO meetings
-        (title, calendar_event_id, start_time, end_time, duration_seconds, raw_transcript, formatted_notes, mic_audio_path, system_audio_path, saved_recording_path, meeting_status, manual_notes, word_count, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, updated_at, sync_dirty, folder_id, follow_up_to_id, follow_up_to_record_name, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start)
-        VALUES (?, ?, ?, NULL, 0, '', '', NULL, NULL, NULL, ?, '', 0, ?, ?, ?, ?, 'meeting', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+        (title, calendar_event_id, start_time, end_time, duration_seconds, raw_transcript, formatted_notes, mic_audio_path, system_audio_path, saved_recording_path, meeting_status, manual_notes, word_count, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, updated_at, sync_dirty, folder_id, follow_up_to_id, follow_up_to_record_name, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, notes_layout_version)
+        VALUES (?, ?, ?, NULL, 0, '', '', NULL, NULL, NULL, ?, '', 0, ?, ?, ?, ?, 'meeting', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -3151,7 +3352,7 @@ public final class DictationStore {
                 meetingWords: try cachedTopWords(db: db, sinceDay: startDay, meeting: true),
                 modelUsage: try insightsUsage(db: db, sinceDay: startDay, byModel: true),
                 appUsage: try insightsUsage(db: db, sinceDay: startDay, byModel: false),
-                cotypist: try insightsCotypist(db: db, since: startDate, now: now)
+                autoType: try insightsAutoType(db: db, since: startDate, now: now)
             )
             try exec("COMMIT", db: db)
             return snapshot
@@ -3611,18 +3812,18 @@ public final class DictationStore {
         return result
     }
 
-    private func insightsCotypist(db: OpaquePointer?, since start: Date?, now: Date) throws -> InsightsCotypistTotals? {
+    private func insightsAutoType(db: OpaquePointer?, since start: Date?, now: Date) throws -> InsightsAutoTypeTotals? {
         // Untaken suggestions are pruned by age and by count, so the rate only counts the span
         // whose untaken history is complete.
-        var rateStart = now.addingTimeInterval(-Self.cotypistUnacceptedRetention)
+        var rateStart = now.addingTimeInterval(-Self.autoTypeUnacceptedRetention)
         if let start { rateStart = max(rateStart, start) }
         try withStatement("""
         SELECT MIN(timestamp) FROM cotypist_suggestions WHERE accepted_text = ''
         HAVING COUNT(*) >= ?
-        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.cotypistUnacceptedLimit)) }, row: {
+        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.autoTypeUnacceptedLimit)) }, row: {
             if let oldest = self.optionalStringColumn($0, index: 0).flatMap(self.parseISODate) { rateStart = max(rateStart, oldest) }
         })
-        var totals: InsightsCotypistTotals?
+        var totals: InsightsAutoTypeTotals?
         try withStatement("""
         SELECT COALESCE(SUM(CASE WHEN accepted_text <> '' AND timestamp >= ?1 THEN words_accepted END), 0),
                COUNT(CASE WHEN accepted_text <> '' AND timestamp >= ?1 THEN 1 END),
@@ -3630,13 +3831,13 @@ public final class DictationStore {
                COUNT(CASE WHEN timestamp >= ?2 THEN 1 END)
         FROM cotypist_suggestions
         """, db: db, bind: {
-            bindCotypistText(start.map(formatISODate) ?? "", at: 1, statement: $0)
-            bindCotypistText(formatISODate(rateStart), at: 2, statement: $0)
+            bindAutoTypeText(start.map(formatISODate) ?? "", at: 1, statement: $0)
+            bindAutoTypeText(formatISODate(rateStart), at: 2, statement: $0)
         }, row: {
             let accepted = Int(sqlite3_column_int64($0, 1))
             guard accepted > 0 else { return }
             let shownForRate = Int(sqlite3_column_int64($0, 3))
-            totals = InsightsCotypistTotals(
+            totals = InsightsAutoTypeTotals(
                 wordsAccepted: Int(sqlite3_column_int64($0, 0)),
                 suggestionsAccepted: accepted,
                 acceptanceRate: shownForRate > 0 ? Double(sqlite3_column_int64($0, 2)) / Double(shownForRate) : nil,
@@ -3685,6 +3886,7 @@ public final class DictationStore {
         guard sqlite3_changes(db) > 0 else {
             throw DictationStoreError.dictationNotFound(id: id)
         }
+        try removeOrphanedRecordings(db: db)
     }
 
     public func deleteMeeting(id: Int64) throws {
@@ -3701,6 +3903,7 @@ public final class DictationStore {
             SET title = 'Deleted Meeting',
                 raw_transcript = '',
                 formatted_notes = NULL,
+                previous_notes = NULL,
                 manual_notes = '',
                 mic_audio_path = NULL,
                 system_audio_path = NULL,
@@ -3756,6 +3959,7 @@ public final class DictationStore {
             """,
             db: db
         )
+        try removeOrphanedRecordings(db: db)
     }
 
     /// Marks computer use traces left in "running" state as interrupted. This
@@ -3875,6 +4079,7 @@ public final class DictationStore {
             SET title = 'Deleted Meeting',
                 raw_transcript = '',
                 formatted_notes = NULL,
+                previous_notes = NULL,
                 manual_notes = '',
                 mic_audio_path = NULL,
                 system_audio_path = NULL,
@@ -4181,6 +4386,20 @@ public final class DictationStore {
         }
     }
 
+    /// The SQL assignments use the row's pre-update values, so a replacement
+    /// summary and its preserved sources commit together. No parsing or matching.
+    private static func preserveLegacyNotesSQL(originalStatus: MeetingStatus? = nil) -> String {
+        let completed = originalStatus.map { $0 == .completed ? "1" : "0" } ?? "meeting_status = 'completed'"
+        let useCombined = "(\(completed)) AND source != 'granola_import'"
+        return """
+        previous_notes = CASE WHEN notes_layout_version != 0 THEN previous_notes
+            WHEN \(useCombined) THEN manual_notes ELSE formatted_notes END,
+        manual_notes = CASE WHEN notes_layout_version = 0 AND (\(useCombined))
+            THEN COALESCE(formatted_notes, '') ELSE manual_notes END,
+        notes_layout_version = CASE WHEN notes_layout_version = 0 THEN 1 ELSE notes_layout_version END,
+        """
+    }
+
     public func completeLiveMeeting(
         id: Int64,
         title: String,
@@ -4203,7 +4422,8 @@ public final class DictationStore {
         defer { sqlite3_close(db) }
         let sql = """
         UPDATE meetings
-        SET title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, visual_context = ?, updated_at = ?, sync_dirty = 1
+        SET \(Self.preserveLegacyNotesSQL(originalStatus: .recording))
+            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, visual_context = ?, updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -4617,13 +4837,15 @@ public final class DictationStore {
         selectedTemplateName: String,
         selectedTemplateKind: MeetingTemplateKind,
         selectedTemplatePrompt: String,
-        replacingTitleIfUnchanged expectedTitle: String? = nil
+        replacingTitleIfUnchanged expectedTitle: String? = nil,
+        replacingSummary: Bool = true
     ) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
         let sql = """
         UPDATE meetings
-        SET title = CASE WHEN ? IS NULL OR title = ? THEN ? ELSE title END, formatted_notes = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, updated_at = ?, sync_dirty = 1
+        SET \(replacingSummary ? Self.preserveLegacyNotesSQL() : "")
+            title = CASE WHEN ? IS NULL OR title = ? THEN ? ELSE title END, formatted_notes = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -4655,7 +4877,9 @@ public final class DictationStore {
         selectedTemplateID: String,
         selectedTemplateName: String,
         selectedTemplateKind: MeetingTemplateKind,
-        selectedTemplatePrompt: String
+        selectedTemplatePrompt: String,
+        replacingSummary: Bool = true,
+        originalStatus: MeetingStatus? = nil
     ) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
@@ -4663,7 +4887,8 @@ public final class DictationStore {
         let wordCount = Self.countWords(in: rawTranscript) + Self.countWords(in: manualNotes)
         let sql = """
         UPDATE meetings
-        SET raw_transcript = ?, formatted_notes = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, updated_at = ?, sync_dirty = 1
+        SET \(replacingSummary ? Self.preserveLegacyNotesSQL(originalStatus: originalStatus) : "")
+            raw_transcript = ?, formatted_notes = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -5023,7 +5248,7 @@ public final class DictationStore {
                m.start_time, m.duration_seconds, m.word_count, m.source, m.meeting_status,
                m.updated_at, m.deleted_at, m.cloud_change_tag,
                COALESCE(m.follow_up_to_record_name, predecessor.cloud_record_name),
-               m.cloud_system_fields
+               m.cloud_system_fields, m.notes_layout_version, m.previous_notes
         FROM meetings AS m
         LEFT JOIN meetings AS predecessor ON predecessor.id = m.follow_up_to_id
         WHERE m.cloud_record_name IN (\(placeholders))
@@ -5527,7 +5752,7 @@ public final class DictationStore {
                m.start_time, m.duration_seconds, m.word_count, m.source, m.meeting_status,
                m.updated_at, m.deleted_at, m.cloud_change_tag,
                COALESCE(m.follow_up_to_record_name, predecessor.cloud_record_name),
-               m.cloud_system_fields
+               m.cloud_system_fields, m.notes_layout_version, m.previous_notes
         FROM meetings AS m
         LEFT JOIN meetings AS predecessor ON predecessor.id = m.follow_up_to_id
         WHERE m.sync_dirty = 1 AND m.cloud_record_name IS NOT NULL
@@ -5632,7 +5857,7 @@ public final class DictationStore {
                m.start_time, m.duration_seconds, m.word_count, m.source, m.meeting_status,
                m.updated_at, m.deleted_at, m.cloud_change_tag,
                COALESCE(m.follow_up_to_record_name, predecessor.cloud_record_name),
-               m.cloud_system_fields
+               m.cloud_system_fields, m.notes_layout_version, m.previous_notes
         FROM meetings AS m
         LEFT JOIN meetings AS predecessor ON predecessor.id = m.follow_up_to_id
         WHERE m.cloud_record_name IS NOT NULL
@@ -5722,6 +5947,9 @@ public final class DictationStore {
                 try reconcileFollowUpLinks(db: db)
             }
             try exec("COMMIT", db: db)
+            if applied.contains(where: { $0.kind == .dictation && $0.isDeleted }) {
+                try removeOrphanedRecordings(db: db)
+            }
             return applied
         } catch {
             _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
@@ -6133,6 +6361,8 @@ public final class DictationStore {
             text: rawTranscript,
             summaryText: optionalStringColumn(statement, index: 3),
             manualNotes: optionalStringColumn(statement, index: 4),
+            previousNotes: optionalStringColumn(statement, index: 16, keepingEmpty: true),
+            notesLayoutVersion: Int(sqlite3_column_int(statement, 15)),
             source: source,
             localSource: localSource,
             meetingStatus: meetingStatus,
@@ -6335,11 +6565,11 @@ public final class DictationStore {
             raw_transcript, formatted_notes, mic_audio_path, system_audio_path,
             saved_recording_path, meeting_status, manual_notes, word_count, source,
             follow_up_to_id, follow_up_to_record_name, updated_at, deleted_at, cloud_record_name, cloud_change_tag,
-            cloud_system_fields, last_synced_at, sync_dirty
+            cloud_system_fields, last_synced_at, sync_dirty, notes_layout_version, previous_notes
         )
         VALUES (?, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?,
                 (SELECT id FROM meetings WHERE cloud_record_name = ? AND deleted_at IS NULL LIMIT 1),
-                ?, ?, ?, ?, ?, ?, ?, 0)
+                ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(cloud_record_name) DO UPDATE SET
             title = excluded.title,
             start_time = excluded.start_time,
@@ -6349,6 +6579,8 @@ public final class DictationStore {
             formatted_notes = excluded.formatted_notes,
             meeting_status = excluded.meeting_status,
             manual_notes = excluded.manual_notes,
+            previous_notes = CASE WHEN excluded.deleted_at IS NOT NULL THEN NULL ELSE COALESCE(excluded.previous_notes, meetings.previous_notes) END,
+            notes_layout_version = MAX(meetings.notes_layout_version, excluded.notes_layout_version),
             word_count = excluded.word_count,
             source = excluded.source,
             follow_up_to_id = excluded.follow_up_to_id,
@@ -6388,6 +6620,8 @@ public final class DictationStore {
         bindOptionalText(record.cloudChangeTag, at: 16, statement: statement)
         bindOptionalBlob(record.cloudSystemFields, at: 17, statement: statement)
         sqlite3_bind_double(statement, 18, Date().timeIntervalSince1970)
+        sqlite3_bind_int(statement, 19, Int32(record.notesLayoutVersion == 1 ? 1 : 0))
+        bindOptionalText(record.isDeleted ? nil : record.previousNotes, at: 20, statement: statement)
         guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
             throw lastError(db)
         }
@@ -6432,7 +6666,7 @@ public final class DictationStore {
             )
         }
 
-        return DictationRecord(
+        var record = DictationRecord(
             id: sqlite3_column_int64(statement, 0),
             timestamp: stringColumn(statement, index: 1),
             durationSeconds: sqlite3_column_double(statement, 2),
@@ -6444,6 +6678,9 @@ public final class DictationStore {
             targetAppBundleID: optionalStringColumn(statement, index: 8),
             computerUseTrace: trace
         )
+        record.hasRetainedAudio = sqlite3_column_int(statement, 14) != 0
+        record.waveformPreview = optionalDataColumn(statement, index: 15)
+        return record
     }
 
     private func makeMeetingRecord(_ statement: OpaquePointer?) -> MeetingRecord {
@@ -6496,6 +6733,8 @@ public final class DictationStore {
             savedRecordingPath: savedRecordingPath,
             status: status,
             manualNotes: manualNotes,
+            previousNotes: optionalStringColumn(statement, index: 28, keepingEmpty: true),
+            notesLayoutVersion: Int(sqlite3_column_int(statement, 27)),
             selectedTemplateID: selectedTemplateID,
             selectedTemplateName: selectedTemplateName,
             selectedTemplateKind: selectedTemplateKind,
@@ -6571,13 +6810,13 @@ public final class DictationStore {
         return String(cString: pointer)
     }
 
-    private func optionalStringColumn(_ statement: OpaquePointer?, index: Int32) -> String? {
+    private func optionalStringColumn(_ statement: OpaquePointer?, index: Int32, keepingEmpty: Bool = false) -> String? {
         guard sqlite3_column_type(statement, index) != SQLITE_NULL,
               let pointer = sqlite3_column_text(statement, index) else {
             return nil
         }
         let value = String(cString: pointer)
-        return value.isEmpty ? nil : value
+        return value.isEmpty && !keepingEmpty ? nil : value
     }
 
     private func optionalDataColumn(_ statement: OpaquePointer?, index: Int32) -> Data? {

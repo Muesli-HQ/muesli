@@ -11,7 +11,7 @@ extension MuesliController {
     func importDictionary(
         from url: URL,
         read: @escaping @Sendable (URL) throws -> [CustomWord] = {
-            try CustomWordDictionaryCodec.decode(Data(contentsOf: $0))
+            try CustomWordDictionaryCodec.decodeForImport(Data(contentsOf: $0))
         }
     ) -> Task<Void, Never>? {
         guard appState.dictionaryFileOperation == nil else { return nil }

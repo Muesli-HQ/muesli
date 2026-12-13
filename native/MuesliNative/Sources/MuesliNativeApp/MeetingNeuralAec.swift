@@ -100,6 +100,7 @@ final class MeetingNeuralAec {
     private var processor: MeetingAecProcessor?
     private var isLoaded = false
 
+    private static let localVQEReferenceLeadSamples = 2_048 // 128 ms at 16 kHz
     private var frameSize = 256
     private let sampleRate = 16_000
     private let selection: MeetingAecProcessorSelection
@@ -241,7 +242,9 @@ final class MeetingNeuralAec {
 
     private func referenceDelaySamples(for processor: MeetingAecProcessor? = nil) -> Int {
         let activeProcessor = processor ?? self.processor
-        return activeProcessor?.name == "localvqe" ? 0 : currentDelaySamples
+        // The reference reader subtracts delay. A negative offset gives LocalVQE
+        // the later render samples its causal alignment needs when capture streams start out of phase.
+        return activeProcessor?.name == "localvqe" ? -Self.localVQEReferenceLeadSamples : currentDelaySamples
     }
 
     private func processQueuedFrames(processor: MeetingAecProcessor, flush: Bool) -> [Float] {

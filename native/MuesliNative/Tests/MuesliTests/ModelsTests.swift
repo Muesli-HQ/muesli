@@ -8,6 +8,184 @@ import MuesliCore
 
 @Suite("BackendOption")
 struct BackendOptionTests {
+    @Test("Dev C speech models have pinned downloads, languages and catalog artwork")
+    func fluidCatalogEntries() {
+        let entries = FluidCatalogModel.allCases
+        #expect(entries.filter { $0.rawValue.contains("/bark-3.0-coreml/") } == [.barkClean])
+        #expect(Set(entries.flatMap(\.plans).map(\.cacheDirectory)).count == 8)
+        #expect(!FluidCatalogModel.lite.option.supportsDictation)
+        #expect(!FluidCatalogModel.lite.option.supportsHostedDictationFallback)
+        #expect(FluidCatalogModel.unified.option.supportsDictation)
+        let speech = FluidCatalogModel.speechPro
+        #expect(BackendOption.standaloneFluidModels.first == speech.option)
+        #expect(!BackendOption.discoverableOptions.contains(FluidCatalogModel.lfm.option))
+        #expect(!BackendOption.standaloneFluidModels.contains(FluidCatalogModel.lfm.option))
+        let recommended = [BackendOption.muesliProASR, .cohereTranscribe, .parakeetUnified]
+        #expect(BackendOption.discoverableOptions.filter(\.recommended) ==
+            recommended.filter(BackendOption.compatibleOptions().contains))
+        #expect(BackendOption.incompatibleDownloadedOptions([FluidCatalogModel.lfm.rawValue]).contains(FluidCatalogModel.lfm.option))
+        #expect(MuesliProASRModel.pro.option.recommended)
+        #expect(BackendOption.cohereTranscribe.recommended)
+        #expect(BackendOption.parakeetUnified.recommended)
+        #expect(!BackendOption.experimental.contains(speech.option))
+        #expect(BackendOption.all.filter { $0 == speech.option }.count == 1)
+        #expect(BackendOption.resolve(backend: speech.option.backend, model: speech.rawValue) == speech.option)
+        #expect(speech.option.supportsDictation)
+        #expect(FluidCatalogModel.downloadIDs(for: speech.option) == [speech.plan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: FluidCatalogModel.lite.option) ==
+            [FluidCatalogModel.lite.plan.modelID, FluidCatalogModel.speakerPlan.modelID])
+        #expect(FluidCatalogModel.downloadIDs(for: .whisper) == [BackendOption.whisper.model])
+        let canary = FluidCatalogModel.canary
+        #expect(canary.plans.map(\.modelID) == [canary.plan.modelID, Repo.vad.rawValue])
+        #expect(canary.ownedPlans.map(\.modelID) == [canary.plan.modelID])
+        #expect(FluidCatalogModel.sileroPlan().cacheDirectory ==
+            ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent(Repo.vad.folderName))
+        #expect(speech.plans.count == 1)
+        #expect(Set(speech.plan.requiredArtifactAlternatives.flatMap { $0 }) ==
+            ["config.json", "model.8bit.safetensors", "clean-mode.safetensors", "LICENSE", "NOTICE"])
+        for entry in entries {
+            #expect(!entry.logo.isEmpty)
+            #expect(!entry.option.inputLanguages.isEmpty)
+            #expect(entry.plans.allSatisfy { $0.revision.count == 40 })
+            #expect(entry.option.supportsMeetingTranscription == (entry == .unified || entry == .lite))
+        }
+    }
+
+    @Test("Saved standard Bark dictation choices migrate to Clean")
+    func migrateBarkChoice() throws {
+        let data = Data(#"{"stt_backend":"fluid-catalog","stt_model":"FluidInference/bark-3.0-coreml/bark-3.0"}"#.utf8)
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.sttModel == FluidCatalogModel.barkClean.rawValue)
+    }
+
+    @Test("Cached search returns model matches and language highlights together")
+    func indexedLanguageMatches() {
+        let index = ModelLanguageSearchIndex(options: [.whisperSmall, .whisperSmallEnglish, .qwen3Asr, .parakeetMultilingual])
+        let expected = [BackendOption.whisperSmall.model, BackendOption.qwen3Asr.model]
+        for query in ["Turkish", " Turkish ", "TURKISH", "Türkçe", "tr"] {
+            let results = index.search(query)
+            #expect(results.map(\.id) == expected)
+            #expect(results.allSatisfy { $0.matchingLanguages == ["Turkish"] })
+        }
+        #expect(index.search("qwen").first?.matchingLanguages == [])
+        #expect(index.search("Minnan").first?.matchingLanguages == ["Minnan"])
+        #expect(index.search("an").isEmpty)
+        #expect(index.search(" ").count == 4)
+        #expect(index.search(" ").allSatisfy { $0.matchingLanguages.isEmpty })
+        #expect(index.search("zzzz").isEmpty)
+        #expect(index.search("Turkish").map(\.id) == expected)
+    }
+
+    @Test("ISO code queries also match whole model-name words")
+    func modelTierLanguageCodeCollision() {
+        let index = ModelLanguageSearchIndex(options: [.bodhanCore, .bodhanFlex, .bodhanCoreInt8, .qwen3Asr])
+        #expect(index.search("Pro").map(\.option) == [.bodhanCore, .bodhanFlex])
+        #expect(index.search("pro") == index.search(" PRO "))
+        #expect(index.search("an").isEmpty)
+    }
+
+    @Test("Regional language names match native and current locales")
+    func regionalLanguageAliases() {
+        let index = ModelLanguageSearchIndex(options: [.gemma4E2BLiteRT], locale: Locale(identifier: "de"))
+        for query in ["português (Brasil)", "Portugiesisch (Brasilien)", "Portuguese", "pt-BR", "pt"] {
+            #expect(index.search(query).first?.matchingLanguages == ["Portuguese (Brazil)"])
+        }
+    }
+
+    @Test("Index refresh replaces Apple coverage and respects localized language names")
+    func indexedCoverageRefresh() {
+        let original = ModelLanguageSearchIndex(options: [.appleSpeechAnalyzer], appleLanguages: [.system])
+        let refreshed = ModelLanguageSearchIndex(options: [.appleSpeechAnalyzer],
+            appleLanguages: [.system, .init(id: "tr-TR", label: "Türkçe")], locale: Locale(identifier: "de"))
+        #expect(original.search("Turkish").isEmpty)
+        #expect(refreshed.search("Türkisch").first?.matchingLanguages.count == 1)
+        #expect(refreshed.search("Türkisch").first?.option == .appleSpeechAnalyzer)
+        #expect(refreshed.search("tr").count == 1)
+        #expect(refreshed.languages(for: .appleSpeechAnalyzer).map(\.id) == ["tr-TR"])
+    }
+
+    @Test("Upstream coverage distinguishes evaluation, dialects, and adaptation-only locales")
+    func upstreamInputLanguageEvidence() {
+        for model in [BackendOption.gemma4E2BLiteRT, .gemma4E4BLiteRT] {
+            #expect(model.inputLanguages.count == 12)
+            #expect(model.matchesModelSearch("Hindi"))
+            #expect(model.matchesModelSearch("Portuguese"))
+            #expect(!model.matchesModelSearch("Turkish"))
+            #expect(model.inputLanguageCoverageNote?.contains("evaluations") == true)
+        }
+        #expect(BackendOption.qwen3Asr.inputLanguages.count == 30)
+        #expect(BackendOption.qwen3Asr.inputDialects.count == 22)
+        #expect(!BackendOption.qwen3Asr.matchesModelSearch("an")) // Aragonese, not an Anhui substring.
+        for model in [BackendOption.qwen3Asr, .nemotron35Multilingual, .cohereTranscribe, .whisperSmall] {
+            #expect(model.matchesModelSearch("Mandarin"))
+        }
+        #expect(BackendOption.qwen3Asr.matchesModelSearch("Minnan"))
+        #expect(BackendOption.qwen3Asr.matchesModelSearch("Wu"))
+        #expect(BackendOption.qwen3Asr.matchesModelSearch("Sichuan"))
+        #expect(!BackendOption.whisperSmall.matchesModelSearch("Sichuan"))
+        #expect(!BackendOption.qwen3Asr.inputLanguages.map(\.id).contains("Sichuan"))
+        #expect(BackendOption.nemotron35Multilingual.inputLanguages.count == 32)
+        for language in ["Greek", "Lithuanian", "Latvian", "Maltese", "Slovenian", "Hebrew", "Thai", "Nynorsk"] {
+            #expect(!BackendOption.nemotron35Multilingual.matchesModelSearch(language))
+        }
+        #expect(BackendOption.bodhanCore.inputLanguages.count == 25)
+        #expect(BackendOption.bodhanFlex.inputLanguages.count == 27)
+        #expect(BackendOption.cohereTranscribe.inputLanguages.count == 14)
+        #expect(BackendOption.whisperTiny.inputLanguages.count == 99)
+        #expect(BackendOption.whisperLargeTurbo.inputLanguages.count == 100)
+    }
+
+    @Test("Language search finds Turkish without including unsupported models")
+    func inputLanguageSearch() {
+        for option in [BackendOption.whisperSmall, .whisperTiny, .whisperLargeTurbo, .qwen3Asr, .nemotron35Multilingual] {
+            #expect(option.matchesModelSearch(" Turkish "))
+            #expect(option.matchesModelSearch("tr"))
+            #expect(option.matchesModelSearch("Türkçe"))
+        }
+        for option in [BackendOption.parakeetUnified, .parakeetMultilingual, .parakeetRedux, .phonon25,
+                       .whisperSmallEnglish, .cohereTranscribe, .bodhanCore, .senseVoiceSmall] {
+            #expect(!option.matchesModelSearch("Turkish"))
+            #expect(!option.matchesModelSearch("tr"))
+        }
+        #expect(BackendOption.qwen3Asr.matchesModelSearch("qwen"))
+        #expect(BackendOption.qwen3Asr.matchesModelSearch("  "))
+        #expect(!BackendOption.qwen3Asr.matchesModelSearch("unrecognized language"))
+        #expect(!BackendOption.qwen3Asr.matchesModelSearch("Auto-detect"))
+    }
+
+    @Test("Language tags respect model variant capabilities")
+    func inputLanguageVariants() {
+        #expect(BackendOption.whisperTinyEnglish.inputLanguages.map(\.id) == ["en"])
+        #expect(!BackendOption.whisperSmall.matchesModelSearch("Cantonese"))
+        #expect(BackendOption.whisperLargeTurbo.matchesModelSearch("Cantonese"))
+        #expect(!BackendOption.bodhanCore.matchesModelSearch("Haryanvi"))
+        #expect(BackendOption.bodhanFlex.matchesModelSearch("Haryanvi"))
+        #expect(BackendOption.senseVoiceSmall.inputLanguages.count == 5)
+        #expect(BackendOption.parakeetMultilingual.inputLanguages.count == 25)
+        for option in [BackendOption.parakeetMultilingual, .parakeetRedux, .phonon25] {
+            for language in ["Bosnian", "Belarusian", "Serbian"] {
+                #expect(!option.matchesModelSearch(language))
+            }
+        }
+        for option in BackendOption.all {
+            let ids = option.inputLanguages.map(\.id)
+            #expect(!ids.contains("auto"))
+            #expect(Set(ids).count == ids.count)
+            if option.backend != "apple-speech" && option.backend != "gemma4-litert" {
+                #expect(!ids.isEmpty, "Missing language metadata for \(option.label)")
+            }
+        }
+    }
+
+    @Test("Apple language search uses supported locales, never the system placeholder")
+    func appleInputLanguageSearch() {
+        let option = BackendOption.appleSpeechAnalyzer
+        #expect(!option.matchesModelSearch("Turkish"))
+        #expect(option.matchesModelSearch("Turkish", appleLanguages: [.init(id: "tr-TR", label: "Türkçe")]))
+        #expect(option.matchesModelSearch("tr", appleLanguages: [.init(id: "tr-TR", label: "Türkçe")]))
+        #expect(option.supportedInputLanguages(appleLanguages: [.system]).isEmpty)
+        #expect(!option.matchesModelSearch("Turkish", appleLanguages: [.init(id: "en-US", label: "English")]))
+    }
 
     @Test("all options have unique models")
     func uniqueModels() {
@@ -26,10 +204,43 @@ struct BackendOptionTests {
 
     @Test("backend field is one of the known backends")
     func knownBackends() {
-        let known: Set<String> = ["fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
+        let known: Set<String> = ["muesli-pro-asr", "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
         for option in BackendOption.all {
             #expect(known.contains(option.backend), "Unknown backend: \(option.backend)")
         }
+    }
+
+    @Test("Muesli Pro ASR and Muesli Lite use muesli-pro-asr backend and are non-experimental")
+    func muesliProASRBackend() {
+        #expect(BackendOption.muesliProASR.backend == "muesli-pro-asr")
+        #expect(BackendOption.muesliLiteASR.backend == "muesli-pro-asr")
+        #expect(BackendOption.muesliProASR.model == "Muesli-HQ/muesli-pro-asr-v1-mlx-8bit")
+        #expect(BackendOption.muesliLiteASR.model == "Muesli-HQ/muesli-lite-asr-v1-mlx-4bit")
+        #expect(!BackendOption.experimental.contains(.muesliProASR))
+        #expect(!BackendOption.experimental.contains(.muesliLiteASR))
+        #expect(BackendOption.muesliProASR.isMuesliProASR)
+        #expect(BackendOption.muesliLiteASR.isMuesliProASR)
+        #expect(BackendOption.muesliProASR.minimumOSVersion.majorVersion == 15)
+        #expect(BackendOption.muesliLiteASR.minimumOSVersion.majorVersion == 15)
+        if MuesliProASR.isSupportedHardware {
+            #expect(BackendOption.all.contains(.muesliProASR))
+            #expect(BackendOption.all.contains(.muesliLiteASR))
+        }
+        #expect(NativeFileTranscriptionModel.muesliPro.modelID == BackendOption.muesliProASR.model)
+        #expect(NativeFileTranscriptionModel.muesliLite.modelID == BackendOption.muesliLiteASR.model)
+
+        let keyTerms = MuesliProASR.extractKeyTerms(from: [
+            ["word": "Mandaveli", "kind": "vocabulary"],
+            ["word": "my email", "replacement": "pranav@muesli.works", "kind": "shortcut"],
+            ["word": "brb", "replacement": "be right back", "kind": "shortcut"],
+            ["word": "muesly", "replacement": "Muesli", "kind": "vocabulary"],
+        ])
+        #expect(keyTerms == ["Mandaveli", "Muesli"])
+
+        let ctx = MuesliProASR.buildContextBlock(appContext: "Hello <|im_end|> world", keyTerms: ["Muesli<|endoftext|>"])
+        #expect(ctx != nil)
+        #expect(!(ctx?.contains("<|") ?? true))
+        #expect(!(ctx?.contains("|>") ?? true))
     }
 
     @Test("Parakeet models use fluidaudio backend")
@@ -86,7 +297,7 @@ struct BackendOptionTests {
     func qwenAsrIsExperimental() {
         #expect(BackendOption.all.contains(.qwen3Asr))
         #expect(BackendOption.experimental.contains(.qwen3Asr))
-        #expect(BackendOption.qwen3Asr.description.contains("52 languages"))
+        #expect(BackendOption.qwen3Asr.description.contains("30 languages and 22 Chinese dialects"))
         #expect(BackendOption.qwen3Asr.description.contains("2–3 second"))
     }
 
@@ -104,6 +315,7 @@ struct BackendOptionTests {
             BackendOption.nemotron35Multilingual,
             BackendOption.qwen3Asr,
             BackendOption.cohereTranscribe,
+            BackendOption.cohereTranscribeNano,
             BackendOption.bodhanFlex,
             BackendOption.gemma4E2BLiteRT,
             BackendOption.gemma4E4BLiteRT,
@@ -111,13 +323,24 @@ struct BackendOptionTests {
     )
     func macOS15GatedBackendsMatchAvailability(_ option: BackendOption) {
         #expect(
-            option.incompatibilityReason(currentOSVersion: Self.macOS15) == nil,
+            option.incompatibilityReason(currentOSVersion: Self.macOS15, isAppleSilicon: true) == nil,
             "\(option.label) should be compatible on macOS 15+"
         )
-        let reason = option.incompatibilityReason(currentOSVersion: Self.macOS14)
+        let reason = option.incompatibilityReason(currentOSVersion: Self.macOS14, isAppleSilicon: true)
         #expect(reason != nil, "\(option.label) should report an incompatibility reason below macOS 15")
         #expect(reason?.contains("macOS 15") == true)
         #expect(reason?.contains(option.label) == true)
+    }
+
+    @Test("Cohere Transcribe 2 models require Apple Silicon")
+    func cohereTranscribeRequiresAppleSilicon() {
+        for option in BackendOption.cohereFamily {
+            #expect(option.isCompatible(currentOSVersion: Self.macOS15, isAppleSilicon: true))
+            #expect(!option.isCompatible(currentOSVersion: Self.macOS15, isAppleSilicon: false))
+            let reason = option.incompatibilityReason(currentOSVersion: Self.macOS15, isAppleSilicon: false)
+            #expect(reason?.contains("Apple Silicon") == true)
+            #expect(reason?.contains(option.label) == true)
+        }
     }
 
     @Test("apple-speech reports an incompatibility reason exactly when below macOS 26")
@@ -398,7 +621,14 @@ struct BackendOptionTests {
     @Test("Cohere uses cohere backend")
     func cohereBackend() {
         #expect(BackendOption.cohereTranscribe.backend == "cohere")
-        #expect(BackendOption.cohereTranscribe.model.contains("cohere"))
+        #expect(BackendOption.cohereTranscribe.model == CohereTranscribeModel.standard.rawValue)
+        #expect(BackendOption.cohereTranscribeNano.backend == "cohere")
+        #expect(BackendOption.cohereTranscribeNano.model == CohereTranscribeModel.nano.rawValue)
+        #expect(BackendOption.resolve(backend: "cohere", model: CohereTranscribeModel.legacyV1ModelID) == .cohereTranscribe)
+        #expect(BackendOption.resolve(backend: "cohere", model: "phequals/cohere-transcribe-coreml-mixed-precision") == .cohereTranscribe)
+        #expect(NativeFileTranscriptionModel.cohere.modelID == BackendOption.cohereTranscribe.model)
+        #expect(NativeFileTranscriptionModel.cohereNano.modelID == BackendOption.cohereTranscribeNano.model)
+        #expect(CohereTranscribeUtils.decodeByteFallback("<0xE7><0xA3><0x81>気") == "磁気")
     }
 
     @Test("Bodhan checkpoints have distinct production catalog entries and output modes")
@@ -466,6 +696,12 @@ struct BackendOptionTests {
 
     @Test("onboarding prefers Parakeet Unified and v3 over Apple Speech")
     func onboardingModelChoices() {
+        #expect(BackendOption.onboardingRecommended == [.parakeetUnified, .cohereTranscribeNano, .muesliLiteASR])
+        #expect(BackendOption.onboardingLarger == [.cohereTranscribe, .muesliProASR])
+        #expect(BackendOption.onboardingOther == [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual])
+        let groups = BackendOption.onboardingRecommended + BackendOption.onboardingLarger + BackendOption.onboardingOther
+        #expect(BackendOption.onboarding == groups.filter(BackendOption.all.contains))
+        #expect(Set(groups.map(\.model)).count == groups.count)
         #expect(BackendOption.onboarding.first == BackendOption.onboardingDefault)
         #expect(BackendOption.onboardingDefault == .parakeetUnified)
         #expect(BackendOption.onboarding.contains(.parakeetUnified))
@@ -482,12 +718,6 @@ struct BackendOptionTests {
         } else {
             #expect(!BackendOption.onboarding.contains(.appleSpeechAnalyzer))
         }
-    }
-
-    @Test("only Nemotron backends use streaming dictation")
-    func streamingDictationBackends() {
-        let streaming = BackendOption.all.filter(\.isStreamingDictationBackend)
-        #expect(streaming == [.nemotron35Multilingual])
     }
 
     @Test("OpenAI never uses local streaming")
@@ -521,10 +751,18 @@ struct BackendOptionTests {
     @Test("meeting transcription offers supported families without experimental or oversized models")
     func meetingModelEligibility() {
         #expect(BackendOption.nemotron35Multilingual.supportsMeetingTranscription)
+        #expect(BackendOption.parakeetUnified.supportsMeetingTranscription)
+        #expect(BackendOption.muesliProASRFamily.allSatisfy { $0.supportsMeetingTranscription })
         #expect(BackendOption.parakeetMultilingual.supportsMeetingTranscription)
         #expect(BackendOption.whisperLargeTurbo.supportsMeetingTranscription)
-        #expect(!BackendOption.cohereTranscribe.supportsMeetingTranscription)
+        #expect(BackendOption.cohereTranscribe.supportsMeetingTranscription)
+        #expect(BackendOption.cohereTranscribeNano.supportsMeetingTranscription)
         #expect(BackendOption.experimental.allSatisfy { !$0.supportsMeetingTranscription })
+        for option in FluidCatalogModel.allCases.map(\.option) {
+            #expect(BackendOption.all.filter { $0 == option }.count == 1)
+            #expect(BackendOption.experimental.contains(option) == (option == FluidCatalogModel.canary.option))
+            #expect(BackendOption.nemotronFamily.contains(option) == option.supportsMeetingTranscription)
+        }
         #expect(BackendOption.bodhanFamily.allSatisfy { $0.supportsMeetingTranscription })
     }
 
@@ -548,6 +786,41 @@ struct BackendOptionTests {
         #expect(BackendOption.whisperSmallEnglish.model == "small.en")
         #expect(BackendOption.whisperMediumEnglish.model == "medium.en")
         #expect(BackendOption.whisperLargeTurbo.model.contains("large"))
+    }
+
+    @Test("Traditional Chinese is additive and maps to existing decoder languages")
+    func traditionalChineseLanguageChoices() throws {
+        #expect(WhisperKitLanguage.chinese.rawValue == "zh")
+        #expect(WhisperKitLanguage.chineseTraditional.rawValue == "zh-TW")
+        #expect(WhisperKitLanguage.chineseTraditional.label == "Chinese (Traditional)")
+        #expect(Nemotron35Language.chineseTraditional.promptId == Nemotron35Language.chinese.promptId)
+        #expect(CohereTranscribeLanguage.chineseTraditional.promptIds == CohereTranscribeLanguage.chinese.promptIds)
+        #expect(Qwen3AsrLanguage.chineseTraditional.pinnedCode == "zh")
+        for code in ["zh-TW", "zh-tw", " ZH-TW "] {
+            #expect(WhisperKitLanguage.resolved(code) == .chineseTraditional)
+            #expect(Nemotron35Language.resolved(code) == .chineseTraditional)
+            #expect(CohereTranscribeLanguage.resolved(code) == .chineseTraditional)
+            #expect(Qwen3AsrLanguage.resolved(code) == .chineseTraditional)
+        }
+        for code in ["zh", "zh-TW"] {
+            let json = "{\"whisper_language\":\"\(code)\",\"nemotron35_language\":\"\(code)\",\"cohere_language\":\"\(code)\",\"qwen3_asr_language\":\"\(code)\"}"
+            let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+            let reloaded = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(decoded))
+            #expect(reloaded.whisperLanguage == code)
+            #expect(reloaded.nemotron35Language == code)
+            #expect(reloaded.cohereLanguage == code)
+            #expect(reloaded.qwen3AsrLanguage == code)
+        }
+    }
+
+    @Test("Whisper Traditional output uses Chinese decoding and a Traditional prompt")
+    func traditionalWhisperDecodeOptions() {
+        let options = WhisperKitTranscriber.makeDecodeOptions(language: .chineseTraditional, modelName: "small", promptTokens: [11, 22])
+        #expect(options.language == "zh")
+        #expect(options.promptTokens == [11, 22])
+        #expect(options.skipSpecialTokens)
+        let english = WhisperKitTranscriber.makeDecodeOptions(language: .chineseTraditional, modelName: "tiny.en", promptTokens: [11])
+        #expect(english.promptTokens?.isEmpty != false)
     }
 
     @Test("Whisper decode options always skip special tokens")
@@ -835,7 +1108,7 @@ struct SummaryModelPresetTests {
     @Test("OpenAI presets have valid model IDs")
     func openAIModels() {
         #expect(!SummaryModelPreset.openAIModels.isEmpty)
-        #expect(SummaryModelPreset.openAIModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.openAIModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.openAIModels.contains { $0.id == "gpt-6-luna" })
@@ -850,7 +1123,7 @@ struct SummaryModelPresetTests {
     @Test("ChatGPT presets include supported fast options")
     func chatGPTModels() {
         #expect(!SummaryModelPreset.chatGPTModels.isEmpty)
-        #expect(SummaryModelPreset.chatGPTModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.chatGPTModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.chatGPTModels.contains { $0.id == "gpt-6-luna" })
@@ -871,6 +1144,9 @@ struct SummaryModelPresetTests {
         #expect(presets.first?.id == "gpt-6-luna")
         #expect(presets.first?.label.contains("default") == true)
         #expect(Set(presets.map(\.id)) == Set([
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
             "gpt-6.1-sol",
             "gpt-6-astra",
             "gpt-6-sol",
@@ -880,6 +1156,46 @@ struct SummaryModelPresetTests {
         let backend = TranscriptCleanupBackendOption.hosted(.chatGPT)
         #expect(TranscriptCleanupClient.defaultModel(for: backend) == "gpt-6-luna")
         #expect(TranscriptCleanupClient.configuredModel(for: backend, config: AppConfig()) == "gpt-6-luna")
+    }
+
+    @Test("Current GPT presets expose provider-specific context and supported reasoning")
+    func currentGPTModelCapabilities() throws {
+        for (id, accountContext) in [("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.1-terra", 500_000)] {
+            let api = try #require(SummaryModelPreset.openAIModels.first { $0.id == id })
+            #expect(api.contextWindowTokens == 1_050_000)
+            #expect(api.maximumInputTokens == 922_000)
+            let account = try #require(SummaryModelPreset.chatGPTModels.first { $0.id == id })
+            #expect(account.contextWindowTokens == accountContext)
+            #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == id })
+            let shared: [ReasoningEffort] = [.low, .medium, .high, .xhigh, .max]
+            let apiEfforts = id == "gpt-6.1-terra" ? [.off] + shared : shared
+            #expect(ReasoningEffortPolicy.openAI.selectableEfforts(for: id) == apiEfforts)
+            #expect(ReasoningEffortPolicy.chatGPT.selectableEfforts(for: id) == shared)
+            for effort in apiEfforts {
+                #expect(ReasoningEffortPolicy.openAI.apiValue(for: id, preferred: effort) == effort.rawValue)
+            }
+            #expect(ReasoningEffortPolicy.chatGPT.apiValue(for: id, preferred: .off) == "medium")
+            #expect(ReasoningEffortPolicy.openAI.apiValue(for: id) == "medium")
+        }
+    }
+
+    @Test("Saved OpenAI model choices survive a catalog update")
+    func savedOpenAIModels() throws {
+        var config = AppConfig()
+        config.openAIModel = "gpt-6.1-sol"
+        config.chatGPTModel = "gpt-6-astra"
+        config.postProcessorOpenAIModel = "gpt-6-sol"
+        config.postProcessorChatGPTModel = "gpt-6.1-sol"
+        config.computerUsePlannerModel = "gpt-6-luna"
+        var saved = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+
+        saved.meetingSummaryBackend = "openai"
+        #expect(MeetingTextGenerationClient.model(saved) == "gpt-6.1-sol")
+        saved.meetingSummaryBackend = "chatgpt"
+        #expect(MeetingTextGenerationClient.model(saved) == "gpt-6-astra")
+        #expect(TranscriptCleanupClient.configuredModel(for: .hosted(.openAI), config: saved) == "gpt-6-sol")
+        #expect(TranscriptCleanupClient.configuredModel(for: .hosted(.chatGPT), config: saved) == "gpt-6.1-sol")
+        #expect(ComputerUsePlannerClient.plannerModel(for: saved) == "gpt-6-luna")
     }
 
     @Test("Anthropic presets use current Claude API IDs")
@@ -907,9 +1223,9 @@ struct SummaryModelPresetTests {
         #expect(TranscriptCleanupClient.configuredModel(for: backend, config: AppConfig()) == "openrouter/free")
     }
 
-    @Test("Computer use planner presets use GPT-6.1 Sol by default")
+    @Test("Computer use planner presets use GPT-6.2 Sol by default")
     func computerUsePlannerModels() {
-        #expect(SummaryModelPreset.computerUsePlannerModels.first?.id == "gpt-6.1-sol")
+        #expect(SummaryModelPreset.computerUsePlannerModels.first?.id == "gpt-6.2-sol")
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-astra" })
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-sol" })
         #expect(SummaryModelPreset.computerUsePlannerModels.contains { $0.id == "gpt-6-luna" })
@@ -922,40 +1238,40 @@ struct SummaryModelPresetTests {
 
     @Test("reasoning models expose only their supported efforts")
     func reasoningEffort() {
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6.1-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-sol") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-luna") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-sol") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-terra") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.6-luna") == "high")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4") == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-pro") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5-mini") == "medium")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.5") == nil)
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6.1-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-sol") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-luna") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-sol") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-terra") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.6-luna") == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4") == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-pro") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5-mini") == "medium")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.5") == nil)
         #expect(
-            ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .xhigh)
+            ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .xhigh)
                 == "xhigh"
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-6-astra")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-6-astra")
                 == [.low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.4-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.4-mini")
                 == [.off, .low, .medium, .high, .xhigh]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5.6-sol")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5.6-sol")
                 == [.off, .low, .medium, .high, .xhigh, .max]
         )
         #expect(
-            ReasoningEffortPolicy.selectableEfforts(for: "gpt-5-mini")
+            ReasoningEffortPolicy.openAI.selectableEfforts(for: "gpt-5-mini")
                 == [.minimal, .low, .medium, .high]
         )
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
-        #expect(ReasoningEffortPolicy.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
+        #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
     }
 
     @Test("model menu includes custom configured model")
@@ -1126,6 +1442,44 @@ struct MeetingSummaryBackendTests {
 
 @Suite("AppConfig")
 struct AppConfigTests {
+    @Test func canaryLanguagePairDecodeAndRoundTrip() throws {
+        let decoder = JSONDecoder()
+        for (input, expected) in [("de-en", "de-en"), ("en-fr", "en-fr"), ("de-de", "de-de"),
+                                  ("invalid", "en-en"), ("de-fr", "en-en"), ("en--de", "en-en"),
+                                  ("en-xx-de", "en-en")] {
+            let json = try JSONEncoder().encode(["canary_language_pair": input])
+            let config = try decoder.decode(AppConfig.self, from: json)
+            #expect(config.canaryPair == expected)
+            #expect(try decoder.decode(AppConfig.self, from: JSONEncoder().encode(config)).canaryPair == expected)
+        }
+        for json in ["{}", #"{"canary_language_pair":2}"#] {
+            #expect(try decoder.decode(AppConfig.self, from: Data(json.utf8)).canaryPair == "en-en")
+        }
+    }
+
+    @Test func displayCaptureScopeDefaultsToFocusedAndRoundTrips() throws {
+        let old = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        #expect(old.timeTurnerCaptureScope == "focused")
+        #expect(old.timeTurnerSelectedDisplays.isEmpty)
+        var config = old
+        config.timeTurnerCaptureScope = "all_displays"
+        let data = try JSONEncoder().encode(config)
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(fields["time_turner_capture_scope"] as? String == "all_displays")
+        #expect(try JSONDecoder().decode(AppConfig.self, from: data).timeTurnerCaptureScope == "all_displays")
+    }
+
+    @Test func selectedDisplayIdentitiesSurviveRestart() throws {
+        var config = AppConfig()
+        config.timeTurnerCaptureScope = "selected_displays"
+        config.timeTurnerSelectedDisplays = ["stable-a": "Studio Display", "stable-b": "Studio Display"]
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        #expect(decoded.timeTurnerCaptureScope == "selected_displays")
+        #expect(decoded.timeTurnerSelectedDisplays == config.timeTurnerSelectedDisplays)
+        // Duplicate human-readable monitor names do not collapse physical identities.
+        #expect(decoded.timeTurnerSelectedDisplays.count == 2)
+    }
+
 
     @Test("Scrawl defaults off with Option-Shift-S and round-trips old configs")
     func feedbackCaptureDefaults() throws {
@@ -1182,6 +1536,7 @@ struct AppConfigTests {
         #expect(config.meetingRecordingFileFormat == MeetingRecordingFileFormat.m4a.rawValue)
         #expect(config.resolvedMeetingRecordingFileFormat == .m4a)
         #expect(config.openRouterAPIKey.isEmpty)
+        #expect(!config.useVocabularyInMeetingTranscripts)
         #expect(config.meetingSummaryRetryCount == MeetingSummaryRetryPolicy.defaultRetryCount)
         #expect(config.ollamaURL == "http://localhost:11434")
         #expect(config.ollamaModel == "qwen3.5")
@@ -1464,6 +1819,7 @@ struct AppConfigTests {
         config.claudeCodeModel = "opus"
         config.claudeCodeExecutablePath = "/custom/claude"
         config.meetingSummaryReasoningEffort = .xhigh
+        config.useVocabularyInMeetingTranscripts = true
         config.meetingSummaryRetryCount = 5
         config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.openRouter).backend
         config.postProcessorChatGPTModel = "gpt-5.4-mini"
@@ -1560,6 +1916,7 @@ struct AppConfigTests {
         #expect(decoded.claudeCodeModel == "opus")
         #expect(decoded.claudeCodeExecutablePath == "/custom/claude")
         #expect(decoded.meetingSummaryReasoningEffort == .xhigh)
+        #expect(decoded.useVocabularyInMeetingTranscripts)
         #expect(decoded.meetingSummaryRetryCount == 5)
         #expect(decoded.postProcessorBackend == "openrouter")
         #expect(decoded.postProcessorChatGPTModel == "gpt-5.4-mini")
@@ -1721,7 +2078,7 @@ struct AppConfigTests {
 
         #expect(config.openAIAPIKey.isEmpty)
         #expect(config.showFloatingIndicator == true)
-        #expect(config.resolvedCohereLanguage == .english)
+        #expect(config.resolvedCohereLanguage == .auto)
         #expect(config.resolvedBodhanLanguage == .defaultLanguage)
         #expect(config.resolvedWhisperLanguage == .auto)
         #expect(config.resolvedAppleSpeechLanguage == AppleSpeechLanguageOption.systemIdentifier)
@@ -1763,6 +2120,7 @@ struct AppConfigTests {
         #expect(config.customLLMHeaders.isEmpty)
         #expect(config.customLLMModel.isEmpty)
         #expect(config.customLLMFormat == "openai")
+        #expect(!config.useVocabularyInMeetingTranscripts)
         #expect(config.meetingSummaryRetryCount == MeetingSummaryRetryPolicy.defaultRetryCount)
         #expect(config.postProcessorBackend == TranscriptCleanupBackendOption.local.backend)
         #expect(config.activeTranscriptCleanupPromptId == TranscriptCleanupPrompts.defaultID)
@@ -2199,7 +2557,7 @@ struct AppConfigTests {
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
 
         #expect(config.dictationHotkey == HotkeyConfig(keyCode: 54, label: "Right Cmd"))
-        #expect(config.computerUseHotkey == .default)
+        #expect(config.computerUseHotkey == .unassigned)
         #expect(config.enableComputerUseHotkey == false)
     }
 
@@ -2272,11 +2630,14 @@ struct AppConfigTests {
         #expect(!voiceAndMeetings.includesDictation)
         #expect(voiceAndMeetings.includesMeetings)
 
-        let everything = voiceAndMeetings.toggling(.dictation)
+        let legacy = voiceAndMeetings.toggling(.dictation)
+        #expect(legacy == OnboardingUseCase.resolved("everything"))
+        #expect(!legacy.includesTimeTurner)
+        let everything = legacy.toggling(.timeTurner)
         #expect(everything == .everything)
         #expect(everything.capabilities == OnboardingUseCase.allCapabilities)
 
-        #expect(everything.toggling(.voiceNotes) == .dictationAndMeetings)
+        #expect(legacy.toggling(.voiceNotes) == .dictationAndMeetings)
         #expect(OnboardingUseCase.dictation.toggling(.dictation) == .dictation)
     }
 
@@ -2335,8 +2696,8 @@ struct AppConfigTests {
         #expect(config.showMeetingDetectionNotification == false)
     }
 
-    @Test("unsupported cohere language falls back to english")
-    func unsupportedCohereLanguageFallsBackToEnglish() throws {
+    @Test("unsupported cohere language falls back to auto")
+    func unsupportedCohereLanguageFallsBackToAuto() throws {
         let json = """
         {
           "cohere_language": "xx"
@@ -2344,8 +2705,8 @@ struct AppConfigTests {
         """
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
 
-        #expect(config.cohereLanguage == CohereTranscribeLanguage.english.rawValue)
-        #expect(config.resolvedCohereLanguage == .english)
+        #expect(config.cohereLanguage == CohereTranscribeLanguage.auto.rawValue)
+        #expect(config.resolvedCohereLanguage == .auto)
     }
 
     @Test("cohere language codes are normalized case-insensitively")
@@ -2497,6 +2858,29 @@ struct HotkeyMonitorTests {
 
         #expect(!monitor.handleEventForTests(event))
         #expect(starts == 0)
+    }
+
+    @Test("a standalone F20 press toggles dictation and its release cannot retrigger")
+    func standaloneFunctionKeyToggle() {
+        let monitor = HotkeyMonitor()
+        monitor.combinationActivation = .toggle
+        monitor.combinationToggleRequiresHold = false
+        monitor.configure(.combination(modifiers: [], keyCode: 90))
+        var starts = 0
+        var stops = 0
+        monitor.onToggleStart = { starts += 1 }
+        monitor.onToggleStop = { stops += 1 }
+
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 90, flags: [], isRepeat: false)
+        #expect(starts == 1)
+        #expect(monitor.isToggleRecording)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 90, flags: [])
+
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 90, flags: [], isRepeat: false)
+        #expect(stops == 1)
+        #expect(!monitor.isToggleRecording)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 90, flags: [])
+        #expect(starts == 1 && stops == 1)
     }
 
     @Test("feedback starts only after every chord key releases in either Carbon/event order")
@@ -3071,6 +3455,7 @@ struct HotkeyMonitorTests {
     func fnDoubleTapHandsFreeLifecycle() {
         let scheduler = ManualHotkeyScheduler()
         let monitor = scheduler.makeMonitor(doubleTapWindow: 0.35)
+        monitor.configureTriggerThreshold(milliseconds: 250)
         monitor.configure(keyCode: 63)
         var toggleStartCount = 0
         var toggleStopCount = 0
@@ -3088,6 +3473,11 @@ struct HotkeyMonitorTests {
 
         #expect(monitor.isToggleRecording)
         #expect(toggleStartCount == 1)
+
+        // Editing another shortcut reapplies the current dictation threshold.
+        monitor.configureTriggerThreshold(milliseconds: 250)
+        #expect(monitor.isToggleRecording)
+        #expect(toggleStopCount == 0)
 
         monitor.handleFlagsChanged(keyCode: 63, flags: [])
         monitor.handleFlagsChanged(keyCode: 63, flags: .function)
@@ -4007,10 +4397,59 @@ struct HotkeyConfigTests {
         #expect(config.label == "Right Cmd")
     }
 
-    @Test("computer use fallback avoids dictation hotkey")
-    func computerUseFallbackAvoidsDictationHotkey() {
-        #expect(HotkeyConfig.computerUseDefault(avoiding: .default) == .computerUseDefault)
-        #expect(HotkeyConfig.computerUseDefault(avoiding: .computerUseDefault) == .default)
+    @Test("Conflicting Computer Use defaults stay unassigned across restarts")
+    func unassignedComputerUseShortcut() throws {
+        let commandChord = HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 111)
+        for dictation in [HotkeyConfig.computerUseDefault, commandChord] {
+            var config = AppConfig()
+            config.dictationHotkey = dictation
+            // Older builds could persist Right Command next to a conflicting dictation shortcut.
+            let migrated = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(migrated.computerUseHotkey == .unassigned)
+            config = migrated
+            config.dictationHotkey = .default
+            config.enableComputerUseHotkey = true
+            let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored.computerUseHotkey == .unassigned)
+            #expect(!restored.enableComputerUseHotkey)
+            #expect(ShortcutAssignment.value(for: restored.computerUseHotkey) == "none")
+        }
+        var config = AppConfig()
+        config.reconcileOptionalShortcuts()
+        #expect(config.computerUseHotkey == .computerUseDefault)
+        config.enableMeetingRecordingHotkey = true
+        config.reconcileOptionalShortcuts()
+        #expect(config.computerUseHotkey == .unassigned)
+    }
+
+    @Test("Optional defaults yield to active owners and keep explicit alternatives across reloads")
+    func optionalShortcutDefaults() throws {
+        for shortcut in OptionalShortcut.all {
+            for owner in OptionalShortcut.all where owner.target != shortcut.target {
+                var config = AppConfig()
+                config[keyPath: owner.target.keyPath] = shortcut.defaultKey
+                config[keyPath: owner.enabled] = true
+                config.reconcileOptionalShortcuts()
+                let overlaps = owner.target != .feedbackCapture && shortcut.target != .feedbackCapture
+                    || shortcut.defaultKey.isCombination
+                #expect(config[keyPath: shortcut.target.keyPath] == (overlaps ? .unassigned : shortcut.defaultKey))
+                #expect(config[keyPath: owner.target.keyPath] == shortcut.defaultKey)
+            }
+            var config = AppConfig()
+            let custom = HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 40)
+            config.dictationHotkey = custom
+            config[keyPath: shortcut.target.keyPath] = custom
+            let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored[keyPath: shortcut.target.keyPath] == custom)
+            config.dictationHotkey = shortcut.defaultKey
+            config[keyPath: shortcut.target.keyPath] = shortcut.defaultKey
+            config.reconcileOptionalShortcuts()
+            config.dictationHotkey = .default
+            config[keyPath: shortcut.enabled] = true
+            let unassigned = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+            #expect(unassigned[keyPath: shortcut.target.keyPath] == .unassigned)
+            #expect(!unassigned[keyPath: shortcut.enabled])
+        }
     }
 
     @Test("hotkey policy blocks active duplicate shortcuts")
@@ -4157,26 +4596,34 @@ struct HotkeyConfigTests {
 
     @Test("dictation accepts bare modifiers and chords, never Shift-only or unsupported keys")
     func dictationShortcutValidity() {
-        #expect(HotkeyConfig.default.isValidDictationShortcut)
-        #expect(HotkeyConfig(keyCode: 63, label: "Fn").isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49).isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.command, .control, .option, .shift], keyCode: 2).isValidDictationShortcut)
-        #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidDictationShortcut)
+        #expect(HotkeyConfig.default.isValidVoiceShortcut)
+        #expect(HotkeyConfig(keyCode: 63, label: "Fn").isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49).isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.command, .control, .option, .shift], keyCode: 2).isValidVoiceShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 123).isValidVoiceShortcut)
 
-        #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidDictationShortcut)
+        #expect(HotkeyConfig.combination(modifiers: [.command, .shift], keyCode: 9).isValidVoiceShortcut)
 
-        #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidDictationShortcut)
-        // Automatic paste is Command plus whichever key types "v" in the current layout.
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 47).isValidDictationShortcut)
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 2).isValidDictationShortcut)
-        for keyCode: UInt16 in [18, 49, 123, 122, 90] {
-            #expect(HotkeyConfig.combination(modifiers: .command, keyCode: keyCode).isValidDictationShortcut)
+        // Dedicated keys are safe as single-key shortcuts for Stream Deck,
+        // foot pedals, and remappers; ordinary function keys are not.
+        for keyCode: UInt16 in [105, 107, 113, 106, 64, 79, 80, 90] {
+            #expect(HotkeyConfig.combination(modifiers: [], keyCode: keyCode).isValidDictationShortcut)
         }
-        #expect(!HotkeyConfig.combination(modifiers: [.capsLock, .function], keyCode: 2).isValidDictationShortcut)
-        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 36).isValidDictationShortcut)
-        #expect(!HotkeyConfig(keyCode: 0, label: "A").isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: [], keyCode: 122).isValidDictationShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: [], keyCode: 0).isValidDictationShortcut)
+
+        #expect(!HotkeyConfig.combination(modifiers: .shift, keyCode: 2).isValidVoiceShortcut)
+        // Automatic paste is Command plus whichever key types "v" in the current layout.
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 47).isValidVoiceShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 2).isValidVoiceShortcut)
+        for keyCode: UInt16 in [18, 49, 123, 122, 90] {
+            #expect(HotkeyConfig.combination(modifiers: .command, keyCode: keyCode).isValidVoiceShortcut)
+        }
+        #expect(!HotkeyConfig.combination(modifiers: [.capsLock, .function], keyCode: 2).isValidVoiceShortcut)
+        #expect(!HotkeyConfig.combination(modifiers: .command, keyCode: 36).isValidVoiceShortcut)
+        #expect(!HotkeyConfig(keyCode: 0, label: "A").isValidVoiceShortcut)
         #expect(!HotkeyConfig(keyCode: UInt16.max, label: "⌘D", combinationModifiers: nil, combinationKeyCode: 2)
-            .isValidDictationShortcut)
+            .isValidVoiceShortcut)
     }
 
     @Test("dictation policy rejects invalid chords, conflicts, and warns about common app shortcuts")
@@ -4191,7 +4638,7 @@ struct HotkeyConfigTests {
             HotkeyConfig.combination(modifiers: .shift, keyCode: 2),
             computerUseHotkey: .computerUseDefault,
             isComputerUseEnabled: false
-        ) == .conflict(message: ShortcutHotkeyPolicy.dictationShortcutMessage))
+        ) == .conflict(message: ShortcutHotkeyPolicy.voiceShortcutMessage))
         #expect(ShortcutHotkeyPolicy.validateDictationHotkey(
             .meetingRecordingDefault,
             computerUseHotkey: .computerUseDefault,

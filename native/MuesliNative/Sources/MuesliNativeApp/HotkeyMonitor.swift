@@ -194,9 +194,12 @@ final class HotkeyMonitor {
     }
 
     func configureTriggerThreshold(milliseconds: Int) {
+        let prepare = HotkeyTriggerTiming.prepareDelay(forThresholdMilliseconds: milliseconds)
+        let start = HotkeyTriggerTiming.startDelay(forThresholdMilliseconds: milliseconds)
+        guard prepare != prepareDelay || start != startDelay else { return }
         finishActiveSessionBeforeReconfigure()
-        prepareDelay = HotkeyTriggerTiming.prepareDelay(forThresholdMilliseconds: milliseconds)
-        startDelay = HotkeyTriggerTiming.startDelay(forThresholdMilliseconds: milliseconds)
+        prepareDelay = prepare
+        startDelay = start
         if isRunning
             && !targetKeyDown
             && !armed

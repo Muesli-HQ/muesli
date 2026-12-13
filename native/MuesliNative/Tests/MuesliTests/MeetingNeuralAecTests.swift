@@ -201,18 +201,33 @@ struct MeetingNeuralAecTests {
         #expect(aec.diagnosticsSnapshot.fullReferenceFrames > 0)
     }
 
-    @Test("LocalVQE uses timestamp aligned references")
-    func localVQEUsesTimestampAlignedReferences() {
+    @Test("LocalVQE waits for and uses a future reference, not older audio")
+    func localVQEUsesCausalReferenceLead() {
         let processor = PassthroughAecProcessor(name: "localvqe", frameSize: 256)
         let aec = MeetingNeuralAec(preloadedProcessor: processor)
         aec.resetForStreaming()
-        aec.feedSystemSamples([Float](repeating: 0.2, count: 512))
+        aec.feedSystemSamples([Float](repeating: 0.1, count: 2_048))
 
         let input = [Float](repeating: 0.4, count: 512)
-        _ = aec.processStreamingMic(input)
+        #expect(aec.processStreamingMic(input).isEmpty)
+        #expect(processor.processedFrameCount == 0)
+
+        aec.feedSystemSamples([Float](repeating: 0.2, count: 512))
+        #expect(aec.processStreamingMic([]) == input)
 
         #expect(processor.firstReferenceFrameFirstSample == 0.2)
         #expect(processor.processedFrameCount == 2)
+    }
+
+    @Test("LocalVQE flush preserves a short tail without future reference")
+    func localVQEFlushWithoutLookahead() {
+        let processor = PassthroughAecProcessor(name: "localvqe", frameSize: 256)
+        let aec = MeetingNeuralAec(preloadedProcessor: processor)
+        let input = [Float](repeating: 0.4, count: 333)
+        aec.feedSystemSamples(input)
+        #expect(aec.processStreamingMic(input).isEmpty)
+        #expect(aec.flushStreamingMic() == input)
+        #expect(aec.flushStreamingMic().isEmpty)
     }
 
     @Test("diagnostics report active processor and frame size")

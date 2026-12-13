@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 
 enum ComputerUsePlannerError: LocalizedError, Equatable {
     case notAuthenticated
@@ -24,7 +25,7 @@ enum ComputerUsePlannerError: LocalizedError, Equatable {
 }
 
 enum ComputerUsePlannerClient {
-    static let defaultModel = "gpt-6.1-sol"
+    static let defaultModel = OpenAIAPISettings.defaultTextModel
 
     static var instructions: String {
         """
@@ -224,7 +225,7 @@ enum ComputerUsePlannerClient {
                 ] as [String: Any],
             ],
         ]
-        if let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if let effort = ReasoningEffortPolicy.chatGPT.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning"] = ["effort": effort]
         }
         return body

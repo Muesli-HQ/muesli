@@ -142,7 +142,7 @@ struct GemmaMeetingChatTests {
                 guard case .document(let request) = call else { Issue.record("Unexpected meeting access"); return .init(evidence: current) }
                 let result = try await reader.execute(request)
                 return .init(evidence: current, documentOutput: result.output)
-            }, activity: { _, _ in }, attachments: .init(context: try ChatDocumentTools.manifest(files), documents: files))
+            }, activity: { _, _ in }, control: ChatTurnControl(UUID()), attachments: .init(context: try ChatDocumentTools.manifest(files), documents: files))
         #expect(answer.markdown.localizedCaseInsensitiveContains("amber otter"))
         #expect(answer.markdown.contains("417"))
         #expect(calls.contains { if case .document(.read) = $0 { true } else { false } })

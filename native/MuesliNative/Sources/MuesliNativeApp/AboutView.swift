@@ -174,6 +174,9 @@ struct AboutView<AnalyticsControl: View>: View {
                     acknowledgement(name: "Hugging Face Transformers and XGrammar",
                         description: "Swift tokenization, Gemma audio algorithms, and constrained tool generation. Apache 2.0 licenses and notices included with the app.")
                     Divider().background(MuesliTheme.surfaceBorder)
+                    acknowledgement(name: "MCP Swift SDK and EventSource",
+                        description: "Connects chat to MCP servers and reads streamed tool replies. Licenses included with the app.")
+                    Divider().background(MuesliTheme.surfaceBorder)
                     acknowledgement(name: "Nunito Sans by the Nunito Sans Project Authors",
                         description: "The app’s typeface, shared with muesli.works. SIL Open Font License included with the app.")
                 }

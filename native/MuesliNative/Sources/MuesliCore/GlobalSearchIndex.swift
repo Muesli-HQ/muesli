@@ -5,7 +5,7 @@ public enum GlobalSearchError: Error { case changedSources, unavailableSources(S
 
 /// Source identities remain owned by their stores. Search never becomes a second history store.
 public enum GlobalSearchKind: String, CaseIterable, Codable, Sendable {
-    case dictation, meeting, command, quill, cotypist, screenHistory, chat, recap, vidshot
+    case dictation, meeting, command, quill, autoType = "cotypist", screenHistory, chat, recap, vidshot
 }
 
 public struct GlobalSearchQuery: Sendable {
@@ -163,8 +163,8 @@ public final class GlobalSearchIndex: @unchecked Sendable {
             for source in Self.sources {
                 // Replace the old unguarded JSON projections as well as their
                 // embedded trigger SQL on existing installations.
-                if source.version > 1 {
-                    let oldView = "global_search_\(source.prefix)_v1"
+                for version in 1..<source.version {
+                    let oldView = "global_search_\(source.prefix)_v\(version)"
                     for (table, _) in source.watches {
                         for event in ["INSERT", "UPDATE", "DELETE"] {
                             try execute("DROP TRIGGER IF EXISTS \(oldView)_\(table)_\(event)")
@@ -333,7 +333,10 @@ public final class GlobalSearchIndex: @unchecked Sendable {
         let tables: [String]
         let watches: [(String, String)]
         let select: String
-        var version: Int { ["meeting", "quill", "chat", "recap"].contains(prefix) ? 2 : 1 }
+        var version: Int {
+            if prefix == "chat" { return 3 }
+            return ["meeting", "quill", "recap", "cotypist"].contains(prefix) ? 2 : 1
+        }
         var view: String { "global_search_\(prefix)_v\(version)" }
         var triggerNames: [String] {
             watches.flatMap { table, _ in ["INSERT", "UPDATE", "DELETE"].map { "\(view)_\(table)_\($0)" } }
@@ -388,7 +391,7 @@ public final class GlobalSearchIndex: @unchecked Sendable {
         .init(prefix: "cotypist", tables: ["cotypist_sessions","cotypist_suggestions"],
               watches: [("cotypist_sessions","id"),("cotypist_suggestions","session_id")], select: """
             SELECT 'cotypist:' || c.id AS identity,'cotypist' AS kind,CAST(c.id AS TEXT) AS source_id,
-                \(unix("c.timestamp")) AS timestamp,'Cotypist writing' AS title,
+                \(unix("c.timestamp")) AS timestamp,'AutoType writing' AS title,
                 coalesce((SELECT group_concat(accepted_text,char(10)) FROM cotypist_suggestions WHERE session_id=c.id AND accepted_text!=''),'') AS text,
                 c.target_app_name AS app_name,c.target_app_bundle_id AS bundle_id FROM cotypist_sessions c WHERE deleted_at IS NULL
             """),
@@ -396,9 +399,9 @@ public final class GlobalSearchIndex: @unchecked Sendable {
               watches: [("meeting_chat_sessions","id"),("meeting_chat_turns","session_id")], select: """
             SELECT 'chat:' || c.id AS identity,'chat' AS kind,c.id AS source_id,c.updated_at AS timestamp,
                 coalesce(CASE WHEN json_valid(c.body) THEN json_extract(c.body,'$.title') END,'Chat') AS title,
-                coalesce((SELECT group_concat(coalesce(CASE WHEN json_valid(body) THEN json_extract(body,'$.question') END,'') || char(10) ||
+                coalesce((SELECT group_concat(\(MeetingChatSQL.searchableQuestion) || char(10) ||
                     CASE WHEN state='completed' THEN coalesce(CASE WHEN json_valid(body) THEN json_extract(body,'$.originalAnswer') END,'') ELSE '' END,char(10))
-                    FROM meeting_chat_turns WHERE session_id=c.id AND state!='sourceDeleted'),'') AS text,
+                    FROM meeting_chat_turns t WHERE t.session_id=c.id AND state!='sourceDeleted'),'') AS text,
                 '' AS app_name,'' AS bundle_id FROM meeting_chat_sessions c WHERE 1
             """),
         .init(prefix: "recap", tables: ["time_turner_recaps"], watches: [("time_turner_recaps","day_key")], select: """

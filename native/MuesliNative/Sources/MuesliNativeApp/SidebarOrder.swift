@@ -217,7 +217,7 @@ extension DashboardTab {
         case .meetings: "Meetings"
         case .meetingChat: "Chat"
         case .insights: "Insights"
-        case .dictionary: "Dictionary"
+        case .dictionary: "Vocabulary"
         case .models: "Models"
         case .shortcuts: "Shortcuts"
         case .settings: "Settings"

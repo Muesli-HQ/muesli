@@ -46,8 +46,8 @@ struct OnboardingView: View {
 
     // Hotkey recorder
     @State private var selectedHotkey: HotkeyConfig
-    @State private var isRecordingHotkey = false
-    @State private var hotkeyEventMonitor: Any?
+    @State private var selectedActivation: HotkeyMonitor.CombinationActivation
+    @State private var keyboardReady = false
 
     // Model selection
     @State private var showMoreModels = false
@@ -60,6 +60,7 @@ struct OnboardingView: View {
     @State private var isModelStillDownloading = false
     @State private var modelReadyBackend: BackendOption?
     @State private var modelDownloadBackend: BackendOption?
+    @State private var pendingDownloadCancellation: Task<Void, Never>?
     @State private var modelDownloadTask: Task<Void, Never>?
     @State private var modelDownloadGeneration = UUID()
     @State private var modelDownloadProgress: Double?
@@ -94,16 +95,6 @@ struct OnboardingView: View {
         orderedSteps.count
     }
 
-    private var onboardingAlternativeModels: [BackendOption] {
-        var options = BackendOption.compatibleOptions(BackendOption.onboarding).filter { $0 != BackendOption.onboardingDefault }
-        if BackendOption.compatibleOptions(BackendOption.onboarding).contains(selectedBackend),
-           selectedBackend != BackendOption.onboardingDefault,
-           !options.contains(selectedBackend) {
-            options.insert(selectedBackend, at: 0)
-        }
-        return options
-    }
-
     private var onboardingModelDescription: String {
         "Start with a fast local model. Larger models can download while you continue setup."
     }
@@ -116,6 +107,7 @@ struct OnboardingView: View {
         initialBackend: BackendOption = BackendOption.onboardingDefault,
         initialCohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
         initialHotkey: HotkeyConfig = .default,
+        initialActivation: HotkeyMonitor.CombinationActivation? = nil,
         initialSystemAudioRequested: Bool = false,
         initialUseCase: OnboardingUseCase = .dictation,
         initialSummaryBackend: MeetingSummaryBackendOption = .chatGPT,
@@ -161,8 +153,10 @@ struct OnboardingView: View {
         _userName = State(initialValue: initialUserName)
         _selectedUseCase = State(initialValue: initialUseCase)
         _selectedBackend = State(initialValue: sanitizedInitialBackend)
+        _showMoreModels = State(initialValue: BackendOption.onboardingOther.contains(sanitizedInitialBackend))
         _selectedCohereLanguage = State(initialValue: initialCohereLanguage)
         _selectedHotkey = State(initialValue: initialHotkey)
+        _selectedActivation = State(initialValue: initialActivation ?? (initialHotkey.isCombination ? appState.config.dictationCombinationActivation : .pushToTalk))
         let claudeCodeInstalled = ClaudeCodeSummarizer.executableURL(
             configuredPath: appState.config.claudeCodeExecutablePath
         ) != nil
@@ -295,7 +289,7 @@ struct OnboardingView: View {
                 startDownload()
             }
         case 2:
-            onboardingButton("Continue", enabled: true) {
+            onboardingButton("Continue", enabled: keyboardReady) {
                 goToNextStep()
             }
         case 3:
@@ -547,7 +541,7 @@ struct OnboardingView: View {
     }
 
     private var isSelectedHotkeyToggle: Bool {
-        selectedHotkey.isCombination && appState.config.dictationCombinationActivation == .toggle
+        selectedHotkey.isCombination && selectedActivation == .toggle
     }
 
     private var dictationTestSubtitle: AttributedString {
@@ -608,7 +602,7 @@ struct OnboardingView: View {
                     .font(MuesliTheme.title1())
                     .foregroundStyle(MuesliTheme.textPrimary)
 
-                Text("Local-first dictation and meeting transcription for macOS.")
+                Text("Dictate, take notes, record meetings, and revisit your screen history.")
                     .font(MuesliTheme.body())
                     .foregroundStyle(MuesliTheme.textSecondary)
             }
@@ -631,13 +625,7 @@ struct OnboardingView: View {
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textTertiary)
 
-                LazyVGrid(
-                    columns: [
-                        GridItem(.fixed(132), spacing: MuesliTheme.spacing8),
-                        GridItem(.fixed(132), spacing: MuesliTheme.spacing8),
-                    ],
-                    spacing: MuesliTheme.spacing8
-                ) {
+                HStack(spacing: MuesliTheme.spacing8) {
                     useCaseCard(
                         icon: "waveform",
                         title: "Voice Notes",
@@ -663,6 +651,16 @@ struct OnboardingView: View {
                         selected: selectedUseCase.includesMeetings
                     ) {
                         toggleCapability(.meetings)
+                    }
+                }
+                HStack(spacing: MuesliTheme.spacing8) {
+                    useCaseCard(
+                        icon: "clock.arrow.circlepath",
+                        title: "Time Turner",
+                        subtitle: "Search screen history",
+                        selected: selectedUseCase.includesTimeTurner
+                    ) {
+                        toggleCapability(.timeTurner)
                     }
 
                     useCaseCard(
@@ -741,7 +739,33 @@ struct OnboardingView: View {
 
             ScrollView {
                 VStack(spacing: MuesliTheme.spacing8) {
-                    modelCard(option: BackendOption.onboardingDefault)
+                    let models = BackendOption.compatibleOptions(BackendOption.onboarding)
+                    ForEach(models.filter(BackendOption.onboardingRecommended.contains), id: \.model) { option in
+                        modelCard(option: option)
+                    }
+
+                    let largerModels = models.filter(BackendOption.onboardingLarger.contains)
+                    if !largerModels.isEmpty {
+                        Menu {
+                            ForEach(largerModels, id: \.model) { option in
+                                Button {
+                                    selectedBackend = option
+                                } label: {
+                                    let title = "\(option.label) (\(option.sizeLabel))"
+                                    if selectedBackend == option {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(largerModels.contains(selectedBackend) ? selectedBackend.label : "Larger models")
+                        }
+                        .fixedSize()
+                        .accessibilityLabel("Larger models")
+                        .accessibilityValue(largerModels.contains(selectedBackend) ? selectedBackend.label : "")
+                    }
 
                     Button {
                         MuesliMotion.perform(.easeInOut(duration: 0.2)) {
@@ -763,7 +787,7 @@ struct OnboardingView: View {
                     .padding(.top, MuesliTheme.spacing4)
 
                     if showMoreModels {
-                        ForEach(onboardingAlternativeModels, id: \.model) { option in
+                        ForEach(models.filter(BackendOption.onboardingOther.contains), id: \.model) { option in
                             modelCard(option: option)
                         }
 
@@ -792,7 +816,7 @@ struct OnboardingView: View {
                 .font(MuesliTheme.headline())
                 .foregroundStyle(MuesliTheme.textPrimary)
 
-            Text("Cohere does not auto-detect language, so pick the language you want it to transcribe.")
+            Text("Choose a language or use automatic detection.")
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
@@ -837,7 +861,7 @@ struct OnboardingView: View {
                         Text(option.label)
                             .font(MuesliTheme.headline())
                             .foregroundStyle(incompatibilityReason == nil ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
-                        if option == BackendOption.onboardingDefault {
+                        if BackendOption.onboardingRecommended.contains(option) {
                             Text("Recommended")
                                 .font(MuesliTheme.font(size: 9, weight: .semibold))
                                 .foregroundStyle(MuesliTheme.onAccent)
@@ -880,20 +904,25 @@ struct OnboardingView: View {
 
     /// The ordered list of permissions to grant during onboarding.
     /// Request the permission union for the capabilities selected during setup.
-    /// Screen Recording remains optional because it enriches meeting context but
-    /// is not required to capture the meeting's audio.
     private var permissionSteps: [(icon: String, name: String, description: String, granted: Bool, action: () -> Void)] {
-        var steps: [(String, String, String, Bool, () -> Void)] = [
-            ("mic.fill", "Microphone", "Record audio for voice notes, dictation, and meetings", micGranted, {
+        var steps: [(String, String, String, Bool, () -> Void)] = []
+        if selectedUseCase.includesPushToTalk || selectedUseCase.includesMeetings {
+            steps.append(("mic.fill", "Microphone", "Record audio for voice notes, dictation, and meetings", micGranted, {
                 AVCaptureDevice.requestAccess(for: .audio) { _ in }
-            })
-        ]
-        if selectedUseCase.includesPushToTalk {
-            if selectedUseCase.includesDictation {
-                steps += [
-                    ("hand.raised.fill", "Accessibility", "Paste transcribed text into other apps", accessibilityGranted, requestAccessibilityPermission),
-                ]
+            }))
+        }
+        if selectedUseCase.includesDictation || selectedUseCase.includesTimeTurner {
+            let detail: String
+            if selectedUseCase.includesTimeTurner && selectedUseCase.includesDictation {
+                detail = "Paste dictated text into apps and identify the focused window for Time Turner."
+            } else if selectedUseCase.includesTimeTurner {
+                detail = "Identify the focused window and help detect secure fields for Time Turner."
+            } else {
+                detail = "Paste transcribed text into other apps."
             }
+            steps.append(("hand.raised.fill", "Accessibility", detail, accessibilityGranted, requestAccessibilityPermission))
+        }
+        if selectedUseCase.includesPushToTalk {
             steps += [
             ("keyboard.fill", "Input Monitoring", "Detect hotkey for push-to-talk recording", inputMonitoringGranted, {
                 self.controller.beginSystemPermissionGuide(for: .inputMonitoring)
@@ -906,27 +935,22 @@ struct OnboardingView: View {
             }),
             ]
         }
-        if selectedUseCase.includesMeetings {
-            if appState.config.useCoreAudioTap {
-                steps.append((
-                    "speaker.wave.2.fill",
-                    "System Audio",
-                    "Capture meeting audio from other participants",
-                    systemAudioGranted,
-                    { refreshSystemAudioPermission(request: true) }
-                ))
-            } else {
-                steps.append((
-                    "rectangle.dashed.badge.record",
-                    "Screen & System Audio",
-                    "Capture meeting audio from other participants",
-                    screenRecordingGranted,
-                    {
-                        self.controller.beginSystemPermissionGuide(for: .screenRecording)
-                        CGRequestScreenCaptureAccess()
-                    }
-                ))
+        if selectedUseCase.includesMeetings && appState.config.useCoreAudioTap {
+            steps.append(("speaker.wave.2.fill", "System Audio", "Capture meeting audio from other participants",
+                          systemAudioGranted, { refreshSystemAudioPermission(request: true) }))
+        }
+        let meetingScreenAudio = selectedUseCase.includesMeetings && !appState.config.useCoreAudioTap
+        if selectedUseCase.includesTimeTurner || meetingScreenAudio {
+            var detail = meetingScreenAudio ? "Capture meeting audio from other participants." : ""
+            if selectedUseCase.includesTimeTurner {
+                if !detail.isEmpty { detail += " " }
+                detail += "Save screen history when you choose Start Time Turner."
             }
+            steps.append(("rectangle.dashed.badge.record", meetingScreenAudio ? "Screen & System Audio" : "Screen Recording",
+                          detail, screenRecordingGranted, {
+                self.controller.beginSystemPermissionGuide(for: .screenRecording)
+                CGRequestScreenCaptureAccess()
+            }))
         }
         return steps
     }
@@ -1161,7 +1185,7 @@ struct OnboardingView: View {
         case "Microphone": return "Privacy_Microphone"
         case "Accessibility": return "Privacy_Accessibility"
         case "Input Monitoring": return "Privacy_ListenEvent"
-        case "System Audio", "Screen & System Audio": return "Privacy_ScreenCapture"
+        case "System Audio", "Screen Recording", "Screen & System Audio": return "Privacy_ScreenCapture"
         default: return "Privacy_Microphone"
         }
     }
@@ -1351,7 +1375,7 @@ struct OnboardingView: View {
             return inputMonitoringGranted
         case "System Audio":
             return systemAudioGranted
-        case "Screen & System Audio":
+        case "Screen Recording", "Screen & System Audio":
             return screenRecordingGranted
         default:
             return false
@@ -1389,6 +1413,7 @@ struct OnboardingView: View {
             selectedModelKey: selectedBackend.model,
             selectedCohereLanguageCode: selectedCohereLanguage.rawValue,
             hotkey: selectedHotkey,
+            dictationActivation: selectedActivation,
             systemAudioRequested: systemAudioGranted,
             onboardingUseCaseRawValue: selectedUseCase.rawValue,
             modelDownloadProgress: modelDownloadProgress,
@@ -1443,86 +1468,10 @@ struct OnboardingView: View {
     // MARK: - Step 4: Hotkey Configuration
 
     private var hotkeyStep: some View {
-        VStack(spacing: MuesliTheme.spacing24) {
-            Spacer()
-
-            VStack(spacing: MuesliTheme.spacing8) {
-                Text("Dictation Shortcut")
-                    .font(MuesliTheme.title1())
-                    .foregroundStyle(MuesliTheme.textPrimary)
-
-                Text(isSelectedHotkeyToggle
-                    ? "Press your key combination to record, then press it again to transcribe."
-                    : "Choose the key you'll hold to dictate. Press and hold the key to record, release to transcribe.")
-                    .font(MuesliTheme.body())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-
-            VStack(spacing: MuesliTheme.spacing16) {
-                // Current hotkey display
-                Text(selectedHotkey.label)
-                    .font(MuesliTheme.font(size: 24, weight: .semibold, design: .rounded))
-                    .foregroundStyle(MuesliTheme.textPrimary)
-                    .padding(.horizontal, MuesliTheme.spacing32)
-                    .padding(.vertical, MuesliTheme.spacing16)
-                    .background(MuesliTheme.backgroundRaised)
-                    .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
-                            .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
-                    )
-
-                // Change button
-                Button {
-                    if isRecordingHotkey {
-                        stopRecordingHotkey()
-                    } else {
-                        startRecordingHotkey()
-                    }
-                } label: {
-                    Text(isRecordingHotkey ? "Press a modifier key..." : "Change Shortcut")
-                        .font(MuesliTheme.body())
-                        .padding(.horizontal, MuesliTheme.spacing16)
-                        .padding(.vertical, MuesliTheme.spacing8)
-                        .overlay {
-                            if isRecordingHotkey {
-                                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
-                                    .strokeBorder(MuesliTheme.accent.opacity(0.3), lineWidth: 1)
-                            }
-                        }
-                }
-                .buttonStyle(.muesli(isRecordingHotkey ? .tinted : .secondary, bordered: !isRecordingHotkey))
-            }
-
-            Text("Supported: Left Cmd, Right Cmd, Fn, Ctrl, Option, Shift")
-                .font(MuesliTheme.caption())
-                .foregroundStyle(MuesliTheme.textTertiary)
-
-            Spacer()
-        }
-        .frame(maxWidth: .infinity)
-        .onDisappear { stopRecordingHotkey() }
-    }
-
-    private func startRecordingHotkey() {
-        isRecordingHotkey = true
-        hotkeyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-            let keyCode = event.keyCode
-            if let label = HotkeyConfig.label(for: keyCode) {
-                selectedHotkey = HotkeyConfig(keyCode: keyCode, label: label)
-                stopRecordingHotkey()
-            }
-            return event
-        }
-    }
-
-    private func stopRecordingHotkey() {
-        isRecordingHotkey = false
-        if let monitor = hotkeyEventMonitor {
-            NSEvent.removeMonitor(monitor)
-            hotkeyEventMonitor = nil
-        }
+        OnboardingKeyPicker(selection: $selectedHotkey, activation: $selectedActivation, ready: $keyboardReady,
+                            controller: controller, soundEnabled: appState.config.soundEnabled)
+            .onChange(of: selectedActivation) { _, _ in saveProgress(atStep: currentStep) }
+            .onChange(of: selectedHotkey) { _, _ in saveProgress(atStep: currentStep) }
     }
 
     // MARK: - Step 5: Dictation Test
@@ -1611,24 +1560,15 @@ struct OnboardingView: View {
                                 .strokeBorder(dictationTestResult != nil ? MuesliTheme.success.opacity(0.5) : MuesliTheme.surfaceBorder, lineWidth: 1)
                         )
 
-                    if isDictationTesting {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(isSelectedHotkeyToggle
-                                ? "Listening... press \(selectedHotkey.label) again when done"
-                                : "Listening... release \(selectedHotkey.label) when done")
-                                .font(MuesliTheme.caption())
+                    if dictationTestResult == nil {
+                        HStack(spacing: MuesliTheme.spacing12) {
+                            OnboardingKeycap(shortcut: selectedHotkey, selected: true, pressed: isDictationTesting)
+                            Text(isDictationTesting
+                                ? (isSelectedHotkeyToggle ? "Listening… press again to finish" : "Listening… release to finish")
+                                : (isSelectedHotkeyToggle ? "Press to start" : "Hold to start"))
+                                .font(MuesliTheme.body())
                                 .foregroundStyle(MuesliTheme.textSecondary)
                         }
-                    } else if dictationTestResult == nil {
-                        HStack(spacing: 6) {
-                            Image(systemName: "keyboard")
-                                .font(.system(size: 14))
-                            Text("\(isSelectedHotkeyToggle ? "Press" : "Hold") \(selectedHotkey.label) to start")
-                                .font(MuesliTheme.body())
-                        }
-                        .foregroundStyle(MuesliTheme.textTertiary)
                     }
 
                     if let dictationTestError {
@@ -2074,7 +2014,7 @@ struct OnboardingView: View {
             dictationTestError = nil
             controller.dictationTestBackend = selectedBackend
             controller.dictationTestCohereLanguage = selectedCohereLanguage
-            controller.startHotkeyMonitor(hotkey: selectedHotkey)
+            controller.startHotkeyMonitor(hotkey: selectedHotkey, activation: selectedActivation)
             isDictationTestMonitorActive = true
         }
     }
@@ -2143,6 +2083,7 @@ struct OnboardingView: View {
             isComplete: false
         )
 
+        let pendingCancellation = pendingDownloadCancellation
         modelDownloadTask = Task {
             defer {
                 Task { @MainActor in
@@ -2153,6 +2094,8 @@ struct OnboardingView: View {
                 }
             }
             do {
+                await pendingCancellation?.value
+                try Task.checkCancellation()
                 try await controller.downloadModelForOnboarding(backend, onboardingUseCase: useCase) { progress, status in
                     Task { @MainActor in
                         guard modelDownloadGeneration == generation,
@@ -2337,8 +2280,12 @@ struct OnboardingView: View {
 
     private func cancelModelDownload(for backend: BackendOption?) {
         guard let backend else { return }
-        Task {
-            await ManagedASRModelDownloader.cancel(modelID: backend.model)
+        // Pro and Lite share an encoder. Finish cancelling the previous transfer
+        // before a replacement can start or rejoin a transfer with the same ID.
+        let previous = pendingDownloadCancellation
+        pendingDownloadCancellation = Task {
+            await previous?.value
+            await backend.cancelManagedDownloads()
         }
     }
 
@@ -2436,6 +2383,11 @@ struct OnboardingView: View {
     }
 
     private func finishOnboarding(withKey: Bool) {
+        if selectedUseCase.includesPushToTalk,
+           !controller.validateOnboardingDictationHotkey(selectedHotkey, activation: selectedActivation).didUpdate {
+            currentStep = OnboardingFlow.Step.hotkey.rawValue
+            return
+        }
         hasFinishedOnboarding = true
         OnboardingProgress.clear()
         let shouldContinueModelPreparation = modelDownloadTask != nil && modelReadyBackend != selectedBackend
@@ -2465,6 +2417,7 @@ struct OnboardingView: View {
             backend: selectedBackend,
             cohereLanguage: selectedCohereLanguage,
             hotkey: selectedHotkey,
+            dictationActivation: selectedActivation,
             onboardingUseCase: selectedUseCase,
             summaryBackend: summaryBackend,
             apiKey: withKey ? apiKey : nil,

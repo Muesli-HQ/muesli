@@ -170,12 +170,11 @@ struct RecapScheduleSettings: View {
             Text("Recap settings").font(MuesliTheme.headline())
             SettingsRow(label: "Backend") { MuesliSettingControl(controller: controller, id: "recap_provider") }
             if let selection = controller.appState.config.recapModelSelection {
-                if ["ollama", "lmstudio", "custom_llm"].contains(selection.backend) {
+                if selection.acceptsCustomModelID {
                     SettingsRow(label: "Model") {
                         TextField("Model ID", text: $customModel)
                             .onSubmit {
-                                let value = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !value.isEmpty, value.utf8.count <= 256 else { return }
+                                guard let value = FeatureTextModelSelection.normalizedCustomModelID(customModel) else { return }
                                 controller.updateConfig { $0.recapModelSelection?.model = value }
                             }
                     }.task(id: selection.backend + "|" + selection.model) { customModel = selection.model }

@@ -5,6 +5,22 @@ import Foundation
 import MuesliCore
 import os
 
+/// A persistent audio write failure the meeting owner should surface once.
+struct MeetingRecordingWriteFailure {
+    let source: String
+    let underlyingError: Error
+
+    var userMessage: String {
+        let label: String
+        switch source {
+        case "mic": label = "Microphone audio"
+        case "system": label = "System audio"
+        default: label = "Meeting audio"
+        }
+        return "\(label) could not be written to disk (it may be full). Recording may be incomplete."
+    }
+}
+
 final class MeetingChunkCollector {
     private struct PendingTask {
         let id: UUID
@@ -104,6 +120,7 @@ struct MeetingSessionResult {
     let systemRecordingURL: URL?
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
+    var systemAudioCaptureStatus: AnalyticsValue? = nil
 }
 
 extension MeetingSessionResult {
@@ -132,7 +149,8 @@ extension MeetingSessionResult {
             retainedRecordingError: retainedRecordingError,
             systemRecordingURL: systemRecordingURL,
             templateSnapshot: templateSnapshot,
-            visualContext: newVisualContext ?? visualContext
+            visualContext: newVisualContext ?? visualContext,
+            systemAudioCaptureStatus: systemAudioCaptureStatus
         )
     }
 }
@@ -219,6 +237,8 @@ final class MeetingSession {
 
     private var retainedRecordingWriter: MeetingRecordingWriter?
     private var retainedRecordingWriterError: Error?
+    private let retainedRecordingDestination: URL?
+    private let retainedRecordingRecoveryReference: MeetingRecordingRecoveryReference?
     /// VAD controller for speech-boundary chunk rotation
     private var vadController: StreamingVadController?
     private var systemVadController: StreamingVadController?
@@ -226,6 +246,7 @@ final class MeetingSession {
     private let systemChunkCollector = MeetingChunkCollector()
     private let micChunkHealthTracker = MeetingTranscriptChunkHealthTracker()
     private let systemChunkHealthTracker = MeetingTranscriptChunkHealthTracker()
+    private let recordingWriteFailureReported = OSAllocatedUnfairLock(initialState: false)
     private let systemStreamingCoverageIsComplete = OSAllocatedUnfairLock(initialState: true)
     private let micHealthTracker = MeetingMicHealthTracker()
     private let micRecoveryCoordinator = MeetingMicRecoveryCoordinator()
@@ -251,10 +272,21 @@ final class MeetingSession {
     /// Fired at most once per meeting when confirmed degradation is classified
     /// as user-muted input (no recovery episode is opened in that case).
     var onMicHealthUserMuted: (() -> Void)?
+    /// Fires when sustained mic speech occurs with zero non-zero system audio (true),
+    /// and clears immediately (false) once non-zero system audio arrives.
+    var onSystemAudioSilenceWarningChanged: ((Bool) -> Void)?
+    private let systemAudioSilenceMonitor = MeetingSystemAudioSilenceMonitor()
+
+    @discardableResult
+    func reconnectSystemAudio() -> Bool {
+        systemAudioRecorder.rebuildForHealthRecovery(reason: "user_requested")
+    }
     /// Episode-level system-audio (tap) health events: degraded after positive
     /// recorder failure evidence, recovered when capture resumes, unrecovered
     /// if the meeting ends dead.
     var onSystemAudioHealthEpisode: ((MeetingSystemAudioHealthEvent) -> Void)?
+    /// Fired once if a meeting audio recorder can no longer write to disk (for example ENOSPC).
+    var onRecordingWriteFailure: ((MeetingRecordingWriteFailure) -> Void)?
     var manualNotesProvider: (() async -> String?)?
     var participantNamesProvider: (() async -> [String])?
     var liveTitleProvider: (() async -> String?)?
@@ -302,7 +334,9 @@ final class MeetingSession {
         meetingMicRecorder: MeetingMicRecording = RouteAwareMeetingMicRecorder(),
         systemAudioCapture: SystemAudioCapturing? = nil,
         aec: MeetingNeuralAec = MeetingNeuralAec(),
-        microphoneClock: @escaping () -> Int64 = { MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()) }
+        microphoneClock: @escaping () -> Int64 = { MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()) },
+        retainedRecordingDestination: URL? = nil,
+        retainedRecordingRecoveryReference: MeetingRecordingRecoveryReference? = nil
     ) {
         self.title = title
         self.calendarEventID = calendarEventID
@@ -314,6 +348,8 @@ final class MeetingSession {
         self.meetingMicRecorder = meetingMicRecorder
         self.neuralAec = aec
         self.microphoneClock = microphoneClock
+        self.retainedRecordingDestination = retainedRecordingDestination
+        self.retainedRecordingRecoveryReference = retainedRecordingRecoveryReference
         if let systemAudioCapture {
             self.systemAudioRecorder = systemAudioCapture
         } else if config.useCoreAudioTap {
@@ -492,12 +528,14 @@ final class MeetingSession {
                         whisperLanguage = self.config.resolvedWhisperLanguage,
                         parakeetLanguage = self.config.resolvedParakeetLanguage,
                         bodhanLanguage = self.config.resolvedBodhanLanguage,
-                        bodhanOutputMode = self.config.resolvedBodhanOutputMode] onUpdate, onFailure in
+                        bodhanOutputMode = self.config.resolvedBodhanOutputMode,
+                        cohereLanguage = self.config.resolvedCohereLanguage] onUpdate, onFailure in
                         try transcriptionCoordinator.makeBufferedTranscriptionSession(
                             backend: selectedBackend,
                             whisperLanguage: whisperLanguage,
                             parakeetLanguage: parakeetLanguage,
                             bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                            cohereLanguage: cohereLanguage,
                             onUpdate: onUpdate,
                             onFailure: onFailure,
                             onDiagnostic: { event in
@@ -513,11 +551,12 @@ final class MeetingSession {
                     return
                 }
 
+                let previewLanguage = backend == .parakeetRealtimeEOU ? nil : Self.outputLanguage(for: selectedBackend, config: self.config)
                 let mic = MeetingStreamingPartialSession(engine: engines.mic, label: "You", startsAtSegmentBoundary: false)
-                mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", text) }
+                mic.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("You", Self.captionPreview(text, language: previewLanguage)) }
                 await mic.connect()
                 let system = MeetingStreamingPartialSession(engine: engines.system, label: "Others", startsAtSegmentBoundary: false)
-                system.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("Others", text) }
+                system.onPartialUpdate = { [weak self] text in self?.onPartialTranscript?("Others", Self.captionPreview(text, language: previewLanguage)) }
                 await system.connect()
 
                 let stillRecording = self.chunkRotationQueue.sync { self.isRecording }
@@ -585,6 +624,24 @@ final class MeetingSession {
         return [SpeechSegment(start: start, end: max(end, start + 0.1), text: text)]
     }
 
+    /// The UI receives only the uncommitted tail. Bound conversion even if no
+    /// segment has been committed for a long time; the final result retains it all.
+    static func captionPreview(_ tail: String, language: String?) -> String {
+        guard ChineseTranscriptionOutput.isTraditional(language) else { return tail }
+        return ChineseTranscriptionOutput.apply(String(tail.suffix(2_000)), language: language)
+    }
+
+    private func finalTranscriptOutputLanguage() -> String? {
+        Self.outputLanguage(for: currentBackend(), config: config)
+    }
+
+    static func outputLanguage(for meetingBackend: BackendOption, config: AppConfig) -> String? {
+        let producer = config.finalMeetingBackend(selected: meetingBackend)
+        return TranscriptionCoordinator.chineseOutputLanguage(backend: producer,
+            whisper: config.resolvedWhisperLanguage, qwen: config.resolvedQwen3AsrLanguage,
+            cohere: config.resolvedCohereLanguage, nemotron: config.resolvedNemotron35Language)
+    }
+
     private func appleStreamingText(session: MeetingStreamingPartialSession?, id: UUID) async -> String? {
         guard config.enableLiveStreamingPartials,
               config.resolvedMeetingLiveCaptionBackend == .appleSpeech else { return nil }
@@ -601,6 +658,13 @@ final class MeetingSession {
         if let text = await finalizedText() { return segmentsFromFinalizedText(text, timing: timing) }
         guard !Task.isCancelled else { return [] }
         return await recordedAudio()
+    }
+
+    static func liveDisplaySegments(_ segments: [SpeechSegment], language: String?) -> [SpeechSegment] {
+        SpeechTranscriptionResult(
+            text: "",
+            segments: segments
+        ).convertingChineseOutput(language: language).segments
     }
 
     static func segmentsFromFinalizedText(_ text: String, timing: MeetingChunkTimingSnapshot) -> [SpeechSegment] {
@@ -640,6 +704,7 @@ final class MeetingSession {
     // model downloads, or ASR requests. Only capture drivers and chunk ASR are
     // substituted; production pause/resume/discard and queue ordering are used.
     var testingConsumeChunk: ((String, URL, MeetingChunkTimingSnapshot) -> Void)?
+    var testingChunkWriteData: ((FileHandle, Data) throws -> Void)?
 
     func testingStartCapture() async throws {
         do {
@@ -657,6 +722,8 @@ final class MeetingSession {
             throw error
         }
     }
+
+    func testingRotateMicChunk() { chunkRotationQueue.sync { rotateChunkOnQueue() } }
 
     func testingPipelineBarrier(_ inspect: () -> Void = {}) { chunkRotationQueue.sync(execute: inspect) }
     func testingEnqueuePipeline(_ operation: @escaping () -> Void) {
@@ -706,6 +773,7 @@ final class MeetingSession {
         }
         guard shouldPause else { return }
         systemAudioWatchdog.suspendVerification()
+        systemAudioSilenceMonitor.resetPendingSpeechWindow()
 
         Task { await screenContextCollector.setPaused(true) }
         fputs("[meeting] recording paused\n", stderr)
@@ -721,6 +789,7 @@ final class MeetingSession {
         guard shouldResume else { return }
 
         systemAudioWatchdog.noteRouteChange()
+        systemAudioSilenceMonitor.resetPendingSpeechWindow()
         Task { await screenContextCollector.setPaused(false) }
         fputs("[meeting] recording resumed\n", stderr)
     }
@@ -779,10 +848,10 @@ final class MeetingSession {
         fputs("[meeting] recording discarded\n", stderr)
     }
 
-    func stop(template: MeetingTemplateSnapshot? = nil, onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
+    func stop(template: MeetingTemplateSnapshot? = nil, finalVocabulary: @MainActor () -> [CustomWord],
+              onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
-        let finalBackend: BackendOption = config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript
-            ? (config.resolvedMeetingLiveCaptionBackend == .appleSpeech ? .appleSpeechAnalyzer : .nemotron35Multilingual) : selected
+        let finalBackend = config.finalMeetingBackend(selected: selected)
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .live],
             model: .catalog(provider: finalBackend.backend, model: finalBackend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
@@ -909,6 +978,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -934,7 +1005,7 @@ final class MeetingSession {
         var diarizationSegments: [TimedSpeakerSegment]?
         if let systemAudioURL {
             // Run speaker diarization on system audio (batch post-processing)
-            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL) {
+            if let diarizationResult = try? await transcriptionCoordinator.diarizeSystemAudio(at: systemAudioURL, backend: currentBackend()) {
                 diarizationSegments = diarizationResult
             }
         }
@@ -946,7 +1017,7 @@ final class MeetingSession {
             // on failure the mic channel keeps its single "You" label.
             onProgress?(.diarizingSpeakers)
             do {
-                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL)
+                let segments = try await transcriptionCoordinator.diarizeRecordedAudio(at: micDiarizationURL, backend: currentBackend())
                 let speakerCount = Set(segments.map(\.speakerId)).count
                 fputs("[meeting] mic diarization complete: \(segments.count) segments, \(speakerCount) speakers\n", stderr)
                 micDiarizationSegments = segments
@@ -1022,13 +1093,20 @@ final class MeetingSession {
             : .catalog(provider: finalBackend.backend, model: finalBackend.model)
         let transcriptHadFailures = micChunkHealthTracker.snapshot().failedChunkCount > 0
             || systemChunkHealthTracker.snapshot().failedChunkCount > 0
-        let rawTranscript = TranscriptFormatter.merge(
-            micSegments: protectedTranscriptInputs.micSegments,
-            systemSegments: protectedTranscriptInputs.systemSegments,
-            diarizationSegments: protectedTranscriptInputs.diarizationSegments,
-            micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
-            meetingStart: meetingStart
+        let outputLanguage = finalTranscriptOutputLanguage()
+        let mergedTranscript = ChineseTranscriptionOutput.apply(
+            TranscriptFormatter.merge(
+                micSegments: protectedTranscriptInputs.micSegments,
+                systemSegments: protectedTranscriptInputs.systemSegments,
+                diarizationSegments: protectedTranscriptInputs.diarizationSegments,
+                micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
+                meetingStart: meetingStart,
+                outputLanguage: outputLanguage
+            ),
+            language: outputLanguage
         )
+
+        let rawTranscript = TranscriptFormatter.applyingVocabulary(to: mergedTranscript, words: await finalVocabulary())
 
         let titleManualNotes = await manualNotesProvider?()
         let generatedTitle: String
@@ -1078,11 +1156,11 @@ final class MeetingSession {
             formattedNotes = MeetingSummaryClient.summaryFailureNotes(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
-                error: error,
-                manualNotes: manualNotes
+                error: error
             )
         }
 
+        let systemCaptureSnapshot = (systemAudioRecorder as? SystemAudioDiagnosticsProviding)?.diagnosticsSnapshot
         diagnostics?.writeFinalReport(
             title: generatedTitle,
             startedAt: meetingStart,
@@ -1090,7 +1168,7 @@ final class MeetingSession {
             rawTranscript: rawTranscript,
             rawMicURL: microphoneExclusions.hasExclusions ? nil : rawStreamingMicURL,
             systemAudioURL: systemAudioURL,
-            systemCapture: (systemAudioRecorder as? SystemAudioDiagnosticsProviding)?.diagnosticsSnapshot,
+            systemCapture: systemCaptureSnapshot,
             micRecorder: meetingMicRecorder.diagnosticsSnapshot(),
             micHealth: micHealthTracker.snapshot(),
             aec: neuralAec.diagnosticsSnapshot,
@@ -1120,7 +1198,8 @@ final class MeetingSession {
             retainedRecordingError: retainedRecordingWriterError,
             systemRecordingURL: systemAudioURL,
             templateSnapshot: templateSnapshot,
-            visualContext: visualContext.isEmpty ? nil : visualContext
+            visualContext: visualContext.isEmpty ? nil : visualContext,
+            systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus
         )
     }
 
@@ -1162,20 +1241,22 @@ final class MeetingSession {
 
     private func rotateChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        appendFlushedStreamingMicOnQueue()
-        guard let chunkTiming = chunkTimingTracker.rotate() else {
+        // A live file boundary leaves pending AEC frames for the next chunk.
+        // Pause and stop explicitly drain the stream before closing it.
+        guard let micChunkRecorder = rawMicChunkRecorder else { return }
+        let rotation = micChunkRecorder.rotateFileReportingSwap()
+        guard rotation.installedNewFile,
+              let chunkTiming = chunkTimingTracker.rotate() else {
             return
         }
-        let rawChunkURL = rawMicChunkRecorder?.rotateFile()
-
-        guard rawChunkURL != nil else {
-            return
-        }
+        let rawChunkURL = rotation.url
 
         #if DEBUG
-        if let testingConsumeChunk, let rawChunkURL {
-            testingConsumeChunk("mic", rawChunkURL, chunkTiming)
-            try? FileManager.default.removeItem(at: rawChunkURL)
+        if let testingConsumeChunk {
+            if let rawChunkURL {
+                testingConsumeChunk("mic", rawChunkURL, chunkTiming)
+                try? FileManager.default.removeItem(at: rawChunkURL)
+            }
             return
         }
         #endif
@@ -1215,7 +1296,11 @@ final class MeetingSession {
                 guard self.micChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitMicPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "You")
+                let displaySegments = Self.liveDisplaySegments(
+                    resolvedSegments,
+                    language: self.finalTranscriptOutputLanguage()
+                )
+                self.onChunkTranscribed?(displaySegments, "You")
             }
         } else {
             task.cancel()
@@ -1231,15 +1316,20 @@ final class MeetingSession {
 
     private func rotateSystemChunkOnQueue(atPauseBoundary: Bool = false) {
         guard atPauseBoundary || captureLifecycle.acceptsLiveSamples else { return }
-        guard let chunkURL = systemChunkRecorder?.rotateFile(),
+        guard let systemChunkRecorder else { return }
+        let rotation = systemChunkRecorder.rotateFileReportingSwap()
+        guard rotation.installedNewFile,
               let chunkTiming = systemChunkTimingTracker.rotate() else {
             return
         }
+        let chunkURL = rotation.url
 
         #if DEBUG
         if let testingConsumeChunk {
-            testingConsumeChunk("system", chunkURL, chunkTiming)
-            try? FileManager.default.removeItem(at: chunkURL)
+            if let chunkURL {
+                testingConsumeChunk("system", chunkURL, chunkTiming)
+                try? FileManager.default.removeItem(at: chunkURL)
+            }
             return
         }
         #endif
@@ -1252,13 +1342,14 @@ final class MeetingSession {
         partialSession?.markSegmentBoundary(id: segmentID)
         let task = Task { [weak self] () -> [SpeechSegment] in
             defer {
-                try? FileManager.default.removeItem(at: chunkURL)
+                if let chunkURL { try? FileManager.default.removeItem(at: chunkURL) }
             }
             guard let self else { return [] }
             return await Self.resolveChunkTranscript(timing: chunkTiming, finalizedText: {
                 await self.appleStreamingText(session: partialSession, id: segmentID)
             }, recordedAudio: {
                 self.systemStreamingCoverageIsComplete.withLock { $0 = false }
+                guard let chunkURL else { return [] }
                 do {
                     let backend = self.currentBackend()
                     let result = try await self.transcriptionCoordinator.transcribeMeetingChunk(
@@ -1268,6 +1359,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1308,7 +1401,11 @@ final class MeetingSession {
                 guard self.systemChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitSystemPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "Others")
+                let displaySegments = Self.liveDisplaySegments(
+                    resolvedSegments,
+                    language: self.finalTranscriptOutputLanguage()
+                )
+                self.onChunkTranscribed?(displaySegments, "Others")
             }
         } else {
             task.cancel()
@@ -1322,7 +1419,10 @@ final class MeetingSession {
         guard config.meetingRecordingSavePolicy != .never else { return }
 
         do {
-            retainedRecordingWriter = try MeetingRecordingWriter()
+            retainedRecordingWriter = try MeetingRecordingWriter(
+                destination: retainedRecordingDestination,
+                recoveryReference: retainedRecordingRecoveryReference
+            )
         } catch {
             retainedRecordingWriterError = error
             fputs("[meeting] failed to prepare retained recording writer: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
@@ -1348,10 +1448,30 @@ final class MeetingSession {
     }
 
     private func prepareRealtimeAudioPipeline(vadManager: VadManager?) throws {
-        rawMicChunkRecorder = try PCMChunkRecorder(directoryName: "muesli-meeting-mic-chunks")
-        systemChunkRecorder = try PCMChunkRecorder(directoryName: "muesli-meeting-system-chunks")
+        rawMicChunkRecorder = try makeChunkRecorder(directoryName: "muesli-meeting-mic-chunks")
+        systemChunkRecorder = try makeChunkRecorder(directoryName: "muesli-meeting-system-chunks")
         setupMicDiarizationRecorderIfNeeded()
         configureRealtimeAudioCallbacks(vadManager: vadManager)
+    }
+
+    private func makeChunkRecorder(directoryName: String) throws -> PCMChunkRecorder {
+        #if DEBUG
+        if let testingChunkWriteData {
+            return try PCMChunkRecorder(directoryName: directoryName, writeData: testingChunkWriteData)
+        }
+        #endif
+        return try PCMChunkRecorder(directoryName: directoryName)
+    }
+
+    private func reportRecordingWriteFailure(_ error: Error, source: String) {
+        let shouldReport = recordingWriteFailureReported.withLock { reported in
+            guard !reported else { return false }
+            reported = true
+            return true
+        }
+        guard shouldReport else { return }
+        fputs("[meeting] recording write failed (\(source)): \(error)\n", stderr)
+        onRecordingWriteFailure?(MeetingRecordingWriteFailure(source: source, underlyingError: error))
     }
 
     private func configureRealtimeAudioCallbacks(vadManager: VadManager?) {
@@ -1387,6 +1507,9 @@ final class MeetingSession {
         systemAudioRecorder.onPCMSamples = { [weak self] samples in
             self?.enqueueRealtimeSystemSamples(samples)
         }
+        systemAudioRecorder.onWriteFailure = { [weak self] error in
+            self?.reportRecordingWriteFailure(error, source: "system")
+        }
     }
 
     private func enqueueRealtimeMicSamples(_ audio: MicrophoneCaptureAudio) {
@@ -1400,6 +1523,10 @@ final class MeetingSession {
                 let healthSnapshot = self.micHealthTracker.noteRawMicSamples(rawSamples)
                 self.onMicHealthChanged?(healthSnapshot)
                 self.micRecoveryCoordinator.process(healthSnapshot)
+                if rawSamples.contains(where: { abs(Int($0)) > 500 }),
+                   self.systemAudioSilenceMonitor.noteMicSpeech() {
+                    self.onSystemAudioSilenceWarningChanged?(true)
+                }
             }
 
             let floatSamples = self.microphoneExclusions.redact(audio).samples.map { Float($0) / 32767.0 }
@@ -1421,9 +1548,15 @@ final class MeetingSession {
             let healthSnapshot = self.micHealthTracker.noteSystemSamples(samples)
             self.onMicHealthChanged?(healthSnapshot)
             self.micRecoveryCoordinator.process(healthSnapshot)
+            if samples.contains(where: { $0 != 0 }),
+               self.systemAudioSilenceMonitor.noteNonZeroSystemAudio() {
+                self.onSystemAudioSilenceWarningChanged?(false)
+            }
             self.screenAudioSink?(samples, false, screenStart)
             self.retainedRecordingWriter?.appendSystem(samples)
-            self.systemChunkRecorder?.append(samples)
+            if let error = self.systemChunkRecorder?.append(samples) {
+                self.reportRecordingWriteFailure(error, source: "system")
+            }
             self.systemChunkTimingTracker.append(sampleCount: samples.count)
 
             let floatSamples = samples.map { Float($0) / 32767.0 }
@@ -1456,8 +1589,12 @@ final class MeetingSession {
             vadController?.processAudio(sanitizedFloat)
             screenAudioSink?(samples, true, block.start)
             retainedRecordingWriter?.appendMic(samples)
-            rawMicChunkRecorder?.append(samples)
-            micDiarizationRecorder?.append(samples)
+            if let error = rawMicChunkRecorder?.append(samples) {
+                reportRecordingWriteFailure(error, source: "mic")
+            }
+            if let error = micDiarizationRecorder?.append(samples) {
+                reportRecordingWriteFailure(error, source: "mic diarization")
+            }
             chunkTimingTracker.append(sampleCount: samples.count)
             diagnostics?.appendCleanedMicSamples(samples)
         }
@@ -1501,6 +1638,8 @@ final class MeetingSession {
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
+                qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                nemotronLanguage: config.resolvedNemotron35Language,
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )
@@ -1613,6 +1752,8 @@ final class MeetingSession {
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
+                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                        nemotronLanguage: config.resolvedNemotron35Language,
                         parakeetLanguage: config.resolvedParakeetLanguage,
                         appleSpeechLanguage: config.resolvedAppleSpeechLanguage
                     )
@@ -1649,6 +1790,8 @@ final class MeetingSession {
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
+                qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                nemotronLanguage: config.resolvedNemotron35Language,
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )

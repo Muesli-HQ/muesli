@@ -33,9 +33,19 @@ enum GemmaNativeAudioPolicy {
         return samples.allSatisfy { abs($0) <= 0.0000001 }
     }
 
+    // Reject a structured response as a whole: deleting delimiters alone could
+    // publish reasoning or tool arguments as speech.
+    static func speechTokens(_ tokens: [Int]) throws -> [Int] {
+        if tokens.contains(where: { (46...51).contains($0) || [98, 100, 101, 105, 106].contains($0) }) {
+            throw GemmaNativeAudioError.invalidResponse
+        }
+        let nonSpeech: Set<Int> = [0, 1, 2, 3, 4, 52, 255999, 256000, 258880, 258881, 258882, 258883, 258884]
+        return tokens.filter { !nonSpeech.contains($0) }
+    }
+
     @available(macOS 15, *)
     static func validatedOutput(_ raw: String, completed: Bool) throws -> String {
-        guard completed, !raw.contains("<|"), !raw.contains("<turn|>"), !raw.contains("<channel|>"), !raw.contains("<eos>") else {
+        guard completed else {
             throw GemmaNativeAudioError.invalidResponse
         }
         let text = Gemma4LiteRTTranscriber.cleanTranscript(raw)
@@ -51,7 +61,11 @@ actor GemmaNativeAudioTranscriber {
     private static let e4bEngine = GemmaNativeAudioTranscriber()
     private static let cleanupEngine = GemmaNativeAudioTranscriber()
     static func shared(for model: Gemma4LiteRTModel) -> GemmaNativeAudioTranscriber {
-        switch model { case .e2b: e2bEngine; case .e4b: e4bEngine; case .muesliCleanupV2: cleanupEngine }
+        switch model { case .e2b: e2bEngine; case .e4b: e4bEngine; case .medGemma2, .muesliCleanupV2: cleanupEngine }
+    }
+
+    static func shutdownAll() async {
+        for engine in [e2bEngine, e4bEngine, cleanupEngine] { await engine.shutdown() }
     }
 
     struct Result: Sendable, Codable {
@@ -81,20 +95,20 @@ actor GemmaNativeAudioTranscriber {
     private var warmedText = false
     private var vad: VadManager?
     private var drafter: (model: Gemma4LiteRTModel, value: any MTPDrafterModel)?
+    private let medGemmaLicense: HealthAIModelLicense
     // An environment override keeps paired developer benchmarks independent of saved settings.
     private let mtpBlock: Int
-    private let drafterDirectory: @Sendable (Gemma4LiteRTModel) -> URL
-    init(mtpBlock: Int? = nil, drafterDirectory: @escaping @Sendable (Gemma4LiteRTModel) -> URL = {
-        GemmaNativeAudioModels.artifactDirectory(GemmaNativeAudioModels.drafter(for: $0))
-    }) {
+    private let drafterDirectory: (@Sendable (Gemma4LiteRTModel) -> URL)?
+    init(mtpBlock: Int? = nil, medGemmaLicense: HealthAIModelLicense = .medGemma,
+         drafterDirectory: (@Sendable (Gemma4LiteRTModel) -> URL)? = nil) {
+        self.medGemmaLicense = medGemmaLicense
         self.mtpBlock = mtpBlock ?? GemmaMTPPolicy.blockSize()
         self.drafterDirectory = drafterDirectory
     }
-    private func loadDrafter(model: Gemma4LiteRTModel) async throws {
+    private func loadDrafter(model: Gemma4LiteRTModel, artifact: ManagedCleanupModel) async throws {
         if drafter?.model == model { return }
         drafter = nil
-        let artifact = GemmaNativeAudioModels.drafter(for: model)
-        let directory = drafterDirectory(model)
+        let directory = drafterDirectory?(model) ?? GemmaNativeAudioModels.artifactDirectory(artifact)
         try artifact.validate(modelURL: directory.appendingPathComponent(artifact.modelFilename))
         let config = try JSONDecoder().decode(Gemma4AssistantConfiguration.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
         let draft = Gemma4AssistantDraftModel(config)
@@ -103,8 +117,9 @@ actor GemmaNativeAudioTranscriber {
         drafter = (model, draft)
     }
     private func effectiveBlock(model: Gemma4LiteRTModel, requested: Int) async throws -> Int {
+        guard let artifact = GemmaNativeAudioModels.drafter(for: model) else { return 1 }
         let block = try await GemmaMTPPolicy.optionalDrafterBlock(requested: requested) {
-            do { try await self.loadDrafter(model: model) }
+            do { try await self.loadDrafter(model: model, artifact: artifact) }
             catch {
                 log("drafter_load_failed model=\(model.label) error=\(error.localizedDescription)")
                 throw error
@@ -119,13 +134,19 @@ actor GemmaNativeAudioTranscriber {
     // must not share mutable MLX state while generation is consuming its cache.
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    // MLX caches freed Metal buffers process-wide, up to most of RAM by default.
+    // Each request has a different shape, so they are rarely reused; return them
+    // when an operation ends. Engines that never began loading a model skip this.
+    private var usedMLX = false
     private func acquire() async {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         else { busy = true }
     }
     private func release() {
+        if usedMLX { Memory.clearCache(); usedMLX = loaded != nil }
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
+    func markUsedMLXForTesting() { usedMLX = true }
     func shutdown() async {
         await acquire(); defer { release() }
         loaded = nil
@@ -161,7 +182,7 @@ actor GemmaNativeAudioTranscriber {
             warmedAudio = true; didWork = true
         }
         if text && !warmedText {
-            let prompt = model.isCleanupOnly
+            let prompt = model == .muesliCleanupV2
                 ? CleanupMLXEvaluation.Model.gemma.prompt("The model is ready.", context: nil)
                 : Self.framed(system: QuilTransformationPrompt.system, user: QuilTransformationPrompt.userPrompt(selectedText: "The model is ready.", instruction: "Convert to uppercase."))
             let ids = state.context.tokenizer.encode(text: prompt, addSpecialTokens: false)
@@ -173,6 +194,7 @@ actor GemmaNativeAudioTranscriber {
     }
 
     private func prepareLocked(model: Gemma4LiteRTModel) async throws {
+        try GemmaNativeAudioModels.requireAccess(to: model, medGemmaLicense: medGemmaLicense)
         if loaded?.model == model { return }
         // Release the old model before materializing the other multi-GB checkpoint.
         loaded = nil
@@ -194,12 +216,16 @@ actor GemmaNativeAudioTranscriber {
         if model.isCleanupOnly { object.removeValue(forKey: "audio_config") }
         let config = try JSONDecoder().decode(Gemma4UnifiedConfiguration.self,
             from: JSONSerialization.data(withJSONObject: object))
+        usedMLX = true
         let backbone = Gemma4Unified(config)
         let baseConfig = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         var weights = try MLX.loadArrays(url: directory.appendingPathComponent("model.safetensors"))
-        let tower = weights.filter { $0.key.hasPrefix("audio_tower.") }
-        let encoder = try audioConfig.map { try GemmaAudioEncoder(config: $0, weights: tower) }
-        eval(Array(tower.values))
+        let encoder = try audioConfig.map { audioConfig in
+            let tower = weights.filter { $0.key.hasPrefix("audio_tower.") }
+            let encoder = try GemmaAudioEncoder(config: audioConfig, weights: tower)
+            eval(Array(tower.values))
+            return encoder
+        }
         weights = backbone.sanitize(weights: weights.filter { !$0.key.hasPrefix("audio_tower.") && !$0.key.hasPrefix("vision_tower.") })
         quantize(model: backbone) { path, _ in
             weights[path + ".scales"] == nil ? nil : baseConfig.perLayerQuantization?.quantization(layer: path)?.asTuple
@@ -239,7 +265,7 @@ actor GemmaNativeAudioTranscriber {
         }
         let specs = try tools.map { try $0.mapValues(sendable) }
         let parameters = GenerateParameters(maxTokens: request.base.maxOutputTokens, temperature: 0, topK: 1,
-            prefill: .init(stepSize: 2048, chunking: .remainder),
+            prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder),
             toolCallPolicy: .init(recovery: .disabled, validation: .strict))
         var modelConfiguration = context.configuration
         modelConfiguration.toolCallFormat = .gemma4
@@ -269,6 +295,7 @@ actor GemmaNativeAudioTranscriber {
             modelConfiguration: modelConfiguration, tokenizer: context.tokenizer, iterator: iterator,
             tools: specs, toolCallPolicy: parameters.toolCallPolicy)
         var text = ""; var calls: [ToolCall] = []; var completion: GenerateCompletionInfo?
+        var preview = MeetingChatAnswerStream()
         var rejected = false; var timedOut = false
         let deadline = Date().addingTimeInterval(180)
         await withTaskCancellationHandler {
@@ -277,11 +304,15 @@ actor GemmaNativeAudioTranscriber {
                 if Date() >= deadline { timedOut = true; producer.cancel() }
                 switch event {
                 case .chunk(let chunk):
-                    if text.utf8.count + chunk.utf8.count <= 64_000 { text += chunk }
+                    if text.utf8.count + chunk.utf8.count <= 64_000 {
+                        text += chunk
+                        await preview.append(chunk, to: request.base.onAnswerPreview)
+                    }
                     else { rejected = true; producer.cancel() }
                 case .toolCall(let call):
                     if calls.count < MeetingChatNativeHarness.maximumToolCalls { calls.append(call) }
                     else { rejected = true; producer.cancel() }
+                case .reasoning, .steering: break
                 case .rejectedToolCall: rejected = true; producer.cancel()
                 case .info(let info): completion = info
                 }
@@ -291,10 +322,13 @@ actor GemmaNativeAudioTranscriber {
         try Task.checkCancellation()
         if timedOut { throw GemmaMeetingChatError.timedOut }
         guard !rejected, processor?.failure == nil, processor?.terminated ?? true, completion?.stopReason == .stop else { throw GemmaNativeAudioError.invalidResponse }
-        return try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        let result = try GemmaChatCodec.response(text: text, calls: calls, allowTools: request.allowTools)
+        if result.calls.isEmpty { await preview.flush(to: request.base.onAnswerPreview) }
+        return result
     }
 
     func transcribe(wavURL: URL, model: Gemma4LiteRTModel, mtpBlockOverride: Int? = nil, systemPrompt: String? = nil, userPrompt: String? = nil, maxOutputTokens: Int = Int(Gemma4LiteRTTranscriber.maxOutputTokens), toolsJSON: String? = nil) async throws -> Result {
+        guard !model.isCleanupOnly else { throw GemmaNativeAudioError.invalidResponse }
         await acquire(); defer { release() }
         try Task.checkCancellation()
         let start = Date()
@@ -351,7 +385,7 @@ actor GemmaNativeAudioTranscriber {
                 decodeSeconds: Date().timeIntervalSince(generationStart), vadSeconds: vadSeconds, skippedSilence: false)
         }
         let block = try await effectiveBlock(model: model, requested: mtpBlockOverride ?? mtpBlock)
-        let (raw, info, tokenCount) = try await generateRaw(input: input, model: model, context: state.context, block: block, maxTokens: maxOutputTokens)
+        let (raw, info, tokenCount) = try await generateRaw(input: input, model: model, context: state.context, block: block, maxTokens: maxOutputTokens, speechOnly: systemPrompt == nil)
         let text: String
         do {
             if systemPrompt != nil {
@@ -383,8 +417,8 @@ actor GemmaNativeAudioTranscriber {
         }
     }
     private func generateRaw(input: LMInput, cache: [KVCache]? = nil, model: Gemma4LiteRTModel, context: ModelContext,
-                             block: Int, maxTokens: Int) async throws -> (String, GenerateCompletionInfo, Int) {
-        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: 2048, chunking: .remainder))
+                             block: Int, maxTokens: Int, speechOnly: Bool = false) async throws -> (String, GenerateCompletionInfo, Int) {
+        let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder))
         let stream: AsyncStream<TokenGeneration>
         let generationTask: Task<Void, Never>?
         let block = try await effectiveBlock(model: model, requested: block)
@@ -414,7 +448,8 @@ actor GemmaNativeAudioTranscriber {
         } onCancel: { generationTask?.cancel() }
         try Task.checkCancellation()
         guard let info = completion else { throw GemmaNativeAudioError.invalidResponse }
-        let raw = context.tokenizer.decode(tokenIds: tokens, skipSpecialTokens: false)
+        let decodedIDs = speechOnly ? try GemmaNativeAudioPolicy.speechTokens(tokens) : tokens
+        let raw = context.tokenizer.decode(tokenIds: decodedIDs, skipSpecialTokens: false)
         return (raw, info, tokens.count)
 
     }
@@ -440,7 +475,7 @@ actor GemmaNativeAudioTranscriber {
         var pos = 0
         while pos < ids.count - 1 {
             try Task.checkCancellation()
-            let end = min(pos + 2048, ids.count - 1)
+            let end = min(pos + MLXAttentionPrefill.splitHeadTokenLimit, ids.count - 1)
             _ = context.model(MLXArray(Array(ids[pos..<end])).reshaped(1, -1), cache: cache)
             eval(cache); pos = end
         }
@@ -530,21 +565,38 @@ actor GemmaNativeAudioTranscriber {
         guard !result.skippedSilence else { throw QuilTransformationError.emptyInstruction }
         return result.text
     }
-    func cleanTranscript(_ text: String, systemPrompt: String, appContext: String?, model: Gemma4LiteRTModel, maxOutputTokens: Int32 = Gemma4LiteRTTranscriber.maxCleanupOutputTokens) async throws -> (text: String, rawOutput: String, processingTime: Double, didFallback: Bool) {
+    func cleanTranscript(_ text: String, systemPrompt: String, appContext: String?, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil, maxOutputTokens: Int32 = Gemma4LiteRTTranscriber.maxCleanupOutputTokens) async throws -> (text: String, rawOutput: String, processingTime: Double, didFallback: Bool) {
         let request = Gemma4LiteRTTranscriber.cleanupRequest(text, systemPrompt: systemPrompt, appContext: appContext, model: model)
         TranscriptCleanupDebugLogger.prompt(request)
         let effectiveSystem = TranscriptCleanupClient.systemPromptWithAppContextGuidance(systemPrompt, appContext: appContext)
-        let result = try await generatePrompt(Self.framed(system: model.isCleanupOnly ? nil : effectiveSystem, user: request), model: model, maxTokens: max(1, Int(maxOutputTokens)))
-        if model.isCleanupOnly {
+        let result = try await generatePrompt(Self.framed(system: model == .muesliCleanupV2 ? nil : effectiveSystem, user: request), model: model, maxTokens: max(1, Int(maxOutputTokens)))
+        if model == .muesliCleanupV2 {
             let guarded = MuesliCleanupV2Prompt.guardResult(result.raw, input: text, generationCompleted: result.completed)
             return (guarded.text, result.raw, result.seconds, guarded.didFallback)
         }
-        try Self.validateCompletion(result.raw, completed: result.completed)
-        let cleaned = TranscriptCleanupClient.cleanOutput(result.raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!cleaned.isEmpty || Qwen3DeletionCueDetector.containsDeletionCue(text)),
-              !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: text) else { throw GemmaNativeAudioError.invalidResponse }
+        let cleaned = try Self.validatedCleanupOutput(result.raw, completed: result.completed, input: text, model: model, asrBackend: asrBackend)
         return (cleaned, result.raw, result.seconds, false)
     }
+
+    static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil) throws -> String {
+        try validateCompletion(raw, completed: completed)
+        if model == .medGemma2, raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           Qwen3DeletionCueDetector.isFullRetraction(input) {
+            return ""
+        }
+        let headings: Qwen3PostProcessorOutputCleaner.HeadingPolicy
+        if model == .medGemma2 {
+            headings = asrBackend?.backend == BackendOption.medASR.backend ? .preserveAll : .preserveDictated(input)
+        } else {
+            headings = .remove
+        }
+        let cleaned = TranscriptCleanupClient.cleanOutput(raw, headings: headings)
+        guard !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: input) else {
+            throw GemmaNativeAudioError.invalidResponse
+        }
+        return cleaned
+    }
+
     private func log(_ message: String) {
         fputs("[gemma-native-audio] \(message)\n", stderr)
         Gemma4LiteRTLogging.profile("native_audio \(message)")
@@ -632,6 +684,10 @@ final class GemmaGrammarDrafter: Module, MTPDrafterModel {
     let processor: GemmaToolGrammarProcessor
     private(set) var skippedBlocks = 0
     var maximumBlockSize: Int? { base.maximumBlockSize }
+    func validateCompatibility(with target: any LanguageModel) throws {
+        try base.validateCompatibility(with: target)
+    }
+
     init(base: any MTPDrafterModel, processor: GemmaToolGrammarProcessor) {
         self.base = base; self.processor = processor
     }

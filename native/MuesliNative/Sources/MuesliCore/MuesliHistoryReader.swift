@@ -3,7 +3,7 @@ import CryptoKit
 import SQLite3
 
 /// A bounded, revisioned quote from an optional recap source. Raw CUA traces and
-/// unaccepted Cotypist suggestions are never part of this contract.
+/// unaccepted AutoType suggestions are never part of this contract.
 public struct MuesliHistorySource: Codable, Sendable, Equatable {
     public let kind: MuesliHistoryKind
     public let id: String
@@ -71,7 +71,7 @@ public final class MuesliHistoryReader {
                 FROM quill_conversation_turns t JOIN quill_conversations c ON c.id=t.conversation_id
                 WHERE c.deleted_at IS NULL AND json_valid(t.body)
                 """
-        case .cotypist:
+        case .autoType:
             guard try exists("cotypist_suggestions"), try exists("cotypist_sessions") else { return nil }
             return """
                 SELECT CAST(e.id AS TEXT) AS id,CAST(c.id AS TEXT) AS parent_id,\(unix("e.timestamp")) AS event_time,
@@ -94,7 +94,7 @@ public final class MuesliHistoryReader {
                 SELECT c.id AS id,c.id AS parent_id,c.updated_at AS event_time,
                 coalesce(json_extract(c.body,'$.title'),'Chat') AS title,
                 coalesce((SELECT group_concat(quote,char(10)) FROM (
-                    SELECT coalesce(json_extract(t.body,'$.question'),'') || char(10) ||
+                    SELECT \(MeetingChatSQL.searchableQuestion) || char(10) ||
                         coalesce(json_extract(t.body,'$.originalAnswer'),'') AS quote
                     FROM meeting_chat_turns t WHERE t.session_id=c.id AND t.state='completed' AND json_valid(t.body)
                     ORDER BY t.ordinal

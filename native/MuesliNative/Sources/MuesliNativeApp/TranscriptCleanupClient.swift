@@ -44,7 +44,7 @@ enum TranscriptCleanupClient {
         case .some(.chatGPT):
             return SummaryModelPreset.chatGPTTranscriptCleanupModels.first?.id ?? "gpt-6-luna"
         case .some(.openAI):
-            return SummaryModelPreset.openAIModels.first?.id ?? "gpt-6.1-sol"
+            return OpenAIAPISettings.defaultTextModel
         case .some(.anthropic):
             return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
         case .some(.openRouter):
@@ -292,9 +292,9 @@ enum TranscriptCleanupClient {
         }
     }
 
-    static func cleanOutput(_ text: String) -> String {
+    static func cleanOutput(_ text: String, headings: Qwen3PostProcessorOutputCleaner.HeadingPolicy = .remove) -> String {
         guard !text.isEmpty else { return text }
-        var result = Qwen3PostProcessorOutputCleaner.clean(text)
+        var result = Qwen3PostProcessorOutputCleaner.clean(text, headings: headings)
         result = result.replacingOccurrences(of: #"\r\n?"#, with: "\n", options: .regularExpression)
         result = result.replacingOccurrences(of: #"[ \t]+([,;:!?]|\.(?![./\w]))"#, with: "$1", options: .regularExpression)
         result = result.replacingOccurrences(of: #"(?<=\S)[ \t]{2,}"#, with: " ", options: .regularExpression)
@@ -390,7 +390,7 @@ enum TranscriptCleanupClient {
             "input": userPrompt,
             "max_output_tokens": maxOutputTokens,
         ]
-        if let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning"] = ["effort": effort]
         }
         return body

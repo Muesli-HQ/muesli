@@ -241,8 +241,8 @@ final class CalendarMonitor {
         // reflect external changes (e.g., events moved in Google Calendar).
         // Uses a local instance to avoid racing with currentEvent()/currentOrNearbyEvent().
         let freshStore = EKEventStore()
-        guard let future = UpcomingMeetingsWindow.endDate(from: now, dayCount: daysAhead, hourCount: hoursAhead) else { return [] }
-        let predicate = freshStore.predicateForEvents(withStart: now, end: future, calendars: nil)
+        guard let windowEnd = UpcomingMeetingsWindow.endDate(from: now, dayCount: daysAhead, hourCount: hoursAhead) else { return [] }
+        let predicate = freshStore.predicateForEvents(withStart: now, end: windowEnd, calendars: nil)
         let events = freshStore.events(matching: predicate)
         let unified: [UnifiedCalendarEvent] = events.compactMap { event in
             guard let startDate = event.startDate, let endDate = event.endDate else { return nil }
@@ -262,12 +262,14 @@ final class CalendarMonitor {
                     startDate: startDate
                 ),
                 meetingURL: Self.extractMeetingURL(from: event),
-                attendees: Self.attendees(from: event)
+                attendees: Self.attendees(from: event),
+                documents: CalendarInviteDocument.extract(text: event.notes, eventURL: event.url,
+                                                          meetingURL: Self.extractMeetingURL(from: event))
             )
         }
         return UnifiedCalendarEvent
             .filter(unified, disabledCalendarIDs: disabledCalendarIDs)
-            .filter { $0.endDate > now && $0.startDate < future }
+            .filter { $0.endDate > now && $0.startDate < windowEnd }
             .sorted { $0.startDate < $1.startDate }
     }
 
@@ -379,7 +381,7 @@ final class CalendarMonitor {
     private static let meetingURLPattern: NSRegularExpression? = {
         let patterns = [
             "https://[a-z0-9.-]*zoom\\.us/j/[^\\s\"<>]+",
-            "https://meet\\.google\\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}[^\\s\"<>]*",
+            "https://meet\\.google\\.com/(?:meet/)?[a-z]{3}-[a-z]{4}-[a-z]{3}[^\\s\"<>]*",
             "https://teams\\.microsoft\\.com/l/meetup-join/[^\\s\"<>]+",
             "https://teams\\.microsoft\\.com/meet/[^/?#\\s\"<>][^\\s\"<>]*",
             "https://teams\\.live\\.com/meet/[^/?#\\s\"<>][^\\s\"<>]*",
@@ -393,7 +395,7 @@ final class CalendarMonitor {
 
     static func extractMeetingURL(from event: EKEvent) -> URL? {
         // 1. Explicit event URL (set by calendar provider)
-        if let url = event.url, isMeetingURL(url) {
+        if let raw = event.url, let url = CalendarInviteDocument.safeURL(raw.absoluteString), isMeetingURL(url) {
             return url
         }
 
@@ -419,13 +421,15 @@ final class CalendarMonitor {
     /// field. This undocumented accessor is best effort: verify its signature
     /// and return nil when it disappears or returns an unsupported value.
     static func meetingURLFromCalendarVideoCall(_ object: NSObject) -> URL? {
-        if let url = calendarObjectValue(object, selectorName: "conferenceURL") as? URL, isMeetingURL(url) {
+        if let raw = calendarObjectValue(object, selectorName: "conferenceURL") as? URL,
+           let url = CalendarInviteDocument.safeURL(raw.absoluteString), isMeetingURL(url) {
             return url
         }
         guard let conference = calendarObjectValue(object, selectorName: "virtualConference") as? NSObject,
               let methods = calendarObjectValue(conference, selectorName: "joinMethods") as? [NSObject] else { return nil }
         for method in methods {
-            if let url = calendarObjectValue(method, selectorName: "URL") as? URL, isMeetingURL(url) {
+            if let raw = calendarObjectValue(method, selectorName: "URL") as? URL,
+               let url = CalendarInviteDocument.safeURL(raw.absoluteString), isMeetingURL(url) {
                 return url
             }
         }
@@ -441,27 +445,57 @@ final class CalendarMonitor {
         return object.perform(selector)?.takeUnretainedValue()
     }
 
-    private static func isMeetingURL(_ url: URL) -> Bool {
+    static func isMeetingURL(_ url: URL) -> Bool {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil else { return false }
         guard let host = url.host?.lowercased() else { return false }
         // Slack: only huddle URLs are meetings; app.slack.com/client/... etc. are not.
         if host == "app.slack.com" {
             return url.path.hasPrefix("/huddle/")
         }
         // Teams free: only /meet/<id> links are meetings, matching the text patterns.
+        if host == "teams.microsoft.com" {
+            let parts = url.path.split(separator: "/", omittingEmptySubsequences: false)
+            return (parts.count > 2 && parts[1] == "meet" && !parts[2].isEmpty)
+                || (parts.count > 3 && parts[1] == "l" && parts[2] == "meetup-join" && !parts[3].isEmpty)
+        }
         if host == "teams.live.com" {
             let parts = url.path.split(separator: "/", omittingEmptySubsequences: false)
             return parts.count > 2 && parts[1] == "meet" && !parts[2].isEmpty
         }
-        let meetingHosts = ["zoom.us", "meet.google.com", "teams.microsoft.com", "webex.com", "chime.aws", "facetime.apple.com"]
-        return meetingHosts.contains(where: { host.hasSuffix($0) })
+        let path = url.path.lowercased()
+        if host == "zoom.us" || host.hasSuffix(".zoom.us") {
+            return path.range(of: #"^/(?:[jsw]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/join))/?$"#, options: .regularExpression) != nil
+        }
+        if host == "meet.google.com" {
+            return path.range(of: #"^/(?:(?:meet/)?[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/]+)/?$"#, options: .regularExpression) != nil
+        }
+        if host == "webex.com" || host.hasSuffix(".webex.com") {
+            if path.range(of: #"^/(?:meet|join)/[^/]+/?$"#, options: .regularExpression) != nil { return true }
+            return path.hasSuffix("/j.php") && URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.contains { $0.name.lowercased() == "mtid" && $0.value?.isEmpty == false } == true
+        }
+        if host == "chime.aws" || host == "www.chime.aws" {
+            return path.range(of: #"^/[a-z0-9][a-z0-9-]*/?$"#, options: .regularExpression) != nil
+        }
+        return host == "facetime.apple.com" && path == "/join"
     }
 
     static func findMeetingURL(in text: String) -> URL? {
+        // Resolve provider wrappers locally before classifying the destination.
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                if let raw = match.url, let url = CalendarInviteDocument.safeURL(raw.absoluteString), isMeetingURL(url) {
+                    return url
+                }
+            }
+        }
         guard let regex = meetingURLPattern else { return nil }
         let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range) else { return nil }
-        guard let matchRange = Range(match.range, in: text) else { return nil }
-        return URL(string: String(text[matchRange]))
+        for match in regex.matches(in: text, range: range) {
+            if let matchRange = Range(match.range, in: text),
+               let url = CalendarInviteDocument.safeURL(String(text[matchRange])), isMeetingURL(url) { return url }
+        }
+        return nil
     }
 
 }

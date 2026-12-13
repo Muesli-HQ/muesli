@@ -3,16 +3,16 @@
   "releases": [
     {
       "slot": "qwen35-postproc-v4",
-      "version": "v14",
-      "sequence": 14,
+      "version": "Cleanup Lite",
+      "sequence": 15,
       "runtime": "mlx-qwen3.5",
-      "repo": "Muesli-HQ/qwen35-0.8b-muesli-cleanup-v14-mlx-8bit",
-      "revision": "11ad4d97beedb3b25cbbcc357185b7cc07945376",
+      "repo": "Muesli-HQ/qwen35-0.8b-muesli-cleanup-v15-mlx-8bit",
+      "revision": "a9f44b724f67ece8194be572c306ce00a60058cb",
       "files": [
         {
           "path": "model.safetensors",
-          "size": 799973748,
-          "sha256": "1ee6bf6cd9bfe657c339bd49fa882309cd89e44ba9f5789a2b5aed8959b808c4"
+          "size": 799963376,
+          "sha256": "31dead9f43d541008aa774347bf0db665b839070ea4f799572521cdde333cf41"
         },
         {
           "path": "chat_template.jinja",
@@ -21,8 +21,8 @@
         },
         {
           "path": "config.json",
-          "size": 2733,
-          "sha256": "84c103783b0a7401ea32ee11318677b4186eda9dd9b1b0aeca8e1989d42063a2"
+          "size": 1979,
+          "sha256": "6e7a421cfb63183ae494a529f209b4d35e53a459d486f3583f9e8c92d3e2841c"
         },
         {
           "path": "generation_config.json",
@@ -31,8 +31,8 @@
         },
         {
           "path": "model.safetensors.index.json",
-          "size": 60784,
-          "sha256": "6d0e74ad17103021d9748ca2279ff13a5cae9a3b3e1f9e6422d18cb39dac3150"
+          "size": 48244,
+          "sha256": "da53ed4abc2fe881f790e190725fb24d9893973f8a9ea846b4dde53ba57f1c16"
         },
         {
           "path": "tokenizer.json",
@@ -41,24 +41,25 @@
         },
         {
           "path": "tokenizer_config.json",
-          "size": 1253,
-          "sha256": "62c19988f1acd7a4444246d3efac4092dd5d1f23b492fcefceed74d9d2f5cd27"
+          "size": 1466,
+          "sha256": "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"
         }
       ],
-      "notes": "Formats spoken lists, lead-ins and numbers more consistently."
+      "notes": "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
+      "minimum_app_version": "0.8.6"
     },
     {
       "slot": "qwen35-2b-cleanup-v12",
-      "version": "v14",
-      "sequence": 14,
+      "version": "Pro Cleanup",
+      "sequence": 15,
       "runtime": "mlx-qwen3.5",
-      "repo": "Muesli-HQ/qwen35-2b-muesli-cleanup-v14-mlx-8bit",
-      "revision": "d627bb292c62c89a1e28bb25788e97f094c01064",
+      "repo": "Muesli-HQ/qwen35-2b-muesli-cleanup-v15-mlx-8bit",
+      "revision": "22c1cc18639f4ef289cb49b67c7a1554b5f70f42",
       "files": [
         {
           "path": "model.safetensors",
-          "size": 2000043057,
-          "sha256": "286394c25ce248eed049bc5f55d1bc2aa5f52496a09a1a037c159d78984e3a3f"
+          "size": 2000033219,
+          "sha256": "7ae1a3261d495681a1d0fda4eba92f478d0f72890a97fc98f9fbd4c23a0bd57c"
         },
         {
           "path": "chat_template.jinja",
@@ -67,8 +68,8 @@
         },
         {
           "path": "config.json",
-          "size": 2733,
-          "sha256": "cc0f503cbdbc753495dcdcc755a4b5f91fc1948020f5e902878658b1fb392aef"
+          "size": 1979,
+          "sha256": "76ad7a8f5534b0a2dbc117db89f4dc24f4ab3bc75b914d32734d81ecfce1d83c"
         },
         {
           "path": "generation_config.json",
@@ -77,8 +78,8 @@
         },
         {
           "path": "model.safetensors.index.json",
-          "size": 60786,
-          "sha256": "54d94d008c07e39846c0b454f68055622bb635a0623b51bce86d724e18733aab"
+          "size": 48245,
+          "sha256": "8875ef10b670a1fd491ef3e9b762dae2f140e9d3a0874471863e54caf8c0511f"
         },
         {
           "path": "tokenizer.json",
@@ -87,11 +88,64 @@
         },
         {
           "path": "tokenizer_config.json",
-          "size": 1253,
-          "sha256": "62c19988f1acd7a4444246d3efac4092dd5d1f23b492fcefceed74d9d2f5cd27"
+          "size": 1466,
+          "sha256": "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"
         }
       ],
-      "notes": "Better list and number formatting, and more accurate use of screen context."
+      "notes": "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
+      "minimum_app_version": "0.8.7"
+    },
+    {
+      "slot": "lfm25-cleanup-v12",
+      "version": "Pro Cleanup",
+      "sequence": 15,
+      "runtime": "mlx-lfm3",
+      "repo": "Muesli-HQ/lfm3-1.7b-muesli-cleanup-v15-mlx-8bit",
+      "revision": "e4c2a583212f6488fd4b9d6c55d80e9dd2611c86",
+      "files": [
+        {
+          "path": "model.safetensors",
+          "size": 1837282147,
+          "sha256": "31717c451856222dcf567ef50fe37270f1b1739a3acd2ebca9e97ba74ca4c115"
+        },
+        {
+          "path": "LICENSE",
+          "size": 10574,
+          "sha256": "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"
+        },
+        {
+          "path": "chat_template.jinja",
+          "size": 12129,
+          "sha256": "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"
+        },
+        {
+          "path": "config.json",
+          "size": 1697,
+          "sha256": "5c4a4fd6a8005ab9ca5fa8e9dfa2a69720c63facd9e47dac1915a5250eec6c5b"
+        },
+        {
+          "path": "generation_config.json",
+          "size": 328,
+          "sha256": "1135b5376a736315f05f4cc16f9995f2256bb4035bf17fdcf8869b139930919a"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 40000,
+          "sha256": "250f950f8d75ca3cf48ce1f18a4a44f2646e2c63bb080f50de0da2190b65c05b"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 17908634,
+          "sha256": "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 1860,
+          "sha256": "86f27a9379ad5932315ed8dd9c2b54ba83b942e4e9f6dcac19e5d75664d29637"
+        }
+      ],
+      "notes": "Improves email layout, spoken lists and number formatting.",
+      "minimum_app_version": "0.8.7"
     }
   ]
 }

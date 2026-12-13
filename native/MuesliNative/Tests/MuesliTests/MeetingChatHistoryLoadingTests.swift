@@ -89,6 +89,21 @@ struct MeetingChatHistoryLoadingTests {
         #expect(Set(coordinator.sessions.map(\.id)) == [first, second])
     }
 
+    @Test func bulkDeletionRemovesSelectedThreadsAndPreservesOtherDrafts() async throws {
+        let (_, coordinator, first, second) = try await fixture()
+        let kept = try coordinator.store.createSession(scope: .init(), title: "Keep")
+        coordinator.reload()
+        coordinator.selectChat(id: kept.id)
+        coordinator.composerDraft = "Unsent follow-up"
+        await coordinator.deleteChats(ids: [first, second])
+        #expect(coordinator.sessions.map(\.id) == [kept.id])
+        #expect(coordinator.selectedSessionID == kept.id)
+        #expect(coordinator.composerDraft == "Unsent follow-up")
+        #expect(try coordinator.store.turns(sessionID: first).isEmpty)
+        #expect(try coordinator.store.turns(sessionID: second).isEmpty)
+        #expect(coordinator.pendingChatMutations.isEmpty)
+    }
+
     @Test func pendingDeletionIgnoresRepeatsAndCannotBeReopened() async throws {
         let (store, coordinator, first, second) = try await fixture()
         var db: OpaquePointer?

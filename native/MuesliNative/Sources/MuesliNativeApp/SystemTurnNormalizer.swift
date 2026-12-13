@@ -11,6 +11,10 @@ enum SystemTurnNormalizer {
         let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else { return [] }
 
+        if result.segments.first?.isCompleteWord == true,
+           let words = MeetingRecordingTranscriber.timedWords(for: trimmedText, in: result.segments, offset: startTime) {
+            return words
+        }
         let clampedEndTime = max(endTime, startTime + 0.1)
         let units = sentenceUnits(from: trimmedText)
         guard units.count > 1 else {
