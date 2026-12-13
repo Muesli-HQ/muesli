@@ -1907,21 +1907,29 @@ actor TranscriptionCoordinator {
         }
     }
 
-    /// Atomically swaps a verified Cohere dictation update into place and shuts down
-    /// the loaded transcriber under the shared Cohere model-use reservation so no
-    /// concurrent `prepare` or transcription can observe a half-swapped directory.
-    func commitCohereModelUpdate(
+    /// Atomically swaps a verified dictation model update into place and unloads the
+    /// active runtime under its model-use reservation so no concurrent `prepare` or
+    /// transcription can observe a half-swapped directory.
+    func commitDictationModelUpdate(
         _ release: DictationModelRelease,
         staging: URL,
         liveDirectory: URL
     ) async throws {
-        try await withModelReservation(for: "cohere") {
+        try await withModelReservation(for: release.runtime.backendReservationKey) {
             try Task.checkCancellation()
             try await Task.detached(priority: .userInitiated) {
                 try DictationModelInstallation.commit(release, staging: staging, liveDirectory: liveDirectory)
             }.value
-            if #available(macOS 15, *) {
-                await cohereTranscriber.shutdown()
+            switch release.runtime {
+            case .cohereMetal4:
+                if #available(macOS 15, *) {
+                    await cohereTranscriber.shutdown()
+                }
+            case .muesliProMetal4:
+                if #available(macOS 15, *) {
+                    await MuesliProASR.unload()
+                    muesliProASRLoaded = false
+                }
             }
         }
     }

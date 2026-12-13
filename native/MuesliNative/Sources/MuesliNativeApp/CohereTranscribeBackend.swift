@@ -639,26 +639,21 @@ enum CohereTranscribeModelStore {
         if targetPlan.isAvailableLocally() {
             return targetPlan.cacheDirectory
         }
+        // Keep an already-installed legacy MLX bundle working without triggering a surprise
+        // multi-GB Metal download on launch; the Models page offers an opt-in Metal 4 update.
+        if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+            return fallbackMLXPlan.cacheDirectory
+        }
         if !allowDownload {
-            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-                return fallbackMLXPlan.cacheDirectory
-            }
             throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
             ])
         }
-        do {
-            return try await ManagedASRModelDownloader.downloadIfNeeded(
-                targetPlan,
-                progress: progress,
-                progressSnapshot: progressSnapshot
-            )
-        } catch {
-            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-                return fallbackMLXPlan.cacheDirectory
-            }
-            throw error
-        }
+        return try await ManagedASRModelDownloader.downloadIfNeeded(
+            targetPlan,
+            progress: progress,
+            progressSnapshot: progressSnapshot
+        )
     }
 
     static func deleteArtifacts(

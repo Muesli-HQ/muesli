@@ -233,4 +233,89 @@ struct DictationModelUpdateTests {
         #expect(restored)
         #expect(DictationModelInstallation.installedRelease(for: slot, in: live)?.sequence == 2)
     }
+
+    @Test("recognizes legacy MLX installs as sequence 0 for opt-in Metal 4 upgrade without fooling swap recovery")
+    func legacyMLXUpgradeDetection() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let proSlot = DictationModelSlot.slot(id: DictationModelSlot.muesliProID)!
+        let proLive = proSlot.liveDirectory(modelsRoot: root)
+
+        // Populate legacy MLX Pro decoder WITHOUT encoder: not yet a complete install.
+        let mlxProDir = MuesliProASRModel.pro.mlxDecoderPlan(modelsRoot: root).cacheDirectory
+        try FileManager.default.createDirectory(at: mlxProDir, withIntermediateDirectories: true)
+        for f in ["config.json", "model.safetensors", "tokenizer.json", "LICENSE"] {
+            try Data([0x01]).write(to: mlxProDir.appendingPathComponent(f))
+        }
+        #expect(DictationModelInstallation.installedRelease(for: proSlot, in: proLive, includeLegacyMLX: true) == nil)
+
+        // Add the shared CoreML encoder: now legacy MLX Pro is recognized as sequence 0.
+        let encDir = MuesliProASRModel.encoderPlan(modelsRoot: root).cacheDirectory
+        for rel in [
+            "coreml/AudioEncoder-fp16.mlmodelc/coremldata.bin",
+            "coreml/AudioEncoder-fp16.mlmodelc/metadata.json",
+            "coreml/AudioEncoder-fp16.mlmodelc/model.mil",
+            "coreml/AudioEncoder-fp16.mlmodelc/weights/weight.bin",
+            "assets/config.json",
+        ] {
+            let url = encDir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0x01]).write(to: url)
+        }
+        let detected = DictationModelInstallation.installedRelease(for: proSlot, in: proLive, includeLegacyMLX: true)
+        #expect(detected?.sequence == 0)
+        #expect(proSlot.bundled.sequence > (detected?.sequence ?? 0))
+        // Full Metal bundle bytes must be downloaded when upgrading from legacy MLX (zero reused files).
+        let expectedBytes = proSlot.bundled.files.reduce(Int64(0)) { $0 + $1.size }
+        #expect(proSlot.bundled.downloadByteCount(replacing: detected) == expectedBytes)
+
+        // With includeLegacyMLX == false (used by recoverInterruptedSwap), missing Metal dir returns nil.
+        #expect(DictationModelInstallation.installedRelease(for: proSlot, in: proLive, includeLegacyMLX: false) == nil)
+
+        // Cohere Nano legacy MLX is also recognized as sequence 0.
+        let nanoSlot = DictationModelSlot.slot(id: DictationModelSlot.cohereNanoID)!
+        let nanoLive = nanoSlot.liveDirectory(modelsRoot: root)
+        let mlxNanoDir = CohereTranscribeModel.nano.mlxPlan(modelsRoot: root).cacheDirectory
+        try FileManager.default.createDirectory(at: mlxNanoDir, withIntermediateDirectories: true)
+        for f in [
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "alignment_tokenizer.json",
+            "cohere_mel_filterbank.bin",
+            "cohere_mel_window.bin",
+            "LICENSE",
+        ] {
+            try Data([0x01]).write(to: mlxNanoDir.appendingPathComponent(f))
+        }
+        #expect(DictationModelInstallation.installedRelease(for: nanoSlot, in: nanoLive, includeLegacyMLX: true)?.sequence == 0)
+        #expect(DictationModelInstallation.installedRelease(for: nanoSlot, in: nanoLive, includeLegacyMLX: false) == nil)
+    }
+
+    @Test("muesliProMetal4 slot validates required files and honors macOS 26+ gating")
+    func muesliProMetalSlotValidation() throws {
+        let proSlot = DictationModelSlot.slot(id: DictationModelSlot.muesliProID)!
+        let liteSlot = DictationModelSlot.slot(id: DictationModelSlot.muesliLiteID)!
+        #expect(proSlot.bundled.validationFailure(for: proSlot, appVersion: "0.8.7", macOSMajorVersion: 26) == nil)
+        #expect(liteSlot.bundled.validationFailure(for: liteSlot, appVersion: "0.8.7", macOSMajorVersion: 26) == nil)
+        #expect(proSlot.bundled.validationFailure(for: proSlot, appVersion: "0.8.7", macOSMajorVersion: 15) != nil)
+        #expect(liteSlot.bundled.validationFailure(for: liteSlot, appVersion: "0.8.7", macOSMajorVersion: 15) != nil)
+
+        let missingTokenizer = DictationModelRelease(
+            slot: proSlot.id,
+            version: "Bad Pro",
+            sequence: 2,
+            runtime: .muesliProMetal4,
+            "Muesli-HQ/muesli-pro-asr-v1-metal-q8",
+            String(repeating: "c", count: 40),
+            [
+                ("weights.bin", 10, String(repeating: "1", count: 64)),
+                ("index.json", 10, String(repeating: "2", count: 64)),
+                ("LICENSE", 10, String(repeating: "3", count: 64)),
+            ]
+        )
+        #expect(missingTokenizer.validationFailure(for: proSlot, appVersion: "0.8.7", macOSMajorVersion: 26) != nil)
+    }
 }

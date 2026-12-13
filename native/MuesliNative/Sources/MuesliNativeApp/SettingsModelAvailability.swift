@@ -25,7 +25,11 @@ struct SettingsModelAvailability: Equatable, Sendable {
             result[option.id] = option.installedRelease
         }
         let dictationReleases = DictationModelSlot.supported.reduce(into: [String: DictationModelRelease]()) { result, slot in
-            result[slot.id] = DictationModelInstallation.installedRelease(for: slot, in: slot.liveDirectory())
+            result[slot.id] = DictationModelInstallation.installedRelease(
+                for: slot,
+                in: slot.liveDirectory(),
+                includeLegacyMLX: true
+            )
         }
         return Self(
             backendIDs: Set(BackendOption.all.filter(\.isDownloaded).map { $0.backend + ":" + $0.model }),
