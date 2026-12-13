@@ -44,8 +44,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 source "$repo_root/scripts/muesli_spm_cache.sh"
 build_dirs=()
 if ! muesli_spm_scratch_disabled; then
-  channel="$(muesli_worktree_spm_scratch_channel dev "$repo_root")"
-  build_dirs+=("$(muesli_resolve_spm_scratch_path "$channel")")
+  build_dirs+=("$(muesli_slot_path default)")
 fi
 build_dirs+=("$repo_root/native/MuesliNative/.build")
 for dir in "${build_dirs[@]}"; do

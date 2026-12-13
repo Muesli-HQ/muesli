@@ -58,6 +58,4 @@ Plain `./scripts/dev-test.sh` keeps the existing cloud-entitlement-capable `Mues
 
 ## Build Cache Rules
 
-Use the shared SwiftPM scratch path resolver. For direct SwiftPM commands, pass `--scratch-path` yourself. Never run concurrent worktrees into the same scratch path.
-
-If `/Volumes/MuesliBuildCache/muesli-spm` is mounted, prefer it. Otherwise scripts fall back to `~/Library/Caches/muesli-spm`.
+Use `./scripts/dev-test.sh` with the chosen lane across worktrees. The default app and A/B/C each own a persistent slot under `~/Library/Caches/muesli-spm/lanes`. Preserve linked warm caches, even after the original checkout disappears. Use `./scripts/local-test.sh` for tests and `./scripts/local-test.sh --second` only for an overlapping test invocation. If busy, wait or choose a free slot. Keep release and preprod separate. See AGENTS.md for overrides and direct SwiftPM commands.

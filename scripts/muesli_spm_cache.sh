@@ -38,14 +38,41 @@ muesli_resolve_spm_scratch_path() {
   printf '%s/%s\n' "$(muesli_default_spm_cache_root)" "$channel"
 }
 
-muesli_worktree_spm_scratch_channel() {
-  local channel="${1:-dev}"
-  local root="${2:-$PWD}"
-  local root_name
-  local root_hash
-  root_name="$(basename "$root")"
-  root_hash="$(printf '%s' "$root" | cksum | awk '{print $1}')"
-  printf 'worktrees/%s-%s/%s\n' "$root_name" "$root_hash" "$channel"
+# Dev caches belong to installed app identities, including --release dev builds.
+muesli_dev_slot() {
+  case "$1" in
+    MuesliDev) printf 'default\n' ;;
+    MuesliDev[A-C]) printf '%s\n' "${1#MuesliDev}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Keep absolute paths stable when lanes/<slot> links to an existing warm cache.
+muesli_slot_path() {
+  local path
+  path="$(muesli_resolve_spm_scratch_path "lanes/$1")"
+  if [[ -L "$path" ]]; then
+    (cd -P "$path" && pwd -P)
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
+# FD 9 stays open across dev-test.sh -> build_native_app.sh. Reuse that
+# descriptor on entry from a parent holding the same lock (macOS has no flock CLI).
+muesli_lock_slot() {
+  local lock="$HOME/Library/Caches/muesli-spm/.lane-locks/$1.lock"
+  mkdir -p "$(dirname "$lock")"
+  if ! python3 -c 'import os,sys; sys.exit(not os.path.samefile(9, sys.argv[1]))' "$lock" 2>/dev/null; then
+    exec 9>>"$lock"
+  fi
+  python3 - "$1" <<'PYLOCK'
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(f"Muesli slot {sys.argv[1]} is busy. Wait or choose a different slot.")
+PYLOCK
 }
 
 muesli_spm_artifacts_dir() {
