@@ -32,7 +32,7 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
     var onFinalized: (@Sendable () -> Void)?
     var onFinalizationResult: (@Sendable (Result<Double, Error>) -> Void)?
     var onFirstVideoFrame: (@Sendable (Int64) -> Void)?
-    var onWindowLayout: (@Sendable (FeedbackCaptureManifest.WindowLayout) -> Void)?
+    var onWindowLayout: (@Sendable (_ videoMs: Int64, _ rect: CGRect) -> Void)?
     private var lastWindowRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private let feedbackCapture: Bool
     private let audioDrainInactivityLimit: TimeInterval
@@ -170,7 +170,7 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
                rect != lastWindowRect {
                 lastWindowRect = rect
                 let ms = (time - firstTime).convertScale(1000, method: .roundHalfAwayFromZero).value
-                onWindowLayout(.init(videoMs: ms, rect: rect))
+                onWindowLayout(ms, rect)
             }
             lastTime = time
         }

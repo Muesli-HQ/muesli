@@ -108,8 +108,8 @@ final class FeedbackCaptureAttempt: @unchecked Sendable {
         lock.withLock { self.video = video }
         video.onFirstVideoFrame = { [weak self] frame in self?.videoBegan(frame) }
         if target.windowID != nil {
-            video.onWindowLayout = { [weak self] layout in
-                self?.lock.withLock { self?.manifest?.windowLayouts.append(layout) }
+            video.onWindowLayout = { [weak self] videoMs, rect in
+                self?.lock.withLock { self?.manifest?.windowLayouts.append(.init(videoMs: videoMs, rect: rect)) }
             }
         }
         video.onFailure = { [weak self] message in self?.onFailure?(message) }
