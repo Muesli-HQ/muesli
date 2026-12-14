@@ -271,8 +271,10 @@ public final class BodhanMetalEngine {
             throw BodhanMetalError.invalidWeights("Failed to allocate \(totalBytes)-byte Metal weight buffer")
         }
         let dstBase = wBuf.contents()
-        for item in copies {
-            memcpy(dstBase.advanced(by: item.dstOffset), item.src, item.bytes)
+        withExtendedLifetime(sf) {
+            for item in copies {
+                memcpy(dstBase.advanced(by: item.dstOffset), item.src, item.bytes)
+            }
         }
         weightsBuf = wBuf
 

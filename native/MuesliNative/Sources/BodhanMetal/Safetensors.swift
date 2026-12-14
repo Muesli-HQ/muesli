@@ -35,8 +35,8 @@ final class SafetensorsFile {
 
         var headerLenLE: UInt64 = 0
         memcpy(&headerLenLE, ptr, 8)
-        let headerLen = Int(UInt64(littleEndian: headerLenLE))
-        guard headerLen > 0, 8 + headerLen <= size else {
+        guard let headerLen = Int(exactly: UInt64(littleEndian: headerLenLE)),
+              headerLen > 0, headerLen <= size - 8 else {
             munmap(ptr, size)
             throw BodhanMetalError.invalidWeights("Corrupt safetensors header length in \(url.path)")
         }
