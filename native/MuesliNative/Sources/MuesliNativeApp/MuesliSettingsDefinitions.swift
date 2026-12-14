@@ -503,6 +503,12 @@ extension MuesliController {
             case .enabled, .alreadyEnabled, .disabled: break
             }
         }
+        add("push_to_talk_output", "Dictation output",
+            [Choice(id: PushToTalkOutput.paste.rawValue, label: "Paste at cursor"),
+             Choice(id: PushToTalkOutput.voiceNote.rawValue, label: "Save as voice note")],
+            read: { $0.resolvedPushToTalkOutput.rawValue }, unavailable: { self.pushToTalkOutputUnavailableReason($0) }) { value in
+            if let output = PushToTalkOutput(rawValue: value) { self.updatePushToTalkOutput(output) }
+        }
         toggle("double_tap_dictation", "Double tap dictation", \.enableDoubleTapDictation)
         toggle("buffered_live_dictation", "Watch text appear during hands-free mode", \.enableBufferedLiveDictation,
             unavailable: { enabled in

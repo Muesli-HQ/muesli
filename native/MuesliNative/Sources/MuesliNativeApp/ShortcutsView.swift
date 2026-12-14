@@ -160,9 +160,7 @@ struct ShortcutsView: View {
     }
 
     private var pushToTalkPermissionMessage: String {
-        PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: appState.config.resolvedOnboardingUseCase
-        ).missingPermissionsMessage
+        appState.config.resolvedPushToTalkOutput.missingPermissionsMessage
     }
 
     private typealias ShortcutTarget = ShortcutAssignment
@@ -552,9 +550,7 @@ struct ShortcutsView: View {
         }
 
         guard isPushToTalkEnabled, let permissions else { return }
-        let profile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: appState.config.resolvedOnboardingUseCase
-        )
+        let profile = appState.config.resolvedPushToTalkOutput
         if profile.hasRequiredPermissions(permissions) {
             if dictationShortcutMessage == profile.missingPermissionsMessage {
                 dictationShortcutMessage = nil

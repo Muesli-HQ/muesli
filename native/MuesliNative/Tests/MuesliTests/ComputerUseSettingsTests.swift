@@ -1305,6 +1305,33 @@ struct ComputerUseSettingsTests {
         #expect(!configStore.load().soundEnabled)
     }
 
+    @Test("Dictation output saves a choice and needs Accessibility only for paste")
+    func dictationOutputSetting() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var initial = AppConfig()
+        initial.onboardingUseCase = OnboardingUseCase.voiceNotesAndMeetings.rawValue
+        configStore.save(initial)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore)
+        let noAccessibility = OnboardingPermissionSnapshot(microphone: true, accessibility: false,
+            inputMonitoring: true, systemAudio: false, screenRecording: false)
+        controller.testingPermissionSnapshot = noAccessibility
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "push_to_talk_output" })
+        #expect(setting.read(controller.config) == "voice_note")
+        #expect(controller.settingsShortcutPermission(enabled: true, pushToTalk: true, permissions: noAccessibility) == nil)
+        await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("push_to_talk_output", value: "paste") }
+        controller.testingPermissionSnapshot?.accessibility = true
+        try await controller.applySetting("push_to_talk_output", value: "paste")
+        #expect(configStore.load().pushToTalkOutput == .paste)
+        #expect(controller.settingsShortcutPermission(enabled: true, pushToTalk: true, permissions: noAccessibility) != nil)
+    }
+
     @Test("voice rechecks Cantonese compatibility for both Whisper scopes", arguments: ["dictation", "meeting"])
     func cantoneseVoiceCompatibility(scope: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
