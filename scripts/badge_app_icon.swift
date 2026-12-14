@@ -14,8 +14,11 @@ let label = arguments[2]
 // systemOrange (light), matching the in-app badge colour.
 let orange = NSColor(srgbRed: 1, green: 0.584, blue: 0, alpha: 1)
 
-/// Geometry is designed on a 512 px canvas and scaled to each icon size.
-func drawBadge(in rect: NSRect) {
+/// Geometry is designed on a 512 px square and scaled to the icon's artwork,
+/// which sits on Apple's icon grid: an 824 px square centred on the 1024 px
+/// canvas (see make_app_icon.swift).
+func drawBadge(in canvas: NSRect) {
+    let rect = canvas.insetBy(dx: canvas.width * 100 / 1024, dy: canvas.height * 100 / 1024)
     let scale = rect.width / 512
     let maxWidth = rect.width * 0.8, padding = 64 * scale
     var font = NSFont.systemFont(ofSize: 96 * scale, weight: .heavy)
@@ -25,7 +28,7 @@ func drawBadge(in rect: NSRect) {
     }
     let text = NSAttributedString(string: label, attributes: [.font: font, .foregroundColor: NSColor.white])
     let textSize = text.size()
-    let pill = NSRect(x: (rect.width - textSize.width - padding) / 2, y: rect.height * 0.08,
+    let pill = NSRect(x: rect.minX + (rect.width - textSize.width - padding) / 2, y: rect.minY + rect.height * 0.08,
                       width: textSize.width + padding, height: textSize.height + 20 * scale)
     let shape = NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2)
     orange.setFill()
