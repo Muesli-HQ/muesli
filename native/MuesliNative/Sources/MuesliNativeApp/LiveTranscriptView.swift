@@ -341,6 +341,7 @@ private struct LiveTranscriptInput: Equatable {
 /// Observe the actual clip view: SwiftUI geometry preferences on macOS do not
 /// reliably update when the native scroll view moves its content.
 private struct LiveTranscriptScrollObserver: NSViewRepresentable {
+    /// Offsets past the top and bottom edges: 0 at the edge, negative when scrolled away.
     var onScroll: (_ top: CGFloat, _ bottom: CGFloat) -> Void
 
     func makeNSView(context: Context) -> ObserverView { ObserverView() }
@@ -377,9 +378,8 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
                 guard let self, let clip = self.clip else { return }
-                let offsets = LiveTranscriptFollowState.edgeOffsets(
-                    visible: clip.bounds, contentHeight: clip.documentView?.frame.height ?? 0)
-                self.onScroll?(offsets.top, offsets.bottom)
+                let contentHeight = clip.documentView?.frame.height ?? 0
+                self.onScroll?(-clip.bounds.minY, clip.bounds.maxY - contentHeight)
             }
         }
 
@@ -394,11 +394,6 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
 struct LiveTranscriptFollowState: Equatable {
     private(set) var isFollowing = true
     private(set) var hasPendingUpdates = false
-
-    /// Offsets past each edge of the content: 0 at the edge, negative when scrolled away from it.
-    static func edgeOffsets(visible: CGRect, contentHeight: CGFloat) -> (top: CGFloat, bottom: CGFloat) {
-        (-visible.minY, visible.maxY - contentHeight)
-    }
 
     /// `minY`: offset past the newest line's edge (the top in newest first, the bottom in oldest first).
     mutating func updateTop(_ minY: CGFloat) -> Bool {
