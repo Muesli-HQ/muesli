@@ -1326,6 +1326,8 @@ struct ComputerUseSettingsTests {
         #expect(setting.read(controller.config) == "voice_note")
         #expect(controller.settingsShortcutPermission(enabled: true, pushToTalk: true, permissions: noAccessibility) == nil)
         await #expect(throws: MuesliSettings.Failure.self) { try await controller.applySetting("push_to_talk_output", value: "paste") }
+        #expect(configStore.load().pushToTalkOutput == nil)
+        #expect(setting.unavailable("voice_note") == nil)
         controller.testingPermissionSnapshot?.accessibility = true
         try await controller.applySetting("push_to_talk_output", value: "paste")
         #expect(configStore.load().pushToTalkOutput == .paste)
