@@ -14,9 +14,8 @@ let label = arguments[2]
 // systemOrange (light), matching the in-app badge colour.
 let orange = NSColor(srgbRed: 1, green: 0.584, blue: 0, alpha: 1)
 
-/// Geometry is designed on a 512 px square and scaled to the icon's artwork,
-/// which sits on Apple's icon grid: an 824 px square centred on the 1024 px
-/// canvas (see make_app_icon.swift).
+/// Geometry is designed on a 512 px square and scaled to the icon's artwork: the
+/// 824 px square centred on the 1024 px canvas (see make_app_icon.swift).
 func drawBadge(in canvas: NSRect) {
     let rect = canvas.insetBy(dx: canvas.width * 100 / 1024, dy: canvas.height * 100 / 1024)
     let scale = rect.width / 512
