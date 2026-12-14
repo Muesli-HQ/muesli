@@ -26,7 +26,7 @@ struct PushToTalkEnablementIntentStore {
 }
 
 enum PushToTalkEnablementPolicy {
-    enum PermissionProfile: String, Equatable {
+    enum PermissionProfile: String, Codable, Equatable {
         case voiceNote = "voice_note"
         case paste = "paste"
 
@@ -85,3 +85,6 @@ enum PushToTalkEnablementPolicy {
         return hasRequiredPermissions ? .ready : .waitForPermissions
     }
 }
+
+/// What Push to Talk does with a finished recording. Each output is also its permission profile.
+typealias PushToTalkOutput = PushToTalkEnablementPolicy.PermissionProfile
