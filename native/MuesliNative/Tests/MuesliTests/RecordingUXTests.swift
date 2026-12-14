@@ -85,6 +85,22 @@ struct RecordingUXTests {
         #expect(!follow.hasPendingUpdates)
     }
 
+    @Test("oldest first follows the bottom edge and keeps adding captions while reading history")
+    func transcriptFollowOldestFirst() {
+        func offsets(scrolledTo y: CGFloat, contentHeight: CGFloat = 1_000) -> (top: CGFloat, bottom: CGFloat) {
+            LiveTranscriptFollowState.edgeOffsets(visible: CGRect(x: 0, y: y, width: 300, height: 400), contentHeight: contentHeight)
+        }
+        #expect(offsets(scrolledTo: 600).top == -600 && offsets(scrolledTo: 600).bottom == 0)
+        #expect(offsets(scrolledTo: 0, contentHeight: 100).bottom > 0)
+        var follow = LiveTranscriptFollowState()
+        _ = follow.updateTop(offsets(scrolledTo: 200).bottom)
+        #expect(!follow.isFollowing)
+        let refreshes = follow.receiveUpdate(holdingSnapshot: false)
+        #expect(refreshes && follow.hasPendingUpdates)
+        let resumes = follow.updateTop(offsets(scrolledTo: 590).bottom)
+        #expect(resumes && follow.isFollowing && !follow.hasPendingUpdates)
+    }
+
     @MainActor
     @Test("recording buttons keep readable single-line labels under narrow proposals",
           arguments: [CGFloat(20), 40, 100, 300], [false, true])
