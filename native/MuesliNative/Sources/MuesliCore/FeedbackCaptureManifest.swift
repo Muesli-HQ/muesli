@@ -44,6 +44,15 @@ public struct FeedbackCaptureTarget: Codable, Equatable, Sendable {
 }
 
 public struct FeedbackCaptureManifest: Codable, Equatable, Sendable {
+    /// Top-left normalized window content in the encoded frame, on the video clock.
+    public struct WindowLayout: Codable, Equatable, Sendable {
+        public let videoMs: Int64
+        public let rect: CGRect
+        public init(videoMs: Int64, rect: CGRect) {
+            self.videoMs = videoMs; self.rect = rect
+        }
+    }
+
     public let version: Int
     public let id: String
     public let createdAtMs: Int64
@@ -52,6 +61,7 @@ public struct FeedbackCaptureManifest: Codable, Equatable, Sendable {
     public let target: FeedbackCaptureTarget
     public var video: String?
     public var videoOffsetMs: Int64?
+    public var windowLayouts: [WindowLayout] = []
     public var audio: String?
     public var transcript: FeedbackCaptureTranscript?
     public var events: [FeedbackCaptureEvent] = []
@@ -78,7 +88,7 @@ public struct FeedbackCaptureManifest: Codable, Equatable, Sendable {
         }
     }
     enum CodingKeys: String, CodingKey {
-        case version, id, createdAtMs, durationMs, state, target, video, videoOffsetMs, audio, failures
+        case version, id, createdAtMs, durationMs, state, target, video, videoOffsetMs, windowLayouts, audio, failures
         case microphoneStartFrame, videoStartFrame, transcript, events, strokes, marks, inputGaps, keyframes, contactSheet
     }
     public init(from decoder: Decoder) throws {
@@ -97,6 +107,7 @@ public struct FeedbackCaptureManifest: Codable, Equatable, Sendable {
         // Transcript is derived metadata; corruption here must not hide retained media.
         transcript = try? c.decode(FeedbackCaptureTranscript.self, forKey: .transcript)
         videoOffsetMs = try c.decodeIfPresent(Int64.self, forKey: .videoOffsetMs)
+        windowLayouts = (try? c.decode([WindowLayout].self, forKey: .windowLayouts)) ?? []
         microphoneStartFrame = try c.decodeIfPresent(Int64.self, forKey: .microphoneStartFrame)
         videoStartFrame = try c.decodeIfPresent(Int64.self, forKey: .videoStartFrame)
         // These cached sidecars can be rebuilt from the event journal and media.

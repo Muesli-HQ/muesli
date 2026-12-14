@@ -107,6 +107,11 @@ final class FeedbackCaptureAttempt: @unchecked Sendable {
         let video = ScreenVideoRecorder(url: try store.mediaURL(id: created.id, path: "recording.mp4"), feedbackCapture: true)
         lock.withLock { self.video = video }
         video.onFirstVideoFrame = { [weak self] frame in self?.videoBegan(frame) }
+        if target.windowID != nil {
+            video.onWindowLayout = { [weak self] videoMs, rect in
+                self?.lock.withLock { self?.manifest?.windowLayouts.append(.init(videoMs: videoMs, rect: rect)) }
+            }
+        }
         video.onFailure = { [weak self] message in self?.onFailure?(message) }
         let mic: any StreamingDictationRecording & MicrophoneCaptureReporting = suppliedMicrophone ?? FallbackStreamingDictationRecorder(
             primary: AudioQueueInputRecorder(directoryName: Self.temporaryDirectoryNames()[0]),
@@ -287,7 +292,7 @@ final class FeedbackCaptureController {
          currentDisplayTarget: @escaping @MainActor (FeedbackCaptureTarget) -> FeedbackCaptureTarget? = FeedbackCaptureController.displayTarget,
          prepareScreen: (@MainActor (FeedbackCaptureAttempt, AudioObjectID?) async throws -> Void)? = nil,
          startupTimeout: Duration = .seconds(8), now: @escaping () -> Date = Date.init,
-         observeSystem: Bool = true, dismissalDelay: Duration = .seconds(25),
+         observeSystem: Bool = true, dismissalDelay: Duration = .seconds(15),
          openCapture: (@MainActor (String?) -> Void)? = nil, waiterTimeout: Duration = .seconds(8),
          waiterNow: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
          waiterSleep: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(10)) },
@@ -777,17 +782,23 @@ final class FeedbackCaptureController {
         }
     }
     func powerLevel() -> Float { attempt?.meter(now: Date()).1 ?? -160 }
+    func dismissCompletion(expectedPresentationID: UInt64) {
+        guard presentationID == expectedPresentationID, state?.isComplete == true else { return }
+        present(nil)
+    }
     private func present(_ state: FeedbackCapturePillState?, captureID: String? = nil) {
         dismissal?.cancel(); dismissal = nil; presentationID &+= 1
         presentedCaptureID = captureID
         let identity = presentationID
         self.state = state; onStateChanged?(state)
-        if state?.isComplete == true || { if case .busy = state { return true }; return false }() {
-            dismissal = Task { [weak self] in
-                try? await Task.sleep(for: self?.dismissalDelay ?? .seconds(25))
-                guard !Task.isCancelled, self?.presentationID == identity else { return }
-                self?.present(nil)
-            }
+        let delay: Duration
+        if state?.isComplete == true { delay = dismissalDelay }
+        else if case .busy = state { delay = .seconds(25) }
+        else { return }
+        dismissal = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, self?.presentationID == identity else { return }
+            self?.present(nil)
         }
     }
 }
