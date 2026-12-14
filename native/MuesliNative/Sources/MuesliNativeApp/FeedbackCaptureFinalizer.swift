@@ -5,7 +5,7 @@ import MuesliCore
 
 /// Later slices register only the stages they produce. Copy always follows durable publication.
 struct FeedbackCaptureFinalizer {
-    enum StageName: Int, CaseIterable, Sendable { case transcribe, keyframes, render, summary, copy }
+    enum StageName: Int, CaseIterable, Sendable { case transcribe, keyframes, render, annotations, summary, copy }
     struct Context: Sendable {
         let store: FeedbackCaptureStore
         let finishPasteboardChangeCount: Int
@@ -351,6 +351,17 @@ extension FeedbackCaptureFinalizer {
                 FeedbackCaptureContext.linkMarks(&manifest)
                 manifest.contactSheet = written.contactSheet == nil ? nil : "contact-sheet.png"
                 manifest.failures += written.failures
+            },
+            .init(name: .annotations) { manifest, context in
+                guard manifest.video == "recording.mp4", !manifest.strokes.isEmpty else { return }
+                let source = try context.store.mediaURL(id: manifest.id, path: "recording.mp4")
+                let destination = try context.store.mediaURL(id: manifest.id, path: "annotated.mp4")
+                let strokes = manifest.strokes, offset = manifest.videoOffsetMs ?? 0
+                try await FeedbackCaptureMediaLimiter.videoInk.perform {
+                    try await FeedbackCaptureRenderer.exportInkVideo(source: source, destination: destination,
+                                                                      strokes: strokes, offsetMs: offset)
+                }
+                manifest.video = "annotated.mp4"
             },
             .init(name: .summary) { manifest, context in
                 let snapshot = manifest

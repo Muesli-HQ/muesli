@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import CoreText
 import MuesliCore
 
@@ -73,6 +74,7 @@ actor FeedbackCaptureMediaJob<Value: Sendable> {
 actor FeedbackCaptureMediaLimiter {
     static let thumbnails = FeedbackCaptureMediaLimiter()
     static let render = FeedbackCaptureMediaLimiter()
+    static let videoInk = FeedbackCaptureMediaLimiter()
     private var busy = false
     func perform<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
         while busy { try await Task.sleep(for: .milliseconds(10)) }
@@ -318,8 +320,9 @@ public enum FeedbackCaptureRenderer {
         return result
     }
 
-    /// Shared by the live point-space overlay and exported pixel-space annotations.
-    static func drawInk(_ stroke: FeedbackCaptureStroke, in context: CGContext, width: CGFloat, height: CGFloat) {
+    /// Shared by the live overlay, annotated movie and exported frames.
+    static func drawInk(_ stroke: FeedbackCaptureStroke, in context: CGContext, width: CGFloat, height: CGFloat,
+                        through time: Int64? = nil) {
         guard stroke.fw > 0, stroke.fh > 0, stroke.pts.count >= 3 else { return }
         context.saveGState(); defer { context.restoreGState() }
         context.scaleBy(x: width / stroke.fw, y: height / stroke.fh)
@@ -343,8 +346,77 @@ public enum FeedbackCaptureRenderer {
             CTLineDraw(line, context)
         } else {
             context.move(to: point(0))
-            for i in stride(from: 3, to: stroke.pts.count, by: 3) { context.addLine(to: point(i)) }
+            for i in stride(from: 3, to: stroke.pts.count, by: 3) {
+                if let time, Int64(stroke.pts[i + 2]) > time - stroke.t0 { break }
+                context.addLine(to: point(i))
+            }
             context.strokePath()
+        }
+    }
+
+    private static func compositeInk(_ strokes: [FeedbackCaptureStroke], at time: Int64, over source: CIImage) throws -> CIImage {
+        let extent = source.extent
+        guard strokes.contains(where: { $0.inkOpacity(at: time) > 0 }) else { return source }
+        let layer = try canvas(width: Int(extent.width), height: Int(extent.height))
+        for stroke in strokes {
+            let opacity = stroke.inkOpacity(at: time)
+            guard opacity > 0 else { continue }
+            layer.setAlpha(opacity)
+            drawInk(stroke, in: layer, width: extent.width, height: extent.height, through: time)
+        }
+        guard let image = layer.makeImage() else { throw ScreenVideoRecorder.error("Cannot draw video annotations") }
+        return CIImage(cgImage: image).transformed(by: .init(translationX: extent.minX, y: extent.minY))
+            .composited(over: source)
+    }
+
+    /// Compose the journal's surviving strokes after Undo, without capturing any muesli windows.
+    static func exportInkVideo(source: URL, destination: URL, strokes: [FeedbackCaptureStroke], offsetMs: Int64) async throws {
+        let asset = AVURLAsset(url: source)
+        guard try await !asset.loadTracks(withMediaType: .video).isEmpty,
+              let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            throw ScreenVideoRecorder.error("Video unavailable for annotation")
+        }
+        let composition = try await AVMutableVideoComposition.videoComposition(with: asset, applyingCIFiltersWithHandler: { request in
+            do {
+                let milliseconds = request.compositionTime.convertScale(1000, method: .roundHalfAwayFromZero).value
+                let (time, overflow) = milliseconds.addingReportingOverflow(offsetMs)
+                guard !overflow else { throw ScreenVideoRecorder.error("Invalid video annotation time") }
+                let image = try compositeInk(strokes, at: time, over: request.sourceImage)
+                request.finish(with: image, context: nil)
+            } catch { request.finish(with: error) }
+        })
+        // A static screen can have no new samples while a stroke grows or fades.
+        composition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
+        composition.frameDuration = CMTime(value: 1, timescale: 15)
+        session.videoComposition = composition
+        let manager = FileManager.default
+        let staging = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                      appropriateFor: destination, create: true)
+        defer { try? manager.removeItem(at: staging) }
+        let output = staging.appendingPathComponent("annotated.mp4")
+        try Task.checkCancellation()
+        if #available(macOS 15, *) {
+            try await session.export(to: output, as: .mp4)
+        } else {
+            session.outputURL = output
+            session.outputFileType = .mp4
+            await session.export()
+            guard session.status == .completed else { throw session.error ?? ScreenVideoRecorder.error("Video annotation failed") }
+        }
+        let result = AVURLAsset(url: output)
+        guard try await result.load(.isPlayable), try await !result.loadTracks(withMediaType: .video).isEmpty,
+              try await result.loadTracks(withMediaType: .audio).count == asset.loadTracks(withMediaType: .audio).count,
+              try await abs(result.load(.duration).seconds - asset.load(.duration).seconds) < 0.1 else {
+            throw ScreenVideoRecorder.error("Annotated video is incomplete")
+        }
+        try Task.checkCancellation()
+        if manager.fileExists(atPath: destination.path) {
+            guard try destination.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw ScreenVideoRecorder.error("Invalid annotated video destination")
+            }
+            _ = try manager.replaceItemAt(destination, withItemAt: output)
+        } else {
+            try manager.moveItem(at: output, to: destination)
         }
     }
 

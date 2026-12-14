@@ -261,17 +261,24 @@ struct CapturesCLITests {
         }
     }
 
-    @Test func nativeZoomWritesOnlyPrivateZoomArtifactsAndKeepsActualCaptureTimes() async throws {
+    @Test(arguments: [false, true])
+    func nativeZoomWritesOnlyPrivateZoomArtifactsAndKeepsActualCaptureTimes(annotated: Bool) async throws {
         try await withFeedbackStoreAsync { store, root in
             var m = try store.begin(target: feedbackTarget()); m.state = .ready
             m.durationMs = 3250; m.videoOffsetMs = 250; m.video = "recording.mp4"
             try await FeedbackCaptureRendererTests().makeVideo(store.mediaURL(id: m.id, path: "recording.mp4"))
             m.strokes = [feedbackStroke(800, pin: 7)]; m.marks = FeedbackCaptureInk.marks(m.strokes)
+            if annotated {
+                let stage = try #require(FeedbackCaptureFinalizer.contextStages().first { $0.name == .annotations })
+                try await stage.run(&m, .init(store: store, finishPasteboardChangeCount: 0))
+            }
             m.transcript = .init(source: "fixture", text: "Look here", words: [
                 .init(t0: 500, t1: 900, text: "Look"), .init(t0: 900, t1: 1200, text: "here")], segments: [], estimated: true)
             try store.publish(m); store.release(id: m.id)
             let manifestURL = try store.mediaURL(id: m.id, path: "capture.json"), original = try Data(contentsOf: manifestURL)
             let reader = try CapturesReader(context: CLIContext(dbPath: nil, supportDir: root.path))
+            let (detail, _) = try reader.get("latest", includeManifest: false)
+            #expect(detail.paths.video?.hasSuffix(annotated ? "/annotated.mp4" : "/recording.mp4") == true)
             let (zoom, _) = try await reader.zoom("latest", at: nil, mark: 1)
             #expect(zoom.t0 == 0 && zoom.t1 == 1900 && zoom.said == "Look here" && zoom.estimated)
             #expect(zoom.words == m.transcript?.words && !zoom.frames.isEmpty && zoom.frames.count <= 6)
