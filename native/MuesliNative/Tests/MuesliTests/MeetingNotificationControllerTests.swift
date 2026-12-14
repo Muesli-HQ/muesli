@@ -478,6 +478,91 @@ struct MeetingNotificationControllerTests {
         ) == nil)
     }
 
+    @Test("dismissing a live system-audio warning suppresses follow-up silence/permission warnings without hiding write failures")
+    @MainActor
+    func dismissLiveSystemAudioWarningSuppressesFollowUpAndPreservesWriteFailure() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let meetingID: Int64 = 77
+
+        controller.testingPresentSystemAudioPermissionWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.meetingID == meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.isDismissible == true)
+
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Later silence/permission callbacks for the same meeting stay suppressed.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+        controller.testingPresentSystemAudioPermissionWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Non-dismissible recording write-failure warnings remain visible and cannot be dismissed.
+        controller.testingSetRecordingWriteWarning(meetingID: meetingID, message: "Disk full")
+        #expect(controller.appState.activeMeetingAudioWarning?.message == "Disk full")
+        #expect(controller.appState.activeMeetingAudioWarning?.isDismissible == false)
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.message == "Disk full")
+
+        // Clearing on capture exit resets suppression for a future recording.
+        controller.testingClearActiveMeetingAudioWarnings(for: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        #expect(controller.appState.activeMeetingAudioWarning?.action == .reconnectSystemAudio)
+    }
+
+    @Test("system-audio reconnect feedback clears immediately on audio recovery, dismissal, or capture exit")
+    @MainActor
+    func systemAudioReconnectFeedbackLifecycle() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let meetingID: Int64 = 88
+
+        // Rejected when no active capture exists.
+        #expect(!controller.reconnectActiveMeetingSystemAudio(meetingID: meetingID))
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Incoming system audio cancels reconnect feedback and clears the banner immediately.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: false)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Dismissing the live banner also clears reconnect feedback.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Capture exit clears reconnect feedback even before the timer fires.
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        controller.testingClearActiveMeetingAudioWarnings(for: meetingID)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Feedback timer auto-clears after its window.
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .milliseconds(30))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while controller.appState.isReconnectingMeetingSystemAudio && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+    }
+
     private func unifiedCalendarEvent(
         id: String,
         startDate: Date,

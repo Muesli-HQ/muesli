@@ -160,6 +160,7 @@ struct ActiveMeetingAudioWarning: Equatable {
     let meetingID: Int64
     let message: String
     var action: ActiveMeetingAudioWarningAction? = nil
+    var isDismissible: Bool = false
 }
 
 enum OpenRouterModelCatalogLoadState: Equatable {
@@ -242,6 +243,7 @@ final class AppState {
     var liveMeetingPartialOthers: String = ""
     var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
     var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
+    var isReconnectingMeetingSystemAudio: Bool = false
     var dictationState: DictationState = .idle
     var isVoiceNoteRecording: Bool = false
     var isChatGPTAuthenticated: Bool = false

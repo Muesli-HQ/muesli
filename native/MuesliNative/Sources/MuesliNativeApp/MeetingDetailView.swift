@@ -1821,12 +1821,12 @@ struct MeetingDetailView: View {
                 if let action = warning.action {
                     switch action {
                     case .reconnectSystemAudio:
-                        Button("Reconnect audio") {
+                        Button(appState.isReconnectingMeetingSystemAudio ? "Reconnecting…" : "Reconnect audio") {
                             controller.reconnectActiveMeetingSystemAudio(meetingID: meeting.id)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(appState.isMeetingRecordingPaused)
+                        .disabled(appState.isMeetingRecordingPaused || appState.isReconnectingMeetingSystemAudio)
                     case .openSystemAudioSettings:
                         Button("Open Settings") {
                             CoreAudioSystemRecorder.openSystemAudioSettings()
@@ -1835,9 +1835,13 @@ struct MeetingDetailView: View {
                         .controlSize(.small)
                     }
                 }
-                if isCompletedNotice {
+                if isCompletedNotice || warning.isDismissible {
                     Button {
-                        controller.dismissCompletedMeetingAudioWarning(meetingID: meeting.id)
+                        if isCompletedNotice {
+                            controller.dismissCompletedMeetingAudioWarning(meetingID: meeting.id)
+                        } else {
+                            controller.dismissActiveMeetingAudioWarning(meetingID: meeting.id)
+                        }
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .semibold))
