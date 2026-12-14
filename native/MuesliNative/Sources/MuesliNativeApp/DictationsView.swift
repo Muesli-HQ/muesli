@@ -180,7 +180,7 @@ struct DictationsView: View {
             return "Try another source, app, or time range"
         }
         let useCase = appState.config.resolvedOnboardingUseCase
-        if appState.config.enablePushToTalk && appState.config.resolvedPushToTalkOutput == .paste {
+        if appState.config.enablePushToTalk && (appState.config.resolvedPushToTalkOutput == .paste || !useCase.includesVoiceNotes) {
             return appState.config.dictationStartPrompt
         }
         if useCase.includesVoiceNotes {

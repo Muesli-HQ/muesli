@@ -83,6 +83,10 @@ struct ShortcutsView: View {
         .onChange(of: appState.config.enablePushToTalk) { _, enabled in
             if !enabled, recordingTarget == .dictation { stopRecording() }
         }
+        .onChange(of: appState.config.resolvedPushToTalkOutput) { previous, _ in
+            if dictationShortcutMessage == previous.missingPermissionsMessage { dictationShortcutMessage = nil }
+            reconcilePushToTalkState(permissions: appState.interactionPermissionSnapshot?.onboardingSnapshot)
+        }
         .onChange(of: appState.config.enableComputerUseHotkey) { _, enabled in
             reconcileIndependentShortcutState()
             if !enabled, recordingTarget == .computerUse { stopRecording() }
