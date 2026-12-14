@@ -812,9 +812,9 @@ final class NotchIndicatorController {
             return
         }
         if status != nil {
-            let width = min(CGFloat(380), screenBounds.width)
-            let frame = CGRect(x: geometry.expandedOriginX(width: width, in: screenBounds),
-                y: max(screenBounds.minY, geometry.cutout.minY - 64), width: width, height: 64)
+            let bar = geometry.frame()
+            let frame = CGRect(x: bar.minX,
+                y: max(screenBounds.minY, bar.minY - 64), width: bar.width, height: 64)
             let view = NotchStatusView(message: instruction ?? "")
             if let hosting = instructionPanel?.contentView as? NSHostingView<NotchStatusView> {
                 hosting.rootView = view
@@ -883,6 +883,7 @@ private struct NotchStatusView: View {
         Text(message)
             .font(MuesliTheme.font(size: 13, weight: .medium))
             .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
             .lineLimit(2)
             .help(message)
             .padding(.horizontal, 18)
