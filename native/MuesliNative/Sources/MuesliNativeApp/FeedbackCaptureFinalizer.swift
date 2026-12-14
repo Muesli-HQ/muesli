@@ -357,9 +357,10 @@ extension FeedbackCaptureFinalizer {
                 let source = try context.store.mediaURL(id: manifest.id, path: "recording.mp4")
                 let destination = try context.store.mediaURL(id: manifest.id, path: "annotated.mp4")
                 let strokes = manifest.strokes, offset = manifest.videoOffsetMs ?? 0
+                let layouts = manifest.windowLayouts
                 try await FeedbackCaptureMediaLimiter.videoInk.perform {
                     try await FeedbackCaptureRenderer.exportInkVideo(source: source, destination: destination,
-                                                                      strokes: strokes, offsetMs: offset)
+                                                                      strokes: strokes, offsetMs: offset, layouts: layouts)
                 }
                 manifest.video = "annotated.mp4"
             },

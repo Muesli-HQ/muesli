@@ -107,6 +107,11 @@ final class FeedbackCaptureAttempt: @unchecked Sendable {
         let video = ScreenVideoRecorder(url: try store.mediaURL(id: created.id, path: "recording.mp4"), feedbackCapture: true)
         lock.withLock { self.video = video }
         video.onFirstVideoFrame = { [weak self] frame in self?.videoBegan(frame) }
+        if target.windowID != nil {
+            video.onWindowLayout = { [weak self] layout in
+                self?.lock.withLock { self?.manifest?.windowLayouts.append(layout) }
+            }
+        }
         video.onFailure = { [weak self] message in self?.onFailure?(message) }
         let mic: any StreamingDictationRecording & MicrophoneCaptureReporting = suppliedMicrophone ?? FallbackStreamingDictationRecorder(
             primary: AudioQueueInputRecorder(directoryName: Self.temporaryDirectoryNames()[0]),

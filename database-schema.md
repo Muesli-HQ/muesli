@@ -834,6 +834,11 @@ contains default-empty `events`, `inputGaps`, and `keyframes`, plus optional
 `contactSheet`; older manifests decode without these fields. Event coordinates
 are normalized to the selected region or window with a top-left origin; window
 coordinates track its current bounds. Legacy display captures use the display.
+The optional `windowLayouts` array records changes to the window content rectangle
+inside the fixed video frame. Each entry contains `videoMs` from the first video
+frame and a normalized top-left `rect`. Before the first change, or when the
+array is absent, the window fills the frame. This keeps ink and click markers
+aligned with resized windows without changing the stored pointer coordinates.
 Events are tagged
 `click`, `drag`, or `scroll`, with capture-relative millisecond times. Keyframes
 store `index`, decoded capture time `t`, `reason`, relative `file`, optional
