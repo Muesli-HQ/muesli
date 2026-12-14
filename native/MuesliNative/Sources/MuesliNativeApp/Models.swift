@@ -1705,8 +1705,9 @@ struct PostProcessorOption: Identifiable, Equatable {
     static let defaultOption: PostProcessorOption = .finetunedV4
     static let defaultQuilOption: PostProcessorOption = .qwen35_0_8b
 
-    /// Last line of each muesli cleanup model's card: they are fine-tuned on English only (#463).
-    static let englishOnlyNote = "Languages: English only."
+    /// Last line of each muesli cleanup model's card, worded like the language line on
+    /// English-only dictation cards: they are fine-tuned on English only (#463).
+    static let englishOnlyNote = "Languages: English"
 
     /// Intro under the Cleanup heading in Models. Plain Gemma 4 is listed there
     /// only on macOS 15 or later, so the pointer to it depends on that.

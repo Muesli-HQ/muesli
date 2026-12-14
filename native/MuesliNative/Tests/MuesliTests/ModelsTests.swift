@@ -990,7 +990,7 @@ struct PostProcessorOptionTests {
         let descriptions = PostProcessorOption.all.filter { $0.cleanupSlot != nil }.map(\.description)
             + [BackendOption.gemma4LiteRT(.muesliCleanupV2).description]
         for description in descriptions {
-            #expect(description.contains("English only"), "No English-only note: \(description)")
+            #expect(description.contains("Languages: English"), "No English-only note: \(description)")
         }
     }
 
