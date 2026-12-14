@@ -211,6 +211,12 @@ struct LiveTranscriptFeedView: View {
 
 }
 
+/// Order of the meeting's Live tab. The hover transcript is always oldest first.
+enum LiveTranscriptOrder: String, Codable, CaseIterable {
+    case newestFirst = "newest_first"
+    case oldestFirst = "oldest_first"
+}
+
 struct LiveTranscriptView: View {
     let transcript: String
     /// Provisional streaming tails render above committed captions and remain

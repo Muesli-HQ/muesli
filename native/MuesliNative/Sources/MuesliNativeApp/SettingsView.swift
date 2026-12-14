@@ -1179,6 +1179,14 @@ struct SettingsView: View {
             }
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow(
+                "Live transcript order",
+                description: "In the meeting's Live tab.",
+                controlWidth: meetingControlWidth
+            ) {
+                settingsControl("live_transcript_order")
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow(
                 "Live transcript model",
                 description: meetingLiveTranscriptDescription,
                 controlWidth: meetingControlWidth
