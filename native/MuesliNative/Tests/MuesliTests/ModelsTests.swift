@@ -994,6 +994,16 @@ struct PostProcessorOptionTests {
         }
     }
 
+    @Test("cleanup intro points other languages to Gemma 4 only when it is listed")
+    func cleanupIntroGemmaPointer() {
+        let listed = PostProcessorOption.cleanupSectionIntro(listsGeneralGemma: true)
+        let unlisted = PostProcessorOption.cleanupSectionIntro(listsGeneralGemma: false)
+        #expect(listed.contains("English"))
+        #expect(unlisted.contains("English"))
+        #expect(listed.contains("Gemma 4 E2B"))
+        #expect(!unlisted.contains("Gemma"))
+    }
+
     @Test("resolveDownloaded prefers selected downloaded option")
     func resolveDownloadedPrefersSelected() {
         let downloadedIDs: Set<String> = [

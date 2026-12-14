@@ -1708,6 +1708,13 @@ struct PostProcessorOption: Identifiable, Equatable {
     /// Last line of each muesli cleanup model's card: they are fine-tuned on English only (#463).
     static let englishOnlyNote = "Languages: English only."
 
+    /// Intro under the Cleanup heading in Models. Plain Gemma 4 is listed there
+    /// only on macOS 15 or later, so the pointer to it depends on that.
+    static func cleanupSectionIntro(listsGeneralGemma: Bool) -> String {
+        let intro = "Optional pass after transcription that removes filler words, follows spoken corrections, formats lists, and fixes obvious dictation errors. The muesli cleanup models are trained on English."
+        return listsGeneralGemma ? intro + " For other languages, try Gemma 4 E2B or E4B under Legacy and other models." : intro
+    }
+
     // Retired Lite artifacts are retained only as internal migration metadata.
     private static let knownOptions: [PostProcessorOption] = all
 
