@@ -321,8 +321,9 @@ final class BodhanCoreML {
                 throw CancellationError()
             } catch let metalError as BodhanMetalError {
                 fputs("[bodhan] Metal decoder failed at runtime (\(metalError.localizedDescription)); falling back to MLX.\n", stderr)
+                let fallback = try BodhanMLXDecoder(root: root, weightPrecision: weightPrecision)
+                mlx = fallback
                 metal = nil
-                mlx = try BodhanMLXDecoder(root: root, weightPrecision: weightPrecision)
                 selectedDecoderRuntime = "mlx"
             }
         }

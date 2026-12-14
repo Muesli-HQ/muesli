@@ -99,6 +99,7 @@ struct BodhanMetalDecoderTests {
         for url in clips {
             let samples = try loadSamples(url)
             let r = try metalRT.transcribe(samples: samples, language: "hi", outputMode: .mixed)
+            try #require(r.decoderRuntime == "metal", "Metal benchmark clip fell back to \(r.decoderRuntime)")
             metalResults.append((url.lastPathComponent, r.text, r.encoderSeconds * 1000, r.crossSeconds * 1000, r.decodeSeconds * 1000, r.tokens))
         }
 
@@ -113,6 +114,7 @@ struct BodhanMetalDecoderTests {
         for url in clips {
             let samples = try loadSamples(url)
             let r = try mlxRT.transcribe(samples: samples, language: "hi", outputMode: .mixed)
+            try #require(r.decoderRuntime == "mlx", "MLX benchmark clip used unexpected runtime \(r.decoderRuntime)")
             mlxResults.append((url.lastPathComponent, r.text, r.encoderSeconds * 1000, r.crossSeconds * 1000, r.decodeSeconds * 1000, r.tokens))
         }
 
