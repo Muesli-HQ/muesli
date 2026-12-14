@@ -99,6 +99,7 @@ final class BodhanCoreML {
     let cross: MLModel!
     let decoder: MLModel!
     let mlx: BodhanMLXDecoder?
+    let metal: BodhanMetalDecoder?
     let frontend: BodhanFrontend
     let tokenizer: Tokenizer
     private var logitsScratch: [Float] = []
@@ -107,10 +108,11 @@ final class BodhanCoreML {
         tokenizer = try JSONDecoder().decode(Tokenizer.self, from: Data(contentsOf: root.appendingPathComponent("native-assets/tokenizer.json")))
         try tokenizer.validate()
         let precision = model.map { $0.isInt8 ? "int8" : "fp16" } ?? Self.weightPrecision
-        let runtime = model == nil ? Self.decoderRuntime : "mlx"
-        selectedDecoderRuntime = runtime
-        guard ["fp16", "int8"].contains(precision), precision != "int8" || runtime == "mlx" else {
-            throw NSError(domain: "BodhanASR", code: 13, userInfo: [NSLocalizedDescriptionKey: "Bodhan Lite requires the MLX decoder runtime."])
+        let envRuntime = ProcessInfo.processInfo.environment["MUESLI_BODHAN_DECODER_RUNTIME"]
+        let requestedRuntime = envRuntime ?? (model == nil ? Self.decoderRuntime : "metal")
+        guard ["fp16", "int8"].contains(precision),
+              precision != "int8" || requestedRuntime == "mlx" || requestedRuntime == "metal" else {
+            throw NSError(domain: "BodhanASR", code: 13, userInfo: [NSLocalizedDescriptionKey: "Bodhan Lite requires the Metal or MLX decoder runtime."])
         }
         let selectedEncoderAsset = model.map { $0.isInt8 ? "variants/int8/encoder" : "coreml/encoder" } ?? ProcessInfo.processInfo.environment["MUESLI_BODHAN_ENCODER_ASSET"].map { "coreml/" + $0 }
             ?? (precision == "int8" ? "experiments/coreml-int8/encoder" : "coreml/encoder")
@@ -137,13 +139,28 @@ final class BodhanCoreML {
             return try MLModel(contentsOf: compiled, configuration: selectedConfig)
         }
         encoder = try load("encoder")
-        if runtime == "mlx" {
+        if requestedRuntime == "metal" {
+            do {
+                metal = try BodhanMetalDecoder(root: root, weightPrecision: precision)
+                mlx = nil; cross = nil; decoder = nil
+                selectedDecoderRuntime = "metal"
+            } catch {
+                fputs("[bodhan] Metal decoder unavailable (\(error.localizedDescription)); falling back to MLX.\n", stderr)
+                metal = nil
+                mlx = try BodhanMLXDecoder(root: root, weightPrecision: precision)
+                cross = nil; decoder = nil
+                selectedDecoderRuntime = "mlx"
+            }
+        } else if requestedRuntime == "mlx" {
+            metal = nil
             mlx = try BodhanMLXDecoder(root: root, weightPrecision: precision)
             cross = nil; decoder = nil
+            selectedDecoderRuntime = "mlx"
         } else {
-            mlx = nil
+            metal = nil; mlx = nil
             cross = try load("cross")
             decoder = try load("decoder")
+            selectedDecoderRuntime = requestedRuntime
         }
         frontend = try BodhanFrontend(constants: root.appendingPathComponent("native-assets/frontend.bin"))
     }
@@ -279,6 +296,22 @@ final class BodhanCoreML {
         let acoustic = try array(encoded,"encoder")
         let length = try array(encoded,"lengths")[0].intValue
         let encoderSeconds = Date().timeIntervalSince(encodeStart)
+        if let metal {
+            var result = try metal.generate(acoustic: acoustic, length: length, tokenizer: tokenizer, language: language,
+                                            outputMode: outputMode, policy: policy, frontendSeconds: frontendSeconds,
+                                            encoderSeconds: encoderSeconds, encoderPolicy: encoderPolicy)
+            result.decoderRuntime = selectedDecoderRuntime
+            result.encoderAsset = encoderAsset
+            result.encoderSpecialized = encoderSpecialized
+            result.threadQoS = entryQoS
+            result.thermalState = entryThermal
+            result.lowPowerMode = entryLowPower
+            result.onMainThread = entryMainThread
+            result.encoderInputFrames = inputFrames
+            result.encoderValidFrames = mel.frames
+            result.encoderShapePolicy = shapePolicy
+            return result
+        }
         if let mlx {
             var result = try mlx.generate(acoustic: acoustic, length: length, tokenizer: tokenizer, language: language,
                                     outputMode: outputMode, policy: policy, frontendSeconds: frontendSeconds,
