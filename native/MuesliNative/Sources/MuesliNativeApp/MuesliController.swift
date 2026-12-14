@@ -10052,6 +10052,12 @@ public final class MuesliController: NSObject {
         syncAppState()
     }
 
+    private func syncMeetingAudioWarningState() {
+        appState.activeMeetingAudioWarning = activeMeetingAudioWarning
+        appState.completedMeetingAudioWarning = completedMeetingAudioWarning
+        appState.isReconnectingMeetingSystemAudio = isReconnectingMeetingSystemAudio
+    }
+
     private func presentSystemAudioPermissionWarning(meetingID: Int64) {
         meetingSystemAudioPermissionDenied.insert(meetingID)
         guard !dismissedSystemAudioWarningMeetingIDs.contains(meetingID) else { return }
@@ -10061,7 +10067,7 @@ public final class MuesliController: NSObject {
             action: .openSystemAudioSettings,
             isDismissible: true
         )
-        syncAppState()
+        syncMeetingAudioWarningState()
         let promptID = "meeting-system-audio-permission-\(meetingID)"
         if !meetingNotification.isVisible {
             _ = meetingNotification.show(
@@ -10092,7 +10098,7 @@ public final class MuesliController: NSObject {
                 action: .reconnectSystemAudio,
                 isDismissible: true
             )
-            syncAppState()
+            syncMeetingAudioWarningState()
             if !meetingNotification.isVisible {
                 _ = meetingNotification.show(
                     promptID: promptID,
@@ -10115,7 +10121,7 @@ public final class MuesliController: NSObject {
                 clearSystemAudioReconnectFeedback()
             }
             if clearedWarning || clearedFeedback {
-                syncAppState()
+                syncMeetingAudioWarningState()
             }
             if meetingNotification.currentPromptID == promptID
                 || meetingNotification.currentPromptID == "meeting-system-audio-permission-\(meetingID)" {
@@ -10136,7 +10142,7 @@ public final class MuesliController: NSObject {
             let captureID = capture.id
             clearSystemAudioReconnectFeedback()
             isReconnectingMeetingSystemAudio = true
-            syncAppState()
+            syncMeetingAudioWarningState()
             systemAudioReconnectFeedbackTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(2.5))
                 guard !Task.isCancelled, let self else { return }
@@ -10144,7 +10150,7 @@ public final class MuesliController: NSObject {
                       ObjectIdentifier(current.session) == captureOwner,
                       current.id == captureID else { return }
                 self.clearSystemAudioReconnectFeedback()
-                self.syncAppState()
+                self.syncMeetingAudioWarningState()
             }
         }
         return accepted
@@ -10160,14 +10166,46 @@ public final class MuesliController: NSObject {
             || promptID == "meeting-system-audio-permission-\(meetingID)" {
             meetingNotification.close()
         }
-        syncAppState()
+        syncMeetingAudioWarningState()
     }
 
     func dismissCompletedMeetingAudioWarning(meetingID: Int64) {
         guard completedMeetingAudioWarning?.meetingID == meetingID else { return }
         completedMeetingAudioWarning = nil
-        syncAppState()
+        syncMeetingAudioWarningState()
     }
+
+    #if DEBUG
+    func testingPresentSystemAudioPermissionWarning(meetingID: Int64) {
+        presentSystemAudioPermissionWarning(meetingID: meetingID)
+    }
+
+    func testingUpdateSystemAudioSilenceWarning(meetingID: Int64, isSilent: Bool) {
+        updateSystemAudioSilenceWarning(meetingID: meetingID, owner: ObjectIdentifier(self), isSilent: isSilent)
+    }
+
+    func testingSetRecordingWriteWarning(meetingID: Int64, message: String) {
+        activeRecordingWriteWarning = ActiveMeetingAudioWarning(meetingID: meetingID, message: message)
+        syncMeetingAudioWarningState()
+    }
+
+    func testingBeginSystemAudioReconnectFeedback(duration: Duration = .seconds(2.5)) {
+        clearSystemAudioReconnectFeedback()
+        isReconnectingMeetingSystemAudio = true
+        syncMeetingAudioWarningState()
+        systemAudioReconnectFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            self.clearSystemAudioReconnectFeedback()
+            self.syncMeetingAudioWarningState()
+        }
+    }
+
+    func testingClearActiveMeetingAudioWarnings(for meetingID: Int64) {
+        clearActiveMeetingAudioWarnings(for: meetingID)
+        syncMeetingAudioWarningState()
+    }
+    #endif
 
     /// Freeze the choice and lock the picker synchronously, before stop awaits any work.
     func lockMeetingTemplateForProcessing(id: Int64) -> MeetingTemplateSnapshot? {
