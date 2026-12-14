@@ -287,7 +287,7 @@ final class FeedbackCaptureController {
          currentDisplayTarget: @escaping @MainActor (FeedbackCaptureTarget) -> FeedbackCaptureTarget? = FeedbackCaptureController.displayTarget,
          prepareScreen: (@MainActor (FeedbackCaptureAttempt, AudioObjectID?) async throws -> Void)? = nil,
          startupTimeout: Duration = .seconds(8), now: @escaping () -> Date = Date.init,
-         observeSystem: Bool = true, dismissalDelay: Duration = .seconds(25),
+         observeSystem: Bool = true, dismissalDelay: Duration = .seconds(15),
          openCapture: (@MainActor (String?) -> Void)? = nil, waiterTimeout: Duration = .seconds(8),
          waiterNow: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
          waiterSleep: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(10)) },
@@ -777,17 +777,23 @@ final class FeedbackCaptureController {
         }
     }
     func powerLevel() -> Float { attempt?.meter(now: Date()).1 ?? -160 }
+    func dismissCompletion(expectedPresentationID: UInt64) {
+        guard presentationID == expectedPresentationID, state?.isComplete == true else { return }
+        present(nil)
+    }
     private func present(_ state: FeedbackCapturePillState?, captureID: String? = nil) {
         dismissal?.cancel(); dismissal = nil; presentationID &+= 1
         presentedCaptureID = captureID
         let identity = presentationID
         self.state = state; onStateChanged?(state)
-        if state?.isComplete == true || { if case .busy = state { return true }; return false }() {
-            dismissal = Task { [weak self] in
-                try? await Task.sleep(for: self?.dismissalDelay ?? .seconds(25))
-                guard !Task.isCancelled, self?.presentationID == identity else { return }
-                self?.present(nil)
-            }
+        let delay: Duration
+        if state?.isComplete == true { delay = dismissalDelay }
+        else if case .busy = state { delay = .seconds(25) }
+        else { return }
+        dismissal = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, self?.presentationID == identity else { return }
+            self?.present(nil)
         }
     }
 }
