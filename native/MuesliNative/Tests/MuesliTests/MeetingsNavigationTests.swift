@@ -176,7 +176,7 @@ struct MeetingsNavigationTests {
     }
 
 
-    @Test("a final audio save after cancellation refreshes meetings without taking over the UI")
+    @Test("a final audio save after cancellation refreshes meetings and timeline without taking over the UI")
     func cancelledAudioImportFinishesSaving() async throws {
         let store = try makeStore()
         let controller = makeController(dictationStore: store)
@@ -196,9 +196,18 @@ struct MeetingsNavigationTests {
 
         #expect(state.meetingRows.map(\.id) == [savedID])
         #expect(state.totalMeetingCount == 1)
+        #expect(state.timelineRows.map(\.id) == ["meeting:\(savedID)"])
+        #expect(state.timelineHistoryRevision == revision + 1)
         #expect(state.meetingStartStatus == "Newer progress")
         #expect(state.selectedMeetingID == nil)
-        #expect(state.timelineHistoryRevision == revision)
+
+        // Respect active Timeline origin filter on cancelled late saves.
+        state.timelineOriginFilter = .fromIPhone
+        await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.refreshAfterAudioImport(item)
+        }.value
+        #expect(state.timelineRows.isEmpty)
     }
 
     @Test("between audio files only the current meeting list and folder counts refresh")

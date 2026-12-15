@@ -33,6 +33,15 @@ enum AudioFileImportController {
         supportedExtensions.contains(url.pathExtension.lowercased())
     }
 
+    /// Keeps only local file URLs from a drop payload and resolves file-reference
+    /// URLs so extension checks see the real filename.
+    static func droppedFileURLs(from urls: [URL]) -> [URL] {
+        urls.compactMap { url in
+            guard url.isFileURL else { return nil }
+            return ((url as NSURL).filePathURL ?? url).standardizedFileURL
+        }
+    }
+
     // MARK: - File Selection
 
     @MainActor
@@ -127,12 +136,30 @@ enum AudioFileImportController {
         let templateSnapshot: MeetingTemplateSnapshot
     }
 
+    struct PreloadKey: Equatable, Sendable {
+        let backend: String
+        let model: String
+        let appleSpeechLanguage: String
+
+        init(backend: BackendOption, appleSpeechLanguage: String) {
+            self.backend = backend.backend
+            self.model = backend.model
+            self.appleSpeechLanguage = appleSpeechLanguage
+        }
+    }
+
+    static func shouldPreloadModel(for key: PreloadKey, alreadyPreloaded: PreloadKey?) -> Bool {
+        alreadyPreloaded != key
+    }
+
     /// Runs the full import pipeline: convert, transcribe, diarize, format, persist, summarize.
     static func importAudioFile(
         sourceURL: URL,
         title: String,
         folderID: Int64?,
         controller: MuesliController,
+        alreadyPreloaded: PreloadKey? = nil,
+        onModelPreloaded: (@MainActor @Sendable (PreloadKey) -> Void)? = nil,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> ImportResult {
         progress("Converting audio file...")
@@ -146,14 +173,21 @@ enum AudioFileImportController {
         let backend = context.backend
         let transcriptionCoordinator = context.transcriptionCoordinator
 
-        progress("Loading transcription model...")
-        try await transcriptionCoordinator.preloadRequired(
+        let preloadKey = PreloadKey(
             backend: backend,
-            enablePostProcessor: false,
-            includeMeetingHelpers: true,
-            meetingHelperTrigger: .audioImport,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage
         )
+        if shouldPreloadModel(for: preloadKey, alreadyPreloaded: alreadyPreloaded) {
+            progress("Loading transcription model...")
+            try await transcriptionCoordinator.preloadRequired(
+                backend: backend,
+                enablePostProcessor: false,
+                includeMeetingHelpers: true,
+                meetingHelperTrigger: .audioImport,
+                appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+            )
+            await onModelPreloaded?(preloadKey)
+        }
 
         try Task.checkCancellation()
 

@@ -79,6 +79,49 @@ struct AudioFileImportBatchTests {
         #expect(batch.failureMessage == "No audio")
     }
 
+    @Test("batch preload runs once per backend and Apple Speech language")
+    func batchPreloadKeyPolicy() {
+        let first = AudioFileImportController.PreloadKey(
+            backend: .parakeetUnified,
+            appleSpeechLanguage: "en-US"
+        )
+        let same = AudioFileImportController.PreloadKey(
+            backend: .parakeetUnified,
+            appleSpeechLanguage: "en-US"
+        )
+        let differentModel = AudioFileImportController.PreloadKey(
+            backend: .parakeetMultilingual,
+            appleSpeechLanguage: "en-US"
+        )
+        let differentLanguage = AudioFileImportController.PreloadKey(
+            backend: .parakeetUnified,
+            appleSpeechLanguage: "de-DE"
+        )
+
+        #expect(AudioFileImportController.shouldPreloadModel(for: first, alreadyPreloaded: nil))
+        #expect(!AudioFileImportController.shouldPreloadModel(for: same, alreadyPreloaded: first))
+        #expect(AudioFileImportController.shouldPreloadModel(for: differentModel, alreadyPreloaded: first))
+        #expect(AudioFileImportController.shouldPreloadModel(for: differentLanguage, alreadyPreloaded: first))
+    }
+
+    @Test("dropped file URLs filter non-file links and resolve file-reference URLs")
+    func droppedFileURLResolution() throws {
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("batch-drop-\(UUID().uuidString).m4a")
+        try Data().write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let referenceURL = try #require((tempFile as NSURL).fileReferenceURL())
+        let webURL = try #require(URL(string: "https://example.com/call.m4a"))
+        let notesURL = URL(fileURLWithPath: "/tmp/notes.txt")
+
+        let dropped = AudioFileImportController.droppedFileURLs(from: [webURL, referenceURL, notesURL])
+        #expect(dropped.count == 2)
+        #expect(dropped[0].pathExtension == "m4a")
+        #expect(AudioFileImportController.isSupportedFileURL(dropped[0]))
+        #expect(dropped[1].lastPathComponent == "notes.txt")
+    }
+
     private enum TestError: LocalizedError {
         case noAudio
         var errorDescription: String? { "No audio" }

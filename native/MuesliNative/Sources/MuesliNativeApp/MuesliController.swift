@@ -8915,6 +8915,7 @@ public final class MuesliController: NSObject {
         defer { appState.activeAudioImportCount -= 1 }
         beginMeetingActivity(reason: "Importing audio files for transcription")
 
+        var preloadedModelKey: AudioFileImportController.PreloadKey?
         let batch = await AudioFileImportBatch.run(files) { item in
             // Late progress from a finished file must not overwrite the next one.
             self.importFileID = item.id
@@ -8925,6 +8926,8 @@ public final class MuesliController: NSObject {
                     title: item.title,
                     folderID: folderID,
                     controller: self,
+                    alreadyPreloaded: preloadedModelKey,
+                    onModelPreloaded: { preloadedModelKey = $0 },
                     progress: { [weak self] status in
                         Task { @MainActor in
                             self?.updateImportProgressStatus(status, item: item)
@@ -8960,23 +8963,55 @@ public final class MuesliController: NSObject {
     func refreshAfterAudioImport(_ item: AudioFileImportBatch.Item) async {
         // The last file normally gets a full refresh at batch completion. A save
         // can also finish after Cancel has refreshed the list and released the UI.
-        guard item.number < item.total || Task.isCancelled else { return }
+        let isCancelled = Task.isCancelled
+        guard item.number < item.total || isCancelled else { return }
         let fileID = importFileID
         let revision = meetingListRevision
         let folderID = appState.selectedFolderID
         let origin = appState.meetingOriginFilter
+        let timelineRevision = appState.timelineHistoryRevision
+        let timelinePageSize = appState.timelinePageSize
+        let timelineFromDate = appState.timelineFromDate
+        let timelineToDate = appState.timelineToDate
+        let timelineOriginFilter = appState.timelineOriginFilter
+        let timelineApplicationFilter = appState.timelineApplicationFilter
         let databaseURL = dictationStore.resolvedDatabaseURL
         let snapshot = try? await Task.detached(priority: .userInitiated) {
             let store = DictationStore(databaseURL: databaseURL, readOnly: true)
             let rows = try store.recentMeetings(limit: 200, folderID: folderID, origin: origin)
-            return (rows, try store.meetingCounts(origin: origin))
+            let counts = try store.meetingCounts(origin: origin)
+            let timelineRows: [TimelineEntry]? = isCancelled
+                ? try store.timelineEntries(
+                    limit: timelinePageSize,
+                    offset: 0,
+                    fromDate: timelineFromDate,
+                    toDate: timelineToDate,
+                    origin: timelineOriginFilter,
+                    targetApplication: timelineApplicationFilter
+                )
+                : nil
+            return (rows, counts, timelineRows)
         }.value
 
+        guard let (rows, counts, timelineRows) = snapshot, !isShuttingDown else { return }
         // Navigation, cancellation or a newer history refresh may have won the race.
-        guard let (rows, counts) = snapshot, !isShuttingDown,
-              importFileID == fileID, meetingListRevision == revision,
-              appState.selectedFolderID == folderID, appState.meetingOriginFilter == origin else { return }
-        publishMeetingList(rows, counts: counts)
+        if importFileID == fileID, meetingListRevision == revision,
+           appState.selectedFolderID == folderID, appState.meetingOriginFilter == origin {
+            publishMeetingList(rows, counts: counts)
+        }
+        if isCancelled, let timelineRows,
+           appState.timelineHistoryRevision == timelineRevision,
+           appState.timelinePageSize == timelinePageSize,
+           appState.timelineFromDate == timelineFromDate,
+           appState.timelineToDate == timelineToDate,
+           appState.timelineOriginFilter == timelineOriginFilter,
+           appState.timelineApplicationFilter == timelineApplicationFilter {
+            appState.timelineRows = timelineRows
+            appState.hasMoreTimelineEntries = timelineRows.count >= timelinePageSize
+        }
+        if isCancelled {
+            storedMeetingChatCoordinator?.refreshForSourceChanges()
+        }
     }
 
     func audioFileImportContext() -> AudioFileImportController.ImportContext {

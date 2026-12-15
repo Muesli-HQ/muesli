@@ -405,7 +405,7 @@ struct MeetingsView: View {
             localeChangeVersion &+= 1
         }
         .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter(\.isFileURL)
+            let files = AudioFileImportController.droppedFileURLs(from: urls)
             guard files.contains(where: AudioFileImportController.isSupportedFileURL) else { return false }
             controller.importAudioFiles(files, folderID: appState.selectedFolderID)
             return true
