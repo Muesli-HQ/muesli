@@ -1593,6 +1593,9 @@ public final class MuesliController: NSObject {
         // Suspend asynchronously (never block the main thread) until retry
         // cancellation and its deferred state cleanup finish. Do this before
         // tearing down any shared resources those jobs may still access.
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
         let retranscriptionTasks = Array(meetingRetranscriptionTasks.values)
         retranscriptionTasks.forEach { $0.cancel() }
         for task in retranscriptionTasks { await task.value }
@@ -8412,6 +8415,10 @@ public final class MuesliController: NSObject {
         }
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
 
         updateMeetingStartStatus(nil)
         updateMeetingNotificationVisibility()
@@ -8917,6 +8924,7 @@ public final class MuesliController: NSObject {
 
         var preloadedModelKey: AudioFileImportController.PreloadKey?
         let batch = await AudioFileImportBatch.run(files) { item in
+            guard !self.isShuttingDown else { throw CancellationError() }
             // Late progress from a finished file must not overwrite the next one.
             self.importFileID = item.id
             self.updateImportProgressStatus("Importing audio file...", item: item)
@@ -8939,8 +8947,8 @@ public final class MuesliController: NSObject {
             return result.meetingID
         }
 
-        // cancelMeetingPreparation already cleared the UI for a cancelled task.
-        guard !Task.isCancelled else { return }
+        // cancelMeetingPreparation or shutdown already cleared the UI.
+        guard !Task.isCancelled, !isShuttingDown else { return }
         importTask = nil
         importFileID = nil
         updateMeetingStartStatus(nil)
@@ -9802,6 +9810,10 @@ public final class MuesliController: NSObject {
         let meetingID = capture.id
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
         meetingRecordingHotkeyMonitor.cancelToggleMode()
         clearLiveMeetingTranscript()
         beginMeetingCaptureShutdown(session: capture.session)
@@ -10250,6 +10262,10 @@ public final class MuesliController: NSObject {
         guard let sessionToStop = activeMeetingSession else { return }
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
 
         disarmMeetingAutoStop()
         meetingEndTimer?.invalidate()

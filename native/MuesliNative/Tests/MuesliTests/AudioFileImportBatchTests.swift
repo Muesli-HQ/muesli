@@ -69,6 +69,24 @@ struct AudioFileImportBatchTests {
         #expect(batch.failureMessage == nil)
     }
 
+    @Test("shutdown stops queued imports while keeping already-saved meetings")
+    func shutdownStopsRemainingFiles() async {
+        var isShuttingDown = false
+        var started: [Int] = []
+        let batch = await AudioFileImportBatch.run(files) { item in
+            guard !isShuttingDown else { throw CancellationError() }
+            started.append(item.number)
+            if item.number == 1 {
+                isShuttingDown = true
+                return Int64(item.number)
+            }
+            return Int64(item.number)
+        }
+        #expect(started == [1])
+        #expect(batch.meetingIDs == [1])
+        #expect(batch.failureMessage == nil)
+    }
+
     @Test("single-file progress and errors keep their original wording")
     func singleImport() async {
         let batch = await AudioFileImportBatch.run([files[0]]) { item in
