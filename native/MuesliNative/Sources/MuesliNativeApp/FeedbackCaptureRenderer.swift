@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import CoreText
 import MuesliCore
 
@@ -73,6 +74,7 @@ actor FeedbackCaptureMediaJob<Value: Sendable> {
 actor FeedbackCaptureMediaLimiter {
     static let thumbnails = FeedbackCaptureMediaLimiter()
     static let render = FeedbackCaptureMediaLimiter()
+    static let videoInk = FeedbackCaptureMediaLimiter()
     private var busy = false
     func perform<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
         while busy { try await Task.sleep(for: .milliseconds(10)) }
@@ -250,7 +252,10 @@ public enum FeedbackCaptureRenderer {
                         }
                         return clipped
                     }
-                let image = try annotate(decoded.image, index: frame.index, click: nil, strokes: markStrokes, clicks: clicks)
+                let videoMs = decoded.actualTime.convertScale(1000, method: .roundHalfAwayFromZero).value
+                let layout = manifest.windowLayouts.last { $0.videoMs <= videoMs }
+                let image = try annotate(decoded.image, index: frame.index, click: nil, strokes: markStrokes,
+                                         clicks: clicks, layout: layout)
                 result.frames.append(.init(keyframe: frame, png: try png(image)))
                 if images.count < 12 { images.append(image) }
             } catch {
@@ -278,7 +283,16 @@ public enum FeedbackCaptureRenderer {
         }
         return context
     }
-    static func annotate(_ image: CGImage, index: Int, click: CGPoint?, strokes: [FeedbackCaptureStroke] = [], clicks: [CGPoint] = []) throws -> CGImage {
+    // Input is relative to the current window. Exclude any padding in the fixed-size
+    // movie and flip ScreenCaptureKit's top-left origin for the Quartz canvas.
+    private static func contentRect(_ layout: FeedbackCaptureManifest.WindowLayout?, in frame: CGRect) -> CGRect {
+        guard let rect = layout?.rect, !rect.isEmpty,
+              CGRect(x: 0, y: 0, width: 1, height: 1).contains(rect) else { return frame }
+        return CGRect(x: rect.minX * frame.width, y: (1 - rect.maxY) * frame.height,
+                      width: rect.width * frame.width, height: rect.height * frame.height)
+    }
+    static func annotate(_ image: CGImage, index: Int, click: CGPoint?, strokes: [FeedbackCaptureStroke] = [],
+                         clicks: [CGPoint] = [], layout: FeedbackCaptureManifest.WindowLayout? = nil) throws -> CGImage {
         let context = try canvas(width: image.width, height: image.height + 60)
         let width = CGFloat(image.width), height = CGFloat(image.height)
         let source = CGRect(x: 0, y: 0, width: width, height: height)
@@ -286,9 +300,13 @@ public enum FeedbackCaptureRenderer {
         context.setFillColor(red: 28.0 / 255, green: 29.0 / 255, blue: 34.0 / 255, alpha: 1)
         context.fill(CGRect(x: 0, y: height, width: width, height: 60))
         context.draw(image, in: source)
+        let content = contentRect(layout, in: source)
+        context.saveGState()
+        context.clip(to: content)
+        context.translateBy(x: content.minX, y: content.minY)
         for click in (click.map({ [$0] }) ?? []) + clicks {
-            context.saveGState(); context.clip(to: source)
-            let centre = CGPoint(x: click.x * width, y: (1 - click.y) * height)
+            context.saveGState()
+            let centre = CGPoint(x: click.x * content.width, y: (1 - click.y) * content.height)
             let radius = 14 * max(1, width / 1280)
             let ring = CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2)
             context.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.9)); context.setLineWidth(0.75)
@@ -299,8 +317,7 @@ public enum FeedbackCaptureRenderer {
             context.fillEllipse(in: CGRect(x: centre.x - 2, y: centre.y - 2, width: 4, height: 4))
             context.restoreGState()
         }
-        context.saveGState(); context.clip(to: source)
-        for stroke in strokes { drawInk(stroke, in: context, width: width, height: height) }
+        for stroke in strokes { drawInk(stroke, in: context, width: content.width, height: content.height) }
         context.restoreGState()
         let chip = CGRect(x: 12, y: height + 12, width: 36, height: 36)
         context.setFillColor(CGColor(gray: 1, alpha: 1))
@@ -318,8 +335,9 @@ public enum FeedbackCaptureRenderer {
         return result
     }
 
-    /// Shared by the live point-space overlay and exported pixel-space annotations.
-    static func drawInk(_ stroke: FeedbackCaptureStroke, in context: CGContext, width: CGFloat, height: CGFloat) {
+    /// Shared by the live overlay, annotated movie and exported frames.
+    static func drawInk(_ stroke: FeedbackCaptureStroke, in context: CGContext, width: CGFloat, height: CGFloat,
+                        through time: Int64? = nil) {
         guard stroke.fw > 0, stroke.fh > 0, stroke.pts.count >= 3 else { return }
         context.saveGState(); defer { context.restoreGState() }
         context.scaleBy(x: width / stroke.fw, y: height / stroke.fh)
@@ -343,8 +361,83 @@ public enum FeedbackCaptureRenderer {
             CTLineDraw(line, context)
         } else {
             context.move(to: point(0))
-            for i in stride(from: 3, to: stroke.pts.count, by: 3) { context.addLine(to: point(i)) }
+            for i in stride(from: 3, to: stroke.pts.count, by: 3) {
+                if let time, Int64(stroke.pts[i + 2]) > time - stroke.t0 { break }
+                context.addLine(to: point(i))
+            }
             context.strokePath()
+        }
+    }
+
+    private static func compositeInk(_ strokes: [FeedbackCaptureStroke], at time: Int64, over source: CIImage,
+                                     layout: FeedbackCaptureManifest.WindowLayout?) throws -> CIImage {
+        let extent = source.extent
+        guard strokes.contains(where: { $0.inkOpacity(at: time) > 0 }) else { return source }
+        let layer = try canvas(width: Int(extent.width), height: Int(extent.height))
+        let content = contentRect(layout, in: CGRect(origin: .zero, size: extent.size))
+        layer.clip(to: content)
+        layer.translateBy(x: content.minX, y: content.minY)
+        for stroke in strokes {
+            let opacity = stroke.inkOpacity(at: time)
+            guard opacity > 0 else { continue }
+            layer.setAlpha(opacity)
+            drawInk(stroke, in: layer, width: content.width, height: content.height, through: time)
+        }
+        guard let image = layer.makeImage() else { throw ScreenVideoRecorder.error("Cannot draw video annotations") }
+        return CIImage(cgImage: image).transformed(by: .init(translationX: extent.minX, y: extent.minY))
+            .composited(over: source)
+    }
+
+    /// Compose the journal's surviving strokes after Undo, without capturing any muesli windows.
+    static func exportInkVideo(source: URL, destination: URL, strokes: [FeedbackCaptureStroke], offsetMs: Int64,
+                               layouts: [FeedbackCaptureManifest.WindowLayout]) async throws {
+        let asset = AVURLAsset(url: source)
+        guard try await !asset.loadTracks(withMediaType: .video).isEmpty,
+              let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            throw ScreenVideoRecorder.error("Video unavailable for annotation")
+        }
+        let composition = try await AVMutableVideoComposition.videoComposition(with: asset, applyingCIFiltersWithHandler: { request in
+            do {
+                let milliseconds = request.compositionTime.convertScale(1000, method: .roundHalfAwayFromZero).value
+                let (time, overflow) = milliseconds.addingReportingOverflow(offsetMs)
+                guard !overflow else { throw ScreenVideoRecorder.error("Invalid video annotation time") }
+                let layout = layouts.last { $0.videoMs <= milliseconds }
+                let image = try compositeInk(strokes, at: time, over: request.sourceImage, layout: layout)
+                request.finish(with: image, context: nil)
+            } catch { request.finish(with: error) }
+        })
+        // A static screen can have no new samples while a stroke grows or fades.
+        composition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
+        composition.frameDuration = CMTime(value: 1, timescale: 15)
+        session.videoComposition = composition
+        let manager = FileManager.default
+        let staging = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                      appropriateFor: destination, create: true)
+        defer { try? manager.removeItem(at: staging) }
+        let output = staging.appendingPathComponent("annotated.mp4")
+        try Task.checkCancellation()
+        if #available(macOS 15, *) {
+            try await session.export(to: output, as: .mp4)
+        } else {
+            session.outputURL = output
+            session.outputFileType = .mp4
+            await session.export()
+            guard session.status == .completed else { throw session.error ?? ScreenVideoRecorder.error("Video annotation failed") }
+        }
+        let result = AVURLAsset(url: output)
+        guard try await result.load(.isPlayable), try await !result.loadTracks(withMediaType: .video).isEmpty,
+              try await result.loadTracks(withMediaType: .audio).count == asset.loadTracks(withMediaType: .audio).count,
+              try await abs(result.load(.duration).seconds - asset.load(.duration).seconds) < 0.1 else {
+            throw ScreenVideoRecorder.error("Annotated video is incomplete")
+        }
+        try Task.checkCancellation()
+        if manager.fileExists(atPath: destination.path) {
+            guard try destination.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw ScreenVideoRecorder.error("Invalid annotated video destination")
+            }
+            _ = try manager.replaceItemAt(destination, withItemAt: output)
+        } else {
+            try manager.moveItem(at: output, to: destination)
         }
     }
 

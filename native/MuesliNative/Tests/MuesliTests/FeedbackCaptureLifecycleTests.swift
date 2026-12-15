@@ -509,6 +509,37 @@ struct FeedbackCaptureLifecycleTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func dismissCompletionKeepsTheCaptureAndCannotHideAnotherPresentation(automatic: Bool) async throws {
+        try await withFeedbackStoreAsync { store, root in
+            var opened: String?
+            let controller = FeedbackCaptureController(databaseURL: root.appendingPathComponent("muesli.db"), supportDirectory: root,
+                pointerTarget: feedbackTarget, currentDisplayTarget: { $0 }, prepareScreen: { attempt, device in
+                    try attempt.install(device: device, microphone: FeedbackMicrophoneFixture())
+                }, observeSystem: false, dismissalDelay: automatic ? .seconds(1) : .seconds(15),
+                openCapture: { opened = $0 })
+            controller.finalizer.stages = [.init(name: .render, run: { manifest, _ in manifest.failures.removeAll() })]
+            #expect(controller.start(permissions: granted, busyActivity: nil, device: { nil }))
+            try await waitUntil { controller.state?.isRecording == true }
+            let recording = controller.presentationID
+            controller.dismissCompletion(expectedPresentationID: recording)
+            #expect(controller.state?.isRecording == true)
+            await controller.shutdown()
+            let id = try #require(controller.presentedCaptureID)
+            controller.dismissCompletion(expectedPresentationID: recording)
+            #expect(controller.state == .ready)
+            if automatic {
+                try await waitUntil(description: "completion timeout") { controller.state == nil }
+            } else {
+                controller.dismissCompletion(expectedPresentationID: controller.presentationID)
+            }
+            #expect(controller.state == nil && controller.presentedCaptureID == nil)
+            #expect(try store.manifest(id: id).state == .ready)
+            controller.open()
+            #expect(opened == id)
+        }
+    }
+
     @Test func testCompletedDismissalDoesNotHideNewBlockedState() async throws {
         try await withFeedbackStoreAsync { _, root in
             let controller = FeedbackCaptureController(databaseURL: root.appendingPathComponent("muesli.db"), supportDirectory: root,
