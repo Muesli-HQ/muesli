@@ -2675,12 +2675,8 @@ struct AppConfigTests {
             let key = output.map { #","push_to_talk_output":"\#($0)""# } ?? ""
             return try JSONDecoder().decode(AppConfig.self, from: Data(#"{"onboarding_use_case":"\#(useCase)"\#(key)}"#.utf8))
         }
-        for useCase in ["voice_notes", "voice_notes_and_meetings"] {
-            #expect(try config(useCase).resolvedPushToTalkOutput == .voiceNote)
-        }
-        for useCase in ["dictation", "dictation_and_meetings", "meetings"] {
-            #expect(try config(useCase).resolvedPushToTalkOutput == .paste)
-        }
+        for useCase in ["voice_notes", "voice_notes_and_meetings"] { #expect(try config(useCase).resolvedPushToTalkOutput == .voiceNote) }
+        for useCase in ["dictation", "dictation_and_meetings", "meetings"] { #expect(try config(useCase).resolvedPushToTalkOutput == .paste) }
         #expect(try config("voice_notes_and_meetings", output: "paste").resolvedPushToTalkOutput == .paste)
         #expect(try config("dictation", output: "voice_note").resolvedPushToTalkOutput == .voiceNote)
         let unknown = try config("voice_notes", output: "typing")

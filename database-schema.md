@@ -190,6 +190,11 @@ Local `AppConfig` JSON stores the Canary source and target language codes in
 Translation requires English on one side. When the field is missing, malformed,
 or unsupported, decoding uses `en-en` and preserves the remaining settings.
 
+### Push to Talk output
+
+`AppConfig` key `push_to_talk_output` (`paste` or `voice_note`) is written only when
+chosen; onboarding clears it. Missing or unknown values follow `onboarding_use_case`.
+
 ### App formatting preferences outside SQLite
 
 `ConfigStore` saves dictation formatting preferences in the local `AppConfig`
