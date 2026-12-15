@@ -176,6 +176,7 @@ case "${shard}" in
       MuesliCleanupV2Tests
       ManagedCleanupV12Tests
       CleanupMLXEvaluationTests
+      Qwen35MetalTests
       CleanupModelUpdateTests
       DictationModelUpdateTests
       QwenMLXDownloadTests
