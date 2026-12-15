@@ -51,6 +51,7 @@ struct Qwen35MetalTests {
             .appendingPathComponent("qwen35-badcfg-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        let layers = (0..<24).map { ($0 % 4 == 3) ? "\"full_attention\"" : "\"linear_attention\"" }.joined(separator: ",")
         let cfg = """
         {
           "hidden_size": 1024, "intermediate_size": 3584, "num_hidden_layers": 24,
@@ -59,7 +60,7 @@ struct Qwen35MetalTests {
           "linear_key_head_dim": 128, "linear_value_head_dim": 128,
           "linear_conv_kernel_dim": 4, "vocab_size": 248320, "eos_token_id": 248044,
           "rms_norm_eps": 1e-6, "tie_word_embeddings": true,
-          "layer_types": ["linear_attention"],
+          "layer_types": [\(layers)],
           "quantization": { "bits": 4, "group_size": 64, "mode": "affine" }
         }
         """
@@ -67,8 +68,8 @@ struct Qwen35MetalTests {
         do {
             _ = try Qwen35MetalEngine(directory: dir)
             Issue.record("Expected unsupportedConfig error")
-        } catch Qwen35MetalError.unsupportedConfig {
-            // Expected
+        } catch Qwen35MetalError.unsupportedConfig(let msg) {
+            #expect(msg.contains("8-bit"))
         }
     }
 
@@ -110,6 +111,9 @@ struct Qwen35MetalTests {
 
         for sample in Self.sampleInputs {
             let r = try await eval.process(sample.text, context: sample.context)
+            #expect(!r.output.isEmpty)
+            #expect(r.stopReason == "stop")
+            #expect(!r.didFallback)
             let m = currentPhysFootprintMB()
             peakMem = max(peakMem, m)
             totalPrefillMs += r.prefillSeconds * 1000
@@ -134,6 +138,11 @@ struct Qwen35MetalTests {
             Double(totalOutTok) / max(totalDecodeMs / 1000.0, 0.0001),
             totalWallMs
         ))
+        // Verify cached-prefix output matches an uncached fresh engine on the same input.
+        let freshEval = try await CleanupMetalEvaluation(directory: dir, descriptor: release.artifact, model: modelKind)
+        let uncached = try await freshEval.process(Self.sampleInputs[0].text, context: Self.sampleInputs[0].context)
+        let cached = try await eval.process(Self.sampleInputs[0].text, context: Self.sampleInputs[0].context)
+        #expect(cached.output == uncached.output)
     }
 
     @Test func benchmarkMLXOnlyWhenEnabled() async throws {
@@ -166,6 +175,9 @@ struct Qwen35MetalTests {
 
         for sample in Self.sampleInputs {
             let r = try await eval.process(sample.text, context: sample.context)
+            #expect(!r.output.isEmpty)
+            #expect(r.stopReason == "stop")
+            #expect(!r.didFallback)
             let m = currentPhysFootprintMB()
             peakMem = max(peakMem, m)
             totalPrefillMs += r.prefillSeconds * 1000

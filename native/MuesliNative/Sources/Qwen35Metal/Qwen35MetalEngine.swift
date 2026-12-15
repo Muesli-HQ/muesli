@@ -7,6 +7,7 @@ public enum Qwen35MetalError: Error, LocalizedError {
     case missingWeights(String)
     case invalidWeights(String)
     case unsupportedConfig(String)
+    case exceedsCapacity(promptTokens: Int, maxTokens: Int, capacity: Int)
     case invalidInput(String)
     case commandBufferFailed(String)
 
@@ -17,6 +18,8 @@ public enum Qwen35MetalError: Error, LocalizedError {
         case .missingWeights(let p): return "Qwen3.5 Metal weights are missing at \(p)."
         case .invalidWeights(let msg): return "Invalid Qwen3.5 Metal weights: \(msg)"
         case .unsupportedConfig(let msg): return "Unsupported Qwen3.5 Metal config: \(msg)"
+        case .exceedsCapacity(let prompt, let maxTok, let cap):
+            return "Request (\(prompt) prompt + \(maxTok) output tokens) exceeds Qwen35Metal capacity (\(cap))."
         case .invalidInput(let msg): return "Invalid Qwen3.5 Metal input: \(msg)"
         case .commandBufferFailed(let msg): return "Qwen3.5 Metal command buffer failed: \(msg)"
         }
@@ -385,13 +388,17 @@ public final class Qwen35MetalEngine {
         batchSize: Int = 16,
         cachePrefixLength: Int = 0
     ) throws -> GenerationResult {
-        guard !promptTokens.isEmpty else {
-            throw Qwen35MetalError.invalidInput("Prompt tokens cannot be empty")
+        guard !promptTokens.isEmpty, maxTokens > 0 else {
+            throw Qwen35MetalError.invalidInput("Prompt tokens and maxTokens must be positive")
         }
-        let cappedMax = min(maxTokens, Self.maxSeqLen - promptTokens.count)
-        guard cappedMax > 0 else {
-            throw Qwen35MetalError.invalidInput("Prompt length \(promptTokens.count) exceeds maxSeqLen \(Self.maxSeqLen)")
+        guard promptTokens.count + maxTokens <= Self.maxSeqLen else {
+            throw Qwen35MetalError.exceedsCapacity(
+                promptTokens: promptTokens.count,
+                maxTokens: maxTokens,
+                capacity: Self.maxSeqLen
+            )
         }
+        let cappedMax = maxTokens
 
         let stop0 = Int32(stopTokenIDs.first ?? eosTokenID)
         let stop1 = Int32(stopTokenIDs.dropFirst().first ?? Int(stop0))
@@ -447,6 +454,10 @@ public final class Qwen35MetalEngine {
             }
             blit.endEncoding()
             restoreCB.commit()
+            restoreCB.waitUntilCompleted()
+            if let err = restoreCB.error {
+                throw Qwen35MetalError.commandBufferFailed(err.localizedDescription)
+            }
             processed = prefixLen
             reusedPrefixCount = prefixLen
         } else {
@@ -458,6 +469,10 @@ public final class Qwen35MetalEngine {
             blit.fill(buffer: recStatesBuf, range: 0..<recStatesBuf.length, value: 0)
             blit.endEncoding()
             resetCB.commit()
+            resetCB.waitUntilCompleted()
+            if let err = resetCB.error {
+                throw Qwen35MetalError.commandBufferFailed(err.localizedDescription)
+            }
 
             // If caller requested prefix caching, prefill the exact prefix first and snapshot its GPU states.
             if targetPrefixLen > 0 {

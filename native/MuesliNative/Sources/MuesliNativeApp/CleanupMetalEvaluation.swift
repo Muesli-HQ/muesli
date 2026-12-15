@@ -15,6 +15,7 @@ actor CleanupMetalEvaluation {
         try descriptor.validate(modelURL: directory.appendingPathComponent(descriptor.modelFilename))
         self.model = model
         self.tokenizer = try await CleanupHFTokenizerLoader().load(from: directory)
+        try Task.checkCancellation()
         self.engine = try Qwen35MetalEngine(directory: directory)
         var stops: [Int] = []
         if let stopID = tokenizer.convertTokenToId(model.stop) {
