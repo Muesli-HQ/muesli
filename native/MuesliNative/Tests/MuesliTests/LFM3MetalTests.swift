@@ -74,6 +74,26 @@ struct LFM3MetalTests {
         }
     }
 
+    @Test func overlappingSafetensorsRangesThrowInvalidWeights() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lfm3-overlap-\(UUID().uuidString).safetensors")
+        let header = #"{"a":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"b":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#
+        let headerBytes = Data(header.utf8)
+        var data = Data()
+        var le = UInt64(headerBytes.count).littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        data.append(headerBytes)
+        data.append(Data(count: 4))
+        try data.write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        do {
+            _ = try SafetensorsLoader.parseHeader(url: tmp)
+            Issue.record("Expected invalidWeights for overlapping tensor ranges")
+        } catch LFM3MetalError.invalidWeights {
+            // Expected
+        }
+    }
+
     @Test func cleanupMetalEvaluationRecognizesLFM3AndErrors() {
         #expect(CleanupMetalEvaluation.supports(.lfm3))
         #expect(CleanupMetalEvaluation.supports(.qwen08))
@@ -96,6 +116,16 @@ struct LFM3MetalTests {
         ("technical", "in swift pm make sure we pass scratch path under library caches muesli spm and do not use git reset hard on the worktree", "Cursor"),
         ("long", "okay so let me summarize the whole architecture for the cleanup pipeline right now we have qwen 3.5 0.8b for cleanup lite and qwen 3.5 2b for pro cleanup both of them use the exact same hybrid gated deltanet and full attention architecture with 24 layers and 8 bit affine quantization so if we build one pure swift metal engine that reads the existing model dot safetensors file directly from disk we get faster prefill faster decode and dramatically lower ram usage across both tiers without forcing users to redownload anything", "Mail"),
         ("sliding", "alright let me dictate a longer multi paragraph update so we cross well past the 256 token sliding window boundary and verify that the ring buffer cache produces identical output to mlx first up on the engineering side we finished porting the bodhan decoder and both qwen 3.5 cleanup models to direct metal kernels that mmap the existing safetensors weights without copying them into anonymous memory second we verified zero copy memory footprint and exact prefix state caching for the system prompt which cut short dictation cleanup latency down to around 250 milliseconds third we are now validating lfm3 1.7b pro cleanup with its 13 short convolution layers 6 full attention layers using proportional rope and 5 sliding window attention layers using a 256 token window please send this summary to the team after reviewing", "Mail"),
+    ]
+
+    /// Reference MLX outputs captured from `CleanupMLXEvaluation` on `lfm3-1.7b-muesli-cleanup-v15-mlx-8bit`
+    /// so `benchmarkMetalOnlyWhenEnabled` asserts exact/expected parity against MLX in a separate process.
+    static let expectedMLXOutputs: [String: String] = [
+        "short": "Hey, can we move the standup to 3:30 PM today?",
+        "medium": "So I was looking at the Metal kernel benchmarks and basically the decode latency dropped from 24 milliseconds per token down to 6 milliseconds per token, which is roughly a 4x speedup without changing any model weights.",
+        "list": "We need three things before shipping:\n1. Run the full native test suite.\n2. Verify the release build on Apple Silicon.\n3. Update the Sparkle appcast.",
+        "long": "Okay so let me summarize the whole architecture for the cleanup pipeline. Right now we have Qwen 3.5 0.8B for cleanup lite and Qwen 3.5 2B for pro cleanup. Both of them use the exact same hybrid gated DeltatNet and full attention architecture with 24 layers and 8-bit affine quantization. So if we build one pure Swift Metal engine that reads the existing model.safetensors file directly from disk, we get faster prefill, faster decode, and dramatically lower RAM usage across both tiers without forcing users to redownload anything.",
+        "sliding": "Let me dictate a longer multi-paragraph update.\n\nWe cross well past the 256 token sliding window boundary and verify that the ring buffer cache produces identical output to MLX first up. On the engineering side, we finished porting the Bodhan decoder and both Qwen 3.5 cleanup models to DirectML kernels that mmap the existing Safetensors weights without copying them into anonymous memory. Second, we verified zero-copy memory footprint and exact prefix-state caching for the system prompt, which cut short dictation cleanup latency down to around 250 milliseconds. Third, we are now validating LFM3 1.7B Pro cleanup with its 13 short convolution layers, 6 full attention layers using Proton rope, and 5 sliding window attention layers using a 256 token window. Please send this summary to the team after reviewing.",
     ]
 
     @Test func benchmarkMetalOnlyWhenEnabled() async throws {
@@ -129,6 +159,9 @@ struct LFM3MetalTests {
             #expect(!r.output.isEmpty)
             #expect(r.stopReason == "stop")
             #expect(!r.didFallback)
+            if let expected = Self.expectedMLXOutputs[sample.label] {
+                #expect(r.output == expected)
+            }
             let m = lfm3CurrentPhysFootprintMB()
             peakMem = max(peakMem, m)
             totalPrefillMs += r.prefillSeconds * 1000
@@ -200,6 +233,9 @@ struct LFM3MetalTests {
             #expect(!r.output.isEmpty)
             #expect(r.stopReason == "stop")
             #expect(!r.didFallback)
+            if let expected = Self.expectedMLXOutputs[sample.label] {
+                #expect(r.output == expected)
+            }
             let m = lfm3CurrentPhysFootprintMB()
             peakMem = max(peakMem, m)
             totalPrefillMs += r.prefillSeconds * 1000

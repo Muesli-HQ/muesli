@@ -283,8 +283,9 @@ public final class LFM3MetalEngine {
               cfg.num_key_value_heads == 4,
               cfg.head_dim == 128,
               cfg.conv_L_cache == 7,
+              (0..<cfg.vocab_size).contains(cfg.eos_token_id),
               cfg.sliding_window > 0,
-              cfg.sliding_window + Self.prefillChunkSize <= Self.slidingRingLen,
+              cfg.sliding_window <= Self.slidingRingLen - Self.prefillChunkSize,
               cfg.layer_types.count == cfg.num_hidden_layers else {
             throw LFM3MetalError.unsupportedConfig("Unsupported LFM3 dimensions or configuration")
         }
@@ -298,11 +299,20 @@ public final class LFM3MetalEngine {
             throw LFM3MetalError.unsupportedConfig("Unsupported sliding_attention rope_type '\(st)'")
         }
         let fullRopeTheta = fullRopeCfg?.rope_theta ?? 1_000_000.0
-        let fullPartialFactor = fullRopeCfg?.partial_rotary_factor ?? 0.5
-        let fullRotPairs = Int(fullPartialFactor * Float(cfg.head_dim) / 2.0)
+        // Match mlx-swift-lm LFM3Configuration: absent rope_parameters defaults full_attention to 0.5,
+        // while an explicit full_attention entry omitting partial_rotary_factor defaults to 1.0.
+        let fullPartialFactor: Float = fullRopeCfg != nil ? (fullRopeCfg?.partial_rotary_factor ?? 1.0) : 0.5
 
         let slidingRopeTheta = slidingRopeCfg?.rope_theta ?? 10_000.0
         let slidingPartialFactor = slidingRopeCfg?.partial_rotary_factor ?? 1.0
+
+        guard fullRopeTheta.isFinite, fullRopeTheta > 0,
+              slidingRopeTheta.isFinite, slidingRopeTheta > 0,
+              fullPartialFactor.isFinite, (0...1).contains(fullPartialFactor),
+              slidingPartialFactor.isFinite, (0...1).contains(slidingPartialFactor) else {
+            throw LFM3MetalError.unsupportedConfig("Invalid RoPE theta or partial_rotary_factor")
+        }
+        let fullRotPairs = Int(fullPartialFactor * Float(cfg.head_dim) / 2.0)
         let slidingRotPairs = Int(slidingPartialFactor * Float(cfg.head_dim) / 2.0)
 
         guard (0...64).contains(fullRotPairs), (0...64).contains(slidingRotPairs) else {
@@ -519,7 +529,15 @@ public final class LFM3MetalEngine {
         guard !promptTokens.isEmpty, maxTokens > 0 else {
             throw LFM3MetalError.invalidInput("Prompt tokens and maxTokens must be positive")
         }
-        guard promptTokens.count + maxTokens <= Self.maxSeqLen else {
+        guard promptTokens.allSatisfy({ (0..<vocabSize).contains($0) }) else {
+            throw LFM3MetalError.invalidInput("Prompt token ID out of vocabulary range 0..<\(vocabSize)")
+        }
+        let rawStop0 = stopTokenIDs.first ?? eosTokenID
+        let rawStop1 = stopTokenIDs.dropFirst().first ?? rawStop0
+        guard (0..<vocabSize).contains(rawStop0), (0..<vocabSize).contains(rawStop1) else {
+            throw LFM3MetalError.invalidInput("Stop token ID out of vocabulary range 0..<\(vocabSize)")
+        }
+        guard promptTokens.count <= Self.maxSeqLen, maxTokens <= Self.maxSeqLen - promptTokens.count else {
             throw LFM3MetalError.exceedsCapacity(
                 promptTokens: promptTokens.count,
                 maxTokens: maxTokens,
@@ -528,8 +546,8 @@ public final class LFM3MetalEngine {
         }
         let cappedMax = maxTokens
 
-        let stop0 = Int32(stopTokenIDs.first ?? eosTokenID)
-        let stop1 = Int32(stopTokenIDs.dropFirst().first ?? Int(stop0))
+        let stop0 = Int32(rawStop0)
+        let stop1 = Int32(rawStop1)
 
         let statePtr = stateBuf.contents().assumingMemoryBound(to: DecState.self)
         statePtr.pointee = DecState(
@@ -593,6 +611,29 @@ public final class LFM3MetalEngine {
             }
             processed = prefixLen
             reusedPrefixCount = prefixLen
+            // If caller requested a longer prefix snapshot than what was cached, extend and save it.
+            if targetPrefixLen > processed {
+                while processed < targetPrefixLen {
+                    if Task<Never, Never>.isCancelled { throw CancellationError() }
+                    let chunkCount = min(Self.prefillChunkSize, targetPrefixLen - processed)
+                    for i in 0..<chunkCount {
+                        promptPtr[i] = Int32(promptTokens[processed + i])
+                    }
+                    guard let cb = queue.makeCommandBuffer(),
+                          let enc = cb.makeComputeCommandEncoder() else {
+                        throw LFM3MetalError.commandBufferFailed("Failed to create prefix extend encoder")
+                    }
+                    encodeForward(enc, M: chunkCount, pos0: Int32(processed), usePrompt: true, computeLogits: false)
+                    enc.endEncoding()
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    if let err = cb.error {
+                        throw LFM3MetalError.commandBufferFailed(err.localizedDescription)
+                    }
+                    processed += chunkCount
+                }
+                try savePrefixSnapshot(tokens: Array(promptTokens.prefix(targetPrefixLen)))
+            }
         } else {
             guard let resetCB = queue.makeCommandBuffer(),
                   let blit = resetCB.makeBlitCommandEncoder() else {
@@ -678,6 +719,7 @@ public final class LFM3MetalEngine {
             }
         }
         let decodeSeconds = Date().timeIntervalSince(decodeStart)
+        if Task<Never, Never>.isCancelled { throw CancellationError() }
 
         let outCount = Int(statePtr.pointee.out_count)
         let stoppedByEOS = statePtr.pointee.stopped_by_eos != 0

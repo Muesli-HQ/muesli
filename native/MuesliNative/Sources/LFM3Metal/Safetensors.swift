@@ -30,6 +30,21 @@ final class SafetensorsLoader {
         return try parseHeader(fd: fd, path: url.path)
     }
 
+    private static func preadExact(fd: Int32, dst: UnsafeMutableRawPointer, count: Int, offset: Int) -> Bool {
+        var done = 0
+        while done < count {
+            let n = pread(fd, dst.advanced(by: done), count - done, off_t(offset + done))
+            if n > 0 {
+                done += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func parseHeader(fd: Int32, path: String) throws -> (tensors: [String: (dtype: String, shape: [Int], dataOffsets: [Int])], dataStart: Int, fileSize: Int) {
         var st = stat()
         guard fstat(fd, &st) == 0, let size = Int(exactly: st.st_size), size > 8 else {
@@ -37,7 +52,10 @@ final class SafetensorsLoader {
         }
 
         var headerLenLE: UInt64 = 0
-        guard pread(fd, &headerLenLE, 8, 0) == 8 else {
+        let readLenOK = withUnsafeMutableBytes(of: &headerLenLE) { buf in
+            preadExact(fd: fd, dst: buf.baseAddress!, count: 8, offset: 0)
+        }
+        guard readLenOK else {
             throw LFM3MetalError.invalidWeights("Failed to read safetensors header length: \(path)")
         }
         guard let headerLen = Int(exactly: UInt64(littleEndian: headerLenLE)),
@@ -46,10 +64,10 @@ final class SafetensorsLoader {
         }
 
         var headerBytes = Data(count: headerLen)
-        let readCount = headerBytes.withUnsafeMutableBytes { buf in
-            pread(fd, buf.baseAddress!, headerLen, 8)
+        let readHeaderOK = headerBytes.withUnsafeMutableBytes { buf in
+            preadExact(fd: fd, dst: buf.baseAddress!, count: headerLen, offset: 8)
         }
-        guard readCount == headerLen else {
+        guard readHeaderOK else {
             throw LFM3MetalError.invalidWeights("Failed to read safetensors header JSON: \(path)")
         }
 
@@ -79,6 +97,16 @@ final class SafetensorsLoader {
                 throw LFM3MetalError.invalidWeights("Invalid tensor entry '\(key)' in \(path)")
             }
             parsed[key] = (dtype, shape, offsets)
+        }
+        let sortedRanges = parsed.values
+            .map { ($0.dataOffsets[0], $0.dataOffsets[1]) }
+            .sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }
+        var prevEnd = 0
+        for (start, end) in sortedRanges {
+            guard start >= prevEnd else {
+                throw LFM3MetalError.invalidWeights("Overlapping tensor byte ranges in \(path)")
+            }
+            prevEnd = end
         }
         return (parsed, dataStartOffset, size)
     }
@@ -141,12 +169,11 @@ final class SafetensorsLoader {
         let chunkMax = 64 * 1024 * 1024
         while totalRead < dataBytes {
             let toRead = min(chunkMax, dataBytes - totalRead)
-            let n = pread(fd, dst.advanced(by: totalRead), toRead, off_t(dataStart + totalRead))
-            guard n > 0 else {
+            guard Self.preadExact(fd: fd, dst: dst.advanced(by: totalRead), count: toRead, offset: dataStart + totalRead) else {
                 free(dst)
                 throw LFM3MetalError.invalidWeights("Failed to read safetensors payload at offset \(totalRead)")
             }
-            totalRead += n
+            totalRead += toRead
         }
         guard let mtlBuf = device.makeBuffer(
             bytesNoCopy: dst,

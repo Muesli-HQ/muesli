@@ -367,7 +367,7 @@ kernel void gemv_affine_q8_f32(
         float bi = simd_shuffle(is_leader ? load_bf16(b, g) : 0.0f, grp_leader);
 
         uint q0, q1, q2, q3;
-        load_u8x16_aligned16(w, col16, bshift, is_edge, q0, q1, q2, q3);
+        load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
 
         float d = dot(float4(as_type<uchar4>(q0)), x0)
                 + dot(float4(as_type<uchar4>(q1)), x1)
@@ -446,7 +446,7 @@ kernel void gemv_qkvg_q8_f32(
         float bi = simd_shuffle(is_leader ? load_bf16(b, g) : 0.0f, grp_leader);
 
         uint q0, q1, q2, q3;
-        load_u8x16_aligned16(w, col16, bshift, is_edge, q0, q1, q2, q3);
+        load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
 
         float d = dot(float4(as_type<uchar4>(q0)), x0)
                 + dot(float4(as_type<uchar4>(q1)), x1)
@@ -514,14 +514,14 @@ kernel void gemv_swiglu_q8_f32(
         float bi3 = simd_shuffle(is_leader ? load_bf16(b3, g) : 0.0f, grp_leader);
 
         uint q0, q1, q2, q3;
-        load_u8x16_aligned16(w1, col16, p.w1_byte_shift, is_edge, q0, q1, q2, q3);
+        load_u8x16_aligned16(w1, col16, p.w1_byte_shift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
         float d1 = dot(float4(as_type<uchar4>(q0)), x0)
                  + dot(float4(as_type<uchar4>(q1)), x1)
                  + dot(float4(as_type<uchar4>(q2)), x2)
                  + dot(float4(as_type<uchar4>(q3)), x3);
         acc1 += d1 * sc1 + x_sum * bi1;
 
-        load_u8x16_aligned16(w3, col16, p.w3_byte_shift, is_edge, q0, q1, q2, q3);
+        load_u8x16_aligned16(w3, col16, p.w3_byte_shift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
         float d3 = dot(float4(as_type<uchar4>(q0)), x0)
                  + dot(float4(as_type<uchar4>(q1)), x1)
                  + dot(float4(as_type<uchar4>(q2)), x2)
@@ -579,7 +579,7 @@ kernel void gemv_small_q8_f32(
         float bi = simd_shuffle(is_leader ? load_bf16(b, g) : 0.0f, grp_leader);
 
         uint q0, q1, q2, q3;
-        load_u8x16_aligned16(w, col16, bshift, is_edge, q0, q1, q2, q3);
+        load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
         float4 fq0 = float4(as_type<uchar4>(q0)) * sc + bi;
         float4 fq1 = float4(as_type<uchar4>(q1)) * sc + bi;
         float4 fq2 = float4(as_type<uchar4>(q2)) * sc + bi;
@@ -1136,7 +1136,7 @@ kernel void lm_head_argmax_q8(
         float bi = simd_shuffle(is_leader ? load_bf16(b, g) : 0.0f, grp_leader);
 
         uint q0, q1, q2, q3;
-        load_u8x16_aligned16(w, col16, bshift, is_edge, q0, q1, q2, q3);
+        load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
 
         float d = dot(float4(as_type<uchar4>(q0)), x0)
                 + dot(float4(as_type<uchar4>(q1)), x1)
