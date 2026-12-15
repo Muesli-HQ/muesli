@@ -228,6 +228,7 @@ struct LiveTranscriptView: View {
     @State private var didCopy = false
     @State private var follow = LiveTranscriptFollowState()
     private let topID = "liveTranscriptTop"
+    private let bottomID = "liveTranscriptEnd"
 
     private var input: LiveTranscriptInput {
         .init(transcript: transcript, partialYou: partialYou, partialOthers: partialOthers)
@@ -260,6 +261,9 @@ struct LiveTranscriptView: View {
                             bottomPadding: MuesliTheme.spacing8,
                             newestFirst: newestFirst
                         )
+                        // Outside the lazy feed, whose estimated height can run past its last row.
+                        // Scrolling to this end makes SwiftUI measure and correct that height.
+                        Color.clear.frame(height: 1).id(bottomID)
                     }
                     .background {
                         LiveTranscriptScrollObserver { top, bottom in
@@ -328,7 +332,7 @@ struct LiveTranscriptView: View {
         refreshPresentation()
         guard !newestFirst else { return proxy.scrollTo(topID, anchor: .top) }
         // Wait for the refreshed rows to lay out; unanimated so the observer sees no midway offset.
-        DispatchQueue.main.async { proxy.scrollTo(LiveTranscriptFeedView.bottomAnchorID, anchor: .bottom) }
+        DispatchQueue.main.async { proxy.scrollTo(bottomID, anchor: .bottom) }
     }
 }
 
