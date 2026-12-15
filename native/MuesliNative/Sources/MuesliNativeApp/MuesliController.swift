@@ -680,6 +680,8 @@ public final class MuesliController: NSObject {
                 }, copy: { [weak capture] in
                     guard capture?.presentationID == presentation, let captureID else { return }
                     Task { [weak capture] in _ = await capture?.copy(id: captureID, expectedPresentationID: presentation) }
+                }, dismiss: { [weak capture] in
+                    capture?.dismissCompletion(expectedPresentationID: presentation)
                 })
         }
         return capture
