@@ -23,7 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         do {
             let runtime = try RuntimePaths.resolve()
             AppFonts.registerIfNeeded(runtime: runtime)
-            if let appIcon = runtime.appIcon, let image = NSImage(contentsOf: appIcon) {
+            // Bundled .app builds already declare their icon in Info.plist; overwriting
+            // applicationIconImage at runtime sends a raw NSImage to the Dock and drops
+            // macOS 26's Liquid Glass icon rendering. Keep the override only for
+            // unbundled dev launches (e.g. `swift run`) or bundles without an icon key.
+            if Self.shouldOverrideApplicationIconImage(),
+               let appIcon = runtime.appIcon,
+               let image = NSImage(contentsOf: appIcon) {
                 NSApplication.shared.applicationIconImage = image
             }
             let controller = MuesliController(runtime: runtime)
@@ -130,6 +136,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // During native shutdown the recording flag can outlive the active ID.
         if !openActiveNotes() { openHistory() }
         return false // The meeting reopen has been handled here.
+    }
+
+    static func shouldOverrideApplicationIconImage(
+        bundleURL: URL = Bundle.main.bundleURL,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> Bool {
+        guard bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame else {
+            return true
+        }
+        let iconFile = (infoDictionary?["CFBundleIconFile"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let iconName = (infoDictionary?["CFBundleIconName"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return iconFile.isEmpty && iconName.isEmpty
     }
 
     private static var hasConfiguredSparkleFeed: Bool {
