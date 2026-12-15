@@ -1,0 +1,194 @@
+import Foundation
+import Darwin
+import Metal
+
+/// Read-only loader for Hugging Face `.safetensors` files.
+/// Uses zero-copy `mmap` -> `MTLBuffer(bytesNoCopy:)` when `dataStart` is 4-byte aligned,
+/// and falls back to a single direct `pread` into an `MTLBuffer` otherwise (never double-buffering).
+final class SafetensorsLoader {
+    struct TensorInfo {
+        let dtype: String
+        let shape: [Int]
+        let offset: Int // byte offset inside `buffer`
+        let byteCount: Int
+    }
+
+    let tensors: [String: TensorInfo]
+    let buffer: MTLBuffer
+    let isZeroCopyMmap: Bool
+
+    /// Header-only validation (used by unit tests without needing a GPU buffer).
+    static func parseHeader(url: URL) throws -> (tensors: [String: (dtype: String, shape: [Int], dataOffsets: [Int])], dataStart: Int, fileSize: Int) {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw Qwen35MetalError.missingWeights(url.path)
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, let size = Int(exactly: st.st_size), size > 8 else {
+            throw Qwen35MetalError.invalidWeights("Invalid safetensors file size: \(url.path)")
+        }
+
+        var headerLenLE: UInt64 = 0
+        guard pread(fd, &headerLenLE, 8, 0) == 8 else {
+            throw Qwen35MetalError.invalidWeights("Failed to read safetensors header length: \(url.path)")
+        }
+        guard let headerLen = Int(exactly: UInt64(littleEndian: headerLenLE)),
+              headerLen > 0, headerLen <= size - 8 else {
+            throw Qwen35MetalError.invalidWeights("Corrupt safetensors header length in \(url.path)")
+        }
+
+        var headerBytes = Data(count: headerLen)
+        let readCount = headerBytes.withUnsafeMutableBytes { buf in
+            pread(fd, buf.baseAddress!, headerLen, 8)
+        }
+        guard readCount == headerLen else {
+            throw Qwen35MetalError.invalidWeights("Failed to read safetensors header JSON: \(url.path)")
+        }
+
+        let rawObj: Any
+        do {
+            rawObj = try JSONSerialization.jsonObject(with: headerBytes)
+        } catch {
+            throw Qwen35MetalError.invalidWeights("Corrupt safetensors JSON header: \(error)")
+        }
+        guard let dict = rawObj as? [String: Any] else {
+            throw Qwen35MetalError.invalidWeights("Safetensors header is not a JSON object")
+        }
+
+        let dataStartOffset = 8 + headerLen
+        let dataBytes = size - dataStartOffset
+        var parsed: [String: (dtype: String, shape: [Int], dataOffsets: [Int])] = [:]
+        parsed.reserveCapacity(dict.count)
+
+        for (key, value) in dict {
+            if key == "__metadata__" { continue }
+            guard let entry = value as? [String: Any],
+                  let dtype = entry["dtype"] as? String,
+                  let shape = entry["shape"] as? [Int],
+                  let offsets = entry["data_offsets"] as? [Int],
+                  offsets.count == 2,
+                  offsets[0] >= 0, offsets[1] >= offsets[0], offsets[1] <= dataBytes else {
+                throw Qwen35MetalError.invalidWeights("Invalid tensor entry '\(key)' in \(url.path)")
+            }
+            parsed[key] = (dtype, shape, offsets)
+        }
+        return (parsed, dataStartOffset, size)
+    }
+
+    init(url: URL, device: MTLDevice) throws {
+        let (rawTensors, dataStart, fileSize) = try Self.parseHeader(url: url)
+        let dataBytes = fileSize - dataStart
+        let pageSize = Int(getpagesize())
+
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw Qwen35MetalError.missingWeights(url.path)
+        }
+        defer { close(fd) }
+
+        // Always use zero-copy mmap -> MTLBuffer(bytesNoCopy:); Kernels.metal uses byte-addressed
+        // loads so arbitrary safetensors header alignments (like 2B's dataStart % 4 == 3) never double-buffer.
+        if fileSize <= device.maxBufferLength {
+            let mappedLen = ((fileSize + pageSize - 1) / pageSize) * pageSize
+            let mapped = mmap(nil, mappedLen, PROT_READ, MAP_PRIVATE, fd, 0)
+            if mapped != MAP_FAILED, let ptr = mapped {
+                if let mtlBuf = device.makeBuffer(
+                    bytesNoCopy: ptr,
+                    length: mappedLen,
+                    options: .storageModeShared,
+                    deallocator: { p, len in munmap(p, len) }
+                ) {
+                    var mappedTensors: [String: TensorInfo] = [:]
+                    mappedTensors.reserveCapacity(rawTensors.count)
+                    for (k, v) in rawTensors {
+                        mappedTensors[k] = TensorInfo(
+                            dtype: v.dtype,
+                            shape: v.shape,
+                            offset: dataStart + v.dataOffsets[0],
+                            byteCount: v.dataOffsets[1] - v.dataOffsets[0]
+                        )
+                    }
+                    self.tensors = mappedTensors
+                    self.buffer = mtlBuf
+                    self.isZeroCopyMmap = true
+                    return
+                }
+                munmap(ptr, mappedLen)
+            }
+        }
+
+        // Fallback when dataStart is not 4-byte aligned: single page-aligned malloc + pread + bytesNoCopy MTLBuffer
+        // (avoids macOS double-charging storageModeShared makeBuffer(length:) in phys_footprint).
+        guard dataBytes > 0, dataBytes <= device.maxBufferLength else {
+            throw Qwen35MetalError.invalidWeights("Invalid weight payload size \(dataBytes)")
+        }
+        let alignedLen = ((dataBytes + pageSize - 1) / pageSize) * pageSize
+        guard alignedLen <= device.maxBufferLength else {
+            throw Qwen35MetalError.invalidWeights("Aligned weight payload \(alignedLen) exceeds Metal maxBufferLength")
+        }
+        var rawPtr: UnsafeMutableRawPointer?
+        guard posix_memalign(&rawPtr, pageSize, alignedLen) == 0, let dst = rawPtr else {
+            throw Qwen35MetalError.invalidWeights("Failed to allocate \(alignedLen)-byte aligned weight buffer")
+        }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        var totalRead = 0
+        let chunkMax = 64 * 1024 * 1024
+        while totalRead < dataBytes {
+            let toRead = min(chunkMax, dataBytes - totalRead)
+            let n = pread(fd, dst.advanced(by: totalRead), toRead, off_t(dataStart + totalRead))
+            guard n > 0 else {
+                free(dst)
+                throw Qwen35MetalError.invalidWeights("Failed to read safetensors payload at offset \(totalRead)")
+            }
+            totalRead += n
+        }
+        guard let mtlBuf = device.makeBuffer(
+            bytesNoCopy: dst,
+            length: alignedLen,
+            options: .storageModeShared,
+            deallocator: { ptr, _ in free(ptr) }
+        ) else {
+            free(dst)
+            throw Qwen35MetalError.invalidWeights("Failed to wrap \(alignedLen)-byte buffer as Metal bytesNoCopy")
+        }
+        var mappedTensors: [String: TensorInfo] = [:]
+        mappedTensors.reserveCapacity(rawTensors.count)
+        for (k, v) in rawTensors {
+            mappedTensors[k] = TensorInfo(
+                dtype: v.dtype,
+                shape: v.shape,
+                offset: v.dataOffsets[0],
+                byteCount: v.dataOffsets[1] - v.dataOffsets[0]
+            )
+        }
+        self.tensors = mappedTensors
+        self.buffer = mtlBuf
+        self.isZeroCopyMmap = false
+    }
+
+    func require(_ name: String, dtype: String, shape: [Int]) throws -> Int {
+        guard let info = tensors[name] else {
+            throw Qwen35MetalError.invalidWeights("Missing tensor: \(name)")
+        }
+        guard info.dtype == dtype else {
+            throw Qwen35MetalError.invalidWeights("Tensor \(name) dtype \(info.dtype) != expected \(dtype)")
+        }
+        guard info.shape == shape else {
+            throw Qwen35MetalError.invalidWeights("Tensor \(name) shape \(info.shape) != expected \(shape)")
+        }
+        let elemBytes: Int
+        switch dtype {
+        case "F16", "BF16": elemBytes = 2
+        case "F32", "U32", "I32": elemBytes = 4
+        case "U8", "I8": elemBytes = 1
+        default: throw Qwen35MetalError.invalidWeights("Unsupported dtype \(dtype) for \(name)")
+        }
+        let expectedBytes = shape.reduce(1, *) * elemBytes
+        guard info.byteCount == expectedBytes else {
+            throw Qwen35MetalError.invalidWeights("Tensor \(name) byteCount \(info.byteCount) != \(expectedBytes)")
+        }
+        return info.offset
+    }
+}

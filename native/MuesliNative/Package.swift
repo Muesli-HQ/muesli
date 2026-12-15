@@ -87,6 +87,7 @@ let package = Package(
                 "CohereMetal",
                 "MuesliProMetal",
                 "BodhanMetal",
+                "Qwen35Metal",
             ],
             path: "Sources/MuesliNativeApp",
             resources: [.copy("Resources/Tour087"), .copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
@@ -164,6 +165,12 @@ let package = Package(
             path: "Sources/BodhanMetal",
             resources: [.copy("Kernels.metal")]
         ),
+        // Pure-Swift Metal engine for Qwen3.5 0.8B / 2B cleanup & AutoType (macOS 15+ fast path, reads existing MLX safetensors).
+        .target(
+            name: "Qwen35Metal",
+            path: "Sources/Qwen35Metal",
+            resources: [.copy("Kernels.metal")]
+        ),
         // Native E-series audio encoder, with separate opt-in reference-parity tests.
         .target(name: "GemmaAudioEvaluation",
                 dependencies: [.product(name: "MLX", package: "mlx-swift")],
@@ -172,7 +179,7 @@ let package = Package(
                     path: "Tests/GemmaAudioEvaluationTests"),
         .testTarget(
             name: "MuesliTests",
-            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "BodhanMetal", "AudioGraphExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
+            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "BodhanMetal", "Qwen35Metal", "AudioGraphExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
             path: "Tests/MuesliTests",
             sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "BodhanMetalDecoderTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
             linkerSettings: [
