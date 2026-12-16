@@ -4,6 +4,8 @@ import MuesliCore
 
 struct GranolaImportView: View {
     let controller: MuesliController
+    var onImported: ((GranolaImportReport) -> Void)? = nil
+    var onRemindLater: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var showsExportGuide = true
     @State private var showsLargeGuide = false
@@ -34,8 +36,18 @@ struct GranolaImportView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Expand illustrated Granola export guide")
                         }
-                        Button(records.isEmpty ? "Choose ZIP or CSV…" : "Choose different files…") { choosingFiles = true }
-                            .disabled(busy)
+                        HStack {
+                            Button(records.isEmpty ? "Choose ZIP or CSV…" : "Choose different files…") { choosingFiles = true }
+                                .disabled(busy)
+                            Spacer()
+                            if records.isEmpty, let onRemindLater {
+                                Button("I’ll do this later") {
+                                    onRemindLater()
+                                    dismiss()
+                                }
+                                .disabled(busy)
+                            }
+                        }
                         if !records.isEmpty {
                             ForEach(Array(records.prefix(50).enumerated()), id: \.offset) { _, record in
                                 VStack(alignment: .leading, spacing: 3) {
@@ -87,7 +99,11 @@ struct GranolaImportView: View {
         busy = true; errorMessage = nil
         Task { @MainActor in
             defer { busy = false }
-            do { report = try await controller.importGranolaMeetings(records) }
+            do {
+                let result = try await controller.importGranolaMeetings(records)
+                report = result
+                onImported?(result)
+            }
             catch { errorMessage = "Nothing was imported. \(error.localizedDescription)" }
         }
     }

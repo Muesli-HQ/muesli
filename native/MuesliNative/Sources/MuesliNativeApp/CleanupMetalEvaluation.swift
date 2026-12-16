@@ -1,28 +1,118 @@
 import Foundation
+import LFM3Metal
 import MLXLMCommon
 import Qwen35Metal
 
-/// Pure-Swift Metal cleanup engine for Qwen3.5 0.8B and 2B models.
+/// Pure-Swift Metal cleanup engine for Qwen3.5 (0.8B / 2B) and LFM3 (1.7B) models.
 /// Reads existing MLX `model.safetensors` directly from disk; matches `CleanupMLXEvaluation.Result`.
 actor CleanupMetalEvaluation {
-    private let engine: Qwen35MetalEngine
+    private enum Backend {
+        case qwen35(Qwen35MetalEngine)
+        case lfm3(LFM3MetalEngine)
+
+        var eosTokenID: Int {
+            switch self {
+            case .qwen35(let e): return e.eosTokenID
+            case .lfm3(let e): return e.eosTokenID
+            }
+        }
+
+        var weightBufferBytes: Int {
+            switch self {
+            case .qwen35(let e): return e.weightBufferBytes
+            case .lfm3(let e): return e.weightBufferBytes
+            }
+        }
+
+        var isZeroCopyMmap: Bool {
+            switch self {
+            case .qwen35(let e): return e.isZeroCopyMmap
+            case .lfm3(let e): return e.isZeroCopyMmap
+            }
+        }
+
+        var prefillStepSize: Int {
+            switch self {
+            case .qwen35: return Qwen35MetalEngine.prefillChunkSize
+            case .lfm3: return LFM3MetalEngine.prefillChunkSize
+            }
+        }
+
+        func generate(
+            promptTokens: [Int],
+            stopTokenIDs: [Int],
+            maxTokens: Int,
+            cachePrefixLength: Int
+        ) throws -> (tokens: [Int], completedByStop: Bool, stopReason: String, prefillSeconds: Double, decodeSeconds: Double) {
+            switch self {
+            case .qwen35(let e):
+                let gen = try e.generate(
+                    promptTokens: promptTokens,
+                    stopTokenIDs: stopTokenIDs,
+                    maxTokens: maxTokens,
+                    cachePrefixLength: cachePrefixLength
+                )
+                return (gen.tokens, gen.stopReason == .stop, gen.stopReason.rawValue, gen.prefillSeconds, gen.decodeSeconds)
+            case .lfm3(let e):
+                let gen = try e.generate(
+                    promptTokens: promptTokens,
+                    stopTokenIDs: stopTokenIDs,
+                    maxTokens: maxTokens,
+                    cachePrefixLength: cachePrefixLength
+                )
+                return (gen.tokens, gen.stopReason == .stop, gen.stopReason.rawValue, gen.prefillSeconds, gen.decodeSeconds)
+            }
+        }
+    }
+
+    private let backend: Backend
     private let tokenizer: any MLXLMCommon.Tokenizer
     private let model: CleanupMLXEvaluation.Model
     private let stopTokenIDs: [Int]
     private let staticPrefixLength: Int
+
+    static func supports(_ model: CleanupMLXEvaluation.Model) -> Bool {
+        switch model {
+        case .qwen08, .qwen, .lfm3: return true
+        default: return false
+        }
+    }
+
+    static func capacityErrorDetails(_ error: Error) -> (promptTokens: Int, maxTokens: Int, capacity: Int)? {
+        if case Qwen35MetalError.exceedsCapacity(let p, let m, let c) = error {
+            return (p, m, c)
+        }
+        if case LFM3MetalError.exceedsCapacity(let p, let m, let c) = error {
+            return (p, m, c)
+        }
+        return nil
+    }
+
+    static func isRuntimeError(_ error: Error) -> Bool {
+        error is Qwen35MetalError || error is LFM3MetalError
+    }
 
     init(directory: URL, descriptor: ManagedCleanupModel, model: CleanupMLXEvaluation.Model) async throws {
         try descriptor.validate(modelURL: directory.appendingPathComponent(descriptor.modelFilename))
         self.model = model
         self.tokenizer = try await CleanupHFTokenizerLoader().load(from: directory)
         try Task.checkCancellation()
-        self.engine = try Qwen35MetalEngine(directory: directory)
+        switch model {
+        case .qwen08, .qwen:
+            self.backend = .qwen35(try Qwen35MetalEngine(directory: directory))
+        case .lfm3:
+            self.backend = .lfm3(try LFM3MetalEngine(directory: directory))
+        default:
+            throw NSError(domain: "CleanupMetalEvaluation", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Unsupported Metal cleanup model \(model.rawValue)",
+            ])
+        }
         var stops: [Int] = []
         if let stopID = tokenizer.convertTokenToId(model.stop) {
             stops.append(stopID)
         }
-        if !stops.contains(engine.eosTokenID) {
-            stops.append(engine.eosTokenID)
+        if !stops.contains(backend.eosTokenID) {
+            stops.append(backend.eosTokenID)
         }
         self.stopTokenIDs = stops
         // Compute exact common system-prompt prefix length across different user inputs / app contexts.
@@ -35,8 +125,8 @@ actor CleanupMetalEvaluation {
         self.staticPrefixLength = common
     }
 
-    var weightBufferBytes: Int { engine.weightBufferBytes }
-    var isZeroCopyMmap: Bool { engine.isZeroCopyMmap }
+    var weightBufferBytes: Int { backend.weightBufferBytes }
+    var isZeroCopyMmap: Bool { backend.isZeroCopyMmap }
 
     func process(_ text: String, context: String?, maxTokens: Int = 1024) async throws -> CleanupMLXEvaluation.Result {
         let start = Date()
@@ -46,7 +136,7 @@ actor CleanupMetalEvaluation {
         let tokenizeSeconds = Date().timeIntervalSince(start)
         try Task.checkCancellation()
 
-        let gen = try engine.generate(
+        let gen = try backend.generate(
             promptTokens: ids,
             stopTokenIDs: stopTokenIDs,
             maxTokens: maxTokens,
@@ -55,7 +145,7 @@ actor CleanupMetalEvaluation {
         try Task.checkCancellation()
 
         let raw = tokenizer.decode(tokenIds: gen.tokens, skipSpecialTokens: false)
-        let guarded = MuesliCleanupV2Prompt.guardResult(raw, input: text, generationCompleted: gen.stopReason == .stop)
+        let guarded = MuesliCleanupV2Prompt.guardResult(raw, input: text, generationCompleted: gen.completedByStop)
         return CleanupMLXEvaluation.Result(
             raw: raw,
             output: guarded.text,
@@ -66,11 +156,11 @@ actor CleanupMetalEvaluation {
             decodeSeconds: gen.decodeSeconds,
             inputTokens: ids.count,
             outputTokens: gen.tokens.count,
-            stopReason: gen.stopReason.rawValue,
+            stopReason: gen.stopReason,
             startedAt: start,
             thermalStateBefore: thermalBefore,
             thermalStateAfter: ProcessInfo.processInfo.thermalState.rawValue,
-            prefillStepSize: Qwen35MetalEngine.prefillChunkSize
+            prefillStepSize: backend.prefillStepSize
         )
     }
 }

@@ -1,7 +1,6 @@
 import MuesliCore
 import Foundation
 import MuesliLLM
-import Qwen35Metal
 
 enum Qwen3PostProcessorLogging {
     private static let verboseEnv = "MUESLI_DEBUG_POSTPROC_LOGS"
@@ -409,7 +408,7 @@ private actor Qwen3PostProcessorManager {
                 // Validate against whichever build is installed; models update without an app release.
                 let slot = CleanupModelSlot.slot(id: slotID)!
                 let release = CleanupModelInstallation.installedRelease(for: slot, in: directory) ?? slot.bundled
-                let preferMetal = (model == .qwen08 || model == .qwen)
+                let preferMetal = CleanupMetalEvaluation.supports(model)
                     && ProcessInfo.processInfo.environment["MUESLI_CLEANUP_RUNTIME"] != "mlx"
                 if preferMetal {
                     do {
@@ -438,6 +437,7 @@ private actor Qwen3PostProcessorManager {
         let slotID: String
         let model: CleanupMLXEvaluation.Model
         switch inputFormat {
+        case .muesliTrainedV12LFM: (slotID, model) = (CleanupModelSlot.proLFMID, .lfm3)
         case .muesliTrainedV12Qwen08: (slotID, model) = (CleanupModelSlot.liteID, .qwen08)
         case .muesliTrainedV12Qwen: (slotID, model) = (CleanupModelSlot.proQwenID, .qwen)
         default:
@@ -470,8 +470,8 @@ private actor Qwen3PostProcessorManager {
                         _ = try await activeMetal.process("Hello.", context: nil, maxTokens: 16)
                     } catch is CancellationError {
                         throw CancellationError()
-                    } catch let metalError as Qwen35MetalError {
-                        Qwen3PostProcessorLogging.logVerbose("cleanup runtime=metal_warmup_fallback_to_mlx error=\(metalError.localizedDescription)")
+                    } catch where CleanupMetalEvaluation.isRuntimeError(error) {
+                        Qwen3PostProcessorLogging.logVerbose("cleanup runtime=metal_warmup_fallback_to_mlx error=\(error.localizedDescription)")
                         let fallback = try await fallbackMetalToMLX()
                         _ = try await fallback.process("Hello.", context: nil, maxTokens: 16)
                     }
@@ -517,18 +517,22 @@ private actor Qwen3PostProcessorManager {
                         return Qwen3PostProcessor.Result(text: result.output, rawOutput: result.raw, didFallback: result.didFallback)
                     } catch is CancellationError {
                         throw CancellationError()
-                    } catch Qwen35MetalError.exceedsCapacity(let promptTok, let maxTok, let cap) {
-                        // One-shot MLX fallback for oversized prompts; keep Metal active for normal dictations.
-                        Qwen3PostProcessorLogging.logVerbose("cleanup runtime=metal_capacity_one_shot_mlx prompt_tokens=\(promptTok) max_tokens=\(maxTok) capacity=\(cap)")
-                        let oneShotMLX = try await makeMLXCleanupFallback()
-                        let result = try await oneShotMLX.process(text, context: appContext)
-                        try Task.checkCancellation()
-                        Qwen3PostProcessorLogging.logVerbose("cleanup runtime=mlx_one_shot generation_seconds=\(result.seconds) prefill_seconds=\(result.prefillSeconds) decode_seconds=\(result.decodeSeconds) output_tokens=\(result.outputTokens) stop=\(result.stopReason)")
-                        await inferenceGate.release()
-                        return Qwen3PostProcessor.Result(text: result.output, rawOutput: result.raw, didFallback: result.didFallback)
-                    } catch let metalError as Qwen35MetalError {
-                        Qwen3PostProcessorLogging.logVerbose("cleanup runtime=metal_process_fallback_to_mlx error=\(metalError.localizedDescription)")
-                        _ = try await fallbackMetalToMLX()
+                    } catch {
+                        if let cap = CleanupMetalEvaluation.capacityErrorDetails(error) {
+                            // One-shot MLX fallback for oversized prompts; keep Metal active for normal dictations.
+                            Qwen3PostProcessorLogging.logVerbose("cleanup runtime=metal_capacity_one_shot_mlx prompt_tokens=\(cap.promptTokens) max_tokens=\(cap.maxTokens) capacity=\(cap.capacity)")
+                            let oneShotMLX = try await makeMLXCleanupFallback()
+                            let result = try await oneShotMLX.process(text, context: appContext)
+                            try Task.checkCancellation()
+                            Qwen3PostProcessorLogging.logVerbose("cleanup runtime=mlx_one_shot generation_seconds=\(result.seconds) prefill_seconds=\(result.prefillSeconds) decode_seconds=\(result.decodeSeconds) output_tokens=\(result.outputTokens) stop=\(result.stopReason)")
+                            await inferenceGate.release()
+                            return Qwen3PostProcessor.Result(text: result.output, rawOutput: result.raw, didFallback: result.didFallback)
+                        } else if CleanupMetalEvaluation.isRuntimeError(error) {
+                            Qwen3PostProcessorLogging.logVerbose("cleanup runtime=metal_process_fallback_to_mlx error=\(error.localizedDescription)")
+                            _ = try await fallbackMetalToMLX()
+                        } else {
+                            throw error
+                        }
                     }
                 }
                 guard let mlx else { throw CancellationError() }
