@@ -116,12 +116,15 @@ enum OnboardingFlow {
         for useCase: OnboardingUseCase,
         currentStepIndex: Int,
         orderedStepCount: Int,
-        hasCompletedPermissionsStep: Bool = false
+        hasCompletedPermissionsStep: Bool = false,
+        hadPushToTalkPermissionsAtLaunch: Bool = false
     ) -> PermissionAdvanceAction {
         if hasCompletedPermissionsStep {
             return currentStepIndex == orderedStepCount - 1 ? .finish : .next
         }
-        if useCase.includesPushToTalk { return .restartForDictationTest }
+        if useCase.includesPushToTalk && !hadPushToTalkPermissionsAtLaunch {
+            return .restartForDictationTest
+        }
         if currentStepIndex == orderedStepCount - 1 { return .finish }
         return .next
     }
@@ -177,6 +180,19 @@ enum OnboardingFlow {
             steps += [Step.meetingSummary.rawValue, Step.calendarAccess.rawValue]
         }
         return steps
+    }
+
+    /// Preserves a saved import-apps step during initialization until async
+    /// external-app detection finishes instead of normalizing it away upfront.
+    static func initialNormalizedStep(
+        _ step: Int,
+        for useCase: OnboardingUseCase
+    ) -> Int {
+        normalizedStep(
+            step,
+            for: useCase,
+            includeImportApps: step == Step.importApps.rawValue
+        )
     }
 
     static func normalizedStep(

@@ -113,10 +113,15 @@ struct ExternalAppImportSelection: Equatable, Sendable {
 
     static func wordSelectionKey(for word: CustomWord) -> String {
         let normalizedWord = CustomWordDictionaryCodec.normalizedWordKey(word.word)
-        let normalizedReplacement = (word.replacement ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return "\(word.kind.rawValue)::\(normalizedWord)::\(normalizedReplacement)"
+        let replacementKey: String
+        if word.kind == .shortcut {
+            replacementKey = word.replacement ?? ""
+        } else {
+            replacementKey = (word.replacement ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        }
+        return "\(word.kind.rawValue)::\(normalizedWord)::\(replacementKey)"
     }
 
     static func shortcutPhraseKey(for word: CustomWord) -> String {
@@ -156,8 +161,19 @@ struct ExternalAppImportSelection: Equatable, Sendable {
         payload.words.filter { isWordSelected($0) }.count
     }
 
-    func filtering(_ payload: ExternalAppImportPayload) -> ExternalAppImportPayload {
-        let filteredWords = payload.words.filter { isWordSelected($0) }
+    func filtering(
+        _ payload: ExternalAppImportPayload,
+        reviewedWords: [CustomWord]? = nil
+    ) -> ExternalAppImportPayload {
+        let allowedKeys: Set<String>? = reviewedWords.map { words in
+            Set(words.filter { isWordSelected($0) }.map(Self.wordSelectionKey(for:)))
+        }
+        let filteredWords = payload.words.filter { word in
+            if let allowedKeys {
+                return allowedKeys.contains(Self.wordSelectionKey(for: word))
+            }
+            return isWordSelected(word)
+        }
         let shortcutCount = filteredWords.filter { $0.kind == .shortcut }.count
         let vocabCount = filteredWords.filter { $0.kind == .vocabulary }.count
         return ExternalAppImportPayload(
@@ -230,21 +246,23 @@ enum ExternalShortcutConflictResolver {
                 let phraseKey = ExternalAppImportSelection.shortcutPhraseKey(for: word)
                 let itemKey = ExternalAppImportSelection.wordSelectionKey(for: word)
                 guard !phraseKey.isEmpty else { continue }
-                let incomingReplacement = (word.replacement ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let incomingReplacement = word.replacement ?? ""
 
                 if let existing = existingShortcutsByPhrase[phraseKey] {
-                    let existingReplacement = (existing.replacement ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let existingReplacement = existing.replacement ?? ""
                     if existingReplacement == incomingReplacement {
                         appConflicts[itemKey] = .alreadyInMuesli
                     } else {
-                        appConflicts[itemKey] = .existingMuesliShortcut(currentReplacement: existingReplacement)
+                        appConflicts[itemKey] = .existingMuesliShortcut(
+                            currentReplacement: existingReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
                     }
                     selection.setWord(word, selected: false)
                     continue
                 }
 
                 if let winner = winningShortcutByPhrase[phraseKey] {
-                    let winnerReplacement = (winner.word.replacement ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let winnerReplacement = winner.word.replacement ?? ""
                     if winnerReplacement == incomingReplacement {
                         appConflicts[itemKey] = .duplicateInOtherApp(
                             appKind: winner.app.kind,
@@ -254,7 +272,7 @@ enum ExternalShortcutConflictResolver {
                         appConflicts[itemKey] = .otherAppShortcut(
                             appKind: winner.app.kind,
                             appName: winner.app.kind.displayName,
-                            otherReplacement: winnerReplacement
+                            otherReplacement: winnerReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
                         )
                     }
                     selection.setWord(word, selected: false)
@@ -497,6 +515,33 @@ enum ExternalAppMigrationDiscovery {
         ) != nil
     }
 
+    /// Lightweight filesystem-only presence check for step ordering before the user
+    /// reaches the Import screen. Never opens or reads private SQLite contents.
+    static func hasPotentialImportableApps(
+        applicationDirectories: [URL] = defaultApplicationDirectories,
+        applicationSupportDirectory: URL = defaultApplicationSupportDirectory,
+        bundleURLResolver: (String) -> URL? = defaultBundleURLResolver
+    ) -> Bool {
+        if isGranolaDetected(
+            applicationDirectories: applicationDirectories,
+            applicationSupportDirectory: applicationSupportDirectory,
+            bundleURLResolver: bundleURLResolver
+        ) {
+            return true
+        }
+        if let wisprSupport = findSupportDirectory(
+            for: .wisprFlow,
+            applicationSupportDirectory: applicationSupportDirectory
+        ) {
+            let sqliteURL = wisprSupport.appendingPathComponent("flow.sqlite")
+            if let fileSize = (try? sqliteURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+               fileSize > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     static func detectInstalledApps(
         applicationDirectories: [URL] = defaultApplicationDirectories,
         applicationSupportDirectory: URL = defaultApplicationSupportDirectory,
@@ -685,17 +730,16 @@ enum ExternalAppMigrationDiscovery {
             let phrase = String(cString: phraseCStr).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !phrase.isEmpty else { continue }
 
-            let replacement: String?
-            if let replCStr = sqlite3_column_text(statement, 1) {
-                let trimmed = String(cString: replCStr).trimmingCharacters(in: .whitespacesAndNewlines)
-                replacement = trimmed.isEmpty ? nil : trimmed
-            } else {
-                replacement = nil
+            let rawReplacement = sqlite3_column_text(statement, 1).map { String(cString: $0) }
+            let trimmedReplacement = rawReplacement.flatMap { value -> String? in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
             }
             let isSnippet = sqlite3_column_int(statement, 2) != 0
 
-            if isSnippet, let replacement {
-                if isWisprReferralShortcut(phrase: phrase, replacement: replacement) {
+            if isSnippet {
+                guard let rawReplacement, !rawReplacement.isEmpty else { continue }
+                if isWisprReferralShortcut(phrase: phrase, replacement: rawReplacement) {
                     continue
                 }
                 let normalizedPhrase = CustomWordDictionaryCodec.normalizedWordKey(phrase)
@@ -704,15 +748,15 @@ enum ExternalAppMigrationDiscovery {
                 guard seenShortcutPhrases.insert(normalizedPhrase).inserted else { continue }
                 rawWords.append(CustomWord(
                     word: phrase,
-                    replacement: replacement,
+                    replacement: rawReplacement,
                     kind: .shortcut,
                     importSource: importSource
                 ))
                 shortcutCount += 1
-            } else if let replacement, phrase.caseInsensitiveCompare(replacement) != .orderedSame {
+            } else if let trimmedReplacement, phrase.caseInsensitiveCompare(trimmedReplacement) != .orderedSame {
                 rawWords.append(CustomWord(
                     word: phrase,
-                    replacement: replacement,
+                    replacement: trimmedReplacement,
                     kind: .vocabulary,
                     importSource: importSource
                 ))
@@ -732,17 +776,33 @@ enum ExternalAppMigrationDiscovery {
     }
 
     /// Excludes Wispr Flow's built-in referral link shortcut (e.g. `wisprflow.ai/r/...`)
-    /// so migrating users do not bring promotional snippets into muesli.
+    /// so migrating users do not bring promotional snippets into muesli, while keeping
+    /// legitimate links or references to Wispr's site or documentation.
     static func isWisprReferralShortcut(phrase: String, replacement: String) -> Bool {
         let lowerReplacement = replacement.lowercased()
         let lowerPhrase = phrase.lowercased()
-        let promotionalHosts = ["wisprflow.ai", "wispr.ai", "trywispr.com", "wispr.flow"]
-        if promotionalHosts.contains(where: { lowerReplacement.contains($0) }) {
+        let referralURLMarkers = [
+            "wisprflow.ai/r/",
+            "ref.wisprflow.ai",
+            "wispr.ai/r/",
+            "trywispr.com/r/",
+            "wispr.flow/r/",
+        ]
+        if referralURLMarkers.contains(where: { lowerReplacement.contains($0) }) {
             return true
         }
-        if lowerPhrase.contains("wispr"),
-           (lowerReplacement.contains("http://") || lowerReplacement.contains("https://")
-            || lowerReplacement.contains("referral") || lowerReplacement.contains("free month")) {
+        let wisprDomains = ["wisprflow.ai", "wispr.ai", "trywispr.com", "wispr.flow"]
+        let mentionsWisprDomain = wisprDomains.contains(where: { lowerReplacement.contains($0) })
+        let hasReferralCue = lowerReplacement.contains("referral")
+            || lowerReplacement.contains("free month")
+            || lowerReplacement.contains("?ref=")
+            || lowerReplacement.contains("&ref=")
+            || lowerReplacement.contains("invite")
+        if mentionsWisprDomain && (hasReferralCue || lowerPhrase.contains("referral") || lowerPhrase.contains("invite")) {
+            return true
+        }
+        if lowerPhrase.contains("wispr")
+            && (lowerPhrase.contains("referral") || lowerPhrase.contains("invite") || hasReferralCue) {
             return true
         }
         return false

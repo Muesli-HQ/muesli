@@ -797,4 +797,177 @@ struct OnboardingFlowTests {
         #expect(filtered.words.map(\.word) == ["Muesli"])
     }
 
+    @Test("Already-authorized push-to-talk launches skip redundant permission restart")
+    func permissionAdvanceSkipsRestartWhenAlreadyAuthorizedAtLaunch() {
+        #expect(
+            OnboardingFlow.permissionAdvanceAction(
+                for: .dictation,
+                currentStepIndex: 3,
+                orderedStepCount: 5,
+                hasCompletedPermissionsStep: false,
+                hadPushToTalkPermissionsAtLaunch: false
+            ) == .restartForDictationTest
+        )
+        #expect(
+            OnboardingFlow.permissionAdvanceAction(
+                for: .dictation,
+                currentStepIndex: 3,
+                orderedStepCount: 5,
+                hasCompletedPermissionsStep: false,
+                hadPushToTalkPermissionsAtLaunch: true
+            ) == .next
+        )
+        #expect(
+            OnboardingFlow.permissionAdvanceAction(
+                for: .voiceNotes,
+                currentStepIndex: 3,
+                orderedStepCount: 5,
+                hasCompletedPermissionsStep: false,
+                hadPushToTalkPermissionsAtLaunch: true
+            ) == .next
+        )
+    }
+
+    @Test("Saved import step is preserved across onboarding reopen until detection runs")
+    func initialNormalizedStepPreservesSavedImportStep() {
+        #expect(
+            OnboardingFlow.initialNormalizedStep(
+                OnboardingFlow.Step.importApps.rawValue,
+                for: .dictation
+            ) == OnboardingFlow.Step.importApps.rawValue
+        )
+        #expect(
+            OnboardingFlow.initialNormalizedStep(
+                OnboardingFlow.Step.importApps.rawValue,
+                for: .everything
+            ) == OnboardingFlow.Step.importApps.rawValue
+        )
+        #expect(
+            OnboardingFlow.initialNormalizedStep(
+                OnboardingFlow.Step.dictationTest.rawValue,
+                for: .dictation
+            ) == OnboardingFlow.Step.dictationTest.rawValue
+        )
+    }
+
+    @Test("Wispr snippet import preserves literal indentation, trailing newlines, and whitespace-only expansions")
+    func wisprSnippetImportPreservesLiteralWhitespace() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wispr-whitespace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sqliteURL = tempDir.appendingPathComponent("flow.sqlite")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(sqliteURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE Dictionary (
+            phrase TEXT,
+            replacement TEXT,
+            isSnippet INTEGER,
+            isDeleted INTEGER,
+            frequencyUsed INTEGER
+        );
+        INSERT INTO Dictionary VALUES ('sig block', '  Best,\n  Pranav\n', 1, 0, 5);
+        INSERT INTO Dictionary VALUES ('four spaces', '    ', 1, 0, 3);
+        INSERT INTO Dictionary VALUES ('empty snippet', '', 1, 0, 1);
+        INSERT INTO Dictionary VALUES ('wispr docs', 'https://docs.wisprflow.ai/shortcuts', 1, 0, 2);
+        INSERT INTO Dictionary VALUES ('wispr referral', 'https://wisprflow.ai/r/CODE123', 1, 0, 9);
+        """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+
+        let parsed = ExternalAppMigrationDiscovery.readWisprFlowDictionary(at: sqliteURL)
+        #expect(parsed.shortcutCount == 3)
+        #expect(parsed.vocabularyCount == 0)
+        #expect(parsed.correctionCount == 0)
+
+        let byWord = Dictionary(uniqueKeysWithValues: parsed.words.map { ($0.word, $0) })
+        #expect(byWord["sig block"]?.replacement == "  Best,\n  Pranav\n")
+        #expect(byWord["sig block"]?.kind == .shortcut)
+        #expect(byWord["four spaces"]?.replacement == "    ")
+        #expect(byWord["four spaces"]?.kind == .shortcut)
+        #expect(byWord["empty snippet"] == nil)
+        #expect(byWord["wispr docs"]?.replacement == "https://docs.wisprflow.ai/shortcuts")
+        #expect(byWord["wispr referral"] == nil)
+    }
+
+    @Test("Wispr referral filter targets referral links while preserving ordinary Wispr URLs")
+    func wisprReferralFilterIsTargeted() {
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "my referral",
+            replacement: "https://wisprflow.ai/r/PRANAV123"
+        ))
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "share app",
+            replacement: "https://ref.wisprflow.ai/abc"
+        ))
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr invite",
+            replacement: "Try Wispr Flow for a free month: https://wisprflow.ai/download"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr docs",
+            replacement: "https://docs.wisprflow.ai/getting-started"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "support email",
+            replacement: "support@wisprflow.ai"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr home",
+            replacement: "https://wisprflow.ai"
+        ))
+    }
+
+    @Test("Lightweight app presence check detects Wispr and Granola without opening SQLite")
+    func lightweightPresenceCheckDoesNotRequireReadableSQLite() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-presence-\(UUID().uuidString)", isDirectory: true)
+        let appDir = tempDir.appendingPathComponent("Apps", isDirectory: true)
+        let supportDir = tempDir.appendingPathComponent("Support", isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        #expect(!ExternalAppMigrationDiscovery.hasPotentialImportableApps(
+            applicationDirectories: [appDir],
+            applicationSupportDirectory: supportDir,
+            bundleURLResolver: { _ in nil }
+        ))
+
+        let wisprSupport = supportDir.appendingPathComponent("Wispr Flow", isDirectory: true)
+        try FileManager.default.createDirectory(at: wisprSupport, withIntermediateDirectories: true)
+        // Non-SQLite placeholder bytes prove presence check only inspects filesystem metadata.
+        try Data("placeholder".utf8).write(to: wisprSupport.appendingPathComponent("flow.sqlite"))
+
+        #expect(ExternalAppMigrationDiscovery.hasPotentialImportableApps(
+            applicationDirectories: [appDir],
+            applicationSupportDirectory: supportDir,
+            bundleURLResolver: { _ in nil }
+        ))
+    }
+
+    @Test("Reviewed selection filtering ignores modified shortcuts on fresh re-read")
+    func reviewedSelectionFilteringBlocksUnreviewedChanges() {
+        let reviewedWord = CustomWord(word: "Muesli", kind: .vocabulary, importSource: "Wispr Flow")
+        let reviewedShortcut = CustomWord(word: "my email", replacement: "old@example.com", kind: .shortcut, importSource: "Wispr Flow")
+        var selection = ExternalAppImportSelection()
+        selection.setWord(reviewedShortcut, selected: false)
+
+        let freshPayload = ExternalAppImportPayload(
+            words: [
+                CustomWord(word: "Muesli", kind: .vocabulary, importSource: "Wispr Flow"),
+                CustomWord(word: "my email", replacement: "edited@example.com", kind: .shortcut, importSource: "Wispr Flow"),
+                CustomWord(word: "brand new", replacement: "https://example.com", kind: .shortcut, importSource: "Wispr Flow"),
+            ],
+            vocabularyCount: 1,
+            correctionCount: 0,
+            shortcutCount: 2
+        )
+
+        let filtered = selection.filtering(freshPayload, reviewedWords: [reviewedWord, reviewedShortcut])
+        #expect(filtered.words.map(\.word) == ["Muesli"])
+    }
+
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import AudioGraphExceptionBridge
 import CoreAudio
 import Observation
 import SwiftUI
@@ -37,20 +38,18 @@ final class OnboardingMicLevelMonitor {
         isMonitoring = true
 
         engineQueue.async { [weak self, audioEngine, deviceID] in
-            let inputNode = audioEngine.inputNode
-            if let deviceID, let audioUnit = inputNode.audioUnit {
-                var targetDeviceID = deviceID
-                AudioUnitSetProperty(
-                    audioUnit,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &targetDeviceID,
-                    UInt32(MemoryLayout<AudioObjectID>.size)
-                )
+            if let deviceID, let error = MuesliAudioGraphSetInputDevice(audioEngine, deviceID) {
+                fputs("[onboarding-mic-monitor] set input device failed: \(error.localizedDescription)\n", stderr)
+                Task { @MainActor [weak self] in
+                    self?.stopPassiveEngineOnly()
+                }
+                return
             }
-            let inputFormat = inputNode.inputFormat(forBus: 0)
-            guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
+            let inputState = MuesliAudioGraphReadInputState(audioEngine)
+            guard inputState.error == nil,
+                  let inputFormat = inputState.outputFormat,
+                  inputFormat.channelCount > 0,
+                  inputFormat.sampleRate > 0 else {
                 Task { @MainActor [weak self] in
                     self?.stopPassiveEngineOnly()
                 }
@@ -59,19 +58,23 @@ final class OnboardingMicLevelMonitor {
 
             // Passing `format: nil` matches the hardware bus format directly and avoids
             // format-mismatch exceptions when switching external microphones.
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            let tapError = MuesliAudioGraphInstallInputTap(audioEngine, 0, 1024, nil) { [weak self] buffer, _ in
                 let decibels = Self.rmsDecibels(from: buffer)
                 Task { @MainActor [weak self] in
                     guard let self, !self.isUsingActiveDictationPower else { return }
                     self.applyDecibels(decibels)
                 }
             }
+            if tapError != nil {
+                Task { @MainActor [weak self] in
+                    self?.stopPassiveEngineOnly()
+                }
+                return
+            }
 
-            do {
-                audioEngine.prepare()
-                try audioEngine.start()
-            } catch {
-                inputNode.removeTap(onBus: 0)
+            if MuesliAudioGraphPrepareEngine(audioEngine) != nil
+                || MuesliAudioGraphStartEngine(audioEngine) != nil {
+                _ = MuesliAudioGraphRemoveInputTap(audioEngine, 0)
                 Task { @MainActor [weak self] in
                     self?.stopPassiveEngineOnly()
                 }
@@ -121,8 +124,8 @@ final class OnboardingMicLevelMonitor {
         guard let audioEngine = engine else { return }
         engine = nil
         engineQueue.async {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
+            _ = MuesliAudioGraphStopEngine(audioEngine)
+            _ = MuesliAudioGraphRemoveInputTap(audioEngine, 0)
         }
     }
 

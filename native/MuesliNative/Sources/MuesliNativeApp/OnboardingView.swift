@@ -64,6 +64,8 @@ struct OnboardingView: View {
 
     // External app migration
     @State private var detectedExternalApps: [DetectedExternalApp] = []
+    @State private var hasPotentialExternalApps: Bool
+    @State private var hasLoadedExternalAppPayloads = false
     @State private var hasScannedExternalApps = false
     @State private var externalAppScanTask: Task<Void, Never>?
     @State private var externalAppImportStates: [ExternalDictationAppKind: ExternalAppImportState] = [:]
@@ -103,7 +105,17 @@ struct OnboardingView: View {
     }()
 
     private var hasDetectedExternalApps: Bool {
-        !detectedExternalApps.isEmpty
+        hasLoadedExternalAppPayloads ? !detectedExternalApps.isEmpty : hasPotentialExternalApps
+    }
+
+    private var currentPermissionAdvanceAction: OnboardingFlow.PermissionAdvanceAction {
+        OnboardingFlow.permissionAdvanceAction(
+            for: selectedUseCase,
+            currentStepIndex: currentStepIndex,
+            orderedStepCount: orderedSteps.count,
+            hasCompletedPermissionsStep: hasCompletedPermissionsStep,
+            hadPushToTalkPermissionsAtLaunch: controller.hadPushToTalkPermissionsAtLaunch(for: selectedUseCase)
+        )
     }
 
     private var orderedSteps: [Int] {
@@ -167,9 +179,10 @@ struct OnboardingView: View {
             initialBackend: initialBackend,
             resolvedBackend: sanitizedInitialBackend
         )
-        let effectiveInitialStep = OnboardingFlow.normalizedStep(modelGatedInitialStep, for: initialUseCase)
+        let effectiveInitialStep = OnboardingFlow.initialNormalizedStep(modelGatedInitialStep, for: initialUseCase)
 
         _currentStep = State(initialValue: effectiveInitialStep)
+        _hasPotentialExternalApps = State(initialValue: effectiveInitialStep == OnboardingFlow.Step.importApps.rawValue)
         _hasCompletedPermissionsStep = State(initialValue: OnboardingFlow.hasCompletedPermissionsStep(
             resumingAt: effectiveInitialStep
         ))
@@ -341,12 +354,7 @@ struct OnboardingView: View {
                 goToNextStep()
             }
         case 3:
-            let action = OnboardingFlow.permissionAdvanceAction(
-                for: selectedUseCase,
-                currentStepIndex: currentStepIndex,
-                orderedStepCount: orderedSteps.count,
-                hasCompletedPermissionsStep: hasCompletedPermissionsStep
-            )
+            let action = currentPermissionAdvanceAction
             let title = action == .restartForDictationTest
                 ? "Restart & Test"
                 : (currentStepIndex == orderedSteps.count - 1 ? "Finish" : "Continue")
@@ -1177,12 +1185,7 @@ struct OnboardingView: View {
                 }
             } else {
                 // All granted
-                let needsRestart = OnboardingFlow.permissionAdvanceAction(
-                    for: selectedUseCase,
-                    currentStepIndex: currentStepIndex,
-                    orderedStepCount: orderedSteps.count,
-                    hasCompletedPermissionsStep: hasCompletedPermissionsStep
-                ) == .restartForDictationTest
+                let needsRestart = currentPermissionAdvanceAction == .restartForDictationTest
                 VStack(spacing: MuesliTheme.spacing8) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 48))
@@ -1352,12 +1355,7 @@ struct OnboardingView: View {
     }
 
     private func schedulePermissionAdvanceIfReady() {
-        let requiresRestart = OnboardingFlow.permissionAdvanceAction(
-            for: selectedUseCase,
-            currentStepIndex: currentStepIndex,
-            orderedStepCount: orderedSteps.count,
-            hasCompletedPermissionsStep: hasCompletedPermissionsStep
-        ) == .restartForDictationTest
+        let requiresRestart = currentPermissionAdvanceAction == .restartForDictationTest
         guard OnboardingFlow.shouldSchedulePermissionAdvance(
             currentStep: currentStep,
             requiredPermissionsGranted: requiredPermissionsGranted,
@@ -1392,19 +1390,15 @@ struct OnboardingView: View {
     private func advancePastPermissions() {
         cancelScheduledPermissionAdvance()
         controller.dismissSystemPermissionGuide()
-        let action = OnboardingFlow.permissionAdvanceAction(
-            for: selectedUseCase,
-            currentStepIndex: currentStepIndex,
-            orderedStepCount: orderedSteps.count,
-            hasCompletedPermissionsStep: hasCompletedPermissionsStep
-        )
-        hasCompletedPermissionsStep = true
+        let action = currentPermissionAdvanceAction
         switch action {
         case .restartForDictationTest:
             saveProgressAndRestart()
         case .finish:
+            hasCompletedPermissionsStep = true
             finishOnboarding(withKey: false)
         case .next:
+            hasCompletedPermissionsStep = true
             goToNextStep()
         }
     }
@@ -1514,7 +1508,10 @@ struct OnboardingView: View {
 
     private func saveProgressAndRestart() {
         saveProgress(atStep: Self.dictationTestStep)
-        controller.relaunchApp()
+        controller.relaunchApp {
+            hasCompletedPermissionsStep = false
+            saveProgress(atStep: Self.permissionsStep)
+        }
     }
 
     private func openSystemSettingsForPermission(at permissionIndex: Int) {
@@ -1686,11 +1683,15 @@ struct OnboardingView: View {
                         devices: audioInputDevices,
                         selectedDeviceUID: appState.config.dictationInputDeviceUID,
                         onSelectDevice: { uid in
-                            controller.selectDictationInputDeviceUID(uid)
-                            micMonitor.stop()
-                            if !isDictationTesting {
-                                let targetID = uid.flatMap { id in audioInputDevices.first(where: { $0.uid == id })?.deviceID }
-                                micMonitor.startPassivePreview(deviceID: targetID)
+                            Task { @MainActor in
+                                audioInputDevices = await controller.refreshDictationInputDevices()
+                                guard await controller.applySettingFromUI("dictation_microphone", value: uid ?? "automatic") else {
+                                    return
+                                }
+                                micMonitor.stop()
+                                if !isDictationTesting, currentStep == Self.dictationTestStep {
+                                    startPassiveMicPreview()
+                                }
                             }
                         }
                     )
@@ -1806,13 +1807,21 @@ struct OnboardingView: View {
             }
             .padding(.top, MuesliTheme.spacing24)
 
-            ScrollView {
-                VStack(spacing: MuesliTheme.spacing12) {
-                    ForEach(detectedExternalApps) { app in
-                        externalAppImportCard(app)
+            if !hasLoadedExternalAppPayloads && detectedExternalApps.isEmpty {
+                Spacer()
+                ProgressView("Checking installed apps…")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(spacing: MuesliTheme.spacing12) {
+                        ForEach(detectedExternalApps) { app in
+                            externalAppImportCard(app)
+                        }
                     }
+                    .padding(.horizontal, MuesliTheme.spacing32)
                 }
-                .padding(.horizontal, MuesliTheme.spacing32)
             }
 
             Text("Reads local app data on this Mac only. Your other apps are not modified.")
@@ -2128,7 +2137,7 @@ struct OnboardingView: View {
                             }
                         }()
                         Text(conflict.badgeText)
-                            .font(MuesliTheme.metadata())
+                            .font(isWarning ? MuesliTheme.caption() : MuesliTheme.metadata())
                             .foregroundStyle(isWarning ? MuesliTheme.warningText : MuesliTheme.textTertiary)
                             .lineLimit(2)
                     }
@@ -2180,7 +2189,7 @@ struct OnboardingView: View {
                 try ExternalAppMigrationDiscovery.loadFreshPayload(for: app)
             }.value
             try Task.checkCancellation()
-            let filteredPayload = selection.filtering(freshPayload)
+            let filteredPayload = selection.filtering(freshPayload, reviewedWords: app.directPayload?.words)
             guard !hasFinishedOnboarding else { return }
             let outcome = controller.applyExternalAppImport(filteredPayload)
             MuesliMotion.perform(.easeInOut(duration: 0.2)) {
@@ -2222,7 +2231,21 @@ struct OnboardingView: View {
     private func scanExternalAppsIfNeeded() {
         guard !hasScannedExternalApps else { return }
         hasScannedExternalApps = true
-        refreshExternalAppsKeepingActiveStates()
+        if currentStep == OnboardingFlow.Step.importApps.rawValue {
+            refreshExternalAppsKeepingActiveStates()
+            return
+        }
+        externalAppScanTask?.cancel()
+        externalAppScanTask = Task {
+            let hasApps = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.hasPotentialImportableApps()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !hasFinishedOnboarding, !hasLoadedExternalAppPayloads else { return }
+                hasPotentialExternalApps = hasApps
+            }
+        }
     }
 
     private func refreshExternalAppsKeepingActiveStates() {
@@ -2235,7 +2258,21 @@ struct OnboardingView: View {
             await MainActor.run {
                 guard !hasFinishedOnboarding else { return }
                 detectedExternalApps = found
+                hasPotentialExternalApps = !found.isEmpty
+                hasLoadedExternalAppPayloads = true
                 recomputeExternalShortcutConflicts(preservingCustomSelections: true)
+                if found.isEmpty, currentStep == OnboardingFlow.Step.importApps.rawValue {
+                    let fallback = OnboardingFlow.normalizedStep(
+                        currentStep,
+                        for: selectedUseCase,
+                        includeImportApps: false
+                    )
+                    if fallback == Self.dictationTestStep && dictationTestResult != nil {
+                        finishOnboarding(withKey: false)
+                    } else {
+                        currentStep = fallback
+                    }
+                }
             }
         }
     }
