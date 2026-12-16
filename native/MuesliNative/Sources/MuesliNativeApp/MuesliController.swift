@@ -554,6 +554,9 @@ public final class MuesliController: NSObject {
     private var recapClockConfig = ""
     private let meetingNotification = MeetingNotificationController()
     private let meetingSourceWindowLocator = MeetingSourceWindowLocator()
+    private var granolaImportReminderTimer: Timer?
+    private var granolaImportReminderTask: Task<Void, Never>?
+    private var granolaImportReminderWakeObserver: NSObjectProtocol?
 
     private let chatGPTAuth: ChatGPTAuthManager
     private var authCredentialError: String?
@@ -590,6 +593,17 @@ public final class MuesliController: NSObject {
     private var historyWindowController: RecentHistoryWindowController?
     private var preferencesWindowController: PreferencesWindowController?
     private var onboardingWindowController: OnboardingWindowController?
+    private let accessibilityGrantedAtLaunch: Bool = AXIsProcessTrusted()
+    private let inputMonitoringGrantedAtLaunch: Bool = CGPreflightListenEventAccess()
+    private var onRelaunchRefused: (() -> Void)?
+
+    func hadPushToTalkPermissionsAtLaunch(for useCase: OnboardingUseCase) -> Bool {
+        guard useCase.includesPushToTalk else { return true }
+        if useCase.includesDictation {
+            return accessibilityGrantedAtLaunch && inputMonitoringGrantedAtLaunch
+        }
+        return inputMonitoringGrantedAtLaunch
+    }
     private lazy var systemPermissionGuideController: AccessibilityPermissionGuideController = {
         let guide = AccessibilityPermissionGuideController.shared
         guide.onPresentationChanged = { [weak self] presentation in
@@ -1569,6 +1583,7 @@ public final class MuesliController: NSObject {
 
         if canRunMainApp {
             configureRecapClock()
+            evaluateGranolaImportReminderIfNeeded()
             PostInstallChecker.check()
             if let automaticFeatureTour {
                 DispatchQueue.main.async { [weak self] in
@@ -1685,6 +1700,7 @@ public final class MuesliController: NSObject {
         meetingDetectionMonitorStarted = false
         dismissPresentedMeetingDetection()
         meetingNotification.close()
+        stopGranolaImportReminderObservers()
         dictationCorrectionMonitor.cancel()
         if let capture = meetingCapture {
             capture.session.discard()
@@ -1737,8 +1753,133 @@ public final class MuesliController: NSObject {
             syncAppState()
             scheduleICloudSyncAfterLocalChange()
         }
+        cancelGranolaImportReminder()
         analytics.finish(.success)
         return report
+    }
+
+    func scheduleGranolaImportReminder(now: Date = Date()) {
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = Task { [weak self] in
+            let detected = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.isGranolaDetected()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                guard detected else {
+                    self.cancelGranolaImportReminder()
+                    return
+                }
+                let schedule = GranolaImportReminder.makeSchedule(now: now)
+                GranolaImportReminder.save(schedule)
+                self.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+    }
+
+    func cancelGranolaImportReminder() {
+        stopGranolaImportReminderObservers()
+        GranolaImportReminder.clear()
+    }
+
+    func evaluateGranolaImportReminderIfNeeded() {
+        guard !isShuttingDown else { return }
+        guard let schedule = GranolaImportReminder.load() else {
+            stopGranolaImportReminderObservers()
+            return
+        }
+        installGranolaReminderWakeObserverIfNeeded()
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = Task { [weak self] in
+            let granolaApp = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.detectGranola()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                let canPresentNow = !self.isMeetingRecording()
+                    && self.dictationState == .idle
+                    && !self.meetingNotification.isVisible
+                    && !self.appState.isGranolaImportPresented
+                let decision = GranolaImportReminder.decision(
+                    for: schedule,
+                    now: Date(),
+                    granolaDetected: granolaApp != nil,
+                    onboardingCompleted: self.config.hasCompletedOnboarding,
+                    canPresentNow: canPresentNow
+                )
+                switch decision {
+                case .none:
+                    self.stopGranolaImportReminderObservers()
+                case .clearUnavailable:
+                    self.cancelGranolaImportReminder()
+                case .wait(let delay):
+                    self.armGranolaReminderTimer(after: delay)
+                case .deliver:
+                    self.cancelGranolaImportReminder()
+                    let icon = granolaApp.flatMap { ExternalAppIconCache.icon(for: $0) }
+                    _ = self.meetingNotification.show(
+                        promptID: GranolaImportReminder.promptID,
+                        title: GranolaImportReminder.notificationTitle,
+                        subtitle: GranolaImportReminder.notificationSubtitle,
+                        actionLabel: GranolaImportReminder.notificationActionLabel,
+                        opensFromBody: true,
+                        icon: icon,
+                        dismissAfter: 20,
+                        onStartRecording: { [weak self] in
+                            self?.presentGranolaImportInMeetings()
+                        },
+                        onClose: { [weak self] in
+                            self?.showPendingMeetingCompletionNotificationIfPossible()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    func presentGranolaImportInMeetings() {
+        clearSearch()
+        openHistoryWindow(tab: .meetings)
+        appState.isGranolaImportPresented = true
+    }
+
+    private func armGranolaReminderTimer(after interval: TimeInterval) {
+        granolaImportReminderTimer?.invalidate()
+        // Cap timer interval to 1 hour so system sleep/wake drift never misses the 24h boundary.
+        let bounded = min(max(interval, 1), 3600)
+        let timer = Timer.scheduledTimer(withTimeInterval: bounded, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        granolaImportReminderTimer = timer
+    }
+
+    private func installGranolaReminderWakeObserverIfNeeded() {
+        guard granolaImportReminderWakeObserver == nil else { return }
+        granolaImportReminderWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+    }
+
+    private func stopGranolaImportReminderObservers() {
+        granolaImportReminderTimer?.invalidate()
+        granolaImportReminderTimer = nil
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = nil
+        if let observer = granolaImportReminderWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            granolaImportReminderWakeObserver = nil
+        }
     }
 
     var timeTurnerRecapDatabaseURL: URL { dictationStore.resolvedDatabaseURL }
@@ -3627,6 +3768,13 @@ public final class MuesliController: NSObject {
         dictationAudioRoutingController.cachedAvailableInputDevices()
     }
 
+    /// Resolves the input device ID through the same dictation routing policy
+    /// used by `DictationAudioSessionManager` (built-in mic on open-lid AirPods/headphones,
+    /// system default on speakers or closed-lid clamshell, or explicit user choice).
+    func preferredDictationPreviewInputDeviceID() -> AudioObjectID? {
+        dictationAudioRoutingController.preferredInputDeviceIDForDictation()
+    }
+
     func refreshDictationInputDevices() async -> [AudioInputDeviceInfo] {
         await withCheckedContinuation { continuation in
             dictationAudioRoutingController.refreshAvailableInputDevices { devices in
@@ -3799,9 +3947,20 @@ public final class MuesliController: NSObject {
 
     func setSettingFromUI(_ id: String, value: String) {
         Task { @MainActor in
-            do { try await applySetting(id, value: value) }
-            catch is CancellationError { return }
-            catch { presentErrorAlert(title: "Setting could not be changed", message: error.localizedDescription) }
+            _ = await applySettingFromUI(id, value: value)
+        }
+    }
+
+    @discardableResult
+    func applySettingFromUI(_ id: String, value: String) async -> Bool {
+        do {
+            try await applySetting(id, value: value)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            presentErrorAlert(title: "Setting could not be changed", message: error.localizedDescription)
+            return false
         }
     }
 
@@ -5756,10 +5915,11 @@ public final class MuesliController: NSObject {
     }
 
     func validateOnboardingDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation) -> ShortcutHotkeyUpdateResult {
-        if activation == .toggle && !hotkey.isCombination {
-            return .conflict(message: "Choose a key combination or F13–F20 for Press to toggle.")
-        }
-        return validateDictationHotkey(hotkey, activation: activation)
+        ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(
+            hotkey,
+            activation: activation,
+            pasteHotkey: PasteKeyboardLayout.resolve(config.pasteShortcut)?.hotkey
+        )
     }
 
     private func validateDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation? = nil) -> ShortcutHotkeyUpdateResult {
@@ -6217,16 +6377,19 @@ public final class MuesliController: NSObject {
     }
 
     /// Both onboarding and permission recovery use normal AppKit termination and cleanup.
-    func relaunchApp() {
+    func relaunchApp(onRefused: (() -> Void)? = nil) {
         guard !isRelaunchRequested, !isShuttingDown else { return }
         if let message = permissionRestartActivity.blockingMessage {
             presentErrorAlert(title: "Finish your current work first", message: message, aboveExistingSheet: true)
+            onRefused?()
             return
         }
         isRelaunchRequested = true
+        onRelaunchRefused = onRefused
         ApplicationTermination.request(afterTerminate: { [weak self] in
             guard let self, self.isRelaunchRequested, !self.isShuttingDown else { return }
             self.isRelaunchRequested = false
+            self.consumeRelaunchRefused()
             self.presentErrorAlert(
                 title: "muesli couldn’t restart",
                 message: "Close any other open dialogs, then try Restart muesli again in Permissions.",
@@ -6235,23 +6398,32 @@ public final class MuesliController: NSObject {
         })
     }
 
+    private func consumeRelaunchRefused() {
+        let handler = onRelaunchRefused
+        onRelaunchRefused = nil
+        handler?()
+    }
+
     /// Revalidate at termination admission: work may have started after the notice.
     /// Schedule reopening only after admission succeeds, so cancellation cannot relaunch later.
     func prepareRequestedRelaunch() -> Bool {
         guard isRelaunchRequested else { return true }
         if let message = permissionRestartActivity.blockingMessage {
             isRelaunchRequested = false
+            consumeRelaunchRefused()
             presentErrorAlert(title: "Finish your current work first", message: message, aboveExistingSheet: true)
             return false
         }
         do {
             try ApplicationRelaunch.schedule(restorePermissions: config.hasCompletedOnboarding)
+            onRelaunchRefused = nil
             stopHotkeyMonitor()
             quilHotkeyMonitor.stop()
             isShuttingDown = true
             return true
         } catch {
             isRelaunchRequested = false
+            consumeRelaunchRefused()
             presentErrorAlert(title: "Couldn’t restart muesli", message: "Quit and reopen muesli to apply permission changes.", aboveExistingSheet: true)
             return false
         }
@@ -6298,6 +6470,10 @@ public final class MuesliController: NSObject {
         dictationTestTask = nil
         dictationAudioSessionManager.cancel(reason: "test-cancel")
         setState(.idle)
+    }
+
+    func currentDictationPower() -> Float {
+        dictationAudioSessionManager.currentPower()
     }
 
     func startHotkeyMonitor(hotkey: HotkeyConfig? = nil, activation: HotkeyMonitor.CombinationActivation? = nil) {
@@ -6514,6 +6690,7 @@ public final class MuesliController: NSObject {
             if onboardingUseCase.includesPushToTalk {
                 config.dictationHotkey = hotkey
                 config.dictationCombinationActivation = hotkey.isCombination ? dictationActivation : .pushToTalk
+                ShortcutHotkeyPolicy.applyOnboardingDictationPrecedence(hotkey: hotkey, to: &config)
             }
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
@@ -6577,6 +6754,7 @@ public final class MuesliController: NSObject {
         ])
         let completionTab = OnboardingFlow.completionTab(for: onboardingUseCase)
         openHistoryWindow(tab: completionTab)
+        evaluateGranolaImportReminderIfNeeded()
     }
 
     @objc func openHistoryWindow() {

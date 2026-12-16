@@ -45,11 +45,11 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func bringToFront() {
         guard window?.isMiniaturized == false else { return }
+        if let window { applyAppearance(to: window) }
         window?.alphaValue = 1
         window?.ignoresMouseEvents = false
-        window?.level = .floating
+        window?.level = .normal
         window?.makeKeyAndOrderFront(nil)
-        window?.orderFrontRegardless()
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
@@ -126,14 +126,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.level = .floating
+        window.level = .normal
         window.collectionBehavior = [.moveToActiveSpace]
-        window.backgroundColor = NSColor(red: 0.067, green: 0.071, blue: 0.078, alpha: 1)
-        // OnboardingView forces .preferredColorScheme(.dark), so pin the window to the dark
-        // appearance rather than inheriting it. Without this the window follows whatever
-        // NSApp.appearance happens to be, and AppKit chrome the SwiftUI color scheme cannot
-        // reach (focus rings, panels, menus) renders light around permanently dark content.
-        window.appearance = NSAppearance(named: .darkAqua)
+        applyAppearance(to: window)
 
         let rootView: OnboardingView
         if let progress = resumeProgress {
@@ -171,5 +166,13 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         host.sizingOptions = []
         window.contentView = host
         self.window = window
+    }
+
+    private func applyAppearance(to window: NSWindow) {
+        window.backgroundColor = MuesliTheme.backgroundBaseNSColor
+        let name = controller.config.appearanceMode.appearanceName
+        if window.appearance?.name != name {
+            window.appearance = name.flatMap { NSAppearance(named: $0) }
+        }
     }
 }
