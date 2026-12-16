@@ -2748,8 +2748,19 @@ enum MeetingSpeakerPresentation {
         existingLabels: [String] = []
     ) -> String? {
         guard let attribution, attribution.source != .manual else { return nil }
+        let currentFolded = attribution.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let occupiedLabels = Set(
+            existingLabels
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && $0 != currentFolded }
+        )
+        let isAvailable: (String) -> Bool = { candidate in
+            !occupiedLabels.contains(candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+
         let key = attribution.speakerKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if key.range(of: #"^Speaker\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if key.range(of: #"^Speaker\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil,
+           isAvailable(key) {
             return key
         }
         let trailingNumber: (String) -> Int? = { raw in
@@ -2760,16 +2771,21 @@ enum MeetingSpeakerPresentation {
         let isZeroBased = allNumbers.contains(0)
         if let number = trailingNumber(key) {
             let ordinal = isZeroBased ? (number + 1) : max(1, number)
-            return "Speaker \(ordinal)"
+            let candidate = "Speaker \(ordinal)"
+            if isAvailable(candidate) {
+                return candidate
+            }
         }
         let sortedKeys = Array(Set(allAttributions.map(\.speakerKey))).sorted()
         if let index = sortedKeys.firstIndex(of: attribution.speakerKey) {
-            return "Speaker \(index + 1)"
+            let candidate = "Speaker \(index + 1)"
+            if isAvailable(candidate) {
+                return candidate
+            }
         }
-        let existingFolded = Set(existingLabels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        for ordinal in 1...99 {
+        for ordinal in 1...999 {
             let candidate = "Speaker \(ordinal)"
-            if !existingFolded.contains(candidate.lowercased()) {
+            if isAvailable(candidate) {
                 return candidate
             }
         }
@@ -2903,6 +2919,8 @@ private struct MeetingTranscriptView: View {
             messages = TranscriptChatMessage.messages(from: newTranscript)
         }
         .task(id: meetingID) {
+            attributions = []
+            suggestedParticipants = []
             await reloadSpeakerMetadata()
         }
         .onReceive(NotificationCenter.default.publisher(for: .meetingParticipantsDidChange)) { notification in

@@ -9287,6 +9287,9 @@ public final class MuesliController: NSObject {
             meetingCandidate: initialCandidate,
             selfNameHints: selfSpeakerIdentityHints(),
             contactIndex: meetingContactIndex)
+        session.awaitPendingRosterPersistence = { [weak self] in
+            await self?.waitForCalendarAttendeePersistence(meetingID: id)
+        }
         let owner = ObjectIdentifier(session)
         session.onCaptureQuiesced = { [weak self] in
             Task { @MainActor [weak self] in self?.completeMeetingCaptureShutdown(owner: owner) }

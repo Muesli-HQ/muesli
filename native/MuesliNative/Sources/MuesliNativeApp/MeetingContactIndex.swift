@@ -247,6 +247,9 @@ actor MeetingContactIndex {
     }
 
     private static func sourceLabel(for participantIdentifier: String) -> String {
+        if participantIdentifier.hasPrefix("ocr:") {
+            return "ocr"
+        }
         if participantIdentifier.hasPrefix("contact:") || participantIdentifier.hasPrefix("manual:") {
             return "manual"
         }

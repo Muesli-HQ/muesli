@@ -502,4 +502,60 @@ struct MeetingContactIndexTests {
         await collector.discard()
         #expect(await collector.currentFrames().isEmpty)
     }
+
+    @Test("MeetingContactIndex classifies ocr: participants as ocr source rather than calendar")
+    func ocrParticipantsClassifiedAsOcrSource() async throws {
+        let dbURL = makeTemporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent()) }
+        let store = DictationStore(databaseURL: dbURL)
+        try store.migrateIfNeeded()
+
+        let now = Date(timeIntervalSince1970: 1_785_100_000)
+        let meetingID = try store.insertMeeting(
+            title: "Resumed Call",
+            calendarEventID: nil,
+            startTime: now,
+            endTime: now.addingTimeInterval(600),
+            rawTranscript: "",
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@acme.com",
+                displayName: "Alice Chen",
+                emailAddress: "alice@acme.com"
+            ),
+        ])
+        try store.attachDiscoveredMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "ocr:name:dana-park",
+                displayName: "Dana Park"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "ocr:email:bob@acme.com",
+                displayName: "Bob Smith",
+                emailAddress: "bob@acme.com"
+            ),
+        ])
+
+        let reader = FakeAuthorizedContactsReader(status: .denied, records: [])
+        let index = MeetingContactIndex(contactsReader: reader, selfFullNameProvider: { "Pranav Hari" })
+        let entries = await index.loadRosterSnapshot(meetingID: meetingID, store: store)
+
+        let alice = try #require(entries.first(where: { $0.displayName == "Alice Chen" }))
+        let dana = try #require(entries.first(where: { $0.displayName == "Dana Park" }))
+        let bob = try #require(entries.first(where: { $0.displayName == "Bob Smith" }))
+
+        #expect(alice.source == "calendar")
+        #expect(dana.source == "ocr")
+        #expect(bob.source == "ocr")
+
+        let pipelineCandidates = MeetingSpeakerAttributionPipeline.rosterCandidates(from: entries)
+        #expect(pipelineCandidates.first(where: { $0.displayName == "Alice Chen" })?.source == SpeakerRosterSource.calendar)
+        #expect(pipelineCandidates.first(where: { $0.displayName == "Dana Park" })?.source == SpeakerRosterSource.ocrDiscovered)
+        #expect(pipelineCandidates.first(where: { $0.displayName == "Bob Smith" })?.source == SpeakerRosterSource.ocrDiscovered)
+    }
 }

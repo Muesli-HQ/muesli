@@ -4337,12 +4337,16 @@ public final class DictationStore {
                 let filteredRejected = (prior?.rejectedNames ?? []).filter {
                     OCRNameplateParser.foldName($0) != foldedNew
                 }
+                let preservesPriorPersonID = prior.map {
+                    OCRNameplateParser.foldName($0.displayName) == foldedNew
+                } ?? false
+                let effectivePersonID = resolvedPersonID ?? (preservesPriorPersonID ? prior?.personID : nil)
                 let updated = MeetingSpeakerAttribution(
                     speakerKey: key,
                     displayName: sanitizedNew,
                     source: .manual,
                     confidence: 1.0,
-                    personID: resolvedPersonID ?? prior?.personID,
+                    personID: effectivePersonID,
                     rejectedNames: filteredRejected
                 )
                 try upsertMeetingSpeakerAttribution(

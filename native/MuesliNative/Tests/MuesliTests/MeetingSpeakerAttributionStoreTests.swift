@@ -224,4 +224,79 @@ struct MeetingSpeakerAttributionStoreTests {
         try store.clearMeetings()
         #expect(try store.listMeetingSpeakerAttributions(meetingID: id2).isEmpty)
     }
+
+    @Test("renameMeetingSpeaker clears stale personID when renaming to a different unlinked person")
+    func renameMeetingSpeakerClearsStalePersonID() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(in: store)
+        try store.attachMeetingParticipant(
+            meetingID: meetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@example.com",
+                displayName: "Alice Chen",
+                emailAddress: "alice@example.com"
+            )
+        )
+        try store.attachMeetingParticipant(
+            meetingID: meetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "calendar:bob@example.com",
+                displayName: "Bob Smith",
+                emailAddress: "bob@example.com"
+            )
+        )
+        let people = try store.searchMeetingPeople(query: "")
+        let alicePersonID = try #require(people.first(where: { $0.displayName == "Alice Chen" })?.personID)
+        let bobPersonID = try #require(people.first(where: { $0.displayName == "Bob Smith" })?.personID)
+
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Alice Chen",
+                source: .ocrActiveSpeaker,
+                confidence: 0.92,
+                personID: alicePersonID
+            ),
+        ])
+
+        // Re-confirming the same name with nil personID preserves Alice's personID.
+        _ = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Alice Chen",
+            newLabel: "Alice Chen",
+            speakerKey: "1",
+            personID: nil
+        )
+        let afterConfirm = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(afterConfirm.first(where: { $0.speakerKey == "1" })?.personID == alicePersonID)
+
+        // Renaming to a different unlinked guest must clear the stale Alice personID.
+        _ = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Alice Chen",
+            newLabel: "Charlie Park",
+            speakerKey: "1",
+            personID: nil
+        )
+        let afterUnlinkedRename = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        let charlie = try #require(afterUnlinkedRename.first(where: { $0.speakerKey == "1" }))
+        #expect(charlie.displayName == "Charlie Park")
+        #expect(charlie.source == .manual)
+        #expect(charlie.personID == nil)
+
+        // Renaming to a linked person attaches the new personID.
+        _ = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Charlie Park",
+            newLabel: "Bob Smith",
+            speakerKey: "1",
+            personID: bobPersonID
+        )
+        let afterLinkedRename = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        let bob = try #require(afterLinkedRename.first(where: { $0.speakerKey == "1" }))
+        #expect(bob.displayName == "Bob Smith")
+        #expect(bob.personID == bobPersonID)
+    }
 }

@@ -450,4 +450,30 @@ struct MeetingSpeakerIntegrationTests {
         )
         #expect(result == .empty)
     }
+
+    @Test("deterministicFallbackLabel avoids colliding with existing generic Speaker N labels")
+    func fallbackLabelAvoidsCollisionWithExistingSpeakerLabels() {
+        // Diarizer speaker "0" remained unattributed ("Speaker 1"); speaker "1" was auto-attributed as "Bob Smith".
+        let bobAttribution = MeetingSpeakerAttribution(
+            speakerKey: "1",
+            displayName: "Bob Smith",
+            source: .ocrActiveSpeaker,
+            confidence: 0.90
+        )
+
+        let fallback = MeetingSpeakerPresentation.deterministicFallbackLabel(
+            for: bobAttribution,
+            allAttributions: [bobAttribution],
+            existingLabels: ["You", "Speaker 1", "Bob Smith"]
+        )
+        #expect(fallback == "Speaker 2")
+
+        // If Speaker 1 and Speaker 2 are both already occupied, pick Speaker 3.
+        let nextFallback = MeetingSpeakerPresentation.deterministicFallbackLabel(
+            for: bobAttribution,
+            allAttributions: [bobAttribution],
+            existingLabels: ["You", "Speaker 1", "Speaker 2", "Bob Smith"]
+        )
+        #expect(nextFallback == "Speaker 3")
+    }
 }

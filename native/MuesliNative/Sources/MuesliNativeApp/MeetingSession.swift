@@ -293,6 +293,7 @@ final class MeetingSession {
     var onRecordingWriteFailure: ((MeetingRecordingWriteFailure) -> Void)?
     var manualNotesProvider: (() async -> String?)?
     var participantNamesProvider: (() async -> [String])?
+    var awaitPendingRosterPersistence: (@Sendable () async -> Void)?
     var liveTitleProvider: (() async -> String?)?
     /// Formatted notes of the predecessor meeting when this session records a
     /// follow-up; injected into the summary prompt for action-item carry-forward.
@@ -544,6 +545,7 @@ final class MeetingSession {
         let meetingID = self.meetingID
         let store = self.dictationStore
         let selfNameHints = self.selfNameHints
+        // Warms MeetingContactIndex's authorized Apple Contacts cache off-main at call start.
         let task = Task.detached(priority: .utility) { () -> SpeakerRosterSnapshot in
             let entries = await contactIndex.loadRosterSnapshot(
                 meetingID: meetingID,
@@ -567,6 +569,41 @@ final class MeetingSession {
             return old
         }
         previous?.cancel()
+    }
+
+    /// Awaits any warm-up preload and pending async calendar attendee persistence,
+    /// then reloads SQLite participants/attributions off-main while reusing the
+    /// cached Apple Contacts directory inside `contactIndex`.
+    private func loadFreshSpeakerRosterSnapshot() async -> SpeakerRosterSnapshot {
+        let preloadTask = rosterSnapshotTask.withLock { current -> Task<SpeakerRosterSnapshot, Never>? in
+            let taken = current
+            current = nil
+            return taken
+        }
+        _ = await preloadTask?.value
+        await awaitPendingRosterPersistence?()
+
+        let contactIndex = self.contactIndex
+        let meetingID = self.meetingID
+        let store = self.dictationStore
+        let selfNameHints = self.selfNameHints
+        return await Task.detached(priority: .utility) { () -> SpeakerRosterSnapshot in
+            let entries = await contactIndex.loadRosterSnapshot(
+                meetingID: meetingID,
+                store: store,
+                selfNameHints: selfNameHints
+            )
+            let existingAttributions: [MeetingSpeakerAttribution]
+            if let meetingID, let store {
+                existingAttributions = (try? store.listMeetingSpeakerAttributions(meetingID: meetingID)) ?? []
+            } else {
+                existingAttributions = []
+            }
+            return SpeakerRosterSnapshot(
+                entries: entries,
+                existingAttributions: existingAttributions
+            )
+        }.value
     }
 
     /// The selected live model consumes the same cleaned mic and raw system
@@ -1164,12 +1201,7 @@ final class MeetingSession {
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
         let capturedSpeakerFrames = await speakerObservationCollector.stopAndDrain()
-        let rosterTask = rosterSnapshotTask.withLock { current -> Task<SpeakerRosterSnapshot, Never>? in
-            let taken = current
-            current = nil
-            return taken
-        }
-        let rosterSnapshot = await rosterTask?.value ?? SpeakerRosterSnapshot(entries: [], existingAttributions: [])
+        let rosterSnapshot = await loadFreshSpeakerRosterSnapshot()
         let speakerAttributionResult = MeetingSpeakerAttributionPipeline.resolve(
             segments: protectedTranscriptInputs.diarizationSegments ?? [],
             frames: capturedSpeakerFrames,
