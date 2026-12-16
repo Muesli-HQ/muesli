@@ -436,9 +436,20 @@ private struct DictionaryWordEditorRow: View {
     var body: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(word.kind == .vocabulary ? word.targetWord : word.word)
-                    .font(MuesliTheme.body())
-                    .foregroundStyle(MuesliTheme.textPrimary)
+                HStack(spacing: MuesliTheme.spacing8) {
+                    Text(word.kind == .vocabulary ? word.targetWord : word.word)
+                        .font(MuesliTheme.body())
+                        .foregroundStyle(MuesliTheme.textPrimary)
+                    if let importSource = word.importSource, !importSource.isEmpty {
+                        Text("Imported from \(importSource)")
+                            .font(MuesliTheme.metadata())
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(MuesliTheme.surfacePrimary)
+                            .clipShape(Capsule())
+                    }
+                }
                 if word.kind == .shortcut {
                     Text(word.targetWord.isEmpty ? "Removes the spoken phrase" : "Inserts  ·  \(word.targetWord)")
                         .font(MuesliTheme.callout())
@@ -612,7 +623,8 @@ struct DictionaryEntryEditor: View {
         let savedWord = !shortcut && word == original?.targetWord ? word : trimmedWord
         let entry = CustomWord(id: original?.id ?? UUID(), word: savedWord,
                                replacement: shortcut ? replacement : nil, matchingThreshold: threshold,
-                               aliases: aliases, kind: shortcut ? .shortcut : .vocabulary)
+                               aliases: aliases, kind: shortcut ? .shortcut : .vocabulary,
+                               importSource: original?.importSource)
         if let original {
             if let error = controller.updateCustomWord(entry, replacing: original) {
                 saveError = error
