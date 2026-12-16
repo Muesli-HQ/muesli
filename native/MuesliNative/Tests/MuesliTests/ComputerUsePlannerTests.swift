@@ -62,7 +62,7 @@ struct ComputerUseToolRegistryTests {
         #expect(instructions.contains("Do not use fail only because a browser DOM/page tool failed"))
         #expect(instructions.contains("Do not call get_app_state/get_window_state repeatedly"))
         #expect(instructions.contains("do not loop on observation"))
-        #expect(instructions.contains("After open_new_browser_tab, call navigate_active_browser_tab"))
+        #expect(instructions.contains("To open a web page in any browser, call navigate_url directly"))
         #expect(instructions.contains("prefer paste_text for multi-word text"))
         #expect(instructions.contains("Use finish only when the user's command is complete and successful"))
     }
@@ -659,8 +659,8 @@ struct ComputerUsePlannerRuntimeTests {
         let result = await runtime.run(command: "search in chrome")
 
         #expect(result.status == ComputerUsePlannerRuntimeResult.Status.failed)
-        #expect(result.message.contains("repeated click Address and search bar after two unchanged attempts"))
-        #expect(executionCount == 2)
+        #expect(result.message.contains("repeated click Address and search bar after three unchanged attempts"))
+        #expect(executionCount == 3)
         #expect(result.traceEvents.contains { $0.title == "Repeated action stopped" })
     }
 
@@ -975,6 +975,75 @@ struct ComputerUsePlannerRuntimeTests {
         let result = await runtime.run(command: "click search")
 
         #expect(result.status == ComputerUsePlannerRuntimeResult.Status.done)
+    }
+
+    @Test("a failed tool returns to the planner instead of ending the run")
+    @MainActor
+    func failedToolReturnsToPlanner() async {
+        let runtime = ComputerUsePlannerRuntime(
+            config: AppConfig(),
+            observe: { _, _, _ in Self.observation(screenshot: Self.screenshot()) },
+            plan: { request in
+                if request.step == 1 {
+                    return ComputerUsePlannerResponse(toolCall: ComputerUseToolCall(tool: .listBrowserTabs, appBundleID: "com.apple.Safari"))
+                }
+                #expect(request.priorOutcomes.last?.status == "unsupported")
+                return ComputerUsePlannerResponse(toolCall: ComputerUseToolCall(tool: .finish, reason: "done"))
+            },
+            execute: { _, _ in .unsupported("Chrome only") }
+        )
+
+        #expect(await runtime.run(command: "find my tab in Safari").status == .done)
+    }
+
+    @Test("three failed tools in a row end the run")
+    @MainActor
+    func consecutiveFailuresEndRun() async {
+        var executions = 0
+        let runtime = ComputerUsePlannerRuntime(
+            config: AppConfig(),
+            observe: { _, _, _ in Self.observation(screenshot: Self.screenshot()) },
+            plan: { _ in ComputerUsePlannerResponse(toolCall: ComputerUseToolCall(tool: .clickElement, elementID: "e1")) },
+            execute: { _, _ in executions += 1; return .failed("Stale element") }
+        )
+
+        #expect(await runtime.run(command: "click it").status == .failed)
+        #expect(executions == 3)
+    }
+
+    @Test("a failed edit_text is not retried")
+    @MainActor
+    func failedEditTextEndsRun() async {
+        var plans = 0
+        let runtime = ComputerUsePlannerRuntime(
+            config: AppConfig(),
+            prepareEdit: { _, _ in throw ComputerUsePlannerError.requestFailed("writer offline") },
+            observe: { _, _, _ in Self.observation(screenshot: Self.screenshot()) },
+            plan: { _ in
+                plans += 1
+                return ComputerUsePlannerResponse(toolCall: ComputerUseToolCall(tool: .editText, elementIndex: 1, instruction: "shorten", scope: "field"))
+            }
+        )
+
+        #expect(await runtime.run(command: "shorten this").status == .failed)
+        #expect(plans == 1)
+    }
+
+    @Test("a quick command runs one tool without the planner, and a failure hands over to it")
+    @MainActor
+    func quickCommandSkipsPlanner() async {
+        var calls: [ComputerUseToolCall] = []
+        var outcome = ComputerUseExecutionResult.executed("Opened")
+        let runtime = ComputerUsePlannerRuntime(
+            config: AppConfig(),
+            plan: { _ in Issue.record("planner was called"); throw CancellationError() },
+            execute: { call, _ in calls.append(call); return outcome }
+        )
+
+        #expect(await runtime.runQuickCommand("In Safari, go to example.com")?.status == .done)
+        #expect(calls.map(\.tool) == [.navigateURL])
+        outcome = .failed("no browser")
+        #expect(await runtime.runQuickCommand("In Safari, go to example.com") == nil)
     }
 
     @Test("first unchanged action is planner feedback")

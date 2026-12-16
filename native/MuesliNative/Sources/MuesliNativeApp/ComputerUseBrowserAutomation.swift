@@ -1,11 +1,13 @@
+import AppKit
 import Foundation
 
 enum ComputerUseBrowserAutomation {
     static var runAppleScriptForTests: ((String) throws -> String)?
+    static var openURLForTests: ((URL, String) throws -> Void)?
 
     static func listTabs(appBundleID: String) async -> ComputerUseExecutionResult {
         guard supportsBrowser(appBundleID) else {
-            return .unsupported("Browser tools currently support Google Chrome only")
+            return .unsupported("This browser tool supports Google Chrome only. Use navigate_url to open a page in any browser; otherwise use element, screenshot and keyboard tools")
         }
         let script = """
         set output to ""
@@ -40,7 +42,7 @@ enum ComputerUseBrowserAutomation {
 
     static func activateTab(appBundleID: String, windowIndex: Int, tabIndex: Int) async -> ComputerUseExecutionResult {
         guard supportsBrowser(appBundleID) else {
-            return .unsupported("Browser tools currently support Google Chrome only")
+            return .unsupported("This browser tool supports Google Chrome only. Use navigate_url to open a page in any browser; otherwise use element, screenshot and keyboard tools")
         }
         let script = """
         tell application id "\(appleScriptString(appBundleID))"
@@ -61,7 +63,7 @@ enum ComputerUseBrowserAutomation {
 
     static func openNewTab(appBundleID: String) async -> ComputerUseExecutionResult {
         guard supportsBrowser(appBundleID) else {
-            return .unsupported("Browser tools currently support Google Chrome only")
+            return .unsupported("This browser tool supports Google Chrome only. Use navigate_url to open a page in any browser; otherwise use element, screenshot and keyboard tools")
         }
         let script = """
         tell application id "\(appleScriptString(appBundleID))"
@@ -86,11 +88,11 @@ enum ComputerUseBrowserAutomation {
     }
 
     static func navigate(appBundleID: String, windowIndex: Int?, tabIndex: Int?, url: String) async -> ComputerUseExecutionResult {
-        guard supportsBrowser(appBundleID) else {
-            return .unsupported("Browser tools currently support Google Chrome only")
-        }
         guard let safeURL = ComputerUseToolInvocation.safeHTTPURL(url) else {
             return .needsConfirmation("Confirm: unsafe navigation URL")
+        }
+        guard supportsBrowser(appBundleID) else {
+            return await openURL(safeURL, appBundleID: appBundleID)
         }
         let script = navigateScript(
             appBundleID: appBundleID,
@@ -105,7 +107,31 @@ enum ComputerUseBrowserAutomation {
         } catch is CancellationError {
             return .cancelled()
         } catch {
-            return .failed(browserScriptError(error))
+            // Opening a URL needs no Automation permission, so a Chrome that refuses
+            // Apple Events can still reach the page.
+            return await openURL(safeURL, appBundleID: appBundleID)
+        }
+    }
+
+    private static func openURL(_ url: URL, appBundleID: String) async -> ComputerUseExecutionResult {
+        do {
+            if let openURLForTests {
+                try openURLForTests(url, appBundleID)
+            } else {
+                guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appBundleID),
+                      NSWorkspace.shared.urlsForApplications(toOpen: url).contains(where: {
+                          Bundle(url: $0)?.bundleIdentifier == appBundleID
+                      })
+                else { return .failed("\(appBundleID) is not an installed web browser") }
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration)
+            }
+            return .executed("Opened \(url.absoluteString) in a browser tab")
+        } catch is CancellationError {
+            return .cancelled()
+        } catch {
+            return .failed("Could not open \(url.absoluteString): \(error.localizedDescription)")
         }
     }
 
@@ -223,7 +249,7 @@ enum ComputerUseBrowserAutomation {
         successPrefix: String
     ) async -> ComputerUseExecutionResult {
         guard supportsBrowser(appBundleID) else {
-            return .unsupported("Browser tools currently support Google Chrome only")
+            return .unsupported("This browser tool supports Google Chrome only. Use navigate_url to open a page in any browser; otherwise use element, screenshot and keyboard tools")
         }
         let target = browserTabReference(windowIndex: windowIndex, tabIndex: tabIndex)
         let script = """
