@@ -797,12 +797,14 @@ enum ExternalAppMigrationDiscovery {
             || lowerReplacement.contains("free month")
             || lowerReplacement.contains("?ref=")
             || lowerReplacement.contains("&ref=")
-            || lowerReplacement.contains("invite")
-        if mentionsWisprDomain && (hasReferralCue || lowerPhrase.contains("referral") || lowerPhrase.contains("invite")) {
+            || lowerReplacement.contains("/invite/")
+            || lowerReplacement.contains("invite-a-friend")
+            || lowerReplacement.contains("invite a friend")
+        if mentionsWisprDomain && (hasReferralCue || lowerPhrase.contains("referral")) {
             return true
         }
         if lowerPhrase.contains("wispr")
-            && (lowerPhrase.contains("referral") || lowerPhrase.contains("invite") || hasReferralCue) {
+            && (lowerPhrase.contains("referral") || hasReferralCue) {
             return true
         }
         return false

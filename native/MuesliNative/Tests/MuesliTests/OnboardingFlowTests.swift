@@ -918,6 +918,14 @@ struct OnboardingFlowTests {
             phrase: "wispr home",
             replacement: "https://wisprflow.ai"
         ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr invite instructions",
+            replacement: "https://docs.wisprflow.ai/invites"
+        ))
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "share link",
+            replacement: "https://wisprflow.ai/invite/PRANAV"
+        ))
     }
 
     @Test("Lightweight app presence check detects Wispr and Granola without opening SQLite")
@@ -968,6 +976,34 @@ struct OnboardingFlowTests {
 
         let filtered = selection.filtering(freshPayload, reviewedWords: [reviewedWord, reviewedShortcut])
         #expect(filtered.words.map(\.word) == ["Muesli"])
+    }
+
+    @Test("Onboarding mic monitor isolates stale startup failures and preserves active dictation meter")
+    @MainActor
+    func onboardingMicMonitorIsolatesStaleFailuresAndActiveDictation() {
+        let monitor = OnboardingMicLevelMonitor()
+        let firstToken = monitor.beginPassiveSessionForTesting(deviceID: 101)
+        let secondToken = monitor.beginPassiveSessionForTesting(deviceID: 202)
+
+        // A delayed failure from the superseded session must not disrupt the current session.
+        monitor.handlePassiveStartFailure(token: firstToken)
+        #expect(monitor.isMonitoring == true)
+        #expect(monitor.startupFailed == false)
+        #expect(monitor.activePassiveDeviceID == 202)
+
+        // A failure on the active passive session clears monitoring and records startupFailed.
+        monitor.handlePassiveStartFailure(token: secondToken)
+        #expect(monitor.isMonitoring == false)
+        #expect(monitor.startupFailed == true)
+        #expect(monitor.activePassiveDeviceID == nil)
+
+        // Active dictation meter clears startupFailed and is not interrupted by passive restart.
+        monitor.switchToActiveDictation { -18 }
+        #expect(monitor.isMonitoring == true)
+        #expect(monitor.startupFailed == false)
+        monitor.restartPassivePreview(deviceID: 303)
+        #expect(monitor.isMonitoring == true)
+        monitor.stop()
     }
 
 }

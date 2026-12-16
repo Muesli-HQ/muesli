@@ -15,12 +15,15 @@ final class OnboardingMicLevelMonitor {
     private(set) var peakLevel: CGFloat = 0
     private(set) var hasDetectedSignal = false
     private(set) var isMonitoring = false
+    private(set) var startupFailed = false
 
     private var ambientNoiseFloorDB: Float = -52
     private var hasSampledAmbientFloor = false
 
     private let engineQueue = DispatchQueue(label: "com.muesli.onboarding-mic-monitor", qos: .userInteractive)
     private var engine: AVAudioEngine?
+    private var passiveSessionToken: UUID?
+    private(set) var activePassiveDeviceID: AudioObjectID?
     private var recordingPollTimer: Timer?
     private var isUsingActiveDictationPower = false
     private var activePowerProvider: (() -> Float)?
@@ -29,19 +32,24 @@ final class OnboardingMicLevelMonitor {
         guard !isUsingActiveDictationPower else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             isMonitoring = false
+            startupFailed = false
             return
         }
         guard engine == nil else { return }
 
         let audioEngine = AVAudioEngine()
+        let token = UUID()
         engine = audioEngine
+        passiveSessionToken = token
+        activePassiveDeviceID = deviceID
+        startupFailed = false
         isMonitoring = true
 
-        engineQueue.async { [weak self, audioEngine, deviceID] in
+        engineQueue.async { [weak self, audioEngine, deviceID, token] in
             if let deviceID, let error = MuesliAudioGraphSetInputDevice(audioEngine, deviceID) {
                 fputs("[onboarding-mic-monitor] set input device failed: \(error.localizedDescription)\n", stderr)
                 Task { @MainActor [weak self] in
-                    self?.stopPassiveEngineOnly()
+                    self?.handlePassiveStartFailure(token: token)
                 }
                 return
             }
@@ -51,7 +59,7 @@ final class OnboardingMicLevelMonitor {
                   inputFormat.channelCount > 0,
                   inputFormat.sampleRate > 0 else {
                 Task { @MainActor [weak self] in
-                    self?.stopPassiveEngineOnly()
+                    self?.handlePassiveStartFailure(token: token)
                 }
                 return
             }
@@ -61,31 +69,46 @@ final class OnboardingMicLevelMonitor {
             let tapError = MuesliAudioGraphInstallInputTap(audioEngine, 0, 1024, nil) { [weak self] buffer, _ in
                 let decibels = Self.rmsDecibels(from: buffer)
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isUsingActiveDictationPower else { return }
+                    guard let self,
+                          !self.isUsingActiveDictationPower,
+                          self.passiveSessionToken == token else { return }
                     self.applyDecibels(decibels)
                 }
             }
             if tapError != nil {
                 Task { @MainActor [weak self] in
-                    self?.stopPassiveEngineOnly()
+                    self?.handlePassiveStartFailure(token: token)
                 }
                 return
             }
 
             if MuesliAudioGraphPrepareEngine(audioEngine) != nil
                 || MuesliAudioGraphStartEngine(audioEngine) != nil {
+                _ = MuesliAudioGraphStopEngine(audioEngine)
                 _ = MuesliAudioGraphRemoveInputTap(audioEngine, 0)
                 Task { @MainActor [weak self] in
-                    self?.stopPassiveEngineOnly()
+                    self?.handlePassiveStartFailure(token: token)
                 }
             }
         }
+    }
+
+    /// Restarts only the passive idle preview (never interrupts an active dictation meter).
+    func restartPassivePreview(deviceID: AudioObjectID? = nil) {
+        guard !isUsingActiveDictationPower else { return }
+        stopPassiveEngineOnly()
+        level = 0
+        peakLevel = 0
+        ambientNoiseFloorDB = -52
+        hasSampledAmbientFloor = false
+        startPassivePreview(deviceID: deviceID)
     }
 
     func switchToActiveDictation(powerProvider: @escaping () -> Float) {
         stopPassiveEngineOnly()
         isUsingActiveDictationPower = true
         activePowerProvider = powerProvider
+        startupFailed = false
         isMonitoring = true
 
         recordingPollTimer?.invalidate()
@@ -118,9 +141,33 @@ final class OnboardingMicLevelMonitor {
         ambientNoiseFloorDB = -52
         hasSampledAmbientFloor = false
         isMonitoring = false
+        startupFailed = false
+    }
+
+    @discardableResult
+    func beginPassiveSessionForTesting(deviceID: AudioObjectID? = nil) -> UUID {
+        let token = UUID()
+        passiveSessionToken = token
+        activePassiveDeviceID = deviceID
+        startupFailed = false
+        isMonitoring = true
+        return token
+    }
+
+    func handlePassiveStartFailure(token: UUID) {
+        guard passiveSessionToken == token else { return }
+        passiveSessionToken = nil
+        engine = nil
+        activePassiveDeviceID = nil
+        level = 0
+        peakLevel = 0
+        isMonitoring = false
+        startupFailed = true
     }
 
     private func stopPassiveEngineOnly() {
+        passiveSessionToken = nil
+        activePassiveDeviceID = nil
         guard let audioEngine = engine else { return }
         engine = nil
         engineQueue.async {
@@ -201,13 +248,31 @@ struct OnboardingMicReceptionIndicator: View {
     let peakLevel: CGFloat
     let hasDetectedSignal: Bool
     let isRecording: Bool
+    let startupFailed: Bool
     let activeDeviceName: String
+
+    init(
+        level: CGFloat,
+        peakLevel: CGFloat,
+        hasDetectedSignal: Bool,
+        isRecording: Bool,
+        startupFailed: Bool = false,
+        activeDeviceName: String
+    ) {
+        self.level = level
+        self.peakLevel = peakLevel
+        self.hasDetectedSignal = hasDetectedSignal
+        self.isRecording = isRecording
+        self.startupFailed = startupFailed
+        self.activeDeviceName = activeDeviceName
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let segmentCount = 10
 
     private var statusLabel: String {
         if isRecording { return "Live" }
+        if startupFailed { return "Off" }
         if level >= 0.12 { return "Audible" }
         if hasDetectedSignal { return "Ready" }
         return "Mic"
@@ -215,6 +280,7 @@ struct OnboardingMicReceptionIndicator: View {
 
     private var accessibilityStatus: String {
         if isRecording { return "Listening" }
+        if startupFailed { return "Microphone preview unavailable" }
         if level >= 0.12 { return "Voice detected" }
         if hasDetectedSignal { return "Microphone working" }
         return "Speak to test microphone volume"
@@ -235,12 +301,24 @@ struct OnboardingMicReceptionIndicator: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: level)
 
             HStack(spacing: 3) {
-                Image(systemName: "mic.fill")
+                Image(systemName: startupFailed && !isRecording ? "mic.slash.fill" : "mic.fill")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isRecording ? MuesliTheme.recording : (hasDetectedSignal ? MuesliTheme.successText : MuesliTheme.textSecondary))
+                    .foregroundStyle(
+                        isRecording
+                            ? MuesliTheme.recording
+                            : (startupFailed
+                                ? MuesliTheme.warningText
+                                : (hasDetectedSignal ? MuesliTheme.successText : MuesliTheme.textSecondary))
+                    )
                 Text(statusLabel)
                     .font(MuesliTheme.metadata())
-                    .foregroundStyle(isRecording ? MuesliTheme.recording : (hasDetectedSignal ? MuesliTheme.successText : MuesliTheme.textTertiary))
+                    .foregroundStyle(
+                        isRecording
+                            ? MuesliTheme.recording
+                            : (startupFailed
+                                ? MuesliTheme.warningText
+                                : (hasDetectedSignal ? MuesliTheme.successText : MuesliTheme.textTertiary))
+                    )
                     .lineLimit(1)
             }
         }

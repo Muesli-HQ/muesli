@@ -1825,6 +1825,9 @@ public final class MuesliController: NSObject {
                         dismissAfter: 20,
                         onStartRecording: { [weak self] in
                             self?.presentGranolaImportInMeetings()
+                        },
+                        onClose: { [weak self] in
+                            self?.showPendingMeetingCompletionNotificationIfPossible()
                         }
                     )
                 }
@@ -1833,6 +1836,7 @@ public final class MuesliController: NSObject {
     }
 
     func presentGranolaImportInMeetings() {
+        clearSearch()
         openHistoryWindow(tab: .meetings)
         appState.isGranolaImportPresented = true
     }
@@ -3749,6 +3753,13 @@ public final class MuesliController: NSObject {
 
     func cachedDictationInputDevices() -> [AudioInputDeviceInfo] {
         dictationAudioRoutingController.cachedAvailableInputDevices()
+    }
+
+    /// Resolves the input device ID through the same dictation routing policy
+    /// used by `DictationAudioSessionManager` (built-in mic on open-lid AirPods/headphones,
+    /// system default on speakers or closed-lid clamshell, or explicit user choice).
+    func preferredDictationPreviewInputDeviceID() -> AudioObjectID? {
+        dictationAudioRoutingController.preferredInputDeviceIDForDictation()
     }
 
     func refreshDictationInputDevices() async -> [AudioInputDeviceInfo] {

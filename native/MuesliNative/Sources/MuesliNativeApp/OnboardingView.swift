@@ -1561,8 +1561,7 @@ struct OnboardingView: View {
     // MARK: - Step 5: Dictation Test
 
     private var selectedDictationAudioDeviceID: AudioObjectID? {
-        guard let uid = appState.config.dictationInputDeviceUID else { return nil }
-        return audioInputDevices.first(where: { $0.uid == uid })?.deviceID
+        controller.preferredDictationPreviewInputDeviceID()
     }
 
     private func startPassiveMicPreview() {
@@ -1640,11 +1639,15 @@ struct OnboardingView: View {
                 }
             } else {
                 let activeMicName: String = {
+                    if let resolvedID = selectedDictationAudioDeviceID,
+                       let matched = audioInputDevices.first(where: { $0.deviceID == resolvedID }) {
+                        return matched.name
+                    }
                     if let uid = appState.config.dictationInputDeviceUID,
                        let matched = audioInputDevices.first(where: { $0.uid == uid }) {
                         return matched.name
                     }
-                    return audioInputDevices.first(where: \.isBuiltIn)?.name ?? audioInputDevices.first?.name ?? "System Default"
+                    return "System Default"
                 }()
                 VStack(spacing: MuesliTheme.spacing12) {
                     HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
@@ -1653,6 +1656,7 @@ struct OnboardingView: View {
                             peakLevel: micMonitor.peakLevel,
                             hasDetectedSignal: micMonitor.hasDetectedSignal,
                             isRecording: isDictationTesting,
+                            startupFailed: micMonitor.startupFailed,
                             activeDeviceName: activeMicName
                         )
 
@@ -1688,9 +1692,8 @@ struct OnboardingView: View {
                                 guard await controller.applySettingFromUI("dictation_microphone", value: uid ?? "automatic") else {
                                     return
                                 }
-                                micMonitor.stop()
                                 if !isDictationTesting, currentStep == Self.dictationTestStep {
-                                    startPassiveMicPreview()
+                                    micMonitor.restartPassivePreview(deviceID: selectedDictationAudioDeviceID)
                                 }
                             }
                         }
@@ -1735,6 +1738,12 @@ struct OnboardingView: View {
             audioInputDevices = controller.cachedDictationInputDevices()
             Task { @MainActor in
                 audioInputDevices = await controller.refreshDictationInputDevices()
+                if isSelectedModelReadyForDictationTest,
+                   !isDictationTesting,
+                   currentStep == Self.dictationTestStep,
+                   micMonitor.activePassiveDeviceID != selectedDictationAudioDeviceID {
+                    micMonitor.restartPassivePreview(deviceID: selectedDictationAudioDeviceID)
+                }
             }
             if isSelectedModelReadyForDictationTest {
                 startPassiveMicPreview()
