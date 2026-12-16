@@ -2718,6 +2718,8 @@ private struct RelatedMeetingsSection: View {
 enum MeetingSpeakerPresentation {
     static func provenanceLabel(for source: SpeakerAttributionSource) -> String {
         switch source {
+        case .llmSummarizer:
+            return "Identified from call & notes"
         case .ocrActiveSpeaker:
             return "Matched from call screen"
         case .oneOnOneRoster:

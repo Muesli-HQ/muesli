@@ -342,6 +342,302 @@ enum MeetingSpeakerAttributionPipeline {
         )
     }
 
+    // MARK: - LLM Summarizer OCR Context & Speaker Label Application
+
+    struct LLMSpeakerApplicationResult: Equatable, Sendable {
+        let updatedTranscript: String
+        let appliedOverrides: [String: String]
+        let attributions: [MeetingSpeakerAttribution]
+        let discoveredParticipants: [SpeakerRosterCandidate]
+    }
+
+    static let persistedCallScreenOCRHeader = "Call window OCR timeline:"
+
+    /// Formats captured call-window OCR frames into a compact, diff-compressed, timestamped
+    /// timeline suitable for the meeting summarizer LLM (no brittle chrome blocklists).
+    static func formatCallScreenOCR(
+        from frames: [CapturedSpeakerFrame],
+        maxCharacters: Int = MeetingSummaryClient.callScreenOCRMaxCharacters
+    ) -> String {
+        guard !frames.isEmpty, maxCharacters > 0 else { return "" }
+
+        let ordered = frames
+            .filter { $0.meetingOffsetSeconds.isFinite && !$0.nameplates.isEmpty }
+            .sorted { $0.meetingOffsetSeconds < $1.meetingOffsetSeconds }
+        guard !ordered.isEmpty else { return "" }
+
+        var seenFoldedLines: Set<String> = []
+        var lastHighlightedKey: String = ""
+        var lastHighlightEmitOffset: TimeInterval = -.infinity
+        var outputLines: [String] = []
+        var totalChars = 0
+
+        for (index, frame) in ordered.enumerated() {
+            var frameUniqueLines: [(text: String, highlighted: Bool)] = []
+            var seenInFrame: Set<String> = []
+            var highlightedTexts: [String] = []
+
+            for nameplate in frame.nameplates {
+                let normalized = nameplate.text
+                    .split(whereSeparator: \.isWhitespace)
+                    .joined(separator: " ")
+                guard !normalized.isEmpty else { continue }
+                let key = normalized.lowercased()
+                if seenInFrame.insert(key).inserted {
+                    frameUniqueLines.append((normalized, nameplate.hasActiveSpeakerHighlight))
+                }
+                if nameplate.hasActiveSpeakerHighlight && !highlightedTexts.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+                    highlightedTexts.append(normalized)
+                }
+            }
+
+            guard !frameUniqueLines.isEmpty else { continue }
+
+            let newlySeen = frameUniqueLines.filter { !seenFoldedLines.contains($0.text.lowercased()) }
+            for item in frameUniqueLines {
+                seenFoldedLines.insert(item.text.lowercased())
+            }
+
+            let highlightKey = highlightedTexts.map { $0.lowercased() }.sorted().joined(separator: "|")
+            let highlightChanged = !highlightKey.isEmpty && highlightKey != lastHighlightedKey
+            let highlightHeartbeat = !highlightKey.isEmpty
+                && (frame.meetingOffsetSeconds - lastHighlightEmitOffset) >= 20.0
+
+            let shouldEmit = (index == 0) || !newlySeen.isEmpty || highlightChanged || highlightHeartbeat
+            guard shouldEmit else { continue }
+
+            let timestamp = formatTimestamp(frame.meetingOffsetSeconds)
+            let line: String
+            if index == 0 || !newlySeen.isEmpty {
+                let items = (index == 0 ? frameUniqueLines : newlySeen).map { item in
+                    item.highlighted ? "\(item.text) [highlighted]" : item.text
+                }
+                var body = items.joined(separator: " | ")
+                if !highlightedTexts.isEmpty && index > 0 {
+                    let alreadyTagged = newlySeen.contains(where: \.highlighted)
+                    if !alreadyTagged {
+                        body += " | [highlighted: \(highlightedTexts.joined(separator: ", "))]"
+                    }
+                }
+                line = "[\(timestamp)] \(body)"
+            } else {
+                line = "[\(timestamp)] [highlighted: \(highlightedTexts.joined(separator: ", "))]"
+            }
+
+            let addedChars = line.count + (outputLines.isEmpty ? 0 : 1)
+            if totalChars + addedChars > maxCharacters {
+                break
+            }
+            outputLines.append(line)
+            totalChars += addedChars
+
+            if !highlightKey.isEmpty {
+                lastHighlightedKey = highlightKey
+                lastHighlightEmitOffset = frame.meetingOffsetSeconds
+            }
+        }
+
+        return outputLines.joined(separator: "\n")
+    }
+
+    /// Combines existing `ScreenContextCapture` visual context with the compact call-window OCR
+    /// timeline so regenerating summaries later still retains call-screen OCR context.
+    static func combinedVisualContext(
+        screenContext: String?,
+        callScreenOCR: String?
+    ) -> String? {
+        let trimmedScreen = screenContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedOCR = callScreenOCR?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedScreen.isEmpty && trimmedOCR.isEmpty { return nil }
+        if trimmedOCR.isEmpty { return trimmedScreen }
+        let ocrSection = "\(persistedCallScreenOCRHeader)\n\(trimmedOCR)"
+        if trimmedScreen.isEmpty { return ocrSection }
+        return "\(trimmedScreen)\n\n\(ocrSection)"
+    }
+
+    /// Extracts a previously persisted call-window OCR section from `meetings.visual_context`
+    /// so re-summarization can pass it cleanly as `<call_screen_ocr>`.
+    static func splitPersistedVisualContext(_ visualContext: String?) -> (screenContext: String?, callScreenOCR: String?) {
+        let trimmed = visualContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return (nil, nil) }
+        guard let markerRange = trimmed.range(of: persistedCallScreenOCRHeader) else {
+            return (trimmed, nil)
+        }
+        let before = String(trimmed[..<markerRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = String(trimmed[markerRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (before.isEmpty ? nil : before, after.isEmpty ? nil : after)
+    }
+
+    /// Validates and applies high-confidence speaker labels and verified participants returned
+    /// by the LLM summarizer onto `rawTranscript`, honoring manual overrides and rejected names.
+    static func applyLLMAttribution(
+        payload: MeetingSummaryClient.LLMSpeakerAttributionPayload?,
+        rawTranscript: String,
+        rosterEntries: [ContactRosterEntry],
+        existingAttributions: [MeetingSpeakerAttribution] = []
+    ) -> LLMSpeakerApplicationResult {
+        guard let payload else {
+            return LLMSpeakerApplicationResult(
+                updatedTranscript: rawTranscript,
+                appliedOverrides: [:],
+                attributions: [],
+                discoveredParticipants: []
+            )
+        }
+
+        let baseRoster = rosterCandidates(from: rosterEntries)
+        let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
+        var labelByFolded: [String: String] = [:]
+        for label in transcriptLabels {
+            let folded = foldName(label)
+            if !folded.isEmpty, labelByFolded[folded] == nil {
+                labelByFolded[folded] = label
+            }
+        }
+
+        var existingByFoldedKey: [String: MeetingSpeakerAttribution] = [:]
+        var existingByFoldedDisplay: [String: MeetingSpeakerAttribution] = [:]
+        for attr in existingAttributions {
+            existingByFoldedKey[foldName(attr.speakerKey)] = attr
+            existingByFoldedDisplay[foldName(attr.displayName)] = attr
+        }
+
+        var updatedTranscript = rawTranscript
+        var appliedOverrides: [String: String] = [:]
+        var attributions: [MeetingSpeakerAttribution] = []
+        var attributedNamesForParticipants: [String] = []
+
+        for mapping in payload.speakers {
+            guard mapping.confidence.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "high" else {
+                continue
+            }
+
+            let foldedLabel = foldName(mapping.label)
+            guard !foldedLabel.isEmpty,
+                  foldedLabel != "you",
+                  foldedLabel != "me",
+                  let actualLabel = labelByFolded[foldedLabel] else {
+                continue
+            }
+
+            let prior = existingByFoldedKey[foldedLabel] ?? existingByFoldedDisplay[foldedLabel]
+            if let prior, prior.source == .manual {
+                continue
+            }
+
+            let sanitizedName = SpeakerTranscriptRewriter.sanitizeReplacementLabel(mapping.name)
+            guard !sanitizedName.isEmpty,
+                  !SpeakerRenameContext.isGenericSpeakerLabel(sanitizedName),
+                  foldName(sanitizedName) != "you",
+                  foldName(sanitizedName) != "me",
+                  foldName(sanitizedName) != "others",
+                  !OCRNameplateParser.isSelfName(sanitizedName, roster: baseRoster) else {
+                continue
+            }
+
+            let matchedRoster = OCRNameplateParser.canonicalize(sanitizedName, against: baseRoster)
+            if matchedRoster?.isSelf == true { continue }
+
+            let finalName = SpeakerTranscriptRewriter.sanitizeReplacementLabel(
+                matchedRoster?.displayName ?? sanitizedName
+            )
+            guard !finalName.isEmpty else { continue }
+
+            let foldedFinal = foldName(finalName)
+            if let prior,
+               prior.rejectedNames.contains(where: { foldName($0) == foldedFinal }) {
+                continue
+            }
+
+            guard appliedOverrides[actualLabel] == nil else { continue }
+
+            if actualLabel != finalName {
+                updatedTranscript = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+                    in: updatedTranscript,
+                    from: actualLabel,
+                    to: finalName
+                )
+            }
+            appliedOverrides[actualLabel] = finalName
+            attributedNamesForParticipants.append(finalName)
+
+            let speakerKey = prior?.speakerKey ?? actualLabel
+            attributions.append(MeetingSpeakerAttribution(
+                speakerKey: speakerKey,
+                displayName: finalName,
+                source: .llmSummarizer,
+                confidence: 0.95,
+                personID: matchedRoster?.personID ?? prior?.personID,
+                rejectedNames: prior?.rejectedNames ?? []
+            ))
+        }
+
+        // Build verified discovered participants strictly from the LLM's clean participant list
+        // (+ attributed speaker names), canonicalizing against Calendar/Contacts/Rolodex.
+        var seenCompact: Set<String> = []
+        var discoveredParticipants: [SpeakerRosterCandidate] = []
+        let candidateNames = payload.participants + attributedNamesForParticipants
+
+        for rawName in candidateNames {
+            let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(rawName)
+            let folded = foldName(sanitized)
+            guard !sanitized.isEmpty,
+                  !folded.isEmpty,
+                  folded != "you",
+                  folded != "me",
+                  folded != "others",
+                  !SpeakerRenameContext.isGenericSpeakerLabel(sanitized),
+                  !OCRNameplateParser.isSelfName(sanitized, roster: baseRoster) else {
+                continue
+            }
+
+            let matched = OCRNameplateParser.canonicalize(sanitized, against: baseRoster)
+            if let matched {
+                if matched.isSelf || matched.source == .calendar { continue }
+                let compact = OCRNameplateParser.compactKey(matched.displayName)
+                guard !compact.isEmpty, seenCompact.insert(compact).inserted else { continue }
+                discoveredParticipants.append(SpeakerRosterCandidate(
+                    displayName: matched.displayName,
+                    email: matched.email,
+                    personID: matched.personID,
+                    source: .ocrDiscovered,
+                    isSelf: false
+                ))
+            } else {
+                let compact = OCRNameplateParser.compactKey(sanitized)
+                guard !compact.isEmpty, seenCompact.insert(compact).inserted else { continue }
+                discoveredParticipants.append(SpeakerRosterCandidate(
+                    displayName: sanitized,
+                    email: nil,
+                    personID: nil,
+                    source: .ocrDiscovered,
+                    isSelf: false
+                ))
+            }
+        }
+
+        let sortedParticipants = discoveredParticipants.sorted { lhs, rhs in
+            let order = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.displayName < rhs.displayName
+        }
+
+        return LLMSpeakerApplicationResult(
+            updatedTranscript: updatedTranscript,
+            appliedOverrides: appliedOverrides,
+            attributions: attributions.sorted { $0.speakerKey < $1.speakerKey },
+            discoveredParticipants: sortedParticipants
+        )
+    }
+
+    private static func formatTimestamp(_ seconds: TimeInterval) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        let h = clamped / 3600
+        let m = (clamped % 3600) / 60
+        let s = clamped % 60
+        return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+
     // MARK: - Helpers
 
     private static func mapRosterSource(_ rawSource: String) -> SpeakerRosterSource {

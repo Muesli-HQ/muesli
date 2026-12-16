@@ -7249,16 +7249,39 @@ public final class MuesliController: NSObject {
         runMeetingResummary(operation: { [self] in
             let plan = MeetingResummarizationPolicy.plan(for: meeting)
             let participantNames = await summaryParticipantNames(meetingID: meeting.id)
-            let notes = try await MeetingSummaryClient.summarize(
-                transcript: meeting.rawTranscript,
-                meetingTitle: plan.promptTitle,
-                config: summaryConfig,
-                template: templateSnapshot,
-                existingNotes: notesContextForResummary(meeting),
-                manualNotesToRetain: summaryManualNotes,
-                participantNames: participantNames,
-                openRouterAPIKeyOverride: openRouterKey
-            )
+            let (splitScreenContext, splitCallScreenOCR) = MeetingSpeakerAttributionPipeline.splitPersistedVisualContext(meeting.visualContext)
+            let hasGenericSpeakers = SpeakerTranscriptRewriter.extractSpeakerLabels(from: meeting.rawTranscript)
+                .contains(where: { SpeakerRenameContext.isGenericSpeakerLabel($0) })
+            let shouldIdentifySpeakers = hasGenericSpeakers || splitCallScreenOCR != nil
+            let summaryOutput: MeetingSummaryClient.MeetingSummaryOutput
+            if shouldIdentifySpeakers {
+                summaryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+                    transcript: meeting.rawTranscript,
+                    meetingTitle: plan.promptTitle,
+                    config: summaryConfig,
+                    template: templateSnapshot,
+                    existingNotes: notesContextForResummary(meeting),
+                    manualNotesToRetain: summaryManualNotes,
+                    participantNames: participantNames,
+                    visualContext: splitScreenContext,
+                    callScreenOCR: splitCallScreenOCR,
+                    openRouterAPIKeyOverride: openRouterKey
+                )
+            } else {
+                let rawNotes = try await MeetingSummaryClient.summarize(
+                    transcript: meeting.rawTranscript,
+                    meetingTitle: plan.promptTitle,
+                    config: summaryConfig,
+                    template: templateSnapshot,
+                    existingNotes: notesContextForResummary(meeting),
+                    manualNotesToRetain: summaryManualNotes,
+                    participantNames: participantNames,
+                    visualContext: splitScreenContext,
+                    openRouterAPIKeyOverride: openRouterKey
+                )
+                summaryOutput = MeetingSummaryClient.extractSpeakerAttribution(from: rawNotes)
+            }
+            let notes = summaryOutput.formattedNotes
             let generatedTitle: String?
             if MeetingResummarizationPolicy.shouldGenerateTitle(for: meeting) {
                 generatedTitle = await MeetingSummaryClient.generateTitle(
@@ -7289,6 +7312,55 @@ public final class MuesliController: NSObject {
                 )
             } catch {
                 throw MeetingSummaryPersistenceError.failedToSaveSummary(underlying: error)
+            }
+            if let payload = summaryOutput.speakerAttribution {
+                let rosterEntries = await meetingContactIndex.loadRosterSnapshot(
+                    meetingID: meeting.id,
+                    store: dictationStore,
+                    selfNameHints: selfSpeakerIdentityHints()
+                )
+                let existingAttributions = (try? dictationStore.listMeetingSpeakerAttributions(meetingID: meeting.id)) ?? []
+                let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+                    payload: payload,
+                    rawTranscript: meeting.rawTranscript,
+                    rosterEntries: rosterEntries,
+                    existingAttributions: existingAttributions
+                )
+                if applied.updatedTranscript != meeting.rawTranscript {
+                    try? dictationStore.updateMeetingTranscript(id: meeting.id, rawTranscript: applied.updatedTranscript)
+                }
+                if !applied.attributions.isEmpty {
+                    try? dictationStore.saveMeetingSpeakerAttributions(meetingID: meeting.id, attributions: applied.attributions)
+                }
+                if !applied.discoveredParticipants.isEmpty {
+                    let drafts: [MeetingParticipantDraft] = applied.discoveredParticipants.compactMap { candidate in
+                        guard !candidate.isSelf else { return nil }
+                        let trimmedName = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedName.isEmpty else { return nil }
+                        let normalizedEmail = candidate.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let identifier: String
+                        if let normalizedEmail, normalizedEmail.contains("@") {
+                            identifier = "ocr:email:\(normalizedEmail)"
+                        } else {
+                            let slug = trimmedName
+                                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                                .split(whereSeparator: \.isWhitespace)
+                                .joined(separator: "-")
+                            identifier = "ocr:name:\(slug)"
+                        }
+                        return MeetingParticipantDraft(
+                            participantIdentifier: identifier,
+                            displayName: trimmedName,
+                            emailAddress: normalizedEmail,
+                            personID: candidate.personID
+                        )
+                    }
+                    if !drafts.isEmpty,
+                       let attachedCount = try? dictationStore.attachDiscoveredMeetingParticipants(meetingID: meeting.id, participants: drafts),
+                       attachedCount > 0 {
+                        NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meeting.id)
+                    }
+                }
             }
             scheduleICloudSyncAfterLocalChange()
             syncAppState()

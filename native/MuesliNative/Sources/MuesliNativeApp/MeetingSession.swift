@@ -1204,24 +1204,7 @@ final class MeetingSession {
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
         let rosterSnapshot = await loadFreshSpeakerRosterSnapshot()
-        let speakerAttributionResult = MeetingSpeakerAttributionPipeline.resolve(
-            segments: protectedTranscriptInputs.diarizationSegments ?? [],
-            frames: capturedSpeakerFrames,
-            rosterEntries: rosterSnapshot.entries,
-            existingAttributions: rosterSnapshot.existingAttributions
-        )
-        let speakerLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.muesli.app", category: "SpeakerIdentification")
-        let platformLabel = speakerCollectorDiagnostics.lastResolvedPlatform?.rawValue ?? "none"
-        let bundleLabel = speakerCollectorDiagnostics.lastTargetBundleID ?? "none"
-        speakerLogger.notice(
-            "speaker_attribution_summary polls=\(speakerCollectorDiagnostics.pollsAttempted, privacy: .public) no_target=\(speakerCollectorDiagnostics.noTargetWindowCount, privacy: .public) frames=\(capturedSpeakerFrames.count, privacy: .public) platform=\(platformLabel, privacy: .public) target_bundle=\(bundleLabel, privacy: .public) diarized_segments=\(protectedTranscriptInputs.diarizationSegments?.count ?? 0, privacy: .public) roster_entries=\(rosterSnapshot.entries.count, privacy: .public) resolved=\(speakerAttributionResult.attributions.count, privacy: .public) discovered=\(speakerAttributionResult.discoveredParticipants.count, privacy: .public)"
-        )
-        if !speakerAttributionResult.attributions.isEmpty || !speakerAttributionResult.discoveredParticipants.isEmpty {
-            fputs(
-                "[meeting] speaker attribution resolved \(speakerAttributionResult.attributions.count) speaker(s), discovered \(speakerAttributionResult.discoveredParticipants.count) participant(s) from \(capturedSpeakerFrames.count) frame(s)\n",
-                stderr
-            )
-        }
+        let callScreenOCR = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: capturedSpeakerFrames)
 
         let mixedModels = usesStreamingFinalTranscript && (!micTailFinalized || (lastSystemChunkURL != nil && !systemTailFinalized))
         let analyticsModel = mixedModels ? AnalyticsModel.catalog(provider: "mixed", model: "mixed")
@@ -1236,13 +1219,12 @@ final class MeetingSession {
                 diarizationSegments: protectedTranscriptInputs.diarizationSegments,
                 micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
                 meetingStart: meetingStart,
-                outputLanguage: outputLanguage,
-                speakerLabelOverrides: speakerAttributionResult.speakerLabelOverrides
+                outputLanguage: outputLanguage
             ),
             language: outputLanguage
         )
 
-        let rawTranscript = TranscriptFormatter.applyingVocabulary(to: mergedTranscript, words: await finalVocabulary())
+        var rawTranscript = TranscriptFormatter.applyingVocabulary(to: mergedTranscript, words: await finalVocabulary())
 
         let titleManualNotes = await manualNotesProvider?()
         let generatedTitle: String
@@ -1269,19 +1251,15 @@ final class MeetingSession {
         Self.logger.info("visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(self.config.useCoreAudioTap)")
         fputs("[meeting] visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(config.useCoreAudioTap)\n", stderr)
         onProgress?(.summarizingNotes)
-        var participantNames = await participantNamesProvider?() ?? []
-        for discovered in speakerAttributionResult.discoveredParticipants {
-            if !participantNames.contains(where: { $0.localizedCaseInsensitiveCompare(discovered.displayName) == .orderedSame }) {
-                participantNames.append(discovered.displayName)
-            }
-        }
+        let participantNames = await participantNamesProvider?() ?? []
         // Read notes last: edits made during title generation or screen-context drain
         // must participate in this request, not the earlier title snapshot.
         let manualNotes = await manualNotesProvider?()
         let formattedNotes: String
+        var speakerAttributionResult = MeetingSpeakerAttributionResult.empty
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)
-            formattedNotes = try await MeetingSummaryClient.summarize(
+            let summaryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
                 config: config,
@@ -1290,7 +1268,22 @@ final class MeetingSession {
                 manualNotesToRetain: manualNotes,
                 participantNames: participantNames,
                 visualContext: visualContext.isEmpty ? nil : visualContext,
+                callScreenOCR: callScreenOCR.isEmpty ? nil : callScreenOCR,
                 previousMeetingNotes: previousMeetingNotes
+            )
+            formattedNotes = summaryOutput.formattedNotes
+
+            let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+                payload: summaryOutput.speakerAttribution,
+                rawTranscript: rawTranscript,
+                rosterEntries: rosterSnapshot.entries,
+                existingAttributions: rosterSnapshot.existingAttributions
+            )
+            rawTranscript = applied.updatedTranscript
+            speakerAttributionResult = MeetingSpeakerAttributionResult(
+                speakerLabelOverrides: applied.appliedOverrides,
+                attributions: applied.attributions,
+                discoveredParticipants: applied.discoveredParticipants
             )
         } catch {
             fputs("[meeting] summary generation failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
@@ -1298,6 +1291,24 @@ final class MeetingSession {
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
                 error: error
+            )
+        }
+
+        let persistedVisualContext = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: visualContext.isEmpty ? nil : visualContext,
+            callScreenOCR: callScreenOCR.isEmpty ? nil : callScreenOCR
+        )
+
+        let speakerLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.muesli.app", category: "SpeakerIdentification")
+        let platformLabel = speakerCollectorDiagnostics.lastResolvedPlatform?.rawValue ?? "none"
+        let bundleLabel = speakerCollectorDiagnostics.lastTargetBundleID ?? "none"
+        speakerLogger.notice(
+            "speaker_attribution_summary mode=llm_summarizer polls=\(speakerCollectorDiagnostics.pollsAttempted, privacy: .public) no_target=\(speakerCollectorDiagnostics.noTargetWindowCount, privacy: .public) frames=\(capturedSpeakerFrames.count, privacy: .public) ocr_chars=\(callScreenOCR.count, privacy: .public) platform=\(platformLabel, privacy: .public) target_bundle=\(bundleLabel, privacy: .public) diarized_segments=\(protectedTranscriptInputs.diarizationSegments?.count ?? 0, privacy: .public) roster_entries=\(rosterSnapshot.entries.count, privacy: .public) resolved=\(speakerAttributionResult.attributions.count, privacy: .public) discovered=\(speakerAttributionResult.discoveredParticipants.count, privacy: .public)"
+        )
+        if !speakerAttributionResult.attributions.isEmpty || !speakerAttributionResult.discoveredParticipants.isEmpty {
+            fputs(
+                "[meeting] LLM speaker attribution resolved \(speakerAttributionResult.attributions.count) speaker(s), discovered \(speakerAttributionResult.discoveredParticipants.count) participant(s) from \(capturedSpeakerFrames.count) frame(s)\n",
+                stderr
             )
         }
 
@@ -1339,7 +1350,7 @@ final class MeetingSession {
             retainedRecordingError: retainedRecordingWriterError,
             systemRecordingURL: systemAudioURL,
             templateSnapshot: templateSnapshot,
-            visualContext: visualContext.isEmpty ? nil : visualContext,
+            visualContext: persistedVisualContext,
             systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus,
             speakerAttributions: speakerAttributionResult.attributions,
             discoveredParticipants: speakerAttributionResult.discoveredParticipants

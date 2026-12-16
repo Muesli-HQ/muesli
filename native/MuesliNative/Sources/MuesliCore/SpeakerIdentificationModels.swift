@@ -82,6 +82,7 @@ public enum SpeakerAttributionSource: String, Codable, Sendable, Equatable, Hash
     case manual
     case ocrActiveSpeaker
     case oneOnOneRoster
+    case llmSummarizer
 }
 
 public struct MeetingSpeakerAttribution: Equatable, Codable, Sendable {
