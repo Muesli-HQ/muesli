@@ -1,0 +1,227 @@
+import Foundation
+@testable import MuesliCore
+import SQLite3
+import Testing
+
+@Suite("MeetingSpeakerAttributionStore")
+struct MeetingSpeakerAttributionStoreTests {
+    private func makeStore() throws -> (DictationStore, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-speaker-attr-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbURL = dir.appendingPathComponent("muesli.db")
+        let store = DictationStore(databaseURL: dbURL)
+        try store.migrateIfNeeded()
+        return (store, dir)
+    }
+
+    private func insertTestMeeting(
+        in store: DictationStore,
+        transcript: String = "[00:00:05] Alice Chen: Hello team.\n[00:00:12] Speaker 2: Hi Alice, meeting at 10:30."
+    ) throws -> Int64 {
+        let now = Date(timeIntervalSince1970: 1_785_000_000)
+        return try store.insertMeeting(
+            title: "Design Review",
+            calendarEventID: nil,
+            startTime: now,
+            endTime: now.addingTimeInterval(600),
+            rawTranscript: transcript,
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+    }
+
+    @Test("migration is idempotent and creates local-only meeting_speaker_attributions table")
+    func migrationIdempotence() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Running migrateIfNeeded again must succeed without error.
+        try store.migrateIfNeeded()
+
+        let meetingID = try insertTestMeeting(in: store)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID).isEmpty)
+    }
+
+    @Test("saves and lists speaker attributions with person_id FK and ON DELETE SET NULL")
+    func saveListAndPersonForeignKey() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(in: store)
+        try store.attachMeetingParticipant(
+            meetingID: meetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@example.com",
+                displayName: "Alice Chen",
+                emailAddress: "alice@example.com"
+            )
+        )
+        let people = try store.searchMeetingPeople(query: "Alice")
+        let personID = try #require(people.first?.personID)
+
+        let attributions = [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Alice Chen",
+                source: .ocrActiveSpeaker,
+                confidence: 0.92,
+                personID: personID,
+                rejectedNames: ["Wrong Name"]
+            ),
+            MeetingSpeakerAttribution(
+                speakerKey: "2",
+                displayName: "Bob Smith",
+                source: .oneOnOneRoster,
+                confidence: 0.90,
+                personID: nil,
+                rejectedNames: []
+            ),
+        ]
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: attributions)
+
+        let loaded = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(loaded == attributions)
+
+        // Hard-deleting meeting cascades attribution rows.
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        #expect(sqlite3_exec(db, "PRAGMA foreign_keys = ON; DELETE FROM meetings WHERE id = \(meetingID);", nil, nil, nil) == SQLITE_OK)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID).isEmpty)
+    }
+
+    @Test("renameMeetingSpeaker atomically marks manual, rewrites raw_transcript, updates search/sync_dirty, and invalidates suggestions")
+    func renameMeetingSpeakerRoundTrip() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = "[00:00:05] Alice Chen: Hello team.\n[00:00:12] Speaker 2: Let's meet at 10:30."
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Alice Chen",
+                source: .ocrActiveSpeaker,
+                confidence: 0.85,
+                rejectedNames: ["Alicia Chen"]
+            ),
+        ])
+
+        // Seed a participant suggestion that should be invalidated when raw_transcript changes.
+        let fingerprint = DictationStore.participantEvidenceFingerprint(transcript: initialTranscript, notes: "")
+        try store.saveParticipantSuggestions(meetingID: meetingID, fingerprint: fingerprint, suggestions: [
+            MeetingParticipantSuggestion(id: "Alice Chen", name: "Alice Chen", source: "transcript", excerpt: "Alice Chen: Hello team."),
+        ])
+        #expect(try store.participantSuggestions(meetingID: meetingID).count == 1)
+
+        // Rename auto-attributed speaker "Alice Chen" -> "Alicia Chen"
+        let rewritten1 = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Alice Chen",
+            newLabel: "Alicia Chen"
+        )
+        #expect(rewritten1 == "[00:00:05] Alicia Chen: Hello team.\n[00:00:12] Speaker 2: Let's meet at 10:30.")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == rewritten1)
+
+        let attrs1 = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrs1.count == 1)
+        #expect(attrs1[0].speakerKey == "1")
+        #expect(attrs1[0].displayName == "Alicia Chen")
+        #expect(attrs1[0].source == .manual)
+        #expect(attrs1[0].confidence == 1.0)
+        // Explicitly choosing a previously rejected name clears it from rejectedNames.
+        #expect(attrs1[0].rejectedNames.isEmpty)
+
+        // Trigger must have invalidated stale participant suggestions.
+        #expect(try store.participantSuggestions(meetingID: meetingID).isEmpty)
+
+        // Rename an unattributed speaker "Speaker 2" -> "Bob Smith"
+        let rewritten2 = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 2",
+            newLabel: "Bob Smith"
+        )
+        #expect(rewritten2 == "[00:00:05] Alicia Chen: Hello team.\n[00:00:12] Bob Smith: Let's meet at 10:30.")
+
+        // Empty rename throws invalidSpeakerLabel without mutating transcript.
+        #expect(throws: DictationStoreError.self) {
+            try store.renameMeetingSpeaker(meetingID: meetingID, currentLabel: "Bob Smith", newLabel: "   ")
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == rewritten2)
+
+        // SyncTextRecord carries only the rewritten transcript text, never local attribution metadata.
+        let dirtySyncRecords = try store.textRecordsNeedingSync(limit: 10)
+        let meetingSync = try #require(dirtySyncRecords.first { $0.kind == .meeting })
+        #expect(meetingSync.text == rewritten2)
+    }
+
+    @Test("rejectMeetingSpeakerAttribution remembers rejected name, reverts transcript, and blocks future auto re-attribution")
+    func rejectMeetingSpeakerAttributionRoundTrip() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Alice Chen: Hello team.\n[00:00:12] Speaker 2: Thanks."
+        )
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Alice Chen",
+                source: .ocrActiveSpeaker,
+                confidence: 0.88
+            ),
+        ])
+
+        let reverted = try store.rejectMeetingSpeakerAttribution(
+            meetingID: meetingID,
+            currentLabel: "Alice Chen",
+            fallbackLabel: "Speaker 1"
+        )
+        #expect(reverted == "[00:00:05] Speaker 1: Hello team.\n[00:00:12] Speaker 2: Thanks.")
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == reverted)
+
+        let attrs = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrs.count == 1)
+        #expect(attrs[0].speakerKey == "1")
+        #expect(attrs[0].displayName == "Speaker 1")
+        #expect(attrs[0].rejectedNames == ["Alice Chen"])
+        #expect(attrs[0].personID == nil)
+
+        // Passing persisted rejected attribution back into resolver prevents re-applying "Alice Chen".
+        let reResolved = SpeakerNameResolver.resolveSpeakers(
+            segments: [SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0, endTimeSeconds: 10)],
+            observations: [
+                SpeakerVisualObservation(meetingOffsetSeconds: 2, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+                SpeakerVisualObservation(meetingOffsetSeconds: 6, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+            ],
+            roster: [SpeakerRosterCandidate(displayName: "Alice Chen", source: .calendar)],
+            existingAttributions: attrs
+        )
+        #expect(reResolved["1"]?.displayName == "Speaker 1")
+    }
+
+    @Test("soft delete and clearMeetings remove local speaker attributions")
+    func softDeleteAndClearMeetingsCleanup() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let id1 = try insertTestMeeting(in: store)
+        let id2 = try insertTestMeeting(in: store)
+        try store.saveMeetingSpeakerAttributions(meetingID: id1, attributions: [
+            MeetingSpeakerAttribution(speakerKey: "1", displayName: "Alice Chen", source: .ocrActiveSpeaker, confidence: 0.9),
+        ])
+        try store.saveMeetingSpeakerAttributions(meetingID: id2, attributions: [
+            MeetingSpeakerAttribution(speakerKey: "1", displayName: "Bob Smith", source: .oneOnOneRoster, confidence: 0.9),
+        ])
+
+        try store.deleteMeeting(id: id1)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: id1).isEmpty)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: id2).count == 1)
+
+        try store.clearMeetings()
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: id2).isEmpty)
+    }
+}

@@ -1,0 +1,431 @@
+import CoreGraphics
+import FluidAudio
+import Foundation
+@testable import MuesliCore
+@testable import MuesliNativeApp
+import Testing
+
+@Suite("SpeakerNameResolver")
+struct SpeakerNameResolverTests {
+
+    // MARK: - OCRNameplateParser
+
+    @Test("filters common video call UI chrome, timers, counts, and room codes")
+    func filtersUIChrome() {
+        let chromeSamples = [
+            "11:26",
+            "00:12:34",
+            "2:05 PM",
+            "Mute",
+            "Unmute",
+            "You",
+            "(You)",
+            "Me",
+            "(Me)",
+            "Presenting",
+            "You are presenting",
+            "Recording",
+            "Leave",
+            "Leave call",
+            "Chat",
+            "Participants",
+            "Share",
+            "Share screen",
+            "Reactions",
+            "Raise hand",
+            "More",
+            "Host",
+            "Co-host",
+            "Meeting details",
+            "+3 others",
+            "5 more",
+            "12 participants",
+            "100%",
+            "abc-defg-hij",
+            "https://meet.google.com/abc-defg-hij",
+            "A",
+            "12345",
+            "Speaker 1",
+            "Local speaker 2",
+            "---",
+            "...",
+            "What is the timeline?",
+            "Great job!",
+        ]
+        for sample in chromeSamples {
+            #expect(OCRNameplateParser.cleanNameplate(sample) == nil, "Expected chrome to be filtered: \(sample)")
+        }
+    }
+
+    @Test("cleans status suffixes while keeping organization tags and real names intact")
+    func cleansStatusSuffixes() {
+        #expect(OCRNameplateParser.cleanNameplate("Alice Chen (Host)") == "Alice Chen")
+        #expect(OCRNameplateParser.cleanNameplate("Bob Smith (Guest)") == "Bob Smith")
+        #expect(OCRNameplateParser.cleanNameplate("Priya Nair (Presenting)") == "Priya Nair")
+        #expect(OCRNameplateParser.cleanNameplate("Carol Wu (Co-host, Presenting)") == "Carol Wu")
+        #expect(OCRNameplateParser.cleanNameplate("Pranav Hari (You)") == "Pranav Hari")
+        #expect(OCRNameplateParser.cleanNameplate("Pranav Hari (Me)") == "Pranav Hari")
+        #expect(OCRNameplateParser.cleanNameplate("Alex (Acme)") == "Alex (Acme)")
+        #expect(OCRNameplateParser.cleanNameplate("Dr. R. Patel") == "Dr. R. Patel")
+        #expect(OCRNameplateParser.cleanNameplate("Jean-Luc Picard") == "Jean-Luc Picard")
+
+        #expect(OCRNameplateParser.isSelfTagged("You"))
+        #expect(OCRNameplateParser.isSelfTagged("(You)"))
+        #expect(OCRNameplateParser.isSelfTagged("Pranav Hari (You)"))
+        #expect(OCRNameplateParser.isSelfTagged("Pranav Hari (Host, me)"))
+        #expect(!OCRNameplateParser.isSelfTagged("Alice Chen (Host)"))
+    }
+
+    @Test("parses Zoom and Meet Talking/Speaking banners and rejects self/chrome banners")
+    func parsesTalkingBanners() {
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Talking: Alice Chen") == "Alice Chen")
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Speaking: Bob Smith (Host)") == "Bob Smith")
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Now speaking: Priya Nair") == "Priya Nair")
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Talking: You") == nil)
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Talking: Pranav Hari (You)") == nil)
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Talking: Mute") == nil)
+        #expect(OCRNameplateParser.extractTalkingBannerName(from: "Alice Chen") == nil)
+    }
+
+    @Test("canonicalizes names against roster with exact, unique first-name, initial, and <=1 edit-distance fuzzy match while excluding self")
+    func canonicalizesAgainstRoster() {
+        let roster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Pranav Hari", email: "pranav@example.com", personID: "p-self", source: .calendar, isSelf: true),
+            SpeakerRosterCandidate(displayName: "Alice Chen", email: "alice@example.com", personID: "p-alice", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Priya Nair", email: "priya@example.com", personID: "p-priya", source: .contacts),
+            SpeakerRosterCandidate(displayName: "David Kim", email: "dkim@example.com", personID: "p-david-k", source: .calendar),
+            SpeakerRosterCandidate(displayName: "David Park", email: "dpark@example.com", personID: "p-david-p", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Bo Li", source: .calendar),
+        ]
+
+        // Exact case-insensitive match
+        #expect(OCRNameplateParser.canonicalize("alice chen", against: roster)?.displayName == "Alice Chen")
+        #expect(OCRNameplateParser.canonicalize("alice chen", against: roster)?.personID == "p-alice")
+
+        // Unique first-name match
+        #expect(OCRNameplateParser.canonicalize("Priya", against: roster)?.displayName == "Priya Nair")
+
+        // Ambiguous first-name match must fail closed
+        #expect(OCRNameplateParser.canonicalize("David", against: roster) == nil)
+
+        // First name + last initial disambiguates cleanly
+        #expect(OCRNameplateParser.canonicalize("David K.", against: roster)?.displayName == "David Kim")
+        #expect(OCRNameplateParser.canonicalize("David P", against: roster)?.displayName == "David Park")
+
+        // OCR typo within edit distance 1 for names >= 5 chars
+        #expect(OCRNameplateParser.canonicalize("Allce Chen", against: roster)?.displayName == "Alice Chen")
+        #expect(OCRNameplateParser.canonicalize("Prlya", against: roster)?.displayName == "Priya Nair")
+
+        // Edit distance >= 2 must fail closed
+        #expect(OCRNameplateParser.canonicalize("Alxxe Chen", against: roster) == nil)
+
+        // Short name (< 5 chars) must not fuzzy-match
+        #expect(OCRNameplateParser.canonicalize("Ba Li", against: roster) == nil)
+
+        // Self must be excluded from remote attribution
+        #expect(OCRNameplateParser.canonicalize("Pranav Hari", against: roster) == nil)
+        #expect(OCRNameplateParser.canonicalize("Pranav", against: roster) == nil)
+        #expect(OCRNameplateParser.canonicalize("Pranav Hari (You)", against: roster) == nil)
+    }
+
+    // MARK: - 1-on-1 Deterministic Shortcut
+
+    @Test("1-on-1 shortcut attributes single remote speaker when exactly one non-self calendar/OCR participant exists")
+    func oneOnOneDeterministicShortcut() {
+        let segments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 4.5),
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 8.0, endTimeSeconds: 12.0),
+        ]
+        let roster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Pranav Hari", source: .calendar, isSelf: true),
+            SpeakerRosterCandidate(displayName: "Alice Chen", email: "alice@example.com", personID: "p-alice", source: .calendar),
+            // Bulk Apple Contacts must NOT prevent 1-on-1 shortcut from firing!
+            SpeakerRosterCandidate(displayName: "Bob Contact", source: .contacts),
+            SpeakerRosterCandidate(displayName: "Carol Contact", source: .contacts),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(
+            segments: segments,
+            observations: [],
+            roster: roster
+        )
+
+        #expect(resolved.count == 1)
+        let attr = resolved["1"]
+        #expect(attr?.displayName == "Alice Chen")
+        #expect(attr?.source == .oneOnOneRoster)
+        #expect(attr?.confidence == 0.90)
+        #expect(attr?.personID == "p-alice")
+    }
+
+    @Test("1-on-1 shortcut abstains when speech is below 3s or multiple non-self attendees exist")
+    func oneOnOneShortcutFailsClosed() {
+        let shortSegments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 2.5),
+        ]
+        let singleRoster = [
+            SpeakerRosterCandidate(displayName: "Alice Chen", source: .calendar),
+        ]
+        #expect(SpeakerNameResolver.resolveSpeakers(segments: shortSegments, observations: [], roster: singleRoster).isEmpty)
+
+        let longSegments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 10.0),
+        ]
+        let twoAttendeeRoster = [
+            SpeakerRosterCandidate(displayName: "Alice Chen", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Bob Smith", source: .calendar),
+        ]
+        #expect(SpeakerNameResolver.resolveSpeakers(segments: longSegments, observations: [], roster: twoAttendeeRoster).isEmpty)
+    }
+
+    // MARK: - Multi-Speaker Temporal Voting & Pinned-Stage Dominance
+
+    @Test("defeats pinned-stage dominance via prior-normalized lift (ivkiwi scenario)")
+    func defeatsPinnedStageDominance() {
+        // Cluster 1 = Alice (0..30s), Cluster 2 = Bob (35..65s).
+        // Alice is pinned on stage for 16/20 observations (all 10 during Cluster 1, plus 6 during Cluster 2).
+        // Bob only gets 4 active-speaker flashes during Cluster 2 — raw counts favor Alice (6 vs 4),
+        // but prior-normalized lift resolves Cluster 2 to Bob (lift 2.0 vs 0.75, margin 2.67x)!
+        let segments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 30.0),
+            SpeakerDiarizationInterval(speakerId: "2", startTimeSeconds: 35.0, endTimeSeconds: 65.0),
+        ]
+        let roster = [
+            SpeakerRosterCandidate(displayName: "Alice Chen", personID: "p-alice", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Bob Smith", personID: "p-bob", source: .calendar),
+        ]
+
+        var observations: [SpeakerVisualObservation] = []
+        // 10 Alice observations during Cluster 1
+        for i in 0..<10 {
+            observations.append(SpeakerVisualObservation(
+                meetingOffsetSeconds: Double(i) * 3.0 + 1.0,
+                visibleNames: ["Alice Chen", "Bob Smith"],
+                activeSpeakerName: "Alice Chen",
+                activeConfidence: 0.9,
+                platform: "googleMeet"
+            ))
+        }
+        // 6 pinned Alice observations + 4 Bob active-border observations during Cluster 2
+        for i in 0..<6 {
+            observations.append(SpeakerVisualObservation(
+                meetingOffsetSeconds: 36.0 + Double(i) * 3.0,
+                visibleNames: ["Alice Chen", "Bob Smith"],
+                activeSpeakerName: "Alice Chen",
+                activeConfidence: 0.9,
+                platform: "googleMeet"
+            ))
+        }
+        for i in 0..<4 {
+            observations.append(SpeakerVisualObservation(
+                meetingOffsetSeconds: 54.0 + Double(i) * 2.5,
+                visibleNames: ["Alice Chen", "Bob Smith"],
+                activeSpeakerName: "Bob Smith",
+                activeConfidence: 0.9,
+                platform: "googleMeet"
+            ))
+        }
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(
+            segments: segments,
+            observations: observations,
+            roster: roster
+        )
+
+        #expect(resolved["1"]?.displayName == "Alice Chen")
+        #expect(resolved["1"]?.source == .ocrActiveSpeaker)
+        #expect(resolved["1"]?.personID == "p-alice")
+
+        #expect(resolved["2"]?.displayName == "Bob Smith")
+        #expect(resolved["2"]?.source == .ocrActiveSpeaker)
+        #expect(resolved["2"]?.personID == "p-bob")
+    }
+
+    @Test("abstains when multiple speakers exist and only one pinned solo-stage name is ever observed")
+    func abstainsOnSoloStagePinnedTrap() {
+        let segments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 20.0),
+            SpeakerDiarizationInterval(speakerId: "2", startTimeSeconds: 25.0, endTimeSeconds: 45.0),
+        ]
+        let observations = [
+            SpeakerVisualObservation(meetingOffsetSeconds: 5, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen", isSoloStageView: true),
+            SpeakerVisualObservation(meetingOffsetSeconds: 12, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen", isSoloStageView: true),
+            SpeakerVisualObservation(meetingOffsetSeconds: 30, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen", isSoloStageView: true),
+            SpeakerVisualObservation(meetingOffsetSeconds: 38, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen", isSoloStageView: true),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(segments: segments, observations: observations, roster: [])
+        #expect(resolved.isEmpty)
+    }
+
+    @Test("allows split diarizer clusters to share the same resolved speaker name")
+    func allowsSplitClustersToShareResolvedName() {
+        // Diarizer split Alice into clusters "1" and "3"; Bob is cluster "2".
+        let segments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 10.0),
+            SpeakerDiarizationInterval(speakerId: "2", startTimeSeconds: 12.0, endTimeSeconds: 22.0),
+            SpeakerDiarizationInterval(speakerId: "3", startTimeSeconds: 24.0, endTimeSeconds: 34.0),
+        ]
+        let observations = [
+            SpeakerVisualObservation(meetingOffsetSeconds: 2.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 7.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 14.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Bob Smith"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 19.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Bob Smith"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 26.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Alice Chen", epochID: 1),
+            SpeakerVisualObservation(meetingOffsetSeconds: 31.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Alice Chen", epochID: 1),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(segments: segments, observations: observations, roster: [])
+        #expect(resolved["1"]?.displayName == "Alice Chen")
+        #expect(resolved["2"]?.displayName == "Bob Smith")
+        #expect(resolved["3"]?.displayName == "Alice Chen")
+    }
+
+    @Test("excludes observations occurring inside overlapping multi-speaker speech")
+    func excludesOverlappingSpeechObservations() {
+        // Speaker 1 and Speaker 2 completely overlap on 10..20s.
+        let segments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 10.0, endTimeSeconds: 20.0),
+            SpeakerDiarizationInterval(speakerId: "2", startTimeSeconds: 10.0, endTimeSeconds: 20.0),
+        ]
+        let observations = [
+            SpeakerVisualObservation(meetingOffsetSeconds: 12.0, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 15.0, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 18.0, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(segments: segments, observations: observations, roster: [])
+        #expect(resolved.isEmpty)
+    }
+
+    @Test("preserves manual attributions and never re-applies rejected names")
+    func respectsManualPrecedenceAndRejectedNames() {
+        let segments = [
+            SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 10.0),
+            SpeakerDiarizationInterval(speakerId: "2", startTimeSeconds: 15.0, endTimeSeconds: 25.0),
+        ]
+        let observations = [
+            SpeakerVisualObservation(meetingOffsetSeconds: 2.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 7.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 17.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Bob Smith"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 22.0, visibleNames: ["Alice Chen", "Bob Smith"], activeSpeakerName: "Bob Smith"),
+        ]
+        let existing = [
+            MeetingSpeakerAttribution(speakerKey: "1", displayName: "Dr. Alicia", source: .manual, confidence: 1.0),
+            MeetingSpeakerAttribution(speakerKey: "2", displayName: "Speaker 2", source: .ocrActiveSpeaker, confidence: 0, rejectedNames: ["bob smith"]),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(
+            segments: segments,
+            observations: observations,
+            roster: [],
+            existingAttributions: existing
+        )
+
+        #expect(resolved["1"]?.displayName == "Dr. Alicia")
+        #expect(resolved["1"]?.source == .manual)
+        #expect(resolved["2"] == nil) // "Bob Smith" was rejected (case-insensitive)
+    }
+
+    @Test("fails closed when observations are sparse, short, or ambiguous")
+    func failsClosedOnAmbiguity() {
+        let segments = [
+            // Only 1 observation -> fails >= 2 gate
+            SpeakerDiarizationInterval(speakerId: "sparse", startTimeSeconds: 0.0, endTimeSeconds: 10.0),
+            // Short speech (2.0s) -> fails >= 3.0s gate
+            SpeakerDiarizationInterval(speakerId: "short", startTimeSeconds: 15.0, endTimeSeconds: 17.0),
+            // Even split 2 vs 2 -> fails margin >= 1.6x gate
+            SpeakerDiarizationInterval(speakerId: "tied", startTimeSeconds: 20.0, endTimeSeconds: 40.0),
+            // Clean speaker for global prior balance
+            SpeakerDiarizationInterval(speakerId: "clean", startTimeSeconds: 45.0, endTimeSeconds: 60.0),
+        ]
+        let observations = [
+            SpeakerVisualObservation(meetingOffsetSeconds: 5.0, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 15.5, visibleNames: ["Bob Smith"], activeSpeakerName: "Bob Smith"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 16.5, visibleNames: ["Bob Smith"], activeSpeakerName: "Bob Smith"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 22.0, visibleNames: ["Carol Wu", "Dan Lee"], activeSpeakerName: "Carol Wu"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 26.0, visibleNames: ["Carol Wu", "Dan Lee"], activeSpeakerName: "Carol Wu"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 30.0, visibleNames: ["Carol Wu", "Dan Lee"], activeSpeakerName: "Dan Lee"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 34.0, visibleNames: ["Carol Wu", "Dan Lee"], activeSpeakerName: "Dan Lee"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 48.0, visibleNames: ["Eve Patel"], activeSpeakerName: "Eve Patel"),
+            SpeakerVisualObservation(meetingOffsetSeconds: 55.0, visibleNames: ["Eve Patel"], activeSpeakerName: "Eve Patel"),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(segments: segments, observations: observations, roster: [])
+        #expect(resolved["sparse"] == nil)
+        #expect(resolved["short"] == nil)
+        #expect(resolved["tied"] == nil)
+        #expect(resolved["clean"]?.displayName == "Eve Patel")
+    }
+
+    // MARK: - TranscriptFormatter Override Integration
+
+    @Test("TranscriptFormatter.merge applies speakerLabelOverrides while preserving deterministic numbering for unmapped speakers")
+    func transcriptFormatterSpeakerOverrides() {
+        let meetingStart = Date(timeIntervalSince1970: 0)
+        let diarization = [
+            TimedSpeakerSegment(speakerId: "spk-a", embedding: [], startTimeSeconds: 0, endTimeSeconds: 5, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "spk-b", embedding: [], startTimeSeconds: 6, endTimeSeconds: 10, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "spk-c", embedding: [], startTimeSeconds: 11, endTimeSeconds: 15, qualityScore: 1),
+        ]
+        let system = [
+            SpeechSegment(start: 1, end: 4, text: "Welcome everyone."),
+            SpeechSegment(start: 7, end: 9, text: "Thanks for hosting."),
+            SpeechSegment(start: 11.5, end: 14, text: "Let us begin."),
+        ]
+
+        let resolved = SpeakerNameResolver.resolveSpeakers(
+            segments: diarization,
+            observations: [
+                SpeakerVisualObservation(meetingOffsetSeconds: 1.5, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+                SpeakerVisualObservation(meetingOffsetSeconds: 3.5, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+                SpeakerVisualObservation(meetingOffsetSeconds: 12.0, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+                SpeakerVisualObservation(meetingOffsetSeconds: 13.5, visibleNames: ["Alice Chen"], activeSpeakerName: "Alice Chen"),
+            ],
+            roster: []
+        )
+        let overrides = resolved.mapValues(\.displayName)
+        let transcript = TranscriptFormatter.merge(
+            micSegments: [],
+            systemSegments: system,
+            diarizationSegments: diarization,
+            meetingStart: meetingStart,
+            speakerLabelOverrides: overrides
+        )
+        let lines = transcript.split(separator: "\n").map(String.init)
+        #expect(lines.count == 3)
+        #expect(lines[0].hasSuffix("Alice Chen: Welcome everyone."))
+        #expect(lines[1].hasSuffix("Speaker 2: Thanks for hosting."))
+        #expect(lines[2].hasSuffix("Alice Chen: Let us begin."))
+    }
+
+    // MARK: - SpeakerTranscriptRewriter
+
+    @Test("rewrites exact speaker labels while preserving timestamps, resumed dividers, and colons in speech without backslash escaping")
+    func rewritesTranscriptCleanly() {
+        let transcript = """
+        [00:00:05] Speaker 1: Let's meet at 10:30 or check https://example.com:8080/path.
+        [00:00:12] Speaker 2: Note: Speaker 1: sounds good!
+        [00:00:20] speaker 1: Lowercase label should not match case-sensitive replacement.
+
+        — Resumed —
+
+        [00:05:00] Speaker 1: Back again: ready to continue.
+        """
+
+        let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: transcript)
+        #expect(labels == ["Speaker 1", "Speaker 2", "speaker 1"])
+
+        let rewritten = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+            in: transcript,
+            from: "Speaker 1",
+            to: "Alice Chen"
+        )
+        #expect(rewritten.contains("[00:00:05] Alice Chen: Let's meet at 10:30 or check https://example.com:8080/path."))
+        #expect(rewritten.contains("[00:00:12] Speaker 2: Note: Speaker 1: sounds good!"))
+        #expect(rewritten.contains("[00:00:20] speaker 1: Lowercase label should not match case-sensitive replacement."))
+        #expect(rewritten.contains("— Resumed —"))
+        #expect(rewritten.contains("[00:05:00] Alice Chen: Back again: ready to continue."))
+        #expect(!rewritten.contains("\\:"))
+    }
+}

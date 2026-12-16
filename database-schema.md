@@ -302,7 +302,9 @@ erDiagram
     meeting_folders ||--o{ meetings : "organizes"
     meetings ||--o{ meetings : "has follow-ups"
     meetings ||--o{ meeting_participants : "has local people"
+    meetings ||--o{ meeting_speaker_attributions : "has local speaker attributions"
     meeting_people ||--o{ meeting_participants : "participates"
+    meeting_people ||--o{ meeting_speaker_attributions : "attributed speaker"
     meeting_people ||--o{ meeting_person_identifiers : "has source identifiers"
     meeting_people ||--o{ meeting_person_emails : "has sourced email addresses"
     meetings ||--o{ meeting_transcript_checkpoints : "has live checkpoints"
@@ -444,6 +446,7 @@ it does not alter sync state or infer a device from unrelated imported meetings.
 | `meeting_people_merges` | Confirmed person merges and undo state | `id`; ordered for reversal | Local-only |
 | `meeting_people_merge_identifiers`, `meeting_people_merge_emails`, `meeting_people_merge_participants` | Original ownership needed to reverse a confirmed merge | Merge ID and respective source keys | Local-only |
 | `meeting_participant_suggestions` | Reviewable AI candidate name and quoted transcript or manual-note evidence, source fingerprint, and review state | Meeting, fingerprint and candidate name; cascades with its meeting | Local-only |
+| `meeting_speaker_attributions` | Local-only speaker attribution provenance (`manual`, `ocrActiveSpeaker`, `oneOnOneRoster`), confidence, optional `person_id`, and remembered rejected names | `(meeting_id, speaker_key)`; cascades with its meeting, clears on tombstone, and sets `person_id` to `NULL` if person is deleted | Local-only |
 | `meeting_transcript_checkpoints` | Incremental live transcript recovery segments | `id`; cascades with its meeting | Local-only |
 | `meeting_resume_snapshots` | Safety copy used while resuming a finished meeting | One row per `meeting_id`; cascades with its meeting | Local-only |
 
@@ -484,6 +487,22 @@ Suggestion generation is explicit and uses the configured meeting AI provider.
 Candidates remain separate from participants until confirmed. Source text changes
 and meeting deletion remove suggestions; a transaction checks the source fingerprint
 again when the user acts. Dismissed candidates remain dismissed for unchanged source.
+
+`meeting_speaker_attributions` stores local-only provenance for speaker labels in
+`meetings.raw_transcript`: `speaker_key`, `display_name`, `source` (`manual`,
+`ocrActiveSpeaker`, or `oneOnOneRoster`), `confidence`, optional `person_id`
+(`TEXT REFERENCES meeting_people(id) ON DELETE SET NULL`), `rejected_names_json`
+(JSON array of user-rejected names that automatic resolution must not reapply),
+and `updated_at`. Manual renames and attribution rejections (`renameMeetingSpeaker`,
+`rejectMeetingSpeakerAttribution`) update this table and rewrite `meetings.raw_transcript`
+in a single transaction through `GlobalSearchIndex.stepSourceWrite`, firing FTS,
+Ask Meetings invalidation, suggestion invalidation, and `sync_dirty = 1` automatically.
+The attribution metadata itself is strictly local-only and never enters `SyncTextRecord`,
+CloudKit, telemetry, or CLI exports; only the rewritten speaker labels in
+`meetings.raw_transcript` sync through the existing `SyncTextRecord.text` field.
+Hard deletion cascades via FK, soft deletion/tombstones clear rows via
+`meeting_speaker_attributions_tombstone` and `deleteMeeting`, and `clearMeetings`
+empties the table.
 
 Recording recovery sidecars may also carry an optional pending retention decision.
 System-suspension stops preserve the audio and finalize the meeting before asking;
