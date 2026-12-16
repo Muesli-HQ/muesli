@@ -1177,18 +1177,35 @@ public enum SpeakerTranscriptRewriter {
         "ben", "bin", "ibn", "al", "el", "of",
     ]
 
-    /// Replaces exact `[HH:mm:ss] <currentLabel>:`, `[MM:SS] <currentLabel>:`, and untimestamped
-    /// `<currentLabel>:` speaker prefixes line-by-line, preserving timestamps, `— Resumed —` dividers,
-    /// line endings, and colons inside spoken text. Never uses backslash-escaping.
+    /// Replaces exact `[HH:mm:ss] <currentLabel>:`, `[MM:SS] <currentLabel>:`, `[M:SS] <currentLabel>:`,
+    /// and untimestamped `<currentLabel>:` speaker prefixes line-by-line, preserving timestamps,
+    /// `— Resumed —` dividers, line endings, and colons inside spoken text. Never uses backslash-escaping.
     public static func replaceSpeakerLabel(
         in transcript: String,
         from currentLabel: String,
         to newLabel: String
     ) -> String {
-        let source = currentLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = sanitizeReplacementLabel(newLabel)
-        guard !source.isEmpty, !target.isEmpty, source != target else { return transcript }
-        guard !transcript.isEmpty else { return transcript }
+        replaceSpeakerLabels(in: transcript, overrides: [currentLabel: newLabel])
+    }
+
+    /// Replaces multiple speaker labels in a single simultaneous pass over `transcript` using
+    /// the exact same line-prefix parser as `extractSpeakerLabels(from:)` (`[HH:mm:ss]`, `[MM:SS]`,
+    /// `[M:SS]`, and untimestamped `<label>:`), so chained overrides (`A -> B`, `B -> C`) never cascade.
+    public static func replaceSpeakerLabels(
+        in transcript: String,
+        overrides: [String: String]
+    ) -> String {
+        guard !transcript.isEmpty, !overrides.isEmpty else { return transcript }
+
+        var sanitizedOverrides: [String: String] = [:]
+        sanitizedOverrides.reserveCapacity(overrides.count)
+        for (rawSource, rawTarget) in overrides {
+            let source = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = sanitizeReplacementLabel(rawTarget)
+            guard !source.isEmpty, !target.isEmpty, source != target else { continue }
+            sanitizedOverrides[source] = target
+        }
+        guard !sanitizedOverrides.isEmpty else { return transcript }
 
         var output = ""
         output.reserveCapacity(transcript.count)
@@ -1198,8 +1215,9 @@ public enum SpeakerTranscriptRewriter {
             let lineEnd = transcript[cursor...].firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) ?? transcript.endIndex
             let line = String(transcript[cursor..<lineEnd])
 
-            if let replaced = replaceLinePrefix(line, from: source, to: target) {
-                output.append(replaced)
+            if let parsed = parseSpeakerLinePrefix(line),
+               let replacement = sanitizedOverrides[parsed.label] {
+                output.append("\(parsed.prefix)\(replacement):\(parsed.suffix)")
             } else {
                 output.append(line)
             }
@@ -1242,14 +1260,6 @@ public enum SpeakerTranscriptRewriter {
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: ":", with: "")
         return OCRNameplateParser.collapseWhitespace(noNewlines)
-    }
-
-    private static func replaceLinePrefix(_ line: String, from source: String, to target: String) -> String? {
-        guard let parsed = parseSpeakerLinePrefix(line),
-              parsed.label == source else {
-            return nil
-        }
-        return "\(parsed.prefix)\(target):\(parsed.suffix)"
     }
 
     private static func parseSpeakerLinePrefix(
@@ -1305,7 +1315,16 @@ public enum SpeakerTranscriptRewriter {
         if isBuiltInSpeakerLabel(label) { return true }
 
         guard let first = label.first, let last = label.last else { return false }
-        guard first.isLetter else { return false }
+        guard label.contains(where: \.isLetter) else { return false }
+        if first == "#" {
+            let secondIndex = label.index(after: label.startIndex)
+            guard secondIndex < label.endIndex,
+                  label[secondIndex].isLetter || label[secondIndex].isNumber else {
+                return false
+            }
+        } else {
+            guard first.isLetter || first.isNumber else { return false }
+        }
         guard last.isLetter || last.isNumber || last == ")" || last == "." else { return false }
 
         if label.contains("://") || label.localizedCaseInsensitiveContains("www.") {
@@ -1316,7 +1335,9 @@ public enum SpeakerTranscriptRewriter {
         var parenGroupCount = 0
         var insideParenCount = 0
         var previousChar: Character?
-        for char in label {
+        let indices = Array(label.indices)
+        for (offset, index) in indices.enumerated() {
+            let char = label[index]
             if char == "(" {
                 if openParens > 0 || parenGroupCount > 0 { return false }
                 openParens += 1
@@ -1335,10 +1356,13 @@ public enum SpeakerTranscriptRewriter {
             }
 
             switch char {
-            case "-", "–", "'", "’", "(", ")":
+            case "-", "–", "'", "’", "(", ")", "&":
                 if (char == "-" || char == "–"), previousChar == "-" || previousChar == "–" {
                     return false
                 }
+            case "#":
+                let nextChar = offset + 1 < indices.count ? label[indices[offset + 1]] : nil
+                guard let nextChar, nextChar.isLetter || nextChar.isNumber else { return false }
             case ".":
                 guard let prev = previousChar, prev.isLetter else { return false }
             default:
@@ -1386,6 +1410,14 @@ public enum SpeakerTranscriptRewriter {
         for (index, rawWord) in words.enumerated() {
             let word = rawWord.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
             guard let first = word.first else { return false }
+            if index > 0 && (word == "&" || word == "-" || word == "–") { continue }
+            if first == "#" {
+                let rest = word.dropFirst()
+                guard let next = rest.first, next.isNumber || (next.isLetter && !next.isLowercase) else {
+                    return false
+                }
+                continue
+            }
             if first.isNumber { continue }
             guard first.isLetter else { return false }
             if !first.isLowercase { continue }

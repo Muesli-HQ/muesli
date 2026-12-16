@@ -1285,4 +1285,42 @@ struct MeetingSpeakerIntegrationTests {
             ) == standupCandidate
         )
     }
+
+    @Test("applyLLMAttribution rewrites untimestamped and [M:SS] transcripts without attribution/transcript desync")
+    func applyLLMAttributionRewritesUntimestampedAndSingleDigitMinuteLines() {
+        let transcript = [
+            "Speaker 1: Opening remarks on Q4.",
+            "[5:00] Speaker 2: Follow-up on release dates.",
+            "#28 Julie Epps: Already named speaker.",
+            "Speaker 3: Should not collide with existing untimestamped speaker.",
+        ].joined(separator: "\r\n")
+
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Alice Chen", confidence: "high"),
+                .init(label: "Speaker 2", name: "Bob Smith", confidence: "high"),
+                .init(label: "Speaker 3", name: "#28 Julie Epps", confidence: "high"),
+            ],
+            participants: ["Alice Chen", "Bob Smith"]
+        )
+
+        let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payload,
+            rawTranscript: transcript,
+            rosterEntries: []
+        )
+
+        #expect(applied.appliedOverrides == [
+            "Speaker 1": "Alice Chen",
+            "Speaker 2": "Bob Smith",
+        ])
+        let expected = [
+            "Alice Chen: Opening remarks on Q4.",
+            "[5:00] Bob Smith: Follow-up on release dates.",
+            "#28 Julie Epps: Already named speaker.",
+            "Speaker 3: Should not collide with existing untimestamped speaker.",
+        ].joined(separator: "\r\n")
+        #expect(applied.updatedTranscript == expected)
+        #expect(applied.attributions.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
+    }
 }

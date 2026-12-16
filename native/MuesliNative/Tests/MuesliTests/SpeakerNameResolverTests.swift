@@ -518,4 +518,34 @@ struct SpeakerNameResolverTests {
 
         #expect(rewritten == expected)
     }
+
+    @Test("SpeakerTranscriptRewriter extracts and rewrites untimestamped #/digit/ampersand names and [M:SS] timestamps")
+    func rewriterExtractsSpecialNamesAndSingleDigitMinuteTimestamps() {
+        let transcript = [
+            "#28 Julie Epps: Motion seconded.",
+            "13 & 36 - Harri: Thanks everyone.",
+            "Cr Susan O'Regan: Moving along.",
+            "[5:00] Speaker 1: Single-digit minute timestamp.",
+            "# heading: Not a speaker.",
+            "10:30 meeting reminder",
+            "Note: Ignored prose.",
+        ].joined(separator: "\n")
+
+        let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: transcript)
+        #expect(labels == ["#28 Julie Epps", "13 & 36 - Harri", "Cr Susan O'Regan", "Speaker 1"])
+
+        let simultaneous = SpeakerTranscriptRewriter.replaceSpeakerLabels(
+            in: transcript,
+            overrides: [
+                "#28 Julie Epps": "Julie Epps",
+                "Speaker 1": "Alex Chen",
+            ]
+        )
+        #expect(simultaneous.contains("Julie Epps: Motion seconded."))
+        #expect(simultaneous.contains("13 & 36 - Harri: Thanks everyone."))
+        #expect(simultaneous.contains("[5:00] Alex Chen: Single-digit minute timestamp."))
+        #expect(simultaneous.contains("# heading: Not a speaker."))
+        #expect(simultaneous.contains("10:30 meeting reminder"))
+        #expect(simultaneous.contains("Note: Ignored prose."))
+    }
 }

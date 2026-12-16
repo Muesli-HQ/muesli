@@ -354,9 +354,6 @@ enum MeetingSpeakerAttributionPipeline {
     static let persistedCallScreenOCRHeader = "Call window OCR timeline:"
     static let maxCallScreenOCRLinesPerFrame = 12
 
-    private static let timestampedSpeakerLinePattern = try! NSRegularExpression(
-        pattern: #"^(\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+)([^:\r\n]+):"#
-    )
     private static let metricCountTokenPattern = try! NSRegularExpression(
         pattern: #"(?:^|\s)\d+(?:\.\d+)?[kmb](?:\s|$)"#,
         options: .caseInsensitive
@@ -547,7 +544,15 @@ enum MeetingSpeakerAttributionPipeline {
                 labelByFolded[folded] = label
             }
         }
-        let originalFoldedLabels = Set(labelByFolded.keys)
+        var originalFoldedLabels = Set(labelByFolded.keys)
+        for label in originalLabels {
+            if let cleaned = OCRNameplateParser.cleanNameplate(label) {
+                let foldedCleaned = foldName(cleaned)
+                if !foldedCleaned.isEmpty {
+                    originalFoldedLabels.insert(foldedCleaned)
+                }
+            }
+        }
 
         var existingByFoldedKey: [String: MeetingSpeakerAttribution] = [:]
         var existingByFoldedDisplay: [String: MeetingSpeakerAttribution] = [:]
@@ -771,58 +776,14 @@ enum MeetingSpeakerAttributionPipeline {
         return sanitized
     }
 
-    /// Applies multiple `[HH:mm:ss] <label>:` rewrites in a single simultaneous pass over
-    /// `transcript` so chained mappings (e.g. `A -> B`, `B -> C`) never double-rewrite a line.
+    /// Applies multiple speaker label rewrites (`[HH:mm:ss]`, `[MM:SS]`, `[M:SS]`, and
+    /// untimestamped `<label>:`) in a single simultaneous pass over `transcript` so chained
+    /// mappings (e.g. `A -> B`, `B -> C`) never double-rewrite a line.
     static func replaceSpeakerLabelsSimultaneously(
         in transcript: String,
         overrides: [String: String]
     ) -> String {
-        guard !transcript.isEmpty, !overrides.isEmpty else { return transcript }
-
-        var sanitizedOverrides: [String: String] = [:]
-        sanitizedOverrides.reserveCapacity(overrides.count)
-        for (rawSource, rawTarget) in overrides {
-            let source = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
-            let target = SpeakerTranscriptRewriter.sanitizeReplacementLabel(rawTarget)
-            guard !source.isEmpty, !target.isEmpty, source != target else { continue }
-            sanitizedOverrides[source] = target
-        }
-        guard !sanitizedOverrides.isEmpty else { return transcript }
-
-        var output = ""
-        output.reserveCapacity(transcript.count)
-
-        var cursor = transcript.startIndex
-        while cursor < transcript.endIndex {
-            let lineEnd = transcript[cursor...].firstIndex(where: { $0 == "\r\n" || $0 == "\n" || $0 == "\r" }) ?? transcript.endIndex
-            let line = String(transcript[cursor..<lineEnd])
-
-            let range = NSRange(line.startIndex..., in: line)
-            if let match = timestampedSpeakerLinePattern.firstMatch(in: line, range: range),
-               match.numberOfRanges > 2,
-               let prefixRange = Range(match.range(at: 1), in: line),
-               let labelRange = Range(match.range(at: 2), in: line) {
-                let existingLabel = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
-                if let replacement = sanitizedOverrides[existingLabel] {
-                    let suffixStart = line.index(after: labelRange.upperBound)
-                    output.append("\(line[prefixRange])\(replacement):\(line[suffixStart...])")
-                } else {
-                    output.append(line)
-                }
-            } else {
-                output.append(line)
-            }
-
-            if lineEnd < transcript.endIndex {
-                let nextIndex = transcript.index(after: lineEnd)
-                output.append(contentsOf: transcript[lineEnd..<nextIndex])
-                cursor = nextIndex
-            } else {
-                break
-            }
-        }
-
-        return output
+        SpeakerTranscriptRewriter.replaceSpeakerLabels(in: transcript, overrides: overrides)
     }
 
     private static func formatFrameTimestamp(

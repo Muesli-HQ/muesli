@@ -7281,7 +7281,10 @@ public final class MuesliController: NSObject {
                     visualContext: splitScreenContext,
                     openRouterAPIKeyOverride: openRouterKey
                 )
-                summaryOutput = MeetingSummaryClient.extractSpeakerAttribution(from: rawNotes)
+                summaryOutput = try MeetingSummaryClient.extractValidatedSpeakerAttribution(
+                    from: rawNotes,
+                    backend: MeetingSummaryBackendOption.resolved(summaryConfig.meetingSummaryBackend).label
+                )
             }
             let notes = summaryOutput.formattedNotes
             let generatedTitle: String?
