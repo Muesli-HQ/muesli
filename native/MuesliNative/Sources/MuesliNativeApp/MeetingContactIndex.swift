@@ -1,0 +1,375 @@
+import Contacts
+import Foundation
+import MuesliCore
+
+/// A normalized candidate person entry assembled from calendar attendees,
+/// Muesli's local People Rolodex, and (when already authorized) Apple Contacts.
+struct ContactRosterEntry: Equatable, Hashable, Sendable {
+    let displayName: String
+    let email: String?
+    let personID: String?
+    let source: String
+    let isSelf: Bool
+
+    init(
+        displayName: String,
+        email: String? = nil,
+        personID: String? = nil,
+        source: String,
+        isSelf: Bool = false
+    ) {
+        self.displayName = displayName
+        self.email = email
+        self.personID = personID
+        self.source = source
+        self.isSelf = isSelf
+    }
+}
+
+/// Minimal value snapshot of an Apple Contact fetched off-main for roster matching.
+struct AuthorizedContactRecord: Equatable, Sendable {
+    let identifier: String
+    let displayName: String
+    let nickname: String?
+    let emails: [String]
+
+    init(
+        identifier: String = UUID().uuidString,
+        displayName: String,
+        nickname: String? = nil,
+        emails: [String] = []
+    ) {
+        self.identifier = identifier
+        self.displayName = displayName
+        self.nickname = nickname
+        self.emails = emails
+    }
+}
+
+/// Strictly read-only, non-prompting Contacts directory interface.
+/// Implementations MUST never trigger a TCC Contacts permission dialog.
+protocol AuthorizedContactsDirectoryReading: Sendable {
+    func authorizationStatus() -> CNAuthorizationStatus
+    func enumerateAuthorizedContacts(maxCount: Int) throws -> [AuthorizedContactRecord]
+}
+
+/// Default `CNContactStore`-backed reader that enumerates contacts ONLY when
+/// `CNContactStore.authorizationStatus(for: .contacts) == .authorized`.
+final class SystemAuthorizedContactsReader: AuthorizedContactsDirectoryReading, @unchecked Sendable {
+    private static let fetchKeys: [CNKeyDescriptor] = [
+        CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+        CNContactGivenNameKey as CNKeyDescriptor,
+        CNContactFamilyNameKey as CNKeyDescriptor,
+        CNContactNicknameKey as CNKeyDescriptor,
+        CNContactEmailAddressesKey as CNKeyDescriptor,
+    ]
+
+    func authorizationStatus() -> CNAuthorizationStatus {
+        CNContactStore.authorizationStatus(for: .contacts)
+    }
+
+    func enumerateAuthorizedContacts(maxCount: Int) throws -> [AuthorizedContactRecord] {
+        // Never prompt mid-call: bail out immediately for .notDetermined, .denied, .restricted.
+        guard authorizationStatus() == .authorized, maxCount > 0 else {
+            return []
+        }
+
+        let store = CNContactStore()
+        let request = CNContactFetchRequest(keysToFetch: Self.fetchKeys)
+        var records: [AuthorizedContactRecord] = []
+        records.reserveCapacity(min(maxCount, 512))
+
+        try store.enumerateContacts(with: request) { contact, stop in
+            if records.count >= maxCount {
+                stop.pointee = true
+                return
+            }
+            let displayName = MeetingContactIdentity.displayName(for: contact)
+            guard displayName != MeetingContactIdentity.unnamedFallback else { return }
+
+            let nickname: String? = contact.isKeyAvailable(CNContactNicknameKey)
+                ? {
+                    let trimmed = contact.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? nil : trimmed
+                }()
+                : nil
+
+            let emails: [String] = contact.isKeyAvailable(CNContactEmailAddressesKey)
+                ? contact.emailAddresses.compactMap { entry in
+                    let normalized = (entry.value as String)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    return normalized.isEmpty ? nil : normalized
+                }
+                : []
+
+            records.append(AuthorizedContactRecord(
+                identifier: contact.identifier,
+                displayName: displayName,
+                nickname: nickname,
+                emails: emails
+            ))
+        }
+
+        return records
+    }
+}
+
+/// Builds and caches a deduplicated participant roster snapshot from:
+/// 1. Current meeting's `DictationStore.listMeetingParticipants(meetingID:)` (calendar + manual)
+/// 2. Historical people from `DictationStore.searchMeetingPeople(query:limit:)` (rolodex)
+/// 3. `.authorized`-only Apple Contacts directory (cached per session, never prompts)
+actor MeetingContactIndex {
+    static let defaultMaxContacts = 5_000
+    static let defaultRolodexLimit = 100
+
+    private let contactsReader: any AuthorizedContactsDirectoryReading
+    private let selfFullNameProvider: @Sendable () -> String
+    private let maxContacts: Int
+    private let rolodexLimit: Int
+    private var cachedContacts: [AuthorizedContactRecord]?
+
+    init(
+        contactsReader: any AuthorizedContactsDirectoryReading = SystemAuthorizedContactsReader(),
+        selfFullNameProvider: @escaping @Sendable () -> String = { NSFullUserName() },
+        maxContacts: Int = MeetingContactIndex.defaultMaxContacts,
+        rolodexLimit: Int = MeetingContactIndex.defaultRolodexLimit
+    ) {
+        self.contactsReader = contactsReader
+        self.selfFullNameProvider = selfFullNameProvider
+        self.maxContacts = maxContacts
+        self.rolodexLimit = rolodexLimit
+    }
+
+    /// Clears the in-memory Apple Contacts cache so a subsequent session reloads fresh contacts.
+    func invalidateCache() {
+        cachedContacts = nil
+    }
+
+    /// Loads a deduplicated roster snapshot off the main actor.
+    func loadRosterSnapshot(
+        meetingID: Int64?,
+        store: DictationStore?,
+        selfNameHints: [String] = []
+    ) async -> [ContactRosterEntry] {
+        let selfMatcher = SelfIdentityMatcher(
+            systemFullName: selfFullNameProvider(),
+            hints: selfNameHints
+        )
+
+        // 1 & 2: Read current meeting participants and historical Rolodex off-main.
+        let storeSnapshot = await loadStorePeople(meetingID: meetingID, store: store)
+
+        // 3: Read Apple Contacts ONLY if already authorized (cached per session).
+        let contacts = await loadAuthorizedContactsIfPermitted()
+
+        // Assemble and deduplicate in strict priority order:
+        // meeting participants (calendar/manual) > historical rolodex > Apple Contacts.
+        var builder = RosterBuilder(selfMatcher: selfMatcher)
+
+        for participant in storeSnapshot.meetingParticipants {
+            let source = Self.sourceLabel(for: participant.participantIdentifier)
+            builder.add(
+                displayName: participant.displayName,
+                email: participant.emailAddress,
+                personID: nil,
+                source: source
+            )
+        }
+
+        for person in storeSnapshot.rolodexPeople {
+            builder.add(
+                displayName: person.displayName,
+                email: person.emailAddress ?? person.emailAddresses.first,
+                personID: person.personID,
+                source: "rolodex"
+            )
+        }
+
+        for contact in contacts {
+            builder.add(
+                displayName: contact.displayName,
+                email: contact.emails.first,
+                personID: nil,
+                source: "contacts"
+            )
+        }
+
+        return builder.entries
+    }
+
+    // MARK: - Helpers
+
+    private struct StorePeopleSnapshot: Sendable {
+        let meetingParticipants: [MeetingParticipant]
+        let rolodexPeople: [MeetingParticipantDraft]
+    }
+
+    private func loadStorePeople(
+        meetingID: Int64?,
+        store: DictationStore?
+    ) async -> StorePeopleSnapshot {
+        guard let store else {
+            return StorePeopleSnapshot(meetingParticipants: [], rolodexPeople: [])
+        }
+        let limit = rolodexLimit
+        return await Task.detached(priority: .utility) {
+            let meetingParticipants: [MeetingParticipant] = meetingID.flatMap {
+                try? store.listMeetingParticipants(meetingID: $0)
+            } ?? []
+            let rolodexPeople: [MeetingParticipantDraft] = (try? store.searchMeetingPeople(
+                query: "",
+                limit: limit
+            )) ?? []
+            return StorePeopleSnapshot(
+                meetingParticipants: meetingParticipants,
+                rolodexPeople: rolodexPeople
+            )
+        }.value
+    }
+
+    private func loadAuthorizedContactsIfPermitted() async -> [AuthorizedContactRecord] {
+        // Strict non-prompting check before touching cache or enumerating.
+        guard contactsReader.authorizationStatus() == .authorized else {
+            cachedContacts = nil
+            return []
+        }
+        if let cachedContacts {
+            return cachedContacts
+        }
+        let reader = contactsReader
+        let limit = maxContacts
+        let loaded = await Task.detached(priority: .utility) {
+            (try? reader.enumerateAuthorizedContacts(maxCount: limit)) ?? []
+        }.value
+        cachedContacts = loaded
+        return loaded
+    }
+
+    private static func sourceLabel(for participantIdentifier: String) -> String {
+        if participantIdentifier.hasPrefix("contact:") || participantIdentifier.hasPrefix("manual:") {
+            return "manual"
+        }
+        return "calendar"
+    }
+
+    private struct SelfIdentityMatcher {
+        private let normalizedNames: Set<String>
+        private let normalizedEmails: Set<String>
+
+        init(systemFullName: String, hints: [String]) {
+            var names: Set<String> = ["you", "me"]
+            var emails: Set<String> = []
+            for raw in [systemFullName] + hints {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let normalized = Self.normalize(trimmed)
+                if normalized.contains("@") {
+                    emails.insert(normalized)
+                } else {
+                    names.insert(normalized)
+                }
+            }
+            self.normalizedNames = names
+            self.normalizedEmails = emails
+        }
+
+        func isSelf(displayName: String, email: String?) -> Bool {
+            let normalizedName = Self.normalize(displayName)
+            if normalizedNames.contains(normalizedName) {
+                return true
+            }
+            if let email = email.map(Self.normalize), !email.isEmpty, normalizedEmails.contains(email) {
+                return true
+            }
+            return false
+        }
+
+        static func normalize(_ value: String) -> String {
+            value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+        }
+    }
+
+    private struct RosterBuilder {
+        let selfMatcher: SelfIdentityMatcher
+        private(set) var entries: [ContactRosterEntry] = []
+        private var indexByEmail: [String: Int] = [:]
+        private var indexByName: [String: Int] = [:]
+
+        init(selfMatcher: SelfIdentityMatcher) {
+            self.selfMatcher = selfMatcher
+        }
+
+        mutating func add(
+            displayName: String,
+            email: String?,
+            personID: String?,
+            source: String
+        ) {
+            let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty, trimmedName != MeetingContactIdentity.unnamedFallback else {
+                return
+            }
+
+            let normalizedEmail: String? = email.flatMap { raw in
+                var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.lowercased().hasPrefix("mailto:") {
+                    value.removeFirst("mailto:".count)
+                }
+                value = value.lowercased()
+                return value.contains("@") ? value : nil
+            }
+            let normalizedName = SelfIdentityMatcher.normalize(trimmedName)
+            let isSelf = selfMatcher.isSelf(displayName: trimmedName, email: normalizedEmail)
+
+            if let existingIndex = matchingIndex(normalizedEmail: normalizedEmail, normalizedName: normalizedName) {
+                let existing = entries[existingIndex]
+                // Upgrade an email-only display name (e.g. from a calendar invite) when a
+                // Rolodex or Apple Contact entry supplies a real human name for that email.
+                let upgradedName: String
+                if MeetingContactIdentity.isEmailFallback(existing.displayName),
+                   !MeetingContactIdentity.isEmailFallback(trimmedName) {
+                    upgradedName = trimmedName
+                } else {
+                    upgradedName = existing.displayName
+                }
+                let mergedEmail = existing.email ?? normalizedEmail
+                let mergedPersonID = existing.personID ?? personID
+                let mergedIsSelf = existing.isSelf || isSelf
+                let merged = ContactRosterEntry(
+                    displayName: upgradedName,
+                    email: mergedEmail,
+                    personID: mergedPersonID,
+                    source: existing.source,
+                    isSelf: mergedIsSelf
+                )
+                entries[existingIndex] = merged
+                if let mergedEmail { indexByEmail[mergedEmail] = existingIndex }
+                indexByName[SelfIdentityMatcher.normalize(upgradedName)] = existingIndex
+                return
+            }
+
+            let index = entries.count
+            entries.append(ContactRosterEntry(
+                displayName: trimmedName,
+                email: normalizedEmail,
+                personID: personID,
+                source: source,
+                isSelf: isSelf
+            ))
+            if let normalizedEmail { indexByEmail[normalizedEmail] = index }
+            indexByName[normalizedName] = index
+        }
+
+        private func matchingIndex(normalizedEmail: String?, normalizedName: String) -> Int? {
+            if let normalizedEmail, let index = indexByEmail[normalizedEmail] {
+                return index
+            }
+            return indexByName[normalizedName]
+        }
+    }
+}
