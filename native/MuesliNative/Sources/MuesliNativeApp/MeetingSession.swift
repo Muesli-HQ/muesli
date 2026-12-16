@@ -121,6 +121,8 @@ struct MeetingSessionResult {
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
     var systemAudioCaptureStatus: AnalyticsValue? = nil
+    var speakerAttributions: [MeetingSpeakerAttribution] = []
+    var discoveredParticipants: [SpeakerRosterCandidate] = []
 }
 
 extension MeetingSessionResult {
@@ -150,7 +152,9 @@ extension MeetingSessionResult {
             systemRecordingURL: systemRecordingURL,
             templateSnapshot: templateSnapshot,
             visualContext: newVisualContext ?? visualContext,
-            systemAudioCaptureStatus: systemAudioCaptureStatus
+            systemAudioCaptureStatus: systemAudioCaptureStatus,
+            speakerAttributions: speakerAttributions,
+            discoveredParticipants: discoveredParticipants
         )
     }
 }
@@ -307,6 +311,17 @@ final class MeetingSession {
     }
     private let partialSessionsStorage = OSAllocatedUnfairLock(initialState: PartialSessionsStorage())
     private let screenContextCollector = MeetingScreenContextCollector()
+    private let speakerObservationCollector: MeetingSpeakerObservationCollector
+    private let contactIndex: MeetingContactIndex
+    private let meetingID: Int64?
+    private let dictationStore: DictationStore?
+    private let initialMeetingCandidate: MeetingCandidate?
+    private let selfNameHints: [String]
+    private struct SpeakerRosterSnapshot: Sendable {
+        let entries: [ContactRosterEntry]
+        let existingAttributions: [MeetingSpeakerAttribution]
+    }
+    private let rosterSnapshotTask = OSAllocatedUnfairLock<Task<SpeakerRosterSnapshot, Never>?>(initialState: nil)
     private var diagnostics: MeetingSessionDiagnostics?
 
     /// Current mic power level for waveform visualization.
@@ -336,7 +351,13 @@ final class MeetingSession {
         aec: MeetingNeuralAec = MeetingNeuralAec(),
         microphoneClock: @escaping () -> Int64 = { MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()) },
         retainedRecordingDestination: URL? = nil,
-        retainedRecordingRecoveryReference: MeetingRecordingRecoveryReference? = nil
+        retainedRecordingRecoveryReference: MeetingRecordingRecoveryReference? = nil,
+        meetingID: Int64? = nil,
+        dictationStore: DictationStore? = nil,
+        meetingCandidate: MeetingCandidate? = nil,
+        selfNameHints: [String] = [],
+        contactIndex: MeetingContactIndex = MeetingContactIndex(),
+        speakerObservationCollector: MeetingSpeakerObservationCollector = MeetingSpeakerObservationCollector()
     ) {
         self.title = title
         self.calendarEventID = calendarEventID
@@ -350,6 +371,12 @@ final class MeetingSession {
         self.microphoneClock = microphoneClock
         self.retainedRecordingDestination = retainedRecordingDestination
         self.retainedRecordingRecoveryReference = retainedRecordingRecoveryReference
+        self.meetingID = meetingID
+        self.dictationStore = dictationStore
+        self.initialMeetingCandidate = meetingCandidate
+        self.selfNameHints = selfNameHints
+        self.contactIndex = contactIndex
+        self.speakerObservationCollector = speakerObservationCollector
         if let systemAudioCapture {
             self.systemAudioRecorder = systemAudioCapture
         } else if config.useCoreAudioTap {
@@ -440,6 +467,12 @@ final class MeetingSession {
         backendLock.withLock { $0 = backend }
     }
 
+    func updateMeetingCandidate(_ candidate: MeetingCandidate?) {
+        Task { [speakerObservationCollector] in
+            await speakerObservationCollector.updateCandidate(candidate)
+        }
+    }
+
     func setPreferredMicrophoneInputDeviceID(_ deviceID: AudioObjectID?) {
         inputMuted.withLock { $0 = nil }
         inputObservationQueue.async { [inputObserver] in inputObserver.selectInput(deviceID) }
@@ -498,7 +531,42 @@ final class MeetingSession {
             // OCR screenshots are safe when using CoreAudio tap (no SCStream conflict)
             await screenContextCollector.startPeriodicCapture(useOCR: config.useCoreAudioTap)
         }
+        startSpeakerRosterPreload()
+        await speakerObservationCollector.start(
+            candidate: initialMeetingCandidate,
+            useCoreAudioTap: config.useCoreAudioTap
+        )
         setupStreamingPartialsIfAvailable()
+    }
+
+    private func startSpeakerRosterPreload() {
+        let contactIndex = self.contactIndex
+        let meetingID = self.meetingID
+        let store = self.dictationStore
+        let selfNameHints = self.selfNameHints
+        let task = Task.detached(priority: .utility) { () -> SpeakerRosterSnapshot in
+            let entries = await contactIndex.loadRosterSnapshot(
+                meetingID: meetingID,
+                store: store,
+                selfNameHints: selfNameHints
+            )
+            let existingAttributions: [MeetingSpeakerAttribution]
+            if let meetingID, let store {
+                existingAttributions = (try? store.listMeetingSpeakerAttributions(meetingID: meetingID)) ?? []
+            } else {
+                existingAttributions = []
+            }
+            return SpeakerRosterSnapshot(
+                entries: entries,
+                existingAttributions: existingAttributions
+            )
+        }
+        let previous = rosterSnapshotTask.withLock { current -> Task<SpeakerRosterSnapshot, Never>? in
+            let old = current
+            current = task
+            return old
+        }
+        previous?.cancel()
     }
 
     /// The selected live model consumes the same cleaned mic and raw system
@@ -776,6 +844,7 @@ final class MeetingSession {
         systemAudioSilenceMonitor.resetPendingSpeechWindow()
 
         Task { await screenContextCollector.setPaused(true) }
+        Task { await speakerObservationCollector.pause() }
         fputs("[meeting] recording paused\n", stderr)
     }
 
@@ -791,6 +860,7 @@ final class MeetingSession {
         systemAudioWatchdog.noteRouteChange()
         systemAudioSilenceMonitor.resetPendingSpeechWindow()
         Task { await screenContextCollector.setPaused(false) }
+        Task { await speakerObservationCollector.resume() }
         fputs("[meeting] recording resumed\n", stderr)
     }
 
@@ -812,7 +882,12 @@ final class MeetingSession {
     }
 
     private func discardPipeline() {
+        rosterSnapshotTask.withLock { task in
+            task?.cancel()
+            task = nil
+        }
         Task { await screenContextCollector.stopAndDrain() }
+        Task { await speakerObservationCollector.discard() }
         let (rawRecorder, systemRecorder, micDiarizationRecorder) = chunkRotationQueue.sync {
             () -> (PCMChunkRecorder?, PCMChunkRecorder?, PCMChunkRecorder?) in
             chunkTimingTracker.discard()
@@ -1088,6 +1163,26 @@ final class MeetingSession {
         )
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
+        let capturedSpeakerFrames = await speakerObservationCollector.stopAndDrain()
+        let rosterTask = rosterSnapshotTask.withLock { current -> Task<SpeakerRosterSnapshot, Never>? in
+            let taken = current
+            current = nil
+            return taken
+        }
+        let rosterSnapshot = await rosterTask?.value ?? SpeakerRosterSnapshot(entries: [], existingAttributions: [])
+        let speakerAttributionResult = MeetingSpeakerAttributionPipeline.resolve(
+            segments: protectedTranscriptInputs.diarizationSegments ?? [],
+            frames: capturedSpeakerFrames,
+            rosterEntries: rosterSnapshot.entries,
+            existingAttributions: rosterSnapshot.existingAttributions
+        )
+        if !speakerAttributionResult.attributions.isEmpty || !speakerAttributionResult.discoveredParticipants.isEmpty {
+            fputs(
+                "[meeting] speaker attribution resolved \(speakerAttributionResult.attributions.count) speaker(s), discovered \(speakerAttributionResult.discoveredParticipants.count) participant(s) from \(capturedSpeakerFrames.count) frame(s)\n",
+                stderr
+            )
+        }
+
         let mixedModels = usesStreamingFinalTranscript && (!micTailFinalized || (lastSystemChunkURL != nil && !systemTailFinalized))
         let analyticsModel = mixedModels ? AnalyticsModel.catalog(provider: "mixed", model: "mixed")
             : .catalog(provider: finalBackend.backend, model: finalBackend.model)
@@ -1101,7 +1196,8 @@ final class MeetingSession {
                 diarizationSegments: protectedTranscriptInputs.diarizationSegments,
                 micDiarizationSegments: protectedTranscriptInputs.micDiarizationSegments,
                 meetingStart: meetingStart,
-                outputLanguage: outputLanguage
+                outputLanguage: outputLanguage,
+                speakerLabelOverrides: speakerAttributionResult.speakerLabelOverrides
             ),
             language: outputLanguage
         )
@@ -1133,7 +1229,12 @@ final class MeetingSession {
         Self.logger.info("visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(self.config.useCoreAudioTap)")
         fputs("[meeting] visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(config.useCoreAudioTap)\n", stderr)
         onProgress?(.summarizingNotes)
-        let participantNames = await participantNamesProvider?() ?? []
+        var participantNames = await participantNamesProvider?() ?? []
+        for discovered in speakerAttributionResult.discoveredParticipants {
+            if !participantNames.contains(where: { $0.localizedCaseInsensitiveCompare(discovered.displayName) == .orderedSame }) {
+                participantNames.append(discovered.displayName)
+            }
+        }
         // Read notes last: edits made during title generation or screen-context drain
         // must participate in this request, not the earlier title snapshot.
         let manualNotes = await manualNotesProvider?()
@@ -1199,7 +1300,9 @@ final class MeetingSession {
             systemRecordingURL: systemAudioURL,
             templateSnapshot: templateSnapshot,
             visualContext: visualContext.isEmpty ? nil : visualContext,
-            systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus
+            systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus,
+            speakerAttributions: speakerAttributionResult.attributions,
+            discoveredParticipants: speakerAttributionResult.discoveredParticipants
         )
     }
 
@@ -1540,6 +1643,10 @@ final class MeetingSession {
 
     private func enqueueRealtimeSystemSamples(_ samples: [Int16]) {
         guard !samples.isEmpty else { return }
+
+        if !isPaused, samples.contains(where: { abs(Int($0)) > 500 }) {
+            speakerObservationCollector.noteRemoteSpeechActivity()
+        }
 
         let screenStart = MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()) - Int64(samples.count)
         captureLifecycle.enqueueSystemSamples(on: chunkRotationQueue) { [weak self] in

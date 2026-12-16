@@ -2491,6 +2491,91 @@ public final class DictationStore {
         )
     }
 
+    /// Attaches newly OCR-discovered participants that are not already attached to
+    /// (and not suppressed on) `meetingID`. Never overwrites calendar/manual rows
+    /// and never un-suppresses a previously removed attendee.
+    @discardableResult
+    public func attachDiscoveredMeetingParticipants(
+        meetingID: Int64,
+        participants: [MeetingParticipantDraft]
+    ) throws -> Int {
+        guard !participants.isEmpty else { return 0 }
+        let normalizedParticipants = try Self.normalizedMeetingParticipants(participants)
+
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            let existingRows = try MeetingChatSQL.rows(
+                """
+                SELECT participant_identifier, display_name, email_address, person_id
+                FROM meeting_participants
+                WHERE meeting_id = ?
+                """,
+                [.integer(meetingID)],
+                db: db
+            ) { statement in
+                (
+                    identifier: MeetingChatSQL.text(statement, 0),
+                    displayName: MeetingChatSQL.text(statement, 1),
+                    email: self.optionalStringColumn(statement, index: 2),
+                    personID: self.optionalStringColumn(statement, index: 3)
+                )
+            }
+
+            var blockedIdentifiers: Set<String> = []
+            var blockedFoldedNames: Set<String> = []
+            var blockedEmails: Set<String> = []
+            var blockedPersonIDs: Set<String> = []
+
+            for row in existingRows {
+                blockedIdentifiers.insert(row.identifier.lowercased())
+                let folded = OCRNameplateParser.foldName(row.displayName)
+                if !folded.isEmpty { blockedFoldedNames.insert(folded) }
+                if let email = row.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !email.isEmpty {
+                    blockedEmails.insert(email)
+                }
+                if let personID = row.personID?.trimmingCharacters(in: .whitespacesAndNewlines), !personID.isEmpty {
+                    blockedPersonIDs.insert(personID)
+                }
+            }
+
+            var toAttach: [MeetingParticipantDraft] = []
+            for candidate in normalizedParticipants {
+                let idKey = candidate.participantIdentifier.lowercased()
+                let foldedName = OCRNameplateParser.foldName(candidate.displayName)
+                let emailKey = candidate.emailAddress?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let personKey = candidate.personID?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if blockedIdentifiers.contains(idKey) { continue }
+                if !foldedName.isEmpty, blockedFoldedNames.contains(foldedName) { continue }
+                if let emailKey, !emailKey.isEmpty, blockedEmails.contains(emailKey) { continue }
+                if let personKey, !personKey.isEmpty, blockedPersonIDs.contains(personKey) { continue }
+
+                blockedIdentifiers.insert(idKey)
+                if !foldedName.isEmpty { blockedFoldedNames.insert(foldedName) }
+                if let emailKey, !emailKey.isEmpty { blockedEmails.insert(emailKey) }
+                if let personKey, !personKey.isEmpty { blockedPersonIDs.insert(personKey) }
+                toAttach.append(candidate)
+            }
+
+            if !toAttach.isEmpty {
+                try upsertMeetingParticipants(
+                    meetingID: meetingID,
+                    participants: toAttach,
+                    source: .manual,
+                    db: db
+                )
+            }
+            try exec("COMMIT", db: db)
+            return toAttach.count
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
     private enum MeetingParticipantSource: String {
         case calendar
         case manual

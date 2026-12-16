@@ -788,6 +788,7 @@ public final class MuesliController: NSObject {
     }
 
     lazy var visualMemory = VisualMemoryController(databaseURL: dictationStore.resolvedDatabaseURL, supportDirectory: configStore.supportDirectory())
+    private let meetingContactIndex = MeetingContactIndex()
     private var meetingCapture: (id: Int64, session: MeetingSession, occurrenceKey: String?)?
     private var activeMeetingSession: MeetingSession? {
         guard let capture = meetingCapture, capture.session.capturePhase.isRecording else { return nil }
@@ -7545,6 +7546,152 @@ public final class MuesliController: NSObject {
         }.value
     }
 
+    func meetingSpeakerAttributions(meetingID: Int64) async throws -> [MeetingSpeakerAttribution] {
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        return try await Task.detached(priority: .userInitiated) {
+            try DictationStore(databaseURL: databaseURL, readOnly: true)
+                .listMeetingSpeakerAttributions(meetingID: meetingID)
+        }.value
+    }
+
+    func speakerRenameSuggestions(meetingID: Int64, limit: Int = 100) async throws -> [SpeakerRenameSuggestion] {
+        await waitForCalendarAttendeePersistence(meetingID: meetingID)
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        return try await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL, readOnly: true)
+            let participants = (try? store.listMeetingParticipants(meetingID: meetingID)) ?? []
+            let rolodex = (try? store.searchMeetingPeople(query: "", limit: limit)) ?? []
+
+            var rolodexByEmail: [String: MeetingParticipantDraft] = [:]
+            var rolodexByName: [String: MeetingParticipantDraft] = [:]
+            for person in rolodex {
+                let normalizedName = person.displayName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                if !normalizedName.isEmpty, rolodexByName[normalizedName] == nil {
+                    rolodexByName[normalizedName] = person
+                }
+                for email in person.emailAddresses + [person.emailAddress].compactMap({ $0 }) {
+                    let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !key.isEmpty, rolodexByEmail[key] == nil {
+                        rolodexByEmail[key] = person
+                    }
+                }
+            }
+
+            var suggestions: [SpeakerRenameSuggestion] = []
+            var seenPersonIDs: Set<String> = []
+            var seenNames: Set<String> = []
+
+            func appendIfNew(displayName: String, subtitle: String?, personID: String?) {
+                let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let folded = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                guard folded != "you", folded != "me" else { return }
+                if let personID, !personID.isEmpty, !seenPersonIDs.insert(personID).inserted {
+                    return
+                }
+                guard seenNames.insert(folded).inserted else { return }
+                suggestions.append(SpeakerRenameSuggestion(
+                    displayName: trimmed,
+                    subtitle: subtitle,
+                    personID: personID
+                ))
+            }
+
+            for participant in participants {
+                let emailKey = participant.emailAddress?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let folded = participant.displayName
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                let matchedPerson = emailKey.flatMap { rolodexByEmail[$0] } ?? rolodexByName[folded]
+                let subtitle = participant.emailAddress ?? "In this meeting"
+                appendIfNew(
+                    displayName: participant.displayName,
+                    subtitle: subtitle,
+                    personID: matchedPerson?.personID
+                )
+            }
+
+            for person in rolodex {
+                appendIfNew(
+                    displayName: person.displayName,
+                    subtitle: person.emailAddress ?? person.emailAddresses.first,
+                    personID: person.personID
+                )
+            }
+
+            return suggestions
+        }.value
+    }
+
+    func renameMeetingSpeaker(
+        meetingID: Int64,
+        currentLabel: String,
+        newLabel: String,
+        speakerKey: String? = nil,
+        personID: String? = nil
+    ) async throws -> (transcript: String, attributions: [MeetingSpeakerAttribution]) {
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let updated = try await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL)
+            let rewritten = try store.renameMeetingSpeaker(
+                meetingID: meetingID,
+                currentLabel: currentLabel,
+                newLabel: newLabel,
+                speakerKey: speakerKey,
+                personID: personID
+            )
+            let attributions = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+            return (rewritten, attributions)
+        }.value
+        scheduleICloudSyncAfterLocalChange()
+        syncAppState()
+        return updated
+    }
+
+    func rejectMeetingSpeakerAttribution(
+        meetingID: Int64,
+        currentLabel: String,
+        fallbackLabel: String,
+        speakerKey: String? = nil
+    ) async throws -> (transcript: String, attributions: [MeetingSpeakerAttribution]) {
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let updated = try await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL)
+            let rewritten = try store.rejectMeetingSpeakerAttribution(
+                meetingID: meetingID,
+                currentLabel: currentLabel,
+                fallbackLabel: fallbackLabel,
+                speakerKey: speakerKey
+            )
+            let attributions = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+            return (rewritten, attributions)
+        }.value
+        scheduleICloudSyncAfterLocalChange()
+        syncAppState()
+        return updated
+    }
+
+    private func selfSpeakerIdentityHints() -> [String] {
+        var hints: [String] = []
+        let fullName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fullName.isEmpty {
+            hints.append(fullName)
+        }
+        for calendar in appState.availableEventKitCalendars {
+            for candidate in [calendar.title, calendar.sourceTitle] {
+                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.contains("@"), !trimmed.contains(where: \.isWhitespace) {
+                    hints.append(trimmed)
+                }
+            }
+        }
+        return hints
+    }
+
     func relatedMeetings(meetingID: Int64, limit: Int = 20, offset: Int = 0) async throws -> [RelatedMeeting] {
         await waitForCalendarAttendeePersistence(meetingID: meetingID)
         let databaseURL = dictationStore.resolvedDatabaseURL
@@ -9129,11 +9276,17 @@ public final class MuesliController: NSObject {
                 pendingRetentionDecision: config.meetingRecordingSavePolicy == .prompt ? true : false
             )
         }
+        let initialCandidate = presentedMeetingCandidate ?? recentMeetingActivityCandidate()
         let session = MeetingSession(title: title, calendarEventID: calendarEventID,
             backend: backend, runtime: runtime, config: config, templateSnapshot: templateSnapshot,
             transcriptionCoordinator: transcriptionCoordinator, meetingMicRecorder: microphone,
             retainedRecordingDestination: retainedDestination,
-            retainedRecordingRecoveryReference: retainedRecoveryReference)
+            retainedRecordingRecoveryReference: retainedRecoveryReference,
+            meetingID: id,
+            dictationStore: dictationStore,
+            meetingCandidate: initialCandidate,
+            selfNameHints: selfSpeakerIdentityHints(),
+            contactIndex: meetingContactIndex)
         let owner = ObjectIdentifier(session)
         session.onCaptureQuiesced = { [weak self] in
             Task { @MainActor [weak self] in self?.completeMeetingCaptureShutdown(owner: owner) }
@@ -10572,6 +10725,55 @@ public final class MuesliController: NSObject {
                 visualContext: result.visualContext
             )
         }
+        if !result.speakerAttributions.isEmpty {
+            do {
+                try dictationStore.saveMeetingSpeakerAttributions(
+                    meetingID: meetingID,
+                    attributions: result.speakerAttributions
+                )
+            } catch {
+                fputs("[muesli-native] failed to save speaker attributions for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+            }
+        }
+        if !result.discoveredParticipants.isEmpty {
+            let discoveredDrafts: [MeetingParticipantDraft] = result.discoveredParticipants.compactMap { candidate in
+                guard !candidate.isSelf else { return nil }
+                let trimmedName = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedName.isEmpty else { return nil }
+                let normalizedEmail = candidate.email?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let identifier: String
+                if let normalizedEmail, normalizedEmail.contains("@") {
+                    identifier = "ocr:email:\(normalizedEmail)"
+                } else {
+                    let slug = trimmedName
+                        .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                        .split(whereSeparator: \.isWhitespace)
+                        .joined(separator: "-")
+                    identifier = "ocr:name:\(slug)"
+                }
+                return MeetingParticipantDraft(
+                    participantIdentifier: identifier,
+                    displayName: trimmedName,
+                    emailAddress: normalizedEmail,
+                    personID: candidate.personID
+                )
+            }
+            if !discoveredDrafts.isEmpty {
+                do {
+                    let attachedCount = try dictationStore.attachDiscoveredMeetingParticipants(
+                        meetingID: meetingID,
+                        participants: discoveredDrafts
+                    )
+                    if attachedCount > 0 {
+                        NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: meetingID)
+                    }
+                } catch {
+                    fputs("[muesli-native] failed to attach OCR-discovered participants for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                }
+            }
+        }
         scheduleICloudSyncAfterLocalChange()
         return CompletedMeetingPersistenceResult(meetingID: meetingID, recordingSaveError: recordingSaveError)
     }
@@ -11824,6 +12026,11 @@ public final class MuesliController: NSObject {
     }
 
     private func handleMeetingActivityCandidate(_ candidate: MeetingCandidate?) {
+        if let candidate,
+           (isMeetingRecording() || isStartingMeetingRecording),
+           !isStoppingMeetingRecording {
+            meetingCapture?.session.updateMeetingCandidate(candidate)
+        }
         if !activeMeetingAutoStop.isArmed,
            !isMeetingRecording(),
            !isStartingMeetingRecording {
