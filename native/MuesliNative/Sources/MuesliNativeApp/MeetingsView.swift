@@ -1100,6 +1100,7 @@ private struct MeetingPeopleDirectory: View {
     @State private var candidate: DuplicateMeetingPeople?
     @State private var personToDelete: MeetingParticipantDraft?
     @State private var hoveredPersonID: String?
+    @State private var hoveredDeletePersonID: String?
     @State private var peopleError: String?
     @State private var meetingsError: String?
     @State private var reviewError: String?
@@ -1121,8 +1122,7 @@ private struct MeetingPeopleDirectory: View {
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
-                        .buttonStyle(.muesli(.quiet))
-                        .foregroundStyle(MuesliTheme.recording)
+                        .buttonStyle(.muesli(.destructive))
                         .disabled(busy)
                         .accessibilityLabel("Delete \(selected.displayName)")
                     }
@@ -1285,19 +1285,27 @@ private struct MeetingPeopleDirectory: View {
             }.buttonStyle(.plain)
 
             if person.personID != nil {
+                let isDeleteHovered = hoveredDeletePersonID == rowKey
                 Button(role: .destructive) {
                     personToDelete = person
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(MuesliTheme.textSecondary)
+                        .foregroundStyle(isDeleteHovered ? MuesliTheme.recording : MuesliTheme.textSecondary)
                         .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(isDeleteHovered ? MuesliTheme.recording.opacity(MuesliTheme.destructiveTintHover) : Color.clear)
+                        )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered && !busy)
                 .disabled(busy)
+                .onHover { hovering in
+                    hoveredDeletePersonID = hovering ? rowKey : (hoveredDeletePersonID == rowKey ? nil : hoveredDeletePersonID)
+                }
                 .help("Delete \(person.displayName)")
                 .accessibilityLabel("Delete \(person.displayName)")
             }
