@@ -11,6 +11,7 @@ public enum DictationStoreError: Error, LocalizedError {
     case invalidPeopleMerge
     case peopleMergeUndoOrder
     case invalidSpeakerLabel
+    case speakerLabelCollision
 
     public var errorDescription: String? {
         switch self {
@@ -30,6 +31,8 @@ public enum DictationStoreError: Error, LocalizedError {
             return "The meeting changed. Find participants again to review current evidence."
         case .invalidSpeakerLabel:
             return "Speaker name cannot be empty."
+        case .speakerLabelCollision:
+            return "That speaker name is already used by another speaker in this transcript."
         }
     }
 }
@@ -2593,6 +2596,10 @@ public final class DictationStore {
 
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
         do {
+            guard try isLiveMeeting(id: meetingID, db: db) else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                return 0
+            }
             let existingRows = try MeetingChatSQL.rows(
                 """
                 SELECT participant_identifier, display_name, email_address, person_id
@@ -4372,6 +4379,10 @@ public final class DictationStore {
         defer { sqlite3_close(db) }
         try exec("BEGIN IMMEDIATE", db: db)
         do {
+            guard try isLiveMeeting(id: meetingID, db: db) else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                return
+            }
             let now = Date().timeIntervalSince1970
             for attribution in attributions {
                 try upsertMeetingSpeakerAttribution(
@@ -4382,6 +4393,56 @@ public final class DictationStore {
                 )
             }
             try exec("COMMIT", db: db)
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Atomically applies automatic speaker attributions and an optional transcript rewrite
+    /// only if the meeting is still live (`deleted_at IS NULL`) and its `raw_transcript`
+    /// still matches `expectedRawTranscript`. Returns `false` without writing if the meeting
+    /// was deleted or the transcript changed concurrently.
+    @discardableResult
+    public func applyAutomaticSpeakerAttribution(
+        meetingID: Int64,
+        expectedRawTranscript: String,
+        updatedRawTranscript: String,
+        attributions: [MeetingSpeakerAttribution]
+    ) throws -> Bool {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        do {
+            guard let currentTranscript = try liveMeetingRawTranscript(id: meetingID, db: db),
+                  currentTranscript == expectedRawTranscript else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                return false
+            }
+
+            if !attributions.isEmpty {
+                let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+                let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
+                let now = Date().timeIntervalSince1970
+                for attribution in attributions {
+                    if existingByKey[attribution.speakerKey]?.source == .manual && attribution.source != .manual {
+                        continue
+                    }
+                    try upsertMeetingSpeakerAttribution(
+                        meetingID: meetingID,
+                        attribution: attribution,
+                        updatedAt: now,
+                        db: db
+                    )
+                }
+            }
+
+            if updatedRawTranscript != expectedRawTranscript {
+                try updateMeetingTranscriptInTransaction(id: meetingID, rawTranscript: updatedRawTranscript, db: db)
+            }
+
+            try exec("COMMIT", db: db)
+            return true
         } catch {
             _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
             throw error
@@ -4418,8 +4479,21 @@ public final class DictationStore {
                 existing: existing,
                 fallbackKey: trimmedCurrent
             )
-            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let foldedNew = OCRNameplateParser.foldName(sanitizedNew)
+            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: currentTranscript)
+            let collidesWithTranscriptSpeaker = transcriptLabels.contains { label in
+                label != trimmedCurrent && OCRNameplateParser.foldName(label) == foldedNew
+            }
+            let targetKeySet = Set(targetKeys)
+            let collidesWithAttribution = existing.contains { attribution in
+                !targetKeySet.contains(attribution.speakerKey)
+                    && OCRNameplateParser.foldName(attribution.displayName) == foldedNew
+            }
+            if collidesWithTranscriptSpeaker || collidesWithAttribution {
+                throw DictationStoreError.speakerLabelCollision
+            }
+
+            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let normalizedPersonID = personID?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedPersonID = (normalizedPersonID?.isEmpty == false) ? normalizedPersonID : nil
             let now = Date().timeIntervalSince1970
@@ -4636,6 +4710,24 @@ public final class DictationStore {
         }
     }
 
+    private func isLiveMeeting(id: Int64, db: OpaquePointer?) throws -> Bool {
+        let sql = "SELECT 1 FROM meetings WHERE id = ? AND deleted_at IS NULL LIMIT 1"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, id)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            return true
+        case SQLITE_DONE:
+            return false
+        default:
+            throw lastError(db)
+        }
+    }
+
     private func liveMeetingRawTranscript(id: Int64, db: OpaquePointer?) throws -> String? {
         let sql = "SELECT raw_transcript FROM meetings WHERE id = ? AND deleted_at IS NULL LIMIT 1"
         var statement: OpaquePointer?
@@ -4644,10 +4736,14 @@ public final class DictationStore {
         }
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, id)
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            return stringColumn(statement, index: 0)
+        case SQLITE_DONE:
             return nil
+        default:
+            throw lastError(db)
         }
-        return stringColumn(statement, index: 0)
     }
 
     private func updateMeetingTranscriptInTransaction(
@@ -4684,19 +4780,26 @@ public final class DictationStore {
         existing: [MeetingSpeakerAttribution],
         fallbackKey: String
     ) -> [String] {
-        if let explicit = explicitKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            return [explicit]
-        }
         let exactMatches = existing.filter { $0.displayName == matchingLabel }.map(\.speakerKey)
-        if !exactMatches.isEmpty {
-            return exactMatches
-        }
         let foldedTarget = OCRNameplateParser.foldName(matchingLabel)
-        let caseInsensitiveMatches = existing.filter {
-            OCRNameplateParser.foldName($0.displayName) == foldedTarget
-        }.map(\.speakerKey)
-        if !caseInsensitiveMatches.isEmpty {
-            return caseInsensitiveMatches
+        let matchingKeys: [String]
+        if !exactMatches.isEmpty {
+            matchingKeys = exactMatches
+        } else {
+            matchingKeys = existing.filter {
+                OCRNameplateParser.foldName($0.displayName) == foldedTarget
+            }.map(\.speakerKey)
+        }
+
+        if let explicit = explicitKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            var keys: [String] = [explicit]
+            for key in matchingKeys where !keys.contains(key) {
+                keys.append(key)
+            }
+            return keys
+        }
+        if !matchingKeys.isEmpty {
+            return matchingKeys
         }
         return [fallbackKey]
     }

@@ -269,7 +269,7 @@ public enum OCRNameplateParser {
             if let matchIndex = clusters.firstIndex(where: { cluster in
                 // Never merge variants already bound to two different known roster people.
                 if let a = cluster.matchedCandidate, let b = variant.matchedCandidate,
-                   foldName(a.displayName) != foldName(b.displayName) {
+                   !isSameRosterIdentity(a, b) {
                     return false
                 }
                 return areLikelySameOCRVariant(
@@ -435,9 +435,10 @@ public enum OCRNameplateParser {
         let folded = foldName(cleaned)
         guard !folded.isEmpty else { return nil }
 
-        // 1. Exact case/diacritic-insensitive full-name match.
-        if let exact = nonSelfRoster.first(where: { foldName($0.displayName) == folded }) {
-            return exact
+        // 1. Exact case/diacritic-insensitive full-name match (fail closed on distinct people sharing a name).
+        let exactMatches = nonSelfRoster.filter { foldName($0.displayName) == folded }
+        if !exactMatches.isEmpty {
+            return distinctPeopleCount(exactMatches) == 1 ? exactMatches.first : nil
         }
 
         let tokens = folded.split(separator: " ").map(String.init)
@@ -561,6 +562,38 @@ public enum OCRNameplateParser {
         }
     }
 
+    static func normalizedEmail(_ email: String?) -> String? {
+        guard let trimmed = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    static func normalizedPersonID(_ personID: String?) -> String? {
+        guard let trimmed = personID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    static func isSameRosterIdentity(
+        _ lhs: SpeakerRosterCandidate,
+        _ rhs: SpeakerRosterCandidate
+    ) -> Bool {
+        let lhsID = normalizedPersonID(lhs.personID)
+        let rhsID = normalizedPersonID(rhs.personID)
+        let lhsEmail = normalizedEmail(lhs.email)
+        let rhsEmail = normalizedEmail(rhs.email)
+
+        if let lhsID, let rhsID {
+            return lhsID == rhsID
+        }
+        if let lhsEmail, let rhsEmail {
+            return lhsEmail == rhsEmail
+        }
+        let lhsName = foldName(lhs.displayName)
+        let rhsName = foldName(rhs.displayName)
+        return !lhsName.isEmpty && lhsName == rhsName
+    }
+
     private static func deduplicatedNonSelfRoster(_ roster: [SpeakerRosterCandidate]) -> [SpeakerRosterCandidate] {
         let sorted = roster
             .filter { !$0.isSelf }
@@ -568,29 +601,57 @@ public enum OCRNameplateParser {
                 let lp = sourcePriority(lhs.source)
                 let rp = sourcePriority(rhs.source)
                 if lp != rp { return lp > rp }
-                if (lhs.personID != nil) != (rhs.personID != nil) { return lhs.personID != nil }
+                let lhsHasID = normalizedPersonID(lhs.personID) != nil
+                let rhsHasID = normalizedPersonID(rhs.personID) != nil
+                if lhsHasID != rhsHasID { return lhsHasID }
+                let lhsHasEmail = normalizedEmail(lhs.email) != nil
+                let rhsHasEmail = normalizedEmail(rhs.email) != nil
+                if lhsHasEmail != rhsHasEmail { return lhsHasEmail }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-        var seenFoldedNames: Set<String> = []
         var result: [SpeakerRosterCandidate] = []
         for entry in sorted {
-            let key = foldName(entry.displayName)
-            guard !key.isEmpty, seenFoldedNames.insert(key).inserted else { continue }
-            result.append(entry)
+            let entryName = foldName(entry.displayName)
+            guard !entryName.isEmpty else { continue }
+            let entryID = normalizedPersonID(entry.personID)
+            let entryEmail = normalizedEmail(entry.email)
+
+            let isDuplicate = result.contains { existing in
+                let existingID = normalizedPersonID(existing.personID)
+                let existingEmail = normalizedEmail(existing.email)
+
+                if let entryID, let existingID {
+                    return entryID == existingID
+                }
+                if let entryEmail, let existingEmail {
+                    return entryEmail == existingEmail
+                }
+                guard foldName(existing.displayName) == entryName else {
+                    return false
+                }
+                // Never drop an entry carrying a distinct email or personID;
+                // only collapse an unlinked/email-less duplicate into an existing same-name entry.
+                return entryID == nil && entryEmail == nil
+            }
+            if !isDuplicate {
+                result.append(entry)
+            }
         }
         return result
     }
 
     private static func distinctPeopleCount(_ candidates: [SpeakerRosterCandidate]) -> Int {
-        var keys: Set<String> = []
+        var clusters: [[SpeakerRosterCandidate]] = []
         for candidate in candidates {
-            if let personID = candidate.personID, !personID.isEmpty {
-                keys.insert("id:\(personID)")
+            if let index = clusters.firstIndex(where: { cluster in
+                cluster.allSatisfy { isSameRosterIdentity($0, candidate) }
+            }) {
+                clusters[index].append(candidate)
             } else {
-                keys.insert("name:\(foldName(candidate.displayName))")
+                clusters.append([candidate])
             }
         }
-        return keys.count
+        return clusters.count
     }
 
     /// Bounded Levenshtein distance returning `maxDistance + 1` early if exceeded.
@@ -920,8 +981,10 @@ public enum SpeakerNameResolver {
             guard !candidate.isSelf else { return }
             guard !OCRNameplateParser.isSelfName(candidate.displayName, roster: roster) else { return }
             let key: String
-            if let personID = candidate.personID, !personID.isEmpty {
+            if let personID = OCRNameplateParser.normalizedPersonID(candidate.personID) {
                 key = "id:\(personID)"
+            } else if let email = OCRNameplateParser.normalizedEmail(candidate.email) {
+                key = "email:\(email)"
             } else {
                 let folded = OCRNameplateParser.foldName(candidate.displayName)
                 guard !folded.isEmpty else { return }
@@ -1071,12 +1134,52 @@ public enum SpeakerNameResolver {
 
 public enum SpeakerTranscriptRewriter {
     private static let timestampedSpeakerLinePattern = try! NSRegularExpression(
-        pattern: #"^(\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+)([^:\r\n]+):"#
+        pattern: #"^(\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]\s+)([^:\r\n]+):"#
     )
 
-    /// Replaces exact `[HH:mm:ss] <currentLabel>:` speaker prefixes line-by-line,
-    /// preserving timestamps, `— Resumed —` dividers, line endings, and colons inside spoken text.
-    /// Never uses backslash-escaping.
+    private static let builtInSpeakerNumberPattern = try! NSRegularExpression(
+        pattern: #"^(?:speaker\s+\d+|local\s+speaker(?:\s+\d+)?)$"#,
+        options: .caseInsensitive
+    )
+
+    private static let urlSchemeBlocklist: Set<String> = [
+        "http", "https", "ftp", "ftps", "mailto", "file", "tel", "data",
+        "ssh", "git", "ws", "wss", "javascript", "urn", "about",
+    ]
+
+    private static let prosePrefixBlocklist: Set<String> = [
+        "note", "notes", "action", "actions", "action item", "action items",
+        "summary", "decision", "decisions",
+        "follow-up", "follow up", "followup", "follow-ups", "follow ups",
+        "agenda", "question", "questions", "answer", "answers",
+        "tl;dr", "tldr",
+        "warning", "error", "info", "tip", "tips", "hint",
+        "todo", "to-do", "to do",
+        "status", "update", "updates", "context", "background", "overview",
+        "topic", "topics", "subject", "title", "date", "time", "location",
+        "link", "links", "url", "urls", "reference", "references", "source", "sources",
+        "example", "examples", "result", "results", "outcome", "outcomes",
+        "issue", "issues", "bug", "bugs", "fix", "risk", "risks", "blocker", "blockers",
+        "next step", "next steps", "takeaway", "takeaways", "key takeaway", "key takeaways",
+        "reminder", "important", "caution", "disclaimer", "quote",
+        "step", "option", "reason", "goal", "goals", "objective", "milestone",
+        "timeline", "budget", "schedule", "plan", "priority", "owner", "deadline",
+        "feedback", "recap", "highlight", "highlights", "transcript", "meeting",
+        "attendees", "participants",
+        "product", "engineering", "design", "marketing", "sales", "finance",
+        "legal", "operations", "support", "security", "infrastructure",
+        "backend", "frontend", "mobile",
+    ]
+
+    private static let nameParticleWords: Set<String> = [
+        "de", "del", "della", "da", "di", "du", "dos", "das",
+        "la", "le", "van", "von", "der", "den", "ter", "ten",
+        "ben", "bin", "ibn", "al", "el", "of",
+    ]
+
+    /// Replaces exact `[HH:mm:ss] <currentLabel>:`, `[MM:SS] <currentLabel>:`, and untimestamped
+    /// `<currentLabel>:` speaker prefixes line-by-line, preserving timestamps, `— Resumed —` dividers,
+    /// line endings, and colons inside spoken text. Never uses backslash-escaping.
     public static func replaceSpeakerLabel(
         in transcript: String,
         from currentLabel: String,
@@ -1092,7 +1195,7 @@ public enum SpeakerTranscriptRewriter {
 
         var cursor = transcript.startIndex
         while cursor < transcript.endIndex {
-            let lineEnd = transcript[cursor...].firstIndex(where: { $0 == "\n" || $0 == "\r" }) ?? transcript.endIndex
+            let lineEnd = transcript[cursor...].firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) ?? transcript.endIndex
             let line = String(transcript[cursor..<lineEnd])
 
             if let replaced = replaceLinePrefix(line, from: source, to: target) {
@@ -1103,17 +1206,7 @@ public enum SpeakerTranscriptRewriter {
 
             // Preserve exact newline sequence (\r\n, \n, or \r).
             if lineEnd < transcript.endIndex {
-                let nextIndex: String.Index
-                if transcript[lineEnd] == "\r" {
-                    let afterCR = transcript.index(after: lineEnd)
-                    if afterCR < transcript.endIndex && transcript[afterCR] == "\n" {
-                        nextIndex = transcript.index(after: afterCR)
-                    } else {
-                        nextIndex = afterCR
-                    }
-                } else {
-                    nextIndex = transcript.index(after: lineEnd)
-                }
+                let nextIndex = transcript.index(after: lineEnd)
                 output.append(contentsOf: transcript[lineEnd..<nextIndex])
                 cursor = nextIndex
             } else {
@@ -1124,22 +1217,20 @@ public enum SpeakerTranscriptRewriter {
         return output
     }
 
-    /// Returns ordered unique speaker labels found in `[HH:mm:ss] <label>:` lines.
+    /// Returns ordered unique speaker labels found in timestamped (`[HH:mm:ss] <label>:`, `[MM:SS] <label>:`)
+    /// and untimestamped (`<label>: <text>`) speaker lines.
     public static func extractSpeakerLabels(from transcript: String) -> [String] {
         var seen: Set<String> = []
         var labels: [String] = []
 
         for rawLine in transcript.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
-            let range = NSRange(line.startIndex..., in: line)
-            guard let match = timestampedSpeakerLinePattern.firstMatch(in: line, range: range),
-                  match.numberOfRanges > 2,
-                  let labelRange = Range(match.range(at: 2), in: line) else {
+            guard let parsed = parseSpeakerLinePrefix(line) else { continue }
+            if !parsed.hasTimestamp && !isLikelyUntimestampedSpeakerLabel(parsed.label) {
                 continue
             }
-            let label = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !label.isEmpty, seen.insert(label).inserted else { continue }
-            labels.append(label)
+            guard seen.insert(parsed.label).inserted else { continue }
+            labels.append(parsed.label)
         }
 
         return labels
@@ -1154,16 +1245,153 @@ public enum SpeakerTranscriptRewriter {
     }
 
     private static func replaceLinePrefix(_ line: String, from source: String, to target: String) -> String? {
-        let range = NSRange(line.startIndex..., in: line)
-        guard let match = timestampedSpeakerLinePattern.firstMatch(in: line, range: range),
-              match.numberOfRanges > 2,
-              let prefixRange = Range(match.range(at: 1), in: line),
-              let labelRange = Range(match.range(at: 2), in: line) else {
+        guard let parsed = parseSpeakerLinePrefix(line),
+              parsed.label == source else {
             return nil
         }
-        let existingLabel = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard existingLabel == source else { return nil }
-        let suffixStart = line.index(after: labelRange.upperBound) // right after ":"
-        return "\(line[prefixRange])\(target):\(line[suffixStart...])"
+        return "\(parsed.prefix)\(target):\(parsed.suffix)"
+    }
+
+    private static func parseSpeakerLinePrefix(
+        _ line: String
+    ) -> (prefix: Substring, label: String, suffix: Substring, hasTimestamp: Bool)? {
+        guard !line.isEmpty else { return nil }
+
+        let range = NSRange(line.startIndex..., in: line)
+        if let match = timestampedSpeakerLinePattern.firstMatch(in: line, range: range),
+           match.numberOfRanges > 2,
+           let prefixRange = Range(match.range(at: 1), in: line),
+           let labelRange = Range(match.range(at: 2), in: line) {
+            let afterColon = line.index(after: labelRange.upperBound)
+            guard afterColon == line.endIndex || line[afterColon].isWhitespace else {
+                return nil
+            }
+            let label = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else { return nil }
+            return (line[prefixRange], label, line[afterColon...], true)
+        }
+
+        // Do not misparse bracketed lines (e.g. malformed timestamps) or indented text as untimestamped speakers.
+        guard let firstChar = line.first, firstChar != "[", !firstChar.isWhitespace else {
+            return nil
+        }
+        guard let colonIndex = line.firstIndex(of: ":") else {
+            return nil
+        }
+        let afterColon = line.index(after: colonIndex)
+        guard afterColon == line.endIndex || line[afterColon].isWhitespace else {
+            return nil
+        }
+        let label = line[..<colonIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return nil }
+        let emptyPrefix = line[line.startIndex..<line.startIndex]
+        return (emptyPrefix, label, line[afterColon...], false)
+    }
+
+    private static func isBuiltInSpeakerLabel(_ label: String) -> Bool {
+        let lower = label.lowercased()
+        if lower == "you" || lower == "others" || lower == "multiple speakers" || lower == "unknown speaker" {
+            return true
+        }
+        let range = NSRange(label.startIndex..., in: label)
+        return builtInSpeakerNumberPattern.firstMatch(in: label, range: range) != nil
+    }
+
+    private static func isLikelyUntimestampedSpeakerLabel(_ candidate: String) -> Bool {
+        let label = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard label.count >= 2, label.count <= 60 else { return false }
+        if label.contains(where: { $0.isNewline || $0 == "\t" }) { return false }
+
+        if isBuiltInSpeakerLabel(label) { return true }
+
+        guard let first = label.first, let last = label.last else { return false }
+        guard first.isLetter else { return false }
+        guard last.isLetter || last.isNumber || last == ")" || last == "." else { return false }
+
+        if label.contains("://") || label.localizedCaseInsensitiveContains("www.") {
+            return false
+        }
+
+        var openParens = 0
+        var parenGroupCount = 0
+        var insideParenCount = 0
+        var previousChar: Character?
+        for char in label {
+            if char == "(" {
+                if openParens > 0 || parenGroupCount > 0 { return false }
+                openParens += 1
+                parenGroupCount += 1
+                insideParenCount = 0
+            } else if char == ")" {
+                if openParens == 0 || insideParenCount == 0 { return false }
+                openParens -= 1
+            } else if openParens > 0 {
+                insideParenCount += 1
+            }
+
+            if char.isLetter || char.isNumber || char == " " {
+                previousChar = char
+                continue
+            }
+
+            switch char {
+            case "-", "–", "'", "’", "(", ")":
+                if (char == "-" || char == "–"), previousChar == "-" || previousChar == "–" {
+                    return false
+                }
+            case ".":
+                guard let prev = previousChar, prev.isLetter else { return false }
+            default:
+                return false
+            }
+            previousChar = char
+        }
+        guard openParens == 0 else { return false }
+
+        let words = label.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty, words.count <= 6 else { return false }
+
+        let normalized = words.joined(separator: " ").lowercased()
+        if prosePrefixBlocklist.contains(normalized) || urlSchemeBlocklist.contains(normalized) {
+            return false
+        }
+        if let lastWord = words.last?.lowercased(), urlSchemeBlocklist.contains(lastWord) {
+            return false
+        }
+
+        for word in words where word.contains(".") {
+            let core = word.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+            guard isAllowedAbbreviationToken(core) else { return false }
+        }
+
+        return hasProperNameCasing(words)
+    }
+
+    private static func isAllowedAbbreviationToken(_ token: String) -> Bool {
+        guard let first = token.first, first.isLetter else { return false }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: true)
+        guard !parts.isEmpty else { return false }
+        if parts.count > 1 {
+            return parts.allSatisfy { part in
+                part.count <= 3 && part.allSatisfy(\.isLetter) && (part.first?.isUppercase ?? false)
+            }
+        }
+        let single = parts[0]
+        return single.count <= 4
+            && single.allSatisfy(\.isLetter)
+            && (single.first?.isUppercase ?? false)
+    }
+
+    private static func hasProperNameCasing(_ words: [String]) -> Bool {
+        for (index, rawWord) in words.enumerated() {
+            let word = rawWord.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+            guard let first = word.first else { return false }
+            if first.isNumber { continue }
+            guard first.isLetter else { return false }
+            if !first.isLowercase { continue }
+            if index > 0 && nameParticleWords.contains(word.lowercased()) { continue }
+            return false
+        }
+        return true
     }
 }

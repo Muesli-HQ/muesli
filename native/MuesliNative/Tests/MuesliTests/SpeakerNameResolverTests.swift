@@ -128,6 +128,55 @@ struct SpeakerNameResolverTests {
         #expect(OCRNameplateParser.canonicalize("Pranav Hari (You)", against: roster) == nil)
     }
 
+    @Test("fails closed on exact full-name matches when distinct roster people share a displayName with conflicting emails or personIDs")
+    func failsClosedOnExactNameIdentityConflict() {
+        // Two distinct people with the same name and different non-empty emails (no personID).
+        let emailConflictRoster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex.kim@acme.com", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex.kim@globex.com", source: .calendar),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", against: emailConflictRoster) == nil)
+        #expect(OCRNameplateParser.canonicalize("alex kim", against: emailConflictRoster) == nil)
+
+        // Two distinct people with the same name and different non-empty personIDs (no email).
+        let personIDConflictRoster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alex Kim", personID: "person-1", source: .rolodex),
+            SpeakerRosterCandidate(displayName: "Alex Kim", personID: "person-2", source: .rolodex),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", against: personIDConflictRoster) == nil)
+
+        // Unlinked calendar entry plus two conflicting contacts must still fail closed.
+        let mixedConflictRoster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alex Kim", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex1@example.com", personID: "p-1", source: .contacts),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex2@example.com", personID: "p-2", source: .contacts),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", against: mixedConflictRoster) == nil)
+
+        // Same person across sources (matching email or matching personID, or missing email on one source) still resolves cleanly.
+        let samePersonByEmail: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex@acme.com", personID: "p-1", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "ALEX@ACME.COM", source: .contacts),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", against: samePersonByEmail)?.personID == "p-1")
+
+        let samePersonTwoEmails: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex@acme.com", personID: "p-1", source: .rolodex),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex@gmail.com", personID: "p-1", source: .contacts),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", against: samePersonTwoEmails)?.personID == "p-1")
+
+        let samePersonUnlinkedEmail: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alex Kim", personID: "p-1", source: .rolodex),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex@acme.com", source: .contacts),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", against: samePersonUnlinkedEmail)?.personID == "p-1")
+
+        // 1-on-1 shortcut must also abstain when two calendar attendees share a displayName with different emails.
+        let segments = [SpeakerDiarizationInterval(speakerId: "1", startTimeSeconds: 0.0, endTimeSeconds: 10.0)]
+        #expect(SpeakerNameResolver.resolveSpeakers(segments: segments, observations: [], roster: emailConflictRoster).isEmpty)
+    }
+
     // MARK: - 1-on-1 Deterministic Shortcut
 
     @Test("1-on-1 shortcut attributes single remote speaker when exactly one non-self calendar/OCR participant exists")
@@ -427,5 +476,46 @@ struct SpeakerNameResolverTests {
         #expect(rewritten.contains("— Resumed —"))
         #expect(rewritten.contains("[00:05:00] Alice Chen: Back again: ready to continue."))
         #expect(!rewritten.contains("\\:"))
+    }
+
+    @Test("extracts and rewrites untimestamped and MM:SS speaker lines without corrupting prose, colons, dividers, or CRLF endings")
+    func rewritesUntimestampedAndMixedTranscriptCleanly() {
+        let transcript = [
+            "Speaker 1: Let's meet at 10:30 or check https://example.com:8080/path.",
+            "Speaker 2: Note: Speaker 1: sounds good!",
+            "Note: Speaker 1: remember the demo link.",
+            "Here is the plan: Speaker 1: ship first, then test.",
+            "Summary: We aligned on next steps.",
+            "https://example.com:8080/status",
+            "— Resumed —",
+            "[05:12] Speaker 1: Back with MM:SS timestamp.",
+            "Dr. R. Patel: Wrapping up now.",
+            "Speaker 10: Different speaker with shared prefix.",
+            "Speaker 1: Final point: all clear.",
+        ].joined(separator: "\r\n")
+
+        let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: transcript)
+        #expect(labels == ["Speaker 1", "Speaker 2", "Dr. R. Patel", "Speaker 10"])
+
+        let rewritten = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+            in: transcript,
+            from: "Speaker 1",
+            to: "Alice Chen"
+        )
+        let expected = [
+            "Alice Chen: Let's meet at 10:30 or check https://example.com:8080/path.",
+            "Speaker 2: Note: Speaker 1: sounds good!",
+            "Note: Speaker 1: remember the demo link.",
+            "Here is the plan: Speaker 1: ship first, then test.",
+            "Summary: We aligned on next steps.",
+            "https://example.com:8080/status",
+            "— Resumed —",
+            "[05:12] Alice Chen: Back with MM:SS timestamp.",
+            "Dr. R. Patel: Wrapping up now.",
+            "Speaker 10: Different speaker with shared prefix.",
+            "Alice Chen: Final point: all clear.",
+        ].joined(separator: "\r\n")
+
+        #expect(rewritten == expected)
     }
 }

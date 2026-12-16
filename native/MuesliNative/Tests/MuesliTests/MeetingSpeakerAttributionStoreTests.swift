@@ -376,4 +376,227 @@ struct MeetingSpeakerAttributionStoreTests {
         #expect(attrsAfter[0].displayName == "Alice Chen")
         #expect(attrsAfter[0].personID == nil)
     }
+
+    @Test("applyAutomaticSpeakerAttribution commits atomically when transcript matches and aborts on stale transcript or deleted meeting")
+    func applyAutomaticSpeakerAttributionCAS() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = "[00:00:05] Speaker 1: Hello team.\n[00:00:12] Speaker 2: Ready to begin."
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+
+        let fingerprint = DictationStore.participantEvidenceFingerprint(transcript: initialTranscript, notes: "")
+        try store.saveParticipantSuggestions(meetingID: meetingID, fingerprint: fingerprint, suggestions: [
+            MeetingParticipantSuggestion(id: "s1", name: "Speaker 1", source: "transcript", excerpt: "Speaker 1: Hello team."),
+        ])
+
+        let updatedTranscript = "[00:00:05] Alice Chen: Hello team.\n[00:00:12] Speaker 2: Ready to begin."
+        let llmAttributions = [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "Alice Chen",
+                source: .llmSummarizer,
+                confidence: 0.91
+            ),
+        ]
+
+        // Matching expectedRawTranscript commits both attributions and transcript rewrite atomically.
+        let applied = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: initialTranscript,
+            updatedRawTranscript: updatedTranscript,
+            attributions: llmAttributions
+        )
+        #expect(applied == true)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == updatedTranscript)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID) == llmAttributions)
+        #expect(try store.participantSuggestions(meetingID: meetingID).isEmpty)
+
+        // Concurrent user rename changes raw_transcript; a late automatic attribution with stale expectedRawTranscript must abort without writing.
+        let userRenamed = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 2",
+            newLabel: "Bob Smith"
+        )
+        let staleApplied = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: updatedTranscript,
+            updatedRawTranscript: "[00:00:05] Alice Chen: Hello team.\n[00:00:12] Wrong Guest: Ready to begin.",
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 2",
+                    displayName: "Wrong Guest",
+                    source: .llmSummarizer,
+                    confidence: 0.70
+                ),
+            ]
+        )
+        #expect(staleApplied == false)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == userRenamed)
+        let attrsAfterAbort = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterAbort.first(where: { $0.speakerKey == "Speaker 2" })?.displayName == "Bob Smith")
+        #expect(attrsAfterAbort.first(where: { $0.speakerKey == "Speaker 2" })?.source == .manual)
+
+        // Metadata-only update (no transcript diff) still succeeds when expectedRawTranscript matches.
+        let metadataOnly = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: userRenamed,
+            updatedRawTranscript: userRenamed,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "3",
+                    displayName: "Carol Wu",
+                    source: .ocrActiveSpeaker,
+                    confidence: 0.88
+                ),
+            ]
+        )
+        #expect(metadataOnly == true)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID).contains(where: { $0.speakerKey == "3" && $0.displayName == "Carol Wu" }))
+
+        // Soft-deleted meeting must reject automatic attribution cleanly with false and no writes.
+        try store.deleteMeeting(id: meetingID)
+        let deletedApplied = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: userRenamed,
+            updatedRawTranscript: userRenamed,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "4",
+                    displayName: "Dan Lee",
+                    source: .llmSummarizer,
+                    confidence: 0.80
+                ),
+            ]
+        )
+        #expect(deletedApplied == false)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID).isEmpty)
+    }
+
+    @Test("deleted meeting write guards prevent writing speaker attributions or discovered participants to soft-deleted meetings")
+    func deletedMeetingWriteGuards() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(in: store)
+        try store.deleteMeeting(id: meetingID)
+
+        // saveMeetingSpeakerAttributions returns cleanly without inserting rows.
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(speakerKey: "1", displayName: "Ghost Speaker", source: .ocrActiveSpeaker, confidence: 0.9),
+        ])
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID).isEmpty)
+
+        // attachDiscoveredMeetingParticipants returns 0 without inserting participant or orphan people rows.
+        let attachedCount = try store.attachDiscoveredMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "ocr:name:ghost-speaker",
+                displayName: "Ghost Speaker"
+            ),
+        ])
+        #expect(attachedCount == 0)
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).isEmpty)
+        #expect(try store.searchMeetingPeople(query: "Ghost").isEmpty)
+
+        // renameMeetingSpeaker and rejectMeetingSpeakerAttribution throw meetingNotFound.
+        #expect(throws: DictationStoreError.self) {
+            try store.renameMeetingSpeaker(meetingID: meetingID, currentLabel: "Alice Chen", newLabel: "Alicia Chen")
+        }
+        #expect(throws: DictationStoreError.self) {
+            try store.rejectMeetingSpeakerAttribution(meetingID: meetingID, currentLabel: "Alice Chen", fallbackLabel: "Speaker 1")
+        }
+    }
+
+    @Test("renameMeetingSpeaker rejects collisions with existing transcript or attribution speakers and updates stale matching rows")
+    func renameMeetingSpeakerPreventsCollisionsAndCleansStaleRows() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = """
+        [00:00:05] Alice Chen: Hello team.
+        [00:00:12] Speaker 2: Sounds good.
+        [00:00:20] Alice Chen: Let's continue.
+        """
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+
+        // Two split clusters attributed to "Alice Chen", plus a separate attribution row for "Bob Smith" (not yet in transcript).
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(speakerKey: "1", displayName: "Alice Chen", source: .ocrActiveSpeaker, confidence: 0.9),
+            MeetingSpeakerAttribution(speakerKey: "3", displayName: "Alice Chen", source: .ocrActiveSpeaker, confidence: 0.85),
+            MeetingSpeakerAttribution(speakerKey: "4", displayName: "Bob Smith", source: .ocrActiveSpeaker, confidence: 0.80),
+        ])
+
+        // Renaming "Speaker 2" to "Alice Chen" (or case/diacritic variant) collides with another transcript speaker.
+        do {
+            _ = try store.renameMeetingSpeaker(meetingID: meetingID, currentLabel: "Speaker 2", newLabel: "álice chen")
+            Issue.record("Expected speakerLabelCollision error")
+        } catch let error as DictationStoreError {
+            guard case .speakerLabelCollision = error else {
+                Issue.record("Expected speakerLabelCollision, got \(error)")
+                return
+            }
+            #expect(error.localizedDescription == "That speaker name is already used by another speaker in this transcript.")
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+
+        // Renaming "Speaker 2" to "Bob Smith" collides with another attribution row (speakerKey "4").
+        do {
+            _ = try store.renameMeetingSpeaker(meetingID: meetingID, currentLabel: "Speaker 2", newLabel: "bob smith")
+            Issue.record("Expected speakerLabelCollision error")
+        } catch let error as DictationStoreError {
+            guard case .speakerLabelCollision = error else {
+                Issue.record("Expected speakerLabelCollision, got \(error)")
+                return
+            }
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+
+        // Renaming "Alice Chen" -> "Alicia Chen" with explicit speakerKey "1" must update BOTH cluster "1" and stale cluster "3".
+        let renamed = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Alice Chen",
+            newLabel: "Alicia Chen",
+            speakerKey: "1"
+        )
+        #expect(!renamed.contains("Alice Chen:"))
+        #expect(renamed.contains("[00:00:05] Alicia Chen: Hello team."))
+        #expect(renamed.contains("[00:00:20] Alicia Chen: Let's continue."))
+        let attrsAfterRename = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterRename.first(where: { $0.speakerKey == "1" })?.displayName == "Alicia Chen")
+        #expect(attrsAfterRename.first(where: { $0.speakerKey == "3" })?.displayName == "Alicia Chen")
+        #expect(attrsAfterRename.filter { $0.displayName == "Alice Chen" }.isEmpty)
+
+        // Because stale cluster "3" was updated, "Alice Chen" is now free for another speaker.
+        let reused = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 2",
+            newLabel: "Alice Chen"
+        )
+        #expect(reused.contains("[00:00:12] Alice Chen: Sounds good."))
+
+        // Untimestamped transcript rename and collision guard also work end-to-end.
+        let untimestampedID = try insertTestMeeting(
+            in: store,
+            transcript: "Speaker 1: Hello.\nSpeaker 2: Hi there."
+        )
+        let untimestampedRenamed = try store.renameMeetingSpeaker(
+            meetingID: untimestampedID,
+            currentLabel: "Speaker 1",
+            newLabel: "Priya Nair"
+        )
+        #expect(untimestampedRenamed == "Priya Nair: Hello.\nSpeaker 2: Hi there.")
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: untimestampedID,
+                currentLabel: "Speaker 2",
+                newLabel: "Priya Nair"
+            )
+            Issue.record("Expected speakerLabelCollision error on untimestamped transcript")
+        } catch let error as DictationStoreError {
+            guard case .speakerLabelCollision = error else {
+                Issue.record("Expected speakerLabelCollision, got \(error)")
+                return
+            }
+        }
+    }
 }
