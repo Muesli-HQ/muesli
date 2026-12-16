@@ -132,6 +132,7 @@
     <li><strong>Transcripts and meeting notes</strong> &mdash; stored in a local SQLite database</li>
     <li><strong>Configuration and preferences</strong> &mdash; stored in a local JSON file</li>
     <li><strong>Speech-to-text models</strong> &mdash; downloaded once from public model repositories (HuggingFace) and cached locally</li>
+    <li><strong>AutoType screen text</strong> &mdash; while AutoType is on, Muesli reads the text visible in the window you are typing in (with on-device OCR) and the window title, and gives it to the on-device AutoType model to suggest your next words. It is kept in memory only and is never saved or sent off your Mac. It is not read while a meeting records or while Privacy mode is on.</li>
   </ul>
 
   <h2>Optional Cloud Services</h2>
@@ -158,7 +159,7 @@
   <p>Muesli requests the following macOS permissions, each for a specific purpose:</p>
   <ul>
     <li><strong>Microphone</strong> &mdash; to capture your voice for dictation and meeting transcription</li>
-    <li><strong>Screen Recording</strong> &mdash; to capture system audio during meetings (via ScreenCaptureKit)</li>
+    <li><strong>Screen Recording</strong> &mdash; to capture system audio during meetings (via ScreenCaptureKit), and to read the text in the window you are typing in for dictation screen context and AutoType</li>
     <li><strong>Accessibility</strong> &mdash; to paste transcribed text into other applications</li>
     <li><strong>Input Monitoring</strong> &mdash; to detect the global dictation hotkey</li>
     <li><strong>Calendar</strong> &mdash; to read upcoming events from your local macOS calendar (EventKit)</li>
@@ -173,7 +174,7 @@
 
   <p>You can turn on <strong>Disable anonymous analytics</strong> in About → Privacy to stop usage and error analytics on this Mac. The switch is off by default. Changes apply immediately, including to queued uploads; requests already sent cannot be recalled. This preference does not change optional cloud features or reports you choose to submit manually.</p>
 
-  <p><strong>Privacy mode</strong>, available beside the Timeline filters, keeps new activity created on this Mac temporary except for meetings. Saved dictations from other devices continue to sync when iCloud sync is enabled. Meeting transcripts, summaries, notes and audio/video can still be saved. Dictations, Quill edits, computer-use commands and traces, chats and recaps are not added to persistent history; Time Turner and Cotypist pause. Existing history remains. Temporary working audio is removed after processing, and private failures do not create recovery backups. Turning Privacy mode off applies to new sessions, not private work already in flight.</p>
+  <p><strong>Privacy mode</strong>, available beside the Timeline filters, keeps new activity created on this Mac temporary except for meetings. Saved dictations from other devices continue to sync when iCloud sync is enabled. Meeting transcripts, summaries, notes and audio/video can still be saved. Dictations, Quill edits, computer-use commands and traces, chats and recaps are not added to persistent history; Time Turner and AutoType pause. Existing history remains. Temporary working audio is removed after processing, and private failures do not create recovery backups. Turning Privacy mode off applies to new sessions, not private work already in flight.</p>
   <p>Privacy mode does not disable anonymous usage events or change the processing performed by cloud providers you select. Use the separate anonymous-analytics switch to disable those events. Text you paste into another application follows that application's storage behavior.</p>
 
   <h2>No Personal Data Collection</h2>

@@ -277,4 +277,67 @@ struct MeetingSystemAudioWatchdogTests {
         #expect(harness.events.isEmpty)
         #expect(harness.recoveryRequests.isEmpty)
     }
+
+    @Test("system audio silence monitor warns after threshold of mic speech and auto-clears on audio")
+    func silenceMonitorWarnsAndAutoClears() {
+        var now = Date(timeIntervalSince1970: 1_000)
+        let monitor = MeetingSystemAudioSilenceMonitor(thresholdSeconds: 45, now: { now })
+
+        // First mic speech starts the timer; no warning yet.
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.isWarningActive)
+
+        // Still below threshold at 44s.
+        now = now.addingTimeInterval(44)
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.isWarningActive)
+
+        // At 45s with no system audio, fires once.
+        now = now.addingTimeInterval(1)
+        #expect(monitor.noteMicSpeech())
+        #expect(monitor.isWarningActive)
+        // Repeated speech does not re-fire.
+        now = now.addingTimeInterval(10)
+        #expect(!monitor.noteMicSpeech())
+
+        // Incoming non-zero system audio immediately clears the warning.
+        #expect(monitor.noteNonZeroSystemAudio())
+        #expect(!monitor.isWarningActive)
+        // Once system audio has been heard, silence monitor never fires again.
+        now = now.addingTimeInterval(120)
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.noteNonZeroSystemAudio())
+    }
+
+    @Test("silence monitor notifies on first non-zero audio even before silence warning activates")
+    func silenceMonitorNotifiesFirstAudioBeforeThreshold() {
+        let monitor = MeetingSystemAudioSilenceMonitor(thresholdSeconds: 45)
+        // First non-zero audio returns true so a pre-flight permission banner clears immediately.
+        #expect(monitor.noteNonZeroSystemAudio())
+        // Subsequent observations do not spam redundant clear updates.
+        #expect(!monitor.noteNonZeroSystemAudio())
+        #expect(!monitor.isWarningActive)
+    }
+
+    @Test("silence monitor resets pending speech window across pauses")
+    func silenceMonitorResetsPendingWindowOnPause() {
+        var now = Date(timeIntervalSince1970: 2_000)
+        let monitor = MeetingSystemAudioSilenceMonitor(thresholdSeconds: 45, now: { now })
+
+        // User says one word, then pauses recording for 2 minutes.
+        #expect(!monitor.noteMicSpeech())
+        monitor.resetPendingSpeechWindow()
+        now = now.addingTimeInterval(120)
+        monitor.resetPendingSpeechWindow()
+
+        // First word after resume starts a fresh window instead of firing immediately.
+        #expect(!monitor.noteMicSpeech())
+        #expect(!monitor.isWarningActive)
+
+        now = now.addingTimeInterval(44)
+        #expect(!monitor.noteMicSpeech())
+        now = now.addingTimeInterval(1)
+        #expect(monitor.noteMicSpeech())
+        #expect(monitor.isWarningActive)
+    }
 }

@@ -26,7 +26,7 @@ CATALOG = ROOT / "docs" / "models" / "cleanup-models.json"
 SLOTS = {
     "qwen35-postproc-v4": ("mlx-qwen3.5", "model.safetensors"),
     "qwen35-2b-cleanup-v12": ("mlx-qwen3.5", "model.safetensors"),
-    "lfm25-cleanup-v12": ("gguf-lfm2.5", "lfm25-muesli-v12-Q4_K_M.gguf"),
+    "lfm25-cleanup-v12": ("mlx-lfm3", "model.safetensors"),
 }
 SKIPPED_FILES = {".gitattributes", "README.md"}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -103,6 +103,8 @@ def validate(release: dict) -> list[str]:
         seen.add(path)
         if type(f.get("size")) is not int or f["size"] <= 0 or not re.fullmatch(r"[0-9a-f]{64}", text(f.get("sha256"))):
             problems.append(f"{name}: bad size or sha256 for {path}")
+    if runtime == "mlx-lfm3" and "LICENSE" not in seen:
+        problems.append(f"{name}: missing model license")
     return problems
 
 

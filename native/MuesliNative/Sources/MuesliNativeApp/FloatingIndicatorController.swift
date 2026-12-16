@@ -547,6 +547,8 @@ final class FloatingIndicatorController: NSObject {
         wandIconView?.isHidden = true
     }
 
+    var expandedNotchFrame: CGRect? { notchIndicator.expandedPanelFrame }
+
     var currentFrame: NSRect? {
         notchIndicator.screenFrame ?? indicatorScreenFrame
     }
@@ -621,7 +623,8 @@ final class FloatingIndicatorController: NSObject {
     func showFeedbackCapture(_ state: FeedbackCapturePillState?, config: AppConfig,
                              power: @escaping () -> Float, finish: @escaping () -> Void,
                              discard: @escaping () -> Void, open: @escaping () -> Void,
-                             repairPermission: @escaping () -> Void, copy: (() -> Void)? = nil) {
+                             repairPermission: @escaping () -> Void, copy: (() -> Void)? = nil,
+                             dismiss: @escaping () -> Void = {}) {
         guard let state else {
             feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil
             if feedbackCaptureIsPresented {
@@ -634,7 +637,7 @@ final class FloatingIndicatorController: NSObject {
         if case .busy = state { preservesActivity = true } else { preservesActivity = false }
         if !preservesActivity { feedbackCaptureIsPresented = true }
         let view = FeedbackCapturePillView(state: state, power: power, finish: finish,
-            discard: discard, open: open, repairPermission: repairPermission, copy: copy)
+            discard: discard, open: open, repairPermission: repairPermission, copy: copy, dismiss: dismiss)
         if !preservesActivity, config.indicatorAnchor == .notch, let screen = NSScreen.main,
            notchIndicator.showFeedbackCapture(on: screen, view: view) {
             feedbackCapturePanel?.orderOut(nil)
@@ -1551,7 +1554,7 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
-    private func warningPillSize(message: String, icon: String, font: NSFont, screen: NSRect) -> NSSize {
+    func warningPillSize(message: String, icon: String, font: NSFont, screen: NSRect) -> NSSize {
         let horizontalPadding: CGFloat = 18
         let hasIcon = !icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let iconWidth = hasIcon
@@ -1664,7 +1667,7 @@ final class FloatingIndicatorController: NSObject {
         panel.orderFrontRegardless()
     }
 
-    private func loadingPillSize(message: String, screen: NSRect) -> NSSize {
+    func loadingPillSize(message: String, screen: NSRect) -> NSSize {
         let font = AppFonts.font(size: 11, weight: .medium)
         let spinnerSize: CGFloat = 16
         let gap: CGFloat = 8

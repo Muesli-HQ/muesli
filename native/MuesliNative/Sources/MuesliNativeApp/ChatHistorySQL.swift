@@ -197,7 +197,7 @@ final class ChatHistorySQL {
             FROM source.quill_conversation_turns t JOIN source.quill_conversations c ON c.id=t.conversation_id WHERE c.deleted_at IS NULL AND json_valid(t.body)
             """,
             "cotypist": """
-            SELECT s.id,c.id,s.timestamp,c.target_app_name,'Cotypist',s.accepted_text,NULL FROM source.cotypist_suggestions s
+            SELECT s.id,c.id,s.timestamp,c.target_app_name,'AutoType',s.accepted_text,NULL FROM source.cotypist_suggestions s
             JOIN source.cotypist_sessions c ON c.id=s.session_id WHERE c.deleted_at IS NULL AND s.accepted_text!=''
             """,
         ]

@@ -479,7 +479,7 @@ public final class DictationStore {
         try MeetingVideoStore.migrate(db: db)
         try FeedbackCaptureStore.migrate(db: db)
         try migrateWordsBeforeCodeSwitchCache(db: db)
-        try migrateCotypist(db: db)
+        try migrateAutoType(db: db)
         try migrateQuillHistory(db: db)
         try backfillQuillStatisticsIfNeeded(db: db)
         try repairLegacyMacOriginSources(db: db)
@@ -618,17 +618,17 @@ public final class DictationStore {
         try exec("BEGIN IMMEDIATE", db: db)
         do {
             try withStatement("INSERT OR IGNORE INTO quill_conversations(session_id, timestamp) VALUES (?, ?)", db: db, bind: {
-                self.bindCotypistText(sessionID.uuidString, at: 1, statement: $0)
-                self.bindCotypistText(turn.timestamp, at: 2, statement: $0)
+                self.bindAutoTypeText(sessionID.uuidString, at: 1, statement: $0)
+                self.bindAutoTypeText(turn.timestamp, at: 2, statement: $0)
             })
             let body = String(decoding: try JSONEncoder().encode(turn), as: UTF8.self)
             try withStatement("""
             INSERT OR IGNORE INTO quill_conversation_turns(turn_id, conversation_id, body)
             SELECT ?, id, ? FROM quill_conversations WHERE session_id = ? AND deleted_at IS NULL
             """, db: db, bind: {
-                self.bindCotypistText(turn.id.uuidString, at: 1, statement: $0)
-                self.bindCotypistText(body, at: 2, statement: $0)
-                self.bindCotypistText(sessionID.uuidString, at: 3, statement: $0)
+                self.bindAutoTypeText(turn.id.uuidString, at: 1, statement: $0)
+                self.bindAutoTypeText(body, at: 2, statement: $0)
+                self.bindAutoTypeText(sessionID.uuidString, at: 3, statement: $0)
             })
             try exec("COMMIT", db: db)
         } catch { try? exec("ROLLBACK", db: db); throw error }
@@ -646,7 +646,7 @@ public final class DictationStore {
             try withStatement("""
             SELECT t.body FROM quill_conversation_turns t JOIN quill_conversations c ON c.id = t.conversation_id
             WHERE t.turn_id = ? AND c.deleted_at IS NULL
-            """, db: db, bind: { self.bindCotypistText(turnID.uuidString, at: 1, statement: $0) }, row: {
+            """, db: db, bind: { self.bindAutoTypeText(turnID.uuidString, at: 1, statement: $0) }, row: {
                 body = String(cString: sqlite3_column_text($0, 0))
             })
             if let body {
@@ -654,8 +654,8 @@ public final class DictationStore {
                 turn.question = question
                 let updated = String(decoding: try JSONEncoder().encode(turn), as: UTF8.self)
                 try withStatement("UPDATE quill_conversation_turns SET body = ? WHERE turn_id = ?", db: db, bind: {
-                    self.bindCotypistText(updated, at: 1, statement: $0)
-                    self.bindCotypistText(turnID.uuidString, at: 2, statement: $0)
+                    self.bindAutoTypeText(updated, at: 1, statement: $0)
+                    self.bindAutoTypeText(turnID.uuidString, at: 2, statement: $0)
                 })
             }
             try exec("COMMIT", db: db)
@@ -708,14 +708,14 @@ public final class DictationStore {
         return QuillConversationRecord(id: id, sessionID: identity.0, timestamp: identity.1, turns: turns, turnCount: turnCount)
     }
 
-    // MARK: - Cotypist
+    // MARK: - AutoType
 
-    /// Cotypist typeahead history, local only (see database-schema.md). `cotypist_suggestions` has
+    /// AutoType typeahead history, local only (see database-schema.md). `cotypist_suggestions` has
     /// one row per suggestion shown: the suggestion and what was accepted of it, plus the sentence
     /// it continued (`context_before`) for accepted suggestions only. `cotypist_sessions` groups
     /// accepted suggestions by app into runs for the timeline; its columns are named like the
     /// dictation ones so timeline filters apply to both.
-    private func migrateCotypist(db: OpaquePointer?) throws {
+    private func migrateAutoType(db: OpaquePointer?) throws {
         try exec("""
         CREATE TABLE IF NOT EXISTS cotypist_sessions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -765,29 +765,29 @@ public final class DictationStore {
         // Early development builds kept the user's sentence for suggestions that weren't taken.
         try exec("UPDATE cotypist_suggestions SET context_before = '' WHERE accepted_text = '' AND context_before <> ''", db: db)
         // Retention holds even when no new suggestions arrive to trigger pruning.
-        try pruneUnacceptedCotypistSuggestions(now: Date(), db: db)
+        try pruneUnacceptedAutoTypeSuggestions(now: Date(), db: db)
     }
 
     /// Applies the retention for suggestions that weren't taken. Runs at startup, after each
-    /// recorded suggestion and daily while Cotypist is running.
-    public func pruneCotypistHistory(now: Date = Date()) throws {
+    /// recorded suggestion and daily while AutoType is running.
+    public func pruneAutoTypeHistory(now: Date = Date()) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
-        try pruneUnacceptedCotypistSuggestions(now: now, db: db)
+        try pruneUnacceptedAutoTypeSuggestions(now: now, db: db)
     }
 
     /// Suggestions that weren't taken are kept this long, and at most this many, for tuning;
     /// accepted ones live as long as their timeline session.
-    public static let cotypistUnacceptedRetention: TimeInterval = 90 * 24 * 60 * 60
-    public static let cotypistUnacceptedLimit = 5_000
+    public static let autoTypeUnacceptedRetention: TimeInterval = 90 * 24 * 60 * 60
+    public static let autoTypeUnacceptedLimit = 5_000
 
-    /// A quiet spell this long in an app ends its Cotypist session.
-    public static let cotypistSessionGap: TimeInterval = 10 * 60
+    /// A quiet spell this long in an app ends its AutoType session.
+    public static let autoTypeSessionGap: TimeInterval = 10 * 60
 
     /// Records a suggestion's outcome. An acceptance joins the app's open session or starts one;
     /// a suggestion that wasn't taken only counts toward an open session. Returns the session id.
     @discardableResult
-    public func recordCotypistSuggestion(_ event: CotypistSuggestionEvent) throws -> Int64? {
+    public func recordAutoTypeSuggestion(_ event: AutoTypeSuggestionEvent) throws -> Int64? {
         try ContentPrivacy.shared.beginWrite()
         defer { ContentPrivacy.shared.endWrite() }
 
@@ -796,9 +796,9 @@ public final class DictationStore {
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
         do {
             let accepted = event.outcome == .accepted || event.outcome == .partial
-            var sessionID = try openCotypistSession(bundleID: event.appBundleID, at: event.date, db: db)
+            var sessionID = try openAutoTypeSession(bundleID: event.appBundleID, at: event.date, db: db)
             if sessionID == nil && accepted {
-                sessionID = try insertCotypistSession(event, db: db)
+                sessionID = try insertAutoTypeSession(event, db: db)
             }
             if let sessionID {
                 try withStatement("UPDATE cotypist_sessions SET last_activity_at = ? WHERE id = ?", db: db, bind: { statement in
@@ -813,26 +813,26 @@ public final class DictationStore {
              context_before)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, db: db, bind: { statement in
-                bindCotypistText(formatISODate(event.date), at: 1, statement: statement)
+                bindAutoTypeText(formatISODate(event.date), at: 1, statement: statement)
                 if let sessionID { sqlite3_bind_int64(statement, 2, sessionID) } else { sqlite3_bind_null(statement, 2) }
                 // Which app the user typed in is kept only for suggestions they took.
-                bindCotypistText(accepted ? event.appName : "", at: 3, statement: statement)
-                bindCotypistText(accepted ? event.appBundleID : "", at: 4, statement: statement)
-                bindCotypistText(event.trigger, at: 5, statement: statement)
-                bindCotypistText(event.suggestionText, at: 6, statement: statement)
-                bindCotypistText(event.acceptedText, at: 7, statement: statement)
-                bindCotypistText(event.outcome.rawValue, at: 8, statement: statement)
+                bindAutoTypeText(accepted ? event.appName : "", at: 3, statement: statement)
+                bindAutoTypeText(accepted ? event.appBundleID : "", at: 4, statement: statement)
+                bindAutoTypeText(event.trigger, at: 5, statement: statement)
+                bindAutoTypeText(event.suggestionText, at: 6, statement: statement)
+                bindAutoTypeText(event.acceptedText, at: 7, statement: statement)
+                bindAutoTypeText(event.outcome.rawValue, at: 8, statement: statement)
                 sqlite3_bind_int(statement, 9, Int32(Self.countWords(in: event.suggestionText)))
                 sqlite3_bind_int(statement, 10, Int32(Self.countWords(in: event.acceptedText)))
                 bindOptionalDouble(event.firstWordLogProb, at: 11, statement: statement)
                 bindOptionalDouble(event.firstMs.map(Double.init), at: 12, statement: statement)
                 bindOptionalDouble(event.fullMs.map(Double.init), at: 13, statement: statement)
-                bindCotypistText(event.contextSource, at: 14, statement: statement)
-                bindCotypistText(event.model, at: 15, statement: statement)
+                bindAutoTypeText(event.contextSource, at: 14, statement: statement)
+                bindAutoTypeText(event.model, at: 15, statement: statement)
                 // The user's own sentence is kept only where the timeline shows it.
-                bindCotypistText(accepted ? event.contextBefore : "", at: 16, statement: statement)
+                bindAutoTypeText(accepted ? event.contextBefore : "", at: 16, statement: statement)
             })
-            try pruneUnacceptedCotypistSuggestions(now: event.date, db: db)
+            try pruneUnacceptedAutoTypeSuggestions(now: event.date, db: db)
             try exec("COMMIT", db: db)
             return sessionID
         } catch {
@@ -841,15 +841,15 @@ public final class DictationStore {
         }
     }
 
-    public func cotypistSession(id: Int64) throws -> CotypistSessionRecord? {
+    public func autoTypeSession(id: Int64) throws -> AutoTypeSessionRecord? {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
-        return try cotypistSession(id: id, db: db)
+        return try autoTypeSession(id: id, db: db)
     }
 
-    /// Removes a session and every suggestion recorded in it, text included. Cotypist history is
+    /// Removes a session and every suggestion recorded in it, text included. AutoType history is
     /// local-only with no sync tombstones, so removal is immediate.
-    public func deleteCotypistSession(id: Int64) throws {
+    public func deleteAutoTypeSession(id: Int64) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
@@ -864,46 +864,46 @@ public final class DictationStore {
         }
     }
 
-    private func pruneUnacceptedCotypistSuggestions(now: Date, db: OpaquePointer?) throws {
+    private func pruneUnacceptedAutoTypeSuggestions(now: Date, db: OpaquePointer?) throws {
         try withStatement("DELETE FROM cotypist_suggestions WHERE accepted_text = '' AND timestamp < ?", db: db, bind: {
-            bindCotypistText(formatISODate(now.addingTimeInterval(-Self.cotypistUnacceptedRetention)), at: 1, statement: $0)
+            bindAutoTypeText(formatISODate(now.addingTimeInterval(-Self.autoTypeUnacceptedRetention)), at: 1, statement: $0)
         })
         try withStatement("""
         DELETE FROM cotypist_suggestions WHERE accepted_text = '' AND id NOT IN
             (SELECT id FROM cotypist_suggestions WHERE accepted_text = '' ORDER BY id DESC LIMIT ?)
-        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.cotypistUnacceptedLimit)) })
+        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.autoTypeUnacceptedLimit)) })
     }
 
-    private func openCotypistSession(bundleID: String, at date: Date, db: OpaquePointer?) throws -> Int64? {
+    private func openAutoTypeSession(bundleID: String, at date: Date, db: OpaquePointer?) throws -> Int64? {
         var sessionID: Int64?
         try withStatement("""
         SELECT id FROM cotypist_sessions
         WHERE target_app_bundle_id = ? AND deleted_at IS NULL AND last_activity_at >= ?
         ORDER BY last_activity_at DESC LIMIT 1
         """, db: db, bind: { statement in
-            bindCotypistText(bundleID, at: 1, statement: statement)
-            sqlite3_bind_double(statement, 2, date.timeIntervalSince1970 - Self.cotypistSessionGap)
+            bindAutoTypeText(bundleID, at: 1, statement: statement)
+            sqlite3_bind_double(statement, 2, date.timeIntervalSince1970 - Self.autoTypeSessionGap)
         }, row: { statement in
             sessionID = sqlite3_column_int64(statement, 0)
         })
         return sessionID
     }
 
-    private func insertCotypistSession(_ event: CotypistSuggestionEvent, db: OpaquePointer?) throws -> Int64 {
+    private func insertAutoTypeSession(_ event: AutoTypeSuggestionEvent, db: OpaquePointer?) throws -> Int64 {
         try withStatement("""
         INSERT INTO cotypist_sessions (timestamp, last_activity_at, target_app_name, target_app_bundle_id)
         VALUES (?, ?, ?, ?)
         """, db: db, bind: { statement in
-            bindCotypistText(formatISODate(event.date), at: 1, statement: statement)
+            bindAutoTypeText(formatISODate(event.date), at: 1, statement: statement)
             sqlite3_bind_double(statement, 2, event.date.timeIntervalSince1970)
-            bindCotypistText(event.appName, at: 3, statement: statement)
-            bindCotypistText(event.appBundleID, at: 4, statement: statement)
+            bindAutoTypeText(event.appName, at: 3, statement: statement)
+            bindAutoTypeText(event.appBundleID, at: 4, statement: statement)
         })
         return sqlite3_last_insert_rowid(db)
     }
 
-    private func cotypistSession(id: Int64, db: OpaquePointer?) throws -> CotypistSessionRecord? {
-        var record: CotypistSessionRecord?
+    private func autoTypeSession(id: Int64, db: OpaquePointer?) throws -> AutoTypeSessionRecord? {
+        var record: AutoTypeSessionRecord?
         try withStatement("""
         SELECT s.id, s.timestamp, s.last_activity_at, s.target_app_name, s.target_app_bundle_id,
                COUNT(e.id),
@@ -914,7 +914,7 @@ public final class DictationStore {
         WHERE s.id = ? AND s.deleted_at IS NULL
         GROUP BY s.id
         """, db: db, bind: { sqlite3_bind_int64($0, 1, id) }, row: { statement in
-            record = CotypistSessionRecord(
+            record = AutoTypeSessionRecord(
                 id: sqlite3_column_int64(statement, 0),
                 timestamp: stringColumn(statement, index: 1),
                 lastActivityAt: formatISODate(Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))),
@@ -927,14 +927,14 @@ public final class DictationStore {
             )
         })
         guard let base = record else { return nil }
-        var acceptances: [CotypistAcceptance] = []
+        var acceptances: [AutoTypeAcceptance] = []
         try withStatement("""
         SELECT context_before, accepted_text FROM cotypist_suggestions
         WHERE session_id = ? AND accepted_text <> '' ORDER BY id
         """, db: db, bind: { sqlite3_bind_int64($0, 1, id) }, row: {
-            acceptances.append(CotypistAcceptance(contextBefore: stringColumn($0, index: 0), text: stringColumn($0, index: 1)))
+            acceptances.append(AutoTypeAcceptance(contextBefore: stringColumn($0, index: 0), text: stringColumn($0, index: 1)))
         })
-        return CotypistSessionRecord(
+        return AutoTypeSessionRecord(
             id: base.id, timestamp: base.timestamp, lastActivityAt: base.lastActivityAt,
             targetAppName: base.targetAppName, targetAppBundleID: base.targetAppBundleID, acceptances: acceptances,
             wordsAccepted: base.wordsAccepted, suggestionsShown: base.suggestionsShown,
@@ -943,7 +943,7 @@ public final class DictationStore {
     }
 
     /// Binds a copy: these values are temporaries, gone before the statement steps.
-    private func bindCotypistText(_ value: String, at index: Int32, statement: OpaquePointer?) {
+    private func bindAutoTypeText(_ value: String, at index: Int32, statement: OpaquePointer?) {
         sqlite3_bind_text(statement, index, value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
     }
 
@@ -1478,7 +1478,7 @@ public final class DictationStore {
         return applications
     }
 
-    /// The timeline's application filter choices: apps with dictations or with Cotypist sessions.
+    /// The timeline's application filter choices: apps with dictations or with AutoType sessions.
     public func timelineTargetApplications() throws -> [DictationTargetApplication] {
         var applications = try dictationTargetApplications()
         let db = try openDatabase()
@@ -1576,7 +1576,7 @@ public final class DictationStore {
         if targetApplication != nil {
             meetingFilter.conditions.append("0 = 1")
         }
-        let cotypistFilter = historyFilterConditions(
+        let autoTypeFilter = historyFilterConditions(
             alias: "c",
             dateColumn: "timestamp",
             fromDate: fromDate,
@@ -1604,7 +1604,7 @@ public final class DictationStore {
             UNION ALL
             SELECT 2, c.id, c.timestamp
             FROM cotypist_sessions c
-            WHERE \(cotypistFilter.conditions.joined(separator: " AND "))
+            WHERE \(autoTypeFilter.conditions.joined(separator: " AND "))
             UNION ALL
             SELECT 3, q.id, q.timestamp FROM quill_conversations q
             WHERE \(quillFilter.conditions.joined(separator: " AND "))
@@ -1622,7 +1622,7 @@ public final class DictationStore {
         }
         defer { sqlite3_finalize(statement) }
 
-        let boundValues = dictationFilter.boundValues + meetingFilter.boundValues + cotypistFilter.boundValues + quillFilter.boundValues + captureValues
+        let boundValues = dictationFilter.boundValues + meetingFilter.boundValues + autoTypeFilter.boundValues + quillFilter.boundValues + captureValues
         for (index, value) in boundValues.enumerated() {
             sqlite3_bind_text(statement, Int32(index + 1), (value as NSString).utf8String, -1, nil)
         }
@@ -1636,13 +1636,13 @@ public final class DictationStore {
             try Task.checkCancellation()
             let kind = sqlite3_column_int(statement, 0)
             let id = sqlite3_column_int64(statement, 1)
-            let labels = ["Dictations", "Meetings", "Cotypist", "Quill", "Vidshots"]
+            let labels = ["Dictations", "Meetings", "AutoType", "Quill", "Vidshots"]
             guard activity == "All activity" || (kind >= 0 && Int(kind) < labels.count && labels[Int(kind)] == activity) else { continue }
             let entry: TimelineEntry?
             switch kind {
             case 0: entry = try dictation(id: id, db: db).map(TimelineEntry.dictation)
             case 1: entry = try meeting(id: id, db: db).map(TimelineEntry.meeting)
-            case 2: entry = try cotypistSession(id: id, db: db).map(TimelineEntry.cotypist)
+            case 2: entry = try autoTypeSession(id: id, db: db).map(TimelineEntry.autoType)
             case 3: entry = try quillConversation(id: id, db: db, previewOnly: query.isEmpty).map(TimelineEntry.quill)
             case 4:
                 guard let rawID = sqlite3_column_text(statement, 1) else { continue }
@@ -1662,7 +1662,7 @@ public final class DictationStore {
                 case .meeting(let record): text = [record.title, record.rawTranscript, record.formattedNotes, record.manualNotes].joined(separator: "\n")
                 case .dictation(let record): text = record.rawText
                 case .quill(let record): text = record.turns.map { ($0.question ?? "") + " " + $0.answer }.joined(separator: "\n")
-                case .cotypist(let record): text = record.acceptances.map { $0.contextBefore + $0.text }.joined(separator: "\n")
+                case .autoType(let record): text = record.acceptances.map { $0.contextBefore + $0.text }.joined(separator: "\n")
                 case .vidshot(let record):
                     let transcript = try? captureStore?.manifest(id: record.id).transcript?.text
                     text = [record.title, transcript ?? ""].joined(separator: "\n")
@@ -3352,7 +3352,7 @@ public final class DictationStore {
                 meetingWords: try cachedTopWords(db: db, sinceDay: startDay, meeting: true),
                 modelUsage: try insightsUsage(db: db, sinceDay: startDay, byModel: true),
                 appUsage: try insightsUsage(db: db, sinceDay: startDay, byModel: false),
-                cotypist: try insightsCotypist(db: db, since: startDate, now: now)
+                autoType: try insightsAutoType(db: db, since: startDate, now: now)
             )
             try exec("COMMIT", db: db)
             return snapshot
@@ -3812,18 +3812,18 @@ public final class DictationStore {
         return result
     }
 
-    private func insightsCotypist(db: OpaquePointer?, since start: Date?, now: Date) throws -> InsightsCotypistTotals? {
+    private func insightsAutoType(db: OpaquePointer?, since start: Date?, now: Date) throws -> InsightsAutoTypeTotals? {
         // Untaken suggestions are pruned by age and by count, so the rate only counts the span
         // whose untaken history is complete.
-        var rateStart = now.addingTimeInterval(-Self.cotypistUnacceptedRetention)
+        var rateStart = now.addingTimeInterval(-Self.autoTypeUnacceptedRetention)
         if let start { rateStart = max(rateStart, start) }
         try withStatement("""
         SELECT MIN(timestamp) FROM cotypist_suggestions WHERE accepted_text = ''
         HAVING COUNT(*) >= ?
-        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.cotypistUnacceptedLimit)) }, row: {
+        """, db: db, bind: { sqlite3_bind_int($0, 1, Int32(Self.autoTypeUnacceptedLimit)) }, row: {
             if let oldest = self.optionalStringColumn($0, index: 0).flatMap(self.parseISODate) { rateStart = max(rateStart, oldest) }
         })
-        var totals: InsightsCotypistTotals?
+        var totals: InsightsAutoTypeTotals?
         try withStatement("""
         SELECT COALESCE(SUM(CASE WHEN accepted_text <> '' AND timestamp >= ?1 THEN words_accepted END), 0),
                COUNT(CASE WHEN accepted_text <> '' AND timestamp >= ?1 THEN 1 END),
@@ -3831,13 +3831,13 @@ public final class DictationStore {
                COUNT(CASE WHEN timestamp >= ?2 THEN 1 END)
         FROM cotypist_suggestions
         """, db: db, bind: {
-            bindCotypistText(start.map(formatISODate) ?? "", at: 1, statement: $0)
-            bindCotypistText(formatISODate(rateStart), at: 2, statement: $0)
+            bindAutoTypeText(start.map(formatISODate) ?? "", at: 1, statement: $0)
+            bindAutoTypeText(formatISODate(rateStart), at: 2, statement: $0)
         }, row: {
             let accepted = Int(sqlite3_column_int64($0, 1))
             guard accepted > 0 else { return }
             let shownForRate = Int(sqlite3_column_int64($0, 3))
-            totals = InsightsCotypistTotals(
+            totals = InsightsAutoTypeTotals(
                 wordsAccepted: Int(sqlite3_column_int64($0, 0)),
                 suggestionsAccepted: accepted,
                 acceptanceRate: shownForRate > 0 ? Double(sqlite3_column_int64($0, 2)) / Double(shownForRate) : nil,

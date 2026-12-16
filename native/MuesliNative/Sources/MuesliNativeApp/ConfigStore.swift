@@ -1,12 +1,19 @@
 import Foundation
 import MuesliCore
+import os
 
-final class ConfigStore {
+/// The I/O queue owns the codecs and credential baseline. Status reads never wait on disk.
+final class ConfigStore: @unchecked Sendable {
+    private let io = DispatchQueue(label: "com.muesli.config-store", qos: .userInitiated)
+    private let lastError = OSAllocatedUnfairLock<String?>(initialState: nil)
     private let configURL: URL
     private let openRouterCredentialStore: OpenRouterCredentialStore
     let credentialVault: any CredentialVault
     private var savedCredentials: ConfigCredentials?
-    private(set) var credentialStorageError: String?
+    private(set) var credentialStorageError: String? {
+        get { lastError.withLock { $0 } }
+        set { lastError.withLock { $0 = newValue } }
+    }
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -19,6 +26,10 @@ final class ConfigStore {
     }
 
     func load() -> AppConfig {
+        io.sync { loadOnQueue() }
+    }
+
+    private func loadOnQueue() -> AppConfig {
         ensureDirectory()
         // A failed reload must not leave an earlier credential snapshot trusted
         // while the caller receives a sanitized configuration without those keys.
@@ -54,11 +65,20 @@ final class ConfigStore {
     /// Observers must not authorize writes from an independently held runtime
     /// config. Only the owner's load() may hydrate this store's save baseline.
     func loadForReading() -> AppConfig {
-        ConfigStore(supportDirectory: supportDirectory(), vault: credentialVault).load()
+        io.sync { ConfigStore(supportDirectory: supportDirectory(), vault: credentialVault).loadOnQueue() }
     }
 
     @discardableResult
     func save(_ config: AppConfig) -> Bool {
+        io.sync { saveOnQueue(config) }
+    }
+
+    /// Enqueue in mutation order. The settings service waits for verified readback before replying.
+    func enqueueSettingsSave(_ config: AppConfig) {
+        io.async { _ = self.saveOnQueue(config) }
+    }
+
+    private func saveOnQueue(_ config: AppConfig) -> Bool {
         ensureDirectory()
         var persistedConfig = config
         migrateLegacyOpenRouterCredential(in: &persistedConfig)
@@ -107,6 +127,29 @@ final class ConfigStore {
         value.custom = config.customLLMAPIKey; value.customCommand = config.customLLMAPIKeyCommand
         value.customHeaders = config.customLLMHeaders
         return value
+    }
+
+    /// Strict readback for acknowledged settings writes. Unlike load(), this never
+    /// substitutes defaults after a read failure or performs credential migration.
+    func readSavedSettings() throws -> AppConfig {
+        try io.sync { try decodeSavedSettings() }
+    }
+
+    func verifiedSettings() async throws -> AppConfig {
+        try await withCheckedThrowingContinuation { continuation in
+            io.async {
+                continuation.resume(with: Result {
+                    guard self.credentialStorageError == nil else {
+                        throw MuesliSettings.Failure.rejected("Settings could not be saved. Check the app for details.")
+                    }
+                    return try self.decodeSavedSettings()
+                })
+            }
+        }
+    }
+
+    private func decodeSavedSettings() throws -> AppConfig {
+        try decoder.decode(AppConfig.self, from: Data(contentsOf: configURL))
     }
 
     private func apply(_ value: ConfigCredentials, to config: inout AppConfig) {

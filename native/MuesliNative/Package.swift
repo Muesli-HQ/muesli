@@ -18,12 +18,14 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../AIElementsSwift"),
+        .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "0.12.1"),
+        .package(url: "https://github.com/apple/swift-log.git", exact: "1.17.2"),
         .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.20"),
-        .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.32.3"),
-        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.3.2"),
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.32.3"),
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.33.0"),
+        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.4.0"),
+        .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.33.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.17.3"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
         // Fork owner: salmonumbrella; Muesli maintainers own the pin and review fork-only
         // changes against argmaxinc/WhisperKit before advancing its exact revision.
         .package(url: "https://github.com/salmonumbrella/WhisperKit.git", revision: "b0495d85f2e2cdc5b86ce58b0d1b814f01f2c0ca"), // Producer-owned local-only model/tokenizer loading.
@@ -47,7 +49,11 @@ let package = Package(
 
         .target(
             name: "MuesliCore",
-            dependencies: [.product(name: "ZIPFoundation", package: "ZIPFoundation")],
+            dependencies: [
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+                .product(name: "MCP", package: "swift-sdk"),
+                .product(name: "Logging", package: "swift-log"),
+            ],
             path: "Sources/MuesliCore",
             resources: [.copy("Resources/ZIPFoundation-LICENSE.txt"), .copy("Resources/MedASR"), .copy("Resources/Skills")],
             linkerSettings: [
@@ -78,9 +84,14 @@ let package = Package(
                 .product(name: "DTLNAec512", package: "dtln-aec-coreml"),
                 "AudioGraphExceptionBridge",
                 "LocalVQEBridge",
+                "CohereMetal",
+                "MuesliProMetal",
+                "BodhanMetal",
+                "Qwen35Metal",
+                "LFM3Metal",
             ],
             path: "Sources/MuesliNativeApp",
-            resources: [.copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
+            resources: [.copy("Resources/Tour087"), .copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("Contacts"),
@@ -137,6 +148,36 @@ let package = Package(
             path: "Tests/AudioGraphTestSupport",
             publicHeadersPath: "include"
         ),
+        // Vendored MIT pure-Swift Metal 4 engine for Cohere Transcribe 2.0 / Nano (macOS 26+ fast path).
+        .target(
+            name: "CohereMetal",
+            path: "Sources/CohereMetal",
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("LICENSE")]
+        ),
+        // Pure-Swift Metal 4 engine for Muesli Pro / Lite ASR (LFM3-Audio-2B, macOS 26+ fast path).
+        .target(
+            name: "MuesliProMetal",
+            path: "Sources/MuesliProMetal",
+            resources: [.copy("Kernels.metal")]
+        ),
+        // Pure-Swift Metal decoder for Bodhan Core / Flex (macOS 15+ fast path, reads existing decoder.safetensors).
+        .target(
+            name: "BodhanMetal",
+            path: "Sources/BodhanMetal",
+            resources: [.copy("Kernels.metal")]
+        ),
+        // Pure-Swift Metal engine for Qwen3.5 0.8B / 2B cleanup & AutoType (macOS 15+ fast path, reads existing MLX safetensors).
+        .target(
+            name: "Qwen35Metal",
+            path: "Sources/Qwen35Metal",
+            resources: [.copy("Kernels.metal")]
+        ),
+        // Pure-Swift Metal engine for LFM3 1.7B Pro Cleanup (macOS 15+ fast path, reads existing MLX safetensors).
+        .target(
+            name: "LFM3Metal",
+            path: "Sources/LFM3Metal",
+            resources: [.copy("Kernels.metal")]
+        ),
         // Native E-series audio encoder, with separate opt-in reference-parity tests.
         .target(name: "GemmaAudioEvaluation",
                 dependencies: [.product(name: "MLX", package: "mlx-swift")],
@@ -145,9 +186,9 @@ let package = Package(
                     path: "Tests/GemmaAudioEvaluationTests"),
         .testTarget(
             name: "MuesliTests",
-            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "AudioGraphExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
+            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "BodhanMetal", "Qwen35Metal", "LFM3Metal", "AudioGraphExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
             path: "Tests/MuesliTests",
-            sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "CotypistModelComparisonTests.swift"] : nil,
+            sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "Qwen35MetalTests.swift", "LFM3MetalTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "BodhanMetalDecoderTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
             ]

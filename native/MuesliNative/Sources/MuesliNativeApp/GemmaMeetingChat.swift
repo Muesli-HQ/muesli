@@ -129,7 +129,7 @@ enum GemmaChatCodec {
     /// Equivalent to the hosted native JSON answer schema, alongside native tool
     /// frames. In particular, document-only answers cannot claim meeting evidence.
     static func grammar(_ request: MeetingNativeToolRequest) throws -> String {
-        let valid = Set(["conversation", "answered", "insufficient_evidence"])
+        let valid = Set(["external", "conversation", "answered", "insufficient_evidence"])
         guard !request.allowedAnswerStatuses.isEmpty, Set(request.allowedAnswerStatuses).isSubset(of: valid) else { throw MeetingChatHarnessError.toolProtocol }
         func literal(_ value: String) throws -> String { String(decoding: try JSONEncoder().encode(value), as: UTF8.self) }
         let statuses = try request.allowedAnswerStatuses.map { try literal("\"" + $0 + "\"") }.joined(separator: " | ")

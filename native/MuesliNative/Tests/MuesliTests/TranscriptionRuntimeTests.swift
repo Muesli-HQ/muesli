@@ -32,6 +32,123 @@ struct SpeechTranscriptionResultTests {
         #expect(result.segments.count == 2)
     }
 
+    @Test("Traditional output preserves native glyphs and converts mixed ASR phrases")
+    func traditionalChineseOutput() {
+        for (input, expected) in [
+            ("头发发展，后台软件，干杯。", "頭髮發展，後台軟件，乾杯。"),
+            ("頭发", "頭髮"), ("头髮", "頭髮"), ("發展软件", "發展軟件"),
+            ("剃髮", "剃髮"), ("他們了解這件事", "他們了解這件事"),
+            ("Hello, world. 日本語の発表です。", "Hello, world. 日本語の発表です。"),
+            ("  开会\nOK ✅", "  開會\nOK ✅"), ("", ""),
+        ] {
+            let output = ChineseTranscriptionOutput.apply(input, language: "zh-TW")
+            #expect(output == expected)
+            #expect(ChineseTranscriptionOutput.apply(output, language: "zh-TW") == output)
+        }
+    }
+
+    @Test("mixed Han probes preserve native Traditional glyphs across a contextual run")
+    func mixedHanRunPreservesTraditionalGlyphs() {
+        #expect(ChineseTranscriptionOutput.apply("了解头发", language: "zh-TW") == "了解頭髮")
+        #expect(ChineseTranscriptionOutput.apply("頭发剃髮發展软件", language: "zh-TW") == "頭髮剃髮發展軟件")
+        #expect(ChineseTranscriptionOutput.apply("他們了解這件事头发剃髮", language: "zh-TW") == "他們了解這件事頭髮剃髮")
+    }
+
+    @Test("output conversion is opt-in for every generated Unicode string")
+    func otherLanguagesAreIdentity() {
+        // Deterministic generated coverage across the Unicode scalar domain; no new dependency.
+        var seed: UInt64 = 0x17_10_2026
+        for _ in 0..<256 {
+            var input = ""
+            for _ in 0..<32 {
+                seed = seed &* 6364136223846793005 &+ 1
+                if let scalar = Unicode.Scalar(UInt32(seed % 0x110000)) { input.unicodeScalars.append(scalar) }
+            }
+            let codes: [String?] = [nil, "auto", "zh", "en", "ja", "zh-CN"]
+            for code in codes {
+                #expect(ChineseTranscriptionOutput.apply(input, language: code) == input)
+            }
+        }
+    }
+
+    @Test("foreign words do not disable conversion of separate Chinese phrases")
+    func mixedChineseAndForeignWords() {
+        for suffix in ["カ", "한글", "日本語の発表です", "👩🏽‍💻", "e\u{301}", "\0", "\u{20000}"] {
+            let input = "头发，" + suffix
+            #expect(ChineseTranscriptionOutput.apply(input, language: "zh-TW") == "頭髮，" + suffix)
+        }
+    }
+
+    @Test("Traditional replay joins an adjacent Han boundary without spaces")
+    func joinsHanBoundary() {
+        #expect(ChineseTranscriptionOutput.joinsHanBoundary(previous: "头", next: "发"))
+        #expect(!ChineseTranscriptionOutput.joinsHanBoundary(previous: "Hello", next: "world"))
+        #expect(!ChineseTranscriptionOutput.joinsHanBoundary(previous: "头", next: "かな"))
+    }
+
+    @Test("generated mixed Chinese phrases are stable after one conversion")
+    func generatedChineseIdempotence() {
+        let phrases = ["头发", "頭髮", "發展软件", "後臺", "剃髮", "他們了解這件事", "，", " ", "OK"]
+        var seed: UInt64 = 771
+        for _ in 0..<128 {
+            let input = (0..<12).map { _ in
+                seed = seed &* 6364136223846793005 &+ 1
+                return phrases[Int(seed % UInt64(phrases.count))]
+            }.joined()
+            let once = ChineseTranscriptionOutput.apply(input, language: "zh-TW")
+            #expect(ChineseTranscriptionOutput.apply(once, language: "zh-TW") == once)
+        }
+    }
+
+    @Test("segment partitioning does not change contextual conversion")
+    func allSegmentPartitions() {
+        let text = "头发，頭发 OK ✅"
+        let scalars = Array(text.unicodeScalars)
+        for split in 0...scalars.count {
+            let left = String(String.UnicodeScalarView(scalars[..<split]))
+            let right = String(String.UnicodeScalarView(scalars[split...]))
+            let result = SpeechTranscriptionResult(text: text, segments: [
+                SpeechSegment(start: -0.0, end: 2, text: left),
+                SpeechSegment(start: 2, end: 3, text: right),
+            ]).convertingChineseOutput(language: "zh-TW")
+            #expect(result.segments.map(\.text).joined() == result.text)
+            #expect(result.segments[0].start.bitPattern == (-0.0 as Double).bitPattern)
+        }
+    }
+
+    @Test("Traditional output preserves artifact cleanup spacing and paste spacing")
+    func traditionalFiltersAndSpacing() {
+        let cleaned = FillerWordFilter.apply(TranscriptionEngineArtifactsFilter.apply("头发 [music] 发展。"))
+        let output = ChineseTranscriptionOutput.apply(cleaned, language: "zh-TW")
+        #expect(cleaned == "头发 发展。")
+        #expect(output == "頭髮 發展。")
+        #expect(DictationPasteSpacing.trailingSeparator(after: output) == "")
+        #expect(ChineseTranscriptionOutput.apply(cleaned, language: "zh") == "头发 发展。")
+    }
+
+    @Test("Traditional conversion uses context across segments and retains timing")
+    func traditionalSegments() {
+        let words = [
+            SpeechSegment(start: 1, end: 2, text: "头", isCompleteWord: true),
+            SpeechSegment(start: 2, end: 3, text: "发", isCompleteWord: true),
+        ]
+        let result = SpeechTranscriptionResult(text: "头发", segments: words, words: words)
+            .convertingChineseOutput(language: "zh-TW")
+        #expect(result.words?.map(\.text) == ["頭", "髮"])
+        #expect(result.segments.map(\.isCompleteWord) == [true, true])
+        #expect(result.text == "頭髮")
+        #expect(result.segments.map(\.text) == ["頭", "髮"])
+        #expect(result.segments.map(\.start) == [1, 2])
+        #expect(result.segments.map(\.end) == [2, 3])
+
+        let repairedBoundary = SpeechTranscriptionResult(text: "发型", segments: [
+            SpeechSegment(start: 3, end: 4, text: "发"),
+            SpeechSegment(start: 4, end: 5, text: "型"),
+        ]).convertingChineseOutput(language: "zh-TW")
+        #expect(repairedBoundary.text == "髮型")
+        #expect(repairedBoundary.segments.map(\.text) == ["髮", "型"])
+    }
+
     @Test("empty result")
     func emptyResult() {
         let result = SpeechTranscriptionResult(text: "", segments: [])
@@ -93,6 +210,34 @@ struct InferenceGateTests {
 
 @Suite("TranscriptionCoordinator routing")
 struct TranscriptionCoordinatorTests {
+
+    @Test("Downloading a Gemma model verifies files without preparing the runtime",
+          arguments: Gemma4LiteRTModel.allCases)
+    func gemmaLibraryDownload(_ model: Gemma4LiteRTModel) async throws {
+        let downloads = TranscriptionLifecycleTestCounter()
+        let coordinator = TranscriptionCoordinator(modelLibraryFileDownload: { backend, modelID, _, _ in
+            #expect(backend == "gemma4-litert" && modelID == model.repoID)
+            await downloads.increment()
+        })
+        await coordinator.testingInstallASR(prepare: { _ in
+            Issue.record("A library download tried to load the Gemma engine")
+        }, infer: { _, _ in .init(text: "", segments: []) })
+        try await coordinator.preloadRequired(backend: .gemma4LiteRT(model),
+            includeMeetingHelpers: false, meetingHelperTrigger: .modelLibrary)
+        #expect(await downloads.value == 1)
+    }
+
+    @Test("Gemma library downloads propagate file verification failures")
+    func gemmaLibraryVerificationFailure() async {
+        enum Failure: Error { case invalidChecksum }
+        let coordinator = TranscriptionCoordinator(modelLibraryFileDownload: { _, _, _, _ in
+            throw Failure.invalidChecksum
+        })
+        await #expect(throws: Failure.invalidChecksum) {
+            try await coordinator.preloadRequired(backend: .gemma4LiteRT(.medGemma2),
+                includeMeetingHelpers: false, meetingHelperTrigger: .modelLibrary)
+        }
+    }
 
     @Test("self-preparing file backends route without coordinator preparation",
           arguments: ["bodhan", "apple-speech", "nemotron35", "cohere", "gemma4-litert"])
@@ -180,6 +325,34 @@ struct TranscriptionCoordinatorTests {
         var backends = Set(BackendOption.all.map(\.backend))
         backends.insert(BackendOption.appleSpeechAnalyzer.backend)
         #expect(backends == TranscriptionCoordinator.explicitlyRoutedBackendIdentifiers.union(["fluidaudio"]))
+    }
+
+    @Test("Chinese output conversion uses the request language selection")
+    func chineseOutputLanguageUsesExplicitSelections() {
+        let qwen = BackendOption.all.first { $0.backend == "qwen" }!
+        let nemotron = BackendOption.all.first { $0.backend == "nemotron35" }!
+
+        #expect(TranscriptionCoordinator.chineseOutputLanguage(
+            backend: qwen,
+            whisper: .defaultLanguage,
+            qwen: .chineseTraditional,
+            cohere: .defaultLanguage,
+            nemotron: .chinese
+        ) == "zh-TW")
+        #expect(TranscriptionCoordinator.chineseOutputLanguage(
+            backend: nemotron,
+            whisper: .defaultLanguage,
+            qwen: .auto,
+            cohere: .defaultLanguage,
+            nemotron: .chineseTraditional
+        ) == "zh-TW")
+        #expect(TranscriptionCoordinator.chineseOutputLanguage(
+            backend: nemotron,
+            whisper: .defaultLanguage,
+            qwen: .auto,
+            cohere: .defaultLanguage,
+            nemotron: .chinese
+        ) == "zh")
     }
 
     @Test("Apple Speech cleanup waits for an active use")
@@ -358,84 +531,174 @@ private actor TranscriptionLifecycleTestLatch {
 @Suite("CohereTranscribeLanguage")
 struct CohereTranscribeLanguageTests {
 
-    @Test("english prompt ids match the current default prompt")
+    @Test("auto and english prompt ids match Cohere Transcribe 2.0 template")
     func englishPromptIds() {
-        #expect(
-            CohereTranscribeLanguage.english.promptIds == [13764, 7, 4, 16, 62, 62, 5, 9, 11, 13]
-        )
+        #expect(CohereTranscribeLanguage.auto.promptIds == [13764, 7, 4, 5, 222, 21])
+        #expect(CohereTranscribeLanguage.english.promptIds == [13764, 7, 4, 5, 222, 62])
+        #expect(CohereTranscribeLanguage.english.promptIds(mode: .verbatim) == [13764, 7, 4, 5, 221, 62])
     }
 
     @Test("german prompt ids swap in the german language token")
     func germanPromptIds() {
         #expect(
-            CohereTranscribeLanguage.german.promptIds == [13764, 7, 4, 16, 76, 76, 5, 9, 11, 13]
+            CohereTranscribeLanguage.german.promptIds == [13764, 7, 4, 5, 222, 76]
         )
     }
 
-    @Test("unset and unsupported codes fall back to english")
+    @Test("unset and unsupported codes fall back to auto")
     func resolvedFallbacks() {
-        #expect(CohereTranscribeLanguage.resolved(nil) == .english)
-        #expect(CohereTranscribeLanguage.resolved("xx") == .english)
+        #expect(CohereTranscribeLanguage.resolved(nil) == .auto)
+        #expect(CohereTranscribeLanguage.resolved("xx") == .auto)
+        #expect(CohereTranscribeLanguage.resolved("auto") == .auto)
     }
 }
 
 @Suite("CohereTranscribeUtils")
 struct CohereTranscribeUtilsTests {
 
-    @Test("single transcript returns unchanged")
-    func singleTranscript() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts(["Hello world"])
-        #expect(result == "Hello world")
+    @Test("pauseAlignedChunkRanges handles empty and short audio")
+    func pauseAlignedShortAudio() {
+        #expect(CohereTranscribeUtils.pauseAlignedChunkRanges(samples: [], maxChunkSamples: 1000).isEmpty)
+        let short = [Float](repeating: 0.5, count: 800)
+        #expect(CohereTranscribeUtils.pauseAlignedChunkRanges(samples: short, maxChunkSamples: 1000) == [0..<800])
     }
 
-    @Test("empty list returns empty string")
-    func emptyList() {
-        #expect(CohereTranscribeUtils.mergeOverlappingTranscripts([]) == "")
+    @Test("pauseAlignedChunkRanges cuts at lowest-energy valley without overlap")
+    func pauseAlignedCutsAtEnergyValley() {
+        let sampleRate = 1_000
+        let maxChunk = 35 * sampleRate
+        let search = 10 * sampleRate
+        let window = sampleRate / 10 // 100 samples
+        var samples = [Float](repeating: 0.5, count: 60 * sampleRate)
+        // Plant a 400-sample silence valley centered at 29.0s (inside [25s, 35s] search window).
+        let valleyStart = 28_800
+        let valleyEnd = 29_200
+        for i in valleyStart..<valleyEnd {
+            samples[i] = 0.0
+        }
+
+        let ranges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: maxChunk,
+            searchSamples: search,
+            energyWindowSamples: window
+        )
+
+        #expect(ranges.count == 2)
+        #expect(ranges[0].lowerBound == 0)
+        #expect(ranges[0].upperBound >= valleyStart && ranges[0].upperBound <= valleyEnd)
+        #expect(ranges[1].lowerBound == ranges[0].upperBound)
+        #expect(ranges[1].upperBound == samples.count)
+        for range in ranges {
+            #expect(range.count <= maxChunk)
+        }
     }
 
-    @Test("no overlap joins with space")
-    func noOverlap() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "The quick brown fox",
-            "jumped over the lazy dog",
+    @Test("pauseAlignedChunkRanges covers multi-chunk audio contiguously")
+    func pauseAlignedMultiChunkContiguous() {
+        let samples = [Float](repeating: 0.25, count: 10_000)
+        let ranges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: 3_500,
+            searchSamples: 1_000,
+            energyWindowSamples: 100
+        )
+
+        #expect(ranges.count >= 3)
+        #expect(ranges.first?.lowerBound == 0)
+        #expect(ranges.last?.upperBound == samples.count)
+        for idx in 0..<ranges.count {
+            #expect(ranges[idx].count > 0)
+            #expect(ranges[idx].count <= 3_500)
+            if idx > 0 {
+                #expect(ranges[idx].lowerBound == ranges[idx - 1].upperBound)
+            }
+        }
+    }
+
+    @Test("joinChunkTranscripts preserves repeated phrases and distinct numbers")
+    func joinChunkTranscriptsSpaced() {
+        #expect(CohereTranscribeUtils.joinChunkTranscripts([]) == "")
+        #expect(CohereTranscribeUtils.joinChunkTranscripts(["Hello world"]) == "Hello world")
+        let result = CohereTranscribeUtils.joinChunkTranscripts([
+            "Ship 10 boxes.",
+            "Ship 20 boxes.",
+            "Ship 20 boxes.",
         ])
-        #expect(result == "The quick brown fox jumped over the lazy dog")
+        #expect(result == "Ship 10 boxes. Ship 20 boxes. Ship 20 boxes.")
     }
 
-    @Test("exact trigram overlap deduplicates")
-    func exactOverlap() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "I went to the store and bought some milk",
-            "and bought some milk then came home",
-        ])
-        #expect(result == "I went to the store and bought some milk then came home")
+    @Test("joinChunkTranscripts omits spaces for CJK boundaries while separating Latin and digits")
+    func joinChunkTranscriptsCJKAndMixedBoundaries() {
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今天天气很好。", "我们去公园吧。"])
+                == "今天天气很好。我们去公园吧。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今日はいい天気です。", "公園に行きましょう。"])
+                == "今日はいい天気です。公園に行きましょう。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今天去New", "York出差。"])
+                == "今天去New York出差。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["编号是10", "20是备用编号。"])
+                == "编号是10 20是备用编号。"
+        )
     }
 
-    @Test("case-insensitive trigram matching")
-    func caseInsensitive() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "The Model Works well",
-            "the model works well on device",
-        ])
-        #expect(result == "The Model Works well on device")
+    @Test("metalPlan and bundle detection distinguish Metal 4 and MLX bundles")
+    func metalPlanAndBundleDetection() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fullMetal = CohereTranscribeModel.standard.metalPlan(modelsRoot: root)
+        let nanoMetal = CohereTranscribeModel.nano.metalPlan(modelsRoot: root)
+        #expect(fullMetal.repository == "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4")
+        #expect(nanoMetal.repository == "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4")
+        #expect(CohereTranscribeLanguage.chineseTraditional.metalLanguageCode == "zh")
+        #expect(CohereTranscribeLanguage.auto.metalLanguageCode == "auto")
+
+        let metalDir = root.appendingPathComponent("metal", isDirectory: true)
+        try FileManager.default.createDirectory(at: metalDir, withIntermediateDirectories: true)
+        for name in ["weights.bin", "index.json", "vocab.json", "alignment.json"] {
+            try Data().write(to: metalDir.appendingPathComponent(name))
+        }
+        #expect(CohereTranscribeModelStore.isMetalBundle(at: metalDir))
+        #expect(!CohereTranscribeModelStore.isMLXBundle(at: metalDir))
+
+        let mlxDir = root.appendingPathComponent("mlx", isDirectory: true)
+        try FileManager.default.createDirectory(at: mlxDir, withIntermediateDirectories: true)
+        for name in ["model.safetensors", "config.json"] {
+            try Data().write(to: mlxDir.appendingPathComponent(name))
+        }
+        #expect(CohereTranscribeModelStore.isMLXBundle(at: mlxDir))
+        #expect(!CohereTranscribeModelStore.isMetalBundle(at: mlxDir))
     }
 
     @Test func cohereDistinguishesModelIDsFromSpelledControls() throws {
-        // A minimal SentencePiece ModelProto with the shipped control boundary.
-        var data = Data()
-        var pieces = Array(repeating: "<unk>", count: 255)
-        pieces[254] = "<|spltoken33|>"
-        pieces += ["<|", "spltoken33", "|>", "▁applause"]
-        for piece in pieces {
-            let bytes = Array(piece.utf8)
-            data.append(contentsOf: [10, UInt8(bytes.count + 2), 10, UInt8(bytes.count)])
-            data.append(contentsOf: bytes)
+        let json = """
+        {
+          "model": {
+            "vocab": {
+              "<|": 255,
+              "spltoken33": 256,
+              "|>": 257,
+              "▁applause": 258
+            }
+          },
+          "added_tokens": [
+            { "id": 254, "content": "<|spltoken33|>", "special": true }
+          ]
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        """
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: url) }
-        try data.write(to: url)
-        let decoder = try CohereSentencePieceDecoder(modelURL: url)
-        #expect(decoder.decode(tokenIds: [254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
+        try Data(json.utf8).write(to: url)
+        let decoder = try CohereV2Tokenizer(url: url)
+        #expect(decoder.decode([254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
     }
 
     @Test func coherePreservesSpelledControlsAfterDecoding() {

@@ -195,10 +195,8 @@ enum MeetingSummaryClient {
     private static let openRouterURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
     private static let defaultOllamaBaseURL = URL(string: "http://localhost:11434")!
     private static let defaultLMStudioBaseURL = URL(string: "http://localhost:1234")!
-    private static let defaultOpenAIModel = "gpt-6.1-sol"
     private static let defaultAnthropicModel = "claude-sonnet-5-5"
     private static let defaultOpenRouterModel = "openrouter/free"
-    private static let defaultChatGPTModel = "gpt-6.1-sol"
     private static let defaultOllamaModel = "qwen3.5"
     private static let participantPromptNameCharacterLimit = 200
     private static let participantPromptCharacterLimit = 4_000
@@ -786,7 +784,7 @@ enum MeetingSummaryClient {
             visualContext: visualContext,
             previousMeetingNotes: previousMeetingNotes
         )
-        let model = config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel
+        let model = config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel
         var body: [String: Any] = [
             "model": model,
             "input": [
@@ -798,7 +796,7 @@ enum MeetingSummaryClient {
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) {
             body["max_output_tokens"] = limit
         }
-        if let effort = ReasoningEffortPolicy.apiValue(
+        if let effort = ReasoningEffortPolicy.openAI.apiValue(
             for: model,
             preferred: config.meetingSummaryReasoningEffort
         ) {
@@ -922,7 +920,7 @@ enum MeetingSummaryClient {
                     visualContext: visualContext,
                     previousMeetingNotes: previousMeetingNotes
                 ),
-                model: config.chatGPTModel.isEmpty ? defaultChatGPTModel : config.chatGPTModel,
+                model: config.chatGPTModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.chatGPTModel,
                 reasoningEffort: config.meetingSummaryReasoningEffort,
                 logCategory: "summary"
             )
@@ -1612,7 +1610,7 @@ enum MeetingSummaryClient {
 
         let apiKey = resolvedOpenAIAPIKey(config: config)
         guard !apiKey.isEmpty else { return nil }
-        let model = config.openAIModel.isEmpty ? defaultOpenAIModel : config.openAIModel
+        let model = config.openAIModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.openAIModel
         return await callChatCompletions(
             url: URL(string: "https://api.openai.com/v1/chat/completions")!,
             apiKey: apiKey,
@@ -1686,7 +1684,7 @@ enum MeetingSummaryClient {
             // OpenAI newer models require max_completion_tokens; OpenRouter uses max_tokens
             body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = maxTokens
         }
-        if isOpenAI, let effort = ReasoningEffortPolicy.apiValue(for: model, preferred: reasoningEffort) {
+        if isOpenAI, let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
             body["reasoning_effort"] = effort
         }
 
@@ -1782,7 +1780,7 @@ enum MeetingSummaryClient {
 
     private static func generateTitleWithChatGPT(transcript: String, config: AppConfig) async -> String? {
         do {
-            let model = config.chatGPTModel.isEmpty ? defaultChatGPTModel : config.chatGPTModel
+            let model = config.chatGPTModel.isEmpty ? OpenAIAPISettings.defaultTextModel : config.chatGPTModel
             let result = try await ChatGPTResponsesClient.respond(
                 systemPrompt: titleInstructions,
                 userPrompt: transcript,

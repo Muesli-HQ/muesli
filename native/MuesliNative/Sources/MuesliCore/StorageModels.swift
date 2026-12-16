@@ -238,8 +238,8 @@ public struct DictationRecord: Identifiable, Codable, Sendable {
     }
 }
 
-/// One Cotypist typeahead suggestion shown to the user and what happened to it.
-public struct CotypistSuggestionEvent: Sendable, Equatable {
+/// One AutoType typeahead suggestion shown to the user and what happened to it.
+public struct AutoTypeSuggestionEvent: Sendable, Equatable {
     public enum Outcome: String, Sendable {
         /// Tab took all of it (possibly after some words were taken one at a time).
         case accepted
@@ -288,7 +288,7 @@ public struct CotypistSuggestionEvent: Sendable, Equatable {
 }
 
 /// Accepted suggestion text and the sentence it completed.
-public struct CotypistAcceptance: Sendable, Equatable {
+public struct AutoTypeAcceptance: Sendable, Equatable {
     public let contextBefore: String
     public let text: String
 
@@ -298,22 +298,22 @@ public struct CotypistAcceptance: Sendable, Equatable {
     }
 }
 
-/// A run of Cotypist use in one app: what was accepted there, for the timeline. A session stays
+/// A run of AutoType use in one app: what was accepted there, for the timeline. A session stays
 /// open while suggestions keep coming in that app; a quiet spell starts a new one.
-public struct CotypistSessionRecord: Identifiable, Sendable, Equatable {
+public struct AutoTypeSessionRecord: Identifiable, Sendable, Equatable {
     public let id: Int64
     public let timestamp: String
     public let lastActivityAt: String
     public let targetAppName: String
     public let targetAppBundleID: String
     /// Accepted suggestions in order, each with the sentence it completed.
-    public let acceptances: [CotypistAcceptance]
+    public let acceptances: [AutoTypeAcceptance]
     public let wordsAccepted: Int
     public let suggestionsShown: Int
     public let suggestionsAccepted: Int
 
     public init(id: Int64, timestamp: String, lastActivityAt: String, targetAppName: String, targetAppBundleID: String,
-                acceptances: [CotypistAcceptance], wordsAccepted: Int, suggestionsShown: Int, suggestionsAccepted: Int) {
+                acceptances: [AutoTypeAcceptance], wordsAccepted: Int, suggestionsShown: Int, suggestionsAccepted: Int) {
         self.id = id
         self.timestamp = timestamp
         self.lastActivityAt = lastActivityAt
@@ -352,7 +352,7 @@ public struct QuillConversationRecord: Identifiable, Sendable {
 public enum TimelineEntry: Identifiable, Sendable {
     case dictation(DictationRecord)
     case meeting(MeetingRecord)
-    case cotypist(CotypistSessionRecord)
+    case autoType(AutoTypeSessionRecord)
     case quill(QuillConversationRecord)
     case vidshot(FeedbackCaptureRecord)
 
@@ -362,7 +362,7 @@ public enum TimelineEntry: Identifiable, Sendable {
             return "dictation:\(record.id)"
         case .meeting(let record):
             return "meeting:\(record.id)"
-        case .cotypist(let record):
+        case .autoType(let record):
             return "cotypist:\(record.id)"
         case .quill(let record):
             return "quill:\(record.id)"
@@ -377,7 +377,7 @@ public enum TimelineEntry: Identifiable, Sendable {
             return record.timestamp
         case .meeting(let record):
             return record.startTime
-        case .cotypist(let record):
+        case .autoType(let record):
             return record.timestamp
         case .quill(let record):
             return record.timestamp
@@ -909,8 +909,8 @@ public struct InsightsSnapshot: Codable, Sendable, Equatable {
     public let meetingWords: [InsightsWordFrequency]
     public let modelUsage: [InsightsUsage]
     public let appUsage: [InsightsUsage]
-    /// Nil when Cotypist accepted nothing in the range.
-    public let cotypist: InsightsCotypistTotals?
+    /// Nil when AutoType accepted nothing in the range.
+    public let autoType: InsightsAutoTypeTotals?
 
     public init(
         range: InsightsRange,
@@ -925,7 +925,7 @@ public struct InsightsSnapshot: Codable, Sendable, Equatable {
         meetingWords: [InsightsWordFrequency],
         modelUsage: [InsightsUsage] = [],
         appUsage: [InsightsUsage] = [],
-        cotypist: InsightsCotypistTotals? = nil
+        autoType: InsightsAutoTypeTotals? = nil
     ) {
         self.range = range
         self.generatedAt = generatedAt
@@ -939,12 +939,12 @@ public struct InsightsSnapshot: Codable, Sendable, Equatable {
         self.modelUsage = modelUsage
         self.appUsage = appUsage
         self.meetingWords = meetingWords
-        self.cotypist = cotypist
+        self.autoType = autoType
     }
 }
 
-/// Cotypist across an Insights range: what it wrote for the user, and how often a suggestion was taken.
-public struct InsightsCotypistTotals: Codable, Sendable, Equatable {
+/// AutoType across an Insights range: what it wrote for the user, and how often a suggestion was taken.
+public struct InsightsAutoTypeTotals: Codable, Sendable, Equatable {
     public let wordsAccepted: Int
     public let suggestionsAccepted: Int
     /// Share of shown suggestions that were taken, at least partly. Untaken suggestions are kept

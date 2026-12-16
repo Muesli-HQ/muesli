@@ -14,7 +14,7 @@ extension AnalyticsModel {
             + SummaryModelPreset.anthropicModels + SummaryModelPreset.claudeCodeModels
             + SummaryModelPreset.chatGPTTranscriptCleanupModels + SummaryModelPreset.openRouterModels).map(\.id)
         let planners = Gemma4LiteRTModel.generalPurpose.map { "local:gemma4-litert:" + $0.repoID }
-        return Set(asr + hosted + planners + PostProcessorOption.all.map(\.id) + CotypistModel.allCases.map(\.rawValue) + Gemma4LiteRTModel.allCases.map(\.rawValue)
+        return Set(asr + hosted + planners + PostProcessorOption.all.map(\.id) + AutoTypeModel.allCases.map(\.rawValue) + Gemma4LiteRTModel.allCases.map(\.rawValue)
             + ["mixed", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"])
     }()
     static func catalog(provider: String, model: String) -> AnalyticsModel {
@@ -39,7 +39,7 @@ extension ChatAnalyticsSource {
         case .dictation: self = .dictation
         case .command: self = .command
         case .quill: self = .quill
-        case .cotypist: self = .cotypist
+        case .autoType: self = .autoType
         case .screenHistory: self = .screen_history
         case .chat: self = .chat
         case .recap: self = .recap

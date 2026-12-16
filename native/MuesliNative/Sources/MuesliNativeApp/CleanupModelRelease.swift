@@ -13,11 +13,12 @@ struct CleanupModelRelease: Codable, Equatable, Sendable {
     /// engine or prompt contract they were not trained for.
     enum Runtime: String, Codable, Sendable {
         case mlxQwen35 = "mlx-qwen3.5"
+        case mlxLFM3 = "mlx-lfm3"
         case ggufLFM25 = "gguf-lfm2.5"
 
         var modelFileExtension: String {
             switch self {
-            case .mlxQwen35: "safetensors"
+            case .mlxQwen35, .mlxLFM3: "safetensors"
             case .ggufLFM25: "gguf"
             }
         }
@@ -93,6 +94,7 @@ struct CleanupModelRelease: Codable, Equatable, Sendable {
             guard file.size > 0, file.sha256.count == 64, file.sha256.allSatisfy(\.isHexDigit),
                   file.sha256 == file.sha256.lowercased() else { return "invalid digest for \(file.path)" }
         }
+        if runtime == .mlxLFM3 && !seen.contains("LICENSE") { return "missing model license" }
         if let minimumAppVersion {
             let parts = minimumAppVersion.split(separator: ".", omittingEmptySubsequences: false)
             guard !parts.isEmpty, parts.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) && Int($0) != nil }) else {
@@ -132,10 +134,17 @@ struct CleanupModelSlot: Sendable {
     static let proLFMID = "lfm25-cleanup-v12"
 
     static let all: [CleanupModelSlot] = [
-        CleanupModelSlot(id: liteID, runtime: .mlxQwen35, bundled: .qwen08V14, unmarkedLegacy: [.qwen08V12]),
-        CleanupModelSlot(id: proQwenID, runtime: .mlxQwen35, bundled: .qwen2BV14, unmarkedLegacy: [.qwen2BV12]),
-        CleanupModelSlot(id: proLFMID, runtime: .ggufLFM25, bundled: .lfmV12, unmarkedLegacy: [.lfmV12]),
+        CleanupModelSlot(id: liteID, runtime: .mlxQwen35, bundled: .qwen08V15, unmarkedLegacy: [.qwen08V12]),
+        CleanupModelSlot(id: proQwenID, runtime: .mlxQwen35, bundled: .qwen2BV15, unmarkedLegacy: [.qwen2BV12]),
+        CleanupModelSlot(id: proLFMID, runtime: .mlxLFM3, bundled: .lfm3, unmarkedLegacy: [.lfmV12]),
     ]
+
+    /// A saved selection keeps its slot across a runtime migration. Until the user
+    /// updates, load the filename of the complete installed release.
+    func runtimeModelURL(in directory: URL) -> URL {
+        let release = CleanupModelInstallation.installedRelease(for: self, in: directory) ?? bundled
+        return directory.appendingPathComponent(release.artifact.modelFilename)
+    }
 
     static func slot(id: String) -> CleanupModelSlot? { all.first { $0.id == id } }
 }
@@ -196,7 +205,7 @@ enum CleanupModelInstallation {
                        fileManager: FileManager = .default) throws {
         guard release.artifact.isPresent(at: staging) else {
             throw NSError(domain: "CleanupModelInstallation", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "The downloaded \(release.version) model is incomplete."])
+                userInfo: [NSLocalizedDescriptionKey: "The downloaded cleanup model is incomplete."])
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -267,6 +276,19 @@ enum CleanupModelInstallation {
 // MARK: - Releases known to this build
 
 extension CleanupModelRelease {
+    // Earlier OTA clients interpolate this field into installation errors.
+    // Sequence and revision identify the build; keep the display value public.
+    static let qwen08V15 = Self(slot: CleanupModelSlot.liteID, version: "Cleanup Lite", sequence: 15, runtime: .mlxQwen35,
+        notes: "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
+        "Muesli-HQ/qwen35-0.8b-muesli-cleanup-v15-mlx-8bit", "a9f44b724f67ece8194be572c306ce00a60058cb", [
+        ("model.safetensors", 799_963_376, "31dead9f43d541008aa774347bf0db665b839070ea4f799572521cdde333cf41"),
+        ("chat_template.jinja", 7_755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+        ("config.json", 1_979, "6e7a421cfb63183ae494a529f209b4d35e53a459d486f3583f9e8c92d3e2841c"),
+        ("generation_config.json", 116, "e1b6129cc934dbc0a6e8f5fbc279e69cbc50d116a92ceb843db9caa68d40ffd0"),
+        ("model.safetensors.index.json", 48_244, "da53ed4abc2fe881f790e190725fb24d9893973f8a9ea846b4dde53ba57f1c16"),
+        ("tokenizer.json", 19_989_339, "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
+        ("tokenizer_config.json", 1_466, "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"),
+    ])
     static let qwen08V14 = Self(slot: CleanupModelSlot.liteID, version: "v14", sequence: 14, runtime: .mlxQwen35,
         notes: "Formats spoken lists, lead-ins and numbers more consistently.",
         "Muesli-HQ/qwen35-0.8b-muesli-cleanup-v14-mlx-8bit", "11ad4d97beedb3b25cbbcc357185b7cc07945376", [
@@ -277,6 +299,17 @@ extension CleanupModelRelease {
         ("tokenizer.json", 19_989_339, "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
         ("tokenizer_config.json", 1253, "62c19988f1acd7a4444246d3efac4092dd5d1f23b492fcefceed74d9d2f5cd27"),
         ("chat_template.jinja", 7755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+    ])
+    static let qwen2BV15 = Self(slot: CleanupModelSlot.proQwenID, version: "Pro Cleanup", sequence: 15, runtime: .mlxQwen35,
+        notes: "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
+        "Muesli-HQ/qwen35-2b-muesli-cleanup-v15-mlx-8bit", "22c1cc18639f4ef289cb49b67c7a1554b5f70f42", [
+        ("model.safetensors", 2_000_033_219, "7ae1a3261d495681a1d0fda4eba92f478d0f72890a97fc98f9fbd4c23a0bd57c"),
+        ("chat_template.jinja", 7_755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+        ("config.json", 1_979, "76ad7a8f5534b0a2dbc117db89f4dc24f4ab3bc75b914d32734d81ecfce1d83c"),
+        ("generation_config.json", 116, "e1b6129cc934dbc0a6e8f5fbc279e69cbc50d116a92ceb843db9caa68d40ffd0"),
+        ("model.safetensors.index.json", 48_245, "8875ef10b670a1fd491ef3e9b762dae2f140e9d3a0874471863e54caf8c0511f"),
+        ("tokenizer.json", 19_989_339, "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
+        ("tokenizer_config.json", 1_466, "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"),
     ])
     static let qwen2BV14 = Self(slot: CleanupModelSlot.proQwenID, version: "v14", sequence: 14, runtime: .mlxQwen35,
         notes: "Better list and number formatting, and more accurate use of screen context.",
@@ -295,6 +328,18 @@ extension CleanupModelRelease {
         ManagedCleanupModel.qwen08MLX.repoID, ManagedCleanupModel.qwen08MLX.revision, ManagedCleanupModel.qwen08MLX.pinnedFiles)
     static let qwen2BV12 = Self(slot: CleanupModelSlot.proQwenID, version: "v12", sequence: 12, runtime: .mlxQwen35,
         ManagedCleanupModel.qwenMLX.repoID, ManagedCleanupModel.qwenMLX.revision, ManagedCleanupModel.qwenMLX.pinnedFiles)
+    static let lfm3 = Self(slot: CleanupModelSlot.proLFMID, version: "Pro Cleanup", sequence: 15, runtime: .mlxLFM3,
+        notes: "Improves email layout, spoken lists and number formatting.",
+        "Muesli-HQ/lfm3-1.7b-muesli-cleanup-v15-mlx-8bit", "e4c2a583212f6488fd4b9d6c55d80e9dd2611c86", [
+        ("model.safetensors", 1_837_282_147, "31717c451856222dcf567ef50fe37270f1b1739a3acd2ebca9e97ba74ca4c115"),
+        ("LICENSE", 10_574, "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"),
+        ("chat_template.jinja", 12_129, "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"),
+        ("config.json", 1_697, "5c4a4fd6a8005ab9ca5fa8e9dfa2a69720c63facd9e47dac1915a5250eec6c5b"),
+        ("generation_config.json", 328, "1135b5376a736315f05f4cc16f9995f2256bb4035bf17fdcf8869b139930919a"),
+        ("model.safetensors.index.json", 40_000, "250f950f8d75ca3cf48ce1f18a4a44f2646e2c63bb080f50de0da2190b65c05b"),
+        ("tokenizer.json", 17_908_634, "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"),
+        ("tokenizer_config.json", 1_860, "86f27a9379ad5932315ed8dd9c2b54ba83b942e4e9f6dcac19e5d75664d29637"),
+    ])
     static let lfmV12 = Self(slot: CleanupModelSlot.proLFMID, version: "v12", sequence: 12, runtime: .ggufLFM25,
         ManagedCleanupModel.lfm.repoID, ManagedCleanupModel.lfm.revision, ManagedCleanupModel.lfm.pinnedFiles)
 }

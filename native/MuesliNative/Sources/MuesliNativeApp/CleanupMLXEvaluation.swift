@@ -39,16 +39,32 @@ struct CleanupHFTokenizerLoader: TokenizerLoader {
     }
 }
 
+enum MLXAttentionPrefill {
+    // MLX 0.33's Metal JIT fails to compile attention_nax_dsplit on M5 for
+    // 256-wide attention heads at 1,024 query tokens. Extend the KV cache
+    // in smaller passes while retaining the entire prompt.
+    static let splitHeadTokenLimit = 1023
+}
+
 /// Shared native cleanup engine; raw training prompts bypass chat templates.
 actor CleanupMLXEvaluation {
-    enum Model: String, Sendable { case lfm, gemma, qwen, qwen08
+    enum Model: String, Sendable { case lfm, lfm3, gemma, qwen, qwen08
         var stop: String { self == .gemma ? "<turn|>" : "<|im_end|>" }
+        func prefillStepSize(_ requested: Int) -> Int {
+            switch self {
+            case .qwen, .qwen08, .gemma: return max(1, min(requested, MLXAttentionPrefill.splitHeadTokenLimit))
+            case .lfm, .lfm3: return max(1, requested)
+            }
+        }
+
         func prompt(_ text: String, context: String?) -> String {
             switch self {
             case .lfm:
                 return MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: .muesliTrainedV12LFM)
             case .qwen, .qwen08:
                 return MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: self == .qwen ? .muesliTrainedV12Qwen : .muesliTrainedV12Qwen08)
+            case .lfm3:
+                return MuesliCleanupV2Prompt.ggufRequest(text, appContext: context, format: .muesliTrainedV12LFM) + "<think></think>"
             case .gemma:
                 // Gemma turn-start is token 105 (<|turn>), not the ordinary-text typo
                 // <|turn|> in the handoff table. Preserve the training user content.
@@ -96,14 +112,15 @@ actor CleanupMLXEvaluation {
         await container.update { context in context.configuration.extraEOSTokens.insert(model.stop) }
     }
 
-    func process(_ text: String, context: String?, prefillStepSize: Int = 2048, maxTokens: Int = 1024) async throws -> Result {
+    func process(_ text: String, context: String?, prefillStepSize requestedStep: Int = 2048, maxTokens: Int = 1024) async throws -> Result {
+        let prefillStepSize = model.prefillStepSize(requestedStep)
         let prompt = model.prompt(text, context: context)
         return try await container.perform { context in
             let start = Date()
             let thermalBefore = ProcessInfo.processInfo.thermalState.rawValue
             let ids = context.tokenizer.encode(text: prompt, addSpecialTokens: false)
             let tokenizeSeconds = Date().timeIntervalSince(start)
-            // Match the reference mlx-lm 0.32.2: stride 2048, reserve the final token.
+            // Follow the reference prefill boundaries and reserve the final token for generation.
             // Swift defaults to balanced 512-token chunks, which changes rounding.
             let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: prefillStepSize, chunking: .remainder))
             // Swift's generic prepare also forwards short prompts whole. The Python
@@ -114,7 +131,7 @@ actor CleanupMLXEvaluation {
             var processed = 0
             while processed < ids.count - 1 {
                 try Task.checkCancellation()
-                let end = min(processed + max(1, prefillStepSize), ids.count - 1)
+                let end = min(processed + prefillStepSize, ids.count - 1)
                 let input = MLXArray(Array(ids[processed..<end])).reshaped(1, -1)
                 _ = context.model(input, cache: cache)
                 eval(cache)

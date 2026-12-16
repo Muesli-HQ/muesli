@@ -16,7 +16,7 @@ Native builds and the full test suite use Xcode 26.6 (Swift 6.3) on macOS 26, ma
 
 ```bash
 ./scripts/dev-test.sh
-swift test --package-path native/MuesliNative
+./scripts/local-test.sh
 ```
 
 ## Paid CI Acceleration (Blacksmith)
@@ -62,22 +62,28 @@ Local build scripts resolve a shared SwiftPM scratch path through `scripts/muesl
 
 `$HOME/Library/Caches/muesli-spm` is the canonical maintainer cache. The retired eSSD sparse bundle and `/Volumes/MuesliBuildCache` are no longer part of the local workflow. Use `MUESLI_EXTERNAL_SPM_CACHE_ROOT` only when the user explicitly provides another cache root; do not discover or attach external volumes during ordinary builds.
 
-Default channels:
+Local development uses four app slots and two test slots across all checkouts. The default root is `~/Library/Caches/muesli-spm`. Use these entry points from the intended checkout.
 
 ```bash
-./scripts/dev-test.sh                 # ~/Library/Caches/muesli-spm/worktrees/<worktree>/dev
-./scripts/build_native_app.sh release # ~/Library/Caches/muesli-spm/release
-./scripts/release-preprod.sh          # ~/Library/Caches/muesli-spm/preprod
+./scripts/dev-test.sh                  # lanes/default
+./scripts/dev-test.sh --lane A         # lanes/A, likewise B and C
+./scripts/local-test.sh --filter Foo   # first available of lanes/test and lanes/test2
+./scripts/local-test.sh --second       # optional, wait specifically for lanes/test2
+./scripts/build_native_app.sh release  # release
+./scripts/release-preprod.sh           # preprod
 ```
 
-For direct or concurrent worktree builds, pass a specific path:
+Each dev slot reuses SwiftPM scratch and keeps Xcode DerivedData under `xcodebuild/<app>-<configuration>` inside the slot. Dev `--release` stays in its lane. Explicit `MUESLI_XCODEBUILD_DERIVED_DATA` wins. To reuse an existing warm directory, create a symlink at the unused `lanes/<slot>` pointing to it. The resolver uses the physical path. Preserve those targets across worktree cleanup.
 
-```bash
-MUESLI_SWIFTPM_SCRATCH_PATH="$HOME/Library/Caches/muesli-spm/worktrees/pr182/dev" ./scripts/dev-test.sh
-swift test --package-path native/MuesliNative --scratch-path "$HOME/Library/Caches/muesli-spm/worktrees/pr182/test"
-```
+Tests try both slots automatically and retry every five seconds when both are occupied. An explicit scratch override uses the primary lock only. A busy dev app lane still fails immediately. Avoid concurrent packaging in the same checkout. Never point different slots at the same scratch or DerivedData directory. The locks coordinate these scripts only. Direct SwiftPM commands require an explicit `--scratch-path` and exclusive use. Rebuild when switching checkouts to avoid running a stale binary. Do not allocate a cache per PR.
 
-Caveat: do not run concurrent builds from different worktrees into the same scratch path. Use separate paths per channel, agent, or simultaneous build, such as `worktrees/pr182/dev`, `worktrees/pr188/dev`, or `agent-1`.
+Run `python3 scripts/test_lane_cache.py` to check routing, overrides and locking without installing an app.
+
+## Transcription models and the CLI
+
+When adding a transcription model to the app catalog, expose it through
+`muesli-cli transcribe --model` and reuse its native file inference and download
+paths. Verify help, spec, app/CLI model identity parity, and backend routing.
 
 ## App Intents / Shortcuts Build Path
 
@@ -105,12 +111,6 @@ Named lanes install as `/Applications/MuesliDevA.app`, `/Applications/MuesliDevB
 Named lanes default to local-only signing, which omits iCloud and APNs entitlements for feature work that does not test sync or push behavior. Use `--cloud-entitlements` only for lanes that have matching Apple Developer profiles and need iCloud/APNs behavior.
 
 Deleting a scratch path only removes rebuildable SwiftPM artifacts. It does not delete installed app bundles or app data under `~/Library/Application Support/`.
-
-For direct SwiftPM test runs, pass the scratch path yourself:
-
-```bash
-swift test --package-path native/MuesliNative --scratch-path "$HOME/Library/Caches/muesli-spm/test"
-```
 
 ## LocalVQE Runtime
 
@@ -221,7 +221,7 @@ sync with token or pattern changes.
   executable names, Application Support directories, database paths or keychain
   identities as part of copy cleanup.
 - Settings order is General, Dictations, Meetings, Appearance, Experimental.
-  iCloud Sync belongs in General; Computer Use, Quill and Cotypist belong in
+  iCloud Sync belongs in General; Computer Use, Quill and AutoType belong in
   Experimental. The meeting-chat sidebar destination is Chat.
 - Verify normal and narrow windows and all affected themes. Native text inserted
   by presets, dictation or restoration must use the same adaptive typography as
@@ -311,6 +311,17 @@ other hard prerequisites. Only the local activation workflow may use
 never derive the mutation source from model arguments. Manual model cards may
 configure inactive models. Voice must distinguish saved-for-later preferences
 from effective model activation, and report partial writes accurately.
+
+## Latency measurements
+
+Measure muesli latency in the native Swift app or a Swift harness that exercises
+the same runtime as the app. Keep the timed path native, including model inference
+and cleanup. A Swift timer around a Python inference worker measures a prototype
+and cannot establish app latency.
+
+Report the build configuration, warm or cold model state, and the exact start and
+end events. For dictation, distinguish recorder-stop to insertion in a harness
+text view from physical hotkey release to confirmed paste in another app.
 
 ## Native Gemma evaluation builds
 

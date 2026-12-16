@@ -51,7 +51,7 @@ struct InsightsView: View {
                             activityPanel(snapshot).id(initialSection == .meetings ? InsightsSection.meetings : .words)
                             usagePanel(snapshot).id(InsightsSection.pace)
                             streakPanel(snapshot).id(InsightsSection.streak)
-                            if let cotypist = snapshot.cotypist { cotypistPanel(cotypist) }
+                            if let autoType = snapshot.autoType { autoTypePanel(autoType) }
                             attributionPanel(snapshot)
                             wordClouds(snapshot)
                             curiosities(snapshot)
@@ -462,16 +462,16 @@ struct InsightsView: View {
         .insightsPanel()
     }
 
-    private func cotypistPanel(_ data: InsightsCotypistTotals) -> some View {
+    private func autoTypePanel(_ data: InsightsAutoTypeTotals) -> some View {
         VStack(alignment: .leading, spacing: 18) {
-            panelTitle("COTYPIST", subtitle: "Suggestions you accepted as you typed")
+            panelTitle("AUTOTYPE", subtitle: "Suggestions you accepted as you typed")
             HStack(spacing: 0) {
-                cotypistDatum(data.wordsAccepted.formatted(), label: "Words written for you")
+                autoTypeDatum(data.wordsAccepted.formatted(), label: "Words written for you")
                 divider
-                cotypistDatum(data.suggestionsAccepted.formatted(), label: "Suggestions accepted")
+                autoTypeDatum(data.suggestionsAccepted.formatted(), label: "Suggestions accepted")
                 if let rate = data.acceptanceRate {
                     divider
-                    cotypistDatum(rate.formatted(.percent.precision(.fractionLength(0))),
+                    autoTypeDatum(rate.formatted(.percent.precision(.fractionLength(0))),
                                   label: rangeDays(range) > data.rateDays ? "Taken, last \(data.rateDays) days" : "Of suggestions shown")
                 }
             }
@@ -489,7 +489,7 @@ struct InsightsView: View {
         }
     }
 
-    private func cotypistDatum(_ value: String, label: String) -> some View {
+    private func autoTypeDatum(_ value: String, label: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(value)
                 .font(MuesliTheme.font(size: 32, weight: .bold, design: .rounded))

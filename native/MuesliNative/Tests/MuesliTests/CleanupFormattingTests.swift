@@ -1,3 +1,4 @@
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -46,6 +47,18 @@ struct CleanupFormattingTests {
         #expect(segments.first?.text == expected)
         #expect(segments.first?.start == 0)
         #expect(segments.first?.end == 1)
+    }
+
+    @Test func finalDictationAppliesSerializedAliasAndShortcut() async {
+        let words = [
+            CustomWord(word: "TypeScript", aliases: ["type script"]),
+            CustomWord(word: "my email", replacement: "person@example.org", kind: .shortcut),
+        ]
+        let result = await TranscriptionCoordinator().finalizeDictationTranscript(
+            .init(text: "typscrpt and type script via my email", segments: []), backend: .whisperLargeTurbo,
+            customWords: words.map(\.runtimeDictionary)
+        )
+        #expect(result.text == "TypeScript and TypeScript via person@example.org")
     }
 
     @Test func finalDictationPreservesCustomWordMultilineExpansion() async {

@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Testing
 import MuesliCore
+@testable import MuesliNativeApp
 
 private final class DownloadTestTracker: @unchecked Sendable {
     private let lock = NSLock()
@@ -27,8 +28,16 @@ private final class DownloadTestTracker: @unchecked Sendable {
         for waiter in waiters { waiter.resume(returning: true) }
     }
 
-    func finished() {
+    private var completedResponseCountStorage = 0
+    var completedResponseCount: Int {
         lock.lock()
+        defer { lock.unlock() }
+        return completedResponseCountStorage
+    }
+
+    func finished(deliveredFullResponse: Bool = true) {
+        lock.lock()
+        if deliveredFullResponse { completedResponseCountStorage += 1 }
         active = max(0, active - 1)
         lock.unlock()
     }
@@ -172,7 +181,7 @@ private final class ModelDownloadTestURLProtocol: URLProtocol {
         }
 
         response.tracker?.started()
-        defer { response.tracker?.finished() }
+
         var headers = response.headers
         if headers["Content-Length"] == nil {
             headers["Content-Length"] = String(response.data.count)
@@ -186,6 +195,7 @@ private final class ModelDownloadTestURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
 
         guard response.statusCode != 416 else {
+            response.tracker?.finished()
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -198,6 +208,8 @@ private final class ModelDownloadTestURLProtocol: URLProtocol {
             offset = end
             if response.delay > 0 { Thread.sleep(forTimeInterval: response.delay) }
         }
+        // The client may start the next file immediately upon completion.
+        response.tracker?.finished(deliveredFullResponse: offset == response.data.count)
         if !stopped {
             client?.urlProtocolDidFinishLoading(self)
         }
@@ -1200,7 +1212,8 @@ struct ModelDownloadCoordinatorTests {
                 coordinator: coordinator
             )
         }
-        try #require(await modelTracker.waitUntilRequestStarts())
+        let started = await modelTracker.waitUntilRequestStarts()
+        if !started { first.cancel() }
 
         await ManagedASRModelDownloader.cancelAndWait(
             modelID: plan.modelID,
@@ -1209,6 +1222,8 @@ struct ModelDownloadCoordinatorTests {
         await #expect(throws: CancellationError.self) {
             _ = try await first.value
         }
+
+        try #require(started)
 
         let directory = try await ManagedASRModelDownloader.downloadIfNeeded(
             plan,
@@ -1221,8 +1236,11 @@ struct ModelDownloadCoordinatorTests {
         #expect(try Data(contentsOf: plan.cacheDirectory.appendingPathComponent("model.bin")) == data)
     }
 
-    @Test("cancelling mirror manifest resolution does not fall back to Hugging Face")
-    func cancellingMirrorManifestResolutionDoesNotFallBack() async throws {
+    @Test("Switching onboarding models stops active managed requests without falling back",
+          arguments: [MuesliProASRModel.lite.decoderPlan().modelID,
+                      MuesliProASRModel.encoderPlan().modelID,
+                      CohereTranscribeModelStore.plan(for: .nano).modelID])
+    func cancellingMirrorManifestResolutionDoesNotFallBack(activeID: String) async throws {
         let mirrorTracker = DownloadTestTracker()
         let fallbackTracker = DownloadTestTracker()
         ModelDownloadTestURLProtocol.install { request in
@@ -1241,7 +1259,7 @@ struct ModelDownloadCoordinatorTests {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let plan = ManagedASRModelPlan(
-            modelID: "mirror-manifest-cancel",
+            modelID: activeID,
             repository: "acme/asr",
             cacheDirectory: root.appendingPathComponent("model", isDirectory: true),
             selections: [HuggingFaceModelSelection(includedPaths: ["model.bin"])],
@@ -1259,7 +1277,10 @@ struct ModelDownloadCoordinatorTests {
         }
         try #require(await mirrorTracker.waitUntilRequestStarts())
 
-        await ManagedASRModelDownloader.cancel(modelID: plan.modelID, coordinator: coordinator)
+        let abandoned: BackendOption = activeID == CohereTranscribeModelStore.plan(for: .nano).modelID
+            ? .cohereTranscribeNano : .muesliLiteASR
+        await abandoned.cancelManagedDownloads(coordinator: coordinator)
+        #expect(mirrorTracker.completedResponseCount == 0)
         await #expect(throws: CancellationError.self) {
             _ = try await task.value
         }

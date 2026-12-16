@@ -1,0 +1,10 @@
+Fluid Speech Pro
+Copyright (c) 2026 FluidVoice. Licensed under CC BY 4.0 (see LICENSE).
+
+This model is built on:
+- NVIDIA Parakeet TDT 0.6B v3 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), CC BY 4.0, NVIDIA Corporation.
+- Moondream Parakeet Ultra (https://huggingface.co/moondream/parakeet-ultra), CC BY 4.0, Moondream.
+
+Attribution for use: "Fluid Speech Pro by FluidVoice. Built on NVIDIA Parakeet TDT 0.6B v3 and Moondream Parakeet Ultra."
+
+The native Swift implementation adapts the FluidVoice MLX loader and parakeet-mlx 0.8.0 (https://github.com/senstella/parakeet-mlx, Apache-2.0).

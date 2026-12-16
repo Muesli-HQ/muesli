@@ -31,7 +31,6 @@ case "${shard}" in
       GlobalSearchWorkerTests
       GlobalSearchPresentationTests
       GranolaImportTests
-      ComputerUseSettingsTests
       ComputerUseLocalPlannerTests
       ComputerUseLocalPlannerBenchmarkTests
       ComputerUseExecutorTests
@@ -106,21 +105,28 @@ case "${shard}" in
       ProductAnalyticsModelTests
       DictionaryFileOperationsTests
       CustomWordDictionaryTests
-      ModelDownloadCoordinatorTests
       BodhanBackendTests
       BodhanArtifactValidationTests
       BodhanLifecycleTests
+      BodhanMetalDecoderTests
       DictationBackendPreparationTests
       BufferedTranscriptionBackendIntegrationTests
       ContributionMilestoneTests
-      CotypistShaperTests
-      CotypistHistoryTests
-      CotypistSetupGuideLayoutTests
-      CotypistModelComparisonTests
+      AutoTypeShaperTests
+      AutoTypeHistoryTests
+      AutoTypeSetupGuideLayoutTests
+      AutoTypeModelComparisonTests
+      AutoTypeInputMethodInstallTests
+      AutoTypeModelDeletionTests
     )
     ;;
   dictation-transcription)
     filters=(
+      # Mirror deadlines and fixture handshakes need a responsive runner. The
+      # suite still starts concurrent transfers within individual test cases.
+      ModelDownloadCoordinatorTests
+      # Settings planner deadline tests also need predictable main-actor scheduling.
+      ComputerUseSettingsTests
       NotchIndicatorTests
       FeedbackCaptureLifecycleTests
       FeedbackCapturePillTests
@@ -170,7 +176,10 @@ case "${shard}" in
       MuesliCleanupV2Tests
       ManagedCleanupV12Tests
       CleanupMLXEvaluationTests
+      Qwen35MetalTests
+      LFM3MetalTests
       CleanupModelUpdateTests
+      DictationModelUpdateTests
       QwenMLXDownloadTests
       GemmaAudioEvaluationTests
       GemmaAudioEndToEndTests
@@ -222,6 +231,7 @@ case "${shard}" in
       Qwen3PostProcessingOutputCleanerTests
       InferenceGateTests
       BackendOptionTests
+      MuesliProASRPerformanceTests
       OpenAIDictationProviderTests
       OpenRouterTranscriptionClientTests
       SummaryModelPresetTests
@@ -254,6 +264,7 @@ case "${shard}" in
       AudioAttributionServiceTests
       CameraActivityMonitorTests
       MicrophoneActivityMonitorTests
+      AudioFileImportBatchTests
       AudioFileImportControllerTests
       MeetingHookIntegrationTests
       # Spawns /bin/sh hooks, including a 1 s timeout kill.
@@ -353,6 +364,10 @@ case "${shard}" in
       CalendarPermissionStateTests
       DisabledCalendarFilterTests
       GoogleCalendarTests
+      CalendarMenuPresentationTests
+      CalendarMenuActionTests
+      CalendarInviteDocumentTests
+      CalendarDocumentTitleResolverTests
       UpcomingMeetingsWindowTests
       MeetingTitleLayoutTests
       # Builds offscreen NSPanels; kept out of core's concurrent NSApp.windows

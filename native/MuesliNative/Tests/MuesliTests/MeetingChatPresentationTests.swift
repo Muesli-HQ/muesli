@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import Testing
 @testable import MuesliCore
 @testable import MuesliNativeApp
@@ -57,21 +58,97 @@ struct MeetingChatPresentationTests {
         #expect(MeetingChatMentionQuery.find(in: "@", selection: NSRange(location: 1, length: 0))?.query == "")
     }
 
+    @Test func importSheetShowsProgressUntilSelectedConnectionIsSaved() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("codex")
+        let record = #"{"name":"fixture","transport":{"type":"stdio","command":"/usr/bin/true"}}"#
+        let script = """
+            #!/bin/sh
+            if [ "$2" = list ]; then echo '[\(record)]'; exit 0; fi
+            while [ ! -f release ]; do /bin/sleep 0.05; done
+            echo '\(record)'
+            """
+        try script.write(to: cli, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let store = MCPConnectionStore(supportDirectory: dir)
+        let discovery = MCPImportDiscovery(environment: ["PATH": dir.path], home: dir)
+        _ = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(attribute)
+        NSApp.accessibilitySetValue(true, forAttribute: attribute)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+        let panel = FeedbackCapturePillTests.HiddenPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        var completed = false
+        let host = NSHostingView(rootView: MCPImportSheet(source: .codex, store: store, discovery: discovery, existing: []) { completed = true })
+        panel.contentView = host
+        defer { panel.contentView = nil; panel.close() }
+        func element(_ label: String) -> FeedbackCapturePillTests.PillAccessibility? {
+            FeedbackCapturePillTests().accessibilityElements(host).first { $0.accessibilityLabel() == label }
+        }
+        for _ in 0..<200 where element("Import fixture") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let button = try #require(element("Import fixture"))
+        #expect(button.accessibilityPerformPress())
+        for _ in 0..<200 where element("Importing fixture") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(element("Importing fixture") != nil && !completed)
+        try Data().write(to: dir.appendingPathComponent("release"))
+        for _ in 0..<200 where !completed { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(completed)
+        #expect(try store.connection("fixture").tools.isEmpty)
+    }
+
+    @Test func mcpMenuIconHasAnIntrinsicMenuSizeAndSupportsSystemTint() {
+        let icon = MCPConnectionIcon.menuImage
+        #expect(icon.size == NSSize(width: 14, height: 14))
+        #expect(icon.isTemplate)
+    }
+
+    @Test func inlineMCPSelectionTracksOnlyTheChosenToken() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MCPConnectionStore(supportDirectory: directory)
+        let definition = try MCPServerDefinition.parse(Data(#"{"name":"exa","transport":{"type":"stdio","command":"/bin/echo"}}"#.utf8))
+        try store.add(definition)
+        var selection = MeetingChatMCPSelection(try store.connection("exa"))
+        let old = "Search @exa for notes"
+        selection.inlineRange = (old as NSString).range(of: "@exa")
+        let draft = "🔎 " + old
+        let shifted = try #require(selection.afterEdit(from: old, to: draft))
+        #expect(shifted.inlineRange == (draft as NSString).range(of: "@exa"))
+        #expect(shifted.afterEdit(from: draft, to: draft + "?") == shifted)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search @example for notes") == nil)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search for notes") == nil)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search email@exa for notes") == nil)
+        #expect(shifted.afterEdit(from: draft, to: "🔎 Search @exa-news for notes") == nil)
+        let fromPicker = MeetingChatMCPSelection(try store.connection("exa"))
+        #expect(fromPicker.afterEdit(from: "", to: "anything") == fromPicker)
+    }
+
     @Test func staleMentionCannotDeleteChangedDraft() throws {
         let mention = try #require(MeetingChatMentionQuery.find(in: "@revamp", selection: NSRange(location: 7, length: 0)))
         #expect(mention.removing(from: "@review") == "@review")
     }
     @Test func waitingCopyNeverReplacesRealToolOrValidationPhases() {
         for phase in ["Finding meeting context", "Searching meetings", "Reading meeting", "Checking sources", "Retrying answer format"] {
-            #expect(MeetingChatWaitingStatus.label(phase: phase, elapsed: 30) == phase)
+            #expect(!MeetingChatWaitingStatus.isProviderWait(phase))
         }
     }
 
     @Test func providerWaitingCopyCyclesWithoutInventingToolProgress() {
-        let phrases = ["Thinking", "Preparing your answer"]
-        #expect(MeetingChatWaitingStatus.label(phase: "Writing answer", elapsed: 0, phrases: phrases) == "Thinking…")
-        #expect(MeetingChatWaitingStatus.label(phase: "Writing answer", elapsed: 5, phrases: phrases) == "Preparing your answer…")
-        #expect(MeetingChatWaitingStatus.label(phase: "Writing answer", elapsed: 10, phrases: phrases) == "Thinking…")
+        for phase in ["Writing answer", "Contacting meeting AI", "Preparing answer"] {
+            #expect(MeetingChatWaitingStatus.isProviderWait(phase))
+        }
+        var rotation = MeetingChatWaitingStatus()
+        let first = rotation.label
+        var seen = Set<String>()
+        for _ in MeetingChatWaitingStatus.phrases {
+            #expect(seen.insert(rotation.label).inserted)
+            rotation.advance()
+        }
+        #expect(rotation.label == first)
     }
     @Test func composerGrowsWithContentButKeepsLongDraftsBounded() {
         let short = MeetingChatComposerLayout.height(for: "Hello", width: 500)

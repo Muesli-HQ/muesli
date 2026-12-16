@@ -168,8 +168,8 @@ extension GlobalSearchWorker {
         case .quill:
             guard let id = Int64(result.sourceID), let record = try store.quillConversation(id: id) else { return nil }
             return .text(record.turns.map { [$0.question, $0.answer].compactMap { $0 }.joined(separator: "\n\n") }.joined(separator: "\n\n—\n\n"))
-        case .cotypist:
-            guard let id = Int64(result.sourceID), let record = try store.cotypistSession(id: id) else { return nil }
+        case .autoType:
+            guard let id = Int64(result.sourceID), let record = try store.autoTypeSession(id: id) else { return nil }
             return .text(record.acceptances.map(\.text).joined(separator: "\n\n"))
         case .meeting:
             guard let id = Int64(result.sourceID), let record = try store.meeting(id: id) else { return nil }

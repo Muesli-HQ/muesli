@@ -58,9 +58,11 @@ enum MeetingNativeToolTransport {
         guard !model.isEmpty else { throw MeetingTextGenerationError.missingConnection }
         // OpenRouter keeps its namespaced ID on the wire; only local reasoning
         // capability lookup uses the underlying OpenAI model name.
-        let policyModel = MeetingSummaryBackendOption.resolved(request.base.config.meetingSummaryBackend) == .openRouter && model.lowercased().hasPrefix("openai/")
+        let backend = MeetingSummaryBackendOption.resolved(request.base.config.meetingSummaryBackend)
+        let policyModel = backend == .openRouter && model.lowercased().hasPrefix("openai/")
             ? String(model.dropFirst("openai/".count)) : model
-        let effort = ReasoningEffortPolicy.apiValue(for: policyModel, preferred: request.base.config.meetingSummaryReasoningEffort)
+        let policy = ReasoningEffortPolicy(rawValue: backend.backend)
+        let effort = policy?.apiValue(for: policyModel, preferred: request.base.config.meetingSummaryReasoningEffort)
         let requestedBudget = effort != nil && effort != "none" ? max(request.base.maxOutputTokens, 32_768) : request.base.maxOutputTokens
         let budget = min(requestedBudget, max(1, request.base.outputTokenLimit ?? requestedBudget))
         var body: [String: Any] = [

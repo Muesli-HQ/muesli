@@ -225,7 +225,7 @@ struct FeedbackCaptureTranscriptTests {
                     try await GemmaNativeAudioModels.loadVAD(modelURL: directory)
                 }
                 Issue.record("Missing/corrupt offline VAD must fail without downloading")
-            } catch { #expect(error.localizedDescription.contains("Gemma VAD unavailable")) }
+            } catch { #expect(error.localizedDescription.contains("voice activity detector unavailable")) }
             #expect(FileManager.default.fileExists(atPath: directory.path) == corrupt)
         }
         #expect(try Data(contentsOf: directory.appendingPathComponent("model.mil")) == Data([42]))

@@ -303,3 +303,63 @@ final class MeetingSystemAudioWatchdog {
         )
     }
 }
+
+/// UI-only silence detector for system audio during an active meeting.
+/// Never triggers automatic tap rebuilds: it only surfaces a user-facing
+/// warning if active microphone speech continues past `thresholdSeconds`
+/// while zero non-zero system audio has ever arrived, and auto-clears the
+/// moment any non-zero system audio is observed.
+final class MeetingSystemAudioSilenceMonitor {
+    private let lock = NSLock()
+    private let thresholdSeconds: TimeInterval
+    private let now: () -> Date
+    private var hasObservedNonZeroSystemAudio = false
+    private var firstMicSpeechAt: Date?
+    private var _isWarningActive = false
+
+    var isWarningActive: Bool {
+        lock.withLock { _isWarningActive }
+    }
+
+    init(thresholdSeconds: TimeInterval = 45, now: @escaping () -> Date = Date.init) {
+        self.thresholdSeconds = thresholdSeconds
+        self.now = now
+    }
+
+    /// Returns `true` on the single transition from inactive -> active.
+    func noteMicSpeech() -> Bool {
+        lock.withLock {
+            guard !hasObservedNonZeroSystemAudio, !_isWarningActive else { return false }
+            let timestamp = now()
+            if let first = firstMicSpeechAt {
+                guard timestamp.timeIntervalSince(first) >= thresholdSeconds else { return false }
+                _isWarningActive = true
+                return true
+            }
+            firstMicSpeechAt = timestamp
+            return false
+        }
+    }
+
+    /// Resets the pending speech window across pause/resume boundaries so
+    /// paused wall-clock time never counts toward the silence threshold.
+    func resetPendingSpeechWindow() {
+        lock.withLock {
+            guard !_isWarningActive else { return }
+            firstMicSpeechAt = nil
+        }
+    }
+
+    /// Returns `true` on the first non-zero system audio observation (or when an
+    /// active silence warning was cleared) so callers can clear both silence and
+    /// pre-flight permission banners immediately.
+    func noteNonZeroSystemAudio() -> Bool {
+        lock.withLock {
+            let wasFirstObservation = !hasObservedNonZeroSystemAudio
+            let wasWarningActive = _isWarningActive
+            hasObservedNonZeroSystemAudio = true
+            _isWarningActive = false
+            return wasFirstObservation || wasWarningActive
+        }
+    }
+}

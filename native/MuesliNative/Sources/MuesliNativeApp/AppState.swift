@@ -53,25 +53,25 @@ enum ModelsCategory: String, CaseIterable, Identifiable {
     case streaming
     case postProcessing
     case quill
-    case cotypist
+    case autoType = "cotypist"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .dictation: return "Dictation"
-        case .streaming: return "Live Meetings"
+        case .streaming: return "Meetings"
         case .postProcessing: return "Cleanup"
         case .quill: return "Quill"
-        case .cotypist: return "Cotypist"
+        case .autoType: return "AutoType"
         }
     }
 }
 
 extension ModelsCategory {
-    /// Categories shown in Models: Cotypist only in builds that bundle it.
+    /// Categories shown in Models: AutoType only in builds that bundle it.
     @MainActor static var visible: [ModelsCategory] {
-        allCases.filter { $0 != .cotypist || CotypistSetup.isAvailable }
+        allCases.filter { $0 != .autoType || AutoTypeSetup.isAvailable }
     }
 }
 
@@ -151,9 +151,16 @@ enum ICloudBridgeCompanionDiscoveryState: Equatable {
     case timedOut
 }
 
+enum ActiveMeetingAudioWarningAction: Equatable {
+    case reconnectSystemAudio
+    case openSystemAudioSettings
+}
+
 struct ActiveMeetingAudioWarning: Equatable {
     let meetingID: Int64
     let message: String
+    var action: ActiveMeetingAudioWarningAction? = nil
+    var isDismissible: Bool = false
 }
 
 enum OpenRouterModelCatalogLoadState: Equatable {
@@ -190,6 +197,7 @@ final class AppState {
     var meetingDetailReturnDestination: MeetingDetailReturnDestination = .meetings
     var meetingNotesFocusRequest = 0
     var isMeetingTemplatesManagerPresented: Bool = false
+    var isGranolaImportPresented: Bool = false
     var dictationStats: DictationStats = DictationStats(
         totalWords: 0, totalSessions: 0, averageWordsPerSession: 0,
         averageWPM: 0, currentStreakDays: 0, longestStreakDays: 0
@@ -235,6 +243,8 @@ final class AppState {
     var liveMeetingPartialYou: String = ""
     var liveMeetingPartialOthers: String = ""
     var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
+    var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
+    var isReconnectingMeetingSystemAudio: Bool = false
     var dictationState: DictationState = .idle
     var isVoiceNoteRecording: Bool = false
     var isChatGPTAuthenticated: Bool = false
@@ -247,11 +257,15 @@ final class AppState {
     var openRouterTranscriptionCatalogState: OpenRouterModelCatalogLoadState = .idle
     var upcomingCalendarEvents: [UnifiedCalendarEvent] = []
     var hiddenCalendarEventIDs: Set<String> = []
-    /// Keep the complete cache for attendee reconciliation and hidden-event pruning.
-    /// Calendar presentation and passive detection share this filtered view.
+    /// The existing monitor publishes the time with each accepted EventKit snapshot,
+    /// including ticks where the event array compares equal.
+    var calendarSnapshotTime = Date()
     var visibleUpcomingCalendarEvents: [UnifiedCalendarEvent] {
-        upcomingCalendarEvents.filter {
-            !$0.isAllDay && !hiddenCalendarEventIDs.contains($0.id)
+        let window = config.upcomingMeetingsWindow
+        let now = calendarSnapshotTime
+        guard let end = UpcomingMeetingsWindow.endDate(from: now, dayCount: window.dayCount, hourCount: window.hourCount) else { return [] }
+        return UnifiedCalendarEvent.filter(upcomingCalendarEvents, disabledCalendarIDs: Set(config.disabledCalendarIDs)).filter {
+            !$0.isAllDay && $0.endDate > now && $0.startDate < end && !hiddenCalendarEventIDs.contains($0.id)
                 && (!config.calendarMeetingLinksOnly || $0.meetingURL != nil)
         }
     }
@@ -310,7 +324,7 @@ final class AppState {
     var dictationOriginFilter: RecordOriginFilter = .all
     var dictationApplicationFilter: DictationTargetApplication?
     var dictationTargetApplications: [DictationTargetApplication] = []
-    /// Dictation apps plus apps with Cotypist sessions.
+    /// Dictation apps plus apps with AutoType sessions.
     var timelineTargetApplications: [DictationTargetApplication] = []
     var hasMoreDictations: Bool = true
     var meetingOriginFilter: RecordOriginFilter = .all
@@ -347,7 +361,7 @@ final class AppState {
         set { timeTurnerSection = newValue ? .recap : .history }
     }
     var timeTurnerFocusedTodo: String?
-    func openTimeTurnerTodo(_ id: String) {
+    func openTimeTurnerTodo(_ id: String? = nil) {
         timeTurnerFocusedTodo = id
         timeTurnerSection = .todos
         selectedTab = .timeTurner
@@ -368,7 +382,10 @@ final class AppState {
     }
 
     func openTimeTurnerRecap(_ recap: SavedTimeTurnerRecap, calendar: Calendar = .current) {
-        let selection = TimeTurnerRecapSelection(recap)
+        openTimeTurnerRecap(selection: TimeTurnerRecapSelection(recap), calendar: calendar)
+    }
+
+    func openTimeTurnerRecap(selection: TimeTurnerRecapSelection, calendar: Calendar = .current) {
         timeTurnerDay = selection.browsingDay(in: calendar)
         timeTurnerSelectedRecap = selection
         timeTurnerShowsRecap = true
@@ -386,7 +403,10 @@ final class AppState {
         insightsReturnTab == .dictations ? "Back to Dictations" : "Back to Timeline"
     }
     var insightsInitialSection: InsightsSection = .words
+    var shortcutResetRevision = 0
+    var requestedShortcutAssignment: ShortcutAssignment?
     var selectedSettingsPane: SettingsPane = .general
+    var requestsMCPSettings = false
     var requestsPermissionsSettings = false
     var requestsTimeTurnerSetup = false
     var requestsTimeTurnerPermissionSetup = false

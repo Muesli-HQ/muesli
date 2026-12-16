@@ -40,7 +40,7 @@ muesli-cli history read dictations 42
 ```
 
 Omit `--sources` for screen history alone. Sources accept `meetings`, `dictations`,
-`commands`, `quill`, `cotypist`, `chat`. CUA supplies command input only; Cotypist
+`commands`, `quill`, `cotypist`, `chat`. CUA supplies command input only; AutoType
 supplies accepted text only. Chats are dated by conversation update time, not
 individual message time. An external agent must re-read source IDs and compare
 revisions before making claims from a prior sample. Missing or changed evidence

@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Visible feature introductions, not a list of every change in the release.
 enum NewFeature: String, CaseIterable {
-    case chat, timeTurner, vidshots, granolaImport, cotypist, liveDictation, appFormatting
+    case chat, timeTurner, vidshots, granolaImport, autoType = "cotypist", liveDictation, appFormatting
 
     static func sidebar(_ tab: DashboardTab) -> Self? {
         switch tab {
@@ -17,7 +17,7 @@ enum NewFeature: String, CaseIterable {
 
     static func setting(_ id: String) -> Self? {
         if id == "buffered_live_dictation" { return .liveDictation }
-        if id.hasPrefix("cotypist_") { return .cotypist }
+        if id.hasPrefix("cotypist_") { return .autoType }
         if id.hasPrefix("dictation_format_") { return .appFormatting }
         return nil
     }

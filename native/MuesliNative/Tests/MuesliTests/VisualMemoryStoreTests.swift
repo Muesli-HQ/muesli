@@ -10,6 +10,155 @@ import ImageIO
 @Suite("Local visual evidence")
 struct VisualMemoryStoreTests {
 
+    @Test func websiteExclusionsNormalizeDomainsAndRespectHostBoundaries() {
+        #expect(TimeTurnerWebsitePrivacy.domain(" HTTPS://Accounts.Example.COM.:8443/private?q=secret ") == "accounts.example.com")
+        #expect(TimeTurnerWebsitePrivacy.domain("bücher.de") == "xn--bcher-kva.de")
+        for invalid in ["", "https://", "*.example.com", "a..com", "-example.com", "example.com-", "file:///tmp/x", "https://user:password@example.com", "a b.com", "https://example.com\\@evil.test"] {
+            #expect(TimeTurnerWebsitePrivacy.domain(invalid) == nil)
+        }
+        let policy = TimeTurnerWebsitePrivacy(exclusions: ["example.com", "bücher.de"])
+        for blocked in ["https://example.com/a", "https://login.EXAMPLE.com./", "http://a.b.example.com:8080", "https://xn--bcher-kva.de/"] {
+            #expect(!policy.permits(url: blocked))
+        }
+        for allowed in ["https://notexample.com", "https://example.com.evil.test", "https://safe.test/example.com"] {
+            #expect(policy.permits(url: allowed))
+        }
+        for unknown in [nil, "", "example.com", "about:blank", "file:///tmp/page.html"] as [String?] {
+            #expect(!policy.permits(url: unknown))
+        }
+        #expect(!TimeTurnerWebsitePrivacy(exclusions: ["invalid rule"]).permits(url: "https://safe.test"))
+        #expect(TimeTurnerWebsitePrivacy(exclusions: []).permits(url: nil))
+    }
+
+    @Test func websiteExclusionsCoverEveryWindowAndRevalidateBeforeOCR() {
+        let first = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let second = first.offsetBy(dx: 800, dy: 0)
+        let policy = TimeTurnerWebsitePrivacy(exclusions: ["private.test"])
+        var addresses: [Int: String] = [2: "https://safe.test", 3: "https://safe.test"]
+        func inspect(_ frames: [CGRect], browser: Bool = true, missingRole: Bool = false, budget: Bool = true) -> IndexSet? {
+            var evidence: [Int: TimeTurnerWebsitePrivacy.WindowEvidence] = [:]
+            return TimeTurnerWindowPrivacy.inspectedIndices(frames: frames, windows: [0, 1], omitUnmatched: true,
+                frame: { $0 == 0 ? first : second }, inspect: { node in
+                    (nil, node < 2 ? [node + 2] : [])
+                }, withinBudget: { budget }, visit: { node, root in
+                    evidence[root, default: .init()].inspect(policy: policy, isRoot: node == root,
+                        role: node >= 2 && !missingRole ? "AXWebArea" : "AXWindow", document: nil,
+                        webURL: addresses[node], requiresWebDocument: browser)
+                }, permitsRoot: { evidence[$0, default: .init()].permitsWindow(requiresWebDocument: browser) })
+        }
+        #expect(inspect([first, second]) == IndexSet(integersIn: 0..<2))
+        addresses[3] = "https://accounts.private.test" // Navigation after preflight, before OCR.
+        #expect(inspect([first, second]) == nil)
+        #expect(inspect([second]) == nil)
+        #expect(inspect([first]) == IndexSet(integer: 0))
+        // Incomplete SCK/AX mapping still inspects the second AX window.
+        #expect(inspect([first, second.offsetBy(dx: 1, dy: 0)]) == nil)
+        addresses[3] = nil
+        #expect(inspect([first, second]) == nil)
+        #expect(inspect([first, second], browser: false) != nil) // Native app-local web area needs no website URL.
+        addresses[3] = "https://private.test"
+        #expect(inspect([first, second], browser: false) == nil) // Exposed embedded websites remain protected.
+        #expect(inspect([first, second], missingRole: true) == nil) // Opaque browser fails closed.
+        #expect(inspect([first, second], browser: false, missingRole: true) != nil) // Native app unaffected.
+        #expect(inspect([first], budget: false) == nil)
+    }
+
+    @Test func browserIdentityAndWindowDocumentEvidenceDoNotDependOnFrontmostApp() {
+        #expect(TimeTurnerWebsitePrivacy.isBrowser(info: [
+            "CFBundleURLTypes": [["CFBundleURLSchemes": ["HTTPS", "custom"]]],
+            "CFBundleDocumentTypes": [["LSItemContentTypes": ["public.html"]]]
+        ]))
+        #expect(!TimeTurnerWebsitePrivacy.isBrowser(info: ["CFBundleURLTypes": [["CFBundleURLSchemes": ["custom"]]]]))
+        let policy = TimeTurnerWebsitePrivacy(exclusions: ["private.test"])
+        var evidence = TimeTurnerWebsitePrivacy.WindowEvidence()
+        #expect(!evidence.permitsWindow(requiresWebDocument: true))
+        let safeDocument = evidence.inspect(policy: policy, isRoot: true, role: "AXWindow", document: "https://safe.test", webURL: nil, requiresWebDocument: true)
+        #expect(safeDocument)
+        #expect(evidence.permitsWindow(requiresWebDocument: true))
+        let blockedWebArea = evidence.inspect(policy: policy, isRoot: false, role: "AXWebArea", document: nil, webURL: "https://private.test", requiresWebDocument: true)
+        #expect(!blockedWebArea)
+        let blockedDocument = evidence.inspect(policy: policy, isRoot: true, role: "AXWindow", document: "https://private.test", webURL: "https://safe.test", requiresWebDocument: true)
+        #expect(!blockedDocument)
+        let malformedDocument = evidence.inspect(policy: policy, isRoot: true, role: "AXWindow", document: "not a URL", webURL: "https://safe.test", requiresWebDocument: true)
+        #expect(!malformedDocument)
+        let nativeFile = evidence.inspect(policy: policy, isRoot: true, role: "AXWindow", document: "file:///tmp/document.txt", webURL: nil, requiresWebDocument: false)
+        #expect(nativeFile)
+        // A hyperlink to an excluded site is not the displayed document.
+        let hyperlink = evidence.inspect(policy: policy, isRoot: false, role: "AXLink", document: nil, webURL: "https://private.test", requiresWebDocument: true)
+        #expect(hyperlink)
+        #expect(TimeTurnerWindowPrivacy.websiteString(URL(string: "https://safe.test")!) == "https://safe.test")
+        var error = AXError.cannotComplete
+        #expect(!TimeTurnerWindowPrivacy.optionalWebsiteAttributeReadable(AXValueCreate(.axError, &error)!))
+        error = .attributeUnsupported
+        #expect(TimeTurnerWindowPrivacy.optionalWebsiteAttributeReadable(AXValueCreate(.axError, &error)!))
+    }
+
+    @Test func nativeDeepLinksAndLocalWebViewsDoNotRequireBrowserAddresses() {
+        // Representative of Codex: HTTP(S) deep links and general documents, but no HTML association.
+        let nativeInfo: [String: Any] = [
+            "CFBundleURLTypes": [["CFBundleURLSchemes": ["codex", "http", "https"]]],
+            "CFBundleDocumentTypes": [["CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.data", "public.folder"]]]
+        ]
+        #expect(!TimeTurnerWebsitePrivacy.isBrowser(info: nativeInfo))
+        let policy = TimeTurnerWebsitePrivacy(exclusions: ["x.com"])
+        for address in [nil, "", "file:///app/index.html", "app://desktop/index.html", "about:blank", "https://chatgpt.com/"] as [String?] {
+            var native = TimeTurnerWebsitePrivacy.WindowEvidence()
+            let allowed = native.inspect(policy: policy, isRoot: false, role: "AXWebArea",
+                document: nil, webURL: address, requiresWebDocument: TimeTurnerWebsitePrivacy.isBrowser(info: nativeInfo))
+            #expect(allowed)
+            #expect(native.permitsWindow(requiresWebDocument: false))
+        }
+        var native = TimeTurnerWebsitePrivacy.WindowEvidence()
+        let excluded = native.inspect(policy: policy, isRoot: false, role: "AXWebArea",
+            document: nil, webURL: "https://x.com/home", requiresWebDocument: false)
+        #expect(!excluded)
+        for association in [
+            ["CFBundleTypeExtensions": ["html", "htm"]],
+            ["CFBundleTypeMIMETypes": ["text/html"]],
+            ["LSItemContentTypes": ["public.html"]]
+        ] {
+            var browserInfo = nativeInfo
+            browserInfo["CFBundleDocumentTypes"] = [association]
+            let requiresWebDocument = TimeTurnerWebsitePrivacy.isBrowser(info: browserInfo)
+            #expect(requiresWebDocument)
+            var browser = TimeTurnerWebsitePrivacy.WindowEvidence()
+            let opaque = browser.inspect(policy: policy, isRoot: false, role: "AXWebArea", document: nil,
+                webURL: nil, requiresWebDocument: requiresWebDocument)
+            #expect(!opaque)
+            #expect(!browser.permitsWindow(requiresWebDocument: requiresWebDocument))
+        }
+        #expect(!TimeTurnerWebsitePrivacy.isBrowser(info: ["CFBundleDocumentTypes": [["LSItemContentTypes": ["public.html"]]]]))
+    }
+
+    @Test func websiteExclusionsPersistAndInvalidateCaptureSettings() throws {
+        let old = try JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        #expect(old.timeTurnerExcludedDomains.isEmpty)
+        var updated = old
+        updated.timeTurnerExcludedDomains = ["private.test"]
+        #expect(!updated.hasSameAmbientCaptureSettings(as: old))
+        let restored = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(updated))
+        #expect(restored.timeTurnerExcludedDomains == ["private.test"])
+        #expect(restored.hasSameAmbientCaptureSettings(as: updated))
+        let invalid = try JSONDecoder().decode(AppConfig.self, from: Data("{\"time_turner_excluded_domains\": null}".utf8))
+        #expect(TimeTurnerWebsitePrivacy(exclusions: invalid.timeTurnerExcludedDomains).hasInvalidRule)
+    }
+
+    @Test func repairingMalformedWebsiteExclusionsPreservesIntactRules() throws {
+        let data = Data(#"{"time_turner_excluded_domains":["x.com",null,42,{},"private.test"]}"#.utf8)
+        var config = try JSONDecoder().decode(AppConfig.self, from: data)
+        #expect(config.timeTurnerExcludedDomains == ["x.com", "private.test", ""])
+        let damaged = TimeTurnerWebsitePrivacy(exclusions: config.timeTurnerExcludedDomains)
+        #expect(!damaged.permits(url: "https://safe.test"))
+
+        // Remove the invalid row as in Settings, save, and reopen the configuration.
+        config.timeTurnerExcludedDomains.removeAll { $0 == "" }
+        let reopened = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        let repaired = TimeTurnerWebsitePrivacy(exclusions: reopened.timeTurnerExcludedDomains)
+        #expect(!repaired.permits(url: "https://x.com/home"))
+        #expect(!repaired.permits(url: "https://sub.private.test"))
+        #expect(repaired.permits(url: "https://safe.test"))
+    }
+
     @Test func displayPrivacyChecksSecureFieldsInTheSecondWindow() {
         let focused = CGRect(x: 10, y: 10, width: 400, height: 240)
         let other = focused.offsetBy(dx: 420, dy: 0)

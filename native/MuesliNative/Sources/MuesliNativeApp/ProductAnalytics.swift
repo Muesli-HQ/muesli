@@ -4,17 +4,17 @@ import Foundation
 /// cannot be passed through this API. SDK work runs on a bounded utility queue.
 enum AnalyticsFeature: String, Sendable, CaseIterable {
     case onboarding, model_setup, dictation, meeting, meeting_transcription, meeting_summary
-    case chat, quill, computer_use, cotypist, time_turner, recap, search, workflow
+    case chat, quill, computer_use, autoType = "cotypist", time_turner, recap, search, workflow
     case cleanup, bridge, icloud_sync, vidshot, meeting_video, meeting_people, streaming_dictation
 }
 enum AnalyticsOutcome: String, Sendable { case success, cancelled, failed, blocked, discarded, partial }
 enum AnalyticsField: String, Sendable {
     case stage, mode, source, delivery, saved, action, scope, cleanup, route, results, opened
     case during_meeting, people_viewed
-    case shown, accepted, dismissed, feature, attempt_kind
+    case shown, accepted, dismissed, feature, attempt_kind, system_audio_status
 }
 enum AnalyticsValue: String, Sendable {
-    case buffered, native_stream, parakeet, whisper, bodhan
+    case buffered, native_stream, parakeet, whisper, bodhan, cohere
     case capture, transcription, generation, delivery, storage, setup, permission, download, load
     case hold, toggle, rewrite, question, settings, desktop, manual, live, imported, postprocess
     case yes, no, unknown, success, failed, blocked, cancelled, partial, discarded
@@ -22,6 +22,7 @@ enum AnalyticsValue: String, Sendable {
     case zero, one, two_to_five, six_to_twenty, over_twenty
     case dictionary, formatting, bridge, sync, recap, time_turner
     case microphone, accessibility, input_monitoring, welcome, use_case, models, complete, discovery, link, reconnect, reset
+    case active, silent, no_callbacks, format_error
 }
 struct AnalyticsModel: Sendable, Equatable {
     let provider: String
@@ -34,13 +35,13 @@ struct AnalyticsModel: Sendable, Equatable {
 }
 /// These categories are the only Chat source metadata that can leave the app.
 enum ChatAnalyticsSource: String, Hashable, Sendable {
-    case meeting, dictation, command, quill, cotypist, screen_history, chat, recap, vidshot
+    case meeting, dictation, command, quill, autoType = "cotypist", screen_history, chat, recap, vidshot
     case image, pdf, markdown, text
 
     // Keys come from the validated SQL plan, never from raw model arguments.
     static let sqlTables: [String: Self] = [
         "meetings": .meeting, "dictations": .dictation, "commands": .command,
-        "quill": .quill, "cotypist": .cotypist, "screens": .screen_history,
+        "quill": .quill, "cotypist": .autoType, "screens": .screen_history,
         "chats": .chat, "recaps": .recap, "vidshots": .vidshot,
     ]
 }
