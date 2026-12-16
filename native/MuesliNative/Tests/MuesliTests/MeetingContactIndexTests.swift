@@ -252,6 +252,106 @@ struct MeetingContactIndexTests {
         #expect(you?.isSelf == true)
     }
 
+    @Test("roster deduplication preserves same-name people with conflicting emails or personIDs")
+    func rosterPreservesConflictingEmailsAndPersonIDs() async throws {
+        let dbURL = makeTemporaryDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: dbURL.deletingLastPathComponent()) }
+        let store = DictationStore(databaseURL: dbURL)
+        try store.migrateIfNeeded()
+
+        let start = Date(timeIntervalSince1970: 1_785_500_000)
+        let meetingID = try store.insertMeeting(
+            title: "All Hands",
+            calendarEventID: nil,
+            startTime: start,
+            endTime: start.addingTimeInterval(1800),
+            rawTranscript: "",
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        // Two distinct people who share the display name "Alex Lee" with different emails.
+        try store.attachCalendarMeetingParticipants(
+            meetingID: meetingID,
+            participants: [
+                MeetingParticipantDraft(
+                    participantIdentifier: "email:alex.one@acme.test",
+                    displayName: "Alex Lee",
+                    emailAddress: "alex.one@acme.test"
+                ),
+                MeetingParticipantDraft(
+                    participantIdentifier: "email:alex.two@acme.test",
+                    displayName: "Alex Lee",
+                    emailAddress: "alex.two@acme.test"
+                ),
+            ]
+        )
+
+        // Two distinct email-less people in Rolodex who share the display name "Sam Patel"
+        // with different personIDs (inserted in prior meetings).
+        let earlierMeetingID = try store.insertMeeting(
+            title: "Earlier Sync",
+            calendarEventID: nil,
+            startTime: start.addingTimeInterval(-3600),
+            endTime: start.addingTimeInterval(-3000),
+            rawTranscript: "",
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        try store.attachMeetingParticipant(
+            meetingID: earlierMeetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "manual:sam-1",
+                displayName: "Sam Patel",
+                personID: "person:sam-1"
+            )
+        )
+        try store.attachMeetingParticipant(
+            meetingID: earlierMeetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "manual:sam-2",
+                displayName: "Sam Patel",
+                personID: "person:sam-2"
+            )
+        )
+
+        // Contacts adds a third distinct "Alex Lee" with a third email, plus a matching email
+        // for alex.one@acme.test (which MUST still deduplicate) and a single email-less match
+        // for Jordan Kim.
+        let reader = FakeAuthorizedContactsReader(
+            status: .authorized,
+            records: [
+                AuthorizedContactRecord(displayName: "Alex Lee", emails: ["alex.one@acme.test"]),
+                AuthorizedContactRecord(displayName: "Alex Lee", emails: ["alex.three@partner.test"]),
+                AuthorizedContactRecord(displayName: "Jordan Kim", emails: ["jordan@acme.test"]),
+                AuthorizedContactRecord(displayName: "Jordan Kim", emails: []),
+            ]
+        )
+        let index = MeetingContactIndex(
+            contactsReader: reader,
+            selfFullNameProvider: { "Pranav Hari" }
+        )
+
+        let roster = await index.loadRosterSnapshot(meetingID: meetingID, store: store)
+
+        let alexEntries = roster.filter { $0.displayName == "Alex Lee" }
+        let alexEmails = Set(alexEntries.compactMap(\.email))
+        #expect(alexEntries.count == 3)
+        #expect(alexEmails == ["alex.one@acme.test", "alex.two@acme.test", "alex.three@partner.test"])
+
+        let samEntries = roster.filter { $0.displayName == "Sam Patel" }
+        let samIDs = Set(samEntries.compactMap(\.personID))
+        #expect(samEntries.count == 2)
+        #expect(samIDs.count == 2)
+
+        // Single compatible email-less entry still merges cleanly with its email-bearing twin.
+        let jordanEntries = roster.filter { $0.displayName == "Jordan Kim" }
+        #expect(jordanEntries.count == 1)
+        #expect(jordanEntries.first?.email == "jordan@acme.test")
+    }
+
     // MARK: - MeetingSpeakerObservationCollector Tests
 
     @Test("pause and resume preserve active meeting clock continuity and increment epochID")
@@ -354,22 +454,29 @@ struct MeetingContactIndexTests {
 
     @Test("strict 1-in-flight guard drops overlapping poll requests while a capture is running")
     func oneInFlightBackpressure() async {
+        struct BackpressureSyncState {
+            var hasEntered: Bool = false
+            var waiter: CheckedContinuation<Void, Never>?
+            var releaseGate: CheckedContinuation<Void, Never>?
+        }
+
         let clock = FakeClock()
         let box = CGRect(x: 0.1, y: 0.15, width: 0.25, height: 0.08)
         let captureCount = OSAllocatedUnfairLock(initialState: 0)
-        let gate = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
-        let entered = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+        let syncState = OSAllocatedUnfairLock(initialState: BackpressureSyncState())
 
         let collector = MeetingSpeakerObservationCollector(
             captureWindowImage: { _ in
                 captureCount.withLock { $0 += 1 }
                 await withCheckedContinuation { continuation in
-                    gate.withLock { $0 = continuation }
-                    entered.withLock { cont -> CheckedContinuation<Void, Never>? in
-                        let pending = cont
-                        cont = nil
+                    let waiterToResume = syncState.withLock { state -> CheckedContinuation<Void, Never>? in
+                        state.hasEntered = true
+                        state.releaseGate = continuation
+                        let pending = state.waiter
+                        state.waiter = nil
                         return pending
-                    }?.resume()
+                    }
+                    waiterToResume?.resume()
                 }
                 return makeCollectorTestImage(background: (30, 30, 30), highlightBox: box)
             },
@@ -387,11 +494,15 @@ struct MeetingContactIndexTests {
 
         let enteredCapture = Task {
             await withCheckedContinuation { continuation in
-                let alreadyEntered = gate.withLock { $0 != nil }
-                if alreadyEntered {
+                let shouldResumeImmediately = syncState.withLock { state -> Bool in
+                    if state.hasEntered {
+                        return true
+                    }
+                    state.waiter = continuation
+                    return false
+                }
+                if shouldResumeImmediately {
                     continuation.resume()
-                } else {
-                    entered.withLock { $0 = continuation }
                 }
             }
         }
@@ -405,11 +516,12 @@ struct MeetingContactIndexTests {
         #expect(captureCount.withLock { $0 } == 1)
 
         // Release first capture and confirm it completes cleanly.
-        gate.withLock { cont -> CheckedContinuation<Void, Never>? in
-            let pending = cont
-            cont = nil
+        let gateToResume = syncState.withLock { state -> CheckedContinuation<Void, Never>? in
+            let pending = state.releaseGate
+            state.releaseGate = nil
             return pending
-        }?.resume()
+        }
+        gateToResume?.resume()
 
         let firstResult = await firstPoll.value
         #expect(firstResult == true)
@@ -616,7 +728,8 @@ struct MeetingContactIndexTests {
         #expect(selected?.window.windowID == 11)
         #expect(selected?.inferredPlatform == .zoom)
 
-        // Generic browser video title still selects frontmost Chrome with nil platform (strict fallback).
+        // Generic browser video title without call-platform keywords is skipped by default
+        // (allowGenericBrowserFallback == false) so silent initial polls never capture unrelated tabs.
         let genericBrowser = [
             SpeakerWindowDescriptor(
                 windowID: 12,
@@ -628,14 +741,24 @@ struct MeetingContactIndexTests {
             ),
             windows[0],
         ]
-        let genericSelected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+        let genericDisallowed = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
             from: genericBrowser,
             candidate: nil,
             frontmostPID: 200,
             excludedBundleIDs: []
         )
-        #expect(genericSelected?.window.windowID == 12)
-        #expect(genericSelected?.inferredPlatform == nil)
+        #expect(genericDisallowed == nil)
+
+        // Once confirmed remote speech enables Tier 5, frontmost Chrome is selected with nil platform.
+        let genericAllowed = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+            from: genericBrowser,
+            candidate: nil,
+            frontmostPID: 200,
+            excludedBundleIDs: [],
+            allowGenericBrowserFallback: true
+        )
+        #expect(genericAllowed?.window.windowID == 12)
+        #expect(genericAllowed?.inferredPlatform == nil)
 
         // Idle background WhatsApp/Slack alone without frontmost or Call/Huddle title is skipped.
         let idleOnly = [windows[0]]
@@ -646,6 +769,62 @@ struct MeetingContactIndexTests {
             excludedBundleIDs: []
         )
         #expect(idleSelected == nil)
+    }
+
+    @Test("pollOnce gates Tier 5 generic browser fallback on confirmed remote speech rather than initial window")
+    func pollOnceGatesGenericBrowserFallbackOnRemoteSpeech() async {
+        let clock = FakeClock()
+        let box = CGRect(x: 0.1, y: 0.15, width: 0.25, height: 0.08)
+        let observedFallbackFlags = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+
+        let genericChromeWindow = SpeakerWindowDescriptor(
+            windowID: 30,
+            bundleID: "com.google.Chrome",
+            processID: 200,
+            title: "Quarterly Roadmap - Docs - Google Chrome",
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            windowLayer: 0
+        )
+
+        let collector = MeetingSpeakerObservationCollector(
+            captureWindowPayload: { candidate, allowGenericBrowserFallback in
+                observedFallbackFlags.withLock { $0.append(allowGenericBrowserFallback) }
+                guard let selected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+                    from: [genericChromeWindow],
+                    candidate: candidate,
+                    frontmostPID: 200,
+                    excludedBundleIDs: [],
+                    allowGenericBrowserFallback: allowGenericBrowserFallback
+                ) else {
+                    return nil
+                }
+                return MeetingSpeakerObservationCollector.CapturedWindowPayload(
+                    image: makeCollectorTestImage(background: (40, 40, 40), highlightBox: box),
+                    platform: selected.inferredPlatform,
+                    bundleID: selected.window.bundleID
+                )
+            },
+            recognizeText: { _, _ in
+                [OCRTextObservation(text: "Alice Chen", normalizedBox: box, confidence: 0.95)]
+            },
+            hasScreenPermission: { true },
+            thermalStateProvider: { .nominal },
+            contentPrivacyPermits: { true },
+            nowProvider: { clock.now() }
+        )
+
+        await collector.start(candidate: nil, useCoreAudioTap: true, startBackgroundLoop: false)
+
+        // Silent initial startup poll: inInitialWindow == true, recentRemoteSpeech == false -> Tier 5 blocked!
+        clock.advance(by: 1.0)
+        #expect(await collector.pollOnce() == false)
+        #expect(observedFallbackFlags.withLock { $0 } == [false])
+
+        // Once remote speech arrives, recentRemoteSpeech == true -> Tier 5 enabled and frame captured!
+        clock.advance(by: 2.0)
+        collector.noteRemoteSpeechActivity()
+        #expect(await collector.pollOnce() == true)
+        #expect(observedFallbackFlags.withLock { $0 } == [false, true])
     }
 
     @Test("window selector prefers dedicated Zoom desktop over browser and skips private browser windows")

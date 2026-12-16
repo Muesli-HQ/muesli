@@ -352,11 +352,23 @@ enum MeetingSpeakerAttributionPipeline {
     }
 
     static let persistedCallScreenOCRHeader = "Call window OCR timeline:"
+    static let maxCallScreenOCRLinesPerFrame = 12
+
+    private static let timestampedSpeakerLinePattern = try! NSRegularExpression(
+        pattern: #"^(\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+)([^:\r\n]+):"#
+    )
+    private static let metricCountTokenPattern = try! NSRegularExpression(
+        pattern: #"(?:^|\s)\d+(?:\.\d+)?[kmb](?:\s|$)"#,
+        options: .caseInsensitive
+    )
 
     /// Formats captured call-window OCR frames into a compact, diff-compressed, timestamped
     /// timeline suitable for the meeting summarizer LLM (no brittle chrome blocklists).
+    /// When `meetingStart` is supplied, timestamps use the exact same local wall-clock
+    /// `[HH:mm:ss]` format as `TranscriptFormatter.merge`; otherwise falls back to elapsed `[HH:mm:ss]`.
     static func formatCallScreenOCR(
         from frames: [CapturedSpeakerFrame],
+        meetingStart: Date? = nil,
         maxCharacters: Int = MeetingSummaryClient.callScreenOCRMaxCharacters
     ) -> String {
         guard !frames.isEmpty, maxCharacters > 0 else { return "" }
@@ -366,13 +378,21 @@ enum MeetingSpeakerAttributionPipeline {
             .sorted { $0.meetingOffsetSeconds < $1.meetingOffsetSeconds }
         guard !ordered.isEmpty else { return "" }
 
-        var seenFoldedLines: Set<String> = []
+        let wallClockFormatter: DateFormatter? = meetingStart.map { _ in
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "HH:mm:ss"
+            return formatter
+        }
+
+        var previousEmittedFoldedLines: Set<String> = []
         var lastHighlightedKey: String = ""
         var lastHighlightEmitOffset: TimeInterval = -.infinity
         var outputLines: [String] = []
         var totalChars = 0
 
-        for (index, frame) in ordered.enumerated() {
+        for frame in ordered {
             var frameUniqueLines: [(text: String, highlighted: Bool)] = []
             var seenInFrame: Set<String> = []
             var highlightedTexts: [String] = []
@@ -393,28 +413,39 @@ enum MeetingSpeakerAttributionPipeline {
 
             guard !frameUniqueLines.isEmpty else { continue }
 
-            let newlySeen = frameUniqueLines.filter { !seenFoldedLines.contains($0.text.lowercased()) }
-            for item in frameUniqueLines {
-                seenFoldedLines.insert(item.text.lowercased())
-            }
+            let isFirstEmitted = outputLines.isEmpty
+            let currentFolded = Set(frameUniqueLines.map { $0.text.lowercased() })
+            let newlyVisible = frameUniqueLines.filter { !previousEmittedFoldedLines.contains($0.text.lowercased()) }
+            // Also detect significant reductions (e.g. gallery view switching to solo speaker view)
+            // without churning on single-line OCR flicker in a large static gallery.
+            let significantReduction = !previousEmittedFoldedLines.isEmpty
+                && currentFolded != previousEmittedFoldedLines
+                && currentFolded.count * 2 <= previousEmittedFoldedLines.count
 
             let highlightKey = highlightedTexts.map { $0.lowercased() }.sorted().joined(separator: "|")
             let highlightChanged = !highlightKey.isEmpty && highlightKey != lastHighlightedKey
             let highlightHeartbeat = !highlightKey.isEmpty
                 && (frame.meetingOffsetSeconds - lastHighlightEmitOffset) >= 20.0
 
-            let shouldEmit = (index == 0) || !newlySeen.isEmpty || highlightChanged || highlightHeartbeat
+            let shouldEmitLines = isFirstEmitted || !newlyVisible.isEmpty || significantReduction
+            let shouldEmit = shouldEmitLines || highlightChanged || highlightHeartbeat
             guard shouldEmit else { continue }
 
-            let timestamp = formatTimestamp(frame.meetingOffsetSeconds)
+            let timestamp = formatFrameTimestamp(
+                offsetSeconds: frame.meetingOffsetSeconds,
+                meetingStart: meetingStart,
+                wallClockFormatter: wallClockFormatter
+            )
             let line: String
-            if index == 0 || !newlySeen.isEmpty {
-                let items = (index == 0 ? frameUniqueLines : newlySeen).map { item in
+            if shouldEmitLines {
+                let sourceItems = (isFirstEmitted || newlyVisible.isEmpty) ? frameUniqueLines : newlyVisible
+                let cappedItems = capFrameItems(sourceItems, limit: maxCallScreenOCRLinesPerFrame)
+                let items = cappedItems.map { item in
                     item.highlighted ? "\(item.text) [highlighted]" : item.text
                 }
                 var body = items.joined(separator: " | ")
-                if !highlightedTexts.isEmpty && index > 0 {
-                    let alreadyTagged = newlySeen.contains(where: \.highlighted)
+                if !highlightedTexts.isEmpty && !isFirstEmitted {
+                    let alreadyTagged = cappedItems.contains(where: \.highlighted)
                     if !alreadyTagged {
                         body += " | [highlighted: \(highlightedTexts.joined(separator: ", "))]"
                     }
@@ -431,6 +462,9 @@ enum MeetingSpeakerAttributionPipeline {
             outputLines.append(line)
             totalChars += addedChars
 
+            if shouldEmitLines {
+                previousEmittedFoldedLines = currentFolded
+            }
             if !highlightKey.isEmpty {
                 lastHighlightedKey = highlightKey
                 lastHighlightEmitOffset = frame.meetingOffsetSeconds
@@ -438,6 +472,24 @@ enum MeetingSpeakerAttributionPipeline {
         }
 
         return outputLines.joined(separator: "\n")
+    }
+
+    private static func capFrameItems(
+        _ items: [(text: String, highlighted: Bool)],
+        limit: Int
+    ) -> [(text: String, highlighted: Bool)] {
+        guard items.count > limit else { return items }
+        var selectedIndices: Set<Int> = []
+        selectedIndices.reserveCapacity(limit)
+        for (idx, item) in items.enumerated() where item.highlighted {
+            if selectedIndices.count >= limit { break }
+            selectedIndices.insert(idx)
+        }
+        for idx in items.indices where !selectedIndices.contains(idx) {
+            if selectedIndices.count >= limit { break }
+            selectedIndices.insert(idx)
+        }
+        return selectedIndices.sorted().map { items[$0] }
     }
 
     /// Combines existing `ScreenContextCapture` visual context with the compact call-window OCR
@@ -486,14 +538,16 @@ enum MeetingSpeakerAttributionPipeline {
         }
 
         let baseRoster = rosterCandidates(from: rosterEntries)
-        let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
+        // Snapshot original transcript labels once so mappings never match or cascade through mutated labels.
+        let originalLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
         var labelByFolded: [String: String] = [:]
-        for label in transcriptLabels {
+        for label in originalLabels {
             let folded = foldName(label)
             if !folded.isEmpty, labelByFolded[folded] == nil {
                 labelByFolded[folded] = label
             }
         }
+        let originalFoldedLabels = Set(labelByFolded.keys)
 
         var existingByFoldedKey: [String: MeetingSpeakerAttribution] = [:]
         var existingByFoldedDisplay: [String: MeetingSpeakerAttribution] = [:]
@@ -502,8 +556,8 @@ enum MeetingSpeakerAttributionPipeline {
             existingByFoldedDisplay[foldName(attr.displayName)] = attr
         }
 
-        var updatedTranscript = rawTranscript
         var appliedOverrides: [String: String] = [:]
+        var assignedFoldedTargets: Set<String> = []
         var attributions: [MeetingSpeakerAttribution] = []
         var attributedNamesForParticipants: [String] = []
 
@@ -525,13 +579,7 @@ enum MeetingSpeakerAttributionPipeline {
                 continue
             }
 
-            let sanitizedName = SpeakerTranscriptRewriter.sanitizeReplacementLabel(mapping.name)
-            guard !sanitizedName.isEmpty,
-                  !SpeakerRenameContext.isGenericSpeakerLabel(sanitizedName),
-                  foldName(sanitizedName) != "you",
-                  foldName(sanitizedName) != "me",
-                  foldName(sanitizedName) != "others",
-                  !OCRNameplateParser.isSelfName(sanitizedName, roster: baseRoster) else {
+            guard let sanitizedName = validatedLLMPersonName(mapping.name, roster: baseRoster) else {
                 continue
             }
 
@@ -544,22 +592,32 @@ enum MeetingSpeakerAttributionPipeline {
             guard !finalName.isEmpty else { continue }
 
             let foldedFinal = foldName(finalName)
+            guard !foldedFinal.isEmpty else { continue }
+
             if let prior,
                prior.rejectedNames.contains(where: { foldName($0) == foldedFinal }) {
                 continue
             }
 
+            // Collision safety: do not remap onto another distinct speaker label already in
+            // originalLabels, and do not collapse two distinct speakers onto the same target name.
             guard appliedOverrides[actualLabel] == nil else { continue }
-
-            if actualLabel != finalName {
-                updatedTranscript = SpeakerTranscriptRewriter.replaceSpeakerLabel(
-                    in: updatedTranscript,
-                    from: actualLabel,
-                    to: finalName
-                )
+            if foldedFinal != foldedLabel && originalFoldedLabels.contains(foldedFinal) {
+                continue
             }
+            guard assignedFoldedTargets.insert(foldedFinal).inserted else { continue }
+
             appliedOverrides[actualLabel] = finalName
             attributedNamesForParticipants.append(finalName)
+
+            let resolvedPersonID: String?
+            if let matchedRoster {
+                resolvedPersonID = matchedRoster.personID
+            } else if let prior, foldName(prior.displayName) == foldedFinal {
+                resolvedPersonID = prior.personID
+            } else {
+                resolvedPersonID = nil
+            }
 
             let speakerKey = prior?.speakerKey ?? actualLabel
             attributions.append(MeetingSpeakerAttribution(
@@ -567,10 +625,16 @@ enum MeetingSpeakerAttributionPipeline {
                 displayName: finalName,
                 source: .llmSummarizer,
                 confidence: 0.95,
-                personID: matchedRoster?.personID ?? prior?.personID,
+                personID: resolvedPersonID,
                 rejectedNames: prior?.rejectedNames ?? []
             ))
         }
+
+        // Single-pass simultaneous rewrite so mappings can never cascade into double-rewrites.
+        let updatedTranscript = replaceSpeakerLabelsSimultaneously(
+            in: rawTranscript,
+            overrides: appliedOverrides
+        )
 
         // Build verified discovered participants strictly from the LLM's clean participant list
         // (+ attributed speaker names), canonicalizing against Calendar/Contacts/Rolodex.
@@ -579,15 +643,7 @@ enum MeetingSpeakerAttributionPipeline {
         let candidateNames = payload.participants + attributedNamesForParticipants
 
         for rawName in candidateNames {
-            let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(rawName)
-            let folded = foldName(sanitized)
-            guard !sanitized.isEmpty,
-                  !folded.isEmpty,
-                  folded != "you",
-                  folded != "me",
-                  folded != "others",
-                  !SpeakerRenameContext.isGenericSpeakerLabel(sanitized),
-                  !OCRNameplateParser.isSelfName(sanitized, roster: baseRoster) else {
+            guard let sanitized = validatedLLMPersonName(rawName, roster: baseRoster) else {
                 continue
             }
 
@@ -628,6 +684,101 @@ enum MeetingSpeakerAttributionPipeline {
             attributions: attributions.sorted { $0.speakerKey < $1.speakerKey },
             discoveredParticipants: sortedParticipants
         )
+    }
+
+    /// Validates an LLM-returned speaker or participant string against prompt injection,
+    /// UI chrome, URLs, timestamps, generic speaker labels, and self-identities.
+    private static func validatedLLMPersonName(
+        _ rawName: String,
+        roster: [SpeakerRosterCandidate]
+    ) -> String? {
+        guard !rawName.contains(where: \.isNewline),
+              !rawName.contains("<"),
+              !rawName.contains(">"),
+              !OCRNameplateParser.isSelfTagged(rawName),
+              let cleaned = OCRNameplateParser.cleanNameplate(rawName) else {
+            return nil
+        }
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(cleaned)
+        let folded = foldName(sanitized)
+        let sanitizedRange = NSRange(sanitized.startIndex..., in: sanitized)
+        guard !sanitized.isEmpty,
+              !folded.isEmpty,
+              metricCountTokenPattern.firstMatch(in: sanitized, range: sanitizedRange) == nil,
+              !SpeakerRenameContext.isGenericSpeakerLabel(sanitized),
+              folded != "you",
+              folded != "me",
+              folded != "others",
+              !OCRNameplateParser.isSelfName(sanitized, roster: roster) else {
+            return nil
+        }
+        return sanitized
+    }
+
+    /// Applies multiple `[HH:mm:ss] <label>:` rewrites in a single simultaneous pass over
+    /// `transcript` so chained mappings (e.g. `A -> B`, `B -> C`) never double-rewrite a line.
+    static func replaceSpeakerLabelsSimultaneously(
+        in transcript: String,
+        overrides: [String: String]
+    ) -> String {
+        guard !transcript.isEmpty, !overrides.isEmpty else { return transcript }
+
+        var sanitizedOverrides: [String: String] = [:]
+        sanitizedOverrides.reserveCapacity(overrides.count)
+        for (rawSource, rawTarget) in overrides {
+            let source = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = SpeakerTranscriptRewriter.sanitizeReplacementLabel(rawTarget)
+            guard !source.isEmpty, !target.isEmpty, source != target else { continue }
+            sanitizedOverrides[source] = target
+        }
+        guard !sanitizedOverrides.isEmpty else { return transcript }
+
+        var output = ""
+        output.reserveCapacity(transcript.count)
+
+        var cursor = transcript.startIndex
+        while cursor < transcript.endIndex {
+            let lineEnd = transcript[cursor...].firstIndex(where: { $0 == "\r\n" || $0 == "\n" || $0 == "\r" }) ?? transcript.endIndex
+            let line = String(transcript[cursor..<lineEnd])
+
+            let range = NSRange(line.startIndex..., in: line)
+            if let match = timestampedSpeakerLinePattern.firstMatch(in: line, range: range),
+               match.numberOfRanges > 2,
+               let prefixRange = Range(match.range(at: 1), in: line),
+               let labelRange = Range(match.range(at: 2), in: line) {
+                let existingLabel = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
+                if let replacement = sanitizedOverrides[existingLabel] {
+                    let suffixStart = line.index(after: labelRange.upperBound)
+                    output.append("\(line[prefixRange])\(replacement):\(line[suffixStart...])")
+                } else {
+                    output.append(line)
+                }
+            } else {
+                output.append(line)
+            }
+
+            if lineEnd < transcript.endIndex {
+                let nextIndex = transcript.index(after: lineEnd)
+                output.append(contentsOf: transcript[lineEnd..<nextIndex])
+                cursor = nextIndex
+            } else {
+                break
+            }
+        }
+
+        return output
+    }
+
+    private static func formatFrameTimestamp(
+        offsetSeconds: TimeInterval,
+        meetingStart: Date?,
+        wallClockFormatter: DateFormatter?
+    ) -> String {
+        if let meetingStart, let wallClockFormatter {
+            let timestamp = meetingStart.addingTimeInterval(max(0, offsetSeconds))
+            return wallClockFormatter.string(from: timestamp)
+        }
+        return formatTimestamp(offsetSeconds)
     }
 
     private static func formatTimestamp(_ seconds: TimeInterval) -> String {

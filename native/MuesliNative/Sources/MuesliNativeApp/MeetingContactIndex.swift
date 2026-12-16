@@ -301,7 +301,8 @@ actor MeetingContactIndex {
         let selfMatcher: SelfIdentityMatcher
         private(set) var entries: [ContactRosterEntry] = []
         private var indexByEmail: [String: Int] = [:]
-        private var indexByName: [String: Int] = [:]
+        private var indexByPersonID: [String: Int] = [:]
+        private var indicesByName: [String: [Int]] = [:]
 
         init(selfMatcher: SelfIdentityMatcher) {
             self.selfMatcher = selfMatcher
@@ -326,10 +327,18 @@ actor MeetingContactIndex {
                 value = value.lowercased()
                 return value.contains("@") ? value : nil
             }
+            let normalizedPersonID: String? = personID.flatMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
             let normalizedName = SelfIdentityMatcher.normalize(trimmedName)
             let isSelf = selfMatcher.isSelf(displayName: trimmedName, email: normalizedEmail)
 
-            if let existingIndex = matchingIndex(normalizedEmail: normalizedEmail, normalizedName: normalizedName) {
+            if let existingIndex = matchingIndex(
+                normalizedEmail: normalizedEmail,
+                normalizedPersonID: normalizedPersonID,
+                normalizedName: normalizedName
+            ) {
                 let existing = entries[existingIndex]
                 // Upgrade an email-only display name (e.g. from a calendar invite) when a
                 // Rolodex or Apple Contact entry supplies a real human name for that email.
@@ -341,7 +350,7 @@ actor MeetingContactIndex {
                     upgradedName = existing.displayName
                 }
                 let mergedEmail = existing.email ?? normalizedEmail
-                let mergedPersonID = existing.personID ?? personID
+                let mergedPersonID = existing.personID ?? normalizedPersonID
                 let mergedIsSelf = existing.isSelf || isSelf
                 let merged = ContactRosterEntry(
                     displayName: upgradedName,
@@ -352,7 +361,8 @@ actor MeetingContactIndex {
                 )
                 entries[existingIndex] = merged
                 if let mergedEmail { indexByEmail[mergedEmail] = existingIndex }
-                indexByName[SelfIdentityMatcher.normalize(upgradedName)] = existingIndex
+                if let mergedPersonID { indexByPersonID[mergedPersonID] = existingIndex }
+                appendNameIndex(existingIndex, for: SelfIdentityMatcher.normalize(upgradedName))
                 return
             }
 
@@ -360,19 +370,66 @@ actor MeetingContactIndex {
             entries.append(ContactRosterEntry(
                 displayName: trimmedName,
                 email: normalizedEmail,
-                personID: personID,
+                personID: normalizedPersonID,
                 source: source,
                 isSelf: isSelf
             ))
             if let normalizedEmail { indexByEmail[normalizedEmail] = index }
-            indexByName[normalizedName] = index
+            if let normalizedPersonID { indexByPersonID[normalizedPersonID] = index }
+            appendNameIndex(index, for: normalizedName)
         }
 
-        private func matchingIndex(normalizedEmail: String?, normalizedName: String) -> Int? {
-            if let normalizedEmail, let index = indexByEmail[normalizedEmail] {
+        private mutating func appendNameIndex(_ index: Int, for normalizedName: String) {
+            var bucket = indicesByName[normalizedName] ?? []
+            if !bucket.contains(index) {
+                bucket.append(index)
+                indicesByName[normalizedName] = bucket
+            }
+        }
+
+        private func matchingIndex(
+            normalizedEmail: String?,
+            normalizedPersonID: String?,
+            normalizedName: String
+        ) -> Int? {
+            if let normalizedEmail,
+               let index = indexByEmail[normalizedEmail],
+               Self.canMerge(existing: entries[index], email: normalizedEmail, personID: normalizedPersonID) {
                 return index
             }
-            return indexByName[normalizedName]
+            if let normalizedPersonID,
+               let index = indexByPersonID[normalizedPersonID],
+               Self.canMerge(existing: entries[index], email: normalizedEmail, personID: normalizedPersonID) {
+                return index
+            }
+            if let candidates = indicesByName[normalizedName] {
+                let compatible = candidates.filter {
+                    Self.canMerge(existing: entries[$0], email: normalizedEmail, personID: normalizedPersonID)
+                }
+                if compatible.count == 1 {
+                    return compatible[0]
+                }
+            }
+            return nil
+        }
+
+        /// Never merge two entries whose known non-empty emails or `personID`s conflict.
+        private static func canMerge(
+            existing: ContactRosterEntry,
+            email normalizedEmail: String?,
+            personID normalizedPersonID: String?
+        ) -> Bool {
+            if let existingEmail = existing.email, !existingEmail.isEmpty,
+               let incomingEmail = normalizedEmail, !incomingEmail.isEmpty,
+               existingEmail != incomingEmail {
+                return false
+            }
+            if let existingID = existing.personID, !existingID.isEmpty,
+               let incomingID = normalizedPersonID, !incomingID.isEmpty,
+               existingID != incomingID {
+                return false
+            }
+            return true
         }
     }
 }

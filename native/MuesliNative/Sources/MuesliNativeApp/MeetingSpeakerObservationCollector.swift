@@ -78,7 +78,7 @@ actor MeetingSpeakerObservationCollector {
     static let initialCaptureCount = 2
 
     typealias WindowImageCapture = @Sendable (MeetingCandidate?) async -> CGImage?
-    typealias DetailedWindowImageCapture = @Sendable (MeetingCandidate?) async -> CapturedWindowPayload?
+    typealias DetailedWindowImageCapture = @Sendable (MeetingCandidate?, Bool) async -> CapturedWindowPayload?
     typealias TextRecognizer = @Sendable (CGImage, VNRequestTextRecognitionLevel) throws -> [OCRTextObservation]
 
     struct CapturedWindowPayload: @unchecked Sendable {
@@ -124,6 +124,7 @@ actor MeetingSpeakerObservationCollector {
 
     init(
         captureWindowImage: WindowImageCapture? = nil,
+        captureWindowPayload: DetailedWindowImageCapture? = nil,
         recognizeText: TextRecognizer? = nil,
         hasScreenPermission: @escaping @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() },
         thermalStateProvider: @escaping @Sendable () -> ProcessInfo.ThermalState = { ProcessInfo.processInfo.thermalState },
@@ -136,8 +137,10 @@ actor MeetingSpeakerObservationCollector {
         fingerprintSkipThreshold: Double = ActiveSpeakerHighlightDetector.defaultFingerprintSkipThreshold,
         maxCaptureWidth: Int = MeetingSpeakerObservationCollector.defaultMaxCaptureWidth
     ) {
-        if let captureWindowImage {
-            self.captureWindowPayload = { candidate in
+        if let captureWindowPayload {
+            self.captureWindowPayload = captureWindowPayload
+        } else if let captureWindowImage {
+            self.captureWindowPayload = { candidate, _ in
                 guard let image = await captureWindowImage(candidate) else { return nil }
                 return CapturedWindowPayload(
                     image: image,
@@ -146,11 +149,12 @@ actor MeetingSpeakerObservationCollector {
                 )
             }
         } else {
-            self.captureWindowPayload = { candidate in
+            self.captureWindowPayload = { candidate, allowGenericBrowserFallback in
                 await Self.captureCallWindowPayload(
                     candidate: candidate,
                     maxWidth: maxCaptureWidth,
-                    excludedBundleIDs: excludedBundleIDsProvider()
+                    excludedBundleIDs: excludedBundleIDsProvider(),
+                    allowGenericBrowserFallback: allowGenericBrowserFallback
                 )
             }
         }
@@ -342,7 +346,7 @@ actor MeetingSpeakerObservationCollector {
         let activeCandidate = candidate
         let previousFingerprint = lastFingerprint
 
-        guard let payload = await captureWindowPayload(activeCandidate) else {
+        guard let payload = await captureWindowPayload(activeCandidate, recentRemoteSpeech) else {
             noTargetWindowCount += 1
             return false
         }
@@ -579,7 +583,8 @@ actor MeetingSpeakerObservationCollector {
     private static func captureCallWindowPayload(
         candidate: MeetingCandidate?,
         maxWidth: Int,
-        excludedBundleIDs: Set<String>
+        excludedBundleIDs: Set<String>,
+        allowGenericBrowserFallback: Bool
     ) async -> CapturedWindowPayload? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         do {
@@ -589,7 +594,8 @@ actor MeetingSpeakerObservationCollector {
                 from: content.windows,
                 candidate: candidate,
                 frontmostPID: frontmostPID,
-                excludedBundleIDs: excludedBundleIDs
+                excludedBundleIDs: excludedBundleIDs,
+                allowGenericBrowserFallback: allowGenericBrowserFallback
             ) else {
                 return nil
             }
@@ -652,7 +658,8 @@ actor MeetingSpeakerObservationCollector {
         from windows: [SCWindow],
         candidate: MeetingCandidate?,
         frontmostPID: pid_t?,
-        excludedBundleIDs: Set<String>
+        excludedBundleIDs: Set<String>,
+        allowGenericBrowserFallback: Bool
     ) -> (window: SCWindow, inferredPlatform: MeetingCandidate.Platform?)? {
         var windowByID: [UInt32: SCWindow] = [:]
         var descriptors: [SpeakerWindowDescriptor] = []
@@ -676,7 +683,8 @@ actor MeetingSpeakerObservationCollector {
             from: descriptors,
             candidate: candidate,
             frontmostPID: frontmostPID,
-            excludedBundleIDs: excludedBundleIDs
+            excludedBundleIDs: excludedBundleIDs,
+            allowGenericBrowserFallback: allowGenericBrowserFallback
         ),
         let window = windowByID[selected.window.windowID] else {
             return nil
@@ -688,7 +696,8 @@ actor MeetingSpeakerObservationCollector {
         from windows: [SpeakerWindowDescriptor],
         candidate: MeetingCandidate?,
         frontmostPID: pid_t?,
-        excludedBundleIDs: Set<String>
+        excludedBundleIDs: Set<String>,
+        allowGenericBrowserFallback: Bool = false
     ) -> (window: SpeakerWindowDescriptor, inferredPlatform: MeetingCandidate.Platform?)? {
         let eligible = windows.filter { window in
             guard window.windowLayer == 0,
@@ -762,7 +771,8 @@ actor MeetingSpeakerObservationCollector {
         }
 
         // Tier 5: Frontmost eligible browser window (covers custom web meeting domains & recorded-call playback in browser).
-        if let frontmostPID {
+        // Require confirmed remote speech so silent initial polls never capture unrelated browser tabs.
+        if allowGenericBrowserFallback, let frontmostPID {
             let frontmostBrowsers = largeEligible.filter { window in
                 window.processID == frontmostPID && isBrowserBundleID(window.bundleID)
             }

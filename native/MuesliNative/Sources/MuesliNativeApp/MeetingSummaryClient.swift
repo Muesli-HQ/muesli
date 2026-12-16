@@ -289,7 +289,23 @@ enum MeetingSummaryClient {
             previousMeetingNotes: previousMeetingNotes,
             openRouterAPIKeyOverride: openRouterAPIKeyOverride
         )
-        return extractSpeakerAttribution(from: rawResponse)
+        return try extractValidatedSpeakerAttribution(
+            from: rawResponse,
+            backend: MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label
+        )
+    }
+
+    /// Extracts trailing speaker attribution metadata and rejects responses whose Markdown notes
+    /// are empty after stripping `<muesli_speaker_attribution>` so empty notes never erase a summary.
+    static func extractValidatedSpeakerAttribution(
+        from rawResponse: String,
+        backend: String
+    ) throws -> MeetingSummaryOutput {
+        let output = extractSpeakerAttribution(from: rawResponse)
+        guard !output.formattedNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MeetingSummaryError.emptyResponse(backend: backend)
+        }
+        return output
     }
 
     /// Strips any trailing `<muesli_speaker_attribution>...</muesli_speaker_attribution>`
