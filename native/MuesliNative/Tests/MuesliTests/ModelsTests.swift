@@ -2669,6 +2669,22 @@ struct AppConfigTests {
         #expect(config.enablePushToTalk)
     }
 
+    @Test("Push to Talk output follows onboarding until chosen")
+    func pushToTalkOutputFollowsOnboardingUntilChosen() throws {
+        func config(_ useCase: String, output: String? = nil) throws -> AppConfig {
+            let key = output.map { #","push_to_talk_output":"\#($0)""# } ?? ""
+            return try JSONDecoder().decode(AppConfig.self, from: Data(#"{"onboarding_use_case":"\#(useCase)"\#(key)}"#.utf8))
+        }
+        for useCase in ["voice_notes", "voice_notes_and_meetings"] { #expect(try config(useCase).resolvedPushToTalkOutput == .voiceNote) }
+        for useCase in ["dictation", "dictation_and_meetings", "meetings"] { #expect(try config(useCase).resolvedPushToTalkOutput == .paste) }
+        #expect(try config("voice_notes_and_meetings", output: "paste").resolvedPushToTalkOutput == .paste)
+        #expect(try config("dictation", output: "voice_note").resolvedPushToTalkOutput == .voiceNote)
+        let unknown = try config("voice_notes", output: "typing")
+        #expect(unknown.pushToTalkOutput == nil && unknown.resolvedPushToTalkOutput == .voiceNote)
+        let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(config("dictation"))) as? [String: Any]
+        #expect(saved?["push_to_talk_output"] == nil)
+    }
+
     @Test("scheduled meeting notifications inherit legacy detection opt-out")
     func scheduledMeetingNotificationsInheritLegacyDetectionOptOut() throws {
         let json = """

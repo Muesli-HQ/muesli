@@ -83,6 +83,10 @@ struct ShortcutsView: View {
         .onChange(of: appState.config.enablePushToTalk) { _, enabled in
             if !enabled, recordingTarget == .dictation { stopRecording() }
         }
+        .onChange(of: appState.config.resolvedPushToTalkOutput) { previous, _ in
+            if dictationShortcutMessage == previous.missingPermissionsMessage { dictationShortcutMessage = nil }
+            reconcilePushToTalkState(permissions: appState.interactionPermissionSnapshot?.onboardingSnapshot)
+        }
         .onChange(of: appState.config.enableComputerUseHotkey) { _, enabled in
             reconcileIndependentShortcutState()
             if !enabled, recordingTarget == .computerUse { stopRecording() }
@@ -160,9 +164,7 @@ struct ShortcutsView: View {
     }
 
     private var pushToTalkPermissionMessage: String {
-        PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: appState.config.resolvedOnboardingUseCase
-        ).missingPermissionsMessage
+        appState.config.resolvedPushToTalkOutput.missingPermissionsMessage
     }
 
     private typealias ShortcutTarget = ShortcutAssignment
@@ -552,9 +554,7 @@ struct ShortcutsView: View {
         }
 
         guard isPushToTalkEnabled, let permissions else { return }
-        let profile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: appState.config.resolvedOnboardingUseCase
-        )
+        let profile = appState.config.resolvedPushToTalkOutput
         if profile.hasRequiredPermissions(permissions) {
             if dictationShortcutMessage == profile.missingPermissionsMessage {
                 dictationShortcutMessage = nil

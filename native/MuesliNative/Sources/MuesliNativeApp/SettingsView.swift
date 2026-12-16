@@ -1971,6 +1971,14 @@ struct SettingsView: View {
             dictationModelSettingsSection
 
             settingsSection("Transcription") {
+                settingsRow("Dictation output",
+                    description: "Paste puts the text at your cursor and needs Accessibility. Voice notes are saved to your history without pasting.") {
+                    VStack(alignment: .trailing, spacing: MuesliTheme.spacing4) {
+                        settingsControl("push_to_talk_output").frame(height: 24)
+                        if !accessibilityGranted { Button("Review access") { controller.showPermissionsSettings() } }
+                    }
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow(
                     "Microphone",
                     description: "Automatic uses system input, or Mac mic with AirPods."

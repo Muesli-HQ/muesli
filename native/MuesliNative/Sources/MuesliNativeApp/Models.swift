@@ -2439,6 +2439,7 @@ struct AppConfig: Codable, Equatable {
 
     var dictationHotkey: HotkeyConfig = .default
     var enablePushToTalk: Bool = true
+    var pushToTalkOutput: PushToTalkOutput? = nil // nil follows the onboarding choice
     var quilHotkey: HotkeyConfig = .quilDefault
     var enableQuilMode: Bool = false
     var computerUseHotkey: HotkeyConfig = .computerUseDefault
@@ -2674,6 +2675,7 @@ struct AppConfig: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case dictationHotkey = "dictation_hotkey"
         case enablePushToTalk = "enable_push_to_talk"
+        case pushToTalkOutput = "push_to_talk_output"
         case quilHotkey = "quil_hotkey"
         case enableQuilMode = "enable_quil_mode"
         case computerUseHotkey = "computer_use_hotkey"
@@ -3092,6 +3094,7 @@ struct AppConfig: Codable, Equatable {
         // behavior once, then persist future Push to Talk changes independently.
         enablePushToTalk = decodedEnablePushToTalk
             ?? OnboardingUseCase.resolved(onboardingUseCase).includesPushToTalk
+        pushToTalkOutput = try? c.decode(PushToTalkOutput.self, forKey: .pushToTalkOutput)
         userName = (try? c.decode(String.self, forKey: .userName)) ?? defaults.userName
         customMeetingTemplates = (try? c.decode([CustomMeetingTemplate].self, forKey: .customMeetingTemplates)) ?? defaults.customMeetingTemplates
         let storedWords = try? c.decode(LossyConfigEntries<StoredDictionaryEntry>.self, forKey: .customWords).values
@@ -3309,6 +3312,10 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedOnboardingUseCase: OnboardingUseCase {
         OnboardingUseCase.resolved(onboardingUseCase)
+    }
+
+    var resolvedPushToTalkOutput: PushToTalkOutput {
+        pushToTalkOutput ?? .resolved(for: resolvedOnboardingUseCase)
     }
 
     var resolvedAutoExportMarkdownContent: MeetingExportContent {

@@ -1364,9 +1364,7 @@ public final class MuesliController: NSObject {
         meetingFeatureMonitorsAllowed = canRunMainApp
 
         // Defer permission-triggering monitors until after onboarding
-        let pushToTalkPermissionProfile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: config.resolvedOnboardingUseCase
-        )
+        let pushToTalkPermissionProfile = config.resolvedPushToTalkOutput
         let pushToTalkPermissionSnapshot = currentOnboardingPermissionSnapshot()
         if PushToTalkEnablementPolicy.shouldStartDictationHotkeyMonitor(
             hasCompletedOnboarding: config.hasCompletedOnboarding,
@@ -3898,9 +3896,14 @@ public final class MuesliController: NSObject {
         guard enabled else { return nil }
         let snapshot = permissions ?? currentOnboardingPermissionSnapshot()
         let allowed = pushToTalk
-            ? PushToTalkEnablementPolicy.PermissionProfile.resolved(for: config.resolvedOnboardingUseCase).hasRequiredPermissions(snapshot)
+            ? config.resolvedPushToTalkOutput.hasRequiredPermissions(snapshot)
             : ShortcutFeatureEnablementPolicy.hasRequiredPermissions(snapshot)
         return allowed ? nil : "Grant the required microphone, Accessibility and Input Monitoring permissions in Settings first."
+    }
+
+    func pushToTalkOutputUnavailableReason(_ value: String) -> String? {
+        value == PushToTalkOutput.paste.rawValue && !currentOnboardingPermissionSnapshot().accessibility
+            ? "Grant Accessibility in System Settings to paste dictation at your cursor." : nil
     }
 
     func showPermissionsSettings() {
@@ -6696,6 +6699,7 @@ public final class MuesliController: NSObject {
             config.enableComputerUsePlanner = true
             config.onboardingUseCase = onboardingUseCase.rawValue
             config.enablePushToTalk = onboardingUseCase.includesPushToTalk
+            config.pushToTalkOutput = nil
             if let summaryBackend {
                 config.meetingSummaryBackend = summaryBackend.backend
             }
@@ -6724,9 +6728,7 @@ public final class MuesliController: NSObject {
         onboardingWindowController?.close()
         onboardingWindowController = nil
         meetingFeatureMonitorsAllowed = true
-        let pushToTalkPermissionProfile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: onboardingUseCase
-        )
+        let pushToTalkPermissionProfile = config.resolvedPushToTalkOutput
         let pushToTalkPermissionSnapshot = currentOnboardingPermissionSnapshot()
         if PushToTalkEnablementPolicy.shouldStartDictationHotkeyMonitor(
             hasCompletedOnboarding: true,
@@ -6831,6 +6833,11 @@ public final class MuesliController: NSObject {
         updatePushToTalkEnabled(true, requestPermissions: requestPermissions)
     }
 
+    func updatePushToTalkOutput(_ output: PushToTalkOutput) {
+        updateConfig { $0.pushToTalkOutput = output }
+        reconcilePushToTalkMonitorAvailability(permissions: currentOnboardingPermissionSnapshot())
+    }
+
     @discardableResult
     func updatePushToTalkEnabled(
         _ enabled: Bool,
@@ -6840,9 +6847,7 @@ public final class MuesliController: NSObject {
         let wasEnabled = config.enablePushToTalk
         let wasPending = pushToTalkEnablementIntentStore.isPending
         let snapshot = permissionSnapshot ?? currentOnboardingPermissionSnapshot()
-        let permissionProfile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: config.resolvedOnboardingUseCase
-        )
+        let permissionProfile = config.resolvedPushToTalkOutput
         let hasRequiredPermissions = permissionProfile.hasRequiredPermissions(snapshot)
         guard enabled else {
             pushToTalkEnablementIntentStore.clear()
@@ -11630,9 +11635,7 @@ public final class MuesliController: NSObject {
     private func startDictationHotkeyMonitorIfNeeded(
         permissions: OnboardingPermissionSnapshot? = nil
     ) {
-        let permissionProfile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
-            for: config.resolvedOnboardingUseCase
-        )
+        let permissionProfile = config.resolvedPushToTalkOutput
         guard PushToTalkEnablementPolicy.shouldStartDictationHotkeyMonitor(
             hasCompletedOnboarding: config.hasCompletedOnboarding,
             hasRequiredPermissions: permissionProfile.hasRequiredPermissions(
@@ -13852,10 +13855,7 @@ public final class MuesliController: NSObject {
     }
 
     private var defaultDictationOutputMode: DictationOutputMode {
-        let onboardingUseCase = config.resolvedOnboardingUseCase
-        return onboardingUseCase.includesVoiceNotes && !onboardingUseCase.includesDictation
-            ? .voiceNote
-            : .paste
+        config.resolvedPushToTalkOutput == .voiceNote ? .voiceNote : .paste
     }
 
     private func beginDictationOutput(mode: DictationOutputMode? = nil, activation: AnalyticsValue = .hold) {
