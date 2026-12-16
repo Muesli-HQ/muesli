@@ -15,7 +15,7 @@ public enum OCRNameplateParser {
         "share", "share screen", "present", "present now", "stop sharing", "stop presenting",
         "reactions", "react", "raise hand", "lower hand", "hand raised",
         "more", "more options", "more actions", "more controls",
-        "host", "co-host", "cohost", "guest", "external", "organizer", "presenter", "moderator",
+        "host", "co-host", "cohost", "guest", "external", "organizer", "presenter", "moderator", "owner",
         "meeting details", "meeting info", "meeting information", "call details", "info",
         "settings", "preferences", "view", "speaker", "speaker view", "gallery", "gallery view",
         "grid", "full screen", "fullscreen", "exit full screen", "hide self view", "show self view",
@@ -150,14 +150,239 @@ public enum OCRNameplateParser {
             text = collapseWhitespace(text)
         }
 
-        // Strip trailing non-name punctuation like ":", "|", "-", "•", keeping "." for initials and ")" for org suffixes.
+        // Strip trailing ellipsis ("…", "..", "...", "....") emitted by truncated call tiles.
+        text = stripTrailingEllipsis(text)
+
+        // Strip trailing non-name punctuation like ":", "|", "-", "•", keeping single "." for initials and ")" for org suffixes.
         while let last = text.unicodeScalars.last,
               [":", "|", "-", "–", "—", "•", "·", ",", ";", "/", "\\"].contains(String(last)) {
             text.unicodeScalars.removeLast()
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            text = stripTrailingEllipsis(text)
         }
 
+        // Strip a stray single trailing period left by OCR misreading an ellipsis on a truncated
+        // multi-character word (e.g. "Mayor Jim Myl." -> "Mayor Jim Myl"), while keeping single-letter
+        // initials ("Alice C.", "Cr Grahame W.") and honorific suffixes ("Jr.", "Sr.").
+        text = stripStrayTruncatedPeriod(text)
+
         guard isPlausibleName(text) else { return nil }
+        return text
+    }
+
+    /// Returns `true` when the raw OCR string ends with visual truncation ellipsis markers (`…`, `..`, `...`, etc.).
+    public static func hasTruncationEllipsis(_ rawText: String) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasSuffix("…") || trimmed.hasSuffix("..")
+    }
+
+    /// Alphanumeric-only, diacritic- and case-folded identity key used for deduplicating
+    /// OCR nameplate variants (handles ellipsis dot jitter and spurious whitespace splits).
+    public static func compactKey(_ name: String) -> String {
+        let folded = foldName(name)
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(folded.unicodeScalars.count)
+        for scalar in folded.unicodeScalars where CharacterSet.alphanumerics.contains(scalar) {
+            scalars.append(scalar)
+        }
+        return String(scalars)
+    }
+
+    /// Input descriptor for cross-frame OCR nameplate variant deduplication.
+    public struct ObservedNameVariant: Equatable, Sendable {
+        public let displayName: String
+        public let frameCount: Int
+        public let wasTruncated: Bool
+        public let matchedCandidate: SpeakerRosterCandidate?
+
+        public init(
+            displayName: String,
+            frameCount: Int,
+            wasTruncated: Bool = false,
+            matchedCandidate: SpeakerRosterCandidate? = nil
+        ) {
+            self.displayName = displayName
+            self.frameCount = frameCount
+            self.wasTruncated = wasTruncated
+            self.matchedCandidate = matchedCandidate
+        }
+    }
+
+    /// Canonicalized cluster produced by `deduplicateObservedVariants(_:)`.
+    public struct DeduplicatedNameCluster: Equatable, Sendable {
+        public let canonicalDisplayName: String
+        public let totalFrameCount: Int
+        public let matchedCandidate: SpeakerRosterCandidate?
+        public let memberFoldedNames: Set<String>
+
+        public init(
+            canonicalDisplayName: String,
+            totalFrameCount: Int,
+            matchedCandidate: SpeakerRosterCandidate?,
+            memberFoldedNames: Set<String>
+        ) {
+            self.canonicalDisplayName = canonicalDisplayName
+            self.totalFrameCount = totalFrameCount
+            self.matchedCandidate = matchedCandidate
+            self.memberFoldedNames = memberFoldedNames
+        }
+    }
+
+    /// Clusters cross-frame OCR nameplate variants that refer to the same on-screen tile:
+    /// 1. Exact alphanumeric compact match (collapses `"Cr Grahame W."` / `"Cr Grahame W.."` / `"Cr Mar cus Gow"` / `"Cr Marcus Gow"`).
+    /// 2. Truncated prefix match (collapses `"Cr Marcus Gow..."` into `"Cr Marcus Gower"`).
+    /// 3. OCR character-jitter match on longer tiles (Levenshtein <= 1 for compact len >= 8, <= 2 for len >= 12).
+    /// Never merges two variants matched to distinct roster people.
+    public static func deduplicateObservedVariants(
+        _ variants: [ObservedNameVariant]
+    ) -> [DeduplicatedNameCluster] {
+        guard !variants.isEmpty else { return [] }
+
+        // Prefer roster-matched, then non-truncated, then higher frame count, then longer display name.
+        let ordered = variants.sorted { lhs, rhs in
+            let lhsMatched = lhs.matchedCandidate != nil
+            let rhsMatched = rhs.matchedCandidate != nil
+            if lhsMatched != rhsMatched { return lhsMatched && !rhsMatched }
+            if lhs.wasTruncated != rhs.wasTruncated { return !lhs.wasTruncated && rhs.wasTruncated }
+            if lhs.frameCount != rhs.frameCount { return lhs.frameCount > rhs.frameCount }
+            if lhs.displayName.count != rhs.displayName.count { return lhs.displayName.count > rhs.displayName.count }
+            return lhs.displayName < rhs.displayName
+        }
+
+        struct MutableCluster {
+            var canonicalDisplayName: String
+            var compact: String
+            var wasTruncated: Bool
+            var totalFrameCount: Int
+            var bestVariantFrameCount: Int
+            var matchedCandidate: SpeakerRosterCandidate?
+            var memberFoldedNames: Set<String>
+        }
+
+        var clusters: [MutableCluster] = []
+
+        for variant in ordered {
+            let folded = foldName(variant.displayName)
+            let compact = compactKey(variant.displayName)
+            guard !folded.isEmpty, !compact.isEmpty else { continue }
+
+            if let matchIndex = clusters.firstIndex(where: { cluster in
+                // Never merge variants already bound to two different known roster people.
+                if let a = cluster.matchedCandidate, let b = variant.matchedCandidate,
+                   foldName(a.displayName) != foldName(b.displayName) {
+                    return false
+                }
+                return areLikelySameOCRVariant(
+                    compactA: cluster.compact,
+                    truncatedA: cluster.wasTruncated,
+                    compactB: compact,
+                    truncatedB: variant.wasTruncated
+                )
+            }) {
+                clusters[matchIndex].totalFrameCount += variant.frameCount
+                clusters[matchIndex].memberFoldedNames.insert(folded)
+                // Upgrade canonical label if the newly merged variant is roster-matched or fuller/more frequent
+                // while preserving non-truncated preference.
+                if clusters[matchIndex].matchedCandidate == nil, let matched = variant.matchedCandidate {
+                    clusters[matchIndex].matchedCandidate = matched
+                    clusters[matchIndex].canonicalDisplayName = matched.displayName
+                    clusters[matchIndex].compact = compactKey(matched.displayName)
+                    clusters[matchIndex].wasTruncated = false
+                } else if clusters[matchIndex].matchedCandidate == nil,
+                          clusters[matchIndex].wasTruncated == variant.wasTruncated,
+                          compact == clusters[matchIndex].compact,
+                          variant.frameCount > clusters[matchIndex].bestVariantFrameCount {
+                    clusters[matchIndex].canonicalDisplayName = variant.displayName
+                    clusters[matchIndex].bestVariantFrameCount = variant.frameCount
+                }
+            } else {
+                clusters.append(MutableCluster(
+                    canonicalDisplayName: variant.matchedCandidate?.displayName ?? variant.displayName,
+                    compact: compactKey(variant.matchedCandidate?.displayName ?? variant.displayName),
+                    wasTruncated: variant.matchedCandidate != nil ? false : variant.wasTruncated,
+                    totalFrameCount: variant.frameCount,
+                    bestVariantFrameCount: variant.frameCount,
+                    matchedCandidate: variant.matchedCandidate,
+                    memberFoldedNames: [folded]
+                ))
+            }
+        }
+
+        return clusters.map { cluster in
+            DeduplicatedNameCluster(
+                canonicalDisplayName: cluster.canonicalDisplayName,
+                totalFrameCount: cluster.totalFrameCount,
+                matchedCandidate: cluster.matchedCandidate,
+                memberFoldedNames: cluster.memberFoldedNames
+            )
+        }
+    }
+
+    static func areLikelySameOCRVariant(
+        compactA: String,
+        truncatedA: Bool,
+        compactB: String,
+        truncatedB: Bool
+    ) -> Bool {
+        guard !compactA.isEmpty, !compactB.isEmpty else { return false }
+        if compactA == compactB { return true }
+
+        let shorter = compactA.count <= compactB.count ? compactA : compactB
+        let longer = compactA.count <= compactB.count ? compactB : compactA
+        let shorterWasTruncated = compactA.count <= compactB.count ? truncatedA : truncatedB
+
+        // Truncated tile label matching a fuller label (e.g. "Cr Marcus Gow..." vs "Cr Marcus Gower").
+        if shorterWasTruncated, shorter.count >= 6, longer.hasPrefix(shorter) {
+            return true
+        }
+
+        // Single/double character Vision OCR jitter on longer tile labels (never merges short distinct names like Anna/Anne).
+        let minLen = shorter.count
+        if minLen >= 12, abs(compactA.count - compactB.count) <= 2 {
+            return levenshteinDistance(compactA, compactB, maxDistance: 2) <= 2
+        }
+        if minLen >= 8, abs(compactA.count - compactB.count) <= 1 {
+            return levenshteinDistance(compactA, compactB, maxDistance: 1) <= 1
+        }
+        return false
+    }
+
+    private static let preservedTrailingPeriodSuffixes: Set<String> = [
+        "jr", "sr", "phd", "md", "esq", "inc", "ltd",
+    ]
+
+    private static func stripTrailingEllipsis(_ input: String) -> String {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            if text.hasSuffix("…") {
+                text.removeLast()
+                text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            if text.hasSuffix("..") {
+                while text.hasSuffix(".") {
+                    text.removeLast()
+                }
+                text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+        return text
+    }
+
+    private static func stripStrayTruncatedPeriod(_ input: String) -> String {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasSuffix("."), !text.hasSuffix("..") else { return text }
+        let withoutDot = String(text.dropLast())
+        guard let lastToken = withoutDot.split(whereSeparator: \.isWhitespace).last else { return text }
+        let tokenString = String(lastToken)
+        let lettersOnly = tokenString.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+        // Keep single-letter initials ("W.", "C.", "J.") and known suffixes ("Jr.", "Sr.", "PhD.").
+        guard lettersOnly >= 2, !preservedTrailingPeriodSuffixes.contains(tokenString.lowercased()) else {
+            return text
+        }
+        text = withoutDot.trimmingCharacters(in: .whitespacesAndNewlines)
         return text
     }
 

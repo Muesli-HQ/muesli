@@ -476,4 +476,112 @@ struct MeetingSpeakerIntegrationTests {
         )
         #expect(nextFallback == "Speaker 3")
     }
+
+    @Test("deduplicates Zoom gallery ellipsis jitter, whitespace splits, and 1-char OCR typos while pooling active-speaker votes")
+    func deduplicatesZoomGalleryJitterAndPoolsVotes() {
+        let diarizationSegments = [
+            makeDiarizationSegment(speakerId: "1", start: 0.0, end: 12.0),
+            makeDiarizationSegment(speakerId: "2", start: 14.0, end: 26.0),
+        ]
+
+        // Simulate realistic Zoom gallery OCR jitter across 4 frames:
+        // - "#13 & 36 - Harri.." / "#13 & 36 - Harri..." highlighted during Speaker 1's turn (must pool votes!)
+        // - "Cr Mike Pettit" highlighted during Speaker 2's turn
+        // - "Cr Grahame W." / "Cr Grahame W.." / "Cr Grahame W..." -> 1 participant
+        // - "Mayor Jim Myl." / "Mayor Jim Myl.." / "Mayor Jim Myl..." -> 1 participant
+        // - "Cr Marcus Gow..." / "Cr Mar cus Gow..." / "Cr Marcus Gow...." -> 1 participant
+        // - "CriClare St Pier..." / "Crielare St Pier..." -> 1 participant
+        // - "Phone Station" / "Phone Station..." / "Phone Station .." -> 1 participant
+        // - "Owner" -> filtered out as generic chrome
+        let frames: [CapturedSpeakerFrame] = [
+            CapturedSpeakerFrame(
+                meetingOffsetSeconds: 3.0,
+                epochID: 0,
+                platform: .zoom,
+                nameplates: [
+                    makeNameplate("#13 & 36 - Harri..", highlighted: true, score: 0.88),
+                    makeNameplate("Cr Mike Pettit"),
+                    makeNameplate("Cr Grahame W."),
+                    makeNameplate("Mayor Jim Myl."),
+                    makeNameplate("Cr Marcus Gow..."),
+                    makeNameplate("CriClare St Pier..."),
+                    makeNameplate("Phone Station..."),
+                    makeNameplate("Owner"),
+                ],
+                ocrLineCount: 8
+            ),
+            CapturedSpeakerFrame(
+                meetingOffsetSeconds: 8.0,
+                epochID: 0,
+                platform: .zoom,
+                nameplates: [
+                    makeNameplate("#13 & 36 - Harri...", highlighted: true, score: 0.90),
+                    makeNameplate("Cr Mike Pettit"),
+                    makeNameplate("Cr Grahame W.."),
+                    makeNameplate("Mayor Jim Myl.."),
+                    makeNameplate("Cr Mar cus Gow..."),
+                    makeNameplate("Crielare St Pier..."),
+                    makeNameplate("Phone Station .."),
+                    makeNameplate("Owner"),
+                ],
+                ocrLineCount: 8
+            ),
+            CapturedSpeakerFrame(
+                meetingOffsetSeconds: 17.0,
+                epochID: 0,
+                platform: .zoom,
+                nameplates: [
+                    makeNameplate("#13 & 36 - Harri..."),
+                    makeNameplate("Cr Mike Pettit", highlighted: true, score: 0.91),
+                    makeNameplate("Cr Grahame W..."),
+                    makeNameplate("Mayor Jim Myl..."),
+                    makeNameplate("Cr Marcus Gow...."),
+                    makeNameplate("CriClare St Pier..."),
+                    makeNameplate("Phone Station"),
+                    makeNameplate("Owner"),
+                ],
+                ocrLineCount: 8
+            ),
+            CapturedSpeakerFrame(
+                meetingOffsetSeconds: 22.0,
+                epochID: 0,
+                platform: .zoom,
+                nameplates: [
+                    makeNameplate("#13 & 36 - Harri.."),
+                    makeNameplate("Cr Mike Pettit", highlighted: true, score: 0.89),
+                    makeNameplate("Cr Grahame W..."),
+                    makeNameplate("Mayor Jim Myl..."),
+                    makeNameplate("Cr Marcus Gow..."),
+                    makeNameplate("CriClare St Pier..."),
+                    makeNameplate("Phone Station.."),
+                    makeNameplate("Owner"),
+                ],
+                ocrLineCount: 8
+            ),
+        ]
+
+        let result = MeetingSpeakerAttributionPipeline.resolve(
+            segments: diarizationSegments,
+            frames: frames,
+            rosterEntries: []
+        )
+
+        // Both speakers resolve because Harri.. and Harri... pooled into one canonical label!
+        #expect(result.speakerLabelOverrides["1"] == "13 & 36 - Harri")
+        #expect(result.speakerLabelOverrides["2"] == "Cr Mike Pettit")
+
+        // Each distinct tile appears ONCE (no ellipsis/space/typo duplicates, no "Owner").
+        let discoveredNames = result.discoveredParticipants.map(\.displayName)
+        #expect(discoveredNames.count == 7)
+        #expect(!discoveredNames.contains(where: { $0.caseInsensitiveCompare("Owner") == .orderedSame }))
+        #expect(discoveredNames.filter { $0.contains("Grahame") }.count == 1)
+        #expect(discoveredNames.filter { $0.contains("Mayor Jim") }.count == 1)
+        #expect(discoveredNames.filter { $0.contains("Marcus") || $0.contains("Mar cus") }.count == 1)
+        #expect(discoveredNames.filter { $0.contains("St Pier") }.count == 1)
+        #expect(discoveredNames.filter { $0.contains("Phone Station") }.count == 1)
+        #expect(discoveredNames.filter { $0.contains("Harri") }.count == 1)
+        #expect(discoveredNames.contains("Phone Station"))
+        #expect(discoveredNames.contains("Cr Marcus Gow"))
+        #expect(discoveredNames.contains("Mayor Jim Myl"))
+    }
 }

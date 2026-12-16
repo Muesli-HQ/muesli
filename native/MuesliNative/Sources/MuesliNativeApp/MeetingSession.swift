@@ -1213,7 +1213,7 @@ final class MeetingSession {
         let speakerLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.muesli.app", category: "SpeakerIdentification")
         let platformLabel = speakerCollectorDiagnostics.lastResolvedPlatform?.rawValue ?? "none"
         let bundleLabel = speakerCollectorDiagnostics.lastTargetBundleID ?? "none"
-        speakerLogger.info(
+        speakerLogger.notice(
             "speaker_attribution_summary polls=\(speakerCollectorDiagnostics.pollsAttempted, privacy: .public) no_target=\(speakerCollectorDiagnostics.noTargetWindowCount, privacy: .public) frames=\(capturedSpeakerFrames.count, privacy: .public) platform=\(platformLabel, privacy: .public) target_bundle=\(bundleLabel, privacy: .public) diarized_segments=\(protectedTranscriptInputs.diarizationSegments?.count ?? 0, privacy: .public) roster_entries=\(rosterSnapshot.entries.count, privacy: .public) resolved=\(speakerAttributionResult.attributions.count, privacy: .public) discovered=\(speakerAttributionResult.discoveredParticipants.count, privacy: .public)"
         )
         if !speakerAttributionResult.attributions.isEmpty || !speakerAttributionResult.discoveredParticipants.isEmpty {

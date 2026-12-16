@@ -39,7 +39,8 @@ enum MeetingSpeakerAttributionPipeline {
 
     static func visualObservations(
         from frames: [CapturedSpeakerFrame],
-        roster: [SpeakerRosterCandidate]
+        roster: [SpeakerRosterCandidate],
+        canonicalNameMap: [String: String] = [:]
     ) -> [SpeakerVisualObservation] {
         guard !frames.isEmpty else { return [] }
 
@@ -62,7 +63,8 @@ enum MeetingSpeakerAttributionPipeline {
 
                 if let rawBannerName = OCRNameplateParser.extractTalkingBannerName(from: nameplate.text) {
                     guard !OCRNameplateParser.isSelfName(rawBannerName, roster: roster) else { continue }
-                    let canonical = canonicalDisplayName(for: rawBannerName, roster: roster)
+                    let rawCanonical = canonicalDisplayName(for: rawBannerName, roster: roster)
+                    let canonical = canonicalNameMap[foldName(rawCanonical)] ?? rawCanonical
                     let folded = foldName(canonical)
                     guard !folded.isEmpty else { continue }
 
@@ -85,7 +87,8 @@ enum MeetingSpeakerAttributionPipeline {
                     continue
                 }
 
-                let canonical = canonicalDisplayName(for: cleaned, roster: roster)
+                let rawCanonical = canonicalDisplayName(for: cleaned, roster: roster)
+                let canonical = canonicalNameMap[foldName(rawCanonical)] ?? rawCanonical
                 let folded = foldName(canonical)
                 guard !folded.isEmpty else { continue }
 
@@ -136,19 +139,26 @@ enum MeetingSpeakerAttributionPipeline {
         return observations
     }
 
-    /// Extracts high-confidence OCR-discovered remote participants:
-    /// either matched against Contacts/Rolodex OR observed cleanly across >= 3 frames.
-    /// Excludes self and participants already present from the meeting's calendar/attached roster.
+    /// Extracts deduplicated high-confidence OCR-discovered remote participants and returns a
+    /// folded-name canonicalization map so active-speaker votes pool across OCR jitter variants.
     static func extractDiscoveredParticipants(
         from frames: [CapturedSpeakerFrame],
         roster: [SpeakerRosterCandidate]
     ) -> [SpeakerRosterCandidate] {
-        guard !frames.isEmpty else { return [] }
+        extractDiscoveredAndCanonicalMap(from: frames, roster: roster).discovered
+    }
+
+    private static func extractDiscoveredAndCanonicalMap(
+        from frames: [CapturedSpeakerFrame],
+        roster: [SpeakerRosterCandidate]
+    ) -> (discovered: [SpeakerRosterCandidate], canonicalNameMap: [String: String]) {
+        guard !frames.isEmpty else { return ([], [:]) }
 
         struct ObservedStats {
             var displayName: String
             var matchedCandidate: SpeakerRosterCandidate?
             var frameCount: Int = 0
+            var everUntruncated: Bool = false
         }
 
         var statsByFolded: [String: ObservedStats] = [:]
@@ -169,55 +179,87 @@ enum MeetingSpeakerAttributionPipeline {
                 let folded = foldName(canonical)
                 guard !folded.isEmpty, seenInFrame.insert(folded).inserted else { continue }
 
+                let wasTruncated = matched == nil && OCRNameplateParser.hasTruncationEllipsis(nameplate.text)
                 var stats = statsByFolded[folded] ?? ObservedStats(
                     displayName: canonical,
                     matchedCandidate: matched,
-                    frameCount: 0
+                    frameCount: 0,
+                    everUntruncated: !wasTruncated
                 )
                 stats.frameCount += 1
+                if !wasTruncated {
+                    stats.everUntruncated = true
+                }
                 if stats.matchedCandidate == nil, let matched {
                     stats.matchedCandidate = matched
                     stats.displayName = matched.displayName
+                    stats.everUntruncated = true
                 }
                 statsByFolded[folded] = stats
             }
         }
 
+        let variants = statsByFolded.values.map { stats in
+            OCRNameplateParser.ObservedNameVariant(
+                displayName: stats.displayName,
+                frameCount: stats.frameCount,
+                wasTruncated: !stats.everUntruncated,
+                matchedCandidate: stats.matchedCandidate
+            )
+        }
+
+        let clusters = OCRNameplateParser.deduplicateObservedVariants(variants)
+
+        var canonicalNameMap: [String: String] = [:]
         var discovered: [SpeakerRosterCandidate] = []
-        for stats in statsByFolded.values {
-            if let matched = stats.matchedCandidate {
+        var seenDiscoveredCompact: Set<String> = []
+
+        for cluster in clusters {
+            for memberFolded in cluster.memberFoldedNames {
+                canonicalNameMap[memberFolded] = cluster.canonicalDisplayName
+            }
+
+            if let matched = cluster.matchedCandidate {
                 if matched.isSelf || matched.source == .calendar {
                     continue
                 }
                 if matched.source == .contacts || matched.source == .rolodex {
-                    discovered.append(SpeakerRosterCandidate(
-                        displayName: matched.displayName,
-                        email: matched.email,
-                        personID: matched.personID,
-                        source: .ocrDiscovered,
-                        isSelf: false
-                    ))
+                    let compact = OCRNameplateParser.compactKey(matched.displayName)
+                    if seenDiscoveredCompact.insert(compact).inserted {
+                        discovered.append(SpeakerRosterCandidate(
+                            displayName: matched.displayName,
+                            email: matched.email,
+                            personID: matched.personID,
+                            source: .ocrDiscovered,
+                            isSelf: false
+                        ))
+                    }
                     continue
                 }
             }
 
-            if stats.frameCount >= minimumStandaloneDiscoveredFrameCount,
-               !OCRNameplateParser.isSelfName(stats.displayName, roster: roster) {
-                discovered.append(SpeakerRosterCandidate(
-                    displayName: stats.displayName,
-                    email: nil,
-                    personID: nil,
-                    source: .ocrDiscovered,
-                    isSelf: false
-                ))
+            if cluster.totalFrameCount >= minimumStandaloneDiscoveredFrameCount,
+               !OCRNameplateParser.isSelfName(cluster.canonicalDisplayName, roster: roster) {
+                let compact = OCRNameplateParser.compactKey(cluster.canonicalDisplayName)
+                if seenDiscoveredCompact.insert(compact).inserted {
+                    discovered.append(SpeakerRosterCandidate(
+                        displayName: cluster.canonicalDisplayName,
+                        email: nil,
+                        personID: nil,
+                        source: .ocrDiscovered,
+                        isSelf: false
+                    ))
+                }
             }
         }
 
-        return discovered.sorted { lhs, rhs in
+        let sortedDiscovered = discovered.sorted { lhs, rhs in
             let order = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
             if order != .orderedSame { return order == .orderedAscending }
             return lhs.displayName < rhs.displayName
         }
+
+        return (sortedDiscovered, canonicalNameMap)
     }
 
     static func resolve(
@@ -249,7 +291,10 @@ enum MeetingSpeakerAttributionPipeline {
         existingAttributions: [MeetingSpeakerAttribution] = []
     ) -> MeetingSpeakerAttributionResult {
         let baseRoster = rosterCandidates(from: rosterEntries)
-        let discoveredParticipants = extractDiscoveredParticipants(from: frames, roster: baseRoster)
+        let (discoveredParticipants, canonicalNameMap) = extractDiscoveredAndCanonicalMap(
+            from: frames,
+            roster: baseRoster
+        )
 
         guard !segments.isEmpty else {
             return MeetingSpeakerAttributionResult(
@@ -259,7 +304,11 @@ enum MeetingSpeakerAttributionPipeline {
             )
         }
 
-        let observations = visualObservations(from: frames, roster: baseRoster)
+        let observations = visualObservations(
+            from: frames,
+            roster: baseRoster,
+            canonicalNameMap: canonicalNameMap
+        )
         let combinedRoster = baseRoster + discoveredParticipants
         let resolvedMap = SpeakerNameResolver.resolveSpeakers(
             segments: segments,

@@ -2526,6 +2526,7 @@ public final class DictationStore {
 
             var blockedIdentifiers: Set<String> = []
             var blockedFoldedNames: Set<String> = []
+            var blockedCompactNames: Set<String> = []
             var blockedEmails: Set<String> = []
             var blockedPersonIDs: Set<String> = []
 
@@ -2533,6 +2534,8 @@ public final class DictationStore {
                 blockedIdentifiers.insert(row.identifier.lowercased())
                 let folded = OCRNameplateParser.foldName(row.displayName)
                 if !folded.isEmpty { blockedFoldedNames.insert(folded) }
+                let compact = OCRNameplateParser.compactKey(row.displayName)
+                if !compact.isEmpty { blockedCompactNames.insert(compact) }
                 if let email = row.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !email.isEmpty {
                     blockedEmails.insert(email)
                 }
@@ -2545,16 +2548,19 @@ public final class DictationStore {
             for candidate in normalizedParticipants {
                 let idKey = candidate.participantIdentifier.lowercased()
                 let foldedName = OCRNameplateParser.foldName(candidate.displayName)
+                let compactName = OCRNameplateParser.compactKey(candidate.displayName)
                 let emailKey = candidate.emailAddress?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let personKey = candidate.personID?.trimmingCharacters(in: .whitespacesAndNewlines)
 
                 if blockedIdentifiers.contains(idKey) { continue }
                 if !foldedName.isEmpty, blockedFoldedNames.contains(foldedName) { continue }
+                if !compactName.isEmpty, blockedCompactNames.contains(compactName) { continue }
                 if let emailKey, !emailKey.isEmpty, blockedEmails.contains(emailKey) { continue }
                 if let personKey, !personKey.isEmpty, blockedPersonIDs.contains(personKey) { continue }
 
                 blockedIdentifiers.insert(idKey)
                 if !foldedName.isEmpty { blockedFoldedNames.insert(foldedName) }
+                if !compactName.isEmpty { blockedCompactNames.insert(compactName) }
                 if let emailKey, !emailKey.isEmpty { blockedEmails.insert(emailKey) }
                 if let personKey, !personKey.isEmpty { blockedPersonIDs.insert(personKey) }
                 toAttach.append(candidate)
