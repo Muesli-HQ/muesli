@@ -28,7 +28,10 @@ Personal dictionary entries live in the app configuration under `custom_words`. 
 The optional `aliases` string array lists additional spoken forms for an entry.
 Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
 word itself, while an explicit replacement (including an empty string) retains
-its existing meaning. Portable dictionary JSON uses the same fields without IDs.
+its existing meaning. Entries imported from another dictation app store an
+optional `import_source` display label (for example, `"Wispr Flow"`), decoded
+as `nil` when absent in older configurations or manually created entries.
+Portable dictionary JSON uses the same fields without IDs.
 
 The app scans legacy pairs without `kind` once, before grouping, for replacements containing whitespace, email addresses, URLs with a host, or bare domains (including ones with a path). The replacement alone determines eligibility, so a domain-to-domain spelling correction is also offered for review. Pairs stay in Words until the user chooses Add to Shortcuts. `shortcut_upgrade_suggestions` in local config holds the pending trigger, expansion, vocabulary entry ID, and whether grouping created that entry. Malformed review items are skipped individually. An empty array records completion. Each decision saves the remaining queue and dictionary together. Portable dictionary exports contain only entries. Later imports and newly saved aliases do not start an upgrade review.
 
@@ -264,6 +267,16 @@ unrecognized versions require explicit acceptance again. Removing model weights
 preserves this acknowledgement. It is local-only and does not enter SQLite,
 CloudKit, telemetry, transcripts or exports. Complete terms ship as resources;
 see [MedASR setup](docs/medasr.md).
+
+### External app import reminders outside SQLite
+
+`GranolaImportReminder` owns `granola-import-reminder.json` inside the active
+app's Application Support directory (`Muesli` or the active dev lane). When a
+user with Granola detected chooses **I’ll do this later**, it writes a JSON
+object containing ISO-8601 `scheduledAt` and `dueAt` timestamps atomically.
+Malformed files are cleared on load, and the reminder is deleted once delivered,
+dismissed, imported, or if Granola is no longer detected. It is local-only and
+does not enter SQLite, CloudKit, telemetry, exports, or CLI output.
 
 ## Storage rules at a glance
 

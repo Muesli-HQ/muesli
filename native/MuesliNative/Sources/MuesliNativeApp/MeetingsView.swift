@@ -242,7 +242,7 @@ enum MeetingBrowserLogic {
 struct MeetingsView: View {
     let appState: AppState
     let controller: MuesliController
-    @State private var isGranolaImportPresented = false
+    @State private var hasDetectedGranola = false
     @State private var selectedFilter: MeetingBrowserFilter = .all
     @State private var selectedSort: MeetingBrowserSort = .newestFirst
     @State private var showsPeople = false
@@ -300,8 +300,22 @@ struct MeetingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MuesliTheme.backgroundBase)
-        .sheet(isPresented: $isGranolaImportPresented) {
-            GranolaImportView(controller: controller)
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isGranolaImportPresented },
+                set: { appState.isGranolaImportPresented = $0 }
+            )
+        ) {
+            GranolaImportView(
+                controller: controller,
+                onRemindLater: hasDetectedGranola ? { controller.scheduleGranolaImportReminder() } : nil
+            )
+        }
+        .task {
+            let detected = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.isGranolaDetected()
+            }.value
+            hasDetectedGranola = detected
         }
         .sheet(
             isPresented: Binding(
@@ -830,7 +844,7 @@ struct MeetingsView: View {
                 Button("Audio file…") { controller.importAudioFile(folderID: appState.selectedFolderID) }
                 Button("Granola…") {
                     NewFeatureDiscovery.shared.markUsed(.granolaImport)
-                    isGranolaImportPresented = true
+                    appState.isGranolaImportPresented = true
                 }
             } label: {
                 HStack(spacing: 6) {
