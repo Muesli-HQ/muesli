@@ -242,7 +242,7 @@ enum MeetingBrowserLogic {
 struct MeetingsView: View {
     let appState: AppState
     let controller: MuesliController
-    @State private var isGranolaImportPresented = false
+    @State private var hasDetectedGranola = false
     @State private var selectedFilter: MeetingBrowserFilter = .all
     @State private var selectedSort: MeetingBrowserSort = .newestFirst
     @State private var showsPeople = false
@@ -300,8 +300,22 @@ struct MeetingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MuesliTheme.backgroundBase)
-        .sheet(isPresented: $isGranolaImportPresented) {
-            GranolaImportView(controller: controller)
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isGranolaImportPresented },
+                set: { appState.isGranolaImportPresented = $0 }
+            )
+        ) {
+            GranolaImportView(
+                controller: controller,
+                onRemindLater: hasDetectedGranola ? { controller.scheduleGranolaImportReminder() } : nil
+            )
+        }
+        .task {
+            let detected = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.isGranolaDetected()
+            }.value
+            hasDetectedGranola = detected
         }
         .sheet(
             isPresented: Binding(
@@ -404,18 +418,10 @@ struct MeetingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
             localeChangeVersion &+= 1
         }
-        .onDrop(of: ["public.file-url"], isTargeted: nil) { providers in
-            guard let provider = providers.first else { return false }
-            let folderID = appState.selectedFolderID
-            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let urlString = String(data: data, encoding: .utf8),
-                      let url = URL(string: urlString) else { return }
-                guard AudioFileImportController.isSupportedFileURL(url) else { return }
-                DispatchQueue.main.async {
-                    controller.importAudioFileFromURL(url, folderID: folderID)
-                }
-            }
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = AudioFileImportController.droppedFileURLs(from: urls)
+            guard files.contains(where: AudioFileImportController.isSupportedFileURL) else { return false }
+            controller.importAudioFiles(files, folderID: appState.selectedFolderID)
             return true
         }
     }
@@ -827,10 +833,10 @@ struct MeetingsView: View {
     private var browserHeaderActions: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             Menu {
-                Button("Audio file…") { controller.importAudioFile(folderID: appState.selectedFolderID) }
+                Button("Audio files…") { controller.importAudioFiles(folderID: appState.selectedFolderID) }
                 Button("Granola…") {
                     NewFeatureDiscovery.shared.markUsed(.granolaImport)
-                    isGranolaImportPresented = true
+                    appState.isGranolaImportPresented = true
                 }
             } label: {
                 HStack(spacing: 6) {

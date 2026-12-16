@@ -61,6 +61,8 @@ def evaluate(expression, context):
                 return any(str(value).casefold() == str(args[1]).casefold() for value in args[0])
             if node.func.id == 'always' and not args:
                 return True
+            if node.func.id == 'cancelled' and not args:
+                return bool(context.get('_cancelled', False))
             if node.func.id == 'format':
                 return args[0].format(*args[1:])
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
@@ -74,10 +76,13 @@ def evaluate(expression, context):
 
 
 def context(event='pull_request', actor='pHequals7', labels=(), ref='refs/pull/698/merge',
-            warm=False, action='synchronize', changed_label='ci:blacksmith', author='pHequals7'):
+            warm=False, action='synchronize', changed_label='ci:blacksmith', author='pHequals7',
+            head_repo='Muesli-HQ/muesli'):
     return {'github': {'repository': 'Muesli-HQ/muesli', 'event_name': event, 'actor': actor,
                        'ref': ref, 'run_id': 123, 'event': {'action': action, 'label': {'name': changed_label},
-                       'pull_request': {'user': {'login': author}, 'labels': [{'name': l} for l in labels]}}},
+                       'pull_request': {'user': {'login': author},
+                                        'head': {'repo': {'full_name': head_repo}},
+                                        'labels': [{'name': l} for l in labels]}}},
             'inputs': {'warm_blacksmith_cache': warm}}
 
 
@@ -208,6 +213,65 @@ class RunnerRoutingTests(unittest.TestCase):
                 target = target[key]
             target[path[-1]] = value
             self.assertFalse(evaluate(expression, case), path)
+
+    def test_community_prs_stagger_hosted_macos_jobs(self):
+        stagger = self.expression('stagger_hosted_macos')
+        cases = [
+            ('contributor fork PR', context(actor='contributor', author='contributor', head_repo='contributor/muesli'), True),
+            ('maintainer pushes to contributor fork PR', context(actor='pHequals7', author='contributor', head_repo='contributor/muesli'), True),
+            ('contributor same-repo PR', context(actor='contributor', author='contributor', head_repo='Muesli-HQ/muesli'), True),
+            ('maintainer fork PR', context(actor='pHequals7', author='pHequals7', head_repo='pHequals7/muesli'), True),
+            ('contributor pushes to blacksmith-labelled fork PR', context(actor='contributor', author='contributor', head_repo='contributor/muesli', labels=['ci:blacksmith']), True),
+            ('maintainer selects community PR for blacksmith', context(actor='pHequals7', author='contributor', head_repo='contributor/muesli', labels=['ci:blacksmith']), False),
+            ('maintainer same-repo PR', context(), False),
+            ('maintainer self-host PR', context(labels=['self-host']), False),
+            ('push to main', context(event='push', ref='refs/heads/main'), False),
+            ('manual dispatch', context(event='workflow_dispatch', ref='refs/heads/main'), False),
+        ]
+        for label, ctx, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(bool(evaluate(stagger, ctx)), expected)
+
+        community_job = self.job('community_macos_checks')
+        self.assertIn('needs: [changes, build_release]', community_job)
+        self.assertIn('    runs-on: macos-26\n', community_job)
+        self.assertNotIn('blacksmith-', community_job)
+        community_if = ' '.join(re.search(r'^    if: >-\n((?:      .+\n)+)', community_job, re.M)[1].split())
+        ai_if = re.search(r'^    if: (.+)$', self.job('ai-elements'), re.M)[1]
+        cli_if = re.search(r'^    if: (.+)$', self.job('cli-smoke'), re.M)[1]
+
+        for staggered in ('true', 'false'):
+            for build_result in ('success', 'failure', 'skipped', 'cancelled'):
+                for is_cancelled in (False, True):
+                    ctx = {
+                        '_cancelled': is_cancelled,
+                        'needs': {
+                            'changes': {
+                                'result': 'success',
+                                'outputs': {
+                                    'self_host': 'false',
+                                    'stagger_hosted_macos': staggered,
+                                    'native_or_packaging': 'true',
+                                    'warm_blacksmith_cache': 'false',
+                                },
+                            },
+                            'build_release': {'result': build_result},
+                        },
+                    }
+                    expected_community = (
+                        staggered == 'true'
+                        and not is_cancelled
+                        and build_result in ('success', 'failure', 'skipped')
+                    )
+                    with self.subTest(staggered=staggered, build_result=build_result, cancelled=is_cancelled):
+                        self.assertEqual(bool(evaluate(community_if, ctx)), expected_community)
+                        self.assertEqual(bool(evaluate(ai_if, ctx)), staggered == 'false')
+                        self.assertEqual(bool(evaluate(cli_if, ctx)), staggered == 'false')
+
+        gate = self.job('ci-gate')
+        self.assertIn('community_macos_checks', gate)
+        self.assertIn('COMMUNITY_MACOS_REQUIRED:', gate)
+        self.assertIn('needs.community_macos_checks.result', gate)
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)

@@ -1,6 +1,8 @@
+import AVFoundation
 import AppKit
 import Foundation
 import MuesliCore
+import SQLite3
 import Testing
 @testable import MuesliNativeApp
 
@@ -250,6 +252,65 @@ struct OnboardingFlowTests {
         #expect(!resumedAtPermissions)
         #expect(!schedulesAfterCompletion)
         #expect(schedulesInitialCompletion)
+        #expect(!OnboardingFlow.shouldSchedulePermissionAdvance(
+            currentStep: OnboardingFlow.Step.permissions.rawValue,
+            requiredPermissionsGranted: true,
+            hasCompletedPermissionsStep: false,
+            hasScheduledTask: false,
+            requiresRestart: true
+        ))
+    }
+
+    @Test("meeting summary continue requires configured credentials for selected provider")
+    func meetingSummaryContinueRequiresCredentials() {
+        #expect(!OnboardingFlow.canContinueMeetingSummary(
+            backend: .chatGPT, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .chatGPT, apiKey: "", isChatGPTAuthenticated: true,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(!OnboardingFlow.canContinueMeetingSummary(
+            backend: .openAI, apiKey: "   ", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .openAI, apiKey: "sk-test", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(!OnboardingFlow.canContinueMeetingSummary(
+            backend: .anthropic, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .anthropic, apiKey: "sk-ant-test", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(!OnboardingFlow.canContinueMeetingSummary(
+            backend: .openRouter, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .openRouter, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: true, claudeCodeAuthStatus: nil
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .openRouter, apiKey: "sk-or-test", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
+        #expect(!OnboardingFlow.canContinueMeetingSummary(
+            backend: .claudeCode, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: .signedOut
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .claudeCode, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: .signedIn
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .ollama, apiKey: "", isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false, claudeCodeAuthStatus: nil
+        ))
     }
 
     @Test("automatic dictation reclassification applies only to legacy Voice Notes")
@@ -350,6 +411,599 @@ struct OnboardingFlowTests {
             bytesPerSecond: 2, estimatedSecondsRemaining: 4, retryCount: 0,
             completedFileCount: 0, totalFileCount: 2, message: nil)
         #expect(ModelDownloadDisplayFormatting.indicatorMessage(unknown, modelName: "Model") == "Downloading Model")
+    }
+
+    @Test("import apps step appears right after dictation test when external apps are detected")
+    func importAppsStepPlacement() {
+        #expect(OnboardingFlow.orderedSteps(for: .dictation, includeImportApps: true) == [0, 1, 2, 3, 4, 7])
+        #expect(OnboardingFlow.orderedSteps(for: .dictationAndMeetings, includeImportApps: true) == [0, 1, 2, 3, 4, 7, 5, 6])
+        #expect(OnboardingFlow.orderedSteps(for: .meetings, includeImportApps: true) == [0, 1, 3, 7, 5, 6])
+        #expect(OnboardingFlow.normalizedStep(OnboardingFlow.Step.importApps.rawValue, for: .dictationAndMeetings, includeImportApps: false) == OnboardingFlow.Step.meetingSummary.rawValue)
+        #expect(OnboardingFlow.normalizedStep(OnboardingFlow.Step.importApps.rawValue, for: .dictation, includeImportApps: false) == OnboardingFlow.Step.dictationTest.rawValue)
+    }
+
+    @Test("detects Wispr Flow, Willow Voice, and Granola from synthetic local fixtures")
+    func externalAppMigrationDetectionAndParsing() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("muesli-migration-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let appsDir = tempRoot.appendingPathComponent("Applications", isDirectory: true)
+        let supportDir = tempRoot.appendingPathComponent("Support", isDirectory: true)
+        try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
+
+        // Synthetic Wispr Flow fixture
+        let wisprSupport = supportDir.appendingPathComponent("Wispr Flow", isDirectory: true)
+        try fm.createDirectory(at: wisprSupport, withIntermediateDirectories: true)
+        let sqliteURL = wisprSupport.appendingPathComponent("flow.sqlite")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(sqliteURL.path, &db) == SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+        let createSQL = """
+        CREATE TABLE Dictionary (
+            id TEXT PRIMARY KEY,
+            phrase TEXT NOT NULL,
+            replacement TEXT,
+            frequencyUsed INTEGER NOT NULL DEFAULT 0,
+            isDeleted INTEGER NOT NULL DEFAULT 0,
+            isSnippet INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO Dictionary (id, phrase, replacement, frequencyUsed, isDeleted, isSnippet) VALUES
+            ('1', 'Muesli', NULL, 1, 0, 0),
+            ('2', 'musli', 'Muesli', 1, 0, 0),
+            ('3', 'my email', 'hello@example.com', 5, 0, 1),
+            ('3b', 'My Email', 'stale@example.com', 1, 0, 1),
+            ('4', 'DeletedWord', NULL, 1, 1, 0),
+            ('5', 'wispr referral', 'Try Flow free: https://wisprflow.ai/r/SAMPLE123', 1, 0, 1);
+        """
+        #expect(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        db = nil
+
+        // Synthetic Willow Voice fixture (preferences only, no local dictionary -> omitted)
+        let willowPrefsDir = supportDir
+            .appendingPathComponent("com.seewillow.WillowMac/Preferences", isDirectory: true)
+        try fm.createDirectory(at: willowPrefsDir, withIntermediateDirectories: true)
+        let willowPrefs: [String: Any] = ["audioRecordingSounds": true]
+        try JSONSerialization.data(withJSONObject: willowPrefs)
+            .write(to: willowPrefsDir.appendingPathComponent("preferences.json"))
+
+        // Synthetic Granola app fixture
+        try fm.createDirectory(at: appsDir.appendingPathComponent("Granola.app", isDirectory: true), withIntermediateDirectories: true)
+
+        let detected = ExternalAppMigrationDiscovery.detectInstalledApps(
+            applicationDirectories: [appsDir],
+            applicationSupportDirectory: supportDir,
+            bundleURLResolver: { _ in nil }
+        )
+
+        #expect(detected.map(\.kind) == [.wisprFlow, .granola])
+
+        let wispr = try #require(detected.first { $0.kind == .wisprFlow })
+        let wisprPayload = try #require(wispr.directPayload)
+        #expect(wisprPayload.vocabularyCount == 1)
+        #expect(wisprPayload.correctionCount == 1)
+        #expect(wisprPayload.shortcutCount == 1)
+        #expect(wisprPayload.words.count == 2) // Muesli (with alias "musli") + deduplicated "my email" shortcut
+        let vocabWord = try #require(wisprPayload.words.first { $0.kind == .vocabulary })
+        #expect(vocabWord.word == "Muesli")
+        #expect(vocabWord.aliases == ["musli"])
+        #expect(vocabWord.importSource == "Wispr Flow")
+        let shortcut = try #require(wisprPayload.words.first { $0.kind == .shortcut })
+        #expect(shortcut.word == "my email")
+        #expect(shortcut.replacement == "hello@example.com")
+        #expect(shortcut.importSource == "Wispr Flow")
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "share flow",
+            replacement: "https://wisprflow.ai/r/ABC123"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "my email",
+            replacement: "hello@example.com"
+        ))
+
+        let encodedWords = try CustomWordDictionaryCodec.encode(wisprPayload.words)
+        let decodedWords = try CustomWordDictionaryCodec.decode(encodedWords)
+        #expect(decodedWords.allSatisfy { $0.importSource == "Wispr Flow" })
+
+        let granola = try #require(detected.first { $0.kind == .granola })
+        #expect(granola.supportsGuidedMeetingImport)
+        #expect(!granola.hasDirectImportableData)
+    }
+
+    @Test("mic reception RMS calculation distinguishes silence from voice signal")
+    func micReceptionRMSDecibels() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let silentBuffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 256))
+        silentBuffer.frameLength = 256
+        #expect(OnboardingMicLevelMonitor.rmsDecibels(from: silentBuffer) == -160)
+
+        let loudBuffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 256))
+        loudBuffer.frameLength = 256
+        let samples = try #require(loudBuffer.floatChannelData?[0])
+        for i in 0..<256 { samples[i] = 0.25 }
+        let db = OnboardingMicLevelMonitor.rmsDecibels(from: loudBuffer)
+        #expect(db > -15 && db < -10)
+    }
+
+    @Test("external app import lifecycle guards re-entry, navigation, and retry")
+    func externalAppImportLifecycleGuards() {
+        #expect(ExternalAppMigrationLifecycle.canStartImport(state: .idle))
+        #expect(ExternalAppMigrationLifecycle.canStartImport(state: .failed("error")))
+        #expect(!ExternalAppMigrationLifecycle.canStartImport(state: .importing))
+        #expect(!ExternalAppMigrationLifecycle.canStartImport(state: .imported("done")))
+
+        let idleStates: [ExternalDictationAppKind: ExternalAppImportState] = [
+            .wisprFlow: .idle,
+            .willowVoice: .imported("Imported 2 preferences"),
+        ]
+        #expect(ExternalAppMigrationLifecycle.canNavigate(states: idleStates, isPresentingGuidedImport: false))
+        #expect(!ExternalAppMigrationLifecycle.canNavigate(states: idleStates, isPresentingGuidedImport: true))
+
+        var busyStates = idleStates
+        busyStates[.wisprFlow] = .importing
+        #expect(!ExternalAppMigrationLifecycle.canNavigate(states: busyStates, isPresentingGuidedImport: false))
+        #expect(ExternalAppMigrationLifecycle.isAnyImportInProgress(states: busyStates, isPresentingGuidedImport: false))
+
+        let wispr = DetectedExternalApp(
+            kind: .wisprFlow,
+            appURL: nil,
+            supportDirectoryURL: nil,
+            directPayload: ExternalAppImportPayload(
+                words: [CustomWord(word: "Muesli", kind: .vocabulary)],
+                vocabularyCount: 1,
+                correctionCount: 0,
+                shortcutCount: 0
+            ),
+            supportsGuidedMeetingImport: false
+        )
+        let willow = DetectedExternalApp(
+            kind: .willowVoice,
+            appURL: nil,
+            supportDirectoryURL: nil,
+            directPayload: ExternalAppImportPayload(
+                words: [CustomWord(word: "WillowWord", kind: .vocabulary)],
+                vocabularyCount: 1,
+                correctionCount: 0,
+                shortcutCount: 0
+            ),
+            supportsGuidedMeetingImport: false
+        )
+        let granola = DetectedExternalApp(
+            kind: .granola,
+            appURL: nil,
+            supportDirectoryURL: nil,
+            directPayload: nil,
+            supportsGuidedMeetingImport: true
+        )
+
+        #expect(ExternalAppMigrationLifecycle.pendingDirectImportApps(in: [wispr, willow, granola], states: idleStates).map(\.kind) == [.wisprFlow])
+        #expect(ExternalAppMigrationLifecycle.granolaOutcomeSummary(importedCount: 3) == "Imported 3 meetings")
+        #expect(ExternalAppMigrationLifecycle.granolaOutcomeSummary(importedCount: 1) == "Imported 1 meeting")
+        #expect(ExternalAppMigrationLifecycle.granolaOutcomeSummary(importedCount: 0) == "Meetings already in muesli")
+
+        #expect(throws: ExternalAppMigrationError.localDataUnavailable("Wispr Flow")) {
+            _ = try ExternalAppMigrationDiscovery.loadFreshPayload(for: wispr)
+        }
+    }
+
+    @Test("Granola import reminder schedules exactly 24 hours later and only delivers when Granola is detected")
+    func granolaImportReminderPolicyAndPersistence() throws {
+        let now = Date(timeIntervalSince1970: 1_765_800_000)
+        let schedule = GranolaImportReminder.makeSchedule(now: now)
+        #expect(schedule.dueAt.timeIntervalSince(schedule.scheduledAt) == 24 * 60 * 60)
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("granola-reminder-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        GranolaImportReminder.save(schedule, to: tempFile)
+        #expect(GranolaImportReminder.load(from: tempFile) == schedule)
+        GranolaImportReminder.clear(at: tempFile)
+        #expect(GranolaImportReminder.load(from: tempFile) == nil)
+
+        // Never remind if Granola is not detected
+        #expect(GranolaImportReminder.decision(
+            for: schedule,
+            now: now.addingTimeInterval(24 * 60 * 60),
+            granolaDetected: false,
+            onboardingCompleted: true,
+            canPresentNow: true
+        ) == .clearUnavailable)
+
+        // Wait before the 24-hour mark
+        #expect(GranolaImportReminder.decision(
+            for: schedule,
+            now: now.addingTimeInterval(23 * 60 * 60),
+            granolaDetected: true,
+            onboardingCompleted: true,
+            canPresentNow: true
+        ) == .wait(3600))
+
+        // Wait while onboarding is still open
+        #expect(GranolaImportReminder.decision(
+            for: schedule,
+            now: now.addingTimeInterval(24 * 60 * 60),
+            granolaDetected: true,
+            onboardingCompleted: false,
+            canPresentNow: true
+        ) == .wait(60))
+
+        // Defer briefly if user is actively recording or another prompt is visible
+        #expect(GranolaImportReminder.decision(
+            for: schedule,
+            now: now.addingTimeInterval(24 * 60 * 60),
+            granolaDetected: true,
+            onboardingCompleted: true,
+            canPresentNow: false
+        ) == .wait(30))
+
+        // Deliver exactly at/after 24 hours when Granola is detected and app is idle
+        #expect(GranolaImportReminder.decision(
+            for: schedule,
+            now: now.addingTimeInterval(24 * 60 * 60),
+            granolaDetected: true,
+            onboardingCompleted: true,
+            canPresentNow: true
+        ) == .deliver)
+    }
+
+    @Test("onboarding dictation shortcut never conflicts with secondary feature shortcuts and takes precedence")
+    func onboardingDictationShortcutTakesPrecedence() {
+        let fnKey = HotkeyConfig(keyCode: 63, label: "Fn")
+        #expect(ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(fnKey, activation: .pushToTalk).didUpdate)
+
+        let chord = HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 49)
+        #expect(ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(chord, activation: .toggle).didUpdate)
+        #expect(!ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(fnKey, activation: .toggle).didUpdate)
+
+        let pasteKey = HotkeyConfig.combination(modifiers: [.control, .option], keyCode: 9)
+        #expect(ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(
+            pasteKey,
+            activation: .toggle,
+            pasteHotkey: pasteKey
+        ) == .conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage))
+
+        var config = AppConfig()
+        config.enableQuilMode = true
+        config.quilHotkey = fnKey
+        config.enableComputerUseHotkey = true
+        config.computerUseHotkey = fnKey
+        config.enableMeetingRecordingHotkey = true
+        config.meetingRecordingHotkey = fnKey
+        config.enableFeedbackCapture = true
+        config.feedbackCaptureHotkey = chord
+
+        ShortcutHotkeyPolicy.applyOnboardingDictationPrecedence(hotkey: fnKey, to: &config)
+        #expect(!config.enableQuilMode)
+        #expect(!config.enableComputerUseHotkey)
+        #expect(!config.enableMeetingRecordingHotkey)
+        #expect(config.enableFeedbackCapture) // non-overlapping Vidshot stays enabled
+
+        ShortcutHotkeyPolicy.applyOnboardingDictationPrecedence(hotkey: chord, to: &config)
+        #expect(!config.enableFeedbackCapture)
+    }
+
+    @Test("mic speech level stays strictly zero for room ambient noise and rises smoothly on speech")
+    func micSpeechLevelGatesAmbientNoise() {
+        #expect(OnboardingMicLevelMonitor.speechLevel(decibels: -60, ambientNoiseFloorDB: -52) == 0)
+        #expect(OnboardingMicLevelMonitor.speechLevel(decibels: -52, ambientNoiseFloorDB: -52) == 0)
+        #expect(OnboardingMicLevelMonitor.speechLevel(decibels: -46, ambientNoiseFloorDB: -52) == 0)
+        #expect(OnboardingMicLevelMonitor.speechLevel(decibels: -45, ambientNoiseFloorDB: -52) == 0)
+
+        let softVoice = OnboardingMicLevelMonitor.speechLevel(decibels: -36, ambientNoiseFloorDB: -52)
+        let normalVoice = OnboardingMicLevelMonitor.speechLevel(decibels: -26, ambientNoiseFloorDB: -52)
+        let loudVoice = OnboardingMicLevelMonitor.speechLevel(decibels: -14, ambientNoiseFloorDB: -52)
+        #expect(softVoice > 0.15 && softVoice < normalVoice)
+        #expect(normalVoice > 0.45 && normalVoice < loudVoice)
+        #expect(loudVoice == 1.0)
+    }
+
+    @Test("per-item external app import selection and duplicate shortcut conflict resolution")
+    func externalAppImportSelectionAndShortcutConflictResolution() {
+        let word1 = CustomWord(word: "Muesli", kind: .vocabulary, importSource: "Wispr Flow")
+        let wisprEmail = CustomWord(word: "my email", replacement: "work@example.com", kind: .shortcut, importSource: "Wispr Flow")
+        let wisprCal = CustomWord(word: "book time", replacement: "https://cal.example/new", kind: .shortcut, importSource: "Wispr Flow")
+        let wisprIdentical = CustomWord(word: "my site", replacement: "https://muesli.works", kind: .shortcut, importSource: "Wispr Flow")
+
+        let willowEmail = CustomWord(word: "My Email", replacement: "personal@example.com", kind: .shortcut, importSource: "Willow Voice")
+
+        let newerDate = Date(timeIntervalSince1970: 1_765_900_000)
+        let olderDate = Date(timeIntervalSince1970: 1_765_800_000)
+
+        let wispr = DetectedExternalApp(
+            kind: .wisprFlow,
+            appURL: nil,
+            supportDirectoryURL: nil,
+            directPayload: ExternalAppImportPayload(
+                words: [word1, wisprEmail, wisprCal, wisprIdentical],
+                vocabularyCount: 1,
+                correctionCount: 0,
+                shortcutCount: 3
+            ),
+            supportsGuidedMeetingImport: false,
+            lastModifiedAt: newerDate
+        )
+        let willow = DetectedExternalApp(
+            kind: .willowVoice,
+            appURL: nil,
+            supportDirectoryURL: nil,
+            directPayload: ExternalAppImportPayload(
+                words: [willowEmail],
+                vocabularyCount: 0,
+                correctionCount: 0,
+                shortcutCount: 1
+            ),
+            supportsGuidedMeetingImport: false,
+            lastModifiedAt: olderDate
+        )
+
+        let existingMuesliWords = [
+            CustomWord(word: "book time", replacement: "https://cal.example/existing", kind: .shortcut),
+            CustomWord(word: "my site", replacement: "https://muesli.works", kind: .shortcut),
+        ]
+
+        let resolution = ExternalShortcutConflictResolver.resolve(
+            apps: [willow, wispr],
+            existingWords: existingMuesliWords
+        )
+
+        // Existing muesli shortcuts (exact or conflicting) default to unchecked so muesli is never silently overwritten.
+        #expect(resolution.conflict(for: wisprCal, in: .wisprFlow) == .existingMuesliShortcut(currentReplacement: "https://cal.example/existing"))
+        #expect(resolution.conflict(for: wisprIdentical, in: .wisprFlow) == .alreadyInMuesli)
+        #expect(resolution.conflict(for: wisprEmail, in: .wisprFlow) == nil)
+        #expect(resolution.conflict(for: willowEmail, in: .willowVoice) == .otherAppShortcut(
+            appKind: .wisprFlow,
+            appName: "Wispr Flow",
+            otherReplacement: "work@example.com"
+        ))
+        #expect(resolution.reviewableConflictCount(for: .wisprFlow) == 1)
+        #expect(resolution.reviewableConflictCount(for: .willowVoice) == 1)
+
+        var selections = resolution.defaultSelections
+        let wisprSel = selections[.wisprFlow] ?? ExternalAppImportSelection()
+        let willowSel = selections[.willowVoice] ?? ExternalAppImportSelection()
+        #expect(wisprSel.isWordSelected(word1))
+        #expect(wisprSel.isWordSelected(wisprEmail))
+        #expect(!wisprSel.isWordSelected(wisprCal))
+        #expect(!wisprSel.isWordSelected(wisprIdentical))
+        #expect(!willowSel.isWordSelected(willowEmail))
+
+        // Selecting Willow's conflicting shortcut automatically unchecks Wispr's same-phrase shortcut.
+        var updatedWillow = willowSel
+        updatedWillow.setWord(willowEmail, selected: true)
+        selections[.willowVoice] = updatedWillow
+        ExternalShortcutConflictResolver.enforceMutualExclusion(
+            selecting: willowEmail,
+            in: .willowVoice,
+            apps: [wispr, willow],
+            selections: &selections
+        )
+        #expect(selections[.willowVoice]?.isWordSelected(willowEmail) == true)
+        #expect(selections[.wisprFlow]?.isWordSelected(wisprEmail) == false)
+
+        // Fresh payload filtering matches by normalized phrase/replacement even with new UUIDs.
+        let reloadedWispr = ExternalAppImportPayload(
+            words: [
+                CustomWord(word: "Muesli", kind: .vocabulary, importSource: "Wispr Flow"),
+                CustomWord(word: "my email", replacement: "work@example.com", kind: .shortcut, importSource: "Wispr Flow"),
+            ],
+            vocabularyCount: 1,
+            correctionCount: 0,
+            shortcutCount: 1
+        )
+        let filtered = (selections[.wisprFlow] ?? ExternalAppImportSelection()).filtering(reloadedWispr)
+        #expect(filtered.words.map(\.word) == ["Muesli"])
+    }
+
+    @Test("Already-authorized push-to-talk launches skip redundant permission restart")
+    func permissionAdvanceSkipsRestartWhenAlreadyAuthorizedAtLaunch() {
+        #expect(
+            OnboardingFlow.permissionAdvanceAction(
+                for: .dictation,
+                currentStepIndex: 3,
+                orderedStepCount: 5,
+                hasCompletedPermissionsStep: false,
+                hadPushToTalkPermissionsAtLaunch: false
+            ) == .restartForDictationTest
+        )
+        #expect(
+            OnboardingFlow.permissionAdvanceAction(
+                for: .dictation,
+                currentStepIndex: 3,
+                orderedStepCount: 5,
+                hasCompletedPermissionsStep: false,
+                hadPushToTalkPermissionsAtLaunch: true
+            ) == .next
+        )
+        #expect(
+            OnboardingFlow.permissionAdvanceAction(
+                for: .voiceNotes,
+                currentStepIndex: 3,
+                orderedStepCount: 5,
+                hasCompletedPermissionsStep: false,
+                hadPushToTalkPermissionsAtLaunch: true
+            ) == .next
+        )
+    }
+
+    @Test("Saved import step is preserved across onboarding reopen until detection runs")
+    func initialNormalizedStepPreservesSavedImportStep() {
+        #expect(
+            OnboardingFlow.initialNormalizedStep(
+                OnboardingFlow.Step.importApps.rawValue,
+                for: .dictation
+            ) == OnboardingFlow.Step.importApps.rawValue
+        )
+        #expect(
+            OnboardingFlow.initialNormalizedStep(
+                OnboardingFlow.Step.importApps.rawValue,
+                for: .everything
+            ) == OnboardingFlow.Step.importApps.rawValue
+        )
+        #expect(
+            OnboardingFlow.initialNormalizedStep(
+                OnboardingFlow.Step.dictationTest.rawValue,
+                for: .dictation
+            ) == OnboardingFlow.Step.dictationTest.rawValue
+        )
+    }
+
+    @Test("Wispr snippet import preserves literal indentation, trailing newlines, and whitespace-only expansions")
+    func wisprSnippetImportPreservesLiteralWhitespace() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wispr-whitespace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sqliteURL = tempDir.appendingPathComponent("flow.sqlite")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(sqliteURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE Dictionary (
+            phrase TEXT,
+            replacement TEXT,
+            isSnippet INTEGER,
+            isDeleted INTEGER,
+            frequencyUsed INTEGER
+        );
+        INSERT INTO Dictionary VALUES ('sig block', '  Best,\n  Pranav\n', 1, 0, 5);
+        INSERT INTO Dictionary VALUES ('four spaces', '    ', 1, 0, 3);
+        INSERT INTO Dictionary VALUES ('empty snippet', '', 1, 0, 1);
+        INSERT INTO Dictionary VALUES ('wispr docs', 'https://docs.wisprflow.ai/shortcuts', 1, 0, 2);
+        INSERT INTO Dictionary VALUES ('wispr referral', 'https://wisprflow.ai/r/CODE123', 1, 0, 9);
+        """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+
+        let parsed = ExternalAppMigrationDiscovery.readWisprFlowDictionary(at: sqliteURL)
+        #expect(parsed.shortcutCount == 3)
+        #expect(parsed.vocabularyCount == 0)
+        #expect(parsed.correctionCount == 0)
+
+        let byWord = Dictionary(uniqueKeysWithValues: parsed.words.map { ($0.word, $0) })
+        #expect(byWord["sig block"]?.replacement == "  Best,\n  Pranav\n")
+        #expect(byWord["sig block"]?.kind == .shortcut)
+        #expect(byWord["four spaces"]?.replacement == "    ")
+        #expect(byWord["four spaces"]?.kind == .shortcut)
+        #expect(byWord["empty snippet"] == nil)
+        #expect(byWord["wispr docs"]?.replacement == "https://docs.wisprflow.ai/shortcuts")
+        #expect(byWord["wispr referral"] == nil)
+    }
+
+    @Test("Wispr referral filter targets referral links while preserving ordinary Wispr URLs")
+    func wisprReferralFilterIsTargeted() {
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "my referral",
+            replacement: "https://wisprflow.ai/r/PRANAV123"
+        ))
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "share app",
+            replacement: "https://ref.wisprflow.ai/abc"
+        ))
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr invite",
+            replacement: "Try Wispr Flow for a free month: https://wisprflow.ai/download"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr docs",
+            replacement: "https://docs.wisprflow.ai/getting-started"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "support email",
+            replacement: "support@wisprflow.ai"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr home",
+            replacement: "https://wisprflow.ai"
+        ))
+        #expect(!ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "wispr invite instructions",
+            replacement: "https://docs.wisprflow.ai/invites"
+        ))
+        #expect(ExternalAppMigrationDiscovery.isWisprReferralShortcut(
+            phrase: "share link",
+            replacement: "https://wisprflow.ai/invite/PRANAV"
+        ))
+    }
+
+    @Test("Lightweight app presence check detects Wispr and Granola without opening SQLite")
+    func lightweightPresenceCheckDoesNotRequireReadableSQLite() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-presence-\(UUID().uuidString)", isDirectory: true)
+        let appDir = tempDir.appendingPathComponent("Apps", isDirectory: true)
+        let supportDir = tempDir.appendingPathComponent("Support", isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        #expect(!ExternalAppMigrationDiscovery.hasPotentialImportableApps(
+            applicationDirectories: [appDir],
+            applicationSupportDirectory: supportDir,
+            bundleURLResolver: { _ in nil }
+        ))
+
+        let wisprSupport = supportDir.appendingPathComponent("Wispr Flow", isDirectory: true)
+        try FileManager.default.createDirectory(at: wisprSupport, withIntermediateDirectories: true)
+        // Non-SQLite placeholder bytes prove presence check only inspects filesystem metadata.
+        try Data("placeholder".utf8).write(to: wisprSupport.appendingPathComponent("flow.sqlite"))
+
+        #expect(ExternalAppMigrationDiscovery.hasPotentialImportableApps(
+            applicationDirectories: [appDir],
+            applicationSupportDirectory: supportDir,
+            bundleURLResolver: { _ in nil }
+        ))
+    }
+
+    @Test("Reviewed selection filtering ignores modified shortcuts on fresh re-read")
+    func reviewedSelectionFilteringBlocksUnreviewedChanges() {
+        let reviewedWord = CustomWord(word: "Muesli", kind: .vocabulary, importSource: "Wispr Flow")
+        let reviewedShortcut = CustomWord(word: "my email", replacement: "old@example.com", kind: .shortcut, importSource: "Wispr Flow")
+        var selection = ExternalAppImportSelection()
+        selection.setWord(reviewedShortcut, selected: false)
+
+        let freshPayload = ExternalAppImportPayload(
+            words: [
+                CustomWord(word: "Muesli", kind: .vocabulary, importSource: "Wispr Flow"),
+                CustomWord(word: "my email", replacement: "edited@example.com", kind: .shortcut, importSource: "Wispr Flow"),
+                CustomWord(word: "brand new", replacement: "https://example.com", kind: .shortcut, importSource: "Wispr Flow"),
+            ],
+            vocabularyCount: 1,
+            correctionCount: 0,
+            shortcutCount: 2
+        )
+
+        let filtered = selection.filtering(freshPayload, reviewedWords: [reviewedWord, reviewedShortcut])
+        #expect(filtered.words.map(\.word) == ["Muesli"])
+    }
+
+    @Test("Onboarding mic monitor isolates stale startup failures and preserves active dictation meter")
+    @MainActor
+    func onboardingMicMonitorIsolatesStaleFailuresAndActiveDictation() {
+        let monitor = OnboardingMicLevelMonitor()
+        let firstToken = monitor.beginPassiveSessionForTesting(deviceID: 101)
+        let secondToken = monitor.beginPassiveSessionForTesting(deviceID: 202)
+
+        // A delayed failure from the superseded session must not disrupt the current session.
+        monitor.handlePassiveStartFailure(token: firstToken)
+        #expect(monitor.isMonitoring == true)
+        #expect(monitor.startupFailed == false)
+        #expect(monitor.activePassiveDeviceID == 202)
+
+        // A failure on the active passive session clears monitoring and records startupFailed.
+        monitor.handlePassiveStartFailure(token: secondToken)
+        #expect(monitor.isMonitoring == false)
+        #expect(monitor.startupFailed == true)
+        #expect(monitor.activePassiveDeviceID == nil)
+
+        // Active dictation meter clears startupFailed and is not interrupted by passive restart.
+        monitor.switchToActiveDictation { -18 }
+        #expect(monitor.isMonitoring == true)
+        #expect(monitor.startupFailed == false)
+        monitor.restartPassivePreview(deviceID: 303)
+        #expect(monitor.isMonitoring == true)
+        monitor.stop()
     }
 
 }
