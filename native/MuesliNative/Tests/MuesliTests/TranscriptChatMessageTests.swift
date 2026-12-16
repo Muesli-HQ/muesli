@@ -1,5 +1,6 @@
 import Testing
 import FluidAudio
+import MuesliCore
 @testable import MuesliNativeApp
 
 @Suite("Transcript chat message parsing")
@@ -282,5 +283,101 @@ struct TranscriptChatMessageTests {
         #expect(!attributedContext.canApply(draft: "Alice Chen"))
         #expect(attributedContext.canApply(draft: "Priya Nair"))
         #expect(attributedContext.canRevertToFallback)
+    }
+
+    @Test("SpeakerRenameContext rejects colliding speaker names across transcript and attributions")
+    func speakerRenameContextRejectsCollisions() {
+        let alice = SpeakerRenameSuggestion(displayName: "Alice Chen", subtitle: "alice@acme.com", personID: "person:alice")
+        let bob = SpeakerRenameSuggestion(displayName: "Bob Smith", subtitle: "bob@acme.com", personID: "person:bob")
+
+        let context = SpeakerRenameContext(
+            currentLabel: "Speaker 1",
+            suggestedParticipants: [alice, bob],
+            otherSpeakerLabels: ["Alice Chen", "Speaker 2"]
+        )
+
+        #expect(context.collisionMessage(for: "Alice Chen") == SpeakerRenameContext.collisionErrorMessage)
+        #expect(context.collisionMessage(for: "  alice   chen ") == SpeakerRenameContext.collisionErrorMessage)
+        #expect(context.collisionMessage(for: "Álice Chen") == SpeakerRenameContext.collisionErrorMessage)
+        #expect(!context.canApply(draft: "Alice Chen"))
+        #expect(!context.canApply(draft: "alice chen"))
+        #expect(context.resolvedSubmission(for: "Alice Chen") == nil)
+
+        #expect(context.collisionMessage(for: "Bob Smith") == nil)
+        #expect(context.canApply(draft: "Bob Smith"))
+        #expect(context.resolvedSubmission(for: "Bob Smith")?.name == "Bob Smith")
+
+        // Case-only tweak on the current speaker itself is NOT a collision with another speaker.
+        let selfCaseContext = SpeakerRenameContext(
+            currentLabel: "alice chen",
+            otherSpeakerLabels: ["alice chen", "Bob Smith"]
+        )
+        #expect(selfCaseContext.collisionMessage(for: "Alice Chen") == nil)
+        #expect(selfCaseContext.canApply(draft: "Alice Chen"))
+        #expect(selfCaseContext.collisionMessage(for: "Bob Smith") == SpeakerRenameContext.collisionErrorMessage)
+
+        // MeetingSpeakerPresentation wires otherSpeakerLabels excluding the speaker being edited.
+        let (wiredContext, _) = MeetingSpeakerPresentation.renameContext(
+            for: "Speaker 2",
+            attributions: [
+                MeetingSpeakerAttribution(speakerKey: "Speaker 1", displayName: "Alice Chen", source: .manual, confidence: 1.0),
+            ],
+            suggestions: [alice, bob],
+            existingLabels: ["Alice Chen", "Speaker 2", "You"]
+        )
+        #expect(wiredContext.collisionMessage(for: "Alice Chen") == SpeakerRenameContext.collisionErrorMessage)
+        #expect(wiredContext.collisionMessage(for: "Speaker 2") == nil)
+        #expect(wiredContext.canApply(draft: "Bob Smith"))
+    }
+
+    @Test("Saved real names with leading #/digits, ampersands, titles, and apostrophes keep speaker controls")
+    func savedRealNamesRetainSpeakerControls() {
+        let validNames = [
+            "#28 Julie Epps",
+            "13 & 36 - Harri",
+            "Cr Susan O'Regan",
+            "Dr. R. Patel",
+        ]
+        for name in validNames {
+            #expect(TranscriptChatMessage.isLikelySpeakerLabel(name), "Expected valid speaker label: \(name)")
+        }
+
+        let transcript = """
+        [00:00:05] #28 Julie Epps: Motion seconded.
+        [00:00:12] 13 & 36 - Harri: Thanks everyone.
+        [00:00:20] Cr Susan O'Regan: Moving to item three.
+        [00:00:28] Dr. R. Patel: Budget looks solid.
+        #28 Julie Epps: Untimestamped follow up.
+        13 & 36 - Harri: Untimestamped reply.
+        Cr Susan O'Regan: Adjourned.
+        """
+        let messages = TranscriptChatMessage.messages(from: transcript)
+        #expect(messages.map(\.speaker) == [
+            "#28 Julie Epps",
+            "13 & 36 - Harri",
+            "Cr Susan O'Regan",
+            "Dr. R. Patel",
+            "#28 Julie Epps",
+            "13 & 36 - Harri",
+            "Cr Susan O'Regan",
+        ])
+
+        let rejected = [
+            "# heading",
+            "#",
+            "10:30",
+            "10",
+            "https://example.com",
+            "Note",
+            "Action",
+            "Hello world.",
+            "Wait!",
+            "Really?",
+            String(repeating: "A", count: 61),
+            "One Two Three Four Five Six Seven",
+        ]
+        for label in rejected {
+            #expect(!TranscriptChatMessage.isLikelySpeakerLabel(label), "Expected invalid speaker label: \(label)")
+        }
     }
 }

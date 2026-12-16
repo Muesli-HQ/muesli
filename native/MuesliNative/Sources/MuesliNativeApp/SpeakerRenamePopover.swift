@@ -1,3 +1,4 @@
+import MuesliCore
 import SwiftUI
 
 struct SpeakerRenameSuggestion: Identifiable, Equatable, Hashable, Sendable {
@@ -25,19 +26,24 @@ struct SpeakerRenameContext: Equatable, Sendable {
     let fallbackLabel: String?
     let canReject: Bool
     let suggestedParticipants: [SpeakerRenameSuggestion]
+    let otherSpeakerLabels: Set<String>
+
+    static let collisionErrorMessage = "That speaker name is already used in this transcript."
 
     init(
         currentLabel: String,
         provenanceLabel: String? = nil,
         fallbackLabel: String? = nil,
         canReject: Bool = false,
-        suggestedParticipants: [SpeakerRenameSuggestion] = []
+        suggestedParticipants: [SpeakerRenameSuggestion] = [],
+        otherSpeakerLabels: Set<String> = []
     ) {
         self.currentLabel = currentLabel
         self.provenanceLabel = provenanceLabel
         self.fallbackLabel = fallbackLabel
         self.canReject = canReject
         self.suggestedParticipants = suggestedParticipants
+        self.otherSpeakerLabels = otherSpeakerLabels
     }
 
     static func isGenericSpeakerLabel(_ label: String) -> Bool {
@@ -85,21 +91,50 @@ struct SpeakerRenameContext: Equatable, Sendable {
         canReject && trimmedFallbackLabel != nil
     }
 
+    static func foldedSpeakerLabel(_ value: String) -> String {
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(value)
+        return sanitized
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    private var foldedOtherSpeakerLabels: Set<String> {
+        let currentFolded = Self.foldedSpeakerLabel(currentLabel)
+        return Set(
+            otherSpeakerLabels
+                .map(Self.foldedSpeakerLabel)
+                .filter { !$0.isEmpty && $0 != currentFolded }
+        )
+    }
+
+    func collisionMessage(for draft: String) -> String? {
+        let folded = Self.foldedSpeakerLabel(draft)
+        guard !folded.isEmpty else { return nil }
+        let currentFolded = Self.foldedSpeakerLabel(currentLabel)
+        guard folded != currentFolded else { return nil }
+        if foldedOtherSpeakerLabels.contains(folded) {
+            return Self.collisionErrorMessage
+        }
+        return nil
+    }
+
     func canApply(draft: String) -> Bool {
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        return trimmed != trimmedCurrentLabel
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(draft)
+        guard !sanitized.isEmpty else { return false }
+        guard sanitized != trimmedCurrentLabel else { return false }
+        return collisionMessage(for: sanitized) == nil
     }
 
     func resolvedSubmission(for draft: String) -> (name: String, personID: String?)? {
         guard canApply(draft: draft) else { return nil }
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(draft)
         let exactMatches = suggestedParticipants.filter {
             $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                .localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+                .localizedCaseInsensitiveCompare(sanitized) == .orderedSame
         }
         let matchedPersonID = exactMatches.count == 1 ? exactMatches[0].personID : nil
-        return (trimmed, matchedPersonID)
+        return (sanitized, matchedPersonID)
     }
 
     func filteredSuggestions(matching query: String) -> [SpeakerRenameSuggestion] {
@@ -135,6 +170,7 @@ struct SpeakerRenamePopover: View {
     let onDismiss: () -> Void
 
     @State private var draftName: String
+    @State private var inlineCollisionMessage: String?
     @FocusState private var isFieldFocused: Bool
 
     init(
@@ -152,6 +188,10 @@ struct SpeakerRenamePopover: View {
 
     private var filteredSuggestions: [SpeakerRenameSuggestion] {
         context.filteredSuggestions(matching: draftName)
+    }
+
+    private var displayedCollisionMessage: String? {
+        context.collisionMessage(for: draftName) ?? inlineCollisionMessage
     }
 
     private var placeholderText: String {
@@ -177,12 +217,21 @@ struct SpeakerRenamePopover: View {
                 .overlay {
                     RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
                         .strokeBorder(
-                            isFieldFocused ? MuesliTheme.accentText : MuesliTheme.surfaceBorder,
-                            lineWidth: isFieldFocused ? 1.5 : 1
+                            displayedCollisionMessage != nil
+                                ? MuesliTheme.destructiveText
+                                : (isFieldFocused ? MuesliTheme.accentText : MuesliTheme.surfaceBorder),
+                            lineWidth: (isFieldFocused || displayedCollisionMessage != nil) ? 1.5 : 1
                         )
                         .allowsHitTesting(false)
                 }
                 .accessibilityLabel("Speaker name")
+
+            if let collisionMessage = displayedCollisionMessage {
+                Text(collisionMessage)
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.destructiveText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if !filteredSuggestions.isEmpty {
                 suggestionsSection
@@ -222,6 +271,10 @@ struct SpeakerRenamePopover: View {
         }
         .onChange(of: context.currentLabel) { _, _ in
             draftName = context.initialDraftName
+            inlineCollisionMessage = nil
+        }
+        .onChange(of: draftName) { _, _ in
+            inlineCollisionMessage = nil
         }
         .onExitCommand {
             onDismiss()
@@ -282,6 +335,8 @@ struct SpeakerRenamePopover: View {
 
     private func suggestionRow(_ suggestion: SpeakerRenameSuggestion) -> some View {
         let subtitle = suggestion.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let collision = context.collisionMessage(for: suggestion.displayName)
+        let isConflicting = collision != nil
         return Button {
             applySuggestion(suggestion)
         } label: {
@@ -294,7 +349,7 @@ struct SpeakerRenamePopover: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(suggestion.displayName)
                         .font(MuesliTheme.callout())
-                        .foregroundStyle(MuesliTheme.textPrimary)
+                        .foregroundStyle(isConflicting ? MuesliTheme.textTertiary : MuesliTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -308,12 +363,21 @@ struct SpeakerRenamePopover: View {
                 }
 
                 Spacer(minLength: 0)
+
+                if isConflicting {
+                    Text("In use")
+                        .font(MuesliTheme.metadata())
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                }
             }
             .padding(.horizontal, MuesliTheme.spacing8)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            .opacity(isConflicting ? 0.6 : 1)
         }
         .buttonStyle(.muesli(.quiet, compresses: false))
+        .disabled(isConflicting)
+        .help(collision ?? "Rename speaker to \(suggestion.displayName)")
     }
 
     private var footerActions: some View {
@@ -344,6 +408,10 @@ struct SpeakerRenamePopover: View {
     }
 
     private func applyDraft() {
+        if let collision = context.collisionMessage(for: draftName) {
+            inlineCollisionMessage = collision
+            return
+        }
         guard let submission = context.resolvedSubmission(for: draftName) else { return }
         onRename(submission.name, submission.personID)
         onDismiss()
@@ -351,8 +419,13 @@ struct SpeakerRenamePopover: View {
 
     private func applySuggestion(_ suggestion: SpeakerRenameSuggestion) {
         let trimmed = suggestion.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        onRename(trimmed, suggestion.personID)
+        if let collision = context.collisionMessage(for: trimmed) {
+            inlineCollisionMessage = collision
+            return
+        }
+        guard context.canApply(draft: trimmed) else { return }
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(trimmed)
+        onRename(sanitized, suggestion.personID)
         onDismiss()
     }
 }

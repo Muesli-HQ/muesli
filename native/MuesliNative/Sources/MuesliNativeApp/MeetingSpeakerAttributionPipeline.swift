@@ -686,6 +686,62 @@ enum MeetingSpeakerAttributionPipeline {
         )
     }
 
+    /// Applies LLM speaker attribution for a newly recorded session segment.
+    /// When `isResumedSegment` is true, fresh diarizer labels (`Speaker 1`, `Speaker 2`) are
+    /// evaluated without inheriting prior-segment manual locks or rejections, and any resulting
+    /// `speakerKey` that collides with a prior segment's attribution key is disambiguated with
+    /// `segment-<unixStart>:<key>` so earlier-segment attributions remain intact.
+    static func applySegmentLLMAttribution(
+        payload: MeetingSummaryClient.LLMSpeakerAttributionPayload?,
+        rawTranscript: String,
+        rosterEntries: [ContactRosterEntry],
+        existingAttributions: [MeetingSpeakerAttribution] = [],
+        isResumedSegment: Bool,
+        segmentStart: Date
+    ) -> LLMSpeakerApplicationResult {
+        let applied = applyLLMAttribution(
+            payload: payload,
+            rawTranscript: rawTranscript,
+            rosterEntries: rosterEntries,
+            existingAttributions: isResumedSegment ? [] : existingAttributions
+        )
+        guard isResumedSegment, !existingAttributions.isEmpty, !applied.attributions.isEmpty else {
+            return applied
+        }
+
+        var occupiedKeys = Set(existingAttributions.map { foldName($0.speakerKey) })
+        let segmentTag = Int(segmentStart.timeIntervalSince1970)
+        let scopedAttributions: [MeetingSpeakerAttribution] = applied.attributions.map { attribution in
+            let foldedKey = foldName(attribution.speakerKey)
+            guard occupiedKeys.contains(foldedKey) else {
+                occupiedKeys.insert(foldedKey)
+                return attribution
+            }
+            var candidateKey = "segment-\(segmentTag):\(attribution.speakerKey)"
+            var suffix = 2
+            while occupiedKeys.contains(foldName(candidateKey)) {
+                candidateKey = "segment-\(segmentTag)-\(suffix):\(attribution.speakerKey)"
+                suffix += 1
+            }
+            occupiedKeys.insert(foldName(candidateKey))
+            return MeetingSpeakerAttribution(
+                speakerKey: candidateKey,
+                displayName: attribution.displayName,
+                source: attribution.source,
+                confidence: attribution.confidence,
+                personID: attribution.personID,
+                rejectedNames: attribution.rejectedNames
+            )
+        }
+
+        return LLMSpeakerApplicationResult(
+            updatedTranscript: applied.updatedTranscript,
+            appliedOverrides: applied.appliedOverrides,
+            attributions: scopedAttributions.sorted { $0.speakerKey < $1.speakerKey },
+            discoveredParticipants: applied.discoveredParticipants
+        )
+    }
+
     /// Validates an LLM-returned speaker or participant string against prompt injection,
     /// UI chrome, URLs, timestamps, generic speaker labels, and self-identities.
     private static func validatedLLMPersonName(

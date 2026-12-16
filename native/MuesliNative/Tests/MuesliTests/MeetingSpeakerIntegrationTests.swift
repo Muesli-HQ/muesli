@@ -1023,4 +1023,266 @@ struct MeetingSpeakerIntegrationTests {
         #expect(speaker2Attr?.displayName == "bob smith")
         #expect(speaker2Attr?.personID == "person:bob-prior")
     }
+
+    @Test("call screen OCR consent gate requires both enableScreenContext and Screen Recording permission")
+    func callScreenOCRConsentGateRequiresOptInAndPermission() {
+        #expect(!MeetingSession.shouldCaptureCallScreenOCR(enableScreenContext: false, hasScreenCapturePermission: false))
+        #expect(!MeetingSession.shouldCaptureCallScreenOCR(enableScreenContext: false, hasScreenCapturePermission: true))
+        #expect(!MeetingSession.shouldCaptureCallScreenOCR(enableScreenContext: true, hasScreenCapturePermission: false))
+        #expect(MeetingSession.shouldCaptureCallScreenOCR(enableScreenContext: true, hasScreenCapturePermission: true))
+    }
+
+    @Test("per-meeting nameless OCR participant identifiers isolate namesakes across different meetings")
+    func perMeetingNamelessOCRParticipantIdentifiersIsolateNamesakes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = DictationStore(databaseURL: dir.appendingPathComponent("meetings.sqlite"))
+        try store.migrateIfNeeded()
+        let meetingA = try store.insertMeeting(
+            title: "Sales Call A",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_700_000_000),
+            endTime: Date(timeIntervalSince1970: 1_700_000_600),
+            rawTranscript: "[10:00:00] Alex Chen: Hello from company A.",
+            formattedNotes: "## Notes\n- Call A",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        let meetingB = try store.insertMeeting(
+            title: "Design Review B",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_700_003_600),
+            endTime: Date(timeIntervalSince1970: 1_700_004_200),
+            rawTranscript: "[11:00:00] Alex Chen: Hello from company B.",
+            formattedNotes: "## Notes\n- Call B",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        let namelessAlex = SpeakerRosterCandidate(displayName: "Alex Chen", email: nil, personID: nil, source: .ocrDiscovered)
+        let emailedPriya = SpeakerRosterCandidate(displayName: "Priya Nair", email: "Priya@Acme.com", personID: nil, source: .ocrDiscovered)
+
+        let draftsA = MuesliController.discoveredParticipantDrafts(meetingID: meetingA, from: [namelessAlex, emailedPriya])
+        let draftsB = MuesliController.discoveredParticipantDrafts(meetingID: meetingB, from: [namelessAlex])
+
+        #expect(draftsA.first(where: { $0.displayName == "Alex Chen" })?.participantIdentifier == "ocr:meeting:\(meetingA):name:alex-chen")
+        #expect(draftsB.first(where: { $0.displayName == "Alex Chen" })?.participantIdentifier == "ocr:meeting:\(meetingB):name:alex-chen")
+        #expect(draftsA.first(where: { $0.displayName == "Priya Nair" })?.participantIdentifier == "ocr:email:priya@acme.com")
+
+        #expect(try store.attachDiscoveredMeetingParticipants(meetingID: meetingA, participants: draftsA) == 2)
+        #expect(try store.attachDiscoveredMeetingParticipants(meetingID: meetingB, participants: draftsB) == 1)
+
+        // Two nameless OCR people with the same name in different meetings must stay separate meeting_people rows.
+        let alexPeople = try store.searchMeetingPeople(query: "Alex Chen", limit: 10)
+        #expect(alexPeople.count == 2)
+        #expect(Set(alexPeople.compactMap(\.personID)).count == 2)
+    }
+
+    @Test("speakerRenameSuggestions never falls back to name-based personID when a participant's email does not match")
+    func speakerRenameSuggestionsEmailMissDoesNotFallbackToNamePersonID() {
+        let participants = [
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "cal:alex-other",
+                displayName: "Alex Chen",
+                emailAddress: "alex@other.com",
+                insertionOrder: 0
+            ),
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "cal:priya",
+                displayName: "Priya Nair",
+                emailAddress: "priya@acme.com",
+                insertionOrder: 1
+            ),
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "ocr:meeting:1:name:jordan-lee",
+                displayName: "Jordan Lee",
+                emailAddress: nil,
+                insertionOrder: 2
+            ),
+        ]
+        let rolodex = [
+            MeetingParticipantDraft(
+                participantIdentifier: "person:alex-acme",
+                displayName: "Alex Chen",
+                emailAddress: "alex@acme.com",
+                personID: "person:alex-acme"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "person:priya-acme",
+                displayName: "Priya Nair",
+                emailAddress: "priya@acme.com",
+                personID: "person:priya-acme"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "person:jordan-1",
+                displayName: "Jordan Lee",
+                emailAddress: "jordan1@acme.com",
+                personID: "person:jordan-1"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "person:jordan-2",
+                displayName: "Jordan Lee",
+                emailAddress: "jordan2@other.com",
+                personID: "person:jordan-2"
+            ),
+        ]
+
+        let suggestions = MuesliController.buildSpeakerRenameSuggestions(participants: participants, rolodex: rolodex)
+
+        let alexSuggestion = suggestions.first(where: { $0.displayName == "Alex Chen" })
+        #expect(alexSuggestion?.subtitle == "alex@other.com")
+        #expect(alexSuggestion?.personID == nil)
+
+        let priyaSuggestion = suggestions.first(where: { $0.displayName == "Priya Nair" })
+        #expect(priyaSuggestion?.personID == "person:priya-acme")
+
+        // Ambiguous nameless participant must also avoid binding a random namesake's personID.
+        let jordanSuggestion = suggestions.first(where: { $0.displayName == "Jordan Lee" })
+        #expect(jordanSuggestion?.personID == nil)
+    }
+
+    @Test("resumed segment attribution ignores prior-segment manual locks and disambiguates colliding speaker keys")
+    func resumedSegmentAttributionScopesCollidingSpeakerKeys() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = DictationStore(databaseURL: dir.appendingPathComponent("resumed.sqlite"))
+        try store.migrateIfNeeded()
+        let meetingID = try store.insertMeeting(
+            title: "Quarterly Sync",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_700_000_000),
+            endTime: Date(timeIntervalSince1970: 1_700_000_600),
+            rawTranscript: "[10:00:00] Alice Chen: Opening remarks.",
+            formattedNotes: "## Notes\n- Opening",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        let priorAttributions = [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "Alice Chen",
+                source: .manual,
+                confidence: 1.0,
+                personID: nil,
+                rejectedNames: ["Bob Smith"]
+            ),
+        ]
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: priorAttributions)
+
+        // Fresh resumed segment: diarizer starts from Speaker 1 again, now representing Bob Smith.
+        let resumedTranscript = """
+        [10:30:00] Speaker 1: Jumping in for part two.
+        [10:30:05] Speaker 2: Happy to cover Q4.
+        """
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Bob Smith", confidence: "high"),
+                .init(label: "Speaker 2", name: "Dana Park", confidence: "high"),
+            ],
+            participants: ["Bob Smith", "Dana Park"]
+        )
+        let resumedStart = Date(timeIntervalSince1970: 1_700_001_800)
+        let applied = MeetingSpeakerAttributionPipeline.applySegmentLLMAttribution(
+            payload: payload,
+            rawTranscript: resumedTranscript,
+            rosterEntries: [],
+            existingAttributions: priorAttributions,
+            isResumedSegment: true,
+            segmentStart: resumedStart
+        )
+
+        #expect(applied.updatedTranscript.contains("[10:30:00] Bob Smith: Jumping in for part two."))
+        #expect(applied.updatedTranscript.contains("[10:30:05] Dana Park: Happy to cover Q4."))
+
+        let bobAttr = applied.attributions.first(where: { $0.displayName == "Bob Smith" })
+        let danaAttr = applied.attributions.first(where: { $0.displayName == "Dana Park" })
+        #expect(bobAttr?.speakerKey == "segment-1700001800:Speaker 1")
+        #expect(danaAttr?.speakerKey == "Speaker 2")
+
+        // Saving resumed attributions must keep the earlier segment's "Speaker 1 -> Alice Chen" intact.
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: applied.attributions)
+        let saved = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(saved.count == 3)
+        #expect(saved.first(where: { $0.speakerKey == "Speaker 1" })?.displayName == "Alice Chen")
+        #expect(saved.first(where: { $0.speakerKey == "segment-1700001800:Speaker 1" })?.displayName == "Bob Smith")
+        #expect(saved.first(where: { $0.speakerKey == "Speaker 2" })?.displayName == "Dana Park")
+    }
+
+    @Test("stale recent meeting candidate does not hijack a different scheduled or titled meeting")
+    func staleRecentCandidateGuard() {
+        let now = Date()
+        let standupCandidate = MeetingCandidate(
+            id: "zoom-standup",
+            platform: .zoom,
+            appName: "zoom.us",
+            url: nil,
+            evidence: [.dedicatedApp, .calendarEvent],
+            startedAt: now,
+            meetingTitle: "Weekly Eng Standup",
+            sourceBundleID: "us.zoom.xos"
+        )
+        let untitledMeetCandidate = MeetingCandidate(
+            id: "meet-live",
+            platform: .googleMeet,
+            appName: "Google Chrome",
+            url: "https://meet.google.com/abc-defg-hij",
+            evidence: [.browserURL, .micActive],
+            startedAt: now,
+            meetingTitle: nil,
+            sourceBundleID: "com.google.Chrome"
+        )
+
+        // Contradicting recent candidate is rejected for a different scheduled calendar event.
+        #expect(
+            MuesliController.resolvedInitialSpeakerCandidate(
+                presented: nil,
+                recent: standupCandidate,
+                title: "1:1 with Sarah",
+                calendarEventID: "cal-sarah"
+            ) == nil
+        )
+        // Contradicting presented candidate is also rejected for a different scheduled calendar event.
+        #expect(
+            MuesliController.resolvedInitialSpeakerCandidate(
+                presented: standupCandidate,
+                recent: nil,
+                title: "1:1 with Sarah",
+                calendarEventID: "cal-sarah"
+            ) == nil
+        )
+        // Matching calendar event keeps the candidate.
+        #expect(
+            MuesliController.resolvedInitialSpeakerCandidate(
+                presented: nil,
+                recent: standupCandidate,
+                title: "Weekly Eng Standup",
+                calendarEventID: "cal-standup"
+            ) == standupCandidate
+        )
+        // Live call candidate without a conflicting title still works for scheduled meetings.
+        #expect(
+            MuesliController.resolvedInitialSpeakerCandidate(
+                presented: nil,
+                recent: untitledMeetCandidate,
+                title: "1:1 with Sarah",
+                calendarEventID: "cal-sarah"
+            ) == untitledMeetCandidate
+        )
+        // Generic ad-hoc manual recording accepts the active recent call candidate.
+        #expect(
+            MuesliController.resolvedInitialSpeakerCandidate(
+                presented: nil,
+                recent: standupCandidate,
+                title: "Meeting",
+                calendarEventID: nil
+            ) == standupCandidate
+        )
+    }
 }

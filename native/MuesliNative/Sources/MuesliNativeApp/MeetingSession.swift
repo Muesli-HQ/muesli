@@ -318,6 +318,7 @@ final class MeetingSession {
     private let dictationStore: DictationStore?
     private let initialMeetingCandidate: MeetingCandidate?
     private let selfNameHints: [String]
+    private let isResumedSession: Bool
     private struct SpeakerRosterSnapshot: Sendable {
         let entries: [ContactRosterEntry]
         let existingAttributions: [MeetingSpeakerAttribution]
@@ -357,6 +358,7 @@ final class MeetingSession {
         dictationStore: DictationStore? = nil,
         meetingCandidate: MeetingCandidate? = nil,
         selfNameHints: [String] = [],
+        isResumedSession: Bool = false,
         contactIndex: MeetingContactIndex = MeetingContactIndex(),
         speakerObservationCollector: MeetingSpeakerObservationCollector = MeetingSpeakerObservationCollector()
     ) {
@@ -376,6 +378,7 @@ final class MeetingSession {
         self.dictationStore = dictationStore
         self.initialMeetingCandidate = meetingCandidate
         self.selfNameHints = selfNameHints
+        self.isResumedSession = isResumedSession
         self.contactIndex = contactIndex
         self.speakerObservationCollector = speakerObservationCollector
         if let systemAudioCapture {
@@ -528,16 +531,32 @@ final class MeetingSession {
         } else {
             fputs("[meeting] VAD not available, using max-duration fallback only\n", stderr)
         }
-        if config.enableScreenContext && CGPreflightScreenCaptureAccess() {
+        if Self.shouldCaptureCallScreenOCR(
+            enableScreenContext: config.enableScreenContext,
+            hasScreenCapturePermission: CGPreflightScreenCaptureAccess()
+        ) {
             // OCR screenshots are safe when using CoreAudio tap (no SCStream conflict)
             await screenContextCollector.startPeriodicCapture(useOCR: config.useCoreAudioTap)
+            guard !captureLifecycle.isEnding else { return }
+            await speakerObservationCollector.start(
+                candidate: initialMeetingCandidate,
+                useCoreAudioTap: config.useCoreAudioTap
+            )
+            if captureLifecycle.isEnding {
+                await speakerObservationCollector.discard()
+                return
+            }
         }
+        guard !captureLifecycle.isEnding else { return }
         startSpeakerRosterPreload()
-        await speakerObservationCollector.start(
-            candidate: initialMeetingCandidate,
-            useCoreAudioTap: config.useCoreAudioTap
-        )
         setupStreamingPartialsIfAvailable()
+    }
+
+    static func shouldCaptureCallScreenOCR(
+        enableScreenContext: Bool,
+        hasScreenCapturePermission: Bool
+    ) -> Bool {
+        enableScreenContext && hasScreenCapturePermission
     }
 
     private func startSpeakerRosterPreload() {
@@ -1204,7 +1223,12 @@ final class MeetingSession {
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
         let rosterSnapshot = await loadFreshSpeakerRosterSnapshot()
-        let callScreenOCR = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: capturedSpeakerFrames)
+        let callScreenOCR = config.enableScreenContext
+            ? MeetingSpeakerAttributionPipeline.formatCallScreenOCR(
+                from: capturedSpeakerFrames,
+                meetingStart: meetingStart
+            )
+            : ""
 
         let mixedModels = usesStreamingFinalTranscript && (!micTailFinalized || (lastSystemChunkURL != nil && !systemTailFinalized))
         let analyticsModel = mixedModels ? AnalyticsModel.catalog(provider: "mixed", model: "mixed")
@@ -1247,7 +1271,8 @@ final class MeetingSession {
             generatedTitle = title
         }
 
-        let visualContext = await screenContextCollector.stopAndDrain()
+        let rawVisualContext = await screenContextCollector.stopAndDrain()
+        let visualContext = config.enableScreenContext ? rawVisualContext : ""
         Self.logger.info("visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(self.config.useCoreAudioTap)")
         fputs("[meeting] visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(config.useCoreAudioTap)\n", stderr)
         onProgress?(.summarizingNotes)
@@ -1273,11 +1298,14 @@ final class MeetingSession {
             )
             formattedNotes = summaryOutput.formattedNotes
 
-            let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            let isResumedSegment = isResumedSession || !rosterSnapshot.existingAttributions.isEmpty
+            let applied = MeetingSpeakerAttributionPipeline.applySegmentLLMAttribution(
                 payload: summaryOutput.speakerAttribution,
                 rawTranscript: rawTranscript,
                 rosterEntries: rosterSnapshot.entries,
-                existingAttributions: rosterSnapshot.existingAttributions
+                existingAttributions: rosterSnapshot.existingAttributions,
+                isResumedSegment: isResumedSegment,
+                segmentStart: meetingStart
             )
             rawTranscript = applied.updatedTranscript
             speakerAttributionResult = MeetingSpeakerAttributionResult(

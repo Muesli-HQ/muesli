@@ -2510,8 +2510,19 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         if isBuiltInSpeakerLabel(label) { return true }
 
         guard let first = label.first, let last = label.last else { return false }
-        // Reject leading punctuation, quotes, or digits; reject trailing sentence/clause punctuation or quotes.
-        guard first.isLetter else { return false }
+        // Require at least one letter (rejects pure numbers/timestamps like "10" or "10:30").
+        guard label.contains(where: \.isLetter) else { return false }
+        // Allow names starting with letters, digits, or "#" followed by a letter/digit
+        // (e.g., "#28 Julie Epps", "13 & 36 - Harri"); reject leading quotes, dashes, or parens.
+        if first == "#" {
+            let secondIndex = label.index(after: label.startIndex)
+            guard secondIndex < label.endIndex,
+                  label[secondIndex].isLetter || label[secondIndex].isNumber else {
+                return false
+            }
+        } else {
+            guard first.isLetter || first.isNumber else { return false }
+        }
         guard last.isLetter || last.isNumber || last == ")" else { return false }
 
         // Reject forbidden punctuation, quotes, slashes, or URL markers anywhere in a speaker label.
@@ -2522,7 +2533,9 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         var parenGroupCount = 0
         var insideParenCount = 0
         var previousChar: Character?
-        for char in label {
+        let indices = Array(label.indices)
+        for (offset, index) in indices.enumerated() {
+            let char = label[index]
             if char == "(" {
                 if openParens > 0 || parenGroupCount > 0 { return false }
                 openParens += 1
@@ -2541,10 +2554,13 @@ struct TranscriptChatMessage: Identifiable, Equatable {
             }
 
             switch char {
-            case "-", "–", "'", "’", "(", ")":
+            case "-", "–", "'", "’", "(", ")", "&":
                 if (char == "-" || char == "–"), previousChar == "-" || previousChar == "–" {
                     return false
                 }
+            case "#":
+                let nextChar = offset + 1 < indices.count ? label[indices[offset + 1]] : nil
+                guard let nextChar, nextChar.isLetter || nextChar.isNumber else { return false }
             case ".":
                 // Allow internal periods only immediately following a letter (e.g., "Dr. R. Patel").
                 guard let prev = previousChar, prev.isLetter else { return false }
@@ -2600,6 +2616,14 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         for (index, rawWord) in words.enumerated() {
             let word = rawWord.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
             guard let first = word.first else { return false }
+            if index > 0 && (word == "&" || word == "-" || word == "–") { continue }
+            if first == "#" {
+                let rest = word.dropFirst()
+                guard let next = rest.first, next.isNumber || (next.isLetter && !next.isLowercase) else {
+                    return false
+                }
+                continue
+            }
             if first.isNumber { continue }
             guard first.isLetter else { return false }
             // Non-cased scripts (e.g., CJK) are always accepted.
@@ -2814,12 +2838,25 @@ enum MeetingSpeakerPresentation {
             let folded = suggestion.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return !folded.isEmpty && folded != "you" && folded != "me"
         }
+        let currentFolded = SpeakerRenameContext.foldedSpeakerLabel(speakerLabel)
+        var otherSpeakerLabels = Set<String>()
+        for label in existingLabels {
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, SpeakerRenameContext.foldedSpeakerLabel(trimmed) != currentFolded else { continue }
+            otherSpeakerLabels.insert(trimmed)
+        }
+        for attr in attributions {
+            let trimmed = attr.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, SpeakerRenameContext.foldedSpeakerLabel(trimmed) != currentFolded else { continue }
+            otherSpeakerLabels.insert(trimmed)
+        }
         let context = SpeakerRenameContext(
             currentLabel: speakerLabel,
             provenanceLabel: provenance,
             fallbackLabel: fallback,
             canReject: canReject,
-            suggestedParticipants: filteredSuggestions
+            suggestedParticipants: filteredSuggestions,
+            otherSpeakerLabels: otherSpeakerLabels
         )
         return (context, attribution)
     }
@@ -2838,6 +2875,8 @@ private struct MeetingTranscriptView: View {
     @State private var suggestedParticipants: [SpeakerRenameSuggestion] = []
     @State private var loadToken = UUID()
     @State private var mutationToken = UUID()
+    @State private var isMutatingSpeaker = false
+    @State private var speakerMutationError: String?
 
     init(
         meetingID: Int64,
@@ -2866,7 +2905,38 @@ private struct MeetingTranscriptView: View {
                         .frame(maxWidth: MuesliTheme.readingWidth, alignment: .leading)
                         .padding(MuesliTheme.spacing24)
                 } else {
+                    if let speakerMutationError {
+                        HStack(spacing: MuesliTheme.spacing8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MuesliTheme.destructiveText)
+                            Text(speakerMutationError)
+                                .font(MuesliTheme.caption())
+                                .foregroundStyle(MuesliTheme.destructiveText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            Button {
+                                self.speakerMutationError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(MuesliTheme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss speaker error")
+                        }
+                        .padding(.horizontal, MuesliTheme.spacing12)
+                        .padding(.vertical, 8)
+                        .background(MuesliTheme.surfacePrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                                .strokeBorder(MuesliTheme.destructiveText.opacity(0.4), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     let existingLabels = messages.compactMap(\.speaker)
+                        + SpeakerTranscriptRewriter.extractSpeakerLabels(from: displayedTranscript)
                     ForEach(messages) { message in
                         let speakerDescriptor = message.speaker.flatMap { speaker -> (context: SpeakerRenameContext, attribution: MeetingSpeakerAttribution?)? in
                             guard !message.isUser else { return nil }
@@ -2880,6 +2950,7 @@ private struct MeetingTranscriptView: View {
                         TranscriptChatBubble(
                             message: message,
                             renameContext: speakerDescriptor?.context,
+                            isRenameDisabled: isMutatingSpeaker,
                             onRenameSpeaker: speakerDescriptor.map { descriptor in
                                 { newName, personID in
                                     renameSpeaker(
@@ -2923,6 +2994,8 @@ private struct MeetingTranscriptView: View {
         .task(id: meetingID) {
             attributions = []
             suggestedParticipants = []
+            isMutatingSpeaker = false
+            speakerMutationError = nil
             await reloadSpeakerMetadata()
         }
         .onReceive(NotificationCenter.default.publisher(for: .meetingParticipantsDidChange)) { notification in
@@ -2934,6 +3007,8 @@ private struct MeetingTranscriptView: View {
         .onDisappear {
             loadToken = UUID()
             mutationToken = UUID()
+            isMutatingSpeaker = false
+            speakerMutationError = nil
         }
         }
     }
@@ -2963,10 +3038,18 @@ private struct MeetingTranscriptView: View {
         speakerKey: String?,
         personID: String?
     ) {
+        guard !isMutatingSpeaker else { return }
+        isMutatingSpeaker = true
+        speakerMutationError = nil
         let token = UUID()
         let targetMeetingID = meetingID
         mutationToken = token
         Task {
+            defer {
+                if mutationToken == token {
+                    isMutatingSpeaker = false
+                }
+            }
             do {
                 let updated = try await controller.renameMeetingSpeaker(
                     meetingID: targetMeetingID,
@@ -2982,6 +3065,9 @@ private struct MeetingTranscriptView: View {
                 onTranscriptUpdated?(updated.transcript)
                 await reloadSpeakerMetadata()
             } catch {
+                if mutationToken == token, meetingID == targetMeetingID {
+                    speakerMutationError = error.localizedDescription
+                }
                 fputs("[meeting-detail] failed to rename speaker on meeting \(targetMeetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             }
         }
@@ -2992,10 +3078,18 @@ private struct MeetingTranscriptView: View {
         fallbackLabel: String,
         speakerKey: String?
     ) {
+        guard !isMutatingSpeaker else { return }
+        isMutatingSpeaker = true
+        speakerMutationError = nil
         let token = UUID()
         let targetMeetingID = meetingID
         mutationToken = token
         Task {
+            defer {
+                if mutationToken == token {
+                    isMutatingSpeaker = false
+                }
+            }
             do {
                 let updated = try await controller.rejectMeetingSpeakerAttribution(
                     meetingID: targetMeetingID,
@@ -3010,6 +3104,9 @@ private struct MeetingTranscriptView: View {
                 onTranscriptUpdated?(updated.transcript)
                 await reloadSpeakerMetadata()
             } catch {
+                if mutationToken == token, meetingID == targetMeetingID {
+                    speakerMutationError = error.localizedDescription
+                }
                 fputs("[meeting-detail] failed to reject speaker attribution on meeting \(targetMeetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             }
         }
@@ -3019,6 +3116,7 @@ private struct MeetingTranscriptView: View {
 struct TranscriptChatBubble: View {
     let message: TranscriptChatMessage
     var renameContext: SpeakerRenameContext? = nil
+    var isRenameDisabled: Bool = false
     var onRenameSpeaker: ((String, String?) -> Void)? = nil
     var onRejectSpeaker: (() -> Void)? = nil
 
@@ -3067,6 +3165,7 @@ struct TranscriptChatBubble: View {
         if canRenameSpeaker, let speaker = message.speaker, let context = renameContext, let onRenameSpeaker {
             HStack(alignment: .center, spacing: 6) {
                 Button {
+                    guard !isRenameDisabled else { return }
                     showRenamePopover = true
                 } label: {
                     HStack(spacing: 4) {
@@ -3076,17 +3175,23 @@ struct TranscriptChatBubble: View {
                         Image(systemName: "pencil")
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(MuesliTheme.accentText)
-                            .opacity(isHoveringSpeaker || showRenamePopover ? 1 : 0)
+                            .opacity(!isRenameDisabled && (isHoveringSpeaker || showRenamePopover) ? 1 : 0)
                     }
-                    .padding(.horizontal, isHoveringSpeaker || showRenamePopover ? 6 : 0)
+                    .padding(.horizontal, !isRenameDisabled && (isHoveringSpeaker || showRenamePopover) ? 6 : 0)
                     .padding(.vertical, 1)
                     .background(
                         RoundedRectangle(cornerRadius: 4)
-                            .fill(isHoveringSpeaker || showRenamePopover ? MuesliTheme.surfaceSelected.opacity(0.75) : Color.clear)
+                            .fill(!isRenameDisabled && (isHoveringSpeaker || showRenamePopover) ? MuesliTheme.surfaceSelected.opacity(0.75) : Color.clear)
                     )
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isRenameDisabled)
+                .onChange(of: isRenameDisabled) { _, disabled in
+                    if disabled {
+                        showRenamePopover = false
+                    }
+                }
                 .onHover { hovering in
                     if reduceMotion {
                         isHoveringSpeaker = hovering
