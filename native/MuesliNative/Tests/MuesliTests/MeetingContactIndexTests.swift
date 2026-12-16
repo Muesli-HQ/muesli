@@ -303,11 +303,12 @@ struct MeetingContactIndexTests {
         #expect(drained[0].epochID == 0)
         #expect(abs(drained[1].meetingOffsetSeconds - 8.0) < 0.001)
         #expect(drained[1].epochID == 1)
-        #expect(drained[1].nameplates.first?.hasActiveSpeakerHighlight == true)
+        #expect(drained[1].nameplates.first?.text == "Alice Chen")
+        #expect(drained[1].nameplates.first?.hasActiveSpeakerHighlight == false)
         #expect(await collector.currentFrames().isEmpty)
     }
 
-    @Test("hard frame cap evicts oldest non-highlighted frames before highlighted frames and bounds at 300")
+    @Test("hard frame cap evicts oldest frames in FIFO order and bounds default cap at 300")
     func frameCapEvictsNonHighlightedFirst() async {
         let clock = FakeClock()
         let box = CGRect(x: 0.1, y: 0.15, width: 0.25, height: 0.08)
@@ -320,11 +321,9 @@ struct MeetingContactIndexTests {
                     return value
                 }
                 let shade = UInt8((step * 37) % 240)
-                // Steps 1 and 3 are highlighted; steps 2, 4, 5, 6 are neutral.
-                let highlighted = (step == 1 || step == 3)
                 return makeCollectorTestImage(
                     background: (shade, shade, shade),
-                    highlightBox: highlighted ? box : nil
+                    highlightBox: nil
                 )
             },
             recognizeText: { _, _ in
@@ -349,11 +348,7 @@ struct MeetingContactIndexTests {
         let frames = await collector.stopAndDrain()
         #expect(frames.count == 4)
         let names = frames.compactMap { $0.nameplates.first?.text }
-        // Highlighted frames (Speaker 1 and Speaker 3) were preserved while oldest neutral frames (Speaker 2, 4) were evicted.
-        #expect(names.contains("Speaker 1"))
-        #expect(names.contains("Speaker 3"))
-        #expect(!names.contains("Speaker 2"))
-        #expect(!names.contains("Speaker 4"))
+        #expect(names == ["Speaker 3", "Speaker 4", "Speaker 5", "Speaker 6"])
         #expect(MeetingSpeakerObservationCollector.defaultMaxFrames == 300)
     }
 

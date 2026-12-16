@@ -2389,6 +2389,92 @@ public final class DictationStore {
         }
     }
 
+    /// Permanently deletes a local person from Muesli's People Rolodex (`meeting_people`),
+    /// removing their identifiers, emails, merge journal entries, and manual participant links
+    /// while preserving calendar suppression so deleted calendar attendees do not re-attach on sync.
+    /// Does not modify transcripts or Apple Contacts.
+    @discardableResult
+    public func deleteMeetingPerson(id: String) throws -> Bool {
+        let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedID.isEmpty else { return false }
+
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+
+        var deleted = false
+        try MeetingChatSQL.transaction(db: db) {
+            let exists = try MeetingChatSQL.rows(
+                "SELECT 1 FROM meeting_people WHERE id = ? LIMIT 1",
+                [.text(normalizedID)],
+                db: db
+            ) { _ in true }.first ?? false
+            guard exists else { return }
+
+            let affectedMerges = try MeetingChatSQL.rows(
+                "SELECT id FROM meeting_people_merges WHERE target_id = ? OR source_id = ?",
+                [.text(normalizedID), .text(normalizedID)],
+                db: db
+            ) { MeetingChatSQL.text($0, 0) }
+            for mergeID in affectedMerges {
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merge_identifiers WHERE merge_id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merge_emails WHERE merge_id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merge_participants WHERE merge_id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merges WHERE id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+            }
+
+            // Retain suppression for calendar-sourced rows so EventKit refreshes don't resurrect them;
+            // remove manual/OCR participant rows outright.
+            try MeetingChatSQL.execute(
+                "UPDATE meeting_participants SET is_suppressed = 1, person_id = NULL WHERE person_id = ? AND source = ?",
+                [.text(normalizedID), .text(MeetingParticipantSource.calendar.rawValue)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_participants WHERE person_id = ? AND source != ?",
+                [.text(normalizedID), .text(MeetingParticipantSource.calendar.rawValue)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "UPDATE meeting_speaker_attributions SET person_id = NULL WHERE person_id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_person_emails WHERE person_id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_person_identifiers WHERE person_id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_people WHERE id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            deleted = true
+        }
+        return deleted
+    }
+
     public func relatedMeetings(meetingID: Int64, limit: Int = 20, offset: Int = 0) throws -> [RelatedMeeting] {
         let db = try openDatabase()
         defer { sqlite3_close(db) }

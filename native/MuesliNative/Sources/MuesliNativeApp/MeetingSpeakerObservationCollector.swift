@@ -462,14 +462,15 @@ actor MeetingSpeakerObservationCollector {
                     }
                     do {
                         let observations = try recognizer(cgImage, recognitionLevel)
-                        let lines = observations.map {
-                            (text: $0.text, normalizedBox: $0.normalizedBox, confidence: $0.confidence)
+                        let nameplates = observations.map { observation in
+                            DetectedNameplate(
+                                text: observation.text,
+                                normalizedBox: observation.normalizedBox,
+                                confidence: observation.confidence,
+                                hasActiveSpeakerHighlight: false,
+                                highlightScore: 0
+                            )
                         }
-                        let nameplates = ActiveSpeakerHighlightDetector.detectHighlightedNameplates(
-                            in: cgImage,
-                            ocrLines: lines,
-                            platform: platform
-                        )
                         return .recognized(
                             fingerprint: fingerprint,
                             nameplates: nameplates,

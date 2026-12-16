@@ -299,4 +299,81 @@ struct MeetingSpeakerAttributionStoreTests {
         #expect(bob.displayName == "Bob Smith")
         #expect(bob.personID == bobPersonID)
     }
+
+    @Test("deleteMeetingPerson removes rolodex, FTS, manual links, merge history, clears attribution personID, and suppresses calendar rows")
+    func deleteMeetingPersonCleansAllLocalTablesAndPreservesCalendarSuppression() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(in: store)
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@example.com",
+                displayName: "Alice Chen",
+                emailAddress: "alice@example.com"
+            ),
+        ])
+        try store.attachMeetingParticipant(
+            meetingID: meetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "manual:alice-dup",
+                displayName: "Alice C.",
+                emailAddress: "alice@example.com"
+            )
+        )
+        try store.attachDiscoveredMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "ocr:name:bob-smith",
+                displayName: "Bob Smith"
+            ),
+        ])
+
+        let peopleBefore = try store.searchMeetingPeople(query: "")
+        let aliceID = try #require(peopleBefore.first(where: { $0.displayName == "Alice Chen" })?.personID)
+        let aliceDupID = try #require(peopleBefore.first(where: { $0.displayName == "Alice C." })?.personID)
+        let bobID = try #require(peopleBefore.first(where: { $0.displayName == "Bob Smith" })?.personID)
+
+        // Merge duplicate Alice C. into Alice Chen to ensure merge journal cleanup works cleanly on delete.
+        try store.mergeMeetingPeople(targetID: aliceID, sourceID: aliceDupID)
+        #expect(try store.meetingPeopleMergeHistory().count == 1)
+
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "Alice Chen",
+                source: .llmSummarizer,
+                confidence: 0.95,
+                personID: aliceID
+            ),
+        ])
+
+        // Deleting Alice removes her from People/FTS, clears merge history, clears attribution personID,
+        // removes her manual participant rows, suppresses her calendar row, and leaves Bob intact.
+        let didDelete = try store.deleteMeetingPerson(id: aliceID)
+        #expect(didDelete == true)
+        #expect(try store.deleteMeetingPerson(id: aliceID) == false)
+
+        #expect(try store.searchMeetingPeople(query: "Alice").isEmpty)
+        let remainingPeople = try store.searchMeetingPeople(query: "")
+        #expect(remainingPeople.filter { $0.personID == aliceID }.isEmpty)
+        #expect(remainingPeople.contains(where: { $0.personID == bobID }))
+        #expect(try store.meetingPeopleMergeHistory().isEmpty)
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName) == ["Bob Smith"])
+
+        // Re-running calendar sync must keep Alice suppressed rather than resurrecting her.
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@example.com",
+                displayName: "Alice Chen",
+                emailAddress: "alice@example.com"
+            ),
+        ])
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName) == ["Bob Smith"])
+
+        // Speaker attribution row remains intact (transcript unaffected) with personID cleared to nil.
+        let attrsAfter = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfter.count == 1)
+        #expect(attrsAfter[0].displayName == "Alice Chen")
+        #expect(attrsAfter[0].personID == nil)
+    }
 }
