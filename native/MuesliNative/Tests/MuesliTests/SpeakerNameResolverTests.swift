@@ -548,4 +548,160 @@ struct SpeakerNameResolverTests {
         #expect(simultaneous.contains("10:30 meeting reminder"))
         #expect(simultaneous.contains("Note: Ignored prose."))
     }
+
+    @Test("RosterIndex deduplicates in O(N), preserves conflicting emails/personIDs, and scales cleanly to 5,000+ contacts")
+    func rosterIndexDeduplicationAndLookupParity() {
+        var largeRoster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Pranav Hari", email: "pranav@example.com", personID: "p-self", source: .calendar, isSelf: true),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex.kim@acme.com", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alex Kim", email: "alex.kim@globex.com", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Jordan Lee", personID: "p-jordan-1", source: .rolodex),
+            SpeakerRosterCandidate(displayName: "Jordan Lee", personID: "p-jordan-2", source: .rolodex),
+            SpeakerRosterCandidate(displayName: "Priya Nair", email: "priya@acme.com", personID: "p-priya", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Priya Nair", email: "PRIYA@ACME.COM", source: .contacts),
+            SpeakerRosterCandidate(displayName: "Priya Nair", source: .contacts),
+            SpeakerRosterCandidate(displayName: "Zoe Patel", email: "zoe@acme.com", personID: "p-zoe", source: .contacts),
+        ]
+        largeRoster.reserveCapacity(5_020)
+        for i in 0..<5_000 {
+            largeRoster.append(SpeakerRosterCandidate(
+                displayName: "Contact\(i) Member\(i)",
+                email: "contact\(i)@example.org",
+                personID: "p-bulk-\(i)",
+                source: .contacts
+            ))
+        }
+
+        let index = OCRNameplateParser.buildRosterIndex(from: largeRoster)
+
+        // Conflicting emails and personIDs are preserved in nonSelfCandidates and fail closed on lookup.
+        #expect(index.nonSelfCandidates.filter { $0.displayName == "Alex Kim" }.count == 2)
+        #expect(index.nonSelfCandidates.filter { $0.displayName == "Jordan Lee" }.count == 2)
+        // Same-person duplicate across calendar/contacts collapsed to a single entry.
+        #expect(index.nonSelfCandidates.filter { $0.displayName == "Priya Nair" }.count == 1)
+
+        #expect(OCRNameplateParser.canonicalize("Alex Kim", using: index) == nil)
+        #expect(OCRNameplateParser.canonicalize("Jordan Lee", using: index) == nil)
+        #expect(OCRNameplateParser.canonicalize("Pranav Hari", using: index) == nil)
+        #expect(OCRNameplateParser.canonicalize("Pranav", using: index) == nil)
+        #expect(OCRNameplateParser.canonicalize("priya nair", using: index)?.personID == "p-priya")
+        #expect(OCRNameplateParser.canonicalize("Priya", using: index)?.personID == "p-priya")
+        #expect(OCRNameplateParser.canonicalize("Zoe P.", using: index)?.personID == "p-zoe")
+        #expect(OCRNameplateParser.canonicalize("Prlya Nair", using: index)?.personID == "p-priya")
+        #expect(OCRNameplateParser.canonicalize("Contact4999 Member4999", using: index)?.personID == "p-bulk-4999")
+    }
+
+    @Test("SpeakerTranscriptRewriter allows compact separators only for built-in speaker labels and round-trips rewrites")
+    func compactSeparatorsOnlyForBuiltInSpeakers() {
+        let transcript = [
+            "Speaker 1:Hello team.",
+            "You:Hi everyone.",
+            "Others:Sounds good.",
+            "Local speaker 2:Checking in.",
+            "[00:00:05] Speaker 1:Compact with timestamp.",
+            "Alice Chen:NoSpaceAfterColonShouldBeIgnored",
+            "[00:00:10] Alice Chen:NoSpaceAfterColonTimestampedIgnored",
+            "https://example.com/meeting",
+            "[00:00:15] https://example.com/meeting",
+        ].joined(separator: "\n")
+
+        let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: transcript)
+        #expect(labels == ["Speaker 1", "You", "Others", "Local speaker 2"])
+
+        let rewritten = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+            in: transcript,
+            from: "Speaker 1",
+            to: "Alice Chen"
+        )
+        #expect(rewritten.contains("Alice Chen: Hello team."))
+        #expect(rewritten.contains("[00:00:05] Alice Chen: Compact with timestamp."))
+        #expect(rewritten.contains("You:Hi everyone."))
+        #expect(rewritten.contains("Alice Chen:NoSpaceAfterColonShouldBeIgnored"))
+        #expect(rewritten.contains("[00:00:10] Alice Chen:NoSpaceAfterColonTimestampedIgnored"))
+
+        // Rewritten lines must round-trip cleanly through extractSpeakerLabels and subsequent rewrites.
+        let extractedAfterRewrite = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rewritten)
+        #expect(extractedAfterRewrite == ["Alice Chen", "You", "Others", "Local speaker 2"])
+        let renamedAgain = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+            in: rewritten,
+            from: "Alice Chen",
+            to: "Alicia Chen"
+        )
+        #expect(renamedAgain.contains("Alicia Chen: Hello team."))
+        #expect(renamedAgain.contains("[00:00:05] Alicia Chen: Compact with timestamp."))
+    }
+
+    @Test("SpeakerTranscriptRewriter allows valid trailing initials and suffixes while rejecting sentence-ending prose")
+    func trailingAbbreviationAndInitialPeriods() {
+        let transcript = [
+            "Alice C.: Quick update.",
+            "Cr Grahame W.: Second the motion.",
+            "John Smith Jr.: Agreed.",
+            "Dr. R. Patel: Moving to item two.",
+            "Jane Doe PhD.: Data looks solid.",
+            "PhD.: Solo suffix.",
+            "Hello world.: Lowercase prose should be ignored.",
+            "Hello world: Lowercase non-period prose ignored.",
+            "Good Luck.: Capitalized non-suffix trailing period ignored.",
+            "Done.: Short capitalized trailing period ignored.",
+        ].joined(separator: "\n")
+
+        let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: transcript)
+        #expect(labels == [
+            "Alice C.",
+            "Cr Grahame W.",
+            "John Smith Jr.",
+            "Dr. R. Patel",
+            "Jane Doe PhD.",
+            "PhD.",
+        ])
+    }
+
+    @Test("SpeakerTranscriptRewriter enforces 60-character max length, validation errors, and knownSpeakerLabels round-trip")
+    func maxLengthValidationAndKnownLabelsRoundTrip() {
+        let exact60 = String(repeating: "A", count: 60)
+        let over60 = String(repeating: "A", count: 61)
+
+        #expect(SpeakerTranscriptRewriter.sanitizeReplacementLabel(exact60) == exact60)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel(exact60) == nil)
+        #expect(SpeakerTranscriptRewriter.sanitizeReplacementLabel(over60).isEmpty)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel(over60) != nil)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel("   ") != nil)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel(":::") != nil)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel("https://example.com") != nil)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel("www.example.com") != nil)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel("Note") != nil)
+        #expect(SpeakerTranscriptRewriter.validateSpeakerLabel("alice chen") == nil)
+
+        // Replacement with >60-char target must be ignored rather than writing an unparseable label.
+        let sample = "Speaker 1: Hello."
+        #expect(SpeakerTranscriptRewriter.replaceSpeakerLabel(in: sample, from: "Speaker 1", to: over60) == sample)
+
+        // Persisted lowercase custom label on an untimestamped transcript round-trips via knownSpeakerLabels.
+        let lowercaseTranscript = [
+            "alice chen: Welcome everyone.",
+            "Speaker 2: Thanks for joining.",
+            "Note: Follow up tomorrow.",
+        ].joined(separator: "\n")
+
+        #expect(SpeakerTranscriptRewriter.extractSpeakerLabels(from: lowercaseTranscript) == ["Speaker 2"])
+        #expect(
+            SpeakerTranscriptRewriter.extractSpeakerLabels(
+                from: lowercaseTranscript,
+                knownSpeakerLabels: ["alice chen"]
+            ) == ["alice chen", "Speaker 2"]
+        )
+
+        let rewritten = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+            in: lowercaseTranscript,
+            from: "alice chen",
+            to: "Alice Chen",
+            knownSpeakerLabels: ["alice chen"]
+        )
+        #expect(rewritten == [
+            "Alice Chen: Welcome everyone.",
+            "Speaker 2: Thanks for joining.",
+            "Note: Follow up tomorrow.",
+        ].joined(separator: "\n"))
+    }
 }

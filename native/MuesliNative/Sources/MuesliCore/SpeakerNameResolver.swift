@@ -347,7 +347,7 @@ public enum OCRNameplateParser {
         return false
     }
 
-    private static let preservedTrailingPeriodSuffixes: Set<String> = [
+    static let preservedTrailingPeriodSuffixes: Set<String> = [
         "jr", "sr", "phd", "md", "esq", "inc", "ltd",
     ]
 
@@ -418,27 +418,144 @@ public enum OCRNameplateParser {
         return false
     }
 
-    /// Canonicalizes an OCR nameplate string against a participant/contact roster.
+    /// Pre-indexed roster for repeated O(1)/bucketed canonicalization over large contact lists.
+    public struct RosterIndex: Sendable {
+        struct IndexedEntry: Sendable {
+            let candidate: SpeakerRosterCandidate
+            let foldedName: String
+            let compactLength: Int
+            let firstToken: String?
+        }
+
+        public let nonSelfCandidates: [SpeakerRosterCandidate]
+        let selfFoldedNames: Set<String>
+        let selfFirstTokens: Set<String>
+        let nonSelfFirstTokens: Set<String>
+        let byFoldedName: [String: [SpeakerRosterCandidate]]
+        let byFirstAndLastInitial: [String: [SpeakerRosterCandidate]]
+        let byFirstToken: [String: [SpeakerRosterCandidate]]
+        let fuzzyFullByLength: [Int: [IndexedEntry]]
+        let fuzzyFirstByLength: [Int: [(firstToken: String, candidate: SpeakerRosterCandidate)]]
+    }
+
+    /// Builds a reusable O(N) roster index once so callers performing many canonicalizations
+    /// (for example over thousands of Contacts) avoid repeated deduplication and scanning.
+    public static func buildRosterIndex(from roster: [SpeakerRosterCandidate]) -> RosterIndex {
+        var selfFoldedNames: Set<String> = []
+        var selfFirstTokens: Set<String> = []
+        var nonSelfFirstTokens: Set<String> = []
+
+        for entry in roster {
+            let folded = foldName(entry.displayName)
+            guard !folded.isEmpty else { continue }
+            let first = folded.split(separator: " ").first.map(String.init)
+            if entry.isSelf {
+                selfFoldedNames.insert(folded)
+                if let first {
+                    selfFirstTokens.insert(first)
+                }
+            } else if let first {
+                nonSelfFirstTokens.insert(first)
+            }
+        }
+
+        let nonSelfRoster = deduplicatedNonSelfRoster(roster)
+
+        var byFoldedName: [String: [SpeakerRosterCandidate]] = [:]
+        var byFirstAndLastInitial: [String: [SpeakerRosterCandidate]] = [:]
+        var byFirstToken: [String: [SpeakerRosterCandidate]] = [:]
+        var fuzzyFullByLength: [Int: [RosterIndex.IndexedEntry]] = [:]
+        var fuzzyFirstByLength: [Int: [(firstToken: String, candidate: SpeakerRosterCandidate)]] = [:]
+
+        byFoldedName.reserveCapacity(nonSelfRoster.count)
+        byFirstToken.reserveCapacity(nonSelfRoster.count)
+
+        for entry in nonSelfRoster {
+            let folded = foldName(entry.displayName)
+            guard !folded.isEmpty else { continue }
+            byFoldedName[folded, default: []].append(entry)
+
+            let tokens = folded.split(separator: " ").map(String.init)
+            let first = tokens.first
+            if let first {
+                byFirstToken[first, default: []].append(entry)
+                if first.count >= 5 {
+                    fuzzyFirstByLength[first.count, default: []].append((first, entry))
+                }
+            }
+            if tokens.count >= 2,
+               let first,
+               let lastInitial = tokens.last?.first {
+                let key = "\(first)\u{0}\(lastInitial)"
+                byFirstAndLastInitial[key, default: []].append(entry)
+            }
+
+            let compactLength = folded.replacingOccurrences(of: " ", with: "").count
+            if compactLength >= 5 {
+                let indexed = RosterIndex.IndexedEntry(
+                    candidate: entry,
+                    foldedName: folded,
+                    compactLength: compactLength,
+                    firstToken: first
+                )
+                fuzzyFullByLength[folded.count, default: []].append(indexed)
+            }
+        }
+
+        return RosterIndex(
+            nonSelfCandidates: nonSelfRoster,
+            selfFoldedNames: selfFoldedNames,
+            selfFirstTokens: selfFirstTokens,
+            nonSelfFirstTokens: nonSelfFirstTokens,
+            byFoldedName: byFoldedName,
+            byFirstAndLastInitial: byFirstAndLastInitial,
+            byFirstToken: byFirstToken,
+            fuzzyFullByLength: fuzzyFullByLength,
+            fuzzyFirstByLength: fuzzyFirstByLength
+        )
+    }
+
+    static func isSelfName(_ candidateName: String, using index: RosterIndex) -> Bool {
+        if isSelfTagged(candidateName) { return true }
+        guard let cleaned = cleanNameplate(candidateName) else { return false }
+        let foldedCandidate = foldName(cleaned)
+        guard !foldedCandidate.isEmpty else { return false }
+        guard !index.selfFoldedNames.isEmpty else { return false }
+
+        if index.selfFoldedNames.contains(foldedCandidate) {
+            return true
+        }
+
+        // Single-token first-name match against self only if no non-self roster member shares that first name.
+        let tokens = foldedCandidate.split(separator: " ")
+        if tokens.count == 1, let firstSub = tokens.first, firstSub.count >= 2 {
+            let token = String(firstSub)
+            if index.selfFirstTokens.contains(token) && !index.nonSelfFirstTokens.contains(token) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Canonicalizes an OCR nameplate string against a pre-built `RosterIndex`.
     /// Excludes `isSelf` candidates. Returns `nil` if the name matches self, is invalid chrome, or matches no roster candidate unambiguously.
     public static func canonicalize(
         _ rawName: String,
-        against roster: [SpeakerRosterCandidate]
+        using index: RosterIndex
     ) -> SpeakerRosterCandidate? {
         guard !isSelfTagged(rawName) else { return nil }
         let candidateText = extractTalkingBannerName(from: rawName) ?? cleanNameplate(rawName)
         guard let cleaned = candidateText else { return nil }
-        guard !isSelfName(cleaned, roster: roster) else { return nil }
-
-        let nonSelfRoster = deduplicatedNonSelfRoster(roster)
-        guard !nonSelfRoster.isEmpty else { return nil }
+        guard !isSelfName(cleaned, using: index) else { return nil }
+        guard !index.nonSelfCandidates.isEmpty else { return nil }
 
         let folded = foldName(cleaned)
         guard !folded.isEmpty else { return nil }
 
         // 1. Exact case/diacritic-insensitive full-name match (fail closed on distinct people sharing a name).
-        let exactMatches = nonSelfRoster.filter { foldName($0.displayName) == folded }
-        if !exactMatches.isEmpty {
-            return distinctPeopleCount(exactMatches) == 1 ? exactMatches.first : nil
+        if let exactMatches = index.byFoldedName[folded], !exactMatches.isEmpty {
+            return distinctPeopleCount(exactMatches, limit: 2) == 1 ? exactMatches.first : nil
         }
 
         let tokens = folded.split(separator: " ").map(String.init)
@@ -447,13 +564,10 @@ public enum OCRNameplateParser {
         if tokens.count == 2 {
             let first = tokens[0]
             let secondRaw = tokens[1].trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if first.count >= 2, secondRaw.count == 1 {
-                let matches = nonSelfRoster.filter { entry in
-                    let entryTokens = foldName(entry.displayName).split(separator: " ").map(String.init)
-                    guard entryTokens.count >= 2 else { return false }
-                    return entryTokens[0] == first && entryTokens.last?.hasPrefix(secondRaw) == true
-                }
-                if distinctPeopleCount(matches) == 1 {
+            if first.count >= 2, secondRaw.count == 1, let initialChar = secondRaw.first {
+                let key = "\(first)\u{0}\(initialChar)"
+                if let matches = index.byFirstAndLastInitial[key],
+                   distinctPeopleCount(matches, limit: 2) == 1 {
                     return matches.first
                 }
             }
@@ -461,12 +575,14 @@ public enum OCRNameplateParser {
 
         // 3. Unique first-name match for single-token OCR nameplate (e.g. "Alice" -> "Alice Chen").
         if tokens.count == 1, let first = tokens.first, first.count >= 2 {
-            let matches = nonSelfRoster.filter { firstToken(of: $0.displayName) == first }
-            if distinctPeopleCount(matches) == 1 {
-                return matches.first
-            }
-            if distinctPeopleCount(matches) > 1 {
-                return nil
+            if let matches = index.byFirstToken[first] {
+                let distinctCount = distinctPeopleCount(matches, limit: 2)
+                if distinctCount == 1 {
+                    return matches.first
+                }
+                if distinctCount > 1 {
+                    return nil
+                }
             }
         }
 
@@ -474,34 +590,45 @@ public enum OCRNameplateParser {
         let compactCandidate = folded.replacingOccurrences(of: " ", with: "")
         if compactCandidate.count >= 5 {
             var fuzzyFullMatches: [SpeakerRosterCandidate] = []
-            for entry in nonSelfRoster {
-                let foldedEntry = foldName(entry.displayName)
-                let compactEntry = foldedEntry.replacingOccurrences(of: " ", with: "")
-                guard compactEntry.count >= 5,
-                      abs(foldedEntry.count - folded.count) <= 1 else { continue }
-                if levenshteinDistance(folded, foldedEntry, maxDistance: 1) <= 1 {
-                    fuzzyFullMatches.append(entry)
+            for targetLength in (folded.count - 1)...(folded.count + 1) {
+                guard let bucket = index.fuzzyFullByLength[targetLength] else { continue }
+                for entry in bucket {
+                    if levenshteinDistance(folded, entry.foldedName, maxDistance: 1) <= 1 {
+                        fuzzyFullMatches.append(entry.candidate)
+                    }
                 }
             }
-            if distinctPeopleCount(fuzzyFullMatches) == 1 {
+            if distinctPeopleCount(fuzzyFullMatches, limit: 2) == 1 {
                 return fuzzyFullMatches.first
             }
 
             // Single-token fuzzy first-name match (length >= 5) if unambiguous.
             if tokens.count == 1, let token = tokens.first, token.count >= 5 {
-                let fuzzyFirstMatches = nonSelfRoster.filter { entry in
-                    guard let entryFirst = firstToken(of: entry.displayName),
-                          entryFirst.count >= 5,
-                          abs(entryFirst.count - token.count) <= 1 else { return false }
-                    return levenshteinDistance(token, entryFirst, maxDistance: 1) <= 1
+                var fuzzyFirstMatches: [SpeakerRosterCandidate] = []
+                for targetLength in (token.count - 1)...(token.count + 1) {
+                    guard let bucket = index.fuzzyFirstByLength[targetLength] else { continue }
+                    for entry in bucket {
+                        if levenshteinDistance(token, entry.firstToken, maxDistance: 1) <= 1 {
+                            fuzzyFirstMatches.append(entry.candidate)
+                        }
+                    }
                 }
-                if distinctPeopleCount(fuzzyFirstMatches) == 1 {
+                if distinctPeopleCount(fuzzyFirstMatches, limit: 2) == 1 {
                     return fuzzyFirstMatches.first
                 }
             }
         }
 
         return nil
+    }
+
+    /// Canonicalizes an OCR nameplate string against a participant/contact roster.
+    /// Excludes `isSelf` candidates. Returns `nil` if the name matches self, is invalid chrome, or matches no roster candidate unambiguously.
+    public static func canonicalize(
+        _ rawName: String,
+        against roster: [SpeakerRosterCandidate]
+    ) -> SpeakerRosterCandidate? {
+        canonicalize(rawName, using: buildRosterIndex(from: roster))
     }
 
     // MARK: - Helpers
@@ -595,52 +722,83 @@ public enum OCRNameplateParser {
     }
 
     private static func deduplicatedNonSelfRoster(_ roster: [SpeakerRosterCandidate]) -> [SpeakerRosterCandidate] {
-        let sorted = roster
-            .filter { !$0.isSelf }
-            .sorted { lhs, rhs in
-                let lp = sourcePriority(lhs.source)
-                let rp = sourcePriority(rhs.source)
-                if lp != rp { return lp > rp }
-                let lhsHasID = normalizedPersonID(lhs.personID) != nil
-                let rhsHasID = normalizedPersonID(rhs.personID) != nil
-                if lhsHasID != rhsHasID { return lhsHasID }
-                let lhsHasEmail = normalizedEmail(lhs.email) != nil
-                let rhsHasEmail = normalizedEmail(rhs.email) != nil
-                if lhsHasEmail != rhsHasEmail { return lhsHasEmail }
-                return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-            }
+        struct NormalizedRosterEntry {
+            let candidate: SpeakerRosterCandidate
+            let foldedName: String
+            let personID: String?
+            let email: String?
+            let priority: Int
+        }
+
+        let normalized: [NormalizedRosterEntry] = roster.compactMap { entry in
+            guard !entry.isSelf else { return nil }
+            let folded = foldName(entry.displayName)
+            guard !folded.isEmpty else { return nil }
+            return NormalizedRosterEntry(
+                candidate: entry,
+                foldedName: folded,
+                personID: normalizedPersonID(entry.personID),
+                email: normalizedEmail(entry.email),
+                priority: sourcePriority(entry.source)
+            )
+        }
+
+        let sorted = normalized.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            let lhsHasID = lhs.personID != nil
+            let rhsHasID = rhs.personID != nil
+            if lhsHasID != rhsHasID { return lhsHasID }
+            let lhsHasEmail = lhs.email != nil
+            let rhsHasEmail = rhs.email != nil
+            if lhsHasEmail != rhsHasEmail { return lhsHasEmail }
+            return lhs.candidate.displayName.localizedCaseInsensitiveCompare(rhs.candidate.displayName) == .orderedAscending
+        }
+
+        var seenByPersonID: [String: Int] = [:]
+        var seenByEmail: [String: Int] = [:]
+        var seenIDlessByEmail: [String: Int] = [:]
+        var seenByFoldedName: [String: Int] = [:]
+        seenByPersonID.reserveCapacity(sorted.count)
+        seenByEmail.reserveCapacity(sorted.count)
+        seenByFoldedName.reserveCapacity(sorted.count)
+
         var result: [SpeakerRosterCandidate] = []
+        result.reserveCapacity(sorted.count)
+
         for entry in sorted {
-            let entryName = foldName(entry.displayName)
-            guard !entryName.isEmpty else { continue }
-            let entryID = normalizedPersonID(entry.personID)
-            let entryEmail = normalizedEmail(entry.email)
-
-            let isDuplicate = result.contains { existing in
-                let existingID = normalizedPersonID(existing.personID)
-                let existingEmail = normalizedEmail(existing.email)
-
-                if let entryID, let existingID {
-                    return entryID == existingID
-                }
-                if let entryEmail, let existingEmail {
-                    return entryEmail == existingEmail
-                }
-                guard foldName(existing.displayName) == entryName else {
-                    return false
-                }
-                // Never drop an entry carrying a distinct email or personID;
-                // only collapse an unlinked/email-less duplicate into an existing same-name entry.
-                return entryID == nil && entryEmail == nil
+            let isDuplicate: Bool
+            if let entryID = entry.personID, let entryEmail = entry.email {
+                // Distinct non-empty personIDs never collapse onto each other even if emails match;
+                // only match an existing entry with the same personID or an ID-less entry with the same email.
+                isDuplicate = seenByPersonID[entryID] != nil || seenIDlessByEmail[entryEmail] != nil
+            } else if let entryID = entry.personID {
+                isDuplicate = seenByPersonID[entryID] != nil
+            } else if let entryEmail = entry.email {
+                isDuplicate = seenByEmail[entryEmail] != nil
+            } else {
+                // Only collapse an unlinked/email-less duplicate into an existing same-name entry.
+                isDuplicate = seenByFoldedName[entry.foldedName] != nil
             }
+
             if !isDuplicate {
-                result.append(entry)
+                let index = result.count
+                result.append(entry.candidate)
+                if let entryID = entry.personID {
+                    seenByPersonID[entryID] = index
+                }
+                if let entryEmail = entry.email {
+                    seenByEmail[entryEmail] = index
+                    if entry.personID == nil {
+                        seenIDlessByEmail[entryEmail] = index
+                    }
+                }
+                seenByFoldedName[entry.foldedName] = index
             }
         }
         return result
     }
 
-    private static func distinctPeopleCount(_ candidates: [SpeakerRosterCandidate]) -> Int {
+    private static func distinctPeopleCount(_ candidates: [SpeakerRosterCandidate], limit: Int = Int.max) -> Int {
         var clusters: [[SpeakerRosterCandidate]] = []
         for candidate in candidates {
             if let index = clusters.firstIndex(where: { cluster in
@@ -649,6 +807,9 @@ public enum OCRNameplateParser {
                 clusters[index].append(candidate)
             } else {
                 clusters.append([candidate])
+                if clusters.count >= limit {
+                    return clusters.count
+                }
             }
         }
         return clusters.count
@@ -759,8 +920,11 @@ public enum SpeakerNameResolver {
         let distinctSpeakerIDs = Set(durationBySpeaker.keys)
         let significantSpeakerIDs = Set(durationBySpeaker.filter { $0.value >= minimumClusterSpeechSupportSeconds }.keys)
 
+        // Build roster index once for all observation canonicalizations.
+        let rosterIndex = OCRNameplateParser.buildRosterIndex(from: roster)
+
         // Parse & canonicalize active-speaker observations.
-        let activeObservations = parseActiveObservations(observations: observations, roster: roster)
+        let activeObservations = parseActiveObservations(observations: observations, rosterIndex: rosterIndex)
 
         // Build overlap intervals where >= 2 distinct speakers speak simultaneously.
         let overlapSpans = multiSpeakerOverlapSpans(in: validSegments)
@@ -898,7 +1062,7 @@ public enum SpeakerNameResolver {
            !manualKeys.contains(soleSpeakerID),
            resolved[soleSpeakerID] == nil,
            (durationBySpeaker[soleSpeakerID] ?? 0) >= minimumOneOnOneSpeechSeconds {
-            let oneOnOneCandidates = nonSelfOneOnOneCandidates(roster: roster, observations: observations)
+            let oneOnOneCandidates = nonSelfOneOnOneCandidates(roster: roster, rosterIndex: rosterIndex, observations: observations)
             if oneOnOneCandidates.count == 1, let soleParticipant = oneOnOneCandidates.first {
                 let foldedCandidate = OCRNameplateParser.foldName(soleParticipant.displayName)
                 let contradictedByActiveOCR = !uniqueGlobalActiveNames.isEmpty
@@ -924,7 +1088,7 @@ public enum SpeakerNameResolver {
 
     private static func parseActiveObservations(
         observations: [SpeakerVisualObservation],
-        roster: [SpeakerRosterCandidate]
+        rosterIndex: OCRNameplateParser.RosterIndex
     ) -> [ResolvedObservation] {
         var result: [ResolvedObservation] = []
         result.reserveCapacity(observations.count)
@@ -939,13 +1103,13 @@ public enum SpeakerNameResolver {
             guard let cleaned = bannerExtracted ?? OCRNameplateParser.cleanNameplate(rawActive) else {
                 continue
             }
-            guard !OCRNameplateParser.isSelfName(cleaned, roster: roster) else {
+            guard !OCRNameplateParser.isSelfName(cleaned, using: rosterIndex) else {
                 continue
             }
 
             let canonicalName: String
             let personID: String?
-            if let matched = OCRNameplateParser.canonicalize(cleaned, against: roster) {
+            if let matched = OCRNameplateParser.canonicalize(cleaned, using: rosterIndex) {
                 canonicalName = matched.displayName
                 personID = matched.personID
             } else {
@@ -973,13 +1137,14 @@ public enum SpeakerNameResolver {
     /// and any clean visible names from `observations` (canonicalized against the full `roster`).
     private static func nonSelfOneOnOneCandidates(
         roster: [SpeakerRosterCandidate],
+        rosterIndex: OCRNameplateParser.RosterIndex,
         observations: [SpeakerVisualObservation]
     ) -> [SpeakerRosterCandidate] {
         var byPersonKey: [String: SpeakerRosterCandidate] = [:]
 
         func insertCandidate(_ candidate: SpeakerRosterCandidate) {
             guard !candidate.isSelf else { return }
-            guard !OCRNameplateParser.isSelfName(candidate.displayName, roster: roster) else { return }
+            guard !OCRNameplateParser.isSelfName(candidate.displayName, using: rosterIndex) else { return }
             let key: String
             if let personID = OCRNameplateParser.normalizedPersonID(candidate.personID) {
                 key = "id:\(personID)"
@@ -1010,8 +1175,8 @@ public enum SpeakerNameResolver {
                 guard !OCRNameplateParser.isSelfTagged(rawName) else { continue }
                 let cleaned = OCRNameplateParser.extractTalkingBannerName(from: rawName)
                     ?? OCRNameplateParser.cleanNameplate(rawName)
-                guard let name = cleaned, !OCRNameplateParser.isSelfName(name, roster: roster) else { continue }
-                if let matched = OCRNameplateParser.canonicalize(name, against: roster) {
+                guard let name = cleaned, !OCRNameplateParser.isSelfName(name, using: rosterIndex) else { continue }
+                if let matched = OCRNameplateParser.canonicalize(name, using: rosterIndex) {
                     insertCandidate(matched)
                 } else {
                     insertCandidate(SpeakerRosterCandidate(displayName: name, source: .ocrDiscovered))
@@ -1133,6 +1298,8 @@ public enum SpeakerNameResolver {
 // MARK: - Speaker Transcript Rewriter
 
 public enum SpeakerTranscriptRewriter {
+    public static let maxSpeakerLabelLength = 60
+
     private static let timestampedSpeakerLinePattern = try! NSRegularExpression(
         pattern: #"^(\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]\s+)([^:\r\n]+):"#
     )
@@ -1180,20 +1347,27 @@ public enum SpeakerTranscriptRewriter {
     /// Replaces exact `[HH:mm:ss] <currentLabel>:`, `[MM:SS] <currentLabel>:`, `[M:SS] <currentLabel>:`,
     /// and untimestamped `<currentLabel>:` speaker prefixes line-by-line, preserving timestamps,
     /// `— Resumed —` dividers, line endings, and colons inside spoken text. Never uses backslash-escaping.
+    /// Pass persisted `knownSpeakerLabels` so lowercase/custom untimestamped speaker labels round-trip cleanly.
     public static func replaceSpeakerLabel(
         in transcript: String,
         from currentLabel: String,
-        to newLabel: String
+        to newLabel: String,
+        knownSpeakerLabels: Set<String> = []
     ) -> String {
-        replaceSpeakerLabels(in: transcript, overrides: [currentLabel: newLabel])
+        replaceSpeakerLabels(
+            in: transcript,
+            overrides: [currentLabel: newLabel],
+            knownSpeakerLabels: knownSpeakerLabels
+        )
     }
 
     /// Replaces multiple speaker labels in a single simultaneous pass over `transcript` using
-    /// the exact same line-prefix parser as `extractSpeakerLabels(from:)` (`[HH:mm:ss]`, `[MM:SS]`,
-    /// `[M:SS]`, and untimestamped `<label>:`), so chained overrides (`A -> B`, `B -> C`) never cascade.
+    /// the exact same line-prefix parser as `extractSpeakerLabels(from:knownSpeakerLabels:)` (`[HH:mm:ss]`,
+    /// `[MM:SS]`, `[M:SS]`, and untimestamped `<label>:`), so chained overrides (`A -> B`, `B -> C`) never cascade.
     public static func replaceSpeakerLabels(
         in transcript: String,
-        overrides: [String: String]
+        overrides: [String: String],
+        knownSpeakerLabels: Set<String> = []
     ) -> String {
         guard !transcript.isEmpty, !overrides.isEmpty else { return transcript }
 
@@ -1207,6 +1381,8 @@ public enum SpeakerTranscriptRewriter {
         }
         guard !sanitizedOverrides.isEmpty else { return transcript }
 
+        let normalizedKnownLabels = normalizedKnownLabelSet(knownSpeakerLabels)
+
         var output = ""
         output.reserveCapacity(transcript.count)
 
@@ -1216,8 +1392,15 @@ public enum SpeakerTranscriptRewriter {
             let line = String(transcript[cursor..<lineEnd])
 
             if let parsed = parseSpeakerLinePrefix(line),
+               parsed.hasTimestamp
+                   || normalizedKnownLabels.contains(parsed.label)
+                   || isLikelyUntimestampedSpeakerLabel(parsed.label),
                let replacement = sanitizedOverrides[parsed.label] {
-                output.append("\(parsed.prefix)\(replacement):\(parsed.suffix)")
+                let needsSpacer = !parsed.suffix.isEmpty
+                    && !(parsed.suffix.first?.isWhitespace ?? false)
+                    && !isBuiltInSpeakerLabel(replacement)
+                let spacer = needsSpacer ? " " : ""
+                output.append("\(parsed.prefix)\(replacement):\(spacer)\(parsed.suffix)")
             } else {
                 output.append(line)
             }
@@ -1237,14 +1420,21 @@ public enum SpeakerTranscriptRewriter {
 
     /// Returns ordered unique speaker labels found in timestamped (`[HH:mm:ss] <label>:`, `[MM:SS] <label>:`)
     /// and untimestamped (`<label>: <text>`) speaker lines.
-    public static func extractSpeakerLabels(from transcript: String) -> [String] {
+    /// Pass persisted `knownSpeakerLabels` so lowercase/custom untimestamped labels round-trip cleanly.
+    public static func extractSpeakerLabels(
+        from transcript: String,
+        knownSpeakerLabels: Set<String> = []
+    ) -> [String] {
+        let normalizedKnownLabels = normalizedKnownLabelSet(knownSpeakerLabels)
         var seen: Set<String> = []
         var labels: [String] = []
 
         for rawLine in transcript.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
             guard let parsed = parseSpeakerLinePrefix(line) else { continue }
-            if !parsed.hasTimestamp && !isLikelyUntimestampedSpeakerLabel(parsed.label) {
+            if !parsed.hasTimestamp
+                && !normalizedKnownLabels.contains(parsed.label)
+                && !isLikelyUntimestampedSpeakerLabel(parsed.label) {
                 continue
             }
             guard seen.insert(parsed.label).inserted else { continue }
@@ -1255,11 +1445,52 @@ public enum SpeakerTranscriptRewriter {
     }
 
     public static func sanitizeReplacementLabel(_ raw: String) -> String {
+        let collapsed = normalizedLabelText(raw)
+        guard !collapsed.isEmpty, collapsed.count <= maxSpeakerLabelLength else {
+            return ""
+        }
+        return collapsed
+    }
+
+    /// Validates a replacement or user-entered speaker label, returning a user-facing error message
+    /// when empty, longer than `maxSpeakerLabelLength` (60), or containing disallowed prose/URL patterns.
+    public static func validateSpeakerLabel(_ raw: String) -> String? {
+        let normalized = normalizedLabelText(raw)
+        if normalized.isEmpty {
+            return "Speaker name cannot be empty."
+        }
+        if normalized.count > maxSpeakerLabelLength {
+            return "Speaker name must be \(maxSpeakerLabelLength) characters or fewer."
+        }
+        if raw.contains("://")
+            || raw.localizedCaseInsensitiveContains("www.")
+            || normalized.localizedCaseInsensitiveContains("www.") {
+            return "Speaker name cannot contain a URL."
+        }
+        if !isBuiltInSpeakerLabel(normalized) {
+            let lower = normalized.lowercased()
+            if urlSchemeBlocklist.contains(lower) || prosePrefixBlocklist.contains(lower) {
+                return "Speaker name cannot be a reserved heading or URL label."
+            }
+        }
+        return nil
+    }
+
+    private static func normalizedLabelText(_ raw: String) -> String {
         let noNewlines = raw
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: ":", with: "")
         return OCRNameplateParser.collapseWhitespace(noNewlines)
+    }
+
+    private static func normalizedKnownLabelSet(_ labels: Set<String>) -> Set<String> {
+        guard !labels.isEmpty else { return [] }
+        return Set(
+            labels
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
     }
 
     private static func parseSpeakerLinePrefix(
@@ -1272,12 +1503,13 @@ public enum SpeakerTranscriptRewriter {
            match.numberOfRanges > 2,
            let prefixRange = Range(match.range(at: 1), in: line),
            let labelRange = Range(match.range(at: 2), in: line) {
-            let afterColon = line.index(after: labelRange.upperBound)
-            guard afterColon == line.endIndex || line[afterColon].isWhitespace else {
-                return nil
-            }
             let label = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !label.isEmpty else { return nil }
+            let afterColon = line.index(after: labelRange.upperBound)
+            let hasWhitespaceOrEOL = afterColon == line.endIndex || line[afterColon].isWhitespace
+            guard hasWhitespaceOrEOL || isBuiltInSpeakerLabel(label) else {
+                return nil
+            }
             return (line[prefixRange], label, line[afterColon...], true)
         }
 
@@ -1288,12 +1520,13 @@ public enum SpeakerTranscriptRewriter {
         guard let colonIndex = line.firstIndex(of: ":") else {
             return nil
         }
-        let afterColon = line.index(after: colonIndex)
-        guard afterColon == line.endIndex || line[afterColon].isWhitespace else {
-            return nil
-        }
         let label = line[..<colonIndex].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !label.isEmpty else { return nil }
+        let afterColon = line.index(after: colonIndex)
+        let hasWhitespaceOrEOL = afterColon == line.endIndex || line[afterColon].isWhitespace
+        guard hasWhitespaceOrEOL || isBuiltInSpeakerLabel(label) else {
+            return nil
+        }
         let emptyPrefix = line[line.startIndex..<line.startIndex]
         return (emptyPrefix, label, line[afterColon...], false)
     }
@@ -1383,15 +1616,16 @@ public enum SpeakerTranscriptRewriter {
             return false
         }
 
-        for word in words where word.contains(".") {
+        for (index, word) in words.enumerated() where word.contains(".") {
             let core = word.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
-            guard isAllowedAbbreviationToken(core) else { return false }
+            let isTrailingWord = index == words.count - 1
+            guard isAllowedAbbreviationToken(core, isTrailingWord: isTrailingWord) else { return false }
         }
 
         return hasProperNameCasing(words)
     }
 
-    private static func isAllowedAbbreviationToken(_ token: String) -> Bool {
+    private static func isAllowedAbbreviationToken(_ token: String, isTrailingWord: Bool) -> Bool {
         guard let first = token.first, first.isLetter else { return false }
         let parts = token.split(separator: ".", omittingEmptySubsequences: true)
         guard !parts.isEmpty else { return false }
@@ -1401,9 +1635,16 @@ public enum SpeakerTranscriptRewriter {
             }
         }
         let single = parts[0]
+        guard single.allSatisfy(\.isLetter), (single.first?.isUppercase ?? false) else {
+            return false
+        }
+        if isTrailingWord && token.hasSuffix(".") {
+            // Trailing periods are only valid on single-letter initials ("Alice C.", "Cr Grahame W.")
+            // or known honorific/credential suffixes ("Jr.", "Sr.", "PhD.", "MD.", "Esq.", "Inc.", "Ltd.").
+            return single.count == 1
+                || OCRNameplateParser.preservedTrailingPeriodSuffixes.contains(single.lowercased())
+        }
         return single.count <= 4
-            && single.allSatisfy(\.isLetter)
-            && (single.first?.isUppercase ?? false)
     }
 
     private static func hasProperNameCasing(_ words: [String]) -> Bool {

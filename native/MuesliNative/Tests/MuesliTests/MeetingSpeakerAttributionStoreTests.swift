@@ -599,4 +599,259 @@ struct MeetingSpeakerAttributionStoreTests {
             }
         }
     }
+
+    @Test("applyAutomaticSpeakerAttribution aborts cleanly when any incoming automatic attribution conflicts with a manual attribution")
+    func applyAutomaticSpeakerAttributionAbortsOnManualConflict() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = """
+        [00:00:05] Speaker 1: Welcome everyone.
+        [00:00:12] Speaker 2: Glad to be here.
+        """
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+
+        // User manually confirms "Speaker 1" without changing raw_transcript while LLM is running.
+        let confirmedTranscript = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "Speaker 1"
+        )
+        #expect(confirmedTranscript == initialTranscript)
+
+        let attemptedTranscript = """
+        [00:00:05] Alice Chen: Welcome everyone.
+        [00:00:12] Bob Smith: Glad to be here.
+        """
+        let conflicted = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: initialTranscript,
+            updatedRawTranscript: attemptedTranscript,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 1",
+                    displayName: "Alice Chen",
+                    source: .llmSummarizer,
+                    confidence: 0.95
+                ),
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 2",
+                    displayName: "Bob Smith",
+                    source: .llmSummarizer,
+                    confidence: 0.95
+                ),
+            ]
+        )
+        #expect(conflicted == false)
+        // Zero writes to raw_transcript or meeting_speaker_attributions so transcript and rows never disagree.
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+        let attrsAfterConflict = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterConflict.count == 1)
+        #expect(attrsAfterConflict[0].speakerKey == "Speaker 1")
+        #expect(attrsAfterConflict[0].displayName == "Speaker 1")
+        #expect(attrsAfterConflict[0].source == .manual)
+
+        // Manual row keyed by diarizer ID ("1") with displayName "Speaker 1" also blocks an LLM attribution keyed by "Speaker 1".
+        let meetingID2 = try insertTestMeeting(in: store, transcript: initialTranscript)
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID2, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Speaker 1",
+                source: .manual,
+                confidence: 1.0
+            ),
+        ])
+        let labelKeyConflict = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID2,
+            expectedRawTranscript: initialTranscript,
+            updatedRawTranscript: attemptedTranscript,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 1",
+                    displayName: "Alice Chen",
+                    source: .llmSummarizer,
+                    confidence: 0.95
+                ),
+            ]
+        )
+        #expect(labelKeyConflict == false)
+        #expect(try store.meeting(id: meetingID2)?.rawTranscript == initialTranscript)
+
+        // Non-conflicting automatic attribution for Speaker 2 still succeeds alongside Speaker 1's manual row,
+        // and unchanged non-manual attributions also accept automatic updates normally.
+        let nonConflictingTranscript = """
+        [00:00:05] Speaker 1: Welcome everyone.
+        [00:00:12] Bob Smith: Glad to be here.
+        """
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 2",
+                displayName: "Speaker 2",
+                source: .ocrActiveSpeaker,
+                confidence: 0.70
+            ),
+        ])
+        let allowed = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: initialTranscript,
+            updatedRawTranscript: nonConflictingTranscript,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 2",
+                    displayName: "Bob Smith",
+                    source: .llmSummarizer,
+                    confidence: 0.94
+                ),
+            ]
+        )
+        #expect(allowed == true)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == nonConflictingTranscript)
+        let finalAttrs = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(finalAttrs.first(where: { $0.speakerKey == "Speaker 1" })?.source == .manual)
+        #expect(finalAttrs.first(where: { $0.speakerKey == "Speaker 2" })?.displayName == "Bob Smith")
+        #expect(finalAttrs.first(where: { $0.speakerKey == "Speaker 2" })?.source == .llmSummarizer)
+    }
+
+    @Test("rejectMeetingSpeakerAttribution throws speakerLabelCollision when fallback collides with transcript or attribution rows")
+    func rejectMeetingSpeakerAttributionPreventsFallbackCollisions() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = """
+        [00:00:05] Alice Chen: Hello team.
+        [00:00:12] Speaker 2: Thanks Alice.
+        """
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Alice Chen",
+                source: .ocrActiveSpeaker,
+                confidence: 0.90
+            ),
+            MeetingSpeakerAttribution(
+                speakerKey: "3",
+                displayName: "Bob Smith",
+                source: .ocrActiveSpeaker,
+                confidence: 0.85
+            ),
+        ])
+
+        // Colliding with another transcript speaker ("Speaker 2") throws speakerLabelCollision with zero writes.
+        do {
+            _ = try store.rejectMeetingSpeakerAttribution(
+                meetingID: meetingID,
+                currentLabel: "Alice Chen",
+                fallbackLabel: "Speaker 2"
+            )
+            Issue.record("Expected speakerLabelCollision when fallback matches transcript speaker")
+        } catch let error as DictationStoreError {
+            guard case .speakerLabelCollision = error else {
+                Issue.record("Expected speakerLabelCollision, got \(error)")
+                return
+            }
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+        let attrsAfterTranscriptCollision = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterTranscriptCollision.first(where: { $0.speakerKey == "1" })?.displayName == "Alice Chen")
+        #expect(attrsAfterTranscriptCollision.first(where: { $0.speakerKey == "1" })?.rejectedNames.isEmpty == true)
+
+        // Colliding with another attribution row ("Bob Smith", case/diacritic insensitive) throws speakerLabelCollision.
+        do {
+            _ = try store.rejectMeetingSpeakerAttribution(
+                meetingID: meetingID,
+                currentLabel: "Alice Chen",
+                fallbackLabel: "bób smith"
+            )
+            Issue.record("Expected speakerLabelCollision when fallback matches another attribution row")
+        } catch let error as DictationStoreError {
+            guard case .speakerLabelCollision = error else {
+                Issue.record("Expected speakerLabelCollision, got \(error)")
+                return
+            }
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+
+        // Unoccupied fallback ("Speaker 1") records rejected name, updates row, and rewrites transcript normally.
+        let reverted = try store.rejectMeetingSpeakerAttribution(
+            meetingID: meetingID,
+            currentLabel: "Alice Chen",
+            fallbackLabel: "Speaker 1"
+        )
+        #expect(reverted.contains("[00:00:05] Speaker 1: Hello team."))
+        #expect(reverted.contains("[00:00:12] Speaker 2: Thanks Alice."))
+        let attrsAfterRevert = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        let speaker1Row = try #require(attrsAfterRevert.first(where: { $0.speakerKey == "1" }))
+        #expect(speaker1Row.displayName == "Speaker 1")
+        #expect(speaker1Row.rejectedNames == ["Alice Chen"])
+        #expect(speaker1Row.source == .manual)
+    }
+
+    @Test("renameMeetingSpeaker rejects >60-char and invalid labels, and round-trips persisted lowercase untimestamped labels")
+    func renameMeetingSpeakerMaxLengthAndLowercaseRoundTrip() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = "Speaker 1: Hello.\nSpeaker 2: Hi there."
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+
+        let over60 = String(repeating: "A", count: 61)
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: meetingID,
+                currentLabel: "Speaker 1",
+                newLabel: over60
+            )
+            Issue.record("Expected invalidSpeakerLabel for >60-char label")
+        } catch let error as DictationStoreError {
+            guard case .invalidSpeakerLabel = error else {
+                Issue.record("Expected invalidSpeakerLabel, got \(error)")
+                return
+            }
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: meetingID,
+                currentLabel: "Speaker 1",
+                newLabel: "https://example.com"
+            )
+            Issue.record("Expected invalidSpeakerLabel for URL label")
+        } catch let error as DictationStoreError {
+            guard case .invalidSpeakerLabel = error else {
+                Issue.record("Expected invalidSpeakerLabel, got \(error)")
+                return
+            }
+        }
+
+        // Rename to a lowercase custom label on an untimestamped transcript, then verify collision and round-trip rename.
+        let lowered = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "alice chen"
+        )
+        #expect(lowered == "alice chen: Hello.\nSpeaker 2: Hi there.")
+
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: meetingID,
+                currentLabel: "Speaker 2",
+                newLabel: "Alice Chen"
+            )
+            Issue.record("Expected speakerLabelCollision against persisted lowercase untimestamped speaker")
+        } catch let error as DictationStoreError {
+            guard case .speakerLabelCollision = error else {
+                Issue.record("Expected speakerLabelCollision, got \(error)")
+                return
+            }
+        }
+
+        let roundTripped = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "alice chen",
+            newLabel: "Alice Chen"
+        )
+        #expect(roundTripped == "Alice Chen: Hello.\nSpeaker 2: Hi there.")
+    }
 }
