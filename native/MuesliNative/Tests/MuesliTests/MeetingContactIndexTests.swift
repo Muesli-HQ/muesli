@@ -558,4 +558,129 @@ struct MeetingContactIndexTests {
         #expect(pipelineCandidates.first(where: { $0.displayName == "Dana Park" })?.source == SpeakerRosterSource.ocrDiscovered)
         #expect(pipelineCandidates.first(where: { $0.displayName == "Bob Smith" })?.source == SpeakerRosterSource.ocrDiscovered)
     }
+
+    @Test("window selector picks browser Google Meet over idle WhatsApp when candidate is nil")
+    func windowSelectorPicksBrowserCallOverIdleWhatsApp() {
+        let windows = [
+            SpeakerWindowDescriptor(
+                windowID: 1,
+                bundleID: "net.whatsapp.WhatsApp",
+                processID: 100,
+                title: "WhatsApp",
+                frame: CGRect(x: 0, y: 0, width: 1400, height: 900),
+                windowLayer: 0
+            ),
+            SpeakerWindowDescriptor(
+                windowID: 2,
+                bundleID: "com.google.Chrome",
+                processID: 200,
+                title: "Meet - abc-defg-hij - Google Chrome",
+                frame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+                windowLayer: 0
+            ),
+        ]
+
+        let selected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+            from: windows,
+            candidate: nil,
+            frontmostPID: 200,
+            excludedBundleIDs: []
+        )
+
+        #expect(selected?.window.windowID == 2)
+        #expect(selected?.inferredPlatform == .googleMeet)
+    }
+
+    @Test("window selector picks frontmost browser playback over idle WhatsApp and skips idle chat")
+    func windowSelectorPicksFrontmostBrowserPlaybackOverIdleChat() {
+        let windows = [
+            SpeakerWindowDescriptor(
+                windowID: 10,
+                bundleID: "net.whatsapp.WhatsApp",
+                processID: 100,
+                title: "WhatsApp",
+                frame: CGRect(x: 0, y: 0, width: 1400, height: 900),
+                windowLayer: 0
+            ),
+            SpeakerWindowDescriptor(
+                windowID: 11,
+                bundleID: "com.google.Chrome",
+                processID: 200,
+                title: "Sample Zoom Meeting Recording - YouTube - Google Chrome",
+                frame: CGRect(x: 0, y: 0, width: 1512, height: 900),
+                windowLayer: 0
+            ),
+        ]
+
+        let selected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+            from: windows,
+            candidate: nil,
+            frontmostPID: 200,
+            excludedBundleIDs: []
+        )
+        #expect(selected?.window.windowID == 11)
+        #expect(selected?.inferredPlatform == .zoom)
+
+        // Generic browser video title still selects frontmost Chrome with nil platform (strict fallback).
+        let genericBrowser = [
+            SpeakerWindowDescriptor(
+                windowID: 12,
+                bundleID: "com.google.Chrome",
+                processID: 200,
+                title: "Team Sync Playback - YouTube - Google Chrome",
+                frame: CGRect(x: 0, y: 0, width: 1512, height: 900),
+                windowLayer: 0
+            ),
+            windows[0],
+        ]
+        let genericSelected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+            from: genericBrowser,
+            candidate: nil,
+            frontmostPID: 200,
+            excludedBundleIDs: []
+        )
+        #expect(genericSelected?.window.windowID == 12)
+        #expect(genericSelected?.inferredPlatform == nil)
+
+        // Idle background WhatsApp/Slack alone without frontmost or Call/Huddle title is skipped.
+        let idleOnly = [windows[0]]
+        let idleSelected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+            from: idleOnly,
+            candidate: nil,
+            frontmostPID: 999,
+            excludedBundleIDs: []
+        )
+        #expect(idleSelected == nil)
+    }
+
+    @Test("window selector prefers dedicated Zoom desktop over browser and skips private browser windows")
+    func windowSelectorPrefersZoomDesktopAndSkipsPrivateWindows() {
+        let windows = [
+            SpeakerWindowDescriptor(
+                windowID: 20,
+                bundleID: "com.google.Chrome",
+                processID: 200,
+                title: "Incognito - Meet - abc-defg-hij",
+                frame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+                windowLayer: 0
+            ),
+            SpeakerWindowDescriptor(
+                windowID: 21,
+                bundleID: "us.zoom.xos",
+                processID: 300,
+                title: "Zoom Meeting",
+                frame: CGRect(x: 0, y: 0, width: 1200, height: 750),
+                windowLayer: 0
+            ),
+        ]
+
+        let selected = MeetingSpeakerObservationCollector.selectTargetWindowDescriptor(
+            from: windows,
+            candidate: nil,
+            frontmostPID: 200,
+            excludedBundleIDs: []
+        )
+        #expect(selected?.window.windowID == 21)
+        #expect(selected?.inferredPlatform == .zoom)
+    }
 }

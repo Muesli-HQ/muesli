@@ -43,6 +43,25 @@ struct CapturedSpeakerFrame: Equatable, Sendable {
     }
 }
 
+/// Lightweight metadata snapshot of a candidate window used for pure, testable window selection.
+struct SpeakerWindowDescriptor: Equatable, Sendable {
+    let windowID: UInt32
+    let bundleID: String
+    let processID: pid_t
+    let title: String
+    let frame: CGRect
+    let windowLayer: Int
+}
+
+/// Privacy-safe capture diagnostics returned when the speaker collector stops.
+struct SpeakerCollectorDiagnostics: Equatable, Sendable {
+    let pollsAttempted: Int
+    let noTargetWindowCount: Int
+    let capturedFrameCount: Int
+    let lastResolvedPlatform: MeetingCandidate.Platform?
+    let lastTargetBundleID: String?
+}
+
 /// Memory-safe, zero-extra-model periodic call-window capture and CPU-only Vision OCR collector.
 ///
 /// Design guardrails alongside on-device ASR:
@@ -59,7 +78,14 @@ actor MeetingSpeakerObservationCollector {
     static let initialCaptureCount = 2
 
     typealias WindowImageCapture = @Sendable (MeetingCandidate?) async -> CGImage?
+    typealias DetailedWindowImageCapture = @Sendable (MeetingCandidate?) async -> CapturedWindowPayload?
     typealias TextRecognizer = @Sendable (CGImage, VNRequestTextRecognitionLevel) throws -> [OCRTextObservation]
+
+    struct CapturedWindowPayload: @unchecked Sendable {
+        let image: CGImage
+        let platform: MeetingCandidate.Platform?
+        let bundleID: String?
+    }
 
     /// Dedicated private serial queue for all CoreGraphics and Vision work.
     private let ocrQueue = DispatchQueue(label: "com.muesli.speaker-ocr", qos: .utility)
@@ -67,7 +93,7 @@ actor MeetingSpeakerObservationCollector {
     /// Lock-protected remote-speech timestamp so audio callbacks can signal without Task/actor overhead.
     private let remoteSpeechTimestamp = OSAllocatedUnfairLock<Date?>(initialState: nil)
 
-    private let captureWindowImage: WindowImageCapture
+    private let captureWindowPayload: DetailedWindowImageCapture
     private let recognizeText: TextRecognizer
     private let hasScreenPermission: @Sendable () -> Bool
     private let thermalStateProvider: @Sendable () -> ProcessInfo.ThermalState
@@ -89,6 +115,10 @@ actor MeetingSpeakerObservationCollector {
     private var lastFingerprint: [UInt8]?
     private var lastCapturedFrame: CapturedSpeakerFrame?
     private var frames: [CapturedSpeakerFrame] = []
+    private var pollsAttempted = 0
+    private var noTargetWindowCount = 0
+    private var lastResolvedPlatform: MeetingCandidate.Platform?
+    private var lastTargetBundleID: String?
     private var loopTask: Task<Void, Never>?
     private var generation: UInt64 = 0
 
@@ -106,12 +136,23 @@ actor MeetingSpeakerObservationCollector {
         fingerprintSkipThreshold: Double = ActiveSpeakerHighlightDetector.defaultFingerprintSkipThreshold,
         maxCaptureWidth: Int = MeetingSpeakerObservationCollector.defaultMaxCaptureWidth
     ) {
-        self.captureWindowImage = captureWindowImage ?? { candidate in
-            await Self.captureCallWindowImage(
-                candidate: candidate,
-                maxWidth: maxCaptureWidth,
-                excludedBundleIDs: excludedBundleIDsProvider()
-            )
+        if let captureWindowImage {
+            self.captureWindowPayload = { candidate in
+                guard let image = await captureWindowImage(candidate) else { return nil }
+                return CapturedWindowPayload(
+                    image: image,
+                    platform: candidate?.platform,
+                    bundleID: candidate?.sourceBundleID
+                )
+            }
+        } else {
+            self.captureWindowPayload = { candidate in
+                await Self.captureCallWindowPayload(
+                    candidate: candidate,
+                    maxWidth: maxCaptureWidth,
+                    excludedBundleIDs: excludedBundleIDsProvider()
+                )
+            }
         }
         self.recognizeText = recognizeText ?? { image, level in
             try Self.defaultRecognizeText(in: image, level: level)
@@ -163,6 +204,10 @@ actor MeetingSpeakerObservationCollector {
         self.lastFingerprint = nil
         self.lastCapturedFrame = nil
         self.frames = []
+        self.pollsAttempted = 0
+        self.noTargetWindowCount = 0
+        self.lastResolvedPlatform = nil
+        self.lastTargetBundleID = nil
         remoteSpeechTimestamp.withLock { $0 = nil }
 
         guard startBackgroundLoop, useCoreAudioTap else { return }
@@ -216,9 +261,22 @@ actor MeetingSpeakerObservationCollector {
 
     /// Stops capture and drains all collected frames.
     func stopAndDrain() -> [CapturedSpeakerFrame] {
-        let drained = frames
-        resetState()
+        let (drained, _) = stopAndDrainWithDiagnostics()
         return drained
+    }
+
+    /// Stops capture and returns both collected frames and privacy-safe capture diagnostics.
+    func stopAndDrainWithDiagnostics() -> (frames: [CapturedSpeakerFrame], diagnostics: SpeakerCollectorDiagnostics) {
+        let drained = frames
+        let diagnostics = SpeakerCollectorDiagnostics(
+            pollsAttempted: pollsAttempted,
+            noTargetWindowCount: noTargetWindowCount,
+            capturedFrameCount: drained.count,
+            lastResolvedPlatform: lastResolvedPlatform,
+            lastTargetBundleID: lastTargetBundleID
+        )
+        resetState()
+        return (drained, diagnostics)
     }
 
     /// Stops capture and discards all collected frames immediately.
@@ -278,12 +336,14 @@ actor MeetingSpeakerObservationCollector {
 
         isCaptureInFlight = true
         defer { isCaptureInFlight = false }
+        pollsAttempted += 1
 
         let startEpoch = epochID
         let activeCandidate = candidate
         let previousFingerprint = lastFingerprint
 
-        guard let image = await captureWindowImage(activeCandidate) else {
+        guard let payload = await captureWindowPayload(activeCandidate) else {
+            noTargetWindowCount += 1
             return false
         }
 
@@ -297,12 +357,16 @@ actor MeetingSpeakerObservationCollector {
         }
 
         let recognitionLevel: VNRequestTextRecognitionLevel = thermalState == .fair ? .fast : .accurate
-        let platform = activeCandidate?.platform
+        let platform = payload.platform ?? activeCandidate?.platform
+        lastResolvedPlatform = platform
+        if let bundleID = payload.bundleID {
+            lastTargetBundleID = bundleID
+        }
         let skipThreshold = fingerprintSkipThreshold
         let recognizer = recognizeText
 
         let processed = await processCapturedImage(
-            image,
+            payload.image,
             previousFingerprint: previousFingerprint,
             skipThreshold: skipThreshold,
             recognitionLevel: recognitionLevel,
@@ -455,6 +519,10 @@ actor MeetingSpeakerObservationCollector {
         lastFingerprint = nil
         lastCapturedFrame = nil
         frames = []
+        pollsAttempted = 0
+        noTargetWindowCount = 0
+        lastResolvedPlatform = nil
+        lastTargetBundleID = nil
         remoteSpeechTimestamp.withLock { $0 = nil }
     }
 
@@ -507,100 +575,281 @@ actor MeetingSpeakerObservationCollector {
         return configuration
     }
 
-    private static func captureCallWindowImage(
+    private static func captureCallWindowPayload(
         candidate: MeetingCandidate?,
         maxWidth: Int,
         excludedBundleIDs: Set<String>
-    ) async -> CGImage? {
+    ) async -> CapturedWindowPayload? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            guard let targetWindow = selectTargetWindow(
+            let frontmostPID = resolveTopNonExcludedWindowPID(excludedBundleIDs: excludedBundleIDs)
+            guard let selected = selectTargetWindow(
                 from: content.windows,
                 candidate: candidate,
+                frontmostPID: frontmostPID,
                 excludedBundleIDs: excludedBundleIDs
             ) else {
                 return nil
             }
-            let filter = SCContentFilter(desktopIndependentWindow: targetWindow)
+            let filter = SCContentFilter(desktopIndependentWindow: selected.window)
             let configuration = downscaledConfiguration(
-                windowSize: targetWindow.frame.size,
+                windowSize: selected.window.frame.size,
                 pixelScale: CGFloat(filter.pointPixelScale),
                 maxWidth: maxWidth
             )
-            return try await SCScreenshotManager.captureImage(
+            let image = try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: configuration
+            )
+            return CapturedWindowPayload(
+                image: image,
+                platform: selected.inferredPlatform,
+                bundleID: selected.window.owningApplication?.bundleIdentifier
             )
         } catch {
             return nil
         }
     }
 
+    /// Reads the topmost on-screen layer-0 non-excluded application PID in front-to-back window order
+    /// without touching `MainActor` / AppKit.
+    private static func resolveTopNonExcludedWindowPID(excludedBundleIDs: Set<String>) -> pid_t? {
+        guard let rawList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        let runningApps = Dictionary(
+            uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier ?? "") }
+        )
+        for info in rawList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let width = boundsDict["Width"] as? Double,
+                  let height = boundsDict["Height"] as? Double,
+                  width >= 200,
+                  height >= 150 else {
+                continue
+            }
+            guard let pidNumber = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let pid = pid_t(pidNumber.int32Value)
+            let bundleID = runningApps[pid] ?? ""
+            guard !bundleID.isEmpty, !excludedBundleIDs.contains(bundleID) else { continue }
+            return pid
+        }
+        return nil
+    }
+
     /// Selects the call window to capture (layer 0, non-tiny, non-private, non-excluded).
-    /// Prefers browser/app windows whose title matches the meeting platform or title,
-    /// falling back to the largest qualifying window of the meeting app.
+    /// Prefers explicit candidate windows, then strong dedicated call apps, browser call-title
+    /// windows, active frontmost/call-title Slack/WhatsApp, and finally the frontmost eligible
+    /// browser window during active remote audio (covers manual-start web calls & recorded call playback).
     private static func selectTargetWindow(
         from windows: [SCWindow],
         candidate: MeetingCandidate?,
+        frontmostPID: pid_t?,
         excludedBundleIDs: Set<String>
-    ) -> SCWindow? {
+    ) -> (window: SCWindow, inferredPlatform: MeetingCandidate.Platform?)? {
+        var windowByID: [UInt32: SCWindow] = [:]
+        var descriptors: [SpeakerWindowDescriptor] = []
+        descriptors.reserveCapacity(windows.count)
+
+        for window in windows {
+            guard let app = window.owningApplication else { continue }
+            let descriptor = SpeakerWindowDescriptor(
+                windowID: window.windowID,
+                bundleID: app.bundleIdentifier,
+                processID: app.processID,
+                title: window.title ?? "",
+                frame: window.frame,
+                windowLayer: window.windowLayer
+            )
+            windowByID[window.windowID] = window
+            descriptors.append(descriptor)
+        }
+
+        guard let selected = selectTargetWindowDescriptor(
+            from: descriptors,
+            candidate: candidate,
+            frontmostPID: frontmostPID,
+            excludedBundleIDs: excludedBundleIDs
+        ),
+        let window = windowByID[selected.window.windowID] else {
+            return nil
+        }
+        return (window, selected.inferredPlatform)
+    }
+
+    static func selectTargetWindowDescriptor(
+        from windows: [SpeakerWindowDescriptor],
+        candidate: MeetingCandidate?,
+        frontmostPID: pid_t?,
+        excludedBundleIDs: Set<String>
+    ) -> (window: SpeakerWindowDescriptor, inferredPlatform: MeetingCandidate.Platform?)? {
         let eligible = windows.filter { window in
             guard window.windowLayer == 0,
                   window.frame.width >= 100,
                   window.frame.height >= 100,
-                  let app = window.owningApplication else {
-                return false
-            }
-            let bundleID = app.bundleIdentifier
-            guard !bundleID.isEmpty, !excludedBundleIDs.contains(bundleID) else {
-                return false
-            }
-            let title = window.title ?? ""
-            guard !VisualMemoryDisplayPolicy.isPrivate(title) else {
+                  !window.bundleID.isEmpty,
+                  !excludedBundleIDs.contains(window.bundleID),
+                  !VisualMemoryDisplayPolicy.isPrivate(window.title) else {
                 return false
             }
             return true
         }
 
+        // Tier 1: Explicit meeting candidate from MeetingDetector.
         if let candidate {
             let matching = eligible.filter { window in
-                guard let app = window.owningApplication else { return false }
-                if let pid = candidate.sourcePID, app.processID == pid {
+                if let pid = candidate.sourcePID, window.processID == pid {
                     return true
                 }
                 if let bundleID = candidate.sourceBundleID,
-                   MeetingAutoStopPolicy.bundleIDsReferToSameApp(app.bundleIdentifier, bundleID) {
+                   MeetingAutoStopPolicy.bundleIDsReferToSameApp(window.bundleID, bundleID) {
                     return true
                 }
                 return false
             }
-            if !matching.isEmpty {
-                return bestMatchingWindow(from: matching, candidate: candidate)
+            if let best = bestMatchingDescriptor(from: matching, candidate: candidate) {
+                let inferred = candidate.platform == .unknown
+                    ? inferPlatformFromTitle(best.title)
+                    : candidate.platform
+                return (best, inferred)
             }
         }
 
-        // Fallback when no explicit candidate was provided: only match known dedicated
-        // call apps (never capture arbitrary unrelated desktop windows).
-        let dedicated = eligible.filter { window in
-            guard let bundleID = window.owningApplication?.bundleIdentifier else { return false }
-            return MeetingCandidateResolver.dedicatedApps[bundleID] != nil
-                && window.frame.width >= 300
-                && window.frame.height >= 200
+        let largeEligible = eligible.filter { $0.frame.width >= 300 && $0.frame.height >= 200 }
+
+        // Tier 2: Strong dedicated call apps (Zoom, FaceTime, Teams, Webex — never idle Slack/WhatsApp).
+        let strongDedicated = largeEligible.filter { window in
+            guard let platform = dedicatedPlatform(for: window.bundleID) else { return false }
+            return platform != .slack && platform != .whatsApp
         }
-        return dedicated.max { lhs, rhs in
-            lhs.frame.width * lhs.frame.height < rhs.frame.width * rhs.frame.height
+        if let best = pickPreferredWindow(from: strongDedicated, frontmostPID: frontmostPID) {
+            return (best, dedicatedPlatform(for: best.bundleID))
+        }
+
+        // Tier 3: Browser windows whose title indicates a call platform (Google Meet, Zoom web, Teams web, Webex, Huddle).
+        let browserCallWindows: [(window: SpeakerWindowDescriptor, platform: MeetingCandidate.Platform)] = largeEligible.compactMap { window in
+            guard isBrowserBundleID(window.bundleID),
+                  let platform = inferPlatformFromTitle(window.title) else {
+                return nil
+            }
+            return (window, platform)
+        }
+        if let best = browserCallWindows.max(by: { lhs, rhs in
+            comparePreferredWindows(lhs.window, rhs.window, frontmostPID: frontmostPID)
+        }) {
+            return (best.window, best.platform)
+        }
+
+        // Tier 4: Weak dedicated apps (Slack/WhatsApp) ONLY when frontmost or title explicitly indicates a call/huddle.
+        let activeWeakDedicated = largeEligible.filter { window in
+            guard let platform = dedicatedPlatform(for: window.bundleID),
+                  platform == .slack || platform == .whatsApp else {
+                return false
+            }
+            let titleIndicatesCall = window.title.localizedCaseInsensitiveContains("Huddle")
+                || window.title.localizedCaseInsensitiveContains("Call")
+            return titleIndicatesCall || (frontmostPID != nil && window.processID == frontmostPID)
+        }
+        if let best = pickPreferredWindow(from: activeWeakDedicated, frontmostPID: frontmostPID) {
+            return (best, dedicatedPlatform(for: best.bundleID))
+        }
+
+        // Tier 5: Frontmost eligible browser window (covers custom web meeting domains & recorded-call playback in browser).
+        if let frontmostPID {
+            let frontmostBrowsers = largeEligible.filter { window in
+                window.processID == frontmostPID && isBrowserBundleID(window.bundleID)
+            }
+            if let best = frontmostBrowsers.max(by: { lhs, rhs in
+                lhs.frame.width * lhs.frame.height < rhs.frame.width * rhs.frame.height
+            }) {
+                return (best, inferPlatformFromTitle(best.title))
+            }
+        }
+
+        return nil
+    }
+
+    private static func dedicatedPlatform(for bundleID: String) -> MeetingCandidate.Platform? {
+        if let direct = MeetingCandidateResolver.dedicatedApps[bundleID] {
+            return direct.platform
+        }
+        for (knownBundleID, info) in MeetingCandidateResolver.dedicatedApps {
+            if MeetingAutoStopPolicy.bundleIDsReferToSameApp(bundleID, knownBundleID) {
+                return info.platform
+            }
+        }
+        return nil
+    }
+
+    private static func isBrowserBundleID(_ bundleID: String) -> Bool {
+        if MeetingCandidateResolver.browserApps[bundleID] != nil {
+            return true
+        }
+        return MeetingCandidateResolver.browserApps.keys.contains { known in
+            MeetingAutoStopPolicy.bundleIDsReferToSameApp(bundleID, known)
         }
     }
 
-    private static func bestMatchingWindow(
-        from windows: [SCWindow],
+    static func inferPlatformFromTitle(_ title: String) -> MeetingCandidate.Platform? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.localizedCaseInsensitiveContains("Google Meet")
+            || trimmed.localizedCaseInsensitiveContains("Meet -")
+            || trimmed.localizedCaseInsensitiveContains("Meet –") {
+            return .googleMeet
+        }
+        if trimmed.localizedCaseInsensitiveContains("Zoom Meeting")
+            || trimmed.localizedCaseInsensitiveContains("Zoom Workplace")
+            || trimmed.localizedCaseInsensitiveContains("Zoom") {
+            return .zoom
+        }
+        if trimmed.localizedCaseInsensitiveContains("Microsoft Teams")
+            || trimmed.localizedCaseInsensitiveContains("Teams") {
+            return .teams
+        }
+        if trimmed.localizedCaseInsensitiveContains("Webex") {
+            return .webex
+        }
+        if trimmed.localizedCaseInsensitiveContains("Huddle") {
+            return .slack
+        }
+        return nil
+    }
+
+    private static func pickPreferredWindow(
+        from windows: [SpeakerWindowDescriptor],
+        frontmostPID: pid_t?
+    ) -> SpeakerWindowDescriptor? {
+        windows.max { lhs, rhs in
+            comparePreferredWindows(lhs, rhs, frontmostPID: frontmostPID)
+        }
+    }
+
+    private static func comparePreferredWindows(
+        _ lhs: SpeakerWindowDescriptor,
+        _ rhs: SpeakerWindowDescriptor,
+        frontmostPID: pid_t?
+    ) -> Bool {
+        let lhsFront = frontmostPID != nil && lhs.processID == frontmostPID
+        let rhsFront = frontmostPID != nil && rhs.processID == frontmostPID
+        if lhsFront != rhsFront { return !lhsFront && rhsFront }
+        return lhs.frame.width * lhs.frame.height < rhs.frame.width * rhs.frame.height
+    }
+
+    private static func bestMatchingDescriptor(
+        from windows: [SpeakerWindowDescriptor],
         candidate: MeetingCandidate
-    ) -> SCWindow? {
+    ) -> SpeakerWindowDescriptor? {
         let keywords = windowTitleKeywords(for: candidate)
         return windows.max { lhs, rhs in
-            let lhsScore = windowMatchScore(lhs, keywords: keywords)
-            let rhsScore = windowMatchScore(rhs, keywords: keywords)
+            let lhsScore = windowMatchScore(lhs.title, keywords: keywords)
+            let rhsScore = windowMatchScore(rhs.title, keywords: keywords)
             if lhsScore != rhsScore { return lhsScore < rhsScore }
             return lhs.frame.width * lhs.frame.height < rhs.frame.width * rhs.frame.height
         }
@@ -638,8 +887,7 @@ actor MeetingSpeakerObservationCollector {
         return keywords
     }
 
-    private static func windowMatchScore(_ window: SCWindow, keywords: [String]) -> Int {
-        let title = window.title ?? ""
+    private static func windowMatchScore(_ title: String, keywords: [String]) -> Int {
         guard !title.isEmpty else { return 0 }
         for (index, keyword) in keywords.enumerated() where title.localizedCaseInsensitiveContains(keyword) {
             return 100 - index

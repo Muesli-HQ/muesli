@@ -972,6 +972,9 @@ final class MeetingSession {
         let shutdown = captureLifecycle.requestStop()
         let endTime = Date()
         stopSystemAudioWatchdog()
+        // Stop and drain speaker OCR immediately on meeting stop so post-stop ASR/diarization
+        // cannot capture unrelated apps after the user switches away from the call.
+        let (capturedSpeakerFrames, speakerCollectorDiagnostics) = await speakerObservationCollector.stopAndDrainWithDiagnostics()
         // The mic driver drains its bounded processing queue before returning.
         // Keep its sink connected until then; finishing the chunk first would
         // lose accepted buffers whenever disk/conversion work was briefly delayed.
@@ -1200,13 +1203,18 @@ final class MeetingSession {
         )
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
-        let capturedSpeakerFrames = await speakerObservationCollector.stopAndDrain()
         let rosterSnapshot = await loadFreshSpeakerRosterSnapshot()
         let speakerAttributionResult = MeetingSpeakerAttributionPipeline.resolve(
             segments: protectedTranscriptInputs.diarizationSegments ?? [],
             frames: capturedSpeakerFrames,
             rosterEntries: rosterSnapshot.entries,
             existingAttributions: rosterSnapshot.existingAttributions
+        )
+        let speakerLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.muesli.app", category: "SpeakerIdentification")
+        let platformLabel = speakerCollectorDiagnostics.lastResolvedPlatform?.rawValue ?? "none"
+        let bundleLabel = speakerCollectorDiagnostics.lastTargetBundleID ?? "none"
+        speakerLogger.info(
+            "speaker_attribution_summary polls=\(speakerCollectorDiagnostics.pollsAttempted, privacy: .public) no_target=\(speakerCollectorDiagnostics.noTargetWindowCount, privacy: .public) frames=\(capturedSpeakerFrames.count, privacy: .public) platform=\(platformLabel, privacy: .public) target_bundle=\(bundleLabel, privacy: .public) diarized_segments=\(protectedTranscriptInputs.diarizationSegments?.count ?? 0, privacy: .public) roster_entries=\(rosterSnapshot.entries.count, privacy: .public) resolved=\(speakerAttributionResult.attributions.count, privacy: .public) discovered=\(speakerAttributionResult.discoveredParticipants.count, privacy: .public)"
         )
         if !speakerAttributionResult.attributions.isEmpty || !speakerAttributionResult.discoveredParticipants.isEmpty {
             fputs(
