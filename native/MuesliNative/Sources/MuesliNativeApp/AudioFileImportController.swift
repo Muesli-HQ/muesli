@@ -446,7 +446,7 @@ enum AudioFileImportController {
         let speakerCount = Set(diarizationSegments.map(\.speakerId)).count
         guard speakerCount > 1 else { return rawText }
 
-        if rawText.range(of: #"(?m)^\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+(You|Others|Multiple speakers|Unknown speaker|Speaker\s+\d+):"#, options: .regularExpression) != nil {
+        if hasTimestampedSpeakerLabels(rawText) {
             return rawText
         }
 
@@ -463,6 +463,29 @@ enum AudioFileImportController {
             conservativeSpeakerAttribution: true
         )
         return formatted.isEmpty ? rawText : formatted
+    }
+
+    static func hasTimestampedSpeakerLabels(_ text: String) -> Bool {
+        let timestampPrefixPattern = #"^\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+"#
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let prefixRange = line.range(of: timestampPrefixPattern, options: .regularExpression) else {
+                continue
+            }
+            let remainder = line[prefixRange.upperBound...]
+            guard let separator = remainder.firstIndex(of: ":") else {
+                continue
+            }
+            let afterSeparator = remainder.index(after: separator)
+            if afterSeparator < remainder.endIndex, !remainder[afterSeparator].isWhitespace {
+                continue
+            }
+            let candidate = remainder[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
+            if TranscriptChatMessage.isLikelySpeakerLabel(candidate) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Backward-compatible helper for tests and any callers that only have raw text.

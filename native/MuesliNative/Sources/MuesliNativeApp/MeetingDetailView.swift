@@ -2436,7 +2436,7 @@ struct TranscriptChatMessage: Identifiable, Equatable {
             let remainderStart = line.index(after: timestampEnd)
             let remainder = line[remainderStart...]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let speakerText = splitSpeakerAndText(remainder)
+            let speakerText = splitSpeakerAndText(remainder, hasTimestamp: !timestamp.isEmpty)
             return TranscriptChatMessage(
                 id: id,
                 timestamp: timestamp.isEmpty ? nil : timestamp,
@@ -2445,7 +2445,7 @@ struct TranscriptChatMessage: Identifiable, Equatable {
             )
         }
 
-        let speakerText = splitSpeakerAndText(line)
+        let speakerText = splitSpeakerAndText(line, hasTimestamp: false)
         return TranscriptChatMessage(
             id: id,
             timestamp: nil,
@@ -2454,23 +2454,28 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         )
     }
 
-    private static func splitSpeakerAndText(_ text: String) -> (speaker: String?, text: String) {
+    private static func splitSpeakerAndText(_ text: String, hasTimestamp: Bool) -> (speaker: String?, text: String) {
         guard let separator = text.firstIndex(of: ":") else {
             return (nil, text)
         }
 
-        let candidate = text[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isLikelySpeakerLabel(candidate) else {
+        let afterSeparator = text.index(after: separator)
+        if afterSeparator < text.endIndex, !text[afterSeparator].isWhitespace {
             return (nil, text)
         }
 
-        let bodyStart = text.index(after: separator)
-        let body = text[bodyStart...].trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = text[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isLikelySpeakerLabel(candidate, allowLowercaseNonBuiltIn: hasTimestamp) else {
+            return (nil, text)
+        }
+
+        let body = text[afterSeparator...].trimmingCharacters(in: .whitespacesAndNewlines)
         return (candidate, body.isEmpty ? text : body)
     }
 
-    private static func isLikelySpeakerLabel(_ label: String) -> Bool {
-        guard !label.isEmpty, label.count <= 32 else { return false }
+    static func isBuiltInSpeakerLabel(_ candidate: String) -> Bool {
+        let label = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return false }
         if label.localizedCaseInsensitiveCompare("You") == .orderedSame { return true }
         if label.localizedCaseInsensitiveCompare("Others") == .orderedSame { return true }
         if label.localizedCaseInsensitiveCompare("Multiple speakers") == .orderedSame { return true }
@@ -2484,6 +2489,153 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         }
         return false
     }
+
+    static func isLikelySpeakerLabel(_ candidate: String) -> Bool {
+        isLikelySpeakerLabel(candidate, allowLowercaseNonBuiltIn: true)
+    }
+
+    private static func isLikelySpeakerLabel(_ candidate: String, allowLowercaseNonBuiltIn: Bool) -> Bool {
+        let label = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, label.count <= 60 else { return false }
+        if label.contains(where: { $0.isNewline || $0 == "\t" }) { return false }
+
+        if isBuiltInSpeakerLabel(label) { return true }
+
+        guard let first = label.first, let last = label.last else { return false }
+        // Reject leading punctuation, quotes, or digits; reject trailing sentence/clause punctuation or quotes.
+        guard first.isLetter else { return false }
+        guard last.isLetter || last.isNumber || last == ")" else { return false }
+
+        // Reject forbidden punctuation, quotes, slashes, or URL markers anywhere in a speaker label.
+        if label.contains("://") || label.localizedCaseInsensitiveContains("www.") {
+            return false
+        }
+        var openParens = 0
+        var parenGroupCount = 0
+        var insideParenCount = 0
+        var previousChar: Character?
+        for char in label {
+            if char == "(" {
+                if openParens > 0 || parenGroupCount > 0 { return false }
+                openParens += 1
+                parenGroupCount += 1
+                insideParenCount = 0
+            } else if char == ")" {
+                if openParens == 0 || insideParenCount == 0 { return false }
+                openParens -= 1
+            } else if openParens > 0 {
+                insideParenCount += 1
+            }
+
+            if char.isLetter || char.isNumber || char == " " {
+                previousChar = char
+                continue
+            }
+
+            switch char {
+            case "-", "–", "'", "’", "(", ")":
+                if (char == "-" || char == "–"), previousChar == "-" || previousChar == "–" {
+                    return false
+                }
+            case ".":
+                // Allow internal periods only immediately following a letter (e.g., "Dr. R. Patel").
+                guard let prev = previousChar, prev.isLetter else { return false }
+            default:
+                return false
+            }
+            previousChar = char
+        }
+        guard openParens == 0 else { return false }
+
+        let words = label.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty, words.count <= 6 else { return false }
+
+        let normalized = words.joined(separator: " ").lowercased()
+        if prosePrefixBlocklist.contains(normalized) || urlSchemeBlocklist.contains(normalized) {
+            return false
+        }
+        if let lastWord = words.last?.lowercased(), urlSchemeBlocklist.contains(lastWord) {
+            return false
+        }
+
+        // Validate period-bearing tokens so multi-sentence prose ("Wait a second. Really")
+        // is rejected while titles and initials ("Dr.", "R.", "Prof.", "J.R.R.") pass.
+        for word in words where word.contains(".") {
+            let core = word.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+            guard isAllowedAbbreviationToken(core) else { return false }
+        }
+
+        if !allowLowercaseNonBuiltIn {
+            guard hasProperNameCasing(words) else { return false }
+        }
+
+        return true
+    }
+
+    private static func isAllowedAbbreviationToken(_ token: String) -> Bool {
+        guard let first = token.first, first.isLetter else { return false }
+        // Multi-initial abbreviations like "J.R.R." or "Ph.D."
+        let parts = token.split(separator: ".", omittingEmptySubsequences: true)
+        guard !parts.isEmpty else { return false }
+        if parts.count > 1 {
+            return parts.allSatisfy { part in
+                part.count <= 3 && part.allSatisfy(\.isLetter) && (part.first?.isUppercase ?? false)
+            }
+        }
+        let single = parts[0]
+        return single.count <= 4
+            && single.allSatisfy(\.isLetter)
+            && (single.first?.isUppercase ?? false)
+    }
+
+    private static func hasProperNameCasing(_ words: [String]) -> Bool {
+        for (index, rawWord) in words.enumerated() {
+            let word = rawWord.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+            guard let first = word.first else { return false }
+            if first.isNumber { continue }
+            guard first.isLetter else { return false }
+            // Non-cased scripts (e.g., CJK) are always accepted.
+            if !first.isLowercase { continue }
+            if index > 0 && nameParticleWords.contains(word.lowercased()) { continue }
+            return false
+        }
+        return true
+    }
+
+    private static let urlSchemeBlocklist: Set<String> = [
+        "http", "https", "ftp", "ftps", "mailto", "file", "tel", "data",
+        "ssh", "git", "ws", "wss", "javascript", "urn", "about",
+    ]
+
+    private static let prosePrefixBlocklist: Set<String> = [
+        "note", "notes", "action", "actions", "action item", "action items",
+        "summary", "decision", "decisions",
+        "follow-up", "follow up", "followup", "follow-ups", "follow ups",
+        "agenda", "question", "questions", "answer", "answers",
+        "tl;dr", "tldr",
+        "warning", "error", "info", "tip", "tips", "hint",
+        "todo", "to-do", "to do",
+        "status", "update", "updates", "context", "background", "overview",
+        "topic", "topics", "subject", "title", "date", "time", "location",
+        "link", "links", "url", "urls", "reference", "references", "source", "sources",
+        "example", "examples", "result", "results", "outcome", "outcomes",
+        "issue", "issues", "bug", "bugs", "fix", "risk", "risks", "blocker", "blockers",
+        "next step", "next steps", "takeaway", "takeaways", "key takeaway", "key takeaways",
+        "reminder", "important", "caution", "disclaimer", "quote",
+        "step", "option", "reason", "goal", "goals", "objective", "milestone",
+        "timeline", "budget", "schedule", "plan", "priority", "owner", "deadline",
+        "feedback", "recap", "highlight", "highlights", "transcript", "meeting",
+        "attendees", "participants",
+        "product", "engineering", "design", "marketing", "sales", "finance",
+        "legal", "operations", "support", "security", "infrastructure",
+        "backend", "frontend", "mobile",
+    ]
+
+    private static let nameParticleWords: Set<String> = [
+        "de", "del", "della", "da", "di", "du", "dos", "das",
+        "la", "le", "van", "von", "der", "den", "ter", "ten",
+        "ben", "bin", "ibn", "al", "el", "of",
+    ]
 }
 
 private struct RelatedMeetingsSection: View {
