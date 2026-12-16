@@ -229,7 +229,7 @@ enum MeetingSpeakerAttributionPipeline {
                         discovered.append(SpeakerRosterCandidate(
                             displayName: matched.displayName,
                             email: matched.email,
-                            personID: matched.personID,
+                            personID: Self.verifiedPersonID(for: matched),
                             source: .ocrDiscovered,
                             isSelf: false
                         ))
@@ -434,9 +434,11 @@ enum MeetingSpeakerAttributionPipeline {
                 wallClockFormatter: wallClockFormatter
             )
             let line: String
+            var emittedFoldedInFrame: Set<String> = []
             if shouldEmitLines {
                 let sourceItems = (isFirstEmitted || newlyVisible.isEmpty) ? frameUniqueLines : newlyVisible
                 let cappedItems = capFrameItems(sourceItems, limit: maxCallScreenOCRLinesPerFrame)
+                emittedFoldedInFrame = Set(cappedItems.map { $0.text.lowercased() })
                 let items = cappedItems.map { item in
                     item.highlighted ? "\(item.text) [highlighted]" : item.text
                 }
@@ -460,7 +462,11 @@ enum MeetingSpeakerAttributionPipeline {
             totalChars += addedChars
 
             if shouldEmitLines {
-                previousEmittedFoldedLines = currentFolded
+                // Track strictly lines that were actually emitted (not capped-out overflow)
+                // while retaining previously emitted lines that remain visible in this frame.
+                previousEmittedFoldedLines = previousEmittedFoldedLines
+                    .intersection(currentFolded)
+                    .union(emittedFoldedInFrame)
             }
             if !highlightKey.isEmpty {
                 lastHighlightedKey = highlightKey
@@ -517,6 +523,25 @@ enum MeetingSpeakerAttributionPipeline {
         return (before.isEmpty ? nil : before, after.isEmpty ? nil : after)
     }
 
+    /// Merges persisted visual context across a resumed meeting while keeping general screen
+    /// context and call-window OCR timelines separated under a single `persistedCallScreenOCRHeader`.
+    static func mergeVisualContexts(prior: String?, new: String?) -> String? {
+        let (priorScreen, priorOCR) = splitPersistedVisualContext(prior)
+        let (newScreen, newOCR) = splitPersistedVisualContext(new)
+        let mergedScreen = MeetingResumePolicy.combinedResumeVisualContext(
+            prior: priorScreen,
+            new: newScreen
+        )
+        let mergedOCR = MeetingResumePolicy.combinedResumeVisualContext(
+            prior: priorOCR,
+            new: newOCR
+        )
+        return combinedVisualContext(
+            screenContext: mergedScreen,
+            callScreenOCR: mergedOCR
+        )
+    }
+
     /// Validates and applies high-confidence speaker labels and verified participants returned
     /// by the LLM summarizer onto `rawTranscript`, honoring manual overrides and rejected names.
     static func applyLLMAttribution(
@@ -535,6 +560,7 @@ enum MeetingSpeakerAttributionPipeline {
         }
 
         let baseRoster = rosterCandidates(from: rosterEntries)
+        let ambiguousResumedFoldedLabels = Self.reusedGenericFoldedLabelsAcrossResumedSegments(in: rawTranscript)
         // Snapshot original transcript labels once so mappings never match or cascade through mutated labels.
         let originalLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
         var labelByFolded: [String: String] = [:]
@@ -575,7 +601,8 @@ enum MeetingSpeakerAttributionPipeline {
             guard !foldedLabel.isEmpty,
                   foldedLabel != "you",
                   foldedLabel != "me",
-                  let actualLabel = labelByFolded[foldedLabel] else {
+                  let actualLabel = labelByFolded[foldedLabel],
+                  !ambiguousResumedFoldedLabels.contains(foldedLabel) else {
                 continue
             }
 
@@ -617,7 +644,13 @@ enum MeetingSpeakerAttributionPipeline {
 
             let resolvedPersonID: String?
             if let matchedRoster {
-                resolvedPersonID = matchedRoster.personID
+                if let verifiedID = Self.verifiedPersonID(for: matchedRoster) {
+                    resolvedPersonID = verifiedID
+                } else if let prior, foldName(prior.displayName) == foldedFinal {
+                    resolvedPersonID = prior.personID
+                } else {
+                    resolvedPersonID = nil
+                }
             } else if let prior, foldName(prior.displayName) == foldedFinal {
                 resolvedPersonID = prior.personID
             } else {
@@ -660,7 +693,7 @@ enum MeetingSpeakerAttributionPipeline {
                 discoveredParticipants.append(SpeakerRosterCandidate(
                     displayName: matched.displayName,
                     email: matched.email,
-                    personID: matched.personID,
+                    personID: Self.verifiedPersonID(for: matched),
                     source: .ocrDiscovered,
                     isSelf: false
                 ))
@@ -807,6 +840,65 @@ enum MeetingSpeakerAttributionPipeline {
     }
 
     // MARK: - Helpers
+
+    /// Carries a roster candidate's `personID` only when the identity is verified by the current
+    /// meeting's `.calendar` roster or a non-empty email address. Email-less historical Rolodex
+    /// or OCR entries stay isolated per meeting so namesakes never silently merge.
+    private static func verifiedPersonID(for candidate: SpeakerRosterCandidate) -> String? {
+        guard let rawPersonID = candidate.personID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPersonID.isEmpty else {
+            return nil
+        }
+        if candidate.source == .calendar {
+            return rawPersonID
+        }
+        let hasVerifiedEmail = !(candidate.email?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasVerifiedEmail ? rawPersonID : nil
+    }
+
+    private static func splitResumedTranscriptSegments(_ rawTranscript: String) -> [String] {
+        let separatorMarker = MeetingResumePolicy.resumeSeparator
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var segments: [String] = []
+        var currentLines: [String] = []
+        rawTranscript.enumerateLines { line, _ in
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == separatorMarker {
+                segments.append(currentLines.joined(separator: "\n"))
+                currentLines.removeAll(keepingCapacity: true)
+            } else {
+                currentLines.append(line)
+            }
+        }
+        if !currentLines.isEmpty || !segments.isEmpty {
+            segments.append(currentLines.joined(separator: "\n"))
+        }
+        return segments
+    }
+
+    private static func reusedGenericFoldedLabelsAcrossResumedSegments(in rawTranscript: String) -> Set<String> {
+        let segments = splitResumedTranscriptSegments(rawTranscript)
+        guard segments.count > 1 else { return [] }
+
+        var segmentCountByFolded: [String: Int] = [:]
+        var genericFolded: Set<String> = []
+
+        for segment in segments {
+            let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: segment)
+            var seenInSegment: Set<String> = []
+            for label in labels {
+                let folded = foldName(label)
+                guard !folded.isEmpty, seenInSegment.insert(folded).inserted else { continue }
+                segmentCountByFolded[folded, default: 0] += 1
+                if SpeakerRenameContext.isGenericSpeakerLabel(label) || folded == "others" {
+                    genericFolded.insert(folded)
+                }
+            }
+        }
+
+        return Set(segmentCountByFolded.compactMap { folded, count in
+            (count > 1 && genericFolded.contains(folded)) ? folded : nil
+        })
+    }
 
     private static func mapRosterSource(_ rawSource: String) -> SpeakerRosterSource {
         switch rawSource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {

@@ -10,9 +10,12 @@ import Vision
 // MARK: - Test Doubles
 
 private final class FakeAuthorizedContactsReader: AuthorizedContactsDirectoryReading, @unchecked Sendable {
+    struct SimulatedError: Error {}
+
     private struct State {
         var status: CNAuthorizationStatus
         var records: [AuthorizedContactRecord]
+        var remainingErrors: Int = 0
         var enumerateCalls: Int = 0
         var lastMaxCount: Int?
     }
@@ -30,14 +33,26 @@ private final class FakeAuthorizedContactsReader: AuthorizedContactsDirectoryRea
         state.withLock { $0.status = status }
     }
 
+    func setRecords(_ records: [AuthorizedContactRecord]) {
+        state.withLock { $0.records = records }
+    }
+
+    func setRemainingErrors(_ count: Int) {
+        state.withLock { $0.remainingErrors = count }
+    }
+
     func authorizationStatus() -> CNAuthorizationStatus {
         state.withLock { $0.status }
     }
 
     func enumerateAuthorizedContacts(maxCount: Int) throws -> [AuthorizedContactRecord] {
-        state.withLock { state in
+        try state.withLock { state in
             state.enumerateCalls += 1
             state.lastMaxCount = maxCount
+            if state.remainingErrors > 0 {
+                state.remainingErrors -= 1
+                throw SimulatedError()
+            }
             return Array(state.records.prefix(maxCount))
         }
     }
@@ -467,16 +482,23 @@ struct MeetingContactIndexTests {
 
         let collector = MeetingSpeakerObservationCollector(
             captureWindowImage: { _ in
-                captureCount.withLock { $0 += 1 }
-                await withCheckedContinuation { continuation in
-                    let waiterToResume = syncState.withLock { state -> CheckedContinuation<Void, Never>? in
-                        state.hasEntered = true
-                        state.releaseGate = continuation
-                        let pending = state.waiter
-                        state.waiter = nil
-                        return pending
+                let callIndex = captureCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                // Only suspend on the first call so an unexpected overlapping second call returns
+                // immediately and fails the #expect checks instead of deadlocking the test.
+                if callIndex == 1 {
+                    await withCheckedContinuation { continuation in
+                        let waiterToResume = syncState.withLock { state -> CheckedContinuation<Void, Never>? in
+                            state.hasEntered = true
+                            state.releaseGate = continuation
+                            let pending = state.waiter
+                            state.waiter = nil
+                            return pending
+                        }
+                        waiterToResume?.resume()
                     }
-                    waiterToResume?.resume()
                 }
                 return makeCollectorTestImage(background: (30, 30, 30), highlightBox: box)
             },
@@ -856,5 +878,136 @@ struct MeetingContactIndexTests {
         )
         #expect(selected?.window.windowID == 21)
         #expect(selected?.inferredPlatform == .zoom)
+    }
+
+    @Test("contacts enumeration errors are never cached, and cache refreshes on TTL, forceRefresh, and CNContactStoreDidChange")
+    func contactsCacheRetriesErrorsAndRefreshesOnTTLForceAndNotification() async {
+        let clock = FakeClock()
+        let reader = FakeAuthorizedContactsReader(
+            status: .authorized,
+            records: [AuthorizedContactRecord(displayName: "Alice Chen", emails: ["alice@acme.test"])]
+        )
+        reader.setRemainingErrors(1)
+
+        let index = MeetingContactIndex(
+            contactsReader: reader,
+            selfFullNameProvider: { "Pranav Hari" },
+            cacheMaxAge: 300,
+            nowProvider: { clock.now() }
+        )
+
+        // 1. First load fails -> returns empty contacts without caching `[]`.
+        let failedRoster = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(failedRoster.isEmpty)
+        #expect(reader.enumerateCalls == 1)
+
+        // 2. Immediate next load retries because the error was not cached.
+        let recoveredRoster = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(recoveredRoster.map(\.displayName) == ["Alice Chen"])
+        #expect(reader.enumerateCalls == 2)
+
+        // 3. Within TTL, cache is reused.
+        clock.advance(by: 120)
+        _ = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(reader.enumerateCalls == 2)
+
+        // 4. CNContactStoreDidChange on NotificationCenter.default invalidates immediately.
+        reader.setRecords([AuthorizedContactRecord(displayName: "Alice Renamed", emails: ["alice@acme.test"])])
+        NotificationCenter.default.post(name: .CNContactStoreDidChange, object: nil)
+        let afterChange = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(afterChange.map(\.displayName) == ["Alice Renamed"])
+        #expect(reader.enumerateCalls == 3)
+
+        // 5. forceRefreshContacts bypasses warm cache.
+        reader.setRecords([AuthorizedContactRecord(displayName: "Bob Rivera", emails: ["bob@acme.test"])])
+        let afterForce = await index.loadRosterSnapshot(
+            meetingID: nil,
+            store: nil,
+            forceRefreshContacts: true
+        )
+        #expect(afterForce.map(\.displayName) == ["Bob Rivera"])
+        #expect(reader.enumerateCalls == 4)
+
+        // 6. Advancing past cacheMaxAge (300s) triggers TTL refresh.
+        reader.setRecords([AuthorizedContactRecord(displayName: "Carol Diaz", emails: ["carol@acme.test"])])
+        clock.advance(by: 301)
+        let afterTTL = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(afterTTL.map(\.displayName) == ["Carol Diaz"])
+        #expect(reader.enumerateCalls == 5)
+    }
+
+    @Test("collector respects initiallyPaused, monotonic pause/resume sequences, and authoritative audioOffsetProvider")
+    func collectorOrderedPauseSequenceAndAudioOffsetAlignment() async {
+        let clock = FakeClock()
+        let audioOffset = OSAllocatedUnfairLock<TimeInterval>(initialState: 42.5)
+        let box = CGRect(x: 0.1, y: 0.15, width: 0.25, height: 0.08)
+        let frameIndex = OSAllocatedUnfairLock(initialState: 0)
+
+        let collector = MeetingSpeakerObservationCollector(
+            captureWindowImage: { _ in
+                let i = frameIndex.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                let shade = UInt8((i * 45) % 230)
+                return makeCollectorTestImage(background: (shade, shade, shade), highlightBox: box)
+            },
+            recognizeText: { _, _ in
+                [OCRTextObservation(text: "Alice Chen", normalizedBox: box, confidence: 0.95)]
+            },
+            hasScreenPermission: { true },
+            thermalStateProvider: { .nominal },
+            contentPrivacyPermits: { true },
+            nowProvider: { clock.now() }
+        )
+
+        // 1. Pause-during-startup: initiallyPaused == true blocks captures until resumed.
+        await collector.start(
+            candidate: makeZoomCandidate(),
+            useCoreAudioTap: true,
+            initiallyPaused: true,
+            startBackgroundLoop: false,
+            audioOffsetProvider: { audioOffset.withLock { $0 } }
+        )
+        clock.advance(by: 1.0)
+        #expect(await collector.pollOnce() == false)
+
+        // Resume at sequence 1 -> frame uses authoritative audioOffset (42.5s), not wall clock (1.0s).
+        await collector.resume(sequence: 1)
+        #expect(await collector.pollOnce() == true)
+
+        // 2. Reordered pause/resume: resume(sequence: 3) arrives BEFORE stale pause(sequence: 2).
+        //    The stale pause(sequence: 2) MUST be ignored so the collector stays unpaused.
+        await collector.resume(sequence: 3)
+        await collector.pause(sequence: 2)
+        clock.advance(by: 2.0)
+        audioOffset.withLock { $0 = 47.25 }
+        collector.noteRemoteSpeechActivity()
+        #expect(await collector.pollOnce() == true)
+
+        // 3. Opposite reorder: pause(sequence: 5) arrives BEFORE stale resume(sequence: 4).
+        //    The stale resume(sequence: 4) MUST be ignored so the collector stays paused.
+        await collector.pause(sequence: 5)
+        await collector.resume(sequence: 4)
+        clock.advance(by: 10.0)
+        audioOffset.withLock { $0 = 47.25 }
+        collector.noteRemoteSpeechActivity()
+        #expect(await collector.pollOnce() == false)
+
+        // 4. Higher-sequence resume(sequence: 6) unpauses and aligns to post-pause audio clock.
+        await collector.resume(sequence: 6)
+        clock.advance(by: 3.0)
+        audioOffset.withLock { $0 = 51.0 }
+        collector.noteRemoteSpeechActivity()
+        #expect(await collector.pollOnce() == true)
+
+        let frames = await collector.stopAndDrain()
+        #expect(frames.count == 3)
+        #expect(abs(frames[0].meetingOffsetSeconds - 42.5) < 0.001)
+        #expect(frames[0].epochID == 1)
+        #expect(abs(frames[1].meetingOffsetSeconds - 47.25) < 0.001)
+        #expect(frames[1].epochID == 2)
+        #expect(abs(frames[2].meetingOffsetSeconds - 51.0) < 0.001)
+        #expect(frames[2].epochID == 3)
     }
 }

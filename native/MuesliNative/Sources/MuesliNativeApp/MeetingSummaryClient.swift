@@ -415,11 +415,12 @@ enum MeetingSummaryClient {
         let analytics = AnalyticsAttempt(.meeting_summary, model: .summary(config))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
         let isClaudeCode = config.meetingSummaryBackend.lowercased() == MeetingSummaryBackendOption.claudeCode.backend
+        let resolvedBackendLabel = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label
         let result = try await withSummaryRetries(
             maxRetries: config.meetingSummaryRetryCount,
             timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
         ) { remainingTime in
-            try await summarizeOnce(
+            let rawResponse = try await summarizeOnce(
                 transcript: transcript,
                 meetingTitle: meetingTitle,
                 config: config,
@@ -435,6 +436,13 @@ enum MeetingSummaryClient {
                 openRouterAPIKeyOverride: openRouterAPIKeyOverride,
                 remainingSummaryTime: remainingTime
             )
+            if identifySpeakers {
+                _ = try extractValidatedSpeakerAttribution(
+                    from: rawResponse,
+                    backend: resolvedBackendLabel
+                )
+            }
+            return rawResponse
         }
         analytics.finish(.success)
         return result

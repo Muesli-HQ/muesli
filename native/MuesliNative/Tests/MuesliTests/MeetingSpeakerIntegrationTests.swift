@@ -1,9 +1,15 @@
+import Contacts
 import CoreGraphics
 import FluidAudio
 import Foundation
 @testable import MuesliCore
 @testable import MuesliNativeApp
 import Testing
+
+private struct StubDeniedContactsReader: AuthorizedContactsDirectoryReading {
+    func authorizationStatus() -> CNAuthorizationStatus { .denied }
+    func enumerateAuthorizedContacts(maxCount: Int) throws -> [AuthorizedContactRecord] { [] }
+}
 
 @Suite("Meeting speaker attribution integration")
 struct MeetingSpeakerIntegrationTests {
@@ -1322,5 +1328,302 @@ struct MeetingSpeakerIntegrationTests {
         ].joined(separator: "\r\n")
         #expect(applied.updatedTranscript == expected)
         #expect(applied.attributions.map(\.speakerKey) == ["Speaker 1", "Speaker 2"])
+    }
+
+    @Test("formatCallScreenOCR emits >12 gallery participants across subsequent frames without dropping overflow or oscillating")
+    func formatCallScreenOCREmitsOverflowGalleryNamesAcrossFrames() {
+        let galleryNameplates = (1...20).map { makeNameplate("Participant \($0)") }
+        let frames = [
+            CapturedSpeakerFrame(meetingOffsetSeconds: 4.0, epochID: 0, platform: .zoom, nameplates: galleryNameplates, ocrLineCount: 20),
+            CapturedSpeakerFrame(meetingOffsetSeconds: 8.0, epochID: 0, platform: .zoom, nameplates: galleryNameplates, ocrLineCount: 20),
+            CapturedSpeakerFrame(meetingOffsetSeconds: 12.0, epochID: 0, platform: .zoom, nameplates: galleryNameplates, ocrLineCount: 20),
+            // Switch from 20-person gallery to solo speaker view -> still emitted as a significant reduction.
+            CapturedSpeakerFrame(meetingOffsetSeconds: 20.0, epochID: 0, platform: .zoom, nameplates: [makeNameplate("Participant 15")], ocrLineCount: 1),
+            // Switch solo speaker view to Participant 2 -> reappearance emitted cleanly.
+            CapturedSpeakerFrame(meetingOffsetSeconds: 28.0, epochID: 0, platform: .zoom, nameplates: [makeNameplate("Participant 2")], ocrLineCount: 1),
+        ]
+
+        let timeline = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: frames)
+        let lines = timeline.split(separator: "\n").map(String.init)
+
+        // Frame 1 emits 1..12, Frame 2 emits 13..20, Frame 3 stays silent, Frame 4 emits solo Participant 15, Frame 5 emits solo Participant 2.
+        #expect(lines.count == 4)
+        #expect(lines[0].hasPrefix("[00:00:04] "))
+        #expect(lines[1].hasPrefix("[00:00:08] "))
+        #expect(lines[2] == "[00:00:20] Participant 15")
+        #expect(lines[3] == "[00:00:28] Participant 2")
+
+        for idx in 1...12 {
+            #expect(lines[0].contains("Participant \(idx)"))
+        }
+        for idx in 13...20 {
+            #expect(!lines[0].contains("Participant \(idx)"))
+            #expect(lines[1].contains("Participant \(idx)"))
+        }
+
+        // Still respects maxCharacters bound.
+        let tightlyBounded = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: frames, maxCharacters: lines[0].count + 5)
+        #expect(tightlyBounded.count <= lines[0].count + 5)
+        #expect(tightlyBounded == lines[0])
+    }
+
+    @Test("mergeVisualContexts merges resumed screen context and call OCR separately under a single OCR header")
+    func mergeVisualContextsSeparatesScreenContextAndCallOCR() {
+        let prior = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: "App: Google Chrome — Design Doc",
+            callScreenOCR: "[10:00:04] Alice Chen | Bob Smith"
+        )
+        let new = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: "App: Figma — Architecture",
+            callScreenOCR: "[10:30:04] Carol Diaz | Dana Park"
+        )
+
+        let merged = MeetingSpeakerAttributionPipeline.mergeVisualContexts(prior: prior, new: new)
+        let headerCount = merged?
+            .components(separatedBy: MeetingSpeakerAttributionPipeline.persistedCallScreenOCRHeader)
+            .count ?? 0
+        #expect(headerCount == 2) // Exactly one header occurrence splits into 2 parts.
+
+        let split = MeetingSpeakerAttributionPipeline.splitPersistedVisualContext(merged)
+        #expect(split.screenContext == "App: Google Chrome — Design Doc\n\n— Resumed —\n\nApp: Figma — Architecture")
+        #expect(split.callScreenOCR == "[10:00:04] Alice Chen | Bob Smith\n\n— Resumed —\n\n[10:30:04] Carol Diaz | Dana Park")
+
+        // One-sided inputs preserve both sections cleanly without dangling separators.
+        let screenOnlyPrior = "App: Safari"
+        let ocrOnlyNew = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: nil,
+            callScreenOCR: "[10:30:04] Carol Diaz"
+        )
+        let oneSided = MeetingSpeakerAttributionPipeline.mergeVisualContexts(prior: screenOnlyPrior, new: ocrOnlyNew)
+        let oneSidedSplit = MeetingSpeakerAttributionPipeline.splitPersistedVisualContext(oneSided)
+        #expect(oneSidedSplit.screenContext == "App: Safari")
+        #expect(oneSidedSplit.callScreenOCR == "[10:30:04] Carol Diaz")
+
+        #expect(MeetingSpeakerAttributionPipeline.mergeVisualContexts(prior: nil, new: nil) == nil)
+    }
+
+    @Test("applyLLMAttribution abstains on generic labels reused across resumed segments while applying single-segment labels")
+    func applyLLMAttributionAbstainsOnReusedGenericLabelsAcrossResumedSegments() {
+        let rawTranscript = [
+            "[10:00:05] Speaker 1: Segment one first speaker.",
+            "[10:00:10] Speaker 2: Segment one unique speaker.",
+            "[10:00:15] Others: Segment one generic others.",
+            "",
+            "— Resumed —",
+            "",
+            "[10:30:05] Speaker 1: Segment two different person also labeled Speaker 1.",
+            "[10:30:10] Speaker 3: Segment two unique speaker.",
+            "[10:30:15] Others: Segment two generic others.",
+        ].joined(separator: "\n")
+
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Alice Chen", confidence: "high"),
+                .init(label: "Others", name: "Carol Diaz", confidence: "high"),
+                .init(label: "Speaker 2", name: "Bob Smith", confidence: "high"),
+                .init(label: "Speaker 3", name: "Dana Park", confidence: "high"),
+            ],
+            participants: ["Alice Chen", "Bob Smith", "Carol Diaz", "Dana Park"]
+        )
+
+        let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payload,
+            rawTranscript: rawTranscript,
+            rosterEntries: []
+        )
+
+        // Reused generic labels ("Speaker 1" and "Others") abstain; single-segment labels ("Speaker 2", "Speaker 3") apply.
+        #expect(applied.appliedOverrides == [
+            "Speaker 2": "Bob Smith",
+            "Speaker 3": "Dana Park",
+        ])
+        #expect(applied.updatedTranscript.contains("[10:00:05] Speaker 1: Segment one first speaker."))
+        #expect(applied.updatedTranscript.contains("[10:30:05] Speaker 1: Segment two different person also labeled Speaker 1."))
+        #expect(applied.updatedTranscript.contains("[10:00:15] Others: Segment one generic others."))
+        #expect(applied.updatedTranscript.contains("[10:30:15] Others: Segment two generic others."))
+        #expect(applied.updatedTranscript.contains("[10:00:10] Bob Smith: Segment one unique speaker."))
+        #expect(applied.updatedTranscript.contains("[10:30:10] Dana Park: Segment two unique speaker."))
+    }
+
+    @Test("summarizeWithSpeakerAttribution retries attribution-only empty Markdown inside withSummaryRetries and accepts valid notes with invalid attribution JSON")
+    func summarizeWithSpeakerAttributionRetriesEmptyMarkdownInsideRetryLoop() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-summary-retry-stub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let countURL = tempDir.appendingPathComponent("attempts.txt")
+        let stubURL = tempDir.appendingPathComponent("claude-retry-stub.sh")
+        let stubScript = """
+        #!/bin/sh
+        COUNT_FILE="\(countURL.path)"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT=$(cat "$COUNT_FILE")
+        fi
+        COUNT=$((COUNT + 1))
+        echo "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -eq 1 ]; then
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"<muesli_speaker_attribution>{\\"speakers\\":[{\\"label\\":\\"Speaker 1\\",\\"name\\":\\"Alice Chen\\",\\"confidence\\":\\"high\\"}],\\"participants\\":[\\"Alice Chen\\"]}</muesli_speaker_attribution>"}
+        EOF
+        else
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Alice Chen led the review.\\n\\n<muesli_speaker_attribution>{\\"speakers\\":[{\\"label\\":\\"Speaker 1\\",\\"name\\":\\"Alice Chen\\",\\"confidence\\":\\"high\\"}],\\"participants\\":[\\"Alice Chen\\"]}</muesli_speaker_attribution>"}
+        EOF
+        fi
+        """
+        try stubScript.write(to: stubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubURL.path)
+
+        var config = AppConfig()
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.claudeCode.backend
+        config.claudeCodeExecutablePath = stubURL.path
+        config.meetingSummaryRetryCount = 1
+
+        let output = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+            transcript: "[00:00:05] Speaker 1: Hi, I'm Alice.",
+            meetingTitle: "Design Review",
+            config: config
+        )
+
+        let attempts = Int((try String(contentsOf: countURL, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(attempts == 2)
+        #expect(output.formattedNotes == "## Summary\n- Alice Chen led the review.")
+        #expect(output.speakerAttribution?.speakers.first?.name == "Alice Chen")
+
+        // Usable Markdown with invalid attribution JSON succeeds on attempt 1 without failing or retrying.
+        let invalidJSONCountURL = tempDir.appendingPathComponent("invalid-json-attempts.txt")
+        let invalidJSONStubURL = tempDir.appendingPathComponent("claude-invalid-json-stub.sh")
+        let invalidJSONStub = """
+        #!/bin/sh
+        COUNT_FILE="\(invalidJSONCountURL.path)"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT=$(cat "$COUNT_FILE")
+        fi
+        COUNT=$((COUNT + 1))
+        echo "$COUNT" > "$COUNT_FILE"
+        cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Notes remain usable.\\n\\n<muesli_speaker_attribution>{not-valid-json}</muesli_speaker_attribution>"}
+        EOF
+        """
+        try invalidJSONStub.write(to: invalidJSONStubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: invalidJSONStubURL.path)
+
+        config.claudeCodeExecutablePath = invalidJSONStubURL.path
+        let usableOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+            transcript: "[00:00:05] Speaker 1: Quick update.",
+            meetingTitle: "Standup",
+            config: config
+        )
+        let invalidJSONAttempts = Int((try String(contentsOf: invalidJSONCountURL, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(invalidJSONAttempts == 1)
+        #expect(usableOutput.formattedNotes == "## Summary\n- Notes remain usable.")
+        #expect(usableOutput.speakerAttribution == nil)
+    }
+
+    @Test("two-meeting email-less OCR namesake stays isolated across MeetingContactIndex and applyLLMAttribution")
+    func twoMeetingEmailLessNamesakeStaysIsolated() async throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let startA = Date(timeIntervalSince1970: 1_787_000_000)
+        let meetingA = try store.insertMeeting(
+            title: "External Intro A",
+            calendarEventID: nil,
+            startTime: startA,
+            endTime: startA.addingTimeInterval(600),
+            rawTranscript: "[10:00:00] Alex Chen: Hello from team A.",
+            formattedNotes: "## Summary\n- Intro A",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        let meetingB = try store.insertMeeting(
+            title: "Customer Call B",
+            calendarEventID: nil,
+            startTime: startA.addingTimeInterval(3600),
+            endTime: startA.addingTimeInterval(4200),
+            rawTranscript: "[11:00:00] Speaker 1: Hello from team B.\n[11:00:05] Speaker 2: Priya here.\n[11:00:10] Speaker 3: Sam on the invite.",
+            formattedNotes: "## Summary\n- Call B",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        // Meeting A saves an email-less OCR-discovered "Alex Chen" and an email-verified "Priya Nair".
+        let draftsA = MuesliController.discoveredParticipantDrafts(
+            meetingID: meetingA,
+            from: [
+                SpeakerRosterCandidate(displayName: "Alex Chen", email: nil, personID: nil, source: .ocrDiscovered),
+                SpeakerRosterCandidate(displayName: "Priya Nair", email: "priya@acme.test", personID: nil, source: .ocrDiscovered),
+            ]
+        )
+        _ = try store.attachDiscoveredMeetingParticipants(meetingID: meetingA, participants: draftsA)
+
+        // Meeting B has an email-less calendar invitee "Sam Lee" whose calendar personID SHOULD still link.
+        try store.attachCalendarMeetingParticipants(
+            meetingID: meetingB,
+            participants: [
+                MeetingParticipantDraft(
+                    participantIdentifier: "calendar:sam-lee",
+                    displayName: "Sam Lee",
+                    emailAddress: nil
+                ),
+            ]
+        )
+
+        let peopleAfterA = try store.searchMeetingPeople(query: "", limit: 20)
+        let alexAPersonID = try #require(peopleAfterA.first(where: { $0.displayName == "Alex Chen" })?.personID)
+        let priyaPersonID = try #require(peopleAfterA.first(where: { $0.displayName == "Priya Nair" })?.personID)
+        let samCalendarPersonID = try #require(peopleAfterA.first(where: { $0.displayName == "Sam Lee" })?.personID)
+
+        // Load Meeting B's roster through MeetingContactIndex (contains Meeting A's Alex Chen in Rolodex).
+        let contactIndex = MeetingContactIndex(
+            contactsReader: StubDeniedContactsReader(),
+            selfFullNameProvider: { "Pranav Hari" }
+        )
+        let rosterB = await contactIndex.loadRosterSnapshot(meetingID: meetingB, store: store)
+        let alexRolodexEntry = rosterB.first { $0.displayName == "Alex Chen" }
+        #expect(alexRolodexEntry?.personID == alexAPersonID)
+        #expect(alexRolodexEntry?.email == nil)
+
+        let payloadB = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Alex Chen", confidence: "high"),
+                .init(label: "Speaker 2", name: "Priya Nair", confidence: "high"),
+                .init(label: "Speaker 3", name: "Sam Lee", confidence: "high"),
+            ],
+            participants: ["Alex Chen", "Priya Nair", "Sam Lee"]
+        )
+        let appliedB = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payloadB,
+            rawTranscript: "[11:00:00] Speaker 1: Hello from team B.\n[11:00:05] Speaker 2: Priya here.\n[11:00:10] Speaker 3: Sam on the invite.",
+            rosterEntries: rosterB
+        )
+
+        // Email-less historical Rolodex match ("Alex Chen") must NOT inherit Meeting A's personID.
+        let alexAttrB = try #require(appliedB.attributions.first(where: { $0.displayName == "Alex Chen" }))
+        #expect(alexAttrB.personID == nil)
+        let alexDiscoveredB = try #require(appliedB.discoveredParticipants.first(where: { $0.displayName == "Alex Chen" }))
+        #expect(alexDiscoveredB.personID == nil)
+
+        // Email-verified Rolodex match ("Priya Nair") and current-meeting .calendar match ("Sam Lee") keep verified personIDs.
+        let priyaAttrB = try #require(appliedB.attributions.first(where: { $0.displayName == "Priya Nair" }))
+        #expect(priyaAttrB.personID == priyaPersonID)
+        let priyaDiscoveredB = try #require(appliedB.discoveredParticipants.first(where: { $0.displayName == "Priya Nair" }))
+        #expect(priyaDiscoveredB.personID == priyaPersonID)
+
+        let samAttrB = try #require(appliedB.attributions.first(where: { $0.displayName == "Sam Lee" }))
+        #expect(samAttrB.personID == samCalendarPersonID)
+
+        // Attaching Meeting B's discovered participants keeps both email-less Alex Chens as distinct meeting_people rows.
+        let draftsB = MuesliController.discoveredParticipantDrafts(
+            meetingID: meetingB,
+            from: appliedB.discoveredParticipants
+        )
+        _ = try store.attachDiscoveredMeetingParticipants(meetingID: meetingB, participants: draftsB)
+        let alexPeople = try store.searchMeetingPeople(query: "Alex Chen", limit: 10)
+        #expect(alexPeople.count == 2)
+        #expect(Set(alexPeople.compactMap(\.personID)).count == 2)
     }
 }

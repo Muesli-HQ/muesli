@@ -99,17 +99,20 @@ actor MeetingSpeakerObservationCollector {
     private let thermalStateProvider: @Sendable () -> ProcessInfo.ThermalState
     private let contentPrivacyPermits: @Sendable () -> Bool
     private let nowProvider: @Sendable () -> Date
+    private let defaultAudioOffsetProvider: (@Sendable () -> TimeInterval)?
     private let maxFrames: Int
     private let fingerprintSkipThreshold: Double
 
     private var isRunning = false
     private var isPaused = false
+    private var lastTransitionSequence: UInt64?
     private var useCoreAudioTap = false
     private var candidate: MeetingCandidate?
     private var sampleInterval: TimeInterval = MeetingSpeakerObservationCollector.defaultSampleInterval
     private var epochID = 0
     private var activeClockAnchor: Date?
     private var accumulatedActiveDuration: TimeInterval = 0
+    private var audioOffsetProvider: (@Sendable () -> TimeInterval)?
     private var initialCapturesCompleted = 0
     private var isCaptureInFlight = false
     private var lastFingerprint: [UInt8]?
@@ -133,6 +136,7 @@ actor MeetingSpeakerObservationCollector {
             MeetingSpeakerObservationCollector.defaultExcludedBundleIDs
         },
         nowProvider: @escaping @Sendable () -> Date = { Date() },
+        audioOffsetProvider: (@Sendable () -> TimeInterval)? = nil,
         maxFrames: Int = MeetingSpeakerObservationCollector.defaultMaxFrames,
         fingerprintSkipThreshold: Double = ActiveSpeakerHighlightDetector.defaultFingerprintSkipThreshold,
         maxCaptureWidth: Int = MeetingSpeakerObservationCollector.defaultMaxCaptureWidth
@@ -165,6 +169,7 @@ actor MeetingSpeakerObservationCollector {
         self.thermalStateProvider = thermalStateProvider
         self.contentPrivacyPermits = contentPrivacyPermits
         self.nowProvider = nowProvider
+        self.defaultAudioOffsetProvider = audioOffsetProvider
         self.maxFrames = max(1, maxFrames)
         self.fingerprintSkipThreshold = fingerprintSkipThreshold
     }
@@ -185,8 +190,10 @@ actor MeetingSpeakerObservationCollector {
     func start(
         candidate: MeetingCandidate?,
         useCoreAudioTap: Bool,
+        initiallyPaused: Bool = false,
         sampleInterval: TimeInterval = MeetingSpeakerObservationCollector.defaultSampleInterval,
-        startBackgroundLoop: Bool = true
+        startBackgroundLoop: Bool = true,
+        audioOffsetProvider: (@Sendable () -> TimeInterval)? = nil
     ) {
         loopTask?.cancel()
         loopTask = nil
@@ -199,10 +206,12 @@ actor MeetingSpeakerObservationCollector {
         self.useCoreAudioTap = useCoreAudioTap
         self.sampleInterval = max(1.0, sampleInterval)
         self.isRunning = true
-        self.isPaused = false
+        self.isPaused = initiallyPaused
+        self.lastTransitionSequence = nil
         self.epochID = 0
-        self.activeClockAnchor = now
+        self.activeClockAnchor = initiallyPaused ? nil : now
         self.accumulatedActiveDuration = 0
+        self.audioOffsetProvider = audioOffsetProvider ?? defaultAudioOffsetProvider
         self.initialCapturesCompleted = 0
         self.isCaptureInFlight = false
         self.lastFingerprint = nil
@@ -242,10 +251,18 @@ actor MeetingSpeakerObservationCollector {
     }
 
     /// Freezes the active meeting clock and clears pre-pause fingerprint continuity.
-    func pause() {
-        guard isRunning, !isPaused else { return }
+    /// When `sequence` is supplied, older or duplicate transitions arriving out of order are ignored.
+    func pause(sequence: UInt64? = nil) {
+        guard isRunning else { return }
+        if let sequence {
+            if let last = lastTransitionSequence, sequence <= last {
+                return
+            }
+            lastTransitionSequence = sequence
+        }
+        guard !isPaused else { return }
         let now = nowProvider()
-        accumulatedActiveDuration = currentMeetingOffsetSeconds(at: now)
+        accumulatedActiveDuration = wallClockActiveOffsetSeconds(at: now)
         activeClockAnchor = nil
         isPaused = true
         lastFingerprint = nil
@@ -254,8 +271,25 @@ actor MeetingSpeakerObservationCollector {
 
     /// Resumes the active meeting clock and increments `epochID` so post-resume
     /// frames never bridge across pause boundaries.
-    func resume() {
-        guard isRunning, isPaused else { return }
+    /// When `sequence` is supplied, older or duplicate transitions arriving out of order are ignored.
+    func resume(sequence: UInt64? = nil) {
+        guard isRunning else { return }
+        if let sequence {
+            if let last = lastTransitionSequence, sequence <= last {
+                return
+            }
+            lastTransitionSequence = sequence
+        }
+        if !isPaused {
+            // If a newer resume arrives ahead of an older pause, advance epoch and drop
+            // pre-pause continuity while keeping the collector unpaused.
+            if sequence != nil {
+                epochID += 1
+                lastFingerprint = nil
+                lastCapturedFrame = nil
+            }
+            return
+        }
         isPaused = false
         epochID += 1
         activeClockAnchor = nowProvider()
@@ -326,9 +360,10 @@ actor MeetingSpeakerObservationCollector {
         }
 
         let now = nowProvider()
+        let wallClockOffset = wallClockActiveOffsetSeconds(at: now)
         let offset = currentMeetingOffsetSeconds(at: now)
         let inInitialWindow = initialCapturesCompleted < Self.initialCaptureCount
-            && offset <= Self.initialCaptureWindowSeconds
+            && wallClockOffset <= Self.initialCaptureWindowSeconds
         let speechWindow = max(sampleInterval * 1.5, 6.0)
         let recentRemoteSpeech = remoteSpeechTimestamp.withLock { timestamp in
             timestamp.map { now.timeIntervalSince($0) <= speechWindow } ?? false
@@ -503,6 +538,16 @@ actor MeetingSpeakerObservationCollector {
     }
 
     private func currentMeetingOffsetSeconds(at now: Date) -> TimeInterval {
+        if let audioOffsetProvider {
+            let offset = audioOffsetProvider()
+            if offset.isFinite {
+                return max(0, offset)
+            }
+        }
+        return wallClockActiveOffsetSeconds(at: now)
+    }
+
+    private func wallClockActiveOffsetSeconds(at now: Date) -> TimeInterval {
         guard isRunning else { return accumulatedActiveDuration }
         if isPaused { return accumulatedActiveDuration }
         guard let anchor = activeClockAnchor else { return accumulatedActiveDuration }
@@ -515,10 +560,12 @@ actor MeetingSpeakerObservationCollector {
         loopTask = nil
         isRunning = false
         isPaused = false
+        lastTransitionSequence = nil
         useCoreAudioTap = false
         candidate = nil
         activeClockAnchor = nil
         accumulatedActiveDuration = 0
+        audioOffsetProvider = nil
         initialCapturesCompleted = 0
         isCaptureInFlight = false
         lastFingerprint = nil

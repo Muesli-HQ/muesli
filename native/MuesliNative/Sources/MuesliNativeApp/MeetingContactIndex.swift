@@ -1,6 +1,7 @@
 import Contacts
 import Foundation
 import MuesliCore
+import os
 
 /// A normalized candidate person entry assembled from calendar attendees,
 /// Muesli's local People Rolodex, and (when already authorized) Apple Contacts.
@@ -118,39 +119,79 @@ final class SystemAuthorizedContactsReader: AuthorizedContactsDirectoryReading, 
 /// Builds and caches a deduplicated participant roster snapshot from:
 /// 1. Current meeting's `DictationStore.listMeetingParticipants(meetingID:)` (calendar + manual)
 /// 2. Historical people from `DictationStore.searchMeetingPeople(query:limit:)` (rolodex)
-/// 3. `.authorized`-only Apple Contacts directory (cached per session, never prompts)
+/// 3. `.authorized`-only Apple Contacts directory (TTL-bounded, invalidated on store changes, never prompts)
 actor MeetingContactIndex {
     static let defaultMaxContacts = 5_000
     static let defaultRolodexLimit = 100
+    static let defaultCacheMaxAge: TimeInterval = 300
+
+    private final class ContactStoreChangeObserver: @unchecked Sendable {
+        private let center: NotificationCenter
+        private let token: NSObjectProtocol
+
+        init(center: NotificationCenter, onChange: @escaping @Sendable () -> Void) {
+            self.center = center
+            self.token = center.addObserver(
+                forName: .CNContactStoreDidChange,
+                object: nil,
+                queue: nil
+            ) { _ in
+                onChange()
+            }
+        }
+
+        deinit {
+            center.removeObserver(token)
+        }
+    }
 
     private let contactsReader: any AuthorizedContactsDirectoryReading
     private let selfFullNameProvider: @Sendable () -> String
     private let maxContacts: Int
     private let rolodexLimit: Int
+    private let cacheMaxAge: TimeInterval
+    private let nowProvider: @Sendable () -> Date
+    private let externalInvalidationGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let contactStoreObserver: ContactStoreChangeObserver
     private var cachedContacts: [AuthorizedContactRecord]?
+    private var cachedContactsLoadedAt: Date?
+    private var cachedExternalInvalidationGeneration: UInt64 = 0
+    private var cacheGeneration: UInt64 = 0
 
     init(
         contactsReader: any AuthorizedContactsDirectoryReading = SystemAuthorizedContactsReader(),
         selfFullNameProvider: @escaping @Sendable () -> String = { NSFullUserName() },
         maxContacts: Int = MeetingContactIndex.defaultMaxContacts,
-        rolodexLimit: Int = MeetingContactIndex.defaultRolodexLimit
+        rolodexLimit: Int = MeetingContactIndex.defaultRolodexLimit,
+        cacheMaxAge: TimeInterval = MeetingContactIndex.defaultCacheMaxAge,
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        notificationCenter: NotificationCenter = .default
     ) {
         self.contactsReader = contactsReader
         self.selfFullNameProvider = selfFullNameProvider
         self.maxContacts = maxContacts
         self.rolodexLimit = rolodexLimit
+        self.cacheMaxAge = cacheMaxAge
+        self.nowProvider = nowProvider
+        let invalidationLock = self.externalInvalidationGeneration
+        self.contactStoreObserver = ContactStoreChangeObserver(center: notificationCenter) {
+            invalidationLock.withLock { $0 &+= 1 }
+        }
     }
 
     /// Clears the in-memory Apple Contacts cache so a subsequent session reloads fresh contacts.
     func invalidateCache() {
         cachedContacts = nil
+        cachedContactsLoadedAt = nil
+        cacheGeneration &+= 1
     }
 
     /// Loads a deduplicated roster snapshot off the main actor.
     func loadRosterSnapshot(
         meetingID: Int64?,
         store: DictationStore?,
-        selfNameHints: [String] = []
+        selfNameHints: [String] = [],
+        forceRefreshContacts: Bool = false
     ) async -> [ContactRosterEntry] {
         let selfMatcher = SelfIdentityMatcher(
             systemFullName: selfFullNameProvider(),
@@ -160,8 +201,8 @@ actor MeetingContactIndex {
         // 1 & 2: Read current meeting participants and historical Rolodex off-main.
         let storeSnapshot = await loadStorePeople(meetingID: meetingID, store: store)
 
-        // 3: Read Apple Contacts ONLY if already authorized (cached per session).
-        let contacts = await loadAuthorizedContactsIfPermitted()
+        // 3: Read Apple Contacts ONLY if already authorized (cached with TTL & change invalidation).
+        let contacts = await loadAuthorizedContactsIfPermitted(forceRefresh: forceRefreshContacts)
 
         // Assemble and deduplicate in strict priority order:
         // meeting participants (calendar/manual) > historical rolodex > Apple Contacts.
@@ -228,22 +269,51 @@ actor MeetingContactIndex {
         }.value
     }
 
-    private func loadAuthorizedContactsIfPermitted() async -> [AuthorizedContactRecord] {
+    private func loadAuthorizedContactsIfPermitted(forceRefresh: Bool) async -> [AuthorizedContactRecord] {
         // Strict non-prompting check before touching cache or enumerating.
         guard contactsReader.authorizationStatus() == .authorized else {
             cachedContacts = nil
+            cachedContactsLoadedAt = nil
             return []
         }
-        if let cachedContacts {
-            return cachedContacts
+
+        let currentExternalGeneration = externalInvalidationGeneration.withLock { $0 }
+        let now = nowProvider()
+        if !forceRefresh,
+           let cachedContacts,
+           let loadedAt = cachedContactsLoadedAt,
+           cachedExternalInvalidationGeneration == currentExternalGeneration,
+           cacheMaxAge > 0 {
+            let age = now.timeIntervalSince(loadedAt)
+            if age >= 0 && age < cacheMaxAge {
+                return cachedContacts
+            }
         }
+
+        let startCacheGeneration = cacheGeneration
         let reader = contactsReader
         let limit = maxContacts
-        let loaded = await Task.detached(priority: .utility) {
-            (try? reader.enumerateAuthorizedContacts(maxCount: limit)) ?? []
+        let result: Result<[AuthorizedContactRecord], Error> = await Task.detached(priority: .utility) {
+            Result { try reader.enumerateAuthorizedContacts(maxCount: limit) }
         }.value
-        cachedContacts = loaded
-        return loaded
+
+        switch result {
+        case .success(let loaded):
+            let latestExternalGeneration = externalInvalidationGeneration.withLock { $0 }
+            if cacheGeneration == startCacheGeneration,
+               latestExternalGeneration == currentExternalGeneration,
+               contactsReader.authorizationStatus() == .authorized {
+                cachedContacts = loaded
+                cachedContactsLoadedAt = nowProvider()
+                cachedExternalInvalidationGeneration = latestExternalGeneration
+            }
+            return loaded
+        case .failure:
+            // Never cache enumeration errors (including as `[]`); leave cache unpopulated so later loads retry.
+            cachedContacts = nil
+            cachedContactsLoadedAt = nil
+            return []
+        }
     }
 
     private static func sourceLabel(for participantIdentifier: String) -> String {
