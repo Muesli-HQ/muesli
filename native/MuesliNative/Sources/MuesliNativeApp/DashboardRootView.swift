@@ -33,6 +33,7 @@ private enum DashboardLayoutCoordinateSpace {
 final class DashboardSidebarPresentation {
     static let widthPreferenceKey = "dashboard.sidebar.width.v1"
     static let collapsedWidth: CGFloat = 68
+    static let collapseDragThreshold: CGFloat = 160
     static let defaultExpandedWidth: CGFloat = 240
     static let minimumExpandedWidth: CGFloat = 240
     static let maximumExpandedWidth: CGFloat = 480
@@ -43,9 +44,15 @@ final class DashboardSidebarPresentation {
     var isCollapsed = false
     private(set) var preferredExpandedWidth: CGFloat
     private(set) var dragPreviewWidth: CGFloat?
+    private(set) var dragPreviewCollapsed: Bool?
 
     @ObservationIgnored private var dragStartWidth: CGFloat?
+    @ObservationIgnored private var dragStartedCollapsed: Bool?
     @ObservationIgnored private let defaults: UserDefaults
+
+    var effectiveIsCollapsed: Bool {
+        dragPreviewCollapsed ?? isCollapsed
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -68,49 +75,134 @@ final class DashboardSidebarPresentation {
     }
 
     func displayedWidth(in containerWidth: CGFloat) -> CGFloat {
-        guard !isCollapsed else { return Self.collapsedWidth }
+        guard !effectiveIsCollapsed else { return Self.collapsedWidth }
         let target = dragPreviewWidth ?? preferredExpandedWidth
         return clampedExpandedWidth(target, in: containerWidth)
     }
 
     func updateDrag(translation: CGFloat, in containerWidth: CGFloat) {
-        guard !isCollapsed else {
-            cancelDrag()
-            return
+        let (startWidth, startedCollapsed) = beginDragIfNeeded(in: containerWidth)
+        let resolved = resolveDrag(
+            translation: translation,
+            startWidth: startWidth,
+            startedCollapsed: startedCollapsed,
+            in: containerWidth
+        )
+        if dragPreviewCollapsed != resolved.isCollapsed {
+            dragPreviewCollapsed = resolved.isCollapsed
         }
-        let startWidth = dragStartWidth ?? clampedExpandedWidth(preferredExpandedWidth, in: containerWidth)
-        if dragStartWidth == nil {
-            dragStartWidth = startWidth
+        let nextPreviewWidth: CGFloat? = resolved.isCollapsed ? nil : resolved.expandedWidth
+        if dragPreviewWidth != nextPreviewWidth {
+            dragPreviewWidth = nextPreviewWidth
         }
-        dragPreviewWidth = clampedExpandedWidth(startWidth + translation, in: containerWidth)
     }
 
     func endDrag(translation: CGFloat, in containerWidth: CGFloat) {
-        guard !isCollapsed else {
-            cancelDrag()
-            return
-        }
-        let startWidth = dragStartWidth ?? clampedExpandedWidth(preferredExpandedWidth, in: containerWidth)
-        let committed = clampedExpandedWidth(startWidth + translation, in: containerWidth)
+        let (startWidth, startedCollapsed) = beginDragIfNeeded(in: containerWidth)
+        let resolved = resolveDrag(
+            translation: translation,
+            startWidth: startWidth,
+            startedCollapsed: startedCollapsed,
+            in: containerWidth
+        )
         cancelDrag()
-        commitPreferredExpandedWidth(committed)
+        if isCollapsed != resolved.isCollapsed {
+            isCollapsed = resolved.isCollapsed
+        }
+        if resolved.shouldCommitExpandedWidth {
+            commitPreferredExpandedWidth(resolved.expandedWidth)
+        }
     }
 
     func cancelDrag() {
         dragStartWidth = nil
-        dragPreviewWidth = nil
+        dragStartedCollapsed = nil
+        if dragPreviewCollapsed != nil {
+            dragPreviewCollapsed = nil
+        }
+        if dragPreviewWidth != nil {
+            dragPreviewWidth = nil
+        }
     }
 
     func adjustExpandedWidth(by delta: CGFloat, in containerWidth: CGFloat) {
-        guard !isCollapsed else { return }
+        cancelDrag()
+        if isCollapsed {
+            if delta > 0 {
+                isCollapsed = false
+            }
+            return
+        }
         let current = displayedWidth(in: containerWidth)
         let updated = clampedExpandedWidth(current + delta, in: containerWidth)
-        cancelDrag()
+        guard updated != current else { return }
         commitPreferredExpandedWidth(updated)
+    }
+
+    private struct DragResolution {
+        let isCollapsed: Bool
+        let expandedWidth: CGFloat
+        let shouldCommitExpandedWidth: Bool
+    }
+
+    private func beginDragIfNeeded(in containerWidth: CGFloat) -> (startWidth: CGFloat, startedCollapsed: Bool) {
+        if let startWidth = dragStartWidth, let startedCollapsed = dragStartedCollapsed {
+            return (startWidth, startedCollapsed)
+        }
+        let startedCollapsed = isCollapsed
+        let startWidth = startedCollapsed
+            ? Self.collapsedWidth
+            : clampedExpandedWidth(preferredExpandedWidth, in: containerWidth)
+        dragStartWidth = startWidth
+        dragStartedCollapsed = startedCollapsed
+        return (startWidth, startedCollapsed)
+    }
+
+    private func resolveDrag(
+        translation: CGFloat,
+        startWidth: CGFloat,
+        startedCollapsed: Bool,
+        in containerWidth: CGFloat
+    ) -> DragResolution {
+        let delta = translation.isFinite ? translation : 0
+        let candidate = startWidth + delta
+        let restoredWidth = clampedExpandedWidth(preferredExpandedWidth, in: containerWidth)
+
+        if candidate < Self.collapseDragThreshold {
+            return DragResolution(
+                isCollapsed: true,
+                expandedWidth: restoredWidth,
+                shouldCommitExpandedWidth: false
+            )
+        }
+
+        if startedCollapsed {
+            if candidate <= restoredWidth {
+                return DragResolution(
+                    isCollapsed: false,
+                    expandedWidth: restoredWidth,
+                    shouldCommitExpandedWidth: false
+                )
+            }
+            let target = clampedExpandedWidth(candidate, in: containerWidth)
+            return DragResolution(
+                isCollapsed: false,
+                expandedWidth: target,
+                shouldCommitExpandedWidth: target != restoredWidth
+            )
+        }
+
+        let target = clampedExpandedWidth(candidate, in: containerWidth)
+        return DragResolution(
+            isCollapsed: false,
+            expandedWidth: target,
+            shouldCommitExpandedWidth: target != startWidth
+        )
     }
 
     private func commitPreferredExpandedWidth(_ width: CGFloat) {
         let clamped = Self.clampPreferredExpandedWidth(width)
+        guard clamped != preferredExpandedWidth else { return }
         preferredExpandedWidth = clamped
         defaults.set(Double(clamped), forKey: Self.widthPreferenceKey)
     }
@@ -132,19 +224,18 @@ struct DashboardSidebarDivider: View {
     static let accessibilityIdentifier = "dashboard.sidebar.divider"
     static let hitAreaWidth: CGFloat = 9
 
-    let isResizable: Bool
-    var displayedWidth: CGFloat = DashboardSidebarPresentation.defaultExpandedWidth
-    var onDragChanged: (CGFloat) -> Void = { _ in }
-    var onDragEnded: (CGFloat) -> Void = { _ in }
-    var onDragCancelled: () -> Void = {}
-    var onAdjust: (AccessibilityAdjustmentDirection) -> Void = { _ in }
+    let isCollapsed: Bool
+    let displayedWidth: CGFloat
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat) -> Void
+    let onDragCancelled: () -> Void
+    let onAdjust: (AccessibilityAdjustmentDirection) -> Void
 
     @State private var isHovered = false
     @State private var isDragging = false
     @State private var isCursorPushed = false
 
     private var lineColor: Color {
-        guard isResizable else { return MuesliTheme.surfaceBorder }
         if isDragging {
             return MuesliTheme.accent.opacity(0.55)
         }
@@ -154,6 +245,10 @@ struct DashboardSidebarDivider: View {
         return MuesliTheme.surfaceBorder
     }
 
+    private var hoverCursor: NSCursor {
+        isCollapsed ? .resizeRight : .resizeLeftRight
+    }
+
     var body: some View {
         Rectangle()
             .fill(lineColor)
@@ -161,48 +256,45 @@ struct DashboardSidebarDivider: View {
             .frame(maxHeight: .infinity)
             .accessibilityHidden(true)
             .overlay {
-                if isResizable {
-                    Color.clear
-                        .frame(width: Self.hitAreaWidth)
-                        .frame(maxHeight: .infinity)
-                        .background(SidebarResizeCursorView(isDragging: isDragging))
-                        .contentShape(Rectangle())
-                        .onHover { hovering in
+                Color.clear
+                    .frame(width: Self.hitAreaWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(SidebarResizeCursorView(cursor: hoverCursor))
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if isHovered != hovering {
                             isHovered = hovering
                         }
-                        .gesture(
-                            DragGesture(
-                                minimumDistance: 1,
-                                coordinateSpace: .named(DashboardLayoutCoordinateSpace.name)
-                            )
-                            .onChanged { value in
-                                if !isDragging {
-                                    isDragging = true
-                                    pushResizeCursorIfNeeded()
-                                }
-                                onDragChanged(value.translation.width)
-                            }
-                            .onEnded { value in
-                                isDragging = false
-                                popResizeCursorIfNeeded()
-                                onDragEnded(value.translation.width)
-                            }
+                    }
+                    .gesture(
+                        DragGesture(
+                            minimumDistance: 1,
+                            coordinateSpace: .named(DashboardLayoutCoordinateSpace.name)
                         )
-                        .accessibilityElement()
-                        .accessibilityIdentifier(Self.accessibilityIdentifier)
-                        .accessibilityLabel("Resize sidebar")
-                        .accessibilityValue("\(Int(displayedWidth.rounded())) points")
-                        .accessibilityAdjustableAction { direction in
-                            onAdjust(direction)
+                        .onChanged { value in
+                            if !isDragging {
+                                isDragging = true
+                                pushResizeCursorIfNeeded()
+                            }
+                            onDragChanged(value.translation.width)
                         }
-                }
+                        .onEnded { value in
+                            if isDragging {
+                                isDragging = false
+                            }
+                            popResizeCursorIfNeeded()
+                            onDragEnded(value.translation.width)
+                        }
+                    )
+                    .accessibilityElement()
+                    .accessibilityIdentifier(Self.accessibilityIdentifier)
+                    .accessibilityLabel("Resize sidebar")
+                    .accessibilityValue(isCollapsed ? "Collapsed" : "\(Int(displayedWidth.rounded())) points")
+                    .accessibilityAdjustableAction { direction in
+                        onAdjust(direction)
+                    }
             }
             .zIndex(1)
-            .onChange(of: isResizable) { _, resizable in
-                if !resizable {
-                    resetInteractionState()
-                }
-            }
             .onDisappear {
                 resetInteractionState()
             }
@@ -222,8 +314,12 @@ struct DashboardSidebarDivider: View {
 
     private func resetInteractionState() {
         let wasDragging = isDragging
-        isHovered = false
-        isDragging = false
+        if isHovered {
+            isHovered = false
+        }
+        if isDragging {
+            isDragging = false
+        }
         popResizeCursorIfNeeded()
         if wasDragging {
             onDragCancelled()
@@ -232,23 +328,36 @@ struct DashboardSidebarDivider: View {
 }
 
 private struct SidebarResizeCursorView: NSViewRepresentable {
-    let isDragging: Bool
+    let cursor: NSCursor
 
     func makeNSView(context: Context) -> SidebarResizeCursorNSView {
-        SidebarResizeCursorNSView()
+        SidebarResizeCursorNSView(cursor: cursor)
     }
 
     func updateNSView(_ nsView: SidebarResizeCursorNSView, context: Context) {
-        if !isDragging {
+        if nsView.cursor !== cursor {
+            nsView.cursor = cursor
             nsView.window?.invalidateCursorRects(for: nsView)
         }
     }
 }
 
 private final class SidebarResizeCursorNSView: NSView {
+    var cursor: NSCursor
+
+    init(cursor: NSCursor) {
+        self.cursor = cursor
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: .resizeLeftRight)
+        addCursorRect(bounds, cursor: cursor)
     }
 
     override func viewDidMoveToWindow() {
@@ -261,17 +370,78 @@ private final class SidebarResizeCursorNSView: NSView {
     }
 }
 
-struct DashboardContentLayout<SidebarContent: View, DividerContent: View, DetailContent: View>: View {
+/// Isolates `@Observable` sidebar width/drag reads from `DashboardRootView.body`
+/// so high-frequency divider drags do not re-evaluate `detailContent`.
+private struct DashboardSidebarColumn: View {
+    let appState: AppState
+    let controller: MuesliController
+    let presentation: DashboardSidebarPresentation
+    let containerWidth: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let isCollapsed = presentation.effectiveIsCollapsed
+        let sidebarWidth = presentation.displayedWidth(in: containerWidth)
+        HStack(spacing: 0) {
+            SidebarView(
+                appState: appState,
+                controller: controller,
+                isCollapsed: isCollapsed,
+                onToggleCollapsed: {
+                    if reduceMotion {
+                        presentation.toggle()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            presentation.toggle()
+                        }
+                    }
+                }
+            )
+            .frame(width: sidebarWidth)
+
+            DashboardSidebarDivider(
+                isCollapsed: isCollapsed,
+                displayedWidth: sidebarWidth,
+                onDragChanged: { translation in
+                    presentation.updateDrag(translation: translation, in: containerWidth)
+                },
+                onDragEnded: { translation in
+                    presentation.endDrag(translation: translation, in: containerWidth)
+                },
+                onDragCancelled: {
+                    presentation.cancelDrag()
+                },
+                onAdjust: { direction in
+                    switch direction {
+                    case .increment:
+                        presentation.adjustExpandedWidth(
+                            by: DashboardSidebarPresentation.accessibilityResizeStep,
+                            in: containerWidth
+                        )
+                    case .decrement:
+                        presentation.adjustExpandedWidth(
+                            by: -DashboardSidebarPresentation.accessibilityResizeStep,
+                            in: containerWidth
+                        )
+                    @unknown default:
+                        break
+                    }
+                }
+            )
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isCollapsed)
+    }
+}
+
+struct DashboardContentLayout<SidebarContent: View, DetailContent: View>: View {
     let usesCompactQuickNotes: Bool
     @ViewBuilder let sidebar: () -> SidebarContent
-    @ViewBuilder let divider: () -> DividerContent
     @ViewBuilder let detail: () -> DetailContent
 
     var body: some View {
         HStack(spacing: 0) {
             if !usesCompactQuickNotes {
                 sidebar()
-                divider()
             }
 
             detail()
@@ -280,19 +450,6 @@ struct DashboardContentLayout<SidebarContent: View, DividerContent: View, Detail
                 .background(MuesliTheme.backgroundBase)
         }
         .coordinateSpace(name: DashboardLayoutCoordinateSpace.name)
-    }
-}
-
-extension DashboardContentLayout where DividerContent == DashboardSidebarDivider {
-    init(
-        usesCompactQuickNotes: Bool,
-        @ViewBuilder sidebar: @escaping () -> SidebarContent,
-        @ViewBuilder detail: @escaping () -> DetailContent
-    ) {
-        self.usesCompactQuickNotes = usesCompactQuickNotes
-        self.sidebar = sidebar
-        self.divider = { DashboardSidebarDivider(isResizable: false) }
-        self.detail = detail
     }
 }
 
@@ -332,40 +489,13 @@ struct DashboardRootView: View {
                 width: containerWidth,
                 hasOpenMeeting: hasOpenMeeting
             )
-            let sidebarWidth = sidebarPresentation.displayedWidth(in: containerWidth)
 
             DashboardContentLayout(usesCompactQuickNotes: usesCompactQuickNotes) {
-                sidebarView
-                    .frame(width: sidebarWidth)
-            } divider: {
-                DashboardSidebarDivider(
-                    isResizable: !sidebarPresentation.isCollapsed,
-                    displayedWidth: sidebarWidth,
-                    onDragChanged: { translation in
-                        sidebarPresentation.updateDrag(translation: translation, in: containerWidth)
-                    },
-                    onDragEnded: { translation in
-                        sidebarPresentation.endDrag(translation: translation, in: containerWidth)
-                    },
-                    onDragCancelled: {
-                        sidebarPresentation.cancelDrag()
-                    },
-                    onAdjust: { direction in
-                        switch direction {
-                        case .increment:
-                            sidebarPresentation.adjustExpandedWidth(
-                                by: DashboardSidebarPresentation.accessibilityResizeStep,
-                                in: containerWidth
-                            )
-                        case .decrement:
-                            sidebarPresentation.adjustExpandedWidth(
-                                by: -DashboardSidebarPresentation.accessibilityResizeStep,
-                                in: containerWidth
-                            )
-                        @unknown default:
-                            break
-                        }
-                    }
+                DashboardSidebarColumn(
+                    appState: appState,
+                    controller: controller,
+                    presentation: sidebarPresentation,
+                    containerWidth: containerWidth
                 )
             } detail: {
                 VStack(spacing: 0) {
@@ -378,6 +508,7 @@ struct DashboardRootView: View {
                             MeetingChatView(appState: appState, controller: controller,
                                             coordinator: controller.meetingChatCoordinator, docked: true)
                                 .id(appState.privateMode)
+                                .transition(.identity)
                         }
                     }
                     .overlayPreferenceValue(DockedChatSuggestions.self) { popup in

@@ -669,37 +669,82 @@ struct WindowAppearanceTests {
         #expect(presentation.displayedWidth(in: 1000) == 480)
         #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 480)
 
-        // Dragging past the lower limit previews clamped to 240 and commits once on release.
-        presentation.updateDrag(translation: -500, in: 1000)
+        // Dragging down to the lower limit above the collapse threshold clamps to 240 and commits on release.
+        presentation.updateDrag(translation: -280, in: 1000)
+        #expect(!presentation.effectiveIsCollapsed)
         #expect(presentation.displayedWidth(in: 1000) == 240)
         #expect(presentation.preferredExpandedWidth == 480)
-        presentation.endDrag(translation: -500, in: 1000)
+        presentation.endDrag(translation: -280, in: 1000)
+        #expect(!presentation.isCollapsed)
         #expect(presentation.preferredExpandedWidth == 240)
         #expect(presentation.displayedWidth(in: 1000) == 240)
         #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 240)
 
-        // Dragging to 380 survives collapse, disabled drag/adjust while collapsed, expansion, and relaunch.
+        // Dragging to 380 survives drag-to-collapse, drag-to-expand, toggle, and relaunch.
         presentation.updateDrag(translation: 140, in: 1000)
         #expect(presentation.displayedWidth(in: 1000) == 380)
         presentation.endDrag(translation: 140, in: 1000)
         #expect(presentation.preferredExpandedWidth == 380)
         #expect(presentation.displayedWidth(in: 1000) == 380)
 
-        presentation.toggle()
+        // Dragging left past the collapse threshold previews 68pt; dragging back right cancels the snap.
+        presentation.updateDrag(translation: -230, in: 1000)
+        #expect(presentation.effectiveIsCollapsed)
+        #expect(!presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 68)
+        #expect(presentation.preferredExpandedWidth == 380)
+        presentation.updateDrag(translation: -180, in: 1000)
+        #expect(!presentation.effectiveIsCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 240)
+        // Releasing past the collapse threshold collapses while preserving saved 380 width.
+        presentation.endDrag(translation: -230, in: 1000)
+        #expect(presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 68)
+        #expect(presentation.preferredExpandedWidth == 380)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 380)
+
+        // Small rightward drag or decrement while collapsed keeps the rail collapsed.
+        presentation.updateDrag(translation: 50, in: 1000)
+        #expect(presentation.effectiveIsCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 68)
+        presentation.endDrag(translation: 50, in: 1000)
+        presentation.adjustExpandedWidth(by: -DashboardSidebarPresentation.accessibilityResizeStep, in: 1000)
         #expect(presentation.isCollapsed)
         #expect(presentation.displayedWidth(in: 1000) == 68)
         #expect(presentation.preferredExpandedWidth == 380)
 
+        // Dragging right past the threshold expands back to saved 380 without overwriting it.
         presentation.updateDrag(translation: 100, in: 1000)
+        #expect(!presentation.effectiveIsCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
         presentation.endDrag(translation: 100, in: 1000)
-        presentation.adjustExpandedWidth(by: DashboardSidebarPresentation.accessibilityResizeStep, in: 1000)
-        #expect(presentation.displayedWidth(in: 1000) == 68)
-        #expect(presentation.preferredExpandedWidth == 380)
-
-        presentation.toggle()
         #expect(!presentation.isCollapsed)
         #expect(presentation.displayedWidth(in: 1000) == 380)
         #expect(presentation.preferredExpandedWidth == 380)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 380)
+
+        // Dragging right from collapsed beyond the saved width smoothly resizes and commits the wider width.
+        presentation.toggle()
+        #expect(presentation.isCollapsed)
+        presentation.updateDrag(translation: 360, in: 1000)
+        #expect(!presentation.effectiveIsCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 428)
+        presentation.cancelDrag()
+        #expect(presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 68)
+        #expect(presentation.preferredExpandedWidth == 380)
+
+        // VoiceOver increment while collapsed expands to saved width; toggle still collapses and restores.
+        presentation.adjustExpandedWidth(by: DashboardSidebarPresentation.accessibilityResizeStep, in: 1000)
+        #expect(!presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
+        #expect(presentation.preferredExpandedWidth == 380)
+
+        presentation.toggle()
+        #expect(presentation.isCollapsed)
+        presentation.toggle()
+        #expect(!presentation.isCollapsed)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
 
         let reopened = DashboardSidebarPresentation(defaults: defaults)
         #expect(reopened.preferredExpandedWidth == 380)
@@ -728,8 +773,21 @@ struct WindowAppearanceTests {
         defaults.set(380.0, forKey: DashboardSidebarPresentation.widthPreferenceKey)
         let presentation = DashboardSidebarPresentation(defaults: defaults)
 
-        // At 600 pt window width, displayed width is capped to 320; dragging starts from 320.
+        // At 600 pt window width, displayed width is capped to 320.
+        // No-op drags or accessibility increments at the cap preserve the saved 380 preference.
         #expect(presentation.displayedWidth(in: 600) == 320)
+        presentation.updateDrag(translation: 12, in: 600)
+        #expect(presentation.displayedWidth(in: 600) == 320)
+        presentation.endDrag(translation: 0, in: 600)
+        #expect(presentation.preferredExpandedWidth == 380)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 380)
+
+        presentation.adjustExpandedWidth(by: DashboardSidebarPresentation.accessibilityResizeStep, in: 600)
+        #expect(presentation.preferredExpandedWidth == 380)
+        #expect(defaults.double(forKey: DashboardSidebarPresentation.widthPreferenceKey) == 380)
+        #expect(presentation.displayedWidth(in: 1000) == 380)
+
+        // Dragging from the capped 320 to 300 commits the real visible change.
         presentation.updateDrag(translation: -20, in: 600)
         #expect(presentation.displayedWidth(in: 600) == 300)
         #expect(presentation.preferredExpandedWidth == 380)
