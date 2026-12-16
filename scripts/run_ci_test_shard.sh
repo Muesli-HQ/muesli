@@ -33,6 +33,8 @@ case "${shard}" in
       GranolaImportTests
       ComputerUseLocalPlannerTests
       ComputerUseLocalPlannerBenchmarkTests
+      ComputerUseBackgroundTests
+      ReadableComputerUseTraceTests
       ComputerUseExecutorTests
       ComputerUseObservationCaptureTests
       ComputerUseObservationTests
