@@ -1267,6 +1267,15 @@ struct ComputerUseSettingsTests {
         )
         #expect(pauseMedia.availability("on", source: .voice) == nil)
         controller.testingPermissionSnapshot = nil
+        // Without a testing snapshot, pauseMediaVoicePrerequisite reads the off-main-actor
+        // cached AppState permission rather than probing HAL on MainActor.
+        controller.appState.systemAudioPermissionGranted = false
+        if MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
+            #expect(pauseMedia.availability("on", source: .voice) != nil)
+        }
+        controller.appState.systemAudioPermissionGranted = true
+        #expect(pauseMedia.availability("on", source: .voice) == nil)
+        controller.appState.systemAudioPermissionGranted = nil
         #expect(settings.first { $0.id == "bodhan_output" }?.choices.map(\.id) == BodhanOutputMode.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "bodhan_language" }?.choices.map(\.id) == BodhanLanguage.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "whisper_language" }?.choices.map(\.id) == WhisperKitLanguage.allCases.map(\.rawValue))

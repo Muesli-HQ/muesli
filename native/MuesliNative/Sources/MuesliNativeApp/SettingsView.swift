@@ -3259,8 +3259,7 @@ struct SettingsView: View {
                 action: FeaturePermission.screenRecording.request,
                 pane: "Privacy_ScreenCapture"
             )
-            if appState.config.useCoreAudioTap
-                || (appState.config.pauseMediaDuringDictation && MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS) {
+            if appState.config.useCoreAudioTap || MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
                 Divider().background(MuesliTheme.surfaceBorder)
                 permissionStatusRow(
                     "System Audio",
@@ -3270,7 +3269,10 @@ struct SettingsView: View {
                         isCheckingSystemAudioPermission = true
                         Task { @MainActor in
                             defer { isCheckingSystemAudioPermission = false }
-                            systemAudioGranted = await CoreAudioSystemRecorder.requestSystemAudioAccess()
+                            let granted = await CoreAudioSystemRecorder.requestSystemAudioAccess()
+                            systemAudioGranted = granted
+                            hasCheckedSystemAudioPermission = true
+                            appState.systemAudioPermissionGranted = granted
                         }
                     },
                     pane: "Privacy_ScreenCapture",
@@ -3481,7 +3483,7 @@ struct SettingsView: View {
 
     private func refreshSystemAudioPermissionIfNeeded() {
         let needsSystemAudioCheck = appState.config.useCoreAudioTap
-            || (appState.config.pauseMediaDuringDictation && MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS)
+            || MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS
         guard needsSystemAudioCheck, !isCheckingSystemAudioPermission else { return }
         isCheckingSystemAudioPermission = true
 
@@ -3492,6 +3494,7 @@ struct SettingsView: View {
             await MainActor.run {
                 self.systemAudioGranted = granted
                 self.hasCheckedSystemAudioPermission = true
+                self.appState.systemAudioPermissionGranted = granted
                 self.isCheckingSystemAudioPermission = false
             }
         }

@@ -225,6 +225,7 @@ final class AppState {
     var config: AppConfig = AppConfig()
     var launchAtLoginRegistrationState: LaunchAtLoginRegistrationState = .disabled
     var interactionPermissionSnapshot: InteractionPermissionSnapshot?
+    var systemAudioPermissionGranted: Bool?
 
     // Live status
     var isMeetingRecording: Bool = false

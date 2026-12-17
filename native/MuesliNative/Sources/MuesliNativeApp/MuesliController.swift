@@ -577,6 +577,7 @@ public final class MuesliController: NSObject {
     private lazy var interactionPermissionMonitor = InteractionPermissionMonitor { [weak self] snapshot in
         self?.applyInteractionPermissionSnapshot(snapshot)
     }
+    private let systemAudioPermissionCheck = SystemAudioPermissionCheck()
 
     lazy var globalSearchWorker = GlobalSearchWorker(databaseURL: dictationStore.resolvedDatabaseURL,
         screenRoot: configStore.supportDirectory().appendingPathComponent("visual-memory"))
@@ -1470,6 +1471,7 @@ public final class MuesliController: NSObject {
         cleanupSwapRecoveryTask = recoverInterruptedCleanupModelSwaps()
         dictationSwapRecoveryTask = recoverInterruptedDictationModelSwaps()
         refreshSettingsModelAvailability()
+        refreshSystemAudioPermission()
         checkCleanupModelUpdates()
         checkDictationModelUpdates()
 
@@ -3272,6 +3274,7 @@ public final class MuesliController: NSObject {
             Task { @MainActor [weak self] in
                 Task { [weak self] in await self?.refreshHealthAIModelTerms() }
                 self?.refreshInteractionPermissionSnapshot()
+                self?.refreshSystemAudioPermission()
                 self?.offerPermissionRestartAfterSettings()
                 self?.refreshChatGPTAuthenticationStatus()
                 self?.refreshSettingsModelAvailability(force: true)
@@ -3964,6 +3967,15 @@ public final class MuesliController: NSObject {
         return allowed ? nil : "Grant the required microphone, Accessibility and Input Monitoring permissions in Settings first."
     }
 
+    func refreshSystemAudioPermission() {
+        systemAudioPermissionCheck.check { [weak self] granted in
+            guard let self else { return }
+            if self.appState.systemAudioPermissionGranted != granted {
+                self.appState.systemAudioPermissionGranted = granted
+            }
+        }
+    }
+
     func pauseMediaVoicePrerequisite(
         value: String,
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
@@ -3980,11 +3992,19 @@ public final class MuesliController: NSObject {
             #if DEBUG
             if let testingPermissionSnapshot {
                 granted = testingPermissionSnapshot.systemAudio
+            } else if let cached = appState.systemAudioPermissionGranted {
+                granted = cached
             } else {
-                granted = CoreAudioSystemRecorder.checkSystemAudioPermission()
+                refreshSystemAudioPermission()
+                granted = false
             }
             #else
-            granted = CoreAudioSystemRecorder.checkSystemAudioPermission()
+            if let cached = appState.systemAudioPermissionGranted {
+                granted = cached
+            } else {
+                refreshSystemAudioPermission()
+                granted = false
+            }
             #endif
         }
         return granted ? nil : "Grant System Audio permission in Settings → General before enabling Pause media during dictation on macOS 15.4+."
