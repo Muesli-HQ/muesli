@@ -1769,6 +1769,81 @@ struct MeetingSpeakerIntegrationTests {
         #expect(preserved.visualContext == newSession)
         let cleared = baseResult.overriding(rawTranscript: "a", formattedNotes: "b", visualContext: nil, replaceVisualContext: true)
         #expect(cleared.visualContext == nil)
+
+        // Final MainActor persistence consent re-check strips new session OCR/screen context for
+        // BOTH resumed and non-resumed meetings if enableScreenContext flips OFF after mergedResumeResult.
+        let resumedFinalAfterOptOut = MuesliController.finalPersistedVisualContext(
+            resultVisualContext: enabled.persisted,
+            priorMeetingVisualContext: prior,
+            newSessionVisualContext: newSession,
+            isResumedMeeting: true,
+            enableScreenContext: false
+        )
+        #expect(resumedFinalAfterOptOut?.contains("Alice Chen") == true)
+        #expect(resumedFinalAfterOptOut?.contains("Bob Smith") == false)
+        #expect(resumedFinalAfterOptOut?.contains("Figma") == false)
+
+        let nonResumedFinalAfterOptOut = MuesliController.finalPersistedVisualContext(
+            resultVisualContext: newSession,
+            priorMeetingVisualContext: nil,
+            newSessionVisualContext: newSession,
+            isResumedMeeting: false,
+            enableScreenContext: false
+        )
+        #expect(nonResumedFinalAfterOptOut == nil)
+    }
+
+    @Test("MeetingScreenContextCollector discards in-flight capture completing after stopAndDiscard")
+    func screenContextCollectorIgnoresInFlightCaptureAfterStopAndDiscard() async {
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let releaseGate = OSAllocatedUnfairLock<CheckedContinuation<ScreenContext?, Never>?>(initialState: nil)
+
+        let collector = MeetingScreenContextCollector(
+            captureOnceProvider: {
+                await withCheckedContinuation { continuation in
+                    releaseGate.withLock { $0 = continuation }
+                    started.withLock { $0 = true }
+                }
+            },
+            appContextProvider: {
+                DictationContext(
+                    appName: "Zoom",
+                    bundleID: "us.zoom.xos",
+                    documentContext: "Design Review",
+                    selectedText: "",
+                    url: nil,
+                    documentIdentifier: nil,
+                    ocrText: ""
+                )
+            }
+        )
+
+        await collector.startPeriodicCapture(interval: 60, useOCR: true)
+        for _ in 0..<50 {
+            if started.withLock({ $0 }) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(started.withLock { $0 })
+
+        // User opts out while ScreenContextCapture.captureOnce() is still in flight.
+        await collector.stopAndDiscard()
+
+        // Complete the suspended capture with sensitive OCR text after opt-out.
+        let continuation = releaseGate.withLock { gate -> CheckedContinuation<ScreenContext?, Never>? in
+            defer { gate = nil }
+            return gate
+        }
+        continuation?.resume(returning: ScreenContext(
+            appName: "Zoom",
+            bundleID: "us.zoom.xos",
+            documentIdentifier: nil,
+            ocrText: "Sensitive Post-OptOut OCR",
+            capturedAt: Date()
+        ))
+
+        try? await Task.sleep(for: .milliseconds(30))
+        let drained = await collector.stopAndDrain()
+        #expect(drained.isEmpty)
     }
 
     @Test("mid-recording enableScreenContext opt-out stops OCR capture, purges buffered frames, and overrides start-time config")

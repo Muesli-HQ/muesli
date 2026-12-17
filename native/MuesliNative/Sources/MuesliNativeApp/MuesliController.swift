@@ -10864,8 +10864,17 @@ public final class MuesliController: NSObject {
                 }
                 let persistenceResult = try await MainActor.run {
                     var resultToPersist = result
-                    if !isResumedMeeting, !self.config.enableScreenContext {
-                        resultToPersist.visualContext = nil
+                    if !self.config.enableScreenContext {
+                        let priorVisualContext = isResumedMeeting
+                            ? liveMeetingID.flatMap { self.meeting(id: $0)?.visualContext }
+                            : nil
+                        resultToPersist.visualContext = Self.finalPersistedVisualContext(
+                            resultVisualContext: result.visualContext,
+                            priorMeetingVisualContext: priorVisualContext,
+                            newSessionVisualContext: stopped.visualContext,
+                            isResumedMeeting: isResumedMeeting,
+                            enableScreenContext: false
+                        )
                     }
                     let saved = try self.persistCompletedMeetingResultAndDispatchHook(
                         resultToPersist,
@@ -11429,6 +11438,22 @@ public final class MuesliController: NSObject {
             visualContext: finalVisual.persisted,
             replaceVisualContext: true
         )
+    }
+
+    nonisolated static func finalPersistedVisualContext(
+        resultVisualContext: String?,
+        priorMeetingVisualContext: String?,
+        newSessionVisualContext: String?,
+        isResumedMeeting: Bool,
+        enableScreenContext: Bool
+    ) -> String? {
+        guard !enableScreenContext else { return resultVisualContext }
+        guard isResumedMeeting else { return nil }
+        return resolvedResumeVisualContext(
+            prior: priorMeetingVisualContext,
+            new: newSessionVisualContext,
+            enableScreenContext: false
+        ).persisted
     }
 
     nonisolated static func resolvedResumeVisualContext(

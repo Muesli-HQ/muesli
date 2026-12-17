@@ -600,6 +600,7 @@ final class MeetingSession {
                 candidate: initialMeetingCandidate,
                 useCoreAudioTap: config.useCoreAudioTap,
                 initiallyPaused: initialPauseSnapshot.isPaused || isPaused,
+                initialTransitionSequence: initialPauseSnapshot.sequence > 0 ? initialPauseSnapshot.sequence : nil,
                 audioOffsetProvider: audioOffsetProvider
             )
             if captureLifecycle.isEnding || !isScreenContextCurrentlyEnabled() {

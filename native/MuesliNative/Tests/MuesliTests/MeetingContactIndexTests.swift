@@ -1011,5 +1011,24 @@ struct MeetingContactIndexTests {
         #expect(frames[1].epochID == 2)
         #expect(abs(frames[2].meetingOffsetSeconds - 51.0) < 0.001)
         #expect(frames[2].epochID == 3)
+
+        // 5. Delayed pre-start pause(sequence: 1) arriving after start(initiallyPaused: false, initialTransitionSequence: 2)
+        //    must be ignored so it cannot permanently pause the collector, whereas pause(sequence: 3) takes effect.
+        await collector.start(
+            candidate: makeZoomCandidate(),
+            useCoreAudioTap: true,
+            initiallyPaused: false,
+            initialTransitionSequence: 2,
+            startBackgroundLoop: false
+        )
+        await collector.pause(sequence: 1)
+        clock.advance(by: 1.0)
+        #expect(await collector.pollOnce() == true)
+
+        await collector.pause(sequence: 3)
+        clock.advance(by: 2.0)
+        collector.noteRemoteSpeechActivity()
+        #expect(await collector.pollOnce() == false)
+        await collector.discard()
     }
 }

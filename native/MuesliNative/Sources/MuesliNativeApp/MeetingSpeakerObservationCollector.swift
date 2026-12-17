@@ -191,6 +191,7 @@ actor MeetingSpeakerObservationCollector {
         candidate: MeetingCandidate?,
         useCoreAudioTap: Bool,
         initiallyPaused: Bool = false,
+        initialTransitionSequence: UInt64? = nil,
         sampleInterval: TimeInterval = MeetingSpeakerObservationCollector.defaultSampleInterval,
         startBackgroundLoop: Bool = true,
         audioOffsetProvider: (@Sendable () -> TimeInterval)? = nil
@@ -207,7 +208,7 @@ actor MeetingSpeakerObservationCollector {
         self.sampleInterval = max(1.0, sampleInterval)
         self.isRunning = true
         self.isPaused = initiallyPaused
-        self.lastTransitionSequence = nil
+        self.lastTransitionSequence = initialTransitionSequence
         self.epochID = 0
         self.activeClockAnchor = initiallyPaused ? nil : now
         self.accumulatedActiveDuration = 0
