@@ -1,6 +1,7 @@
 import Foundation
 import LFM3Metal
 import MLXLMCommon
+import PromptLookupDecoding
 import Qwen35Metal
 
 /// Pure-Swift Metal cleanup engine for Qwen3.5 (0.8B / 2B) and LFM3 (1.7B) models.
@@ -42,7 +43,9 @@ actor CleanupMetalEvaluation {
             promptTokens: [Int],
             stopTokenIDs: [Int],
             maxTokens: Int,
-            cachePrefixLength: Int
+            cachePrefixLength: Int,
+            draftSourceTokens: [Int],
+            pldConfig: PromptLookupConfig
         ) throws -> (tokens: [Int], completedByStop: Bool, stopReason: String, prefillSeconds: Double, decodeSeconds: Double) {
             switch self {
             case .qwen35(let e):
@@ -50,7 +53,9 @@ actor CleanupMetalEvaluation {
                     promptTokens: promptTokens,
                     stopTokenIDs: stopTokenIDs,
                     maxTokens: maxTokens,
-                    cachePrefixLength: cachePrefixLength
+                    cachePrefixLength: cachePrefixLength,
+                    draftSourceTokens: draftSourceTokens,
+                    pldConfig: pldConfig
                 )
                 return (gen.tokens, gen.stopReason == .stop, gen.stopReason.rawValue, gen.prefillSeconds, gen.decodeSeconds)
             case .lfm3(let e):
@@ -58,7 +63,9 @@ actor CleanupMetalEvaluation {
                     promptTokens: promptTokens,
                     stopTokenIDs: stopTokenIDs,
                     maxTokens: maxTokens,
-                    cachePrefixLength: cachePrefixLength
+                    cachePrefixLength: cachePrefixLength,
+                    draftSourceTokens: draftSourceTokens,
+                    pldConfig: pldConfig
                 )
                 return (gen.tokens, gen.stopReason == .stop, gen.stopReason.rawValue, gen.prefillSeconds, gen.decodeSeconds)
             }
@@ -128,11 +135,31 @@ actor CleanupMetalEvaluation {
     var weightBufferBytes: Int { backend.weightBufferBytes }
     var isZeroCopyMmap: Bool { backend.isZeroCopyMmap }
 
+    static func resolvedPLDConfig(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> PromptLookupConfig {
+        var config = PromptLookupConfig.default
+        if let raw = environment["MUESLI_CLEANUP_PLD"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["0", "false", "no", "off"].contains(raw) {
+            config.maxDraftTokens = 0
+            return config
+        }
+        if let rawK = environment["MUESLI_CLEANUP_PLD_K"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let k = Int(rawK) {
+            config.maxDraftTokens = max(0, min(15, k))
+        }
+        return config
+    }
+
     func process(_ text: String, context: String?, maxTokens: Int = 1024) async throws -> CleanupMLXEvaluation.Result {
         let start = Date()
         let thermalBefore = ProcessInfo.processInfo.thermalState.rawValue
         let prompt = model.prompt(text, context: context)
         let ids = tokenizer.encode(text: prompt, addSpecialTokens: false)
+        let pldConfig = Self.resolvedPLDConfig()
+        let draftSourceTokens = pldConfig.maxDraftTokens > 0
+            ? tokenizer.encode(text: text, addSpecialTokens: false)
+            : []
         let tokenizeSeconds = Date().timeIntervalSince(start)
         try Task.checkCancellation()
 
@@ -140,7 +167,9 @@ actor CleanupMetalEvaluation {
             promptTokens: ids,
             stopTokenIDs: stopTokenIDs,
             maxTokens: maxTokens,
-            cachePrefixLength: staticPrefixLength
+            cachePrefixLength: staticPrefixLength,
+            draftSourceTokens: draftSourceTokens,
+            pldConfig: pldConfig
         )
         try Task.checkCancellation()
 

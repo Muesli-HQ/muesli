@@ -859,3 +859,491 @@ kernel void argmax_reduce(
         }
     }
 }
+
+// ============================================================================
+// 14. Prompt Lookup Decoding (PLD) Kernels for Qwen3.5
+//     - Single-pass M <= 16 GEMM (16x weight reuse, exact FP32 parity with GEMV)
+//     - GDN Conv1d Verify + Rewind
+//     - GDN Recurrent Verify (snapshots pre-batch state + K/V/g/beta) + Exact Kahan Rewind
+//     - Batched Tied LM Head Argmax + Reduce
+// ============================================================================
+struct LMHeadBatchParams {
+    int K;
+    int M;
+    int num_pairs;
+};
+
+// Batched GEMM for 5 <= M <= 16: 1 row/SG x 4 SGs = 4 rows/TG, reads W ONCE for all M tokens.
+// Uses named float4 register accumulators (zero stack spilling on Apple GPU).
+// Grid: (N / 4, 1, 1), Threads: (128, 1, 1)
+kernel void gemm_affine_q8_m16_f32(
+    device const uchar  *W      [[buffer(0)]], // [N, K] uint8
+    device const uchar  *scales [[buffer(1)]], // [N, K/64] bf16
+    device const uchar  *biases [[buffer(2)]], // [N, K/64] bf16
+    device const float4 *X      [[buffer(3)]], // [M, K/4]
+    device float        *Y      [[buffer(4)]], // [M, out_stride]
+    constant GemvParams &p      [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int r = int(tgid) * 4 + int(sg);
+    if (r >= p.N) return;
+
+    const int M = p.M;
+    const int k4 = p.K >> 2;
+    const int ng = p.K >> 6;
+    const int half_warp = int(lane >> 4);
+
+    device const uchar *w = W + r * p.K;
+    device const uchar *s = scales + (r * ng) * 2;
+    device const uchar *b = biases + (r * ng) * 2;
+
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+    float4 a2 = float4(0.0f);
+    float4 a3 = float4(0.0f);
+
+    // Input scratch buffers are allocated for prefillChunkSize (32) rows, so rows 0..15 are always in-bounds.
+    // Reproduce gemv_affine_q8_f32's exact `dot(q, x) * sc + x_sum * bi` FP32 evaluation order.
+    #define Q35_ACC_ROW(ACC_COMP, ROW_IDX) do { \
+        float4 xm = Xc[(ROW_IDX) * k4]; \
+        float x_sum = xm.x + xm.y + xm.z + xm.w; \
+        (ACC_COMP) += dot(qf, xm) * sc + x_sum * bi; \
+    } while (0)
+
+    for (int col4 = int(lane), g = half_warp; col4 < k4; col4 += 32, g += 2) {
+        float sc = load_bf16(s, g);
+        float bi = load_bf16(b, g);
+        float4 qf = load_u8x4(w, col4);
+
+        device const float4 *Xc = X + col4;
+        Q35_ACC_ROW(a0.x, 0);
+        Q35_ACC_ROW(a0.y, 1);
+        Q35_ACC_ROW(a0.z, 2);
+        Q35_ACC_ROW(a0.w, 3);
+
+        if (M > 4) {
+            Q35_ACC_ROW(a1.x, 4);
+            Q35_ACC_ROW(a1.y, 5);
+            Q35_ACC_ROW(a1.z, 6);
+            Q35_ACC_ROW(a1.w, 7);
+        }
+        if (M > 8) {
+            Q35_ACC_ROW(a2.x, 8);
+            Q35_ACC_ROW(a2.y, 9);
+            Q35_ACC_ROW(a2.z, 10);
+            Q35_ACC_ROW(a2.w, 11);
+        }
+        if (M > 12) {
+            Q35_ACC_ROW(a3.x, 12);
+            Q35_ACC_ROW(a3.y, 13);
+            Q35_ACC_ROW(a3.z, 14);
+            Q35_ACC_ROW(a3.w, 15);
+        }
+    }
+    #undef Q35_ACC_ROW
+
+    a0 = simd_sum(a0);
+    if (M > 4)  a1 = simd_sum(a1);
+    if (M > 8)  a2 = simd_sum(a2);
+    if (M > 12) a3 = simd_sum(a3);
+
+    if (lane == 0) {
+        const int col = p.out_col_offset + r;
+        const int st = p.out_stride;
+        if (p.epilogue == 1) {
+            Y[0 * st + col] += a0.x;
+            if (M > 1)  Y[1 * st + col] += a0.y;
+            if (M > 2)  Y[2 * st + col] += a0.z;
+            if (M > 3)  Y[3 * st + col] += a0.w;
+            if (M > 4)  Y[4 * st + col] += a1.x;
+            if (M > 5)  Y[5 * st + col] += a1.y;
+            if (M > 6)  Y[6 * st + col] += a1.z;
+            if (M > 7)  Y[7 * st + col] += a1.w;
+            if (M > 8)  Y[8 * st + col] += a2.x;
+            if (M > 9)  Y[9 * st + col] += a2.y;
+            if (M > 10) Y[10 * st + col] += a2.z;
+            if (M > 11) Y[11 * st + col] += a2.w;
+            if (M > 12) Y[12 * st + col] += a3.x;
+            if (M > 13) Y[13 * st + col] += a3.y;
+            if (M > 14) Y[14 * st + col] += a3.z;
+            if (M > 15) Y[15 * st + col] += a3.w;
+        } else {
+            Y[0 * st + col] = a0.x;
+            if (M > 1)  Y[1 * st + col] = a0.y;
+            if (M > 2)  Y[2 * st + col] = a0.z;
+            if (M > 3)  Y[3 * st + col] = a0.w;
+            if (M > 4)  Y[4 * st + col] = a1.x;
+            if (M > 5)  Y[5 * st + col] = a1.y;
+            if (M > 6)  Y[6 * st + col] = a1.z;
+            if (M > 7)  Y[7 * st + col] = a1.w;
+            if (M > 8)  Y[8 * st + col] = a2.x;
+            if (M > 9)  Y[9 * st + col] = a2.y;
+            if (M > 10) Y[10 * st + col] = a2.z;
+            if (M > 11) Y[11 * st + col] = a2.w;
+            if (M > 12) Y[12 * st + col] = a3.x;
+            if (M > 13) Y[13 * st + col] = a3.y;
+            if (M > 14) Y[14 * st + col] = a3.z;
+            if (M > 15) Y[15 * st + col] = a3.w;
+        }
+    }
+}
+
+// Causal depthwise Conv1d (k=4) + SiLU for M <= 16 verification tokens, saving pre-batch
+// conv_state[0..2] + raw inputs x[0..<M] into conv_hist[19, 6144] for exact rewind.
+// Grid: (6144 / 256 = 24, 1, 1), Threads: (256, 1, 1)
+kernel void gdn_conv_silu_verify(
+    device const float *proj       [[buffer(0)]], // [M, 8224]
+    device const uchar *conv_w     [[buffer(1)]], // [6144, 4] bf16
+    device float       *conv_state [[buffer(2)]], // [3, 6144]
+    device float       *conv_hist  [[buffer(3)]], // [19, 6144]
+    device float       *conv_out   [[buffer(4)]], // [M, 6144]
+    constant int &M                [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const int c = int(gid);
+    if (c >= 6144) return;
+
+    float w0 = load_bf16(conv_w, c * 4 + 0);
+    float w1 = load_bf16(conv_w, c * 4 + 1);
+    float w2 = load_bf16(conv_w, c * 4 + 2);
+    float w3 = load_bf16(conv_w, c * 4 + 3);
+
+    float s0 = conv_state[0 * 6144 + c];
+    float s1 = conv_state[1 * 6144 + c];
+    float s2 = conv_state[2 * 6144 + c];
+
+    conv_hist[0 * 6144 + c] = s0;
+    conv_hist[1 * 6144 + c] = s1;
+    conv_hist[2 * 6144 + c] = s2;
+
+    for (int m = 0; m < M; ++m) {
+        float x = proj[m * 8224 + c];
+        conv_hist[(3 + m) * 6144 + c] = x;
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        conv_out[m * 6144 + c] = silu_f32(acc);
+    }
+
+    conv_state[0 * 6144 + c] = s0;
+    conv_state[1 * 6144 + c] = s1;
+    conv_state[2 * 6144 + c] = s2;
+}
+
+// Rewinds all linear layers' conv_state to the exact state after `committed` tokens.
+// Grid: (6144 / 256 = 24, num_linear_layers, 1), Threads: (256, 1, 1)
+kernel void gdn_conv_rewind(
+    device const float *conv_hist  [[buffer(0)]], // [num_linear, hist_stride, 6144]
+    device float       *conv_state [[buffer(1)]], // [num_linear, 3, 6144]
+    constant int &hist_stride      [[buffer(2)]],
+    constant int &committed        [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const int c = int(gid.x);
+    if (c >= 6144) return;
+    const int layer = int(gid.y);
+    device const float *hist = conv_hist + (layer * hist_stride) * 6144;
+    device float *st = conv_state + (layer * 3) * 6144;
+
+    st[0 * 6144 + c] = hist[(committed + 0) * 6144 + c];
+    st[1 * 6144 + c] = hist[(committed + 1) * 6144 + c];
+    st[2 * 6144 + c] = hist[(committed + 2) * 6144 + c];
+}
+
+// Gated DeltaNet recurrent update for M <= 16 verification tokens that also snapshots the
+// pre-batch recurrent state and per-token (K, V, g, beta) for exact bit-for-bit replay.
+// Grid: (1, 32, 16), Threads: (128, 1, 1)
+kernel void gdn_recurrent_verify(
+    device const float *conv_out       [[buffer(0)]], // [M, 6144]
+    device const float *proj           [[buffer(1)]], // [M, 8224]
+    device const uchar *a_log          [[buffer(2)]], // [16] bf16
+    device const uchar *dt_bias        [[buffer(3)]], // [16] bf16
+    device float4      *rec_state      [[buffer(4)]], // [16, 128, 32] float4
+    device float4      *prev_rec_state [[buffer(5)]], // [16, 128, 32] float4
+    device float4      *saved_k        [[buffer(6)]], // [max_batch, 16, 32] float4
+    device float       *saved_v        [[buffer(7)]], // [max_batch, 16, 128] float
+    device float2      *saved_gb       [[buffer(8)]], // [max_batch, 16] float2
+    device float       *out_y          [[buffer(9)]], // [M, 2048]
+    constant int &M                    [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const int hv = int(tgid.z);
+    const int dv = int(tgid.y) * 4 + int(sg);
+
+    const int st_idx = (hv * 128 + dv) * 32 + int(lane);
+    float4 st = rec_state[st_idx];
+    prev_rec_state[st_idx] = st;
+
+    const float neg_exp_a_log = -exp(load_bf16(a_log, hv));
+    const float dt_b = load_bf16(dt_bias, hv);
+
+    device const float4 *conv_f4 = (device const float4 *)conv_out;
+
+    for (int m = 0; m < M; ++m) {
+        float b_val = proj[m * 8224 + 8192 + hv];
+        float a_val = proj[m * 8224 + 8208 + hv];
+        float beta = sigmoid_f32(b_val);
+        float sp_in = a_val + dt_b;
+        float sp = sp_in > 20.0f ? sp_in : log(1.0f + exp(sp_in));
+        float g = exp(neg_exp_a_log * sp);
+
+        float4 q4 = conv_f4[m * 1536 + hv * 32 + int(lane)];
+        float4 k4 = conv_f4[m * 1536 + 512 + hv * 32 + int(lane)];
+        float v_val = conv_out[m * 6144 + 4096 + hv * 128 + dv];
+
+        if (dv == 0) {
+            saved_k[(m * 16 + hv) * 32 + int(lane)] = k4;
+            if (lane == 0) {
+                saved_gb[m * 16 + hv] = float2(g, beta);
+            }
+        }
+        if (lane == 0) {
+            saved_v[(m * 16 + hv) * 128 + dv] = v_val;
+        }
+
+        st *= g;
+        float kv_mem = 0.0f;
+        {
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            float comp = 0.0f;
+            float p0 = st.x * k4.x;
+            float c0 = p0 - comp; float n0 = kv_mem + c0; comp = (n0 - kv_mem) - c0; kv_mem = n0;
+            float p1 = st.y * k4.y;
+            float c1 = p1 - comp; float n1 = kv_mem + c1; comp = (n1 - kv_mem) - c1; kv_mem = n1;
+            float p2 = st.z * k4.z;
+            float c2 = p2 - comp; float n2 = kv_mem + c2; comp = (n2 - kv_mem) - c2; kv_mem = n2;
+            float p3 = st.w * k4.w;
+            float c3 = p3 - comp; float n3 = kv_mem + c3; comp = (n3 - kv_mem) - c3; kv_mem = n3;
+        }
+        kv_mem = simd_sum(kv_mem);
+
+        float delta = (v_val - kv_mem) * beta;
+        st += k4 * delta;
+        float y_val = simd_sum(dot(st, q4));
+
+        if (lane == 0) {
+            out_y[m * 2048 + hv * 128 + dv] = y_val;
+        }
+    }
+
+    rec_state[st_idx] = st;
+}
+
+// Replays exact Kahan-sum GDN recurrence for `committed` steps from `prev_rec_states`
+// across all linear layers in one dispatch, restoring exact bit-for-bit recurrent state.
+// Grid: (num_linear_layers, 32, 16), Threads: (128, 1, 1)
+kernel void gdn_recurrent_rewind(
+    device const float4 *prev_rec_states [[buffer(0)]], // [num_linear, 16, 128, 32] float4
+    device const float4 *saved_k         [[buffer(1)]], // [num_linear, max_batch, 16, 32] float4
+    device const float  *saved_v         [[buffer(2)]], // [num_linear, max_batch, 16, 128] float
+    device const float2 *saved_gb        [[buffer(3)]], // [num_linear, max_batch, 16] float2
+    device float4       *rec_states      [[buffer(4)]], // [num_linear, 16, 128, 32] float4
+    constant int &max_batch              [[buffer(5)]],
+    constant int &committed              [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const int layer = int(tgid.x);
+    const int hv = int(tgid.z);
+    const int dv = int(tgid.y) * 4 + int(sg);
+
+    const int st_idx = layer * (16 * 128 * 32) + (hv * 128 + dv) * 32 + int(lane);
+    float4 st = prev_rec_states[st_idx];
+
+    device const float4 *lk = saved_k + layer * (max_batch * 16 * 32);
+    device const float  *lv = saved_v + layer * (max_batch * 16 * 128);
+    device const float2 *lgb = saved_gb + layer * (max_batch * 16);
+
+    for (int m = 0; m < committed; ++m) {
+        float2 gb = lgb[m * 16 + hv];
+        float g = gb.x;
+        float beta = gb.y;
+        float4 k4 = lk[(m * 16 + hv) * 32 + int(lane)];
+        float v_val = lv[(m * 16 + hv) * 128 + dv];
+
+        st *= g;
+        float kv_mem = 0.0f;
+        {
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            float comp = 0.0f;
+            float p0 = st.x * k4.x;
+            float c0 = p0 - comp; float n0 = kv_mem + c0; comp = (n0 - kv_mem) - c0; kv_mem = n0;
+            float p1 = st.y * k4.y;
+            float c1 = p1 - comp; float n1 = kv_mem + c1; comp = (n1 - kv_mem) - c1; kv_mem = n1;
+            float p2 = st.z * k4.z;
+            float c2 = p2 - comp; float n2 = kv_mem + c2; comp = (n2 - kv_mem) - c2; kv_mem = n2;
+            float p3 = st.w * k4.w;
+            float c3 = p3 - comp; float n3 = kv_mem + c3; comp = (n3 - kv_mem) - c3; kv_mem = n3;
+        }
+        kv_mem = simd_sum(kv_mem);
+
+        float delta = (v_val - kv_mem) * beta;
+        st += k4 * delta;
+    }
+
+    rec_states[st_idx] = st;
+}
+
+// Batched Fused LM Head (Tied Q8 Embed) + Per-TG Argmax for M <= 16 rows.
+// 1 row/SG x 4 SGs = 4 rows/TG, reads each weight row ONCE for all M vectors
+// using named float4 register accumulators (zero stack spilling on Apple GPU).
+// Grid: (vocab / 4, 1, 1), Threads: (128, 1, 1)
+kernel void lm_head_argmax_batch_q8(
+    device const uchar  *W      [[buffer(0)]], // [vocab, K] uint8
+    device const uchar  *scales [[buffer(1)]], // [vocab, K/64] bf16
+    device const uchar  *biases [[buffer(2)]], // [vocab, K/64] bf16
+    device const float4 *X      [[buffer(3)]], // [M, K/4]
+    device ArgmaxPair   *pairs  [[buffer(4)]], // [M, num_pairs]
+    constant LMHeadBatchParams &p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int r = int(tgid) * 4 + int(sg);
+    const int M = p.M;
+    const int k4 = p.K >> 2;
+    const int ng = p.K >> 6;
+    const int half_warp = int(lane >> 4);
+
+    device const uchar *w = W + r * p.K;
+    device const uchar *s = scales + (r * ng) * 2;
+    device const uchar *b = biases + (r * ng) * 2;
+
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+    float4 a2 = float4(0.0f);
+    float4 a3 = float4(0.0f);
+
+    // normBuf is allocated for prefillChunkSize (32) rows, so rows 0..15 are always in-bounds.
+    // Reproduce lm_head_argmax_q8's exact `dot(q, x) * sc + x_sum * bi` FP32 evaluation order.
+    #define Q35_LM_ACC_ROW(ACC_COMP, ROW_IDX) do { \
+        float4 xm = Xc[(ROW_IDX) * k4]; \
+        float x_sum = xm.x + xm.y + xm.z + xm.w; \
+        (ACC_COMP) += dot(qf, xm) * sc + x_sum * bi; \
+    } while (0)
+
+    for (int col4 = int(lane), g = half_warp; col4 < k4; col4 += 32, g += 2) {
+        float sc = load_bf16(s, g);
+        float bi = load_bf16(b, g);
+        float4 qf = load_u8x4(w, col4);
+
+        device const float4 *Xc = X + col4;
+        Q35_LM_ACC_ROW(a0.x, 0);
+        Q35_LM_ACC_ROW(a0.y, 1);
+        if (M > 2) {
+            Q35_LM_ACC_ROW(a0.z, 2);
+            Q35_LM_ACC_ROW(a0.w, 3);
+        }
+        if (M > 4) {
+            Q35_LM_ACC_ROW(a1.x, 4);
+            Q35_LM_ACC_ROW(a1.y, 5);
+            Q35_LM_ACC_ROW(a1.z, 6);
+            Q35_LM_ACC_ROW(a1.w, 7);
+        }
+        if (M > 8) {
+            Q35_LM_ACC_ROW(a2.x, 8);
+            Q35_LM_ACC_ROW(a2.y, 9);
+            Q35_LM_ACC_ROW(a2.z, 10);
+            Q35_LM_ACC_ROW(a2.w, 11);
+        }
+        if (M > 12) {
+            Q35_LM_ACC_ROW(a3.x, 12);
+            Q35_LM_ACC_ROW(a3.y, 13);
+            Q35_LM_ACC_ROW(a3.z, 14);
+            Q35_LM_ACC_ROW(a3.w, 15);
+        }
+    }
+    #undef Q35_LM_ACC_ROW
+
+    a0 = simd_sum(a0);
+    if (M > 4)  a1 = simd_sum(a1);
+    if (M > 8)  a2 = simd_sum(a2);
+    if (M > 12) a3 = simd_sum(a3);
+
+    threadgroup float4 sg_v[4][4];
+    if (lane == 0) {
+        sg_v[0][sg] = a0;
+        sg_v[1][sg] = a1;
+        sg_v[2][sg] = a2;
+        sg_v[3][sg] = a3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0 && int(lane) < M) {
+        const int m = int(lane);
+        const int chunk = m >> 2;
+        const int elem = m & 3;
+        const int base_r = int(tgid) * 4;
+        float v0 = sg_v[chunk][0][elem];
+        float v1 = sg_v[chunk][1][elem];
+        float v2 = sg_v[chunk][2][elem];
+        float v3 = sg_v[chunk][3][elem];
+        float bv = v0; int bi = base_r + 0;
+        if (v1 > bv) { bv = v1; bi = base_r + 1; }
+        if (v2 > bv) { bv = v2; bi = base_r + 2; }
+        if (v3 > bv) { bv = v3; bi = base_r + 3; }
+        pairs[m * p.num_pairs + int(tgid)] = ArgmaxPair{ bv, bi };
+    }
+}
+
+// Batched final argmax reduction for M rows (no DecState mutation).
+// Grid: (1, M, 1), Threads: (256, 1, 1)
+kernel void argmax_reduce_batch(
+    device const ArgmaxPair *pairs [[buffer(0)]], // [M, num_pairs]
+    device int              *out_tokens [[buffer(1)]], // [M]
+    constant int &num_pairs        [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const int m = int(tgid.y);
+    device const ArgmaxPair *row_pairs = pairs + m * num_pairs;
+
+    float best_val = -INFINITY;
+    int best_idx = 0;
+    for (int i = int(tid); i < num_pairs; i += 256) {
+        ArgmaxPair p = row_pairs[i];
+        if (p.val > best_val || (p.val == best_val && p.idx < best_idx)) {
+            best_val = p.val;
+            best_idx = p.idx;
+        }
+    }
+
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        float ov = simd_shuffle_down(best_val, offset);
+        int oi = simd_shuffle_down(best_idx, offset);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+
+    threadgroup float sg_val[8];
+    threadgroup int sg_idx[8];
+    if (lane == 0) {
+        sg_val[sg] = best_val;
+        sg_idx[sg] = best_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float fv = sg_val[0];
+        int fi = sg_idx[0];
+        for (int i = 1; i < 8; ++i) {
+            if (sg_val[i] > fv || (sg_val[i] == fv && sg_idx[i] < fi)) {
+                fv = sg_val[i];
+                fi = sg_idx[i];
+            }
+        }
+        out_tokens[m] = fi;
+    }
+}
