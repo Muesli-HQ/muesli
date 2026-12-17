@@ -289,6 +289,8 @@ struct MediaPlaybackControllerTests {
         #expect(!MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(bundleID: "com.spotify.client", pid: 201, currentPID: currentPID, selfBundleID: selfBundle))
         #expect(!MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(bundleID: "com.apple.Music", pid: 202, currentPID: currentPID, selfBundleID: selfBundle))
         #expect(!MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(bundleID: "com.google.Chrome.helper", pid: 203, currentPID: currentPID, selfBundleID: selfBundle))
+        // Full-duplex browser calls (e.g. Google Meet / Zoom web) run input + output and must be excluded.
+        #expect(MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(bundleID: "com.google.Chrome.helper", pid: 203, currentPID: currentPID, selfBundleID: selfBundle, isRunningInput: true))
         #expect(!MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(bundleID: "com.apple.WebKit.GPU", pid: 204, currentPID: currentPID, selfBundleID: selfBundle))
         #expect(!MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(bundleID: nil, pid: 205, currentPID: currentPID, selfBundleID: selfBundle))
     }
@@ -412,6 +414,31 @@ struct MediaPlaybackControllerTests {
         }
         #expect(audiblePeak != nil)
         #expect((audiblePeak ?? 0) >= 0.149)
+
+        // Stereo opposite-polarity channels (+0.25 L, -0.25 R) remain audible when inspected per channel.
+        let stereoFloatFormat = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var stereoOppositePolarity: [Float] = [0.25, -0.25, 0.25, -0.25]
+        let stereoPeak = stereoOppositePolarity.withUnsafeMutableBytes { raw -> Float? in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            return withUnsafePointer(to: &list) {
+                CoreAudioPCMBufferInspector.maxAmplitude(in: $0, format: stereoFloatFormat)
+            }
+        }
+        #expect(stereoPeak != nil)
+        #expect((stereoPeak ?? 0) >= 0.249)
 
         let int16Format = AudioStreamBasicDescription(
             mSampleRate: 48_000,

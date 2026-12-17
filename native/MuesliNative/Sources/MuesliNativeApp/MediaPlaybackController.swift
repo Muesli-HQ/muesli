@@ -74,16 +74,18 @@ enum MediaPlaybackDetectionPolicy {
         return ids
     }()
 
-    /// Filters out Muesli itself, macOS audio/UI/accessibility daemons, and
-    /// dedicated conferencing apps whose audio output must never trigger a
-    /// global media play/pause toggle.
+    /// Filters out Muesli itself, full-duplex capture/call processes (such as
+    /// browser calls on Google Meet or Zoom web), macOS audio/UI/accessibility
+    /// daemons, and dedicated conferencing apps whose audio output must never
+    /// trigger a global media play/pause toggle.
     static func shouldExcludeFromMediaDetection(
         bundleID: String?,
         pid: pid_t,
         currentPID: pid_t,
-        selfBundleID: String? = Bundle.main.bundleIdentifier
+        selfBundleID: String? = Bundle.main.bundleIdentifier,
+        isRunningInput: Bool = false
     ) -> Bool {
-        guard pid > 0, pid != currentPID else { return true }
+        guard pid > 0, pid != currentPID, !isRunningInput else { return true }
         guard let rawBundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawBundleID.isEmpty else {
             return false
@@ -373,13 +375,15 @@ final class CoreAudioActiveOutputInspector: ActiveAudioOutputInspecting {
                   let pid = pidProperty(objectID: objectID) else {
                 continue
             }
+            let isRunningInput = boolProperty(kAudioProcessPropertyIsRunningInput, objectID: objectID)
             let bundleID = stringProperty(kAudioProcessPropertyBundleID, objectID: objectID)
                 ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             guard !MediaPlaybackDetectionPolicy.shouldExcludeFromMediaDetection(
                 bundleID: bundleID,
                 pid: pid,
                 currentPID: currentProcessID,
-                selfBundleID: selfBundleID
+                selfBundleID: selfBundleID,
+                isRunningInput: isRunningInput
             ) else {
                 continue
             }
@@ -527,9 +531,11 @@ enum CoreAudioPCMBufferInspector {
     }
 }
 
-/// Samples a brief mono mixdown of active CoreAudio output processes using a
+/// Samples a brief stereo mixdown of active CoreAudio output processes using a
 /// short-lived private process tap to distinguish genuinely audible playback
 /// from paused browsers/players holding an idle silent audio pipe (#225/#867).
+/// Stereo channels are inspected independently so opposite-polarity signals
+/// cannot cancel out.
 final class CoreAudioOutputEnergyProber: AudioOutputEnergyProbing {
     private static let primaryAggregateUID = "com.muesli.media-playback-probe"
     private static let fallbackAggregateUID = "com.muesli.media-playback-probe-fallback"
@@ -542,7 +548,7 @@ final class CoreAudioOutputEnergyProber: AudioOutputEnergyProbing {
 
     init(
         hasSystemAudioPermission: @escaping () -> Bool = { CoreAudioSystemRecorder.checkSystemAudioPermission() },
-        probeDuration: DispatchTimeInterval = .milliseconds(150),
+        probeDuration: DispatchTimeInterval = .milliseconds(250),
         amplitudeThreshold: Float = CoreAudioPCMBufferInspector.audibleAmplitudeThreshold
     ) {
         self.hasSystemAudioPermission = hasSystemAudioPermission
@@ -570,7 +576,7 @@ final class CoreAudioOutputEnergyProber: AudioOutputEnergyProbing {
             return .unknown
         }
 
-        let tapDesc = CATapDescription(monoMixdownOfProcesses: processObjectIDs)
+        let tapDesc = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
         tapDesc.name = "Muesli Media Playback Probe"
         tapDesc.isPrivate = true
         tapDesc.muteBehavior = .unmuted

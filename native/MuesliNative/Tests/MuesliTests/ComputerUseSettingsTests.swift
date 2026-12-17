@@ -1247,6 +1247,26 @@ struct ComputerUseSettingsTests {
         }
         #expect(settings.first { $0.id == "dictionary_suggestions" }?.requestPermission != nil)
         #expect(settings.first { $0.id == "cua_shortcut" }?.requestPermission != nil)
+        let pauseMedia = try #require(settings.first { $0.id == "pause_media" })
+        #expect(pauseMedia.requestPermission != nil)
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 6, patchVersion: 2)
+        let macOS153 = OperatingSystemVersion(majorVersion: 15, minorVersion: 3, patchVersion: 0)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "on", osVersion: macOS26, hasSystemAudioPermission: { false }) != nil)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "off", osVersion: macOS26, hasSystemAudioPermission: { false }) == nil)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "on", osVersion: macOS26, hasSystemAudioPermission: { true }) == nil)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "on", osVersion: macOS153, hasSystemAudioPermission: { false }) == nil)
+        controller.testingPermissionSnapshot = denied
+        if MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
+            #expect(pauseMedia.availability("on", source: .voice) != nil)
+            #expect(pauseMedia.availability("off", source: .voice) == nil)
+            #expect(pauseMedia.availability("on", source: .manualUI) == nil)
+        }
+        controller.testingPermissionSnapshot = OnboardingPermissionSnapshot(
+            microphone: true, accessibility: true, inputMonitoring: true,
+            systemAudio: true, screenRecording: false
+        )
+        #expect(pauseMedia.availability("on", source: .voice) == nil)
+        controller.testingPermissionSnapshot = nil
         #expect(settings.first { $0.id == "bodhan_output" }?.choices.map(\.id) == BodhanOutputMode.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "bodhan_language" }?.choices.map(\.id) == BodhanLanguage.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "whisper_language" }?.choices.map(\.id) == WhisperKitLanguage.allCases.map(\.rawValue))

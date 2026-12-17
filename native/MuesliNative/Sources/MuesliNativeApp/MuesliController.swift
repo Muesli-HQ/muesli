@@ -3964,6 +3964,32 @@ public final class MuesliController: NSObject {
         return allowed ? nil : "Grant the required microphone, Accessibility and Input Monitoring permissions in Settings first."
     }
 
+    func pauseMediaVoicePrerequisite(
+        value: String,
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        hasSystemAudioPermission: (() -> Bool)? = nil
+    ) -> String? {
+        guard value == "on",
+              MediaPlaybackDetectionPolicy.requiresCoreAudioProbe(for: osVersion) else {
+            return nil
+        }
+        let granted: Bool
+        if let hasSystemAudioPermission {
+            granted = hasSystemAudioPermission()
+        } else {
+            #if DEBUG
+            if let testingPermissionSnapshot {
+                granted = testingPermissionSnapshot.systemAudio
+            } else {
+                granted = CoreAudioSystemRecorder.checkSystemAudioPermission()
+            }
+            #else
+            granted = CoreAudioSystemRecorder.checkSystemAudioPermission()
+            #endif
+        }
+        return granted ? nil : "Grant System Audio permission in Settings → General before enabling Pause media during dictation on macOS 15.4+."
+    }
+
     func showPermissionsSettings() {
         appState.selectedSettingsPane = .general
         appState.requestsPermissionsSettings = true
