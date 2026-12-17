@@ -296,7 +296,12 @@ case "${shard}" in
       DiagnosticIncidentTests
       DictationAudioRouteControllerTests
       MeetingContactIdentityTests
+      MeetingContactIndexTests
       MeetingContactResolverTests
+      ActiveSpeakerHighlightDetectorTests
+      SpeakerNameResolverTests
+      MeetingSpeakerAttributionStoreTests
+      MeetingSpeakerIntegrationTests
       MeetingDetectorTests
       MeetingParticipantStoreTests
       MeetingProcessingStageTests
