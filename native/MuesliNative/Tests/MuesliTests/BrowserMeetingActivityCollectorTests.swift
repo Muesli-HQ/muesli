@@ -570,42 +570,52 @@ struct BrowserMeetingActivityCollectorTests {
         #expect(second.map(\.normalizedID) == ["googleMeet:meet.google.com/abc-defg-hij"])
     }
 
-    @Test("browser probe scope skips muted browsers in discovery mode but preserves active source liveness")
-    func browserProbeScopeSkipsMutedBrowsersInDiscoveryOnly() {
-        let safari = RunningAppSnapshot(
-            bundleID: "com.apple.Safari",
-            appName: "Safari",
-            processIdentifier: 43,
-            isActive: false
-        )
-        let apps = [chrome(isActive: true), safari]
+    @Test("ScriptingBridge bridge releases intermediate proxies when a later KVC getter throws")
+    func scriptingBridgeReleasesProxiesWhenGetterThrows() {
+        weak var weakBrowser: MockScriptingBridgeBrowser?
+        weak var weakWindow: NSObject?
+        weak var weakTab: NSObject?
 
-        let discoveryApps = MeetingBrowserProbeScope.filter(
-            apps,
-            monitoringMode: .discovery,
-            mutedBundleIDs: ["com.apple.Safari"]
-        )
-        #expect(discoveryApps.map(\.bundleID) == ["com.google.Chrome"])
+        autoreleasepool {
+            let throwingWindow = NSObject()
+            let browser = MockScriptingBridgeBrowser(windows: [throwingWindow])
+            weakBrowser = browser
+            weakWindow = throwingWindow
 
-        let source = MeetingAutoStopSource(
-            candidate: MeetingCandidate(
-                id: "safari:meet",
-                platform: .googleMeet,
-                appName: "Safari",
-                url: "https://meet.google.com/abc-defg-hij",
-                evidence: [.browserURL],
-                startedAt: now,
-                meetingTitle: nil,
-                sourceBundleID: "com.apple.Safari",
-                sourcePID: 43
+            let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+                browser,
+                bundleID: "com.google.Chrome"
             )
-        )
-        let livenessApps = MeetingBrowserProbeScope.filter(
-            apps,
-            monitoringMode: .sourceLiveness(sessionID: 1, source: source),
-            mutedBundleIDs: ["com.apple.Safari"]
-        )
-        #expect(livenessApps.map(\.bundleID) == ["com.apple.Safari"])
+            guard case .exception(let name, _) = result else {
+                Issue.record("Expected .exception on missing activeTab, got \(result)")
+                return
+            }
+            #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+        }
+        #expect(weakBrowser == nil)
+        #expect(weakWindow == nil)
+
+        autoreleasepool {
+            let throwingTab = NSObject()
+            let window = MockChromiumWindow(activeTab: throwingTab)
+            let browser = MockScriptingBridgeBrowser(windows: [window])
+            weakBrowser = browser
+            weakWindow = window
+            weakTab = throwingTab
+
+            let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+                browser,
+                bundleID: "com.google.Chrome"
+            )
+            guard case .exception(let name, _) = result else {
+                Issue.record("Expected .exception on missing URL, got \(result)")
+                return
+            }
+            #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+        }
+        #expect(weakBrowser == nil)
+        #expect(weakWindow == nil)
+        #expect(weakTab == nil)
     }
 
     @Test("live PID ScriptingBridge probe against non-scriptable process catches real SBObject NSUndefinedKeyException")

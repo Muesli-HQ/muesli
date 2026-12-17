@@ -34,29 +34,38 @@ MuesliScriptingBridgeTabURLResult *MuesliScriptingBridgeReadActiveTabURLFromObje
     NSString *tabKey
 ) {
     MuesliScriptingBridgeTabURLResult *result = [[MuesliScriptingBridgeTabURLResult alloc] init];
-    @try {
-        id windowsObj = [browser valueForKey:@"windows"];
-        if (![windowsObj isKindOfClass:[NSArray class]]) {
-            return result;
+    // Objective-C ARC does not emit exception-unwind releases by default
+    // (-fobjc-arc-exceptions is off). Hoist strong locals outside @try, clear
+    // them in @finally, and drain temporaries in @autoreleasepool so repeated
+    // throwing probes never leak proxies.
+    @autoreleasepool {
+        id windowsObj = nil;
+        id frontWindow = nil;
+        id activeTab = nil;
+        id urlObj = nil;
+        @try {
+            windowsObj = [browser valueForKey:@"windows"];
+            if ([windowsObj isKindOfClass:[NSArray class]]) {
+                frontWindow = [(NSArray *)windowsObj firstObject];
+                if (frontWindow != nil && frontWindow != (id)[NSNull null] && [frontWindow isKindOfClass:[NSObject class]]) {
+                    activeTab = [(NSObject *)frontWindow valueForKey:tabKey];
+                    if (activeTab != nil && activeTab != (id)[NSNull null] && [activeTab isKindOfClass:[NSObject class]]) {
+                        urlObj = [(NSObject *)activeTab valueForKey:@"URL"];
+                        if ([urlObj isKindOfClass:[NSString class]]) {
+                            result.url = (NSString *)urlObj;
+                        }
+                    }
+                }
+            }
+        } @catch (NSException *exception) {
+            result.exceptionName = exception.name ?: @"NSException";
+            result.exceptionReason = exception.reason ?: exception.name ?: @"Unknown Objective-C exception";
+        } @finally {
+            urlObj = nil;
+            activeTab = nil;
+            frontWindow = nil;
+            windowsObj = nil;
         }
-
-        id frontWindow = [(NSArray *)windowsObj firstObject];
-        if (frontWindow == nil || frontWindow == (id)[NSNull null] || ![frontWindow isKindOfClass:[NSObject class]]) {
-            return result;
-        }
-
-        id activeTab = [(NSObject *)frontWindow valueForKey:tabKey];
-        if (activeTab == nil || activeTab == (id)[NSNull null] || ![activeTab isKindOfClass:[NSObject class]]) {
-            return result;
-        }
-
-        id urlObj = [(NSObject *)activeTab valueForKey:@"URL"];
-        if ([urlObj isKindOfClass:[NSString class]]) {
-            result.url = (NSString *)urlObj;
-        }
-    } @catch (NSException *exception) {
-        result.exceptionName = exception.name ?: @"NSException";
-        result.exceptionReason = exception.reason ?: exception.name ?: @"Unknown Objective-C exception";
     }
     return result;
 }
@@ -67,21 +76,26 @@ MuesliScriptingBridgeTabURLResult *MuesliScriptingBridgeReadActiveTabURLForPID(
     NSInteger timeoutTicks,
     id<SBApplicationDelegate> _Nullable delegate
 ) {
-    MuesliScriptingBridgeTabURLResult *result = [[MuesliScriptingBridgeTabURLResult alloc] init];
-    @try {
-        SBApplication *browser = [SBApplication applicationWithProcessIdentifier:processIdentifier];
-        if (browser == nil || !browser.isRunning) {
-            return result;
+    MuesliScriptingBridgeTabURLResult *result = nil;
+    @autoreleasepool {
+        SBApplication *browser = nil;
+        @try {
+            browser = [SBApplication applicationWithProcessIdentifier:processIdentifier];
+            if (browser != nil && browser.isRunning) {
+                browser.delegate = delegate;
+                browser.timeout = timeoutTicks;
+                result = MuesliScriptingBridgeReadActiveTabURLFromObject(browser, tabKey);
+            }
+        } @catch (NSException *exception) {
+            MuesliScriptingBridgeTabURLResult *failure = [[MuesliScriptingBridgeTabURLResult alloc] init];
+            failure.exceptionName = exception.name ?: @"NSException";
+            failure.exceptionReason = exception.reason ?: exception.name ?: @"Unknown Objective-C exception";
+            result = failure;
+        } @finally {
+            browser = nil;
         }
-
-        browser.delegate = delegate;
-        browser.timeout = timeoutTicks;
-        return MuesliScriptingBridgeReadActiveTabURLFromObject(browser, tabKey);
-    } @catch (NSException *exception) {
-        result.exceptionName = exception.name ?: @"NSException";
-        result.exceptionReason = exception.reason ?: exception.name ?: @"Unknown Objective-C exception";
     }
-    return result;
+    return result ?: [[MuesliScriptingBridgeTabURLResult alloc] init];
 }
 
 id _Nullable MuesliObjCPerformObjectSelector(
@@ -89,6 +103,7 @@ id _Nullable MuesliObjCPerformObjectSelector(
     SEL selector,
     NSError * _Nullable * _Nullable outError
 ) {
+    NSString *selectorName = nil;
     @try {
         Class cls = object_getClass(object);
         if (cls == Nil) {
@@ -102,10 +117,11 @@ id _Nullable MuesliObjCPerformObjectSelector(
         if (encoding == NULL || encoding[0] != '@') {
             return nil;
         }
-        NSString *selectorName = NSStringFromSelector(selector);
+        selectorName = NSStringFromSelector(selector);
         if (selectorName == nil || MuesliSelectorHasOwningPrefix(selectorName)) {
             return nil;
         }
+        selectorName = nil;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         return [object performSelector:selector];
@@ -121,5 +137,7 @@ id _Nullable MuesliObjCPerformObjectSelector(
                                         }];
         }
         return nil;
+    } @finally {
+        selectorName = nil;
     }
 }

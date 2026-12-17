@@ -547,7 +547,6 @@ private actor MeetingDetectionService {
             runningApps: context.runningApps,
             foregroundBundleID: context.foregroundBundleID,
             monitoringMode: context.monitoringMode,
-            mutedBundleIDs: context.mutedBundleIDs,
             refreshBrowserMeetings: refreshDecision.refreshBrowserMeetings,
             refreshPolicy: refreshPolicy,
             refreshState: signalRefreshState,
@@ -1045,7 +1044,6 @@ private actor MeetingSignalCollector {
         runningApps: [RunningAppSnapshot],
         foregroundBundleID: String?,
         monitoringMode: MeetingMonitoringMode,
-        mutedBundleIDs: Set<String>,
         refreshBrowserMeetings: Bool,
         refreshPolicy: MeetingSignalRefreshPolicy,
         refreshState: MeetingSignalRefreshState,
@@ -1053,10 +1051,9 @@ private actor MeetingSignalCollector {
     ) async -> MeetingCollectedSignals {
         var activeTabFallbackAttemptedBundleIDs = Set<String>()
         let browserStart = Date()
-        let browserProbeApps = MeetingBrowserProbeScope.filter(
+        let browserProbeApps = scopedBrowserProbeApps(
             runningApps,
-            monitoringMode: monitoringMode,
-            mutedBundleIDs: mutedBundleIDs
+            monitoringMode: monitoringMode
         )
         let browserMeetings = await browserCollector.collect(
             runningApps: browserProbeApps,
@@ -1094,21 +1091,16 @@ private actor MeetingSignalCollector {
         return processIDs
     }
 
-}
-
-enum MeetingBrowserProbeScope {
-    static func filter(
+    private func scopedBrowserProbeApps(
         _ apps: [RunningAppSnapshot],
-        monitoringMode: MeetingMonitoringMode,
-        mutedBundleIDs: Set<String>
+        monitoringMode: MeetingMonitoringMode
     ) -> [RunningAppSnapshot] {
-        if case .sourceLiveness(_, let source) = monitoringMode,
-           let sourceBundleID = source.sourceBundleID {
-            return apps.filter { MeetingAutoStopPolicy.bundleIDsReferToSameApp($0.bundleID, sourceBundleID) }
-        }
-        guard !mutedBundleIDs.isEmpty else {
+        guard case .sourceLiveness(_, let source) = monitoringMode,
+              let sourceBundleID = source.sourceBundleID else {
             return apps
         }
-        return apps.filter { !mutedBundleIDs.contains($0.bundleID) }
+        return apps.filter { MeetingAutoStopPolicy.bundleIDsReferToSameApp($0.bundleID, sourceBundleID) }
     }
+
+
 }
