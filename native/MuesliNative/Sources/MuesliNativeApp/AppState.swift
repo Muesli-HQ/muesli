@@ -413,6 +413,7 @@ final class AppState {
     var selectedSettingsPane: SettingsPane = .general
     var requestsMCPSettings = false
     var requestsPermissionsSettings = false
+    var requestsMeetingContextSettings = false
     var requestsTimeTurnerSetup = false
     var requestsTimeTurnerPermissionSetup = false
     var selectedModelsCategory: ModelsCategory = .dictation
