@@ -613,8 +613,8 @@ public final class MuesliController: NSObject {
     }()
     private let featureTourStore = FeatureTourStore()
     private var isFeatureTourPresentationQueued = false
-    var updaterController: SPUStandardUpdaterController?
-    private let updateFocusRecovery = SparkleUpdateFocusRecovery()
+    var updater: SPUUpdater?
+    var sparkleUpdateDelegate: SparkleUpdateDelegate?
     private var busyStatusGeneration = 0
 
     let appState = AppState()
@@ -7224,6 +7224,14 @@ public final class MuesliController: NSObject {
         openHistoryWindow(tab: .settings)
     }
 
+    @objc func openAboutTab() {
+        openHistoryWindow(tab: .about)
+    }
+
+    func refreshStatusBar() {
+        statusBarController?.refresh()
+    }
+
     @objc func focusSearchField() {
         guard ensureOnboardingBeforeDashboard() else { return }
         presentHistoryWindow()
@@ -7232,40 +7240,63 @@ public final class MuesliController: NSObject {
         }
     }
 
+    @objc func performUpdateAction() {
+        SparkleUpdatePresentation.afterMenuTracking { [weak self] in
+            self?.executePendingUpdateAction()
+        }
+    }
+
     @objc func checkForUpdates() {
-        updateFocusRecovery.cancel()
         // NSMenu may restore the dashboard's key window as tracking ends.
-        // Let that finish before Sparkle presents or refocuses its own UI.
+        // Let that finish before updating UI or starting a check.
         SparkleUpdatePresentation.afterMenuTracking { [weak self] in
             self?.presentStandardUpdateCheck()
         }
     }
 
-    private func presentStandardUpdateCheck() {
-        guard let updaterController else {
-            appState.sparkleUpdateStatus = .disabled(message: "Update checks are disabled for this build.")
+    private func executePendingUpdateAction() {
+        if let sparkleUpdateDelegate, sparkleUpdateDelegate.performPendingAction() {
+            // If we just kicked off a download/extraction from the menu bar,
+            // surface About so the user can watch live progress in-app.
+            if case .downloading = appState.sparkleUpdateStatus {
+                openAboutTab()
+            } else if case .downloaded = appState.sparkleUpdateStatus {
+                openAboutTab()
+            }
             return
         }
-        activateApplicationForSparkle()
-        // Always enter Sparkle's standard path. Sparkle uses this same call to
-        // refocus existing updater UI, so local availability gates would make
-        // in-app buttons less reliable than the status-bar action.
-        updaterController.checkForUpdates(nil)
-        focusUpdaterWindowsAfterUpdateAction()
+        presentStandardUpdateCheck()
     }
 
-    private func focusUpdaterWindowsAfterUpdateAction() {
-        updateFocusRecovery.start { [weak self] in
-            guard let self else { return true }
-            let windows = NSApplication.shared.windows.filter(SparkleUpdatePresentation.isUpdaterWindow)
-            guard !windows.isEmpty else { return false }
-            self.activateApplicationForSparkle()
-            for window in windows {
-                if window.isMiniaturized { window.deminiaturize(nil) }
-                window.makeKeyAndOrderFront(nil)
-            }
-            return true
+    private func presentStandardUpdateCheck() {
+        if let sparkleUpdateDelegate, sparkleUpdateDelegate.hasPendingRestartAction {
+            openAboutTab()
+            return
         }
+        guard let updater else {
+            appState.sparkleUpdateStatus = .disabled(message: "Update checks are disabled for this build.")
+            statusBarController?.refresh()
+            return
+        }
+        // When Sparkle is downloading the appcast or an update silently in the
+        // background, `checkForUpdates()` is a silent no-op while
+        // `sessionInProgress == true && !canCheckForUpdates`. Surface live
+        // status in About instead of letting the user's click do nothing.
+        if updater.sessionInProgress && !updater.canCheckForUpdates {
+            switch appState.sparkleUpdateStatus {
+            case .downloading, .downloaded, .checking, .installing:
+                break
+            default:
+                appState.sparkleUpdateStatus = .checking
+                statusBarController?.refresh()
+            }
+            openAboutTab()
+            return
+        }
+        // Sparkle uses our non-modal `SPUUserDriver` (`SparkleUpdateDelegate`),
+        // so update status, progress, up-to-date, and errors render inside
+        // Muesli's own UI without ever calling `NSAlert.runModal()`.
+        updater.checkForUpdates()
     }
 
     private func showBusyStatus(_ message: String, restoring previousStatus: SparkleUpdateStatus) {
@@ -7287,14 +7318,6 @@ public final class MuesliController: NSObject {
             return .idle
         }
         return status
-    }
-
-    @MainActor
-    private func activateApplicationForSparkle() {
-        // Sparkle UI is opened from an LSUIElement menu-bar app. This is a
-        // user-initiated update action, so use strong activation even though
-        // AppKit deprecated the argumented API on macOS 14.
-        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     @objc func quitApp() {

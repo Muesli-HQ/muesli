@@ -127,11 +127,13 @@ enum SparkleUpdateStatus: Equatable {
     case checking
     case busy(message: String)
     case available(version: String)
+    case downloading(version: String, progress: Double? = nil)
     case downloaded(version: String)
+    case readyToRestart(version: String)
     case installing(version: String)
     case upToDate
     case disabled(message: String)
-    case failed(message: String)
+    case failed(message: String, showManualDownload: Bool = false)
 }
 
 enum ICloudBridgeState: Equatable {
@@ -275,6 +277,7 @@ final class AppState {
     var availableEventKitCalendars: [AvailableCalendar] = []
     var sparkleUpdateStatus: SparkleUpdateStatus = .idle
     var sparkleLastCheckedAt: Date?
+    var automaticallyDownloadsUpdates: Bool = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
     var iCloudSyncStatus: String?
     var isICloudSyncInProgress: Bool = false
     var isICloudBridgeActivationPending: Bool = false

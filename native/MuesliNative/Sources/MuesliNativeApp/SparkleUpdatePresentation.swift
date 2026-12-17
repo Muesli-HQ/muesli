@@ -1,8 +1,98 @@
 import AppKit
 import Sparkle
 
+enum SparkleUpdatePreferences {
+    static let automaticDownloadsKey = "SUAutomaticallyUpdate"
+
+    static func automaticallyDownloadsUpdates(
+        defaults: UserDefaults = .standard,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> Bool {
+        if defaults.object(forKey: automaticDownloadsKey) != nil {
+            return defaults.bool(forKey: automaticDownloadsKey)
+        }
+        if let plistValue = infoDictionary?[automaticDownloadsKey] as? Bool {
+            return plistValue
+        }
+        return true
+    }
+
+    static func isAutomaticDownloadsManaged(defaults: UserDefaults = .standard) -> Bool {
+        defaults.objectIsForced(forKey: automaticDownloadsKey)
+    }
+}
+
+struct SparklePendingUpdateMenuItem: Equatable {
+    let title: String
+    let symbolName: String
+    let isEnabled: Bool
+    let isRestart: Bool
+}
+
 @MainActor
 enum SparkleUpdatePresentation {
+    static func formattedVersion(_ version: String) -> String {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return trimmed
+        }
+        return "v\(trimmed)"
+    }
+
+    static func showsStatusBarUpdateBadge(for status: SparkleUpdateStatus) -> Bool {
+        switch status {
+        case .available, .downloading, .downloaded, .readyToRestart:
+            return true
+        case .idle, .checking, .busy, .installing, .upToDate, .disabled, .failed:
+            return false
+        }
+    }
+
+    static func pendingMenuItem(for status: SparkleUpdateStatus) -> SparklePendingUpdateMenuItem? {
+        switch status {
+        case .readyToRestart(let version):
+            return SparklePendingUpdateMenuItem(
+                title: "Restart to Update (\(formattedVersion(version)))",
+                symbolName: "arrow.up.circle.fill",
+                isEnabled: true,
+                isRestart: true
+            )
+        case .available(let version):
+            return SparklePendingUpdateMenuItem(
+                title: "Update Available (\(formattedVersion(version)))…",
+                symbolName: "arrow.up.circle.fill",
+                isEnabled: true,
+                isRestart: false
+            )
+        case .downloaded(let version):
+            return SparklePendingUpdateMenuItem(
+                title: "Install Update (\(formattedVersion(version)))…",
+                symbolName: "arrow.up.circle.fill",
+                isEnabled: true,
+                isRestart: false
+            )
+        case .downloading(let version, let progress):
+            let suffix: String
+            if let progress {
+                let percent = Int((max(0, min(1, progress)) * 100).rounded())
+                suffix = " (\(formattedVersion(version)) — \(percent)%)"
+            } else if !version.isEmpty {
+                suffix = " (\(formattedVersion(version)))"
+            } else {
+                suffix = ""
+            }
+            return SparklePendingUpdateMenuItem(
+                title: "Downloading Update\(suffix)…",
+                symbolName: "arrow.up.circle",
+                isEnabled: false,
+                isRestart: false
+            )
+        case .idle, .checking, .busy, .installing, .upToDate, .disabled, .failed:
+            return nil
+        }
+    }
+
     static func afterMenuTracking(_ action: @escaping @MainActor @Sendable () -> Void) {
         // Unlike dispatching to the main queue, a default-mode block cannot
         // run inside NSMenu's event-tracking loop.
@@ -24,6 +114,16 @@ enum SparkleUpdatePresentation {
         return belongsToSparkle(type(of: window)) || window.windowController.map {
             belongsToSparkle(type(of: $0))
         } == true
+    }
+
+    static func bringToFront(_ window: NSWindow) {
+        // Ensure a Sparkle dialog previously shown on another Space moves onto
+        // the user's current Space instead of staying stranded off-screen.
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
     }
 }
 

@@ -66,6 +66,15 @@ struct UpdateFailureGuidanceTests {
         #expect(!UpdateFailureGuidance.shouldShowFallback(for: error))
     }
 
+    @Test("classifies Sparkle installation cancelled error separately from failure")
+    func classifiesInstallationCancelledError() {
+        let cancelled = NSError(domain: SUSparkleErrorDomain, code: 4007)
+        let other = NSError(domain: SUSparkleErrorDomain, code: 4005)
+
+        #expect(UpdateFailureGuidance.isUserCancelledError(cancelled))
+        #expect(!UpdateFailureGuidance.isUserCancelledError(other))
+    }
+
     @Test("does not show fallback for unrelated errors")
     func hidesFallbackForUnrelatedErrors() {
         let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
@@ -76,65 +85,305 @@ struct UpdateFailureGuidanceTests {
 
 @Suite("Update action routing")
 struct UpdateActionRoutingTests {
-    @Test("status-bar update action enters the standard Sparkle UI")
+    @Test("status-bar update actions route through MuesliController after menu tracking")
     func statusBarUpdateActionUsesStandardSparkleFlow() throws {
         let source = try muesliControllerSource()
         let statusBarSource = try statusBarControllerSource()
 
         #expect(source.contains("SparkleUpdatePresentation.afterMenuTracking { [weak self] in"))
         #expect(source.contains("self?.presentStandardUpdateCheck()"))
+        #expect(source.contains("self?.executePendingUpdateAction()"))
         #expect(statusBarSource.contains("#selector(MuesliController.checkForUpdates)"))
+        #expect(statusBarSource.contains("#selector(MuesliController.performUpdateAction)"))
         #expect(statusBarSource.contains("item.target = controller"))
-        #expect(statusBarSource.contains("item.isEnabled = controller.updaterController != nil"))
         #expect(!statusBarSource.contains("#selector(SPUStandardUpdaterController.checkForUpdates(_:))"))
         #expect(!source.contains("func retryUpdateCheck()"))
         #expect(!source.contains("checkForUpdateInformation()"))
     }
 
-    @Test("standard update presentation does not preflight canCheckForUpdates")
-    func standardUpdatePresentationLetsSparkleRefocusExistingUI() throws {
+    @Test("standard update presentation uses non-modal SPUUpdater without runModal stalls")
+    func standardUpdatePresentationHandlesAllStates() throws {
         let source = try muesliControllerSource()
+        let appDelegate = try appDelegateSource()
 
-        #expect(source.contains("updaterController.checkForUpdates(nil)"))
-        #expect(source.contains("focusUpdaterWindowsAfterUpdateAction()"))
-        #expect(try index(of: "updaterController.checkForUpdates(nil)", in: source) <
-            index(of: "focusUpdaterWindowsAfterUpdateAction()", in: source))
-        #expect(source.contains("activateApplicationForSparkle()"))
-        #expect(!source.contains("canCheckForUpdates"))
+        #expect(source.contains("if let sparkleUpdateDelegate, sparkleUpdateDelegate.hasPendingRestartAction"))
+        #expect(source.contains("if updater.sessionInProgress && !updater.canCheckForUpdates"))
+        #expect(source.contains("updater.checkForUpdates()"))
+        #expect(appDelegate.contains("final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver"))
+        #expect(appDelegate.contains("userDriver: sparkleUpdateDelegate"))
+        #expect(!appDelegate.contains("SPUStandardUpdaterController"))
+        #expect(!appDelegate.contains("SPUStandardUserDriverDelegate"))
         #expect(!source.contains("func installAvailableUpdate()"))
         #expect(!source.contains("restoreStaleUpdateCheck(generation: generation, to: restoreStatus)"))
-        #expect(!source.contains("""
-        DispatchQueue.main.async { [weak self] in
-            updaterController.checkForUpdates(nil)
-        """))
     }
 
-    @Test("About page does not expose unreliable in-app install controls")
-    func aboutPageUsesMenuBarGuidanceOnly() throws {
+    @Test("About page exposes direct update and restart actions without coupling to MuesliController")
+    func aboutPageExposesDirectUpdateActions() throws {
         let source = try aboutViewSource()
 
-        #expect(source.contains("Use the menu bar icon > Check for Updates..."))
         #expect(!source.contains("let controller: MuesliController"))
-        #expect(!source.contains("controller.checkForUpdates()"))
-        #expect(!source.contains("Install Update"))
-        #expect(!source.contains("Finish Update"))
-        #expect(!source.contains("retryUpdateCheck()"))
-        #expect(!source.contains("installAvailableUpdate()"))
-        #expect(!source.contains("performUpdateAction"))
+        #expect(!source.contains("Use the menu bar icon > Check for Updates..."))
+        #expect(source.contains("let onCheckForUpdates: () -> Void"))
+        #expect(source.contains("let onPerformUpdateAction: () -> Void"))
+        #expect(source.contains("Restart to Update"))
+        #expect(source.contains("Update Now"))
+        #expect(source.contains("Download Manually"))
+        #expect(source.contains("Check Now"))
     }
 
-    @Test("Sidebar update badge is status-only and does not start updates")
-    func sidebarUpdateBadgeIsStatusOnly() throws {
+    @Test("Sidebar update badge reflects available and ready-to-restart states")
+    func sidebarUpdateBadgeReflectsPendingStates() throws {
         let source = try sidebarViewSource()
 
         #expect(source.contains("private var pendingUpdateCTA: UpdateCTA?"))
+        #expect(source.contains("case .readyToRestart(let version):"))
+        #expect(source.contains("label: \"Restart\""))
         #expect(source.contains("label: \"Update\""))
-        #expect(source.contains("Open About for update instructions"))
-        #expect(!source.contains("if updateCTA != nil"))
-        #expect(!source.contains("Update Now"))
         #expect(!source.contains("controller.checkForUpdates()"))
-        #expect(!source.contains("Open About to install the update"))
-        #expect(!source.contains("Open About to finish installing the update"))
+    }
+
+    @Test("Info.plist enables automatic Sparkle checks and background downloads")
+    func buildScriptEnablesAutomaticBackgroundUpdates() throws {
+        let buildScript = try buildNativeAppScriptSource()
+
+        #expect(buildScript.contains("<key>SUEnableAutomaticChecks</key>"))
+        #expect(buildScript.contains("<key>SUAutomaticallyUpdate</key>"))
+    }
+
+    @Test("pending update menu item formatting covers all lifecycle states")
+    @MainActor
+    func pendingMenuItemFormatting() {
+        #expect(SparkleUpdatePresentation.formattedVersion("0.8.8") == "v0.8.8")
+        #expect(SparkleUpdatePresentation.formattedVersion("v0.8.8") == "v0.8.8")
+
+        let ready = SparkleUpdatePresentation.pendingMenuItem(for: .readyToRestart(version: "0.8.8"))
+        #expect(ready?.title == "Restart to Update (v0.8.8)")
+        #expect(ready?.isEnabled == true)
+        #expect(ready?.isRestart == true)
+
+        let available = SparkleUpdatePresentation.pendingMenuItem(for: .available(version: "0.8.8"))
+        #expect(available?.title == "Update Available (v0.8.8)…")
+        #expect(available?.isEnabled == true)
+        #expect(available?.isRestart == false)
+
+        let downloaded = SparkleUpdatePresentation.pendingMenuItem(for: .downloaded(version: "0.8.8"))
+        #expect(downloaded?.title == "Install Update (v0.8.8)…")
+        #expect(downloaded?.isEnabled == true)
+
+        let downloading = SparkleUpdatePresentation.pendingMenuItem(for: .downloading(version: "0.8.8", progress: 0.42))
+        #expect(downloading?.title == "Downloading Update (v0.8.8 — 42%)…")
+        #expect(downloading?.isEnabled == false)
+
+        #expect(SparkleUpdatePresentation.pendingMenuItem(for: .idle) == nil)
+        #expect(SparkleUpdatePresentation.pendingMenuItem(for: .upToDate) == nil)
+        #expect(SparkleUpdatePresentation.pendingMenuItem(for: .checking) == nil)
+    }
+
+    @Test("Sparkle user driver handles up-to-date, errors, download progress, and restart retries without blocking")
+    @MainActor
+    func sparkleUserDriverIsNonModalAndComplete() {
+        let appState = AppState()
+        let delegate = SparkleUpdateDelegate()
+        var statusChanges = 0
+        var openedAboutCount = 0
+        delegate.appState = appState
+        delegate.onStatusChanged = { statusChanges += 1 }
+        delegate.onOpenAbout = { openedAboutCount += 1 }
+
+        // 1. Up-to-date check acknowledges immediately without NSAlert.runModal()
+        delegate.showUserInitiatedUpdateCheck(cancellation: {})
+        #expect(appState.sparkleUpdateStatus == .checking)
+        var upToDateAcknowledged = false
+        let noUpdateError = NSError(domain: SUSparkleErrorDomain, code: 1001)
+        delegate.showUpdateNotFoundWithError(noUpdateError) {
+            upToDateAcknowledged = true
+        }
+        #expect(upToDateAcknowledged)
+        #expect(appState.sparkleUpdateStatus == .upToDate)
+        #expect(openedAboutCount == 1)
+
+        // 2. Download progress updates and ready-to-install reply triggers cleanly
+        delegate.showDownloadInitiated(cancellation: {})
+        delegate.showDownloadDidReceiveExpectedContentLength(100)
+        delegate.showDownloadDidReceiveData(ofLength: 50)
+        if case .downloading(_, let progress) = appState.sparkleUpdateStatus {
+            #expect(progress == 0.5)
+        } else {
+            Issue.record("Expected downloading status with 50% progress")
+        }
+
+        var readyChoice: SPUUserUpdateChoice?
+        delegate.showReady { choice in
+            readyChoice = choice
+        }
+        #expect(delegate.hasPendingRestartAction)
+        #expect(delegate.performPendingAction())
+        #expect(readyChoice == .install)
+
+        // 3. Cancelled termination restores readyToRestart and supports retry
+        var retryCalls = 0
+        delegate.showInstallingUpdate(withApplicationTerminated: false) {
+            retryCalls += 1
+        }
+        delegate.noteTerminationCancelled()
+        if case .readyToRestart = appState.sparkleUpdateStatus {
+            // Expected
+        } else {
+            Issue.record("Expected readyToRestart after termination cancellation")
+        }
+        #expect(delegate.invokePendingImmediateInstall())
+        #expect(retryCalls == 1)
+
+        // 4. Staged background immediate install handler survives retries
+        var installInvocations = 0
+        delegate.recordPendingImmediateInstall(version: "0.8.8") {
+            installInvocations += 1
+        }
+        #expect(delegate.hasPendingImmediateInstall)
+        #expect(delegate.pendingImmediateInstallVersion == "0.8.8")
+        #expect(appState.sparkleUpdateStatus == .readyToRestart(version: "0.8.8"))
+        #expect(delegate.invokePendingImmediateInstall())
+        #expect(delegate.invokePendingImmediateInstall())
+        #expect(installInvocations == 2)
+        #expect(statusChanges > 0)
+
+        // 5. Error acknowledges immediately and flags install-stage errors for manual download CTA
+        var errorAcknowledged = false
+        let installError = NSError(domain: SUSparkleErrorDomain, code: 4005, userInfo: [NSLocalizedDescriptionKey: "Install failed"])
+        delegate.showUpdaterError(installError) {
+            errorAcknowledged = true
+        }
+        #expect(errorAcknowledged)
+        #expect(appState.sparkleUpdateStatus == .failed(message: "Install failed", showManualDownload: true))
+    }
+
+    @Test("Status bar menu places pending update first and toggles green update badge")
+    @MainActor
+    func statusBarMenuInsertsPendingUpdateFirstAndShowsBadge() throws {
+        let runtime = try RuntimePaths.resolve()
+        let controller = MuesliController(runtime: runtime)
+        let delegate = SparkleUpdateDelegate()
+        delegate.appState = controller.appState
+        controller.sparkleUpdateDelegate = delegate
+
+        let menu = NSMenu()
+        let statusBar = StatusBarController(controller: controller, runtime: runtime, menu: menu)
+
+        // Idle: no pending item at top, green badge hidden
+        controller.appState.sparkleUpdateStatus = .idle
+        statusBar.refresh()
+        statusBar.menuNeedsUpdate(menu)
+        #expect(!statusBar.isUpdateBadgeVisibleForTesting)
+        #expect(!SparkleUpdatePresentation.showsStatusBarUpdateBadge(for: .idle))
+        #expect(menu.items.first?.action != #selector(MuesliController.performUpdateAction))
+        let idleTitles = menu.items.map(\.title)
+        let idleCheckIndex = try #require(idleTitles.firstIndex(of: "Check for Updates…"))
+        #expect(idleCheckIndex > 0)
+        #expect(idleTitles[idleCheckIndex - 1] == "What's New in muesli")
+
+        // Ready to restart: Restart to Update is the very first menu item with separator below, green badge visible
+        var invoked = 0
+        delegate.recordPendingImmediateInstall(version: "0.8.8") { invoked += 1 }
+        statusBar.refresh()
+        statusBar.menuNeedsUpdate(menu)
+        #expect(statusBar.isUpdateBadgeVisibleForTesting)
+        #expect(SparkleUpdatePresentation.showsStatusBarUpdateBadge(for: .readyToRestart(version: "0.8.8")))
+        let restartItem = try #require(menu.items.first)
+        #expect(restartItem.title == "Restart to Update (v0.8.8)")
+        #expect(restartItem.isEnabled)
+        #expect(restartItem.action == #selector(MuesliController.performUpdateAction))
+        #expect(restartItem.target === controller)
+        #expect(menu.items.count > 1 && menu.items[1].isSeparatorItem)
+
+        // Downloading: informational disabled item is first, badge visible
+        controller.appState.sparkleUpdateStatus = .downloading(version: "0.8.8")
+        statusBar.refresh()
+        statusBar.menuNeedsUpdate(menu)
+        #expect(statusBar.isUpdateBadgeVisibleForTesting)
+        let downloadingItem = try #require(menu.items.first)
+        #expect(downloadingItem.title == "Downloading Update (v0.8.8)…")
+        #expect(!downloadingItem.isEnabled)
+        #expect(downloadingItem.action == nil)
+        #expect(menu.items.count > 1 && menu.items[1].isSeparatorItem)
+
+        // Available: Update Available is first, badge visible
+        controller.appState.sparkleUpdateStatus = .available(version: "0.8.8")
+        statusBar.refresh()
+        statusBar.menuNeedsUpdate(menu)
+        #expect(statusBar.isUpdateBadgeVisibleForTesting)
+        let availableItem = try #require(menu.items.first)
+        #expect(availableItem.title == "Update Available (v0.8.8)…")
+        #expect(availableItem.action == #selector(MuesliController.performUpdateAction))
+        #expect(menu.items.count > 1 && menu.items[1].isSeparatorItem)
+        #expect(invoked == 0)
+
+        // Up to date: green badge hides again
+        controller.appState.sparkleUpdateStatus = .upToDate
+        statusBar.refresh()
+        #expect(!statusBar.isUpdateBadgeVisibleForTesting)
+    }
+
+    @Test("bringToFront configures moveToActiveSpace on updater windows")
+    @MainActor
+    func bringToFrontAddsMoveToActiveSpace() {
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        #expect(!window.collectionBehavior.contains(.moveToActiveSpace))
+        SparkleUpdatePresentation.bringToFront(window)
+        #expect(window.collectionBehavior.contains(.moveToActiveSpace))
+    }
+
+    @Test("automatic update download preference respects UserDefaults over Info.plist")
+    func automaticDownloadPreferencePrecedence() throws {
+        let suiteName = "com.muesli.tests.sparkle-auto-download.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(SparkleUpdatePreferences.automaticallyDownloadsUpdates(defaults: defaults, infoDictionary: [:]))
+        #expect(!SparkleUpdatePreferences.automaticallyDownloadsUpdates(
+            defaults: defaults,
+            infoDictionary: [SparkleUpdatePreferences.automaticDownloadsKey: false]
+        ))
+
+        defaults.set(false, forKey: SparkleUpdatePreferences.automaticDownloadsKey)
+        #expect(!SparkleUpdatePreferences.automaticallyDownloadsUpdates(
+            defaults: defaults,
+            infoDictionary: [SparkleUpdatePreferences.automaticDownloadsKey: true]
+        ))
+
+        defaults.set(true, forKey: SparkleUpdatePreferences.automaticDownloadsKey)
+        #expect(SparkleUpdatePreferences.automaticallyDownloadsUpdates(
+            defaults: defaults,
+            infoDictionary: [SparkleUpdatePreferences.automaticDownloadsKey: false]
+        ))
+    }
+
+    @Test("automatically_download_updates setting persists through canonical settings executor")
+    @MainActor
+    func automaticDownloadSettingPersistsThroughCanonicalExecutor() async throws {
+        let runtime = try RuntimePaths.resolve()
+        let controller = MuesliController(runtime: runtime)
+        let key = SparkleUpdatePreferences.automaticDownloadsKey
+        let previousValue = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previousValue {
+                UserDefaults.standard.set(previousValue, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        let offApplied = await controller.applySettingFromUI("automatically_download_updates", value: "off")
+        #expect(offApplied)
+        #expect(!controller.appState.automaticallyDownloadsUpdates)
+        #expect(UserDefaults.standard.object(forKey: key) as? Bool == false)
+
+        let onApplied = await controller.applySettingFromUI("automatically_download_updates", value: "on")
+        #expect(onApplied)
+        #expect(controller.appState.automaticallyDownloadsUpdates)
+        #expect(UserDefaults.standard.object(forKey: key) as? Bool == true)
     }
 
     @Test("manual update checks wait until menu tracking ends")
@@ -239,17 +488,19 @@ struct UpdateActionRoutingTests {
         #expect(source.contains("self.finishUpdateCheck(with: restoreStatus)"))
     }
 
-    @Test("Sparkle focus handling activates without manually ordering app windows")
-    func sparkleFocusHandlingDoesNotOrderApplicationWindows() throws {
+    @Test("Sparkle delegate never blocks the main thread with NSAlert.runModal")
+    func sparkleDelegateNeverCallsRunModal() throws {
         let source = try appDelegateSource()
+        let sparkleSection = try sourceSection(
+            in: source,
+            from: "final class SparkleUpdateDelegate",
+            to: "enum UpdateFailureGuidance"
+        )
 
-        #expect(source.contains("activateBeforeSparklePresentsUI()"))
-        #expect(source.contains("DispatchQueue.main.sync"))
-        #expect(source.contains("Complete activation before returning"))
-        #expect(!source.contains("DispatchSemaphore(value: 0)"))
-        #expect(!source.contains("activationCompleted.wait(timeout:"))
-        #expect(source.contains("NSApplication.shared.activate(ignoringOtherApps: true)"))
-        #expect(!source.contains("orderFrontRegardless()"))
+        #expect(!sparkleSection.contains(".runModal()"))
+        #expect(!sparkleSection.contains("orderFrontRegardless()"))
+        #expect(sparkleSection.contains("func showUpdateNotFoundWithError"))
+        #expect(sparkleSection.contains("func showUpdaterError"))
     }
 
     private func muesliControllerSource() throws -> String {
@@ -315,6 +566,28 @@ struct UpdateActionRoutingTests {
             .appendingPathComponent("MuesliNativeApp")
             .appendingPathComponent("SidebarView.swift")
         return try String(contentsOf: sidebarViewURL, encoding: .utf8)
+    }
+
+    private func buildNativeAppScriptSource() throws -> String {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let scriptURL = repoRoot
+            .appendingPathComponent("scripts")
+            .appendingPathComponent("build_native_app.sh")
+        return try String(contentsOf: scriptURL, encoding: .utf8)
+    }
+
+    private func sourceSection(in source: String, from start: String, to end: String) throws -> String {
+        guard let startRange = source.range(of: start),
+              let endRange = source[startRange.upperBound...].range(of: end) else {
+            throw TestFailure("Could not find source section from \(start) to \(end)")
+        }
+        return String(source[startRange.lowerBound..<endRange.lowerBound])
     }
 
     private func index(of needle: String, in haystack: String) throws -> String.Index {
