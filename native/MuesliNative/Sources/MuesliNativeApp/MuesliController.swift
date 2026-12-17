@@ -3970,6 +3970,12 @@ public final class MuesliController: NSObject {
         openHistoryWindow(tab: .settings)
     }
 
+    func showMeetingContextSettings() {
+        appState.selectedSettingsPane = .meetings
+        appState.requestsMeetingContextSettings = true
+        openHistoryWindow(tab: .settings)
+    }
+
     func restorePermissionRestartDestination(_ destination: PermissionRestartDestination) {
         switch destination {
         case .permissions:

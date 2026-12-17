@@ -3076,4 +3076,94 @@ struct MeetingSpeakerIntegrationTests {
         #expect(axCalls.withLock { $0 } == 0)
         #expect(screenshotCalls.withLock { $0 } == 0)
     }
+
+    @Test("shouldPromptEnableMeetingContext shows only for completed meetings with Meeting Context off and no identified speakers or participants")
+    func meetingContextSpeakerPromptEligibility() {
+        let genericTranscript = "[00:00:03] You: Hello.\n[00:00:08] Speaker 1: Hi there."
+        let wallClockGenericTranscript = "[22:17:23] Speaker 1: Hello.\n[22:17:32] You: Hi there."
+        let namedTranscript = "[00:00:03] You: Hello.\n[00:00:08] Alice Chen: Hi there."
+        let selfOnlyTranscript = "[00:00:03] You: Solo voice memo."
+
+        // Completed, Meeting Context OFF, generic remote speakers, 0 participants, 0 attributions -> show prompt.
+        #expect(MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            rawTranscript: genericTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+        #expect(MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            rawTranscript: wallClockGenericTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+
+        // Meeting Context ON -> hide prompt.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: true,
+            rawTranscript: genericTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+
+        // Recording/processing -> hide prompt.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .recording,
+            isScreenContextEnabled: false,
+            rawTranscript: genericTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+
+        // Participants already populated -> hide prompt.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            rawTranscript: genericTranscript,
+            participantCount: 1,
+            attributions: []
+        ))
+
+        // Named speaker already present in transcript -> hide prompt.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            rawTranscript: namedTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+
+        // Named attribution already present -> hide prompt.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            rawTranscript: genericTranscript,
+            participantCount: 0,
+            attributions: [
+                MeetingSpeakerAttribution(speakerKey: "Speaker 1", displayName: "Alice Chen", source: .manual, confidence: 1.0),
+            ]
+        ))
+
+        // Self-only transcript (no remote speakers) -> hide prompt.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            rawTranscript: selfOnlyTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+
+        // Dismissed persistently -> hide prompt across all meetings.
+        #expect(!MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: .completed,
+            isScreenContextEnabled: false,
+            isDismissed: true,
+            rawTranscript: genericTranscript,
+            participantCount: 0,
+            attributions: []
+        ))
+    }
 }

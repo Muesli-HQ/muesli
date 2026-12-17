@@ -129,6 +129,11 @@ struct MeetingDetailView: View {
     @State private var showNewFolderPrompt = false
     @State private var newFolderName = ""
     @State private var threadContext: MeetingThreadContext?
+    @AppStorage("meetings.dismissedSpeakerContextPrompt") private var dismissedSpeakerContextPrompt = false
+    @State private var speakerContextMetadataMeetingID: Int64?
+    @State private var speakerContextParticipantCount: Int = 0
+    @State private var speakerContextAttributions: [MeetingSpeakerAttribution] = []
+    @State private var speakerContextReloadGeneration: Int = 0
 
     init(
         meeting: MeetingRecord?,
@@ -203,6 +208,23 @@ struct MeetingDetailView: View {
                 }
                 .onChange(of: appState.config.customMeetingTemplates) { _, _ in
                     syncPendingTemplateSelectionIfNeeded(for: meeting)
+                }
+                .task(id: "\(meeting.id)-\(meeting.status.rawValue)-\(appState.config.enableScreenContext)-\(dismissedSpeakerContextPrompt)") {
+                    await reloadSpeakerContextPromptMetadata(for: meeting)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .meetingParticipantsDidChange)) { notification in
+                    if let changedID = notification.object as? Int64, changedID != meeting.id {
+                        return
+                    }
+                    Task { await reloadSpeakerContextPromptMetadata(for: meeting) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakerAttributionsDidChange)) { notification in
+                    let changedID = (notification.userInfo?["meetingID"] as? Int64)
+                        ?? (notification.object as? Int64)
+                    if let changedID, changedID != meeting.id {
+                        return
+                    }
+                    Task { await reloadSpeakerContextPromptMetadata(for: meeting) }
                 }
             } else {
                 VStack(spacing: MuesliTheme.spacing12) {
@@ -333,6 +355,17 @@ struct MeetingDetailView: View {
 
             activeMeetingAudioWarningBanner(for: meeting)
 
+            if showsMeetingContextSpeakerPrompt(for: meeting) {
+                MeetingContextSpeakerPromptBanner(
+                    onEnableMeetingContext: {
+                        controller.showMeetingContextSettings()
+                    },
+                    onDismiss: {
+                        dismissedSpeakerContextPrompt = true
+                    }
+                )
+            }
+
             if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
                 transcriptCTA
             }
@@ -427,12 +460,67 @@ struct MeetingDetailView: View {
             threadBreadcrumb
 
             activeMeetingAudioWarningBanner(for: meeting)
+
+            if showsMeetingContextSpeakerPrompt(for: meeting) {
+                MeetingContextSpeakerPromptBanner(
+                    onEnableMeetingContext: {
+                        controller.showMeetingContextSettings()
+                    },
+                    onDismiss: {
+                        dismissedSpeakerContextPrompt = true
+                    }
+                )
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("meeting.header.compact")
+    }
+
+    private func shouldCheckSpeakerContextPrompt(for meeting: MeetingRecord) -> Bool {
+        meeting.status == .completed
+            && !appState.config.enableScreenContext
+            && !dismissedSpeakerContextPrompt
+    }
+
+    private func showsMeetingContextSpeakerPrompt(for meeting: MeetingRecord) -> Bool {
+        guard shouldCheckSpeakerContextPrompt(for: meeting),
+              speakerContextMetadataMeetingID == meeting.id else {
+            return false
+        }
+        return MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: meeting.status,
+            isScreenContextEnabled: appState.config.enableScreenContext,
+            isDismissed: dismissedSpeakerContextPrompt,
+            rawTranscript: meeting.rawTranscript,
+            participantCount: speakerContextParticipantCount,
+            attributions: speakerContextAttributions
+        )
+    }
+
+    @MainActor
+    private func reloadSpeakerContextPromptMetadata(for meeting: MeetingRecord) async {
+        speakerContextReloadGeneration &+= 1
+        let generation = speakerContextReloadGeneration
+        guard shouldCheckSpeakerContextPrompt(for: meeting) else {
+            speakerContextMetadataMeetingID = nil
+            return
+        }
+        let targetID = meeting.id
+        do {
+            let loadedParticipants = try await controller.meetingParticipants(meetingID: targetID)
+            let loadedAttributions = try await controller.meetingSpeakerAttributions(meetingID: targetID)
+            guard !Task.isCancelled, speakerContextReloadGeneration == generation else { return }
+            speakerContextParticipantCount = loadedParticipants.count
+            speakerContextAttributions = loadedAttributions
+            speakerContextMetadataMeetingID = targetID
+        } catch {
+            if speakerContextReloadGeneration == generation {
+                speakerContextMetadataMeetingID = nil
+            }
+        }
     }
 
     @ViewBuilder
@@ -2579,6 +2667,38 @@ private struct RelatedMeetingsSection: View {
 }
 
 enum MeetingSpeakerPresentation {
+    static func shouldPromptEnableMeetingContext(
+        meetingStatus: MeetingStatus,
+        isScreenContextEnabled: Bool,
+        isDismissed: Bool = false,
+        rawTranscript: String,
+        participantCount: Int,
+        attributions: [MeetingSpeakerAttribution]
+    ) -> Bool {
+        guard meetingStatus == .completed,
+              !isScreenContextEnabled,
+              !isDismissed,
+              participantCount == 0 else {
+            return false
+        }
+        let hasNamedAttribution = attributions.contains {
+            !SpeakerRenameContext.isGenericSpeakerLabel($0.displayName)
+        }
+        guard !hasNamedAttribution else { return false }
+
+        let knownLabels = Set(attributions.map(\.displayName))
+        let remoteLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
+            from: rawTranscript,
+            knownSpeakerLabels: knownLabels
+        ).filter { label in
+            let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !lower.isEmpty && lower != "you" && lower != "me"
+        }
+        guard !remoteLabels.isEmpty else { return false }
+        let hasNamedRemoteTurn = remoteLabels.contains { !SpeakerRenameContext.isGenericSpeakerLabel($0) }
+        return !hasNamedRemoteTurn
+    }
+
     static func provenanceLabel(for source: SpeakerAttributionSource) -> String {
         switch source {
         case .llmSummarizer:
@@ -2725,6 +2845,61 @@ enum MeetingSpeakerPresentation {
             requiresUntimestampedRecognition: requiresUntimestampedRecognition
         )
         return (context, attribution)
+    }
+}
+
+private struct MeetingContextSpeakerPromptBanner: View {
+    let onEnableMeetingContext: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
+            Image(systemName: "person.wave.2")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(MuesliTheme.textSecondary)
+
+            HStack(spacing: 4) {
+                Button(action: onEnableMeetingContext) {
+                    Text("Enable Meeting Context")
+                        .font(MuesliTheme.font(size: 12, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.accentText)
+                        .underline()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Enable Meeting Context in Settings")
+
+                Text("to identify speakers in future meetings.")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: MuesliTheme.spacing8)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textTertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss speaker identification tip")
+        }
+        .padding(.horizontal, MuesliTheme.spacing12)
+        .padding(.vertical, 8)
+        .background(MuesliTheme.surfacePrimary)
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+        .overlay(
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("meeting.speakerContextPrompt")
     }
 }
 
