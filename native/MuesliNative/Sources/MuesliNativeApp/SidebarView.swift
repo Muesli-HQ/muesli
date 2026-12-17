@@ -89,21 +89,31 @@ struct SidebarView: View {
 
     private var pendingUpdateCTA: UpdateCTA? {
         switch appState.sparkleUpdateStatus {
-        case .available:
+        case .readyToRestart(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
+            return UpdateCTA(
+                label: "Restart",
+                icon: "arrow.clockwise",
+                accessibilityLabel: "Restart to update to \(displayVersion)",
+                tooltip: "muesli \(displayVersion) is ready — open About to restart and update"
+            )
+        case .available(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateCTA(
                 label: "Update",
                 icon: "arrow.down",
-                accessibilityLabel: "Update available",
-                tooltip: "Open About for update instructions"
+                accessibilityLabel: "Update \(displayVersion) available",
+                tooltip: "muesli \(displayVersion) is available — open About to update"
             )
-        case .downloaded:
+        case .downloaded(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateCTA(
-                label: "Ready",
-                icon: "arrow.clockwise",
-                accessibilityLabel: "Update ready to install",
-                tooltip: "Open About for update instructions"
+                label: "Install",
+                icon: "arrow.down",
+                accessibilityLabel: "Install update \(displayVersion)",
+                tooltip: "muesli \(displayVersion) is downloaded — open About to install"
             )
-        case .idle, .checking, .busy, .installing, .upToDate, .disabled, .failed:
+        case .idle, .checking, .busy, .downloading, .preparing, .installing, .upToDate, .disabled, .failed:
             return nil
         }
     }
@@ -152,7 +162,18 @@ struct SidebarView: View {
                 }
             collapsedItem(tab: .shortcuts, icon: "command", label: "Shortcuts")
             collapsedItem(tab: .settings, icon: "gearshape", label: "Settings")
-            collapsedItem(tab: .about, icon: "info.circle", label: "About")
+            collapsedItem(tab: .about, icon: "info.circle", label: "About", tooltip: pendingUpdateCTA?.tooltip)
+                .overlay(alignment: .topTrailing) {
+                    if let pendingUpdateCTA {
+                        Circle()
+                            .fill(MuesliTheme.accent)
+                            .frame(width: 7, height: 7)
+                            .offset(x: -6, y: 6)
+                            .accessibilityLabel(pendingUpdateCTA.accessibilityLabel)
+                            // Decorative: clicks belong to the About button underneath.
+                            .allowsHitTesting(false)
+                    }
+                }
                 .padding(.bottom, MuesliTheme.spacing16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

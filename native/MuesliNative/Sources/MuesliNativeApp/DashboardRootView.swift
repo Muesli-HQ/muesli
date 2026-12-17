@@ -723,7 +723,10 @@ struct DashboardRootView: View {
                         .environment(\.muesliSettingDefinitions, [controller.anonymousAnalyticsDefinition()]),
                     onShare: { controller.openContributionSidebarShare($0) },
                     onOpenManualDiagnosticReport: { controller.openManualDiagnosticReport() },
-                    onSetAutomaticDiagnosticIssuePrompts: { controller.setAutomaticDiagnosticIssuePrompts($0) }
+                    onSetAutomaticDiagnosticIssuePrompts: { controller.setAutomaticDiagnosticIssuePrompts($0) },
+                    onCheckForUpdates: { controller.checkForUpdates() },
+                    onPerformUpdateAction: { controller.performUpdateAction() },
+                    onCancelUpdate: { controller.cancelSparkleUpdateOperation() }
                 )
             }
         }
