@@ -296,6 +296,8 @@ final class MeetingCandidateResolver {
         "company.thebrowser.Browser": "Arc",
         "com.microsoft.edgemac": "Edge",
         "com.apple.Safari": "Safari",
+        "app.zen-browser.zen": "Zen",
+        "org.mozilla.firefox": "Firefox",
     ]
 
     var selfBundleID: String = Bundle.main.bundleIdentifier ?? "com.muesli.app"

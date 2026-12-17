@@ -831,4 +831,16 @@ struct MeetingDetectorTests {
         )
         #expect(d.evaluate(signals)?.appName == "WhatsApp")
     }
+
+    @Test("mic active + Zen frontmost triggers")
+    func zenFrontmostPlusMic() {
+        let d = makeDetector()
+        let signals = MeetingSignals(
+            micActive: true,
+            cameraActive: false,
+            calendarEvent: nil,
+            runningApps: [RunningAppInfo(bundleID: "app.zen-browser.zen", isActive: true)]
+        )
+        #expect(d.evaluate(signals)?.appName == "Zen")
+    }
 }
