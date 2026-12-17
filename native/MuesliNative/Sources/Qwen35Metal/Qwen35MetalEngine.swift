@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import PromptLookupDecoding
 
 public enum Qwen35MetalError: Error, LocalizedError {
     case noGPU
@@ -41,6 +42,23 @@ public final class Qwen35MetalEngine {
         public let prefillSeconds: Double
         public let decodeSeconds: Double
         public let cachedPrefixTokens: Int
+        public let pldStats: PromptLookupStats?
+
+        public init(
+            tokens: [Int],
+            stopReason: StopReason,
+            prefillSeconds: Double,
+            decodeSeconds: Double,
+            cachedPrefixTokens: Int,
+            pldStats: PromptLookupStats? = nil
+        ) {
+            self.tokens = tokens
+            self.stopReason = stopReason
+            self.prefillSeconds = prefillSeconds
+            self.decodeSeconds = decodeSeconds
+            self.cachedPrefixTokens = cachedPrefixTokens
+            self.pldStats = pldStats
+        }
     }
 
     private struct ModelConfig: Decodable {
@@ -95,6 +113,12 @@ public final class Qwen35MetalEngine {
         var out_col_offset: Int32
     }
 
+    private struct LMHeadBatchParams {
+        var K: Int32
+        var M: Int32
+        var num_pairs: Int32
+    }
+
     private struct QuantLinearOffsets {
         let weight: Int
         let scales: Int
@@ -137,6 +161,9 @@ public final class Qwen35MetalEngine {
     public static let prefillChunkSize = 32
     public static let maxSeqLen = 4096
     public static let maxCachedPrefixLen = 512
+    public static let pldMaxBatchSize = 16
+    /// History slots per GDN linear conv layer for PLD rewind (`conv_k - 1` + `pldMaxBatchSize`).
+    private static let pldConvHistoryStride = 3 + pldMaxBatchSize
 
     public let hiddenSize: Int
     public let intermediateSize: Int
@@ -155,15 +182,22 @@ public final class Qwen35MetalEngine {
     private let psoRMSNorm: MTLComputePipelineState
     private let psoGemv: MTLComputePipelineState
     private let psoGemm: MTLComputePipelineState
+    private let psoGemmM16: MTLComputePipelineState
     private let psoSwiGLU: MTLComputePipelineState
     private let psoGDNConv: MTLComputePipelineState
+    private let psoGDNConvVerify: MTLComputePipelineState
+    private let psoGDNConvRewind: MTLComputePipelineState
     private let psoGDNL2Norm: MTLComputePipelineState
     private let psoGDNRecurrent: MTLComputePipelineState
+    private let psoGDNRecurrentVerify: MTLComputePipelineState
+    private let psoGDNRecurrentRewind: MTLComputePipelineState
     private let psoGDNNormGated: MTLComputePipelineState
     private let psoFullAttnPrep: MTLComputePipelineState
     private let psoFullAttnStep: MTLComputePipelineState
     private let psoLMHeadArgmax: MTLComputePipelineState
+    private let psoLMHeadArgmaxBatch: MTLComputePipelineState
     private let psoArgmaxReduce: MTLComputePipelineState
+    private let psoArgmaxReduceBatch: MTLComputePipelineState
 
     // Weight buffer (zero-copy mmap or single pread)
     private let weightsBuf: MTLBuffer
@@ -195,8 +229,21 @@ public final class Qwen35MetalEngine {
     private var prefixKCacheBuf: MTLBuffer?
     private var prefixVCacheBuf: MTLBuffer?
 
+    // Lazy Prompt Lookup Decoding (PLD) scratch/snapshot buffers (0 bytes until PLD is used)
+    private var pldConvHistBuf: MTLBuffer?
+    private var pldPrevRecStatesBuf: MTLBuffer?
+    private var pldSavedKBuf: MTLBuffer?
+    private var pldSavedVBuf: MTLBuffer?
+    private var pldSavedGBBuf: MTLBuffer?
+    private var pldArgmaxPairsBuf: MTLBuffer?
+    private var pldVerifyOutBuf: MTLBuffer?
+    private var pendingRewind: Int?
+
     private let convStateLayerBytes = 3 * 6144 * MemoryLayout<Float>.stride
+    private let convHistLayerBytes = pldConvHistoryStride * 6144 * MemoryLayout<Float>.stride
     private let recStateLayerBytes = 16 * 128 * 128 * MemoryLayout<Float>.stride
+    private let savedKVLayerBytes = pldMaxBatchSize * 16 * 128 * MemoryLayout<Float>.stride
+    private let savedGBLayerBytes = pldMaxBatchSize * 16 * 2 * MemoryLayout<Float>.stride
     private let kvCacheLayerBytes = 2 * maxSeqLen * 256 * MemoryLayout<UInt16>.stride
     private let kvHeadRowBytes = 256 * MemoryLayout<UInt16>.stride
 
@@ -260,15 +307,22 @@ public final class Qwen35MetalEngine {
         psoRMSNorm = try makePSO("rmsnorm_f32")
         psoGemv = try makePSO("gemv_affine_q8_f32")
         psoGemm = try makePSO("gemm_affine_q8_f32")
+        psoGemmM16 = try makePSO("gemm_affine_q8_m16_f32")
         psoSwiGLU = try makePSO("swiglu_f32")
         psoGDNConv = try makePSO("gdn_conv_silu")
+        psoGDNConvVerify = try makePSO("gdn_conv_silu_verify")
+        psoGDNConvRewind = try makePSO("gdn_conv_rewind")
         psoGDNL2Norm = try makePSO("gdn_l2norm_qk")
         psoGDNRecurrent = try makePSO("gdn_recurrent")
+        psoGDNRecurrentVerify = try makePSO("gdn_recurrent_verify")
+        psoGDNRecurrentRewind = try makePSO("gdn_recurrent_rewind")
         psoGDNNormGated = try makePSO("gdn_rms_norm_gated")
         psoFullAttnPrep = try makePSO("full_attn_prep")
         psoFullAttnStep = try makePSO("full_attn_step")
         psoLMHeadArgmax = try makePSO("lm_head_argmax_q8")
+        psoLMHeadArgmaxBatch = try makePSO("lm_head_argmax_batch_q8")
         psoArgmaxReduce = try makePSO("argmax_reduce")
+        psoArgmaxReduceBatch = try makePSO("argmax_reduce_batch")
 
         let safetensorsURL = directory.appendingPathComponent("model.safetensors")
         let loader = try SafetensorsLoader(url: safetensorsURL, device: device)
@@ -381,13 +435,20 @@ public final class Qwen35MetalEngine {
     /// Generates greedy tokens. When `cachePrefixLength` is provided (> 0 and < promptTokens.count),
     /// the GPU snapshots recurrent + KV states after `cachePrefixLength` tokens and restores them
     /// on subsequent calls that share the exact same prefix tokens.
+    ///
+    /// When `draftSourceTokens` has at least `pldConfig.minSourceTokens` elements and
+    /// `pldConfig.maxDraftTokens > 0`, Prompt Lookup Decoding speculates spans from
+    /// `draftSourceTokens` and verifies up to 16 tokens per GPU pass with exact greedy parity.
     public func generate(
         promptTokens: [Int],
         stopTokenIDs: [Int],
         maxTokens: Int = 1024,
         batchSize: Int = 16,
-        cachePrefixLength: Int = 0
+        cachePrefixLength: Int = 0,
+        draftSourceTokens: [Int] = [],
+        pldConfig: PromptLookupConfig = .default
     ) throws -> GenerationResult {
+        pendingRewind = nil
         guard !promptTokens.isEmpty, maxTokens > 0 else {
             throw Qwen35MetalError.invalidInput("Prompt tokens and maxTokens must be positive")
         }
@@ -523,6 +584,43 @@ public final class Qwen35MetalEngine {
             processed += chunkCount
         }
         let prefillSeconds = Date().timeIntervalSince(prefillStart)
+
+        let rawStop0 = Int(stop0)
+        let rawStop1 = Int(stop1)
+        let validDraftSource = pldConfig.maxDraftTokens > 0
+            ? draftSourceTokens.filter { (0..<vocabSize).contains($0) }
+            : []
+        let usePLD = statePtr.pointee.done == 0
+            && cappedMax > 1
+            && pldConfig.maxDraftTokens > 0
+            && validDraftSource.count >= pldConfig.minSourceTokens
+
+        if usePLD {
+            let decodeStart = Date()
+            let firstToken = Int(statePtr.pointee.token_id)
+            let startPos = Int(statePtr.pointee.pos)
+            let stopSet = Set([rawStop0, rawStop1])
+            let stats = try PromptLookupRunner.decode(
+                engine: self,
+                firstToken: firstToken,
+                startPosition: startPos,
+                sourceTokens: validDraftSource,
+                stopTokenIDs: stopSet,
+                primaryStopTokenID: rawStop0,
+                maxTokens: cappedMax,
+                config: pldConfig
+            )
+            let decodeSeconds = Date().timeIntervalSince(decodeStart)
+            if Task<Never, Never>.isCancelled { throw CancellationError() }
+            return GenerationResult(
+                tokens: stats.tokens,
+                stopReason: stats.stoppedByStopToken ? .stop : .length,
+                prefillSeconds: prefillSeconds,
+                decodeSeconds: decodeSeconds,
+                cachedPrefixTokens: reusedPrefixCount,
+                pldStats: stats
+            )
+        }
 
         // Autoregressive decode in batches of `batchSize` steps per command buffer
         let decodeStart = Date()
@@ -661,6 +759,16 @@ public final class Qwen35MetalEngine {
             enc.setBytes(&params, length: MemoryLayout<GemvParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: N / 16, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else if M >= 5 && M <= Self.pldMaxBatchSize {
+            enc.setComputePipelineState(psoGemmM16)
+            enc.setBuffer(weightsBuf, offset: linear.weight, index: 0)
+            enc.setBuffer(weightsBuf, offset: linear.scales, index: 1)
+            enc.setBuffer(weightsBuf, offset: linear.biases, index: 2)
+            enc.setBuffer(inBuf, offset: 0, index: 3)
+            enc.setBuffer(outBuf, offset: 0, index: 4)
+            enc.setBytes(&params, length: MemoryLayout<GemvParams>.stride, index: 5)
+            enc.dispatchThreadgroups(MTLSize(width: N / 4, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else {
             enc.setComputePipelineState(psoGemm)
             enc.setBuffer(weightsBuf, offset: linear.weight, index: 0)
@@ -679,7 +787,8 @@ public final class Qwen35MetalEngine {
         M: Int,
         pos0: Int32,
         usePrompt: Bool,
-        computeLogits: Bool
+        computeLogits: Bool,
+        verifyPLD: Bool = false
     ) {
         let checkDone: Int32 = usePrompt ? 0 : 1
         var dVal = Int32(hiddenSize)
@@ -721,16 +830,28 @@ public final class Qwen35MetalEngine {
                              N: 16, K: hiddenSize, M: M, epilogue: 0, checkDone: checkDone, outStride: 8224, outColOffset: 8208)
 
                 // Causal conv1d (k=4) + SiLU -> convOutBuf[M, 6144]
-                enc.setComputePipelineState(psoGDNConv)
-                enc.setBuffer(projBuf, offset: 0, index: 0)
-                enc.setBuffer(weightsBuf, offset: convW, index: 1)
-                enc.setBuffer(convStatesBuf, offset: linIdx * convStateLayerBytes, index: 2)
-                enc.setBuffer(convOutBuf, offset: 0, index: 3)
-                enc.setBuffer(stateBuf, offset: 0, index: 4)
-                enc.setBytes(&mVal, length: MemoryLayout<Int32>.stride, index: 5)
-                enc.setBytes(&cdVal, length: MemoryLayout<Int32>.stride, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: 6144 / 256, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                if verifyPLD && M > 1, let convHistBuf = pldConvHistBuf {
+                    enc.setComputePipelineState(psoGDNConvVerify)
+                    enc.setBuffer(projBuf, offset: 0, index: 0)
+                    enc.setBuffer(weightsBuf, offset: convW, index: 1)
+                    enc.setBuffer(convStatesBuf, offset: linIdx * convStateLayerBytes, index: 2)
+                    enc.setBuffer(convHistBuf, offset: linIdx * convHistLayerBytes, index: 3)
+                    enc.setBuffer(convOutBuf, offset: 0, index: 4)
+                    enc.setBytes(&mVal, length: MemoryLayout<Int32>.stride, index: 5)
+                    enc.dispatchThreadgroups(MTLSize(width: 6144 / 256, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                } else {
+                    enc.setComputePipelineState(psoGDNConv)
+                    enc.setBuffer(projBuf, offset: 0, index: 0)
+                    enc.setBuffer(weightsBuf, offset: convW, index: 1)
+                    enc.setBuffer(convStatesBuf, offset: linIdx * convStateLayerBytes, index: 2)
+                    enc.setBuffer(convOutBuf, offset: 0, index: 3)
+                    enc.setBuffer(stateBuf, offset: 0, index: 4)
+                    enc.setBytes(&mVal, length: MemoryLayout<Int32>.stride, index: 5)
+                    enc.setBytes(&cdVal, length: MemoryLayout<Int32>.stride, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: 6144 / 256, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
 
                 // Per-head L2-norm on Q (scaled) and K in-place
                 enc.setComputePipelineState(psoGDNL2Norm)
@@ -741,18 +862,39 @@ public final class Qwen35MetalEngine {
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
                 // Gated DeltaNet recurrence -> attnOutBuf[M, 2048]
-                enc.setComputePipelineState(psoGDNRecurrent)
-                enc.setBuffer(convOutBuf, offset: 0, index: 0)
-                enc.setBuffer(projBuf, offset: 0, index: 1)
-                enc.setBuffer(weightsBuf, offset: aLog, index: 2)
-                enc.setBuffer(weightsBuf, offset: dtBias, index: 3)
-                enc.setBuffer(recStatesBuf, offset: linIdx * recStateLayerBytes, index: 4)
-                enc.setBuffer(attnOutBuf, offset: 0, index: 5)
-                enc.setBuffer(stateBuf, offset: 0, index: 6)
-                enc.setBytes(&mVal, length: MemoryLayout<Int32>.stride, index: 7)
-                enc.setBytes(&cdVal, length: MemoryLayout<Int32>.stride, index: 8)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 32, depth: 16),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                if verifyPLD && M > 1,
+                   let prevRecBuf = pldPrevRecStatesBuf,
+                   let savedKBuf = pldSavedKBuf,
+                   let savedVBuf = pldSavedVBuf,
+                   let savedGBBuf = pldSavedGBBuf {
+                    enc.setComputePipelineState(psoGDNRecurrentVerify)
+                    enc.setBuffer(convOutBuf, offset: 0, index: 0)
+                    enc.setBuffer(projBuf, offset: 0, index: 1)
+                    enc.setBuffer(weightsBuf, offset: aLog, index: 2)
+                    enc.setBuffer(weightsBuf, offset: dtBias, index: 3)
+                    enc.setBuffer(recStatesBuf, offset: linIdx * recStateLayerBytes, index: 4)
+                    enc.setBuffer(prevRecBuf, offset: linIdx * recStateLayerBytes, index: 5)
+                    enc.setBuffer(savedKBuf, offset: linIdx * savedKVLayerBytes, index: 6)
+                    enc.setBuffer(savedVBuf, offset: linIdx * savedKVLayerBytes, index: 7)
+                    enc.setBuffer(savedGBBuf, offset: linIdx * savedGBLayerBytes, index: 8)
+                    enc.setBuffer(attnOutBuf, offset: 0, index: 9)
+                    enc.setBytes(&mVal, length: MemoryLayout<Int32>.stride, index: 10)
+                    enc.dispatchThreadgroups(MTLSize(width: 1, height: 32, depth: 16),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else {
+                    enc.setComputePipelineState(psoGDNRecurrent)
+                    enc.setBuffer(convOutBuf, offset: 0, index: 0)
+                    enc.setBuffer(projBuf, offset: 0, index: 1)
+                    enc.setBuffer(weightsBuf, offset: aLog, index: 2)
+                    enc.setBuffer(weightsBuf, offset: dtBias, index: 3)
+                    enc.setBuffer(recStatesBuf, offset: linIdx * recStateLayerBytes, index: 4)
+                    enc.setBuffer(attnOutBuf, offset: 0, index: 5)
+                    enc.setBuffer(stateBuf, offset: 0, index: 6)
+                    enc.setBytes(&mVal, length: MemoryLayout<Int32>.stride, index: 7)
+                    enc.setBytes(&cdVal, length: MemoryLayout<Int32>.stride, index: 8)
+                    enc.dispatchThreadgroups(MTLSize(width: 1, height: 32, depth: 16),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
 
                 // Per-head RMSNorm + SiLU(z) gate in-place in attnOutBuf[M, 2048]
                 enc.setComputePipelineState(psoGDNNormGated)
@@ -829,8 +971,56 @@ public final class Qwen35MetalEngine {
                          N: hiddenSize, K: intermediateSize, M: M, epilogue: 1, checkDone: checkDone)
         }
 
-        // 3. Final RMSNorm (last token only) + Fused Tied LM Head Argmax + Reduce
-        if computeLogits {
+        // 3. Final RMSNorm + Fused Tied LM Head Argmax + Reduce
+        if verifyPLD, let pairsBuf = pldArgmaxPairsBuf, let verifyOutBuf = pldVerifyOutBuf {
+            encodeRMSNorm(enc, inBuf: xBuf, inOffset: 0, weightOffset: finalNormOffset,
+                          outBuf: normBuf, M: M, checkDone: 0)
+
+            let numPairs: Int
+            let reducePairsBuf: MTLBuffer
+            if M == 1 {
+                numPairs = vocabSize / 16
+                reducePairsBuf = argmaxPairsBuf
+                var kVal = Int32(hiddenSize)
+                var zeroCD: Int32 = 0
+                enc.setComputePipelineState(psoLMHeadArgmax)
+                enc.setBuffer(weightsBuf, offset: embedTokens.weight, index: 0)
+                enc.setBuffer(weightsBuf, offset: embedTokens.scales, index: 1)
+                enc.setBuffer(weightsBuf, offset: embedTokens.biases, index: 2)
+                enc.setBuffer(normBuf, offset: 0, index: 3)
+                enc.setBuffer(argmaxPairsBuf, offset: 0, index: 4)
+                enc.setBuffer(stateBuf, offset: 0, index: 5)
+                enc.setBytes(&kVal, length: MemoryLayout<Int32>.stride, index: 6)
+                enc.setBytes(&zeroCD, length: MemoryLayout<Int32>.stride, index: 7)
+                enc.dispatchThreadgroups(MTLSize(width: numPairs, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            } else {
+                numPairs = vocabSize / 4
+                reducePairsBuf = pairsBuf
+                var batchParams = LMHeadBatchParams(
+                    K: Int32(hiddenSize),
+                    M: Int32(M),
+                    num_pairs: Int32(numPairs)
+                )
+                enc.setComputePipelineState(psoLMHeadArgmaxBatch)
+                enc.setBuffer(weightsBuf, offset: embedTokens.weight, index: 0)
+                enc.setBuffer(weightsBuf, offset: embedTokens.scales, index: 1)
+                enc.setBuffer(weightsBuf, offset: embedTokens.biases, index: 2)
+                enc.setBuffer(normBuf, offset: 0, index: 3)
+                enc.setBuffer(pairsBuf, offset: 0, index: 4)
+                enc.setBytes(&batchParams, length: MemoryLayout<LMHeadBatchParams>.stride, index: 5)
+                enc.dispatchThreadgroups(MTLSize(width: numPairs, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+
+            var pairsVal = Int32(numPairs)
+            enc.setComputePipelineState(psoArgmaxReduceBatch)
+            enc.setBuffer(reducePairsBuf, offset: 0, index: 0)
+            enc.setBuffer(verifyOutBuf, offset: 0, index: 1)
+            enc.setBytes(&pairsVal, length: MemoryLayout<Int32>.stride, index: 2)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: M, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        } else if computeLogits {
             let lastOffset = (M - 1) * hiddenSize * MemoryLayout<Float>.stride
             encodeRMSNorm(enc, inBuf: xBuf, inOffset: lastOffset, weightOffset: finalNormOffset,
                           outBuf: normBuf, M: 1, checkDone: checkDone)
@@ -859,5 +1049,132 @@ public final class Qwen35MetalEngine {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
+    }
+
+    // MARK: - Prompt Lookup Decoding (PLD)
+
+    private func ensurePLDBuffers() throws {
+        if pldConvHistBuf != nil
+            && pldPrevRecStatesBuf != nil
+            && pldSavedKBuf != nil
+            && pldSavedVBuf != nil
+            && pldSavedGBBuf != nil
+            && pldArgmaxPairsBuf != nil
+            && pldVerifyOutBuf != nil {
+            return
+        }
+        let lin = max(1, numLinearLayers)
+        let convHistBytes = lin * convHistLayerBytes
+        let prevRecBytes = recStatesBuf.length
+        let savedKVBytes = lin * savedKVLayerBytes
+        let savedGBBytes = lin * savedGBLayerBytes
+        let pairsBytes = Self.pldMaxBatchSize * (vocabSize / 4) * MemoryLayout<ArgmaxPair>.stride
+        let outBytes = Self.pldMaxBatchSize * MemoryLayout<Int32>.stride
+
+        guard let convHist = device.makeBuffer(length: max(16, convHistBytes), options: .storageModePrivate),
+              let prevRec = device.makeBuffer(length: max(16, prevRecBytes), options: .storageModePrivate),
+              let savedK = device.makeBuffer(length: max(16, savedKVBytes), options: .storageModePrivate),
+              let savedV = device.makeBuffer(length: max(16, savedKVBytes), options: .storageModePrivate),
+              let savedGB = device.makeBuffer(length: max(16, savedGBBytes), options: .storageModePrivate),
+              let pairs = device.makeBuffer(length: max(16, pairsBytes), options: .storageModePrivate),
+              let out = device.makeBuffer(length: max(16, outBytes), options: .storageModeShared) else {
+            throw Qwen35MetalError.invalidWeights("Failed to allocate Qwen35Metal PLD buffers")
+        }
+        pldConvHistBuf = convHist
+        pldPrevRecStatesBuf = prevRec
+        pldSavedKBuf = savedK
+        pldSavedVBuf = savedV
+        pldSavedGBBuf = savedGB
+        pldArgmaxPairsBuf = pairs
+        pldVerifyOutBuf = out
+    }
+}
+
+extension Qwen35MetalEngine: PromptLookupVerifiableEngine {
+    public var maxVerifyBatchSize: Int { Self.pldMaxBatchSize }
+
+    public func verifyBatch(tokens: [Int], at position: Int) throws -> [Int] {
+        guard (1...Self.pldMaxBatchSize).contains(tokens.count) else {
+            throw Qwen35MetalError.invalidInput("verifyBatch requires 1...\(Self.pldMaxBatchSize) tokens, got \(tokens.count)")
+        }
+        guard position >= 0, position + tokens.count <= Self.maxSeqLen else {
+            throw Qwen35MetalError.exceedsCapacity(
+                promptTokens: position,
+                maxTokens: tokens.count,
+                capacity: Self.maxSeqLen
+            )
+        }
+        guard tokens.allSatisfy({ (0..<vocabSize).contains($0) }) else {
+            throw Qwen35MetalError.invalidInput("verifyBatch token ID out of vocabulary range 0..<\(vocabSize)")
+        }
+
+        try ensurePLDBuffers()
+        let promptPtr = promptIDsBuf.contents().assumingMemoryBound(to: Int32.self)
+        for i in 0..<tokens.count {
+            promptPtr[i] = Int32(tokens[i])
+        }
+
+        guard let cb = queue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else {
+            throw Qwen35MetalError.commandBufferFailed("Failed to create PLD verify command encoder")
+        }
+
+        if let committed = pendingRewind {
+            pendingRewind = nil
+            if numLinearLayers > 0,
+               let convHistBuf = pldConvHistBuf,
+               let prevRecBuf = pldPrevRecStatesBuf,
+               let savedKBuf = pldSavedKBuf,
+               let savedVBuf = pldSavedVBuf,
+               let savedGBBuf = pldSavedGBBuf {
+                var histStrideVal = Int32(Self.pldConvHistoryStride)
+                var commVal = Int32(committed)
+                enc.setComputePipelineState(psoGDNConvRewind)
+                enc.setBuffer(convHistBuf, offset: 0, index: 0)
+                enc.setBuffer(convStatesBuf, offset: 0, index: 1)
+                enc.setBytes(&histStrideVal, length: MemoryLayout<Int32>.stride, index: 2)
+                enc.setBytes(&commVal, length: MemoryLayout<Int32>.stride, index: 3)
+                enc.dispatchThreadgroups(MTLSize(width: 6144 / 256, height: numLinearLayers, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+                var maxBatchVal = Int32(Self.pldMaxBatchSize)
+                enc.setComputePipelineState(psoGDNRecurrentRewind)
+                enc.setBuffer(prevRecBuf, offset: 0, index: 0)
+                enc.setBuffer(savedKBuf, offset: 0, index: 1)
+                enc.setBuffer(savedVBuf, offset: 0, index: 2)
+                enc.setBuffer(savedGBBuf, offset: 0, index: 3)
+                enc.setBuffer(recStatesBuf, offset: 0, index: 4)
+                enc.setBytes(&maxBatchVal, length: MemoryLayout<Int32>.stride, index: 5)
+                enc.setBytes(&commVal, length: MemoryLayout<Int32>.stride, index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: numLinearLayers, height: 32, depth: 16),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+        }
+
+        encodeForward(enc, M: tokens.count, pos0: Int32(position), usePrompt: true, computeLogits: false, verifyPLD: true)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let err = cb.error {
+            throw Qwen35MetalError.commandBufferFailed(err.localizedDescription)
+        }
+
+        guard let verifyOutBuf = pldVerifyOutBuf else {
+            throw Qwen35MetalError.commandBufferFailed("Missing PLD verify output buffer")
+        }
+        let outPtr = verifyOutBuf.contents().assumingMemoryBound(to: Int32.self)
+        var predicted: [Int] = []
+        predicted.reserveCapacity(tokens.count)
+        for i in 0..<tokens.count {
+            predicted.append(Int(outPtr[i]))
+        }
+        return predicted
+    }
+
+    public func rewindRecurrentState(committedCount: Int) throws {
+        guard (1..<Self.pldMaxBatchSize).contains(committedCount) else {
+            throw Qwen35MetalError.invalidInput("Invalid PLD rewind committedCount \(committedCount)")
+        }
+        pendingRewind = committedCount
     }
 }
