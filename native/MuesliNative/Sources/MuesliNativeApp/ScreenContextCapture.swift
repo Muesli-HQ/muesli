@@ -757,13 +757,16 @@ actor MeetingScreenContextCollector {
     private var generation: UInt64 = 0
     private let captureOnceProvider: @Sendable () async -> ScreenContext?
     private let appContextProvider: @Sendable () -> DictationContext
+    private let onCaptureResultHandled: (@Sendable () -> Void)?
 
     init(
         captureOnceProvider: @escaping @Sendable () async -> ScreenContext? = { await ScreenContextCapture.captureOnce() },
-        appContextProvider: @escaping @Sendable () -> DictationContext = { DictationContextCapture.capture() }
+        appContextProvider: @escaping @Sendable () -> DictationContext = { DictationContextCapture.capture() },
+        onCaptureResultHandled: (@Sendable () -> Void)? = nil
     ) {
         self.captureOnceProvider = captureOnceProvider
         self.appContextProvider = appContextProvider
+        self.onCaptureResultHandled = onCaptureResultHandled
     }
 
     private static func isMeaningfulAppContext(_ text: String, appName: String) -> Bool {
@@ -782,6 +785,7 @@ actor MeetingScreenContextCollector {
         isPaused = false
         let captureOnce = self.captureOnceProvider
         let captureAppContext = self.appContextProvider
+        let onCaptureResultHandled = self.onCaptureResultHandled
         captureTask = Task {
             while !Task.isCancelled && self.generation == activeGeneration {
                 if isPaused {
@@ -798,8 +802,12 @@ actor MeetingScreenContextCollector {
                     : ""
 
                 let screenContext = useOCR ? await captureOnce() : nil
-                guard !Task.isCancelled, self.generation == activeGeneration else { break }
+                guard !Task.isCancelled, self.generation == activeGeneration else {
+                    onCaptureResultHandled?()
+                    break
+                }
                 if isPaused {
+                    onCaptureResultHandled?()
                     try? await Task.sleep(for: .seconds(2))
                     continue
                 }
@@ -825,6 +833,7 @@ actor MeetingScreenContextCollector {
                         appContextCharCount: meaningfulAppContext.count
                     ))
                 }
+                onCaptureResultHandled?()
 
                 try? await Task.sleep(for: .seconds(interval))
             }

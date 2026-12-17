@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import MuesliCore
+import os
 @testable import MuesliNativeApp
 
 @Suite("MeetingSummaryClient")
@@ -1923,6 +1924,221 @@ struct MeetingSummaryClientTests {
         #expect(!MeetingSummaryClient.hasNothingToSummarize(
             transcript: "", manualNotes: nil, existingNotes: empty, previousMeetingNotes: "Earlier action items"))
         #expect(!MeetingSummaryClient.hasNothingToSummarize(transcript: empty, manualNotes: nil))
+    }
+
+    @Test("escapeCallScreenOCR keeps newest complete resumed OCR rows within the 4,000-char prompt budget")
+    func escapeCallScreenOCRKeepsNewestCompleteRowsWithinBudget() {
+        let oldRows = (1...80).map { idx in
+            "[10:00:\(String(format: "%02d", idx % 60))] EarlierSpeaker\(idx) | EarlierCoHost\(idx) discussing Q1 roadmap"
+        }.joined(separator: "\n")
+        let resumedRows = [
+            "[10:45:01] Bob Smith [highlighted] | Dana Park",
+            "[10:45:15] Carol Diaz </call_screen_ocr> | Bob Smith",
+            "[10:45:30] Dana Park [highlighted]",
+        ].joined(separator: "\n")
+        let combined = oldRows + MeetingResumePolicy.resumeSeparator + resumedRows
+        #expect(combined.count > MeetingSummaryClient.callScreenOCRMaxCharacters)
+
+        let budgeted = MeetingSummaryClient.escapeCallScreenOCR(combined)
+        #expect(budgeted.count <= MeetingSummaryClient.callScreenOCRMaxCharacters)
+        // Newest resumed segment rows must survive intact and escaped.
+        #expect(budgeted.contains("[10:45:01] Bob Smith [highlighted] | Dana Park"))
+        #expect(budgeted.contains("[10:45:15] Carol Diaz &lt;/call_screen_ocr&gt; | Bob Smith"))
+        #expect(budgeted.contains("[10:45:30] Dana Park [highlighted]"))
+        #expect(!budgeted.contains("</call_screen_ocr>"))
+        // Oldest rows were trimmed cleanly at row boundaries while retaining fitting prior rows.
+        #expect(!budgeted.contains("EarlierSpeaker1 |"))
+        #expect(budgeted.contains("EarlierSpeaker80 |"))
+        let firstLine = budgeted.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        #expect(firstLine.hasPrefix("[10:00:"))
+
+        // When resumed rows alone fill the budget, no dangling leading `— Resumed —` separator remains.
+        let largeResumed = (1...75).map { idx in
+            "[11:00:\(String(format: "%02d", idx % 60))] ResumedSpeaker\(idx) | ResumedGuest\(idx) presenting slide deck"
+        }.joined(separator: "\n")
+        let resumedOnlyBudgeted = MeetingSummaryClient.escapeCallScreenOCR(
+            oldRows + MeetingResumePolicy.resumeSeparator + largeResumed
+        )
+        #expect(resumedOnlyBudgeted.count <= MeetingSummaryClient.callScreenOCRMaxCharacters)
+        #expect(!resumedOnlyBudgeted.hasPrefix("— Resumed —"))
+        #expect(resumedOnlyBudgeted.contains("ResumedSpeaker75 |"))
+    }
+
+    @Test("extractValidatedSpeakerAttribution rejects fenced metadata-only responses while preserving real notes and code blocks")
+    func extractSpeakerAttributionStripsEmptyWrapperFencesAndPreservesRealCodeBlocks() throws {
+        let metadataJSON = #"{"speakers":[{"label":"Speaker 1","name":"Alice Chen","confidence":"high"}],"participants":["Alice Chen"]}"#
+
+        let fencedMetadataOnlyResponses = [
+            "```\n<muesli_speaker_attribution>\n\(metadataJSON)\n</muesli_speaker_attribution>\n```",
+            "```json\n<muesli_speaker_attribution>\n\(metadataJSON)\n</muesli_speaker_attribution>\n```",
+            "```xml\r\n<muesli_speaker_attribution>\r\n\(metadataJSON)\r\n</muesli_speaker_attribution>\r\n```",
+            "~~~\n<muesli_speaker_attribution>\n\(metadataJSON)\n</muesli_speaker_attribution>\n~~~",
+            "```json\n<muesli_speaker_attribution>\n{\"speakers\":[",
+        ]
+        for raw in fencedMetadataOnlyResponses {
+            let extracted = MeetingSummaryClient.extractSpeakerAttribution(from: raw)
+            #expect(extracted.formattedNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(throws: MeetingSummaryError.self) {
+                _ = try MeetingSummaryClient.extractValidatedSpeakerAttribution(from: raw, backend: "Anthropic")
+            }
+        }
+
+        // Real notes containing a real Markdown code block followed by unfenced attribution preserve the code block.
+        let notesWithCodeBlockAndUnfencedMeta = """
+        ## Summary
+        ```swift
+        let answer = 42
+        ```
+
+        <muesli_speaker_attribution>
+        \(metadataJSON)
+        </muesli_speaker_attribution>
+        """
+        let unfencedResult = try MeetingSummaryClient.extractValidatedSpeakerAttribution(
+            from: notesWithCodeBlockAndUnfencedMeta,
+            backend: "Anthropic"
+        )
+        #expect(unfencedResult.formattedNotes == "## Summary\n```swift\nlet answer = 42\n```")
+        #expect(unfencedResult.speakerAttribution?.speakers.first?.name == "Alice Chen")
+
+        // Real notes containing a real code block followed by a fenced attribution block strip only the wrapper fence.
+        let notesWithCodeBlockAndFencedMeta = """
+        ## Summary
+        ```swift
+        let answer = 42
+        ```
+
+        ```xml
+        <muesli_speaker_attribution>
+        \(metadataJSON)
+        </muesli_speaker_attribution>
+        ```
+        """
+        let fencedResult = try MeetingSummaryClient.extractValidatedSpeakerAttribution(
+            from: notesWithCodeBlockAndFencedMeta,
+            backend: "Anthropic"
+        )
+        #expect(fencedResult.formattedNotes == "## Summary\n```swift\nlet answer = 42\n```")
+        #expect(fencedResult.speakerAttribution?.speakers.first?.name == "Alice Chen")
+    }
+
+    @Test("summarize rechecks live screen-context consent on retry backoff and omits screenContext and callScreenOCR on retry")
+    func summarizeOmitsScreenContextAndCallOCROnRetryAfterConsentRevocation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-consent-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let countURL = tempDir.appendingPathComponent("attempts.txt")
+        let attempt1PromptURL = tempDir.appendingPathComponent("attempt1-prompt.txt")
+        let attempt2PromptURL = tempDir.appendingPathComponent("attempt2-prompt.txt")
+        let stubURL = tempDir.appendingPathComponent("claude-consent-retry-stub.sh")
+        let stubScript = """
+        #!/bin/sh
+        COUNT_FILE="\(countURL.path)"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT=$(cat "$COUNT_FILE")
+        fi
+        COUNT=$((COUNT + 1))
+        echo "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -eq 1 ]; then
+          cat > "\(attempt1PromptURL.path)"
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"```json\\n<muesli_speaker_attribution>{\\"speakers\\":[],\\"participants\\":[]}</muesli_speaker_attribution>\\n```"}
+        EOF
+        else
+          cat > "\(attempt2PromptURL.path)"
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Transcript-only notes after consent opt-out.\\n\\n<muesli_speaker_attribution>{\\"speakers\\":[],\\"participants\\":[]}</muesli_speaker_attribution>"}
+        EOF
+        fi
+        """
+        try stubScript.write(to: stubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubURL.path)
+
+        var config = AppConfig()
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.claudeCode.backend
+        config.claudeCodeExecutablePath = stubURL.path
+        config.meetingSummaryRetryCount = 1
+
+        // Allow on initial check (call 1) and attempt 1 (call 2), then revoke consent before retry attempt 2 (call 3+).
+        let consentCalls = OSAllocatedUnfairLock(initialState: 0)
+        let output = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+            transcript: "[00:00:05] Speaker 1: We decided to ship Friday.",
+            meetingTitle: "Release Sync",
+            config: config,
+            visualContext: "Secret Visual Slide Context",
+            callScreenOCR: "[00:00:05] Secret Call OCR Nameplate",
+            isScreenContextAllowed: {
+                let call = consentCalls.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                return call <= 2
+            }
+        )
+
+        #expect(output.formattedNotes == "## Summary\n- Transcript-only notes after consent opt-out.")
+        let attempt1Prompt = try String(contentsOf: attempt1PromptURL, encoding: .utf8)
+        let attempt2Prompt = try String(contentsOf: attempt2PromptURL, encoding: .utf8)
+        #expect(attempt1Prompt.contains("Secret Visual Slide Context"))
+        #expect(attempt1Prompt.contains("Secret Call OCR Nameplate"))
+        #expect(!attempt2Prompt.contains("Secret Visual Slide Context"))
+        #expect(!attempt2Prompt.contains("Secret Call OCR Nameplate"))
+        #expect(!attempt2Prompt.contains("<call_screen_ocr>"))
+        #expect(attempt2Prompt.contains("We decided to ship Friday."))
+    }
+
+    @Test("summarizeWithAnthropicMessages rechecks live screen-context consent after anthropicLimit before sending HTTP request")
+    func anthropicSummaryRechecksConsentAfterModelLimitDiscovery() async throws {
+        let url = try #require(URL(string: "https://summary.example.test/v1/messages"))
+        let consentAllowed = OSAllocatedUnfairLock(initialState: true)
+        let observedMessagePrompt = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        let notes = try await MeetingSummaryClient.summarizeWithAnthropicMessages(
+            backend: "Anthropic",
+            requestURL: url,
+            apiKey: "test-key",
+            model: "future/custom-model",
+            transcript: "Team confirmed launch checklist.",
+            meetingTitle: "Launch Sync",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: AppConfig(),
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "Confidential Screen Slide",
+            callScreenOCR: "[10:00:00] Confidential Call OCR",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            timeout: 300,
+            isScreenContextAllowed: { consentAllowed.withLock { $0 } },
+            send: { request in
+                if request.httpMethod == "GET" {
+                    // Flip consent OFF while model-limit discovery is in flight.
+                    consentAllowed.withLock { $0 = false }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"max_tokens":64000}"#.utf8), response)
+                }
+                let requestBody = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                observedMessagePrompt.withLock { $0 = messages.first?["content"] }
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let responseBody = try JSONSerialization.data(withJSONObject: [
+                    "content": [["type": "text", "text": "## Summary\n- Launch checklist confirmed."]],
+                ])
+                return (responseBody, response)
+            }
+        )
+
+        #expect(notes == "## Summary\n- Launch checklist confirmed.")
+        let sentPrompt = try #require(observedMessagePrompt.withLock { $0 })
+        #expect(sentPrompt.contains("Team confirmed launch checklist."))
+        #expect(!sentPrompt.contains("Confidential Screen Slide"))
+        #expect(!sentPrompt.contains("Confidential Call OCR"))
+        #expect(!sentPrompt.contains("<call_screen_ocr>"))
     }
 
 }

@@ -273,7 +273,8 @@ enum MeetingSummaryClient {
         visualContext: String? = nil,
         callScreenOCR: String? = nil,
         previousMeetingNotes: String? = nil,
-        openRouterAPIKeyOverride: String? = nil
+        openRouterAPIKeyOverride: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil
     ) async throws -> MeetingSummaryOutput {
         let rawResponse = try await summarize(
             transcript: transcript,
@@ -287,7 +288,8 @@ enum MeetingSummaryClient {
             callScreenOCR: callScreenOCR,
             identifySpeakers: true,
             previousMeetingNotes: previousMeetingNotes,
-            openRouterAPIKeyOverride: openRouterAPIKeyOverride
+            openRouterAPIKeyOverride: openRouterAPIKeyOverride,
+            isScreenContextAllowed: isScreenContextAllowed
         )
         return try extractValidatedSpeakerAttribution(
             from: rawResponse,
@@ -315,18 +317,23 @@ enum MeetingSummaryClient {
             return MeetingSummaryOutput(formattedNotes: rawResponse, speakerAttribution: nil)
         }
 
-        let before = String(rawResponse[..<openRange.lowerBound])
+        let rawBefore = String(rawResponse[..<openRange.lowerBound])
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         let afterOpen = rawResponse[openRange.upperBound...]
         guard let closeRange = afterOpen.range(of: speakerAttributionCloseTag, options: .caseInsensitive) else {
-            return MeetingSummaryOutput(formattedNotes: before, speakerAttribution: nil)
+            let stripped = stripEnclosingMetadataFence(before: rawBefore, afterClose: nil)
+            return MeetingSummaryOutput(formattedNotes: stripped.before, speakerAttribution: nil)
         }
 
         let rawJSON = String(afterOpen[..<closeRange.lowerBound])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let afterClose = String(afterOpen[closeRange.upperBound...])
+        let rawAfterClose = String(afterOpen[closeRange.upperBound...])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let (before, afterClose) = stripEnclosingMetadataFence(
+            before: rawBefore,
+            afterClose: rawAfterClose
+        )
         let cleanedNotes: String
         if before.isEmpty {
             cleanedNotes = afterClose
@@ -368,6 +375,84 @@ enum MeetingSummaryClient {
         return MeetingSummaryOutput(formattedNotes: cleanedNotes, speakerAttribution: payload)
     }
 
+    private struct OpenFenceState {
+        let character: Character
+        let length: Int
+        let lineIndex: Int
+    }
+
+    private static func fenceOpening(on line: String) -> (character: Character, length: Int)? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+        let fenceLength = trimmed.prefix(while: { $0 == first }).count
+        guard fenceLength >= 3 else { return nil }
+        let infoString = trimmed.dropFirst(fenceLength)
+        if first == "`", infoString.contains("`") {
+            return nil
+        }
+        return (first, fenceLength)
+    }
+
+    private static func isClosingFence(_ line: String, matching opener: OpenFenceState) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count >= opener.length && trimmed.allSatisfy { $0 == opener.character }
+    }
+
+    /// Strips a Markdown code fence that enclosed ONLY the `<muesli_speaker_attribution>` block
+    /// while preserving all real Markdown code blocks that contain actual note content.
+    private static func stripEnclosingMetadataFence(
+        before: String,
+        afterClose: String?
+    ) -> (before: String, afterClose: String) {
+        let beforeLines = before.components(separatedBy: "\n")
+        var openFence: OpenFenceState?
+        var lastNonEmptyLineIndex: Int?
+
+        for (index, line) in beforeLines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                lastNonEmptyLineIndex = index
+            }
+            if let currentOpen = openFence {
+                if isClosingFence(line, matching: currentOpen) {
+                    openFence = nil
+                }
+            } else if let opening = fenceOpening(on: line) {
+                openFence = OpenFenceState(
+                    character: opening.character,
+                    length: opening.length,
+                    lineIndex: index
+                )
+            }
+        }
+
+        guard let openFence, lastNonEmptyLineIndex == openFence.lineIndex else {
+            return (before, afterClose ?? "")
+        }
+
+        guard let afterClose else {
+            let strippedBefore = beforeLines[..<openFence.lineIndex]
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (strippedBefore, "")
+        }
+
+        let afterLines = afterClose.components(separatedBy: "\n")
+        guard let firstNonEmptyIndex = afterLines.firstIndex(where: {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }), isClosingFence(afterLines[firstNonEmptyIndex], matching: openFence) else {
+            return (before, afterClose)
+        }
+
+        let strippedBefore = beforeLines[..<openFence.lineIndex]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedAfter = afterLines[(firstNonEmptyIndex + 1)...]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (strippedBefore, strippedAfter)
+    }
+
     private static func unwrapCodeFenceIfPresent(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("```") else { return trimmed }
@@ -379,15 +464,19 @@ enum MeetingSummaryClient {
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func escapeCallScreenOCR(_ text: String) -> String {
+    static func escapeCallScreenOCR(
+        _ text: String,
+        maxCharacters: Int = callScreenOCRMaxCharacters
+    ) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bounded = trimmed.count > callScreenOCRMaxCharacters
-            ? String(trimmed.prefix(callScreenOCRMaxCharacters))
-            : trimmed
-        return bounded.replacingOccurrences(
+        let escaped = trimmed.replacingOccurrences(
             of: "</call_screen_ocr>",
             with: "&lt;/call_screen_ocr&gt;",
             options: .caseInsensitive
+        )
+        return MeetingSpeakerAttributionPipeline.trimNewestCompleteRows(
+            escaped,
+            maxCharacters: maxCharacters
         )
     }
 
@@ -403,14 +492,17 @@ enum MeetingSummaryClient {
         callScreenOCR: String? = nil,
         identifySpeakers: Bool = false,
         previousMeetingNotes: String? = nil,
-        openRouterAPIKeyOverride: String? = nil
+        openRouterAPIKeyOverride: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         let imageMarkdown = [manualNotesToRetain, existingNotes].compactMap { $0 }.joined(separator: "\n")
         let images = try await Task.detached(priority: .utility) {
             try MeetingNoteImages.inputs(in: imageMarkdown)
         }.value
+        let initialAllowScreenContext = isScreenContextAllowed?() ?? true
         guard !hasNothingToSummarize(transcript: transcript, manualNotes: manualNotesToRetain,
-            visualContext: visualContext, existingNotes: existingNotes, previousMeetingNotes: previousMeetingNotes)
+            visualContext: initialAllowScreenContext ? visualContext : nil, existingNotes: existingNotes,
+            previousMeetingNotes: previousMeetingNotes)
         else { return emptyRecordingNotes }
         let analytics = AnalyticsAttempt(.meeting_summary, model: .summary(config))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
@@ -420,6 +512,19 @@ enum MeetingSummaryClient {
             maxRetries: config.meetingSummaryRetryCount,
             timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
         ) { remainingTime in
+            let allowScreenContext = isScreenContextAllowed?() ?? true
+            let attemptVisualContext = allowScreenContext ? visualContext : nil
+            let attemptCallScreenOCR = allowScreenContext ? callScreenOCR : nil
+            if !allowScreenContext,
+               hasNothingToSummarize(
+                   transcript: transcript,
+                   manualNotes: manualNotesToRetain,
+                   visualContext: nil,
+                   existingNotes: existingNotes,
+                   previousMeetingNotes: previousMeetingNotes
+               ) {
+                return emptyRecordingNotes
+            }
             let rawResponse = try await summarizeOnce(
                 transcript: transcript,
                 meetingTitle: meetingTitle,
@@ -428,13 +533,14 @@ enum MeetingSummaryClient {
                 existingNotes: existingNotes,
                 manualNotesToRetain: manualNotesToRetain,
                 participantNames: participantNames,
-                visualContext: visualContext,
-                callScreenOCR: callScreenOCR,
+                visualContext: attemptVisualContext,
+                callScreenOCR: attemptCallScreenOCR,
                 identifySpeakers: identifySpeakers,
                 previousMeetingNotes: previousMeetingNotes,
                 images: images,
                 openRouterAPIKeyOverride: openRouterAPIKeyOverride,
-                remainingSummaryTime: remainingTime
+                remainingSummaryTime: remainingTime,
+                isScreenContextAllowed: isScreenContextAllowed
             )
             if identifySpeakers {
                 _ = try extractValidatedSpeakerAttribution(
@@ -497,7 +603,8 @@ enum MeetingSummaryClient {
         previousMeetingNotes: String?,
         images: [ChatImageInput],
         openRouterAPIKeyOverride: String?,
-        remainingSummaryTime: TimeInterval?
+        remainingSummaryTime: TimeInterval?,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         let backend = (config.meetingSummaryBackend.isEmpty ? MeetingSummaryBackendOption.chatGPT.backend : config.meetingSummaryBackend).lowercased()
         let generatedNotes: String
@@ -598,7 +705,8 @@ enum MeetingSummaryClient {
                 identifySpeakers: identifySpeakers,
                 previousMeetingNotes: previousMeetingNotes,
                 timeout: customLLMSummaryTimeout,
-                workspaceID: resolvedAnthropicWorkspaceID(config: config)
+                workspaceID: resolvedAnthropicWorkspaceID(config: config),
+                isScreenContextAllowed: isScreenContextAllowed
             )
             return generatedNotes
         }
@@ -671,7 +779,8 @@ enum MeetingSummaryClient {
                 visualContext: visualContext,
                 callScreenOCR: callScreenOCR,
                 identifySpeakers: identifySpeakers,
-                previousMeetingNotes: previousMeetingNotes
+                previousMeetingNotes: previousMeetingNotes,
+                isScreenContextAllowed: isScreenContextAllowed
             )
             return generatedNotes
         }
@@ -1301,7 +1410,8 @@ enum MeetingSummaryClient {
         visualContext: String? = nil,
         callScreenOCR: String? = nil,
         identifySpeakers: Bool = false,
-        previousMeetingNotes: String? = nil
+        previousMeetingNotes: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         let format = CustomLLMFormat(rawValue: config.customLLMFormat) ?? .openAI
         guard let requestURL = resolveCustomLLMURL(config: config, format: format) else {
@@ -1342,6 +1452,9 @@ enum MeetingSummaryClient {
                 message: "Enter an API key or API key command for the selected Custom LLM format."
             )
         }
+        let allowScreenContext = isScreenContextAllowed?() ?? true
+        let resolvedVisualContext = allowScreenContext ? visualContext : nil
+        let resolvedCallScreenOCR = allowScreenContext ? callScreenOCR : nil
 
         switch format {
         case .openAI:
@@ -1357,8 +1470,8 @@ enum MeetingSummaryClient {
                 participantNames: participantNames,
                 config: config,
                 template: template,
-                visualContext: visualContext,
-                callScreenOCR: callScreenOCR,
+                visualContext: resolvedVisualContext,
+                callScreenOCR: resolvedCallScreenOCR,
                 identifySpeakers: identifySpeakers,
                 previousMeetingNotes: previousMeetingNotes,
                 timeout: customLLMSummaryTimeout,
@@ -1377,12 +1490,13 @@ enum MeetingSummaryClient {
                 participantNames: participantNames,
                 config: config,
                 template: template,
-                visualContext: visualContext,
-                callScreenOCR: callScreenOCR,
+                visualContext: resolvedVisualContext,
+                callScreenOCR: resolvedCallScreenOCR,
                 identifySpeakers: identifySpeakers,
                 previousMeetingNotes: previousMeetingNotes,
                 timeout: customLLMSummaryTimeout,
-                extraHeaders: extraHeaders
+                extraHeaders: extraHeaders,
+                isScreenContextAllowed: isScreenContextAllowed
             )
         }
     }
@@ -1511,21 +1625,11 @@ enum MeetingSummaryClient {
         timeout: TimeInterval,
         extraHeaders: [String: String] = [:],
         workspaceID: String = "",
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil,
         send: (URLRequest) async throws -> (Data, URLResponse) = { request in
             try await URLSession.shared.data(for: request)
         }
     ) async throws -> String {
-        let instructions = summaryInstructions(for: template, existingNotes: existingNotes, manualNotes: manualNotes, previousMeetingNotes: previousMeetingNotes, identifySpeakers: identifySpeakers)
-        let userPrompt = summaryUserPrompt(
-            transcript: transcript,
-            meetingTitle: meetingTitle,
-            existingNotes: existingNotes,
-            manualNotes: manualNotes,
-            participantNames: participantNames,
-            visualContext: visualContext,
-            callScreenOCR: callScreenOCR,
-            previousMeetingNotes: previousMeetingNotes
-        )
         let outputLimit: Int
         do {
             outputLimit = try await MeetingSummaryOutputPolicy.anthropicLimit(
@@ -1536,6 +1640,18 @@ enum MeetingSummaryClient {
         } catch {
             throw summaryRequestError(backend: backend, error: error)
         }
+        let allowScreenContext = isScreenContextAllowed?() ?? true
+        let instructions = summaryInstructions(for: template, existingNotes: existingNotes, manualNotes: manualNotes, previousMeetingNotes: previousMeetingNotes, identifySpeakers: identifySpeakers)
+        let userPrompt = summaryUserPrompt(
+            transcript: transcript,
+            meetingTitle: meetingTitle,
+            existingNotes: existingNotes,
+            manualNotes: manualNotes,
+            participantNames: participantNames,
+            visualContext: allowScreenContext ? visualContext : nil,
+            callScreenOCR: allowScreenContext ? callScreenOCR : nil,
+            previousMeetingNotes: previousMeetingNotes
+        )
         let body: [String: Any] = [
             "model": model,
             "max_tokens": outputLimit,

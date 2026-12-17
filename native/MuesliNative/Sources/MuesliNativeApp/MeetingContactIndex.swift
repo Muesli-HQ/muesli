@@ -299,10 +299,14 @@ actor MeetingContactIndex {
 
         switch result {
         case .success(let loaded):
+            guard contactsReader.authorizationStatus() == .authorized else {
+                cachedContacts = nil
+                cachedContactsLoadedAt = nil
+                return []
+            }
             let latestExternalGeneration = externalInvalidationGeneration.withLock { $0 }
             if cacheGeneration == startCacheGeneration,
-               latestExternalGeneration == currentExternalGeneration,
-               contactsReader.authorizationStatus() == .authorized {
+               latestExternalGeneration == currentExternalGeneration {
                 cachedContacts = loaded
                 cachedContactsLoadedAt = nowProvider()
                 cachedExternalInvalidationGeneration = latestExternalGeneration

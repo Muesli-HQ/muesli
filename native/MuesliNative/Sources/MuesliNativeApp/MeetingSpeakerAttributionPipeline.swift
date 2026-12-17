@@ -391,6 +391,7 @@ enum MeetingSpeakerAttributionPipeline {
         }
 
         var previousEmittedFoldedLines: Set<String> = []
+        var previousVisibleFoldedLines: Set<String> = []
         var lastHighlightedKey: String = ""
         var lastHighlightEmitOffset: TimeInterval = -.infinity
         var outputLines: [String] = []
@@ -420,11 +421,12 @@ enum MeetingSpeakerAttributionPipeline {
             let isFirstEmitted = outputLines.isEmpty
             let currentFolded = Set(frameUniqueLines.map { $0.text.lowercased() })
             let newlyVisible = frameUniqueLines.filter { !previousEmittedFoldedLines.contains($0.text.lowercased()) }
-            // Also detect significant reductions (e.g. gallery view switching to solo speaker view)
+            // Also detect significant reductions (e.g. gallery view switching to solo speaker view
+            // or dropping >=50% of visible tiles even when all remaining tiles were in the first 12)
             // without churning on single-line OCR flicker in a large static gallery.
-            let significantReduction = !previousEmittedFoldedLines.isEmpty
-                && currentFolded != previousEmittedFoldedLines
-                && currentFolded.count * 2 <= previousEmittedFoldedLines.count
+            let significantReduction = !previousVisibleFoldedLines.isEmpty
+                && currentFolded != previousVisibleFoldedLines
+                && currentFolded.count * 2 <= previousVisibleFoldedLines.count
 
             let highlightKey = highlightedTexts.map { $0.lowercased() }.sorted().joined(separator: "|")
             let highlightChanged = !highlightKey.isEmpty && highlightKey != lastHighlightedKey
@@ -474,6 +476,7 @@ enum MeetingSpeakerAttributionPipeline {
                 previousEmittedFoldedLines = previousEmittedFoldedLines
                     .intersection(currentFolded)
                     .union(emittedFoldedInFrame)
+                previousVisibleFoldedLines = currentFolded
             }
             if !highlightKey.isEmpty {
                 lastHighlightedKey = highlightKey
@@ -531,22 +534,123 @@ enum MeetingSpeakerAttributionPipeline {
     }
 
     /// Merges persisted visual context across a resumed meeting while keeping general screen
-    /// context and call-window OCR timelines separated under a single `persistedCallScreenOCRHeader`.
-    static func mergeVisualContexts(prior: String?, new: String?) -> String? {
+    /// context and call-window OCR timelines separated under a single `persistedCallScreenOCRHeader`,
+    /// enforcing ONE combined `maxCharacters` budget across both sections and the header.
+    static func mergeVisualContexts(
+        prior: String?,
+        new: String?,
+        maxCharacters: Int = MeetingResumePolicy.combinedVisualContextLimit
+    ) -> String? {
+        guard maxCharacters > 0 else { return nil }
         let (priorScreen, priorOCR) = splitPersistedVisualContext(prior)
         let (newScreen, newOCR) = splitPersistedVisualContext(new)
-        let mergedScreen = MeetingResumePolicy.combinedResumeVisualContext(
-            prior: priorScreen,
-            new: newScreen
-        )
-        let mergedOCR = MeetingResumePolicy.combinedResumeVisualContext(
-            prior: priorOCR,
-            new: newOCR
-        )
-        return combinedVisualContext(
-            screenContext: mergedScreen,
-            callScreenOCR: mergedOCR
-        )
+        let joinedScreen = joinResumedVisualSection(prior: priorScreen, new: newScreen)
+        let joinedOCR = joinResumedVisualSection(prior: priorOCR, new: newOCR)
+
+        switch (joinedScreen, joinedOCR) {
+        case (nil, nil):
+            return nil
+        case let (screen?, nil):
+            let trimmed = trimNewestCompleteRows(screen, maxCharacters: maxCharacters)
+            return trimmed.isEmpty ? nil : trimmed
+        case let (nil, ocr?):
+            let headerPrefix = "\(persistedCallScreenOCRHeader)\n"
+            let availableForOCR = max(0, maxCharacters - headerPrefix.count)
+            let trimmed = trimNewestCompleteRows(ocr, maxCharacters: availableForOCR)
+            return combinedVisualContext(screenContext: nil, callScreenOCR: trimmed)
+        case let (screen?, ocr?):
+            let headerSeparator = "\n\n\(persistedCallScreenOCRHeader)\n"
+            let available = max(0, maxCharacters - headerSeparator.count)
+            if screen.count + ocr.count <= available {
+                return combinedVisualContext(screenContext: screen, callScreenOCR: ocr)
+            }
+
+            // Equal water-filling across both sections, then pass any line-rounding slack
+            // from the first trimmed section to the other so total length stays <= maxCharacters.
+            let half = available / 2
+            let initialScreenBudget: Int
+            let initialOCRBudget: Int
+            if ocr.count <= half {
+                initialOCRBudget = ocr.count
+                initialScreenBudget = available - initialOCRBudget
+            } else if screen.count <= half {
+                initialScreenBudget = screen.count
+                initialOCRBudget = available - initialScreenBudget
+            } else {
+                initialOCRBudget = half
+                initialScreenBudget = available - initialOCRBudget
+            }
+
+            let trimmedScreen = trimNewestCompleteRows(screen, maxCharacters: initialScreenBudget)
+            let remainingForOCR = max(0, available - trimmedScreen.count)
+            let trimmedOCR = trimNewestCompleteRows(ocr, maxCharacters: max(initialOCRBudget, remainingForOCR))
+            return combinedVisualContext(
+                screenContext: trimmedScreen.isEmpty ? nil : trimmedScreen,
+                callScreenOCR: trimmedOCR.isEmpty ? nil : trimmedOCR
+            )
+        }
+    }
+
+    private static func joinResumedVisualSection(prior: String?, new: String?) -> String? {
+        let trimmedPrior = prior?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedNew = new?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedNew.isEmpty { return trimmedPrior.isEmpty ? nil : trimmedPrior }
+        if trimmedPrior.isEmpty { return trimmedNew }
+        return trimmedPrior + MeetingResumePolicy.resumeSeparator + trimmedNew
+    }
+
+    /// Retains the newest complete rows within `maxCharacters`, stripping any leading blank lines
+    /// or dangling `— Resumed —` separator when earlier rows are trimmed.
+    static func trimNewestCompleteRows(_ text: String, maxCharacters: Int) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, maxCharacters > 0 else { return "" }
+        guard normalized.count > maxCharacters else { return normalized }
+
+        let separatorMarker = MeetingResumePolicy.resumeSeparator
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = normalized.components(separatedBy: "\n")
+        var keptReversed: [String] = []
+        var usedChars = 0
+
+        for line in lines.reversed() {
+            let added = line.count + (keptReversed.isEmpty ? 0 : 1)
+            if usedChars + added > maxCharacters {
+                break
+            }
+            keptReversed.append(line)
+            usedChars += added
+        }
+
+        var kept = Array(keptReversed.reversed())
+        while let first = kept.first {
+            let trimmedFirst = first.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedFirst.isEmpty || trimmedFirst == separatorMarker {
+                kept.removeFirst()
+            } else {
+                break
+            }
+        }
+        while let last = kept.last {
+            let trimmedLast = last.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedLast.isEmpty || trimmedLast == separatorMarker {
+                kept.removeLast()
+            } else {
+                break
+            }
+        }
+
+        let joined = kept.joined(separator: "\n")
+        if !joined.isEmpty {
+            return joined
+        }
+        // Fallback when even the single newest line exceeds `maxCharacters`.
+        let newestContentLine = lines.last { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && trimmed != separatorMarker
+        } ?? normalized
+        return String(newestContentLine.suffix(maxCharacters)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Validates and applies high-confidence speaker labels and verified participants returned
@@ -568,7 +672,10 @@ enum MeetingSpeakerAttributionPipeline {
 
         let baseRoster = rosterCandidates(from: rosterEntries)
         let rosterIndex = OCRNameplateParser.buildRosterIndex(from: baseRoster)
-        let ambiguousResumedFoldedLabels = Self.reusedGenericFoldedLabelsAcrossResumedSegments(in: rawTranscript)
+        let segments = Self.splitResumedTranscriptSegments(rawTranscript)
+        let segmentInfo = Self.analyzeResumedSegmentLabels(segments: segments)
+        let ambiguousResumedFoldedLabels = segmentInfo.ambiguousGenericFoldedLabels
+        let segmentIndicesByFoldedLabel = segmentInfo.segmentIndicesByFoldedLabel
         // Snapshot original transcript labels once so mappings never match or cascade through mutated labels.
         let originalLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
         var labelByFolded: [String: String] = [:]
@@ -590,9 +697,12 @@ enum MeetingSpeakerAttributionPipeline {
 
         var existingByFoldedKey: [String: MeetingSpeakerAttribution] = [:]
         var existingByFoldedDisplay: [String: MeetingSpeakerAttribution] = [:]
+        var occupiedSpeakerKeys: Set<String> = []
         for attr in existingAttributions {
-            existingByFoldedKey[foldName(attr.speakerKey)] = attr
+            let foldedKey = foldName(attr.speakerKey)
+            existingByFoldedKey[foldedKey] = attr
             existingByFoldedDisplay[foldName(attr.displayName)] = attr
+            occupiedSpeakerKeys.insert(foldedKey)
         }
 
         var appliedOverrides: [String: String] = [:]
@@ -614,7 +724,43 @@ enum MeetingSpeakerAttributionPipeline {
                 continue
             }
 
-            let prior = existingByFoldedKey[foldedLabel] ?? existingByFoldedDisplay[foldedLabel]
+            let labelSegments = segmentIndicesByFoldedLabel[foldedLabel] ?? []
+            let keyMatchedPrior = existingByFoldedKey[foldedLabel]
+            let isPriorFromDifferentSegment: Bool
+            if segments.count > 1,
+               let keyMatchedPrior,
+               foldName(keyMatchedPrior.displayName) != foldName(keyMatchedPrior.speakerKey) {
+                let priorDisplaySegments = segmentIndicesByFoldedLabel[foldName(keyMatchedPrior.displayName)] ?? []
+                isPriorFromDifferentSegment = !priorDisplaySegments.subtracting(labelSegments).isEmpty
+            } else {
+                isPriorFromDifferentSegment = false
+            }
+
+            let prior: MeetingSpeakerAttribution?
+            let disambiguatedSegmentIndex: Int?
+            if isPriorFromDifferentSegment {
+                let segmentIndex = labelSegments.min() ?? 1
+                let scopedBaseKey = "resume-\(segmentIndex):\(actualLabel)"
+                if let scopedPrior = existingByFoldedKey[foldName(scopedBaseKey)] {
+                    let scopedDisplaySegments = segmentIndicesByFoldedLabel[foldName(scopedPrior.displayName)] ?? []
+                    let scopedBelongsToDifferentSegment = foldName(scopedPrior.displayName) != foldedLabel
+                        && !scopedDisplaySegments.subtracting(labelSegments).isEmpty
+                    if scopedBelongsToDifferentSegment {
+                        prior = nil
+                        disambiguatedSegmentIndex = segmentIndex
+                    } else {
+                        prior = scopedPrior
+                        disambiguatedSegmentIndex = nil
+                    }
+                } else {
+                    prior = nil
+                    disambiguatedSegmentIndex = segmentIndex
+                }
+            } else {
+                prior = keyMatchedPrior ?? existingByFoldedDisplay[foldedLabel]
+                disambiguatedSegmentIndex = nil
+            }
+
             if let prior, prior.source == .manual {
                 continue
             }
@@ -665,7 +811,22 @@ enum MeetingSpeakerAttributionPipeline {
                 resolvedPersonID = nil
             }
 
-            let speakerKey = prior?.speakerKey ?? actualLabel
+            let speakerKey: String
+            if let prior {
+                speakerKey = prior.speakerKey
+            } else if let segmentIndex = disambiguatedSegmentIndex {
+                var candidateKey = "resume-\(segmentIndex):\(actualLabel)"
+                var suffix = 2
+                while occupiedSpeakerKeys.contains(foldName(candidateKey)) {
+                    candidateKey = "resume-\(segmentIndex)-\(suffix):\(actualLabel)"
+                    suffix += 1
+                }
+                speakerKey = candidateKey
+            } else {
+                speakerKey = actualLabel
+            }
+            occupiedSpeakerKeys.insert(foldName(speakerKey))
+
             attributions.append(MeetingSpeakerAttribution(
                 speakerKey: speakerKey,
                 displayName: finalName,
@@ -883,29 +1044,40 @@ enum MeetingSpeakerAttributionPipeline {
         return segments
     }
 
-    private static func reusedGenericFoldedLabelsAcrossResumedSegments(in rawTranscript: String) -> Set<String> {
-        let segments = splitResumedTranscriptSegments(rawTranscript)
-        guard segments.count > 1 else { return [] }
+    private struct ResumedSegmentLabelAnalysis {
+        let segmentIndicesByFoldedLabel: [String: Set<Int>]
+        let ambiguousGenericFoldedLabels: Set<String>
+    }
 
-        var segmentCountByFolded: [String: Int] = [:]
+    private static func analyzeResumedSegmentLabels(segments: [String]) -> ResumedSegmentLabelAnalysis {
+        var segmentIndicesByFoldedLabel: [String: Set<Int>] = [:]
         var genericFolded: Set<String> = []
 
-        for segment in segments {
+        for (index, segment) in segments.enumerated() {
             let labels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: segment)
-            var seenInSegment: Set<String> = []
             for label in labels {
                 let folded = foldName(label)
-                guard !folded.isEmpty, seenInSegment.insert(folded).inserted else { continue }
-                segmentCountByFolded[folded, default: 0] += 1
+                guard !folded.isEmpty else { continue }
+                segmentIndicesByFoldedLabel[folded, default: []].insert(index)
                 if SpeakerRenameContext.isGenericSpeakerLabel(label) || folded == "others" {
                     genericFolded.insert(folded)
                 }
             }
         }
 
-        return Set(segmentCountByFolded.compactMap { folded, count in
-            (count > 1 && genericFolded.contains(folded)) ? folded : nil
-        })
+        let ambiguous: Set<String>
+        if segments.count > 1 {
+            ambiguous = Set(segmentIndicesByFoldedLabel.compactMap { folded, indices in
+                (indices.count > 1 && genericFolded.contains(folded)) ? folded : nil
+            })
+        } else {
+            ambiguous = []
+        }
+
+        return ResumedSegmentLabelAnalysis(
+            segmentIndicesByFoldedLabel: segmentIndicesByFoldedLabel,
+            ambiguousGenericFoldedLabels: ambiguous
+        )
     }
 
     private static func mapRosterSource(_ rawSource: String) -> SpeakerRosterSource {

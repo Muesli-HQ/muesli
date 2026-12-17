@@ -18,6 +18,8 @@ private final class FakeAuthorizedContactsReader: AuthorizedContactsDirectoryRea
         var remainingErrors: Int = 0
         var enumerateCalls: Int = 0
         var lastMaxCount: Int?
+        var onEnumerateStarted: (@Sendable () -> Void)?
+        var enumerateReleaseGate: DispatchSemaphore?
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -41,14 +43,31 @@ private final class FakeAuthorizedContactsReader: AuthorizedContactsDirectoryRea
         state.withLock { $0.remainingErrors = count }
     }
 
+    func setEnumerationHook(
+        onStarted: (@Sendable () -> Void)?,
+        releaseGate: DispatchSemaphore?
+    ) {
+        state.withLock {
+            $0.onEnumerateStarted = onStarted
+            $0.enumerateReleaseGate = releaseGate
+        }
+    }
+
     func authorizationStatus() -> CNAuthorizationStatus {
         state.withLock { $0.status }
     }
 
     func enumerateAuthorizedContacts(maxCount: Int) throws -> [AuthorizedContactRecord] {
-        try state.withLock { state in
+        let (onStarted, releaseGate) = state.withLock { state -> ((@Sendable () -> Void)?, DispatchSemaphore?) in
             state.enumerateCalls += 1
             state.lastMaxCount = maxCount
+            return (state.onEnumerateStarted, state.enumerateReleaseGate)
+        }
+        onStarted?()
+        if let releaseGate {
+            _ = releaseGate.wait(timeout: .now() + 5)
+        }
+        return try state.withLock { state in
             if state.remainingErrors > 0 {
                 state.remainingErrors -= 1
                 throw SimulatedError()
@@ -936,6 +955,79 @@ struct MeetingContactIndexTests {
         let afterTTL = await index.loadRosterSnapshot(meetingID: nil, store: nil)
         #expect(afterTTL.map(\.displayName) == ["Carol Diaz"])
         #expect(reader.enumerateCalls == 5)
+    }
+
+    @Test("contacts revocation while enumeration is in flight clears cache and returns zero Apple Contacts")
+    func contactsRevocationMidEnumerationClearsCacheAndReturnsEmpty() async {
+        let reader = FakeAuthorizedContactsReader(
+            status: .authorized,
+            records: [
+                AuthorizedContactRecord(displayName: "Alice Chen", emails: ["alice@acme.test"]),
+                AuthorizedContactRecord(displayName: "Bob Smith", emails: ["bob@acme.test"]),
+            ]
+        )
+        let index = MeetingContactIndex(
+            contactsReader: reader,
+            selfFullNameProvider: { "Pranav Hari" }
+        )
+
+        // Warm the cache first so we also prove mid-flight revocation clears any previously cached entries.
+        let initialRoster = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(initialRoster.count == 2)
+        #expect(reader.enumerateCalls == 1)
+
+        struct GateState {
+            var started = false
+            var waiter: CheckedContinuation<Void, Never>?
+        }
+        let gateState = OSAllocatedUnfairLock(initialState: GateState())
+        let releaseSemaphore = DispatchSemaphore(value: 0)
+        reader.setEnumerationHook(
+            onStarted: {
+                let waiter = gateState.withLock { state -> CheckedContinuation<Void, Never>? in
+                    state.started = true
+                    let pending = state.waiter
+                    state.waiter = nil
+                    return pending
+                }
+                waiter?.resume()
+            },
+            releaseGate: releaseSemaphore
+        )
+
+        let refreshTask = Task {
+            await index.loadRosterSnapshot(
+                meetingID: nil,
+                store: nil,
+                forceRefreshContacts: true
+            )
+        }
+
+        // Wait until enumerateAuthorizedContacts is actively running in flight.
+        await withCheckedContinuation { continuation in
+            let alreadyStarted = gateState.withLock { state -> Bool in
+                if state.started { return true }
+                state.waiter = continuation
+                return false
+            }
+            if alreadyStarted { continuation.resume() }
+        }
+
+        // Revoke Contacts authorization before enumeration returns.
+        reader.setStatus(.denied)
+        releaseSemaphore.signal()
+
+        let revokedRoster = await refreshTask.value
+        #expect(revokedRoster.isEmpty)
+        #expect(reader.enumerateCalls == 2)
+
+        // Re-authorizing later with new records must re-enumerate rather than serving stale pre-revocation cache.
+        reader.setEnumerationHook(onStarted: nil, releaseGate: nil)
+        reader.setRecords([AuthorizedContactRecord(displayName: "Dana Park", emails: ["dana@acme.test"])])
+        reader.setStatus(.authorized)
+        let postReauthRoster = await index.loadRosterSnapshot(meetingID: nil, store: nil)
+        #expect(postReauthRoster.map(\.displayName) == ["Dana Park"])
+        #expect(reader.enumerateCalls == 3)
     }
 
     @Test("collector respects initiallyPaused, monotonic pause/resume sequences, and authoritative audioOffsetProvider")

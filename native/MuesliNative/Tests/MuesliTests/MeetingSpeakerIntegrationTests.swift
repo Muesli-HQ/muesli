@@ -1332,7 +1332,7 @@ struct MeetingSpeakerIntegrationTests {
     }
 
     @Test("formatCallScreenOCR emits >12 gallery participants across subsequent frames without dropping overflow or oscillating")
-    func formatCallScreenOCREmitsOverflowGalleryNamesAcrossFrames() {
+    func formatCallScreenOCREmitsOverflowGalleryNamesAcrossFrames() throws {
         let galleryNameplates = (1...20).map { makeNameplate("Participant \($0)") }
         let frames = [
             CapturedSpeakerFrame(meetingOffsetSeconds: 4.0, epochID: 0, platform: .zoom, nameplates: galleryNameplates, ocrLineCount: 20),
@@ -1348,24 +1348,242 @@ struct MeetingSpeakerIntegrationTests {
         let lines = timeline.split(separator: "\n").map(String.init)
 
         // Frame 1 emits 1..12, Frame 2 emits 13..20, Frame 3 stays silent, Frame 4 emits solo Participant 15, Frame 5 emits solo Participant 2.
-        #expect(lines.count == 4)
+        try #require(lines.count == 4)
         #expect(lines[0].hasPrefix("[00:00:04] "))
         #expect(lines[1].hasPrefix("[00:00:08] "))
         #expect(lines[2] == "[00:00:20] Participant 15")
         #expect(lines[3] == "[00:00:28] Participant 2")
 
-        for idx in 1...12 {
-            #expect(lines[0].contains("Participant \(idx)"))
+        func exactParticipantNames(from line: String, prefix: String) throws -> Set<String> {
+            try #require(line.hasPrefix(prefix))
+            let body = String(line.dropFirst(prefix.count))
+            return Set(body.components(separatedBy: " | ").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            })
         }
-        for idx in 13...20 {
-            #expect(!lines[0].contains("Participant \(idx)"))
-            #expect(lines[1].contains("Participant \(idx)"))
-        }
+
+        let frame1Names = try exactParticipantNames(from: lines[0], prefix: "[00:00:04] ")
+        let frame2Names = try exactParticipantNames(from: lines[1], prefix: "[00:00:08] ")
+        #expect(frame1Names == Set((1...12).map { "Participant \($0)" }))
+        #expect(frame2Names == Set((13...20).map { "Participant \($0)" }))
 
         // Still respects maxCharacters bound.
         let tightlyBounded = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: frames, maxCharacters: lines[0].count + 5)
         #expect(tightlyBounded.count <= lines[0].count + 5)
         #expect(tightlyBounded == lines[0])
+    }
+
+    @Test("formatCallScreenOCR detects >=50% gallery reduction against full visible frame even when remaining tiles were in first 12")
+    func formatCallScreenOCRDetectsReductionAgainstFullVisibleFrame() throws {
+        let twentyParticipants = (1...20).map { makeNameplate("Participant \($0)") }
+        let tenFromFirstTwelve = (1...10).map { makeNameplate("Participant \($0)") }
+        let frames = [
+            // Frame 1 has 20 visible tiles, emits 1..12 due to the 12-line cap.
+            CapturedSpeakerFrame(meetingOffsetSeconds: 4.0, epochID: 0, platform: .zoom, nameplates: twentyParticipants, ocrLineCount: 20),
+            // Frame 2 drops from 20 visible tiles to 10 (all from 1..12) -> 50% reduction must be emitted!
+            CapturedSpeakerFrame(meetingOffsetSeconds: 10.0, epochID: 0, platform: .zoom, nameplates: tenFromFirstTwelve, ocrLineCount: 10),
+            // Frame 3 repeats the same 10 visible tiles -> stays silent (no oscillation).
+            CapturedSpeakerFrame(meetingOffsetSeconds: 16.0, epochID: 0, platform: .zoom, nameplates: tenFromFirstTwelve, ocrLineCount: 10),
+        ]
+
+        let timeline = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: frames)
+        let lines = timeline.split(separator: "\n").map(String.init)
+        try #require(lines.count == 2)
+        try #require(lines[0].hasPrefix("[00:00:04] "))
+        try #require(lines[1].hasPrefix("[00:00:10] "))
+
+        let frame1Names = Set(String(lines[0].dropFirst("[00:00:04] ".count)).components(separatedBy: " | "))
+        let frame2Names = Set(String(lines[1].dropFirst("[00:00:10] ".count)).components(separatedBy: " | "))
+        #expect(frame1Names == Set((1...12).map { "Participant \($0)" }))
+        #expect(frame2Names == Set((1...10).map { "Participant \($0)" }))
+    }
+
+    @Test("mergeVisualContexts enforces a single 20,000-char combined budget across 3 resumed segments while preserving header and newest rows")
+    func mergeVisualContextsEnforcesSingleCombinedBudget() throws {
+        func makeSegmentScreen(segment: Int, targetChars: Int) -> String {
+            var rows: [String] = []
+            var count = 0
+            var rowIndex = 1
+            while count < targetChars {
+                let row = "[1\(segment):00:\(String(format: "%02d", rowIndex % 60))] App: Slide Deck Segment \(segment) Row \(rowIndex) — architecture notes and milestones."
+                rows.append(row)
+                count += row.count + 1
+                rowIndex += 1
+            }
+            return rows.joined(separator: "\n")
+        }
+
+        func makeSegmentOCR(segment: Int, targetChars: Int) -> String {
+            var rows: [String] = []
+            var count = 0
+            var rowIndex = 1
+            while count < targetChars {
+                let row = "[1\(segment):05:\(String(format: "%02d", rowIndex % 60))] Segment\(segment)Person\(rowIndex) | CoHost\(segment)_\(rowIndex) [highlighted]"
+                rows.append(row)
+                count += row.count + 1
+                rowIndex += 1
+            }
+            return rows.joined(separator: "\n")
+        }
+
+        let seg1 = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: makeSegmentScreen(segment: 1, targetChars: 5_000),
+            callScreenOCR: makeSegmentOCR(segment: 1, targetChars: 4_000)
+        )
+        let seg2 = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: makeSegmentScreen(segment: 2, targetChars: 5_000),
+            callScreenOCR: makeSegmentOCR(segment: 2, targetChars: 4_000)
+        )
+        let seg3Screen = makeSegmentScreen(segment: 3, targetChars: 5_000)
+        let seg3OCR = makeSegmentOCR(segment: 3, targetChars: 4_000)
+        let seg3 = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: seg3Screen,
+            callScreenOCR: seg3OCR
+        )
+
+        let merged12 = MeetingSpeakerAttributionPipeline.mergeVisualContexts(prior: seg1, new: seg2)
+        let merged123 = try #require(MeetingSpeakerAttributionPipeline.mergeVisualContexts(prior: merged12, new: seg3))
+
+        #expect(merged123.count <= MeetingResumePolicy.combinedVisualContextLimit)
+        let headerParts = merged123.components(separatedBy: MeetingSpeakerAttributionPipeline.persistedCallScreenOCRHeader)
+        #expect(headerParts.count == 2)
+
+        let split = MeetingSpeakerAttributionPipeline.splitPersistedVisualContext(merged123)
+        let finalScreen = try #require(split.screenContext)
+        let finalOCR = try #require(split.callScreenOCR)
+        #expect(finalScreen.contains(seg3Screen))
+        #expect(finalOCR.contains(seg3OCR))
+        // Trimmed sections must not start with a dangling resume separator.
+        #expect(!finalScreen.hasPrefix("— Resumed —"))
+        #expect(!finalOCR.hasPrefix("— Resumed —"))
+    }
+
+    @Test("applyLLMAttribution union-merges resumed segment Speaker 1 without overwriting earlier automatic Alice Chen attribution")
+    func applyLLMAttributionUnionMergesResumedSegmentWithEarlierAutomaticAttribution() throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let start = Date(timeIntervalSince1970: 1_789_000_000)
+        let rawTranscript = [
+            "[10:00:05] Alice Chen: Let's review the launch checklist.",
+            "",
+            "— Resumed —",
+            "",
+            "[10:30:05] Speaker 1: Bob Smith joining for the second half.",
+        ].joined(separator: "\n")
+
+        let meetingID = try store.insertMeeting(
+            title: "Union Merge Automatic Test",
+            calendarEventID: nil,
+            startTime: start,
+            endTime: start.addingTimeInterval(2400),
+            rawTranscript: rawTranscript,
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        let priorAlice = MeetingSpeakerAttribution(
+            speakerKey: "Speaker 1",
+            displayName: "Alice Chen",
+            source: .llmSummarizer,
+            confidence: 0.95
+        )
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [priorAlice])
+
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Bob Smith", confidence: "high"),
+            ],
+            participants: ["Alice Chen", "Bob Smith"]
+        )
+        let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payload,
+            rawTranscript: rawTranscript,
+            rosterEntries: [],
+            existingAttributions: [priorAlice]
+        )
+
+        #expect(applied.appliedOverrides == ["Speaker 1": "Bob Smith"])
+        #expect(applied.updatedTranscript.contains("[10:00:05] Alice Chen: Let's review the launch checklist."))
+        #expect(applied.updatedTranscript.contains("[10:30:05] Bob Smith: Bob Smith joining for the second half."))
+
+        let bobAttr = try #require(applied.attributions.first(where: { $0.displayName == "Bob Smith" }))
+        #expect(bobAttr.speakerKey == "resume-1:Speaker 1")
+
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: applied.attributions)
+        let saved = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(saved.count == 2)
+        #expect(saved.first(where: { $0.speakerKey == "Speaker 1" })?.displayName == "Alice Chen")
+        #expect(saved.first(where: { $0.speakerKey == "resume-1:Speaker 1" })?.displayName == "Bob Smith")
+    }
+
+    @Test("applyLLMAttribution union-merges resumed segment Speaker 1 without letting earlier manual Alice Chen lock block Bob Smith")
+    func applyLLMAttributionUnionMergesResumedSegmentWithEarlierManualAttribution() throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let start = Date(timeIntervalSince1970: 1_789_100_000)
+        let rawTranscript = [
+            "[10:00:05] Alice Chen: Manual attribution in segment zero.",
+            "",
+            "— Resumed —",
+            "",
+            "[10:30:05] Speaker 1: Bob Smith speaking in segment one.",
+        ].joined(separator: "\n")
+
+        let meetingID = try store.insertMeeting(
+            title: "Union Merge Manual Test",
+            calendarEventID: nil,
+            startTime: start,
+            endTime: start.addingTimeInterval(2400),
+            rawTranscript: rawTranscript,
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        let priorManualAlice = MeetingSpeakerAttribution(
+            speakerKey: "Speaker 1",
+            displayName: "Alice Chen",
+            source: .manual,
+            confidence: 1.0,
+            rejectedNames: ["Bob Smith"]
+        )
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [priorManualAlice])
+
+        // LLM maps resumed segment's Speaker 1 -> Bob Smith, and also tries to rename Alice Chen -> Alicia Chen.
+        // Bob Smith MUST be applied cleanly while Alice Chen's manual lock MUST still protect segment 0!
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Bob Smith", confidence: "high"),
+                .init(label: "Alice Chen", name: "Alicia Chen", confidence: "high"),
+            ],
+            participants: ["Alice Chen", "Bob Smith"]
+        )
+        let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payload,
+            rawTranscript: rawTranscript,
+            rosterEntries: [],
+            existingAttributions: [priorManualAlice]
+        )
+
+        #expect(applied.appliedOverrides == ["Speaker 1": "Bob Smith"])
+        #expect(applied.updatedTranscript.contains("[10:00:05] Alice Chen: Manual attribution in segment zero."))
+        #expect(applied.updatedTranscript.contains("[10:30:05] Bob Smith: Bob Smith speaking in segment one."))
+
+        let bobAttr = try #require(applied.attributions.first(where: { $0.displayName == "Bob Smith" }))
+        #expect(bobAttr.speakerKey == "resume-1:Speaker 1")
+
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: applied.attributions)
+        let saved = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(saved.count == 2)
+        let savedAlice = try #require(saved.first(where: { $0.speakerKey == "Speaker 1" }))
+        #expect(savedAlice.displayName == "Alice Chen")
+        #expect(savedAlice.source == .manual)
+        let savedBob = try #require(saved.first(where: { $0.speakerKey == "resume-1:Speaker 1" }))
+        #expect(savedBob.displayName == "Bob Smith")
+        #expect(savedBob.source == .llmSummarizer)
     }
 
     @Test("mergeVisualContexts merges resumed screen context and call OCR separately under a single OCR header")
@@ -1795,14 +2013,26 @@ struct MeetingSpeakerIntegrationTests {
 
     @Test("MeetingScreenContextCollector discards in-flight capture completing after stopAndDiscard")
     func screenContextCollectorIgnoresInFlightCaptureAfterStopAndDiscard() async {
-        let started = OSAllocatedUnfairLock(initialState: false)
-        let releaseGate = OSAllocatedUnfairLock<CheckedContinuation<ScreenContext?, Never>?>(initialState: nil)
+        struct SyncState {
+            var captureStarted = false
+            var startedWaiter: CheckedContinuation<Void, Never>?
+            var releaseGate: CheckedContinuation<ScreenContext?, Never>?
+            var resultHandled = false
+            var handledWaiter: CheckedContinuation<Void, Never>?
+        }
+        let sync = OSAllocatedUnfairLock(initialState: SyncState())
 
         let collector = MeetingScreenContextCollector(
             captureOnceProvider: {
                 await withCheckedContinuation { continuation in
-                    releaseGate.withLock { $0 = continuation }
-                    started.withLock { $0 = true }
+                    let waiter = sync.withLock { state -> CheckedContinuation<Void, Never>? in
+                        state.releaseGate = continuation
+                        state.captureStarted = true
+                        let pending = state.startedWaiter
+                        state.startedWaiter = nil
+                        return pending
+                    }
+                    waiter?.resume()
                 }
             },
             appContextProvider: {
@@ -1815,23 +2045,35 @@ struct MeetingSpeakerIntegrationTests {
                     documentIdentifier: nil,
                     ocrText: ""
                 )
+            },
+            onCaptureResultHandled: {
+                let waiter = sync.withLock { state -> CheckedContinuation<Void, Never>? in
+                    state.resultHandled = true
+                    let pending = state.handledWaiter
+                    state.handledWaiter = nil
+                    return pending
+                }
+                waiter?.resume()
             }
         )
 
         await collector.startPeriodicCapture(interval: 60, useOCR: true)
-        for _ in 0..<50 {
-            if started.withLock({ $0 }) { break }
-            try? await Task.sleep(for: .milliseconds(10))
+        await withCheckedContinuation { continuation in
+            let alreadyStarted = sync.withLock { state -> Bool in
+                if state.captureStarted { return true }
+                state.startedWaiter = continuation
+                return false
+            }
+            if alreadyStarted { continuation.resume() }
         }
-        #expect(started.withLock { $0 })
 
         // User opts out while ScreenContextCapture.captureOnce() is still in flight.
         await collector.stopAndDiscard()
 
         // Complete the suspended capture with sensitive OCR text after opt-out.
-        let continuation = releaseGate.withLock { gate -> CheckedContinuation<ScreenContext?, Never>? in
-            defer { gate = nil }
-            return gate
+        let continuation = sync.withLock { state -> CheckedContinuation<ScreenContext?, Never>? in
+            defer { state.releaseGate = nil }
+            return state.releaseGate
         }
         continuation?.resume(returning: ScreenContext(
             appName: "Zoom",
@@ -1841,7 +2083,16 @@ struct MeetingSpeakerIntegrationTests {
             capturedAt: Date()
         ))
 
-        try? await Task.sleep(for: .milliseconds(30))
+        // Deterministically wait until the retired capture task handles and discards the late result.
+        await withCheckedContinuation { waiter in
+            let alreadyHandled = sync.withLock { state -> Bool in
+                if state.resultHandled { return true }
+                state.handledWaiter = waiter
+                return false
+            }
+            if alreadyHandled { waiter.resume() }
+        }
+
         let drained = await collector.stopAndDrain()
         #expect(drained.isEmpty)
     }
