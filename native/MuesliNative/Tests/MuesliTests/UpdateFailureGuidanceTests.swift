@@ -392,11 +392,18 @@ struct UpdateActionRoutingTests {
         delegate.showDownloadInitiated {
             downloadCancelCount += 1
         }
+        delegate.showDownloadDidReceiveExpectedContentLength(100)
+        delegate.showDownloadDidReceiveData(ofLength: 20)
+        #expect(appState.sparkleUpdateStatus == .downloading(version: "0.8.9", progress: 0.2))
         #expect(appState.canCancelSparkleUpdate)
         #expect(delegate.cancelActiveUpdateOperation())
         #expect(downloadCancelCount == 1)
         #expect(!appState.canCancelSparkleUpdate)
         #expect(appState.sparkleUpdateStatus == .available(version: "0.8.9"))
+        // Queued progress delivered after cancellation must not restore `.downloading`.
+        delegate.showDownloadDidReceiveData(ofLength: 30)
+        #expect(appState.sparkleUpdateStatus == .available(version: "0.8.9"))
+        #expect(!appState.canCancelSparkleUpdate)
         #expect(!delegate.cancelActiveUpdateOperation())
 
         // 3. Advancing to extraction clears cancellable state without calling cancel
@@ -404,9 +411,13 @@ struct UpdateActionRoutingTests {
         delegate.showDownloadInitiated {
             lateCancelCount += 1
         }
+        delegate.showDownloadDidReceiveExpectedContentLength(100)
         #expect(appState.canCancelSparkleUpdate)
         delegate.showDownloadDidStartExtractingUpdate()
         #expect(!appState.canCancelSparkleUpdate)
+        #expect(appState.sparkleUpdateStatus == .preparing(version: "0.8.9"))
+        delegate.showDownloadDidReceiveData(ofLength: 50)
+        #expect(appState.sparkleUpdateStatus == .preparing(version: "0.8.9"))
         #expect(!delegate.cancelActiveUpdateOperation())
         #expect(lateCancelCount == 0)
     }

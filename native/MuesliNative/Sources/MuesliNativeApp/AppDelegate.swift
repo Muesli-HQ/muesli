@@ -864,10 +864,12 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     }
 
     func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) {
+        guard pendingDownloadCancellation != nil else { return }
         expectedDownloadBytes = expectedContentLength
     }
 
     func showDownloadDidReceiveData(ofLength length: UInt64) {
+        guard pendingDownloadCancellation != nil else { return }
         downloadedBytes += length
         guard expectedDownloadBytes > 0 else { return }
         let ratio = min(1.0, Double(downloadedBytes) / Double(expectedDownloadBytes))
