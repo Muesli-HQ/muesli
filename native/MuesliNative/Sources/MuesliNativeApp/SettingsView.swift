@@ -164,6 +164,7 @@ struct SettingsView: View {
     @AppStorage("settings.pendingScreenContextEnable") private var pendingScreenContextEnable = false
     @AppStorage("settings.pendingScreenContextRequestedAt") private var pendingScreenContextRequestedAt = 0.0
     @State private var systemAudioGranted = false
+    @State private var hasCheckedSystemAudioPermission = false
     @State private var isCheckingSystemAudioPermission = false
     @State private var calendarPermission = CalendarPermissionState()
     @State private var calendarSourcesRefresh = CalendarSourceRefreshState()
@@ -2058,8 +2059,16 @@ struct SettingsView: View {
                         .help("Custom applies to keyboard paste in Dictation, Quill, and Computer Use. Browser Paste commands and live streaming are unchanged. Re-record custom shortcuts after changing keyboard layouts.")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow("Pause media during dictation") {
+                settingsCompactRow(
+                    "Pause media during dictation",
+                    description: pauseMediaPermissionDescription
+                ) {
                     settingsControl("pause_media")
+                }
+                .onChange(of: appState.config.pauseMediaDuringDictation) { _, enabled in
+                    if enabled {
+                        refreshSystemAudioPermissionIfNeeded()
+                    }
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Mute system audio during dictation") {
@@ -3250,7 +3259,8 @@ struct SettingsView: View {
                 action: FeaturePermission.screenRecording.request,
                 pane: "Privacy_ScreenCapture"
             )
-            if appState.config.useCoreAudioTap {
+            if appState.config.useCoreAudioTap
+                || (appState.config.pauseMediaDuringDictation && MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS) {
                 Divider().background(MuesliTheme.surfaceBorder)
                 permissionStatusRow(
                     "System Audio",
@@ -3459,8 +3469,20 @@ struct SettingsView: View {
         pendingScreenContextRequestedAt = 0
     }
 
+    private var pauseMediaPermissionDescription: String? {
+        guard appState.config.pauseMediaDuringDictation,
+              MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS,
+              hasCheckedSystemAudioPermission,
+              !systemAudioGranted else {
+            return nil
+        }
+        return "Requires System Audio permission in General to confirm active playback on macOS 15.4+."
+    }
+
     private func refreshSystemAudioPermissionIfNeeded() {
-        guard appState.config.useCoreAudioTap, !isCheckingSystemAudioPermission else { return }
+        let needsSystemAudioCheck = appState.config.useCoreAudioTap
+            || (appState.config.pauseMediaDuringDictation && MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS)
+        guard needsSystemAudioCheck, !isCheckingSystemAudioPermission else { return }
         isCheckingSystemAudioPermission = true
 
         Task {
@@ -3469,6 +3491,7 @@ struct SettingsView: View {
             }.value
             await MainActor.run {
                 self.systemAudioGranted = granted
+                self.hasCheckedSystemAudioPermission = true
                 self.isCheckingSystemAudioPermission = false
             }
         }
