@@ -22,6 +22,21 @@ and Metal library once. It runs core, dictation-transcription and meetings in
 separate processes using that build. The job checks each group’s reported
 methods against SwiftPM discovery. Its result feeds the required `ci-gate`.
 
+## Hosted community PR staggering
+
+Community PRs (fork PRs or PRs authored by contributors other than `pHequals7`)
+that run on GitHub-hosted `macos-26` — i.e., without active `ci:blacksmith`
+acceleration — combine `ai-elements` and `cli-smoke` into a single
+`ai-elements & cli-smoke (community)` job (`community_macos_checks`) chained
+after `build_release`. This limits peak simultaneous `macos-26` requests to 2
+(`build_release` + `test (native)` in wave 1, or `test (native)` +
+`community_macos_checks` on drafts where `build_release` is skipped) to avoid
+GitHub-hosted `macos-26` queue starvation and 15–20 minute runner-acquisition
+cancellations. Maintainer same-repo PRs, `self-host` M5 runs, `ci:blacksmith`
+runs, `main` pushes, and manual dispatches keep their existing parallel routing.
+`ci-gate` fails closed if `community_macos_checks` does not succeed when
+required.
+
 ## Accelerate a selected PR
 
 Add the repository label `ci:blacksmith`, either in the PR sidebar or with:

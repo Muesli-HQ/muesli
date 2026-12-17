@@ -176,6 +176,8 @@ case "${shard}" in
       MuesliCleanupV2Tests
       ManagedCleanupV12Tests
       CleanupMLXEvaluationTests
+      Qwen35MetalTests
+      LFM3MetalTests
       CleanupModelUpdateTests
       DictationModelUpdateTests
       QwenMLXDownloadTests
@@ -262,6 +264,7 @@ case "${shard}" in
       AudioAttributionServiceTests
       CameraActivityMonitorTests
       MicrophoneActivityMonitorTests
+      AudioFileImportBatchTests
       AudioFileImportControllerTests
       MeetingHookIntegrationTests
       # Spawns /bin/sh hooks, including a 1 s timeout kill.

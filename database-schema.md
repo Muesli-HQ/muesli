@@ -28,7 +28,10 @@ Personal dictionary entries live in the app configuration under `custom_words`. 
 The optional `aliases` string array lists additional spoken forms for an entry.
 Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
 word itself, while an explicit replacement (including an empty string) retains
-its existing meaning. Portable dictionary JSON uses the same fields without IDs.
+its existing meaning. Entries imported from another dictation app store an
+optional `import_source` display label (for example, `"Wispr Flow"`), decoded
+as `nil` when absent in older configurations or manually created entries.
+Portable dictionary JSON uses the same fields without IDs.
 
 The app scans legacy pairs without `kind` once, before grouping, for replacements containing whitespace, email addresses, URLs with a host, or bare domains (including ones with a path). The replacement alone determines eligibility, so a domain-to-domain spelling correction is also offered for review. Pairs stay in Words until the user chooses Add to Shortcuts. `shortcut_upgrade_suggestions` in local config holds the pending trigger, expansion, vocabulary entry ID, and whether grouping created that entry. Malformed review items are skipped individually. An empty array records completion. Each decision saves the remaining queue and dictionary together. Portable dictionary exports contain only entries. Later imports and newly saved aliases do not start an upgrade review.
 
@@ -264,6 +267,16 @@ unrecognized versions require explicit acceptance again. Removing model weights
 preserves this acknowledgement. It is local-only and does not enter SQLite,
 CloudKit, telemetry, transcripts or exports. Complete terms ship as resources;
 see [MedASR setup](docs/medasr.md).
+
+### External app import reminders outside SQLite
+
+`GranolaImportReminder` owns `granola-import-reminder.json` inside the active
+app's Application Support directory (`Muesli` or the active dev lane). When a
+user with Granola detected chooses **I’ll do this later**, it writes a JSON
+object containing ISO-8601 `scheduledAt` and `dueAt` timestamps atomically.
+Malformed files are cleared on load, and the reminder is deleted once delivered,
+dismissed, imported, or if Granola is no longer detected. It is local-only and
+does not enter SQLite, CloudKit, telemetry, exports, or CLI output.
 
 ## Storage rules at a glance
 
@@ -808,6 +821,12 @@ the selected window for the recording attempt; optional `windowFrame` stores
 its initial bounds. Older targets without these fields remain display captures.
 These fields do not change the database projection or reacquire a window during recovery.
 
+The manifest's existing `video` path identifies the file for playback and sharing.
+When finalization successfully renders saved ink, it points to `annotated.mp4`.
+The original `recording.mp4` remains the source for interrupted capture recovery,
+keyframes and CLI zoom. Unmarked and legacy captures continue to use the original
+video. Both files belong to the same capture bundle.
+
 Timeline reads the local capture rows alongside other activity, ordering and
 paginating them by `created_at`. Transcript search reads the capture manifest;
 the Timeline does not copy transcripts or media into the dictation tables.
@@ -828,6 +847,11 @@ contains default-empty `events`, `inputGaps`, and `keyframes`, plus optional
 `contactSheet`; older manifests decode without these fields. Event coordinates
 are normalized to the selected region or window with a top-left origin; window
 coordinates track its current bounds. Legacy display captures use the display.
+The optional `windowLayouts` array records changes to the window content rectangle
+inside the fixed video frame. Each entry contains `videoMs` from the first video
+frame and a normalized top-left `rect`. Before the first change, or when the
+array is absent, the window fills the frame. This keeps ink and click markers
+aligned with resized windows without changing the stored pointer coordinates.
 Events are tagged
 `click`, `drag`, or `scroll`, with capture-relative millisecond times. Keyframes
 store `index`, decoded capture time `t`, `reason`, relative `file`, optional

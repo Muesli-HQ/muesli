@@ -60,11 +60,10 @@ private extension View {
         let shape = RoundedRectangle(cornerRadius: 6)
         return self
             .background {
-                shape.fill(background)
-                if selected { shape.fill(MuesliTheme.success.opacity(0.1)) }
+                shape.fill(selected ? MuesliTheme.surfaceSelected : background)
             }
             .overlay {
-                shape.strokeBorder(selected ? MuesliTheme.successText : MuesliTheme.surfaceBorder,
+                shape.strokeBorder(selected ? MuesliTheme.accent : MuesliTheme.surfaceBorder,
                                    lineWidth: selected ? 2 : 1)
                     .allowsHitTesting(false)
             }

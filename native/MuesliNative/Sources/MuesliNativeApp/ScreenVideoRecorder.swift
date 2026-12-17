@@ -32,6 +32,8 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
     var onFinalized: (@Sendable () -> Void)?
     var onFinalizationResult: (@Sendable (Result<Double, Error>) -> Void)?
     var onFirstVideoFrame: (@Sendable (Int64) -> Void)?
+    var onWindowLayout: (@Sendable (_ videoMs: Int64, _ rect: CGRect) -> Void)?
+    private var lastWindowRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private let feedbackCapture: Bool
     private let audioDrainInactivityLimit: TimeInterval
     private var lastSpaceCheck = Date.distantPast
@@ -128,9 +130,20 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
               writer != nil, videoInput != nil else { return }
-        appendVideoFrame(sampleBuffer)
+        appendVideoFrame(sampleBuffer, info: attachments.first)
     }
-    private func appendVideoFrame(_ sampleBuffer: CMSampleBuffer) {
+    // ScreenCaptureKit already applied contentScale. Only convert points to buffer pixels.
+    static func windowRect(_ info: [SCStreamFrameInfo: Any], pixelSize: CGSize) -> CGRect? {
+        guard let bounds = info[.contentRect] as? NSDictionary, let rect = CGRect(dictionaryRepresentation: bounds),
+              let scale = info[.scaleFactor] as? NSNumber, scale.doubleValue > 0,
+              pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+        let pixels = rect.applying(.init(scaleX: scale.doubleValue, y: scale.doubleValue))
+        let clipped = pixels.intersection(CGRect(origin: .zero, size: pixelSize))
+        guard !clipped.isEmpty else { return nil }
+        return CGRect(x: clipped.minX / pixelSize.width, y: clipped.minY / pixelSize.height,
+                      width: clipped.width / pixelSize.width, height: clipped.height / pixelSize.height)
+    }
+    private func appendVideoFrame(_ sampleBuffer: CMSampleBuffer, info: [SCStreamFrameInfo: Any]? = nil) {
         guard let writer, let input = videoInput else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard !finished, !isStopping, collection.withLock({ $0.cutoff.map { time <= $0 } ?? true }) else { return }
@@ -152,6 +165,13 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         if input.isReadyForMoreMediaData {
             guard input.append(sampleBuffer) else { fail(writer.error ?? Self.error("Video write failed.")); return }
             if lastTime == nil { onFirstVideoFrame?(Int64((CMTimeGetSeconds(time) * 16_000).rounded())) }
+            if let onWindowLayout, let info, let firstTime, let pixel = sampleBuffer.imageBuffer,
+               let rect = Self.windowRect(info, pixelSize: CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))),
+               rect != lastWindowRect {
+                lastWindowRect = rect
+                let ms = (time - firstTime).convertScale(1000, method: .roundHalfAwayFromZero).value
+                onWindowLayout(ms, rect)
+            }
             lastTime = time
         }
         if let lastTime, CMTimeGetSeconds(time - lastTime) > 5 { fail(Self.error("The video encoder could not keep up.")) }

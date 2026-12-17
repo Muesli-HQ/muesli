@@ -554,6 +554,9 @@ public final class MuesliController: NSObject {
     private var recapClockConfig = ""
     private let meetingNotification = MeetingNotificationController()
     private let meetingSourceWindowLocator = MeetingSourceWindowLocator()
+    private var granolaImportReminderTimer: Timer?
+    private var granolaImportReminderTask: Task<Void, Never>?
+    private var granolaImportReminderWakeObserver: NSObjectProtocol?
 
     private let chatGPTAuth: ChatGPTAuthManager
     private var authCredentialError: String?
@@ -590,6 +593,17 @@ public final class MuesliController: NSObject {
     private var historyWindowController: RecentHistoryWindowController?
     private var preferencesWindowController: PreferencesWindowController?
     private var onboardingWindowController: OnboardingWindowController?
+    private let accessibilityGrantedAtLaunch: Bool = AXIsProcessTrusted()
+    private let inputMonitoringGrantedAtLaunch: Bool = CGPreflightListenEventAccess()
+    private var onRelaunchRefused: (() -> Void)?
+
+    func hadPushToTalkPermissionsAtLaunch(for useCase: OnboardingUseCase) -> Bool {
+        guard useCase.includesPushToTalk else { return true }
+        if useCase.includesDictation {
+            return accessibilityGrantedAtLaunch && inputMonitoringGrantedAtLaunch
+        }
+        return inputMonitoringGrantedAtLaunch
+    }
     private lazy var systemPermissionGuideController: AccessibilityPermissionGuideController = {
         let guide = AccessibilityPermissionGuideController.shared
         guide.onPresentationChanged = { [weak self] presentation in
@@ -680,6 +694,8 @@ public final class MuesliController: NSObject {
                 }, copy: { [weak capture] in
                     guard capture?.presentationID == presentation, let captureID else { return }
                     Task { [weak capture] in _ = await capture?.copy(id: captureID, expectedPresentationID: presentation) }
+                }, dismiss: { [weak capture] in
+                    capture?.dismissCompletion(expectedPresentationID: presentation)
                 })
         }
         return capture
@@ -1013,7 +1029,7 @@ public final class MuesliController: NSObject {
     private var iCloudWakeObserver: NSObjectProtocol?
     private var permissionSettingsActivationObserver: NSObjectProtocol?
     private var isStartingMeetingRecording: Bool {
-        meetingCapture?.session.capturePhase == .preparing || importSessionID != nil
+        meetingCapture?.session.capturePhase == .preparing || importTask != nil
     }
     private var meetingStartStatus: String?
     private var isShowingCalendarNotification = false
@@ -1064,7 +1080,8 @@ public final class MuesliController: NSObject {
     private var meetingStartAttempt: (id: Int64, owner: ObjectIdentifier, task: Task<Void, Never>)?
     private var meetingStartMeetingID: Int64? { meetingStartAttempt?.id }
     private var importTask: Task<Void, Never>?
-    private var importSessionID: UUID?
+    private var importFileID: UUID?
+    private var meetingListRevision: UInt = 0
     /// Prior transcript captured when resuming a finished meeting, keyed by meeting id.
     /// Present only while a resume is in flight; consumed at stop to merge old + new
     /// transcript, and cleared on success or restored-on-failure.
@@ -1566,6 +1583,7 @@ public final class MuesliController: NSObject {
 
         if canRunMainApp {
             configureRecapClock()
+            evaluateGranolaImportReminderIfNeeded()
             PostInstallChecker.check()
             if let automaticFeatureTour {
                 DispatchQueue.main.async { [weak self] in
@@ -1590,6 +1608,9 @@ public final class MuesliController: NSObject {
         // Suspend asynchronously (never block the main thread) until retry
         // cancellation and its deferred state cleanup finish. Do this before
         // tearing down any shared resources those jobs may still access.
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
         let retranscriptionTasks = Array(meetingRetranscriptionTasks.values)
         retranscriptionTasks.forEach { $0.cancel() }
         for task in retranscriptionTasks { await task.value }
@@ -1679,6 +1700,7 @@ public final class MuesliController: NSObject {
         meetingDetectionMonitorStarted = false
         dismissPresentedMeetingDetection()
         meetingNotification.close()
+        stopGranolaImportReminderObservers()
         dictationCorrectionMonitor.cancel()
         if let capture = meetingCapture {
             capture.session.discard()
@@ -1731,8 +1753,133 @@ public final class MuesliController: NSObject {
             syncAppState()
             scheduleICloudSyncAfterLocalChange()
         }
+        cancelGranolaImportReminder()
         analytics.finish(.success)
         return report
+    }
+
+    func scheduleGranolaImportReminder(now: Date = Date()) {
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = Task { [weak self] in
+            let detected = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.isGranolaDetected()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                guard detected else {
+                    self.cancelGranolaImportReminder()
+                    return
+                }
+                let schedule = GranolaImportReminder.makeSchedule(now: now)
+                GranolaImportReminder.save(schedule)
+                self.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+    }
+
+    func cancelGranolaImportReminder() {
+        stopGranolaImportReminderObservers()
+        GranolaImportReminder.clear()
+    }
+
+    func evaluateGranolaImportReminderIfNeeded() {
+        guard !isShuttingDown else { return }
+        guard let schedule = GranolaImportReminder.load() else {
+            stopGranolaImportReminderObservers()
+            return
+        }
+        installGranolaReminderWakeObserverIfNeeded()
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = Task { [weak self] in
+            let granolaApp = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.detectGranola()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                let canPresentNow = !self.isMeetingRecording()
+                    && self.dictationState == .idle
+                    && !self.meetingNotification.isVisible
+                    && !self.appState.isGranolaImportPresented
+                let decision = GranolaImportReminder.decision(
+                    for: schedule,
+                    now: Date(),
+                    granolaDetected: granolaApp != nil,
+                    onboardingCompleted: self.config.hasCompletedOnboarding,
+                    canPresentNow: canPresentNow
+                )
+                switch decision {
+                case .none:
+                    self.stopGranolaImportReminderObservers()
+                case .clearUnavailable:
+                    self.cancelGranolaImportReminder()
+                case .wait(let delay):
+                    self.armGranolaReminderTimer(after: delay)
+                case .deliver:
+                    self.cancelGranolaImportReminder()
+                    let icon = granolaApp.flatMap { ExternalAppIconCache.icon(for: $0) }
+                    _ = self.meetingNotification.show(
+                        promptID: GranolaImportReminder.promptID,
+                        title: GranolaImportReminder.notificationTitle,
+                        subtitle: GranolaImportReminder.notificationSubtitle,
+                        actionLabel: GranolaImportReminder.notificationActionLabel,
+                        opensFromBody: true,
+                        icon: icon,
+                        dismissAfter: 20,
+                        onStartRecording: { [weak self] in
+                            self?.presentGranolaImportInMeetings()
+                        },
+                        onClose: { [weak self] in
+                            self?.showPendingMeetingCompletionNotificationIfPossible()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    func presentGranolaImportInMeetings() {
+        clearSearch()
+        openHistoryWindow(tab: .meetings)
+        appState.isGranolaImportPresented = true
+    }
+
+    private func armGranolaReminderTimer(after interval: TimeInterval) {
+        granolaImportReminderTimer?.invalidate()
+        // Cap timer interval to 1 hour so system sleep/wake drift never misses the 24h boundary.
+        let bounded = min(max(interval, 1), 3600)
+        let timer = Timer.scheduledTimer(withTimeInterval: bounded, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        granolaImportReminderTimer = timer
+    }
+
+    private func installGranolaReminderWakeObserverIfNeeded() {
+        guard granolaImportReminderWakeObserver == nil else { return }
+        granolaImportReminderWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+    }
+
+    private func stopGranolaImportReminderObservers() {
+        granolaImportReminderTimer?.invalidate()
+        granolaImportReminderTimer = nil
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = nil
+        if let observer = granolaImportReminderWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            granolaImportReminderWakeObserver = nil
+        }
     }
 
     var timeTurnerRecapDatabaseURL: URL { dictationStore.resolvedDatabaseURL }
@@ -2108,6 +2255,17 @@ public final class MuesliController: NSObject {
         }
     }
 
+    private func publishMeetingList(
+        _ rows: [MeetingRecord],
+        counts: (total: Int, byFolder: [Int64: Int], directByFolder: [Int64: Int])
+    ) {
+        meetingListRevision &+= 1
+        appState.meetingRows = rows
+        appState.totalMeetingCount = counts.total
+        appState.meetingCountsByFolder = counts.byFolder
+        appState.directMeetingCountsByFolder = counts.directByFolder
+    }
+
     func syncAppState() {
         refreshICloudBridgeDeviceState()
         if hasStarted && !hasCheckedMobileHistory { refreshMobileHistoryEvidence() }
@@ -2135,16 +2293,14 @@ public final class MuesliController: NSObject {
         appState.hasMoreDictations = rows.count >= appState.dictationPageSize
         appState.dictationTargetApplications = (try? dictationStore.dictationTargetApplications()) ?? []
         appState.timelineTargetApplications = (try? dictationStore.timelineTargetApplications()) ?? []
-        appState.meetingRows = (try? dictationStore.recentMeetings(
+        let meetings = (try? dictationStore.recentMeetings(
             limit: 200,
             folderID: appState.selectedFolderID,
             origin: appState.meetingOriginFilter
         )) ?? []
         let counts = (try? dictationStore.meetingCounts(origin: appState.meetingOriginFilter))
             ?? (total: 0, byFolder: [:], directByFolder: [:])
-        appState.totalMeetingCount = counts.total
-        appState.meetingCountsByFolder = counts.byFolder
-        appState.directMeetingCountsByFolder = counts.directByFolder
+        publishMeetingList(meetings, counts: counts)
         if let selectedMeetingID = appState.selectedMeetingID {
             appState.selectedMeetingRecord = appState.meetingRows.first(where: { $0.id == selectedMeetingID })
                 ?? meeting(id: selectedMeetingID)
@@ -3612,6 +3768,13 @@ public final class MuesliController: NSObject {
         dictationAudioRoutingController.cachedAvailableInputDevices()
     }
 
+    /// Resolves the input device ID through the same dictation routing policy
+    /// used by `DictationAudioSessionManager` (built-in mic on open-lid AirPods/headphones,
+    /// system default on speakers or closed-lid clamshell, or explicit user choice).
+    func preferredDictationPreviewInputDeviceID() -> AudioObjectID? {
+        dictationAudioRoutingController.preferredInputDeviceIDForDictation()
+    }
+
     func refreshDictationInputDevices() async -> [AudioInputDeviceInfo] {
         await withCheckedContinuation { continuation in
             dictationAudioRoutingController.refreshAvailableInputDevices { devices in
@@ -3784,9 +3947,20 @@ public final class MuesliController: NSObject {
 
     func setSettingFromUI(_ id: String, value: String) {
         Task { @MainActor in
-            do { try await applySetting(id, value: value) }
-            catch is CancellationError { return }
-            catch { presentErrorAlert(title: "Setting could not be changed", message: error.localizedDescription) }
+            _ = await applySettingFromUI(id, value: value)
+        }
+    }
+
+    @discardableResult
+    func applySettingFromUI(_ id: String, value: String) async -> Bool {
+        do {
+            try await applySetting(id, value: value)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            presentErrorAlert(title: "Setting could not be changed", message: error.localizedDescription)
+            return false
         }
     }
 
@@ -5741,10 +5915,11 @@ public final class MuesliController: NSObject {
     }
 
     func validateOnboardingDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation) -> ShortcutHotkeyUpdateResult {
-        if activation == .toggle && !hotkey.isCombination {
-            return .conflict(message: "Choose a key combination or F13–F20 for Press to toggle.")
-        }
-        return validateDictationHotkey(hotkey, activation: activation)
+        ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(
+            hotkey,
+            activation: activation,
+            pasteHotkey: PasteKeyboardLayout.resolve(config.pasteShortcut)?.hotkey
+        )
     }
 
     private func validateDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation? = nil) -> ShortcutHotkeyUpdateResult {
@@ -6202,16 +6377,19 @@ public final class MuesliController: NSObject {
     }
 
     /// Both onboarding and permission recovery use normal AppKit termination and cleanup.
-    func relaunchApp() {
+    func relaunchApp(onRefused: (() -> Void)? = nil) {
         guard !isRelaunchRequested, !isShuttingDown else { return }
         if let message = permissionRestartActivity.blockingMessage {
             presentErrorAlert(title: "Finish your current work first", message: message, aboveExistingSheet: true)
+            onRefused?()
             return
         }
         isRelaunchRequested = true
+        onRelaunchRefused = onRefused
         ApplicationTermination.request(afterTerminate: { [weak self] in
             guard let self, self.isRelaunchRequested, !self.isShuttingDown else { return }
             self.isRelaunchRequested = false
+            self.consumeRelaunchRefused()
             self.presentErrorAlert(
                 title: "muesli couldn’t restart",
                 message: "Close any other open dialogs, then try Restart muesli again in Permissions.",
@@ -6220,23 +6398,32 @@ public final class MuesliController: NSObject {
         })
     }
 
+    private func consumeRelaunchRefused() {
+        let handler = onRelaunchRefused
+        onRelaunchRefused = nil
+        handler?()
+    }
+
     /// Revalidate at termination admission: work may have started after the notice.
     /// Schedule reopening only after admission succeeds, so cancellation cannot relaunch later.
     func prepareRequestedRelaunch() -> Bool {
         guard isRelaunchRequested else { return true }
         if let message = permissionRestartActivity.blockingMessage {
             isRelaunchRequested = false
+            consumeRelaunchRefused()
             presentErrorAlert(title: "Finish your current work first", message: message, aboveExistingSheet: true)
             return false
         }
         do {
             try ApplicationRelaunch.schedule(restorePermissions: config.hasCompletedOnboarding)
+            onRelaunchRefused = nil
             stopHotkeyMonitor()
             quilHotkeyMonitor.stop()
             isShuttingDown = true
             return true
         } catch {
             isRelaunchRequested = false
+            consumeRelaunchRefused()
             presentErrorAlert(title: "Couldn’t restart muesli", message: "Quit and reopen muesli to apply permission changes.", aboveExistingSheet: true)
             return false
         }
@@ -6283,6 +6470,10 @@ public final class MuesliController: NSObject {
         dictationTestTask = nil
         dictationAudioSessionManager.cancel(reason: "test-cancel")
         setState(.idle)
+    }
+
+    func currentDictationPower() -> Float {
+        dictationAudioSessionManager.currentPower()
     }
 
     func startHotkeyMonitor(hotkey: HotkeyConfig? = nil, activation: HotkeyMonitor.CombinationActivation? = nil) {
@@ -6499,6 +6690,7 @@ public final class MuesliController: NSObject {
             if onboardingUseCase.includesPushToTalk {
                 config.dictationHotkey = hotkey
                 config.dictationCombinationActivation = hotkey.isCombination ? dictationActivation : .pushToTalk
+                ShortcutHotkeyPolicy.applyOnboardingDictationPrecedence(hotkey: hotkey, to: &config)
             }
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
@@ -6562,6 +6754,7 @@ public final class MuesliController: NSObject {
         ])
         let completionTab = OnboardingFlow.completionTab(for: onboardingUseCase)
         openHistoryWindow(tab: completionTab)
+        evaluateGranolaImportReminderIfNeeded()
     }
 
     @objc func openHistoryWindow() {
@@ -8400,6 +8593,10 @@ public final class MuesliController: NSObject {
         }
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
 
         updateMeetingStartStatus(nil)
         updateMeetingNotificationVisibility()
@@ -8867,10 +9064,10 @@ public final class MuesliController: NSObject {
         return true
     }
 
-    /// Presents a file picker and imports an audio file for offline transcription.
-    func importAudioFile(folderID: Int64? = nil) {
+    /// Use the same import session for a Finder drop or a selection from the open panel.
+    func importAudioFiles(_ droppedFiles: [URL]? = nil, folderID: Int64? = nil) {
         guard ensureNoMeetingRetranscription() else { return }
-        guard !isMeetingRecording(), !isStartingMeetingRecording, appState.modelFileMutationCount == 0 else { return }
+        guard !isMeetingRecording(), appState.modelFileMutationCount == 0 else { return }
         guard normalizeMeetingTranscriptionSelectionForAvailability() != nil else {
             presentErrorAlert(
                 title: "Import Failed",
@@ -8879,120 +9076,127 @@ public final class MuesliController: NSObject {
             return
         }
 
-        let sessionID = UUID()
-        importSessionID = sessionID
-
         importTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let sourceURL = await AudioFileImportController.selectFile() else {
-
+            guard let self, !Task.isCancelled else { return }
+            let files = if let droppedFiles {
+                droppedFiles
+            } else {
+                await AudioFileImportController.selectFiles()
+            }
+            guard !Task.isCancelled else { return }
+            guard !files.isEmpty else {
                 self.importTask = nil
-                self.importSessionID = nil
                 self.syncAppState()
                 return
             }
-            await self.importAudioFile(from: sourceURL, sessionID: sessionID, folderID: folderID)
+            await self.runAudioImport(files, folderID: folderID)
         }
     }
 
-    /// Imports an audio file from a URL (drag-and-drop or file picker).
-    func importAudioFileFromURL(_ url: URL, folderID: Int64? = nil) {
-        guard ensureNoMeetingRetranscription() else { return }
-        guard !isMeetingRecording(), !isStartingMeetingRecording, appState.modelFileMutationCount == 0 else { return }
-        guard AudioFileImportController.isSupportedFileURL(url) else {
-            presentErrorAlert(
-                title: "Import Failed",
-                message: "This audio file format is not supported."
-            )
-            return
-        }
-        guard normalizeMeetingTranscriptionSelectionForAvailability() != nil else {
-            presentErrorAlert(
-                title: "Import Failed",
-                message: "Download a transcription model before importing audio files."
-            )
-            return
-        }
-
-        let sessionID = UUID()
-        importSessionID = sessionID
-
-        importTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.importAudioFile(from: url, sessionID: sessionID, folderID: folderID)
-        }
-    }
-
-    private func importAudioFile(from sourceURL: URL, sessionID: UUID, folderID: Int64?) async {
-        let analytics = AnalyticsAttempt(.workflow, fields: [.feature: .imported])
-        defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+    private func runAudioImport(_ files: [URL], folderID: Int64?) async {
         // Cancellation may clear UI ownership before an in-flight model call
         // returns. Keep its runtime protected until the operation really exits.
         appState.activeAudioImportCount += 1
         defer { appState.activeAudioImportCount -= 1 }
-        let filename = sourceURL.deletingPathExtension().lastPathComponent
-        let title = filename.isEmpty ? "Imported Recording" : filename
+        beginMeetingActivity(reason: "Importing audio files for transcription")
 
-        self.updateImportProgressStatus("Importing audio file...", sessionID: sessionID)
-        self.beginMeetingActivity(reason: "Importing audio file for transcription")
-
-        do {
-            let result = try await AudioFileImportController.importAudioFile(
-                sourceURL: sourceURL,
-                title: title,
-                folderID: folderID,
-                controller: self,
-                progress: { [weak self] status in
-                    Task { @MainActor in
-                        guard let self,
-                              self.importSessionID == sessionID else { return }
-                        self.updateImportProgressStatus(status, sessionID: sessionID)
+        var preloadedModelKey: AudioFileImportController.PreloadKey?
+        let batch = await AudioFileImportBatch.run(files) { item in
+            guard !self.isShuttingDown else { throw CancellationError() }
+            // Late progress from a finished file must not overwrite the next one.
+            self.importFileID = item.id
+            self.updateImportProgressStatus("Importing audio file...", item: item)
+            let result = try await AnalyticsAttempt.measure(.workflow, fields: [.feature: .imported]) {
+                try await AudioFileImportController.importAudioFile(
+                    sourceURL: item.url,
+                    title: item.title,
+                    folderID: folderID,
+                    controller: self,
+                    alreadyPreloaded: preloadedModelKey,
+                    onModelPreloaded: { preloadedModelKey = $0 },
+                    progress: { [weak self] status in
+                        Task { @MainActor in
+                            self?.updateImportProgressStatus(status, item: item)
+                        }
                     }
-                }
-            )
-
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-                analytics.finish(.success)
-                self.historyWindowController?.reload()
-                self.showMeetingDocument(id: result.meetingID)
-            }
-        } catch is CancellationError {
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-            }
-        } catch {
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-                self.presentErrorAlert(
-                    title: "Import Failed",
-                    message: error.localizedDescription
                 )
             }
+            await self.refreshAfterAudioImport(item)
+            return result.meetingID
+        }
+
+        // cancelMeetingPreparation or shutdown already cleared the UI.
+        guard !Task.isCancelled, !isShuttingDown else { return }
+        importTask = nil
+        importFileID = nil
+        updateMeetingStartStatus(nil)
+        indicator.hideLoading()
+        endMeetingActivity()
+        statusBarController?.setStatus("Idle")
+        statusBarController?.refresh()
+        syncAppState()
+        if files.count == 1, let id = batch.meetingIDs.first {
+            showMeetingDocument(id: id)
+        }
+        if let message = batch.failureMessage {
+            presentErrorAlert(
+                title: batch.meetingIDs.isEmpty ? "Import Failed" : "Some Files Couldn’t Be Imported",
+                message: message
+            )
+        }
+    }
+
+    func refreshAfterAudioImport(_ item: AudioFileImportBatch.Item) async {
+        // The last file normally gets a full refresh at batch completion. A save
+        // can also finish after Cancel has refreshed the list and released the UI.
+        let isCancelled = Task.isCancelled
+        guard item.number < item.total || isCancelled else { return }
+        let fileID = importFileID
+        let revision = meetingListRevision
+        let folderID = appState.selectedFolderID
+        let origin = appState.meetingOriginFilter
+        let timelineRevision = appState.timelineHistoryRevision
+        let timelinePageSize = appState.timelinePageSize
+        let timelineFromDate = appState.timelineFromDate
+        let timelineToDate = appState.timelineToDate
+        let timelineOriginFilter = appState.timelineOriginFilter
+        let timelineApplicationFilter = appState.timelineApplicationFilter
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let snapshot = try? await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL, readOnly: true)
+            let rows = try store.recentMeetings(limit: 200, folderID: folderID, origin: origin)
+            let counts = try store.meetingCounts(origin: origin)
+            let timelineRows: [TimelineEntry]? = isCancelled
+                ? try store.timelineEntries(
+                    limit: timelinePageSize,
+                    offset: 0,
+                    fromDate: timelineFromDate,
+                    toDate: timelineToDate,
+                    origin: timelineOriginFilter,
+                    targetApplication: timelineApplicationFilter
+                )
+                : nil
+            return (rows, counts, timelineRows)
+        }.value
+
+        guard let (rows, counts, timelineRows) = snapshot, !isShuttingDown else { return }
+        // Navigation, cancellation or a newer history refresh may have won the race.
+        if importFileID == fileID, meetingListRevision == revision,
+           appState.selectedFolderID == folderID, appState.meetingOriginFilter == origin {
+            publishMeetingList(rows, counts: counts)
+        }
+        if isCancelled, let timelineRows,
+           appState.timelineHistoryRevision == timelineRevision,
+           appState.timelinePageSize == timelinePageSize,
+           appState.timelineFromDate == timelineFromDate,
+           appState.timelineToDate == timelineToDate,
+           appState.timelineOriginFilter == timelineOriginFilter,
+           appState.timelineApplicationFilter == timelineApplicationFilter {
+            appState.timelineRows = timelineRows
+            appState.hasMoreTimelineEntries = timelineRows.count >= timelinePageSize
+        }
+        if isCancelled {
+            storedMeetingChatCoordinator?.refreshForSourceChanges()
         }
     }
 
@@ -9066,7 +9270,7 @@ public final class MuesliController: NSObject {
             // Audio import cancellation
             importTask?.cancel()
             importTask = nil
-            importSessionID = nil
+            importFileID = nil
             indicator.hideLoading()
         }
 
@@ -9784,6 +9988,10 @@ public final class MuesliController: NSObject {
         let meetingID = capture.id
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
         meetingRecordingHotkeyMonitor.cancelToggleMode()
         clearLiveMeetingTranscript()
         beginMeetingCaptureShutdown(session: capture.session)
@@ -10232,6 +10440,10 @@ public final class MuesliController: NSObject {
         guard let sessionToStop = activeMeetingSession else { return }
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
 
         disarmMeetingAutoStop()
         meetingEndTimer?.invalidate()
@@ -11537,14 +11749,13 @@ public final class MuesliController: NSObject {
         appState.meetingStartStatus = status
     }
 
-    private func updateImportProgressStatus(_ status: String, sessionID: UUID) {
-        guard importTask != nil,
-              importSessionID == sessionID,
-              isStartingMeetingRecording else { return }
+    private func updateImportProgressStatus(_ stage: String, item: AudioFileImportBatch.Item) {
+        guard importFileID == item.id else { return }
+        let status = item.progressLabel(stage)
         updateMeetingStartStatus(status)
         statusBarController?.setStatus(status)
         statusBarController?.refresh()
-        indicator.showLoading(AudioFileImportController.floatingProgressLabel(status))
+        indicator.showLoading(item.progressLabel(AudioFileImportController.floatingProgressLabel(stage)))
     }
 
     private func blockDictationForMeetingActivityIfNeeded() -> Bool {

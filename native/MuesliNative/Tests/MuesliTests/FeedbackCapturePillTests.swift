@@ -36,19 +36,23 @@ struct FeedbackCapturePillTests {
         try body(indicator, notch, { created })
     }
 
-    @Test("Ready Copy is wired through both indicator styles", arguments: [IndicatorAnchor.bottomCenter, .notch])
+    @Test("Copy and dismiss are independent in both indicator styles", arguments: [IndicatorAnchor.bottomCenter, .notch])
     func readyCopyCallback(anchor: IndicatorAnchor) throws {
         var config = AppConfig(); config.indicatorAnchor = anchor
         try withIndicators(config: config) { indicator, _, created in
-            var copies = 0
+            var copies = 0, dismissals = 0
             indicator.showFeedbackCapture(.readyToCopy(partial: "frames failed"), config: config,
-                power: { -160 }, finish: {}, discard: {}, open: {}, repairPermission: {}, copy: { copies += 1 })
+                power: { -160 }, finish: {}, discard: { Issue.record("Dismiss discarded a capture") },
+                open: {}, repairPermission: {}, copy: { copies += 1 }, dismiss: { dismissals += 1 })
             let hosting = try #require(created().first?.contentView as? NSHostingView<FeedbackCapturePillView>)
             hosting.layoutSubtreeIfNeeded()
             let button = try #require(accessibilityElements(hosting).first { $0.accessibilityRole() == .button && $0.accessibilityLabel() == "Copy" })
             #expect(button.isAccessibilityEnabled())
             #expect(button.accessibilityPerformPress())
-            #expect(copies == 1)
+            #expect(copies == 1 && dismissals == 0)
+            let dismiss = try #require(accessibilityElements(hosting).first { $0.accessibilityLabel() == "Dismiss Vidshot notice" })
+            #expect(dismiss.accessibilityPerformPress())
+            #expect(copies == 1 && dismissals == 1)
         }
     }
 
@@ -157,7 +161,7 @@ struct FeedbackCapturePillTests {
                     let expected: Set<String>
                     switch state {
                     case .recording: expected = ["Cancel Vidshot", "Finish"]
-                    case .ready: expected = ["Copy", "Open"]
+                    case .ready: expected = ["Copy", "Open", "Dismiss Vidshot notice"]
                     default: expected = []
                     }
                     #expect(Set(buttons.compactMap { $0.accessibilityLabel() }) == expected)
@@ -243,7 +247,8 @@ struct FeedbackCapturePillTests {
                     var actions: [String] = []
                     let view = FeedbackCapturePillView(state: state, finish: { actions.append("Finish") },
                         discard: { actions.append("Cancel Vidshot") }, open: { actions.append("Open") },
-                        repairPermission: { actions.append("Open Settings") }, reduceMotionOverride: reduced)
+                        repairPermission: { actions.append("Open Settings") },
+                        dismiss: { actions.append("Dismiss Vidshot notice") }, reduceMotionOverride: reduced)
                         .environment(\.colorScheme, scheme)
                     let hosting = NSHostingView(rootView: view)
                     let size = hosting.fittingSize
@@ -258,8 +263,9 @@ struct FeedbackCapturePillTests {
                     switch state {
                     case .recording: expected = ["Cancel Vidshot", "Finish"]
                     case .blocked: expected = ["Open Settings"]
-                    case .readyToCopy, .ready, .recovered, .copied: expected = ["Copy", "Open"]
-                    case .failed(_, _, true): expected = ["Open"]
+                    case .readyToCopy, .ready, .recovered, .copied: expected = ["Copy", "Open", "Dismiss Vidshot notice"]
+                    case .failed(_, _, true): expected = ["Open", "Dismiss Vidshot notice"]
+                    case .failed(_, _, false): expected = ["Dismiss Vidshot notice"]
                     default: expected = []
                     }
                     let buttons = elements.filter { $0.accessibilityRole() == .button }

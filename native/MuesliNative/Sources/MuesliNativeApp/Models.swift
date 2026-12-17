@@ -2032,16 +2032,17 @@ extension AppConfig {
               !customWords[index].targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let shortcut = customWords.remove(at: index)
         saveVocabularyWord(shortcut.targetWord, aliases: [shortcut.word] + shortcut.aliases,
-                           id: shortcut.id, threshold: shortcut.matchingThreshold)
+                           id: shortcut.id, threshold: shortcut.matchingThreshold,
+                           importSource: shortcut.importSource)
     }
 
-    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85, importSource: String? = nil) {
         let key = CustomWordDictionaryCodec.vocabularyKey(spelling)
         let index = customWords.firstIndex {
             $0.kind == .vocabulary && CustomWordDictionaryCodec.vocabularyKey($0.targetWord) == key
         } ?? customWords.endIndex
         if index == customWords.endIndex {
-            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
+            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold, importSource: importSource))
         }
         customWords[index].addAliases(aliases)
     }
