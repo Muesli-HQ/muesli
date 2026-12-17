@@ -117,7 +117,7 @@ struct UpdateActionRoutingTests {
         #expect(!source.contains("restoreStaleUpdateCheck(generation: generation, to: restoreStatus)"))
     }
 
-    @Test("About page exposes direct update, install, and restart actions without coupling to MuesliController")
+    @Test("About page exposes direct update, install, cancel, and restart actions without coupling to MuesliController")
     func aboutPageExposesDirectUpdateActions() throws {
         let source = try aboutViewSource()
 
@@ -125,12 +125,14 @@ struct UpdateActionRoutingTests {
         #expect(!source.contains("Use the menu bar icon > Check for Updates..."))
         #expect(source.contains("let onCheckForUpdates: () -> Void"))
         #expect(source.contains("let onPerformUpdateAction: () -> Void"))
+        #expect(source.contains("let onCancelUpdate: () -> Void"))
         #expect(source.contains("Restart to Update"))
         #expect(source.contains("Update Now"))
         #expect(source.contains("Install Update"))
         #expect(source.contains("case .preparing(let version):"))
         #expect(source.contains("Download Manually"))
         #expect(source.contains("Check Now"))
+        #expect(source.contains("updateBannerActions(banner, stacked: true)"))
     }
 
     @Test("Sidebar update badge reflects available and ready-to-restart states")
@@ -144,12 +146,18 @@ struct UpdateActionRoutingTests {
         #expect(!source.contains("controller.checkForUpdates()"))
     }
 
-    @Test("Info.plist enables automatic Sparkle checks and background downloads")
+    @Test("Info.plist enables automatic Sparkle checks and background downloads with true Boolean values")
     func buildScriptEnablesAutomaticBackgroundUpdates() throws {
         let buildScript = try buildNativeAppScriptSource()
 
-        #expect(buildScript.contains("<key>SUEnableAutomaticChecks</key>"))
-        #expect(buildScript.contains("<key>SUAutomaticallyUpdate</key>"))
+        #expect(buildScript.contains("""
+          <key>SUEnableAutomaticChecks</key>
+          <true/>
+        """))
+        #expect(buildScript.contains("""
+          <key>SUAutomaticallyUpdate</key>
+          <true/>
+        """))
     }
 
     @Test("pending update menu item formatting covers all lifecycle states")
@@ -349,6 +357,58 @@ struct UpdateActionRoutingTests {
 
         delegate.refreshAppMenuPendingUpdateItem(status: .upToDate, updaterAvailable: true)
         #expect(pendingItem.isHidden)
+    }
+
+    @Test("manual checks and downloads expose one-shot Cancel callbacks and clear them when advancing")
+    @MainActor
+    func manualChecksAndDownloadsSupportCancelAndClearOnAdvance() {
+        let appState = AppState()
+        let delegate = SparkleUpdateDelegate()
+        delegate.appState = appState
+
+        // 1. Manual check cancellation
+        var checkCancelCount = 0
+        delegate.showUserInitiatedUpdateCheck {
+            checkCancelCount += 1
+        }
+        #expect(appState.canCancelSparkleUpdate)
+        #expect(delegate.cancelActiveUpdateOperation())
+        #expect(checkCancelCount == 1)
+        #expect(!appState.canCancelSparkleUpdate)
+        #expect(appState.sparkleUpdateStatus == .idle)
+        // Second cancel is a no-op (callback cleared before invocation)
+        #expect(!delegate.cancelActiveUpdateOperation())
+        #expect(checkCancelCount == 1)
+
+        // 2. Download cancellation clears callback and restores available version
+        delegate.handleUpdateFound(
+            version: "0.8.9",
+            infoURL: nil,
+            isInformationOnly: false,
+            stage: .notDownloaded,
+            userInitiated: false
+        ) { _ in }
+        var downloadCancelCount = 0
+        delegate.showDownloadInitiated {
+            downloadCancelCount += 1
+        }
+        #expect(appState.canCancelSparkleUpdate)
+        #expect(delegate.cancelActiveUpdateOperation())
+        #expect(downloadCancelCount == 1)
+        #expect(!appState.canCancelSparkleUpdate)
+        #expect(appState.sparkleUpdateStatus == .available(version: "0.8.9"))
+        #expect(!delegate.cancelActiveUpdateOperation())
+
+        // 3. Advancing to extraction clears cancellable state without calling cancel
+        var lateCancelCount = 0
+        delegate.showDownloadInitiated {
+            lateCancelCount += 1
+        }
+        #expect(appState.canCancelSparkleUpdate)
+        delegate.showDownloadDidStartExtractingUpdate()
+        #expect(!appState.canCancelSparkleUpdate)
+        #expect(!delegate.cancelActiveUpdateOperation())
+        #expect(lateCancelCount == 0)
     }
 
     @Test("Status bar menu places pending update first and toggles green update badge")

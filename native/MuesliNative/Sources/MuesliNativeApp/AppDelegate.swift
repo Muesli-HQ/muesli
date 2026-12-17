@@ -500,6 +500,36 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
         return false
     }
 
+    @discardableResult
+    func cancelActiveUpdateOperation() -> Bool {
+        if let cancel = pendingDownloadCancellation {
+            pendingDownloadCancellation = nil
+            pendingCheckCancellation = nil
+            installOnNextUpdateFound = false
+            syncCancellableState()
+            cancel()
+            if case .downloading = appState?.sparkleUpdateStatus {
+                if let version = lastFoundVersion, !version.isEmpty {
+                    finishUpdateCheck(with: .available(version: version))
+                } else {
+                    finishUpdateCheck(with: .idle)
+                }
+            }
+            return true
+        }
+        if let cancel = pendingCheckCancellation {
+            pendingCheckCancellation = nil
+            installOnNextUpdateFound = false
+            syncCancellableState()
+            cancel()
+            if case .checking = appState?.sparkleUpdateStatus {
+                finishUpdateCheck(with: .idle)
+            }
+            return true
+        }
+        return false
+    }
+
     func noteTerminationCancelled() {
         if let version = pendingImmediateInstall?.version ?? pendingRetryTermination?.version {
             finishUpdateCheck(with: .readyToRestart(version: version))
@@ -666,6 +696,9 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
         appState?.sparkleLastCheckedAt = Date()
         isUserInitiatedCheck = false
         installOnNextUpdateFound = false
+        pendingCheckCancellation = nil
+        pendingDownloadCancellation = nil
+        syncCancellableState()
         guard let error else { return }
         let nsError = error as NSError
         if UpdateFailureGuidance.isNoUpdateError(nsError) {
@@ -697,6 +730,7 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
         isUserInitiatedCheck = true
         pendingCheckCancellation = cancellation
+        syncCancellableState()
         setUpdateStatus(.checking)
     }
 
@@ -724,6 +758,7 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
         reply: @escaping (SPUUserUpdateChoice) -> Void
     ) {
         pendingCheckCancellation = nil
+        syncCancellableState()
         lastFoundVersion = version
 
         let shouldInstallNow = installOnNextUpdateFound
@@ -821,6 +856,7 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     func showDownloadInitiated(cancellation: @escaping () -> Void) {
         pendingCheckCancellation = nil
         pendingDownloadCancellation = cancellation
+        syncCancellableState()
         expectedDownloadBytes = 0
         downloadedBytes = 0
         lastReportedDownloadPercent = -1
@@ -845,6 +881,7 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
 
     func showDownloadDidStartExtractingUpdate() {
         pendingDownloadCancellation = nil
+        syncCancellableState()
         finishUpdateCheck(with: .preparing(version: lastFoundVersion ?? ""))
     }
 
@@ -854,6 +891,7 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         pendingDownloadCancellation = nil
+        syncCancellableState()
         let version = lastFoundVersion ?? ""
         pendingReadyToInstallReply = (version: version, reply: reply)
         finishUpdateCheck(with: .readyToRestart(version: version))
@@ -897,6 +935,11 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
         pendingDownloadCancellation = nil
         pendingReadyToInstallReply = nil
         pendingRetryTermination = nil
+        syncCancellableState()
+    }
+
+    private func syncCancellableState() {
+        appState?.canCancelSparkleUpdate = pendingCheckCancellation != nil || pendingDownloadCancellation != nil
     }
 
     private func setUpdateStatus(_ status: SparkleUpdateStatus) {

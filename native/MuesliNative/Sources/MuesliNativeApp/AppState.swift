@@ -277,6 +277,7 @@ final class AppState {
     var settingsAppleSpeechLanguages: [AppleSpeechLanguageOption] = [.system]
     var availableEventKitCalendars: [AvailableCalendar] = []
     var sparkleUpdateStatus: SparkleUpdateStatus = .idle
+    var canCancelSparkleUpdate: Bool = false
     var sparkleLastCheckedAt: Date?
     var automaticallyDownloadsUpdates: Bool = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
     var iCloudSyncStatus: String?

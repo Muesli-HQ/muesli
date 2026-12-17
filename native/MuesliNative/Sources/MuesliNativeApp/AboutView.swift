@@ -9,6 +9,7 @@ struct AboutView<AnalyticsControl: View>: View {
     let onSetAutomaticDiagnosticIssuePrompts: (Bool) -> Void
     let onCheckForUpdates: () -> Void
     let onPerformUpdateAction: () -> Void
+    let onCancelUpdate: () -> Void
 
     private let githubURL = "https://github.com/Muesli-HQ/muesli"
     private let donateURL = "https://buymeacoffee.com/phequals7"
@@ -299,7 +300,13 @@ struct AboutView<AnalyticsControl: View>: View {
                 icon: "arrow.triangle.2.circlepath",
                 title: "Checking for updates",
                 message: "Checking for the latest version of muesli.",
-                tint: MuesliTheme.transcribing
+                tint: MuesliTheme.transcribing,
+                action: appState.canCancelSparkleUpdate ? UpdateBannerAction(
+                    title: "Cancel",
+                    icon: "xmark",
+                    isPrimary: false,
+                    handler: onCancelUpdate
+                ) : nil
             )
         case .busy(let message):
             return UpdateBanner(
@@ -330,7 +337,13 @@ struct AboutView<AnalyticsControl: View>: View {
                 title: "Downloading muesli \(displayVersion)\(progressLabel)",
                 message: "muesli is downloading the update in the background. You can keep working until it is ready to restart.",
                 tint: MuesliTheme.transcribing,
-                progress: progress
+                progress: progress,
+                action: appState.canCancelSparkleUpdate ? UpdateBannerAction(
+                    title: "Cancel",
+                    icon: "xmark",
+                    isPrimary: false,
+                    handler: onCancelUpdate
+                ) : nil
             )
         case .downloaded(let version):
             let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
@@ -423,12 +436,12 @@ struct AboutView<AnalyticsControl: View>: View {
             HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
                 updateBannerContent(banner)
                 Spacer(minLength: MuesliTheme.spacing16)
-                updateBannerActions(banner)
+                updateBannerActions(banner, stacked: false)
             }
 
             VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
                 updateBannerContent(banner)
-                updateBannerActions(banner)
+                updateBannerActions(banner, stacked: true)
                     .padding(.leading, 34)
             }
         }
@@ -442,14 +455,25 @@ struct AboutView<AnalyticsControl: View>: View {
     }
 
     @ViewBuilder
-    private func updateBannerActions(_ banner: UpdateBanner) -> some View {
+    private func updateBannerActions(_ banner: UpdateBanner, stacked: Bool) -> some View {
         if banner.action != nil || banner.secondaryAction != nil {
-            HStack(spacing: MuesliTheme.spacing8) {
-                if let secondaryAction = banner.secondaryAction {
-                    updateBannerActionButton(secondaryAction)
+            if stacked {
+                VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                    if let action = banner.action {
+                        updateBannerActionButton(action)
+                    }
+                    if let secondaryAction = banner.secondaryAction {
+                        updateBannerActionButton(secondaryAction)
+                    }
                 }
-                if let action = banner.action {
-                    updateBannerActionButton(action)
+            } else {
+                HStack(spacing: MuesliTheme.spacing8) {
+                    if let secondaryAction = banner.secondaryAction {
+                        updateBannerActionButton(secondaryAction)
+                    }
+                    if let action = banner.action {
+                        updateBannerActionButton(action)
+                    }
                 }
             }
         }

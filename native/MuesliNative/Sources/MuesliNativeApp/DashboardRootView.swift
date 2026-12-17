@@ -725,7 +725,8 @@ struct DashboardRootView: View {
                     onOpenManualDiagnosticReport: { controller.openManualDiagnosticReport() },
                     onSetAutomaticDiagnosticIssuePrompts: { controller.setAutomaticDiagnosticIssuePrompts($0) },
                     onCheckForUpdates: { controller.checkForUpdates() },
-                    onPerformUpdateAction: { controller.performUpdateAction() }
+                    onPerformUpdateAction: { controller.performUpdateAction() },
+                    onCancelUpdate: { controller.cancelSparkleUpdateOperation() }
                 )
             }
         }

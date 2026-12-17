@@ -7255,6 +7255,10 @@ public final class MuesliController: NSObject {
         }
     }
 
+    func cancelSparkleUpdateOperation() {
+        sparkleUpdateDelegate?.cancelActiveUpdateOperation()
+    }
+
     private func executePendingUpdateAction() {
         if sparkleUpdateDelegate?.invokePendingImmediateInstall() == true {
             return
