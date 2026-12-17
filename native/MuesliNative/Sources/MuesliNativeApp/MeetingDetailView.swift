@@ -2594,13 +2594,22 @@ enum MeetingSpeakerPresentation {
 
     static func matchingAttribution(
         for speakerLabel: String,
-        in attributions: [MeetingSpeakerAttribution]
+        in attributions: [MeetingSpeakerAttribution],
+        existingLabels: [String] = []
     ) -> MeetingSpeakerAttribution? {
         let trimmed = speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return attributions.first {
-            $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                .localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+        if let exact = attributions.first(where: {
+            $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        }) {
+            return exact
+        }
+        let existingExactSet = Set(existingLabels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        return attributions.first { attr in
+            let display = attr.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard display.localizedCaseInsensitiveCompare(trimmed) == .orderedSame else { return false }
+            // Never claim a folded match whose exact display label still owns a distinct turn in this transcript.
+            return !existingExactSet.contains(display)
         }
     }
 
@@ -2660,9 +2669,14 @@ enum MeetingSpeakerPresentation {
         suggestions: [SpeakerRenameSuggestion],
         existingLabels: [String] = [],
         rawTranscript: String = "",
-        knownSpeakerLabels: Set<String> = []
+        knownSpeakerLabels: Set<String> = [],
+        requiresUntimestampedRecognition explicitRequiresUntimestamped: Bool? = nil
     ) -> (context: SpeakerRenameContext, attribution: MeetingSpeakerAttribution?) {
-        let attribution = matchingAttribution(for: speakerLabel, in: attributions)
+        let attribution = matchingAttribution(
+            for: speakerLabel,
+            in: attributions,
+            existingLabels: existingLabels
+        )
         let provenance = attribution.map { provenanceLabel(for: $0.source) }
         let canReject = attribution != nil && attribution?.source != .manual
         let fallback = canReject
@@ -2688,14 +2702,19 @@ enum MeetingSpeakerPresentation {
             guard !trimmed.isEmpty, SpeakerRenameContext.foldedSpeakerLabel(trimmed) != currentFolded else { continue }
             otherSpeakerLabels.insert(trimmed)
         }
-        let effectiveKnownLabels = knownSpeakerLabels.isEmpty
-            ? Set(attributions.map(\.displayName)).union([speakerLabel])
-            : knownSpeakerLabels.union([speakerLabel])
-        let requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
-            for: speakerLabel,
-            in: rawTranscript,
-            knownSpeakerLabels: effectiveKnownLabels
-        )
+        let requiresUntimestampedRecognition: Bool
+        if let explicitRequiresUntimestamped {
+            requiresUntimestampedRecognition = explicitRequiresUntimestamped
+        } else {
+            let effectiveKnownLabels = knownSpeakerLabels.isEmpty
+                ? Set(attributions.map(\.displayName)).union([speakerLabel])
+                : knownSpeakerLabels.union([speakerLabel])
+            requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+                for: speakerLabel,
+                in: rawTranscript,
+                knownSpeakerLabels: effectiveKnownLabels
+            )
+        }
         let context = SpeakerRenameContext(
             currentLabel: speakerLabel,
             provenanceLabel: provenance,
@@ -2788,6 +2807,10 @@ private struct MeetingTranscriptView: View {
                             from: displayedTranscript,
                             knownSpeakerLabels: knownLabels
                         )
+                    let untimestampedLabels = SpeakerTranscriptRewriter.untimestampedSpeakerLabels(
+                        in: displayedTranscript,
+                        knownSpeakerLabels: knownLabels
+                    )
                     ForEach(messages) { message in
                         let speakerDescriptor = message.speaker.flatMap { speaker -> (context: SpeakerRenameContext, attribution: MeetingSpeakerAttribution?)? in
                             guard !message.isUser else { return nil }
@@ -2796,8 +2819,8 @@ private struct MeetingTranscriptView: View {
                                 attributions: attributions,
                                 suggestions: suggestedParticipants,
                                 existingLabels: existingLabels,
-                                rawTranscript: displayedTranscript,
-                                knownSpeakerLabels: knownLabels
+                                knownSpeakerLabels: knownLabels,
+                                requiresUntimestampedRecognition: untimestampedLabels.contains(speaker)
                             )
                         }
                         TranscriptChatBubble(
@@ -2805,12 +2828,13 @@ private struct MeetingTranscriptView: View {
                             renameContext: speakerDescriptor?.context,
                             isRenameDisabled: isMutatingSpeaker,
                             onRenameSpeaker: speakerDescriptor.map { descriptor in
-                                { newName, personID in
+                                { newName, personID, addToPeople in
                                     renameSpeaker(
                                         currentLabel: descriptor.context.currentLabel,
                                         newName: newName,
                                         speakerKey: descriptor.attribution?.speakerKey,
-                                        personID: personID
+                                        personID: personID,
+                                        addToPeople: addToPeople
                                     )
                                 }
                             },
@@ -2904,7 +2928,8 @@ private struct MeetingTranscriptView: View {
         currentLabel: String,
         newName: String,
         speakerKey: String?,
-        personID: String?
+        personID: String?,
+        addToPeople: Bool = false
     ) {
         guard !isMutatingSpeaker else { return }
         isMutatingSpeaker = true
@@ -2924,7 +2949,8 @@ private struct MeetingTranscriptView: View {
                     currentLabel: currentLabel,
                     newLabel: newName,
                     speakerKey: speakerKey,
-                    personID: personID
+                    personID: personID,
+                    addToPeople: addToPeople
                 )
                 guard mutationToken == token, meetingID == targetMeetingID, !Task.isCancelled else { return }
                 displayedTranscript = updated.transcript
@@ -2991,7 +3017,7 @@ struct TranscriptChatBubble: View {
     let message: TranscriptChatMessage
     var renameContext: SpeakerRenameContext? = nil
     var isRenameDisabled: Bool = false
-    var onRenameSpeaker: ((String, String?) -> Void)? = nil
+    var onRenameSpeaker: ((String, String?, Bool) -> Void)? = nil
     var onRejectSpeaker: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

@@ -1245,4 +1245,180 @@ struct MeetingSpeakerAttributionStoreTests {
         #expect(resummaryAttached == 1)
         #expect(try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName) == ["Carol Diaz"])
     }
+
+    @Test("renameMeetingSpeaker does not claim a case-variant attribution row whose exact label still owns turns")
+    func renameCaseVariantPreservesDistinctAttributionRow() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Alice: First turn.\n[00:00:10] ALICE: Edited-in turn."
+        )
+        try store.attachMeetingParticipant(
+            meetingID: meetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "contact:alice",
+                displayName: "Alice"
+            )
+        )
+        let alicePersonID = try #require(try store.listMeetingParticipants(meetingID: meetingID).first?.personID)
+        try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: "[00:00:05] Alice: First turn.\n[00:00:10] ALICE: Edited-in turn.",
+            updatedRawTranscript: "[00:00:05] Alice: First turn.\n[00:00:10] ALICE: Edited-in turn.",
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 1",
+                    displayName: "Alice",
+                    source: .manual,
+                    confidence: 1.0,
+                    personID: alicePersonID
+                ),
+            ]
+        )
+
+        let rewritten = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "ALICE",
+            newLabel: "Beth",
+            speakerKey: "Speaker 1"
+        )
+        #expect(rewritten == "[00:00:05] Alice: First turn.\n[00:00:10] Beth: Edited-in turn.")
+
+        let rows = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        let aliceRow = try #require(rows.first { $0.speakerKey == "Speaker 1" })
+        #expect(aliceRow.displayName == "Alice")
+        #expect(aliceRow.personID == alicePersonID)
+
+        let bethRow = try #require(rows.first { $0.displayName == "Beth" })
+        #expect(bethRow.speakerKey != "Speaker 1")
+        #expect(bethRow.source == .manual)
+    }
+
+    @Test("renameMeetingSpeaker rejects 1-character timestamped labels that cannot round-trip across devices")
+    func renameRejectsSingleCharTimestampedLabel() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Speaker 1: Hello."
+        )
+        var didThrowInvalidLabel = false
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: meetingID,
+                currentLabel: "Speaker 1",
+                newLabel: "Q"
+            )
+        } catch DictationStoreError.invalidSpeakerLabel {
+            didThrowInvalidLabel = true
+        }
+        #expect(didThrowInvalidLabel)
+        // Multi-character lowercase timestamped labels remain valid.
+        let rewritten = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "alice chen"
+        )
+        #expect(rewritten == "[00:00:05] alice chen: Hello.")
+    }
+
+    @Test("renameMeetingSpeaker with addToPeople attaches local People entry and links personID atomically")
+    func renameSpeakerWithAddToPeopleLinksMeetingParticipant() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Speaker 1: Hello.\n[00:00:10] Speaker 2: Welcome."
+        )
+
+        // Default addToPeople == false stays transcript-only.
+        _ = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "Interviewer"
+        )
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).isEmpty)
+
+        // Opt-in addToPeople == true creates/attaches local person & links attribution personID.
+        _ = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 2",
+            newLabel: "Priya Nair",
+            addToPeople: true
+        )
+        let participants = try store.listMeetingParticipants(meetingID: meetingID)
+        try #require(participants.count == 1)
+        #expect(participants[0].displayName == "Priya Nair")
+        let linkedPersonID = try #require(participants[0].personID)
+
+        let attributions = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        let priyaAttr = try #require(attributions.first { $0.displayName == "Priya Nair" })
+        #expect(priyaAttr.personID == linkedPersonID)
+        #expect(priyaAttr.source == .manual)
+    }
+
+    @Test("applyAutomaticSpeakerAttribution aborts transcript rewrite when meeting is actively recording")
+    func automaticAttributionDoesNotClobberActiveResumedRecording() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Speaker 1: Before resume."
+        )
+        _ = try store.prepareMeetingForResume(id: meetingID)
+
+        let applied = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: "[00:00:05] Speaker 1: Before resume.",
+            updatedRawTranscript: "[00:00:05] Alice Chen: Before resume.",
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 1",
+                    displayName: "Alice Chen",
+                    source: .llmSummarizer,
+                    confidence: 0.95
+                ),
+            ]
+        )
+        #expect(!applied)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == "[00:00:05] Speaker 1: Before resume.")
+    }
+
+    @Test("completeLiveMeeting with preserveExistingVisualContext keeps prior visual_context untouched")
+    func completeLiveMeetingPreservesExistingVisualContextWhenRequested() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let meetingID = try store.insertMeeting(
+            title: "Resumed Context Preserve",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_789_000_000),
+            endTime: Date(timeIntervalSince1970: 1_789_000_600),
+            rawTranscript: "[00:00:05] Speaker 1: Part 1.",
+            formattedNotes: "## Notes",
+            micAudioPath: nil,
+            systemAudioPath: nil,
+            visualContext: "Prior Session Screen Context"
+        )
+        _ = try store.prepareMeetingForResume(id: meetingID)
+        try store.completeLiveMeeting(
+            id: meetingID,
+            title: "Resumed Context Preserve",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_789_000_000),
+            endTime: Date(timeIntervalSince1970: 1_789_001_200),
+            rawTranscript: "[00:00:05] Speaker 1: Part 1.\n\n— Resumed —\n\n[00:00:03] Speaker 1: Part 2.",
+            formattedNotes: "## Updated Notes",
+            micAudioPath: nil,
+            systemAudioPath: nil,
+            visualContext: nil,
+            preserveExistingVisualContext: true
+        )
+        #expect(try store.meeting(id: meetingID)?.visualContext == "Prior Session Screen Context")
+    }
 }

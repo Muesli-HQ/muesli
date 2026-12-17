@@ -134,6 +134,9 @@ struct MeetingSessionResult {
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
     var screenContextConsentGeneration: UInt64? = nil
+    var usedScreenContextInSummary: Bool = false
+    var summaryScreenContextConsentGeneration: UInt64? = nil
+    var unattributedRawTranscript: String? = nil
     var systemAudioCaptureStatus: AnalyticsValue? = nil
     var speakerAttributions: [MeetingSpeakerAttribution] = []
     var discoveredParticipants: [SpeakerRosterCandidate] = []
@@ -151,7 +154,13 @@ extension MeetingSessionResult {
         visualContext newVisualContext: String? = nil,
         replaceVisualContext: Bool = false,
         screenContextConsentGeneration newScreenContextConsentGeneration: UInt64? = nil,
-        replaceScreenContextConsentGeneration: Bool = false
+        replaceScreenContextConsentGeneration: Bool = false,
+        usedScreenContextInSummary newUsedScreenContextInSummary: Bool? = nil,
+        summaryScreenContextConsentGeneration newSummaryConsentGeneration: UInt64? = nil,
+        replaceSummaryConsentGeneration: Bool = false,
+        unattributedRawTranscript newUnattributedRawTranscript: String? = nil,
+        speakerAttributions newSpeakerAttributions: [MeetingSpeakerAttribution]? = nil,
+        discoveredParticipants newDiscoveredParticipants: [SpeakerRosterCandidate]? = nil
     ) -> MeetingSessionResult {
         let resolvedStart = newStartTime ?? startTime
         let resolvedDuration = newDurationSeconds ?? durationSeconds
@@ -161,6 +170,9 @@ extension MeetingSessionResult {
         let resolvedConsentGeneration: UInt64? = replaceScreenContextConsentGeneration
             ? newScreenContextConsentGeneration
             : (newScreenContextConsentGeneration ?? screenContextConsentGeneration)
+        let resolvedSummaryConsentGeneration: UInt64? = replaceSummaryConsentGeneration
+            ? newSummaryConsentGeneration
+            : (newSummaryConsentGeneration ?? summaryScreenContextConsentGeneration)
         return MeetingSessionResult(
             title: title,
             originalTitle: originalTitle,
@@ -176,9 +188,12 @@ extension MeetingSessionResult {
             templateSnapshot: templateSnapshot,
             visualContext: resolvedVisualContext,
             screenContextConsentGeneration: resolvedConsentGeneration,
+            usedScreenContextInSummary: newUsedScreenContextInSummary ?? usedScreenContextInSummary,
+            summaryScreenContextConsentGeneration: resolvedSummaryConsentGeneration,
+            unattributedRawTranscript: newUnattributedRawTranscript ?? unattributedRawTranscript,
             systemAudioCaptureStatus: systemAudioCaptureStatus,
-            speakerAttributions: speakerAttributions,
-            discoveredParticipants: discoveredParticipants
+            speakerAttributions: newSpeakerAttributions ?? speakerAttributions,
+            discoveredParticipants: newDiscoveredParticipants ?? discoveredParticipants
         )
     }
 }
@@ -734,7 +749,10 @@ final class MeetingSession {
            ) {
             let isStillConsented = makeLiveScreenContextValidityCheck(capturedGeneration: capturedGeneration)
             // OCR screenshots are safe when using CoreAudio tap (no SCStream conflict)
-            await screenContextCollector.startPeriodicCapture(useOCR: config.useCoreAudioTap)
+            await screenContextCollector.startPeriodicCapture(
+                useOCR: config.useCoreAudioTap,
+                shouldCapture: isStillConsented
+            )
             if captureLifecycle.isEnding {
                 invalidateCapturedScreenContextConsent()
                 await screenContextCollector.stopAndDiscard()
@@ -1538,11 +1556,17 @@ final class MeetingSession {
         // Read notes last: edits made during title generation or screen-context drain
         // must participate in this request, not the earlier title snapshot.
         let manualNotes = await manualNotesProvider?()
+        let preAttributionTranscript = rawTranscript
         let formattedNotes: String
         var speakerAttributionResult = MeetingSpeakerAttributionResult.empty
+        var summaryUsedScreenContext = false
+        var summaryConsentGeneration: UInt64? = nil
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)
             let allowContextForDispatch = isScreenContextStillValid()
+            let dispatchedVisualContext = (allowContextForDispatch && !visualContext.isEmpty) ? visualContext : nil
+            let dispatchedCallScreenOCR = (allowContextForDispatch && !promptCallScreenOCR.isEmpty) ? promptCallScreenOCR : nil
+            let didDispatchScreenContext = dispatchedVisualContext != nil || dispatchedCallScreenOCR != nil
             let summaryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
@@ -1551,28 +1575,51 @@ final class MeetingSession {
                 existingNotes: nil,
                 manualNotesToRetain: manualNotes,
                 participantNames: participantNames,
-                visualContext: (allowContextForDispatch && !visualContext.isEmpty) ? visualContext : nil,
-                callScreenOCR: (allowContextForDispatch && !promptCallScreenOCR.isEmpty) ? promptCallScreenOCR : nil,
+                visualContext: dispatchedVisualContext,
+                callScreenOCR: dispatchedCallScreenOCR,
                 previousMeetingNotes: previousMeetingNotes,
                 isScreenContextAllowed: isScreenContextStillValid
             )
-            formattedNotes = summaryOutput.formattedNotes
+            if didDispatchScreenContext && !isScreenContextStillValid() {
+                // Consent was revoked while the screen-context summary request was in flight.
+                // Discard screen-context-derived notes & speaker labels and fall back to transcript-only notes.
+                let fallbackNotes = try await MeetingSummaryClient.summarize(
+                    transcript: preAttributionTranscript,
+                    meetingTitle: generatedTitle,
+                    config: config,
+                    template: templateSnapshot,
+                    existingNotes: nil,
+                    manualNotesToRetain: manualNotes,
+                    participantNames: participantNames,
+                    visualContext: nil,
+                    callScreenOCR: nil,
+                    previousMeetingNotes: previousMeetingNotes,
+                    isScreenContextAllowed: { false }
+                )
+                formattedNotes = fallbackNotes
+                summaryUsedScreenContext = false
+                summaryConsentGeneration = nil
+            } else {
+                formattedNotes = summaryOutput.formattedNotes
+                summaryUsedScreenContext = didDispatchScreenContext
+                summaryConsentGeneration = didDispatchScreenContext ? capturedConsentGeneration : nil
 
-            let isResumedSegment = isResumedSession || !rosterSnapshot.existingAttributions.isEmpty
-            let applied = MeetingSpeakerAttributionPipeline.applySegmentLLMAttribution(
-                payload: summaryOutput.speakerAttribution,
-                rawTranscript: rawTranscript,
-                rosterEntries: rosterSnapshot.entries,
-                existingAttributions: rosterSnapshot.existingAttributions,
-                isResumedSegment: isResumedSegment,
-                segmentStart: meetingStart
-            )
-            rawTranscript = applied.updatedTranscript
-            speakerAttributionResult = MeetingSpeakerAttributionResult(
-                speakerLabelOverrides: applied.appliedOverrides,
-                attributions: applied.attributions,
-                discoveredParticipants: applied.discoveredParticipants
-            )
+                let isResumedSegment = isResumedSession || !rosterSnapshot.existingAttributions.isEmpty
+                let applied = MeetingSpeakerAttributionPipeline.applySegmentLLMAttribution(
+                    payload: summaryOutput.speakerAttribution,
+                    rawTranscript: rawTranscript,
+                    rosterEntries: rosterSnapshot.entries,
+                    existingAttributions: rosterSnapshot.existingAttributions,
+                    isResumedSegment: isResumedSegment,
+                    segmentStart: meetingStart
+                )
+                rawTranscript = applied.updatedTranscript
+                speakerAttributionResult = MeetingSpeakerAttributionResult(
+                    speakerLabelOverrides: applied.appliedOverrides,
+                    attributions: applied.attributions,
+                    discoveredParticipants: applied.discoveredParticipants
+                )
+            }
         } catch {
             fputs("[meeting] summary generation failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
             formattedNotes = MeetingSummaryClient.summaryFailureNotes(
@@ -1646,6 +1693,9 @@ final class MeetingSession {
             templateSnapshot: templateSnapshot,
             visualContext: persistedVisualContext,
             screenContextConsentGeneration: resultConsentGeneration,
+            usedScreenContextInSummary: summaryUsedScreenContext,
+            summaryScreenContextConsentGeneration: summaryConsentGeneration,
+            unattributedRawTranscript: preAttributionTranscript,
             systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus,
             speakerAttributions: speakerAttributionResult.attributions,
             discoveredParticipants: speakerAttributionResult.discoveredParticipants

@@ -4428,10 +4428,17 @@ public final class DictationStore {
         defer { sqlite3_close(db) }
         try exec("BEGIN IMMEDIATE", db: db)
         do {
-            guard let currentTranscript = try liveMeetingRawTranscript(id: meetingID, db: db),
-                  currentTranscript == expectedRawTranscript else {
+            guard let live = try liveMeetingRawTranscriptAndStatus(id: meetingID, db: db),
+                  live.rawTranscript == expectedRawTranscript else {
                 _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
                 return false
+            }
+            if updatedRawTranscript != expectedRawTranscript {
+                let hasSnapshot = try hasResumeSnapshot(meetingID: meetingID, db: db)
+                if live.status == MeetingStatus.recording.rawValue || hasSnapshot {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return false
+                }
             }
 
             let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
@@ -4500,7 +4507,8 @@ public final class DictationStore {
         currentLabel: String,
         newLabel: String,
         speakerKey: String? = nil,
-        personID: String? = nil
+        personID: String? = nil,
+        addToPeople: Bool = false
     ) throws -> String {
         let trimmedCurrent = currentLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let sanitizedNew = SpeakerTranscriptRewriter.sanitizeReplacementLabel(newLabel)
@@ -4536,12 +4544,18 @@ public final class DictationStore {
                 throw DictationStoreError.invalidSpeakerLabel
             }
 
+            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
+                from: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            let transcriptLabelSet = Set(transcriptLabels)
             let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let ownedKeys = ownedSpeakerKeys(
                 explicitKey: speakerKey,
                 matchingLabel: trimmedCurrent,
                 existing: existing,
-                existingByKey: existingByKey
+                existingByKey: existingByKey,
+                transcriptLabels: transcriptLabelSet
             )
             let targetKeys = resolvedTargetSpeakerKeys(
                 ownedKeys: ownedKeys,
@@ -4549,10 +4563,6 @@ public final class DictationStore {
                 existingByKey: existingByKey
             )
             let foldedNew = OCRNameplateParser.foldName(sanitizedNew)
-            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
-                from: currentTranscript,
-                knownSpeakerLabels: knownSpeakerLabels
-            )
             let collidesWithTranscriptSpeaker = transcriptLabels.contains { label in
                 label != trimmedCurrent && OCRNameplateParser.foldName(label) == foldedNew
             }
@@ -4566,7 +4576,15 @@ public final class DictationStore {
             }
 
             let normalizedPersonID = personID?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedPersonID = (normalizedPersonID?.isEmpty == false) ? normalizedPersonID : nil
+            var resolvedPersonID = (normalizedPersonID?.isEmpty == false) ? normalizedPersonID : nil
+            if addToPeople {
+                resolvedPersonID = try attachRenamedSpeakerToPeopleInTransaction(
+                    meetingID: meetingID,
+                    displayName: sanitizedNew,
+                    requestedPersonID: resolvedPersonID,
+                    db: db
+                )
+            }
             let now = Date().timeIntervalSince1970
 
             for key in targetKeys {
@@ -4652,12 +4670,18 @@ public final class DictationStore {
                 throw DictationStoreError.invalidSpeakerLabel
             }
 
+            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
+                from: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            let transcriptLabelSet = Set(transcriptLabels)
             let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let ownedKeys = ownedSpeakerKeys(
                 explicitKey: speakerKey,
                 matchingLabel: trimmedCurrent,
                 existing: existing,
-                existingByKey: existingByKey
+                existingByKey: existingByKey,
+                transcriptLabels: transcriptLabelSet
             )
             let targetKeys = resolvedTargetSpeakerKeys(
                 ownedKeys: ownedKeys,
@@ -4665,10 +4689,6 @@ public final class DictationStore {
                 existingByKey: existingByKey
             )
             let foldedFallback = OCRNameplateParser.foldName(sanitizedFallback)
-            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
-                from: currentTranscript,
-                knownSpeakerLabels: knownSpeakerLabels
-            )
             let collidesWithTranscriptSpeaker = transcriptLabels.contains { label in
                 label != trimmedCurrent && OCRNameplateParser.foldName(label) == foldedFallback
             }
@@ -4844,7 +4864,14 @@ public final class DictationStore {
     }
 
     private func liveMeetingRawTranscript(id: Int64, db: OpaquePointer?) throws -> String? {
-        let sql = "SELECT raw_transcript FROM meetings WHERE id = ? AND deleted_at IS NULL LIMIT 1"
+        try liveMeetingRawTranscriptAndStatus(id: id, db: db)?.rawTranscript
+    }
+
+    private func liveMeetingRawTranscriptAndStatus(
+        id: Int64,
+        db: OpaquePointer?
+    ) throws -> (rawTranscript: String, status: String)? {
+        let sql = "SELECT raw_transcript, meeting_status FROM meetings WHERE id = ? AND deleted_at IS NULL LIMIT 1"
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
             throw lastError(db)
@@ -4853,12 +4880,72 @@ public final class DictationStore {
         sqlite3_bind_int64(statement, 1, id)
         switch sqlite3_step(statement) {
         case SQLITE_ROW:
-            return stringColumn(statement, index: 0)
+            return (stringColumn(statement, index: 0), stringColumn(statement, index: 1))
         case SQLITE_DONE:
             return nil
         default:
             throw lastError(db)
         }
+    }
+
+    private func hasResumeSnapshot(meetingID: Int64, db: OpaquePointer?) throws -> Bool {
+        let rows = try MeetingChatSQL.rows(
+            "SELECT 1 FROM meeting_resume_snapshots WHERE meeting_id = ? LIMIT 1",
+            [.integer(meetingID)],
+            db: db
+        ) { _ in true }
+        return !rows.isEmpty
+    }
+
+    private func attachRenamedSpeakerToPeopleInTransaction(
+        meetingID: Int64,
+        displayName: String,
+        requestedPersonID: String?,
+        db: OpaquePointer?
+    ) throws -> String {
+        let identifier: String
+        let effectiveRequestedPersonID: String?
+        if let requestedPersonID, !requestedPersonID.isEmpty {
+            let existingPerson = try MeetingChatSQL.rows(
+                "SELECT id FROM meeting_people WHERE id = ? LIMIT 1",
+                [.text(requestedPersonID)],
+                db: db
+            ) { MeetingChatSQL.text($0, 0) }.first
+            if let existingPerson {
+                effectiveRequestedPersonID = existingPerson
+                let existingIdentifier = try MeetingChatSQL.rows(
+                    "SELECT identifier FROM meeting_person_identifiers WHERE person_id = ? ORDER BY rowid ASC LIMIT 1",
+                    [.text(existingPerson)],
+                    db: db
+                ) { MeetingChatSQL.text($0, 0) }.first
+                identifier = existingIdentifier ?? existingPerson
+            } else {
+                effectiveRequestedPersonID = nil
+                identifier = "manual:speaker:\(UUID().uuidString)"
+            }
+        } else {
+            effectiveRequestedPersonID = nil
+            identifier = "manual:speaker:\(UUID().uuidString)"
+        }
+        let draft = MeetingParticipantDraft(
+            participantIdentifier: identifier,
+            displayName: displayName,
+            emailAddress: nil,
+            personID: effectiveRequestedPersonID
+        )
+        let normalized = try Self.normalizedMeetingParticipants([draft])
+        try upsertMeetingParticipants(
+            meetingID: meetingID,
+            participants: normalized,
+            source: .manual,
+            db: db
+        )
+        let savedPersonID = try MeetingChatSQL.rows(
+            "SELECT person_id FROM meeting_participants WHERE meeting_id = ? AND participant_identifier = ? LIMIT 1",
+            [.integer(meetingID), .text(normalized[0].participantIdentifier)],
+            db: db
+        ) { MeetingChatSQL.text($0, 0) }.first
+        return savedPersonID ?? effectiveRequestedPersonID ?? identifier
     }
 
     private func updateMeetingTranscriptInTransaction(
@@ -4893,18 +4980,25 @@ public final class DictationStore {
         explicitKey: String?,
         matchingLabel: String,
         existing: [MeetingSpeakerAttribution],
-        existingByKey: [String: MeetingSpeakerAttribution]
+        existingByKey: [String: MeetingSpeakerAttribution],
+        transcriptLabels: Set<String>
     ) -> [String] {
         let exactMatches = existing.filter {
             $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) == matchingLabel
         }.map(\.speakerKey)
         let foldedTarget = OCRNameplateParser.foldName(matchingLabel)
+        let canClaimFolded: (String) -> Bool = { existingDisplay in
+            guard existingDisplay != matchingLabel else { return true }
+            guard OCRNameplateParser.foldName(existingDisplay) == foldedTarget else { return false }
+            // Never take an attribution row whose exact display label still identifies a distinct turn.
+            return !transcriptLabels.contains(existingDisplay)
+        }
         let matchingKeys: [String]
         if !exactMatches.isEmpty {
             matchingKeys = exactMatches
         } else {
             matchingKeys = existing.filter {
-                OCRNameplateParser.foldName($0.displayName) == foldedTarget
+                canClaimFolded($0.displayName.trimmingCharacters(in: .whitespacesAndNewlines))
             }.map(\.speakerKey)
         }
 
@@ -4912,8 +5006,7 @@ public final class DictationStore {
             let explicitAllowed: Bool
             if let existingRow = existingByKey[explicit] {
                 let existingDisplay = existingRow.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                explicitAllowed = existingDisplay == matchingLabel
-                    || OCRNameplateParser.foldName(existingDisplay) == foldedTarget
+                explicitAllowed = canClaimFolded(existingDisplay)
             } else {
                 explicitAllowed = true
             }
@@ -5219,14 +5312,16 @@ public final class DictationStore {
         selectedTemplateName: String? = nil,
         selectedTemplateKind: MeetingTemplateKind? = nil,
         selectedTemplatePrompt: String? = nil,
-        visualContext: String? = nil
+        visualContext: String? = nil,
+        preserveExistingVisualContext: Bool = false
     ) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
+        let visualContextClause = preserveExistingVisualContext ? "" : "visual_context = ?, "
         let sql = """
         UPDATE meetings
         SET \(Self.preserveLegacyNotesSQL(originalStatus: .recording))
-            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, visual_context = ?, updated_at = ?, sync_dirty = 1
+            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, \(visualContextClause)updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -5258,9 +5353,13 @@ public final class DictationStore {
         bindOptionalText(selectedTemplateName, at: 14, statement: statement)
         bindOptionalText(selectedTemplateKind?.rawValue, at: 15, statement: statement)
         bindOptionalText(selectedTemplatePrompt, at: 16, statement: statement)
-        bindOptionalText(visualContext, at: 17, statement: statement)
-        sqlite3_bind_double(statement, 18, Date().timeIntervalSince1970)
-        sqlite3_bind_int64(statement, 19, id)
+        var nextIndex: Int32 = 17
+        if !preserveExistingVisualContext {
+            bindOptionalText(visualContext, at: nextIndex, statement: statement)
+            nextIndex += 1
+        }
+        sqlite3_bind_double(statement, nextIndex, Date().timeIntervalSince1970)
+        sqlite3_bind_int64(statement, nextIndex + 1, id)
         guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
             throw lastError(db)
         }

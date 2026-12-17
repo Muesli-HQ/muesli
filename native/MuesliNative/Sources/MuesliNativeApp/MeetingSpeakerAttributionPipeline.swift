@@ -696,13 +696,32 @@ enum MeetingSpeakerAttributionPipeline {
         }
 
         var existingByFoldedKey: [String: MeetingSpeakerAttribution] = [:]
-        var existingByFoldedDisplay: [String: MeetingSpeakerAttribution] = [:]
+        var existingByFoldedDisplay: [String: [MeetingSpeakerAttribution]] = [:]
         var occupiedSpeakerKeys: Set<String> = []
         for attr in existingAttributions {
             let foldedKey = foldName(attr.speakerKey)
             existingByFoldedKey[foldedKey] = attr
-            existingByFoldedDisplay[foldName(attr.displayName)] = attr
+            let foldedDisplay = foldName(attr.displayName)
+            if !foldedDisplay.isEmpty {
+                existingByFoldedDisplay[foldedDisplay, default: []].append(attr)
+            }
             occupiedSpeakerKeys.insert(foldedKey)
+        }
+
+        func preferredDisplayMatchedPrior(for foldedLabel: String) -> MeetingSpeakerAttribution? {
+            guard let candidates = existingByFoldedDisplay[foldedLabel], !candidates.isEmpty else {
+                return nil
+            }
+            if let manualWithRejections = candidates.first(where: { $0.source == .manual && !$0.rejectedNames.isEmpty }) {
+                return manualWithRejections
+            }
+            if let manual = candidates.first(where: { $0.source == .manual }) {
+                return manual
+            }
+            if let withRejections = candidates.first(where: { !$0.rejectedNames.isEmpty }) {
+                return withRejections
+            }
+            return candidates.last
         }
 
         var appliedOverrides: [String: String] = [:]
@@ -741,23 +760,29 @@ enum MeetingSpeakerAttributionPipeline {
             if isPriorFromDifferentSegment {
                 let segmentIndex = labelSegments.min() ?? 1
                 let scopedBaseKey = "resume-\(segmentIndex):\(actualLabel)"
-                if let scopedPrior = existingByFoldedKey[foldName(scopedBaseKey)] {
-                    let scopedDisplaySegments = segmentIndicesByFoldedLabel[foldName(scopedPrior.displayName)] ?? []
-                    let scopedBelongsToDifferentSegment = foldName(scopedPrior.displayName) != foldedLabel
-                        && !scopedDisplaySegments.subtracting(labelSegments).isEmpty
-                    if scopedBelongsToDifferentSegment {
-                        prior = nil
-                        disambiguatedSegmentIndex = segmentIndex
-                    } else {
-                        prior = scopedPrior
-                        disambiguatedSegmentIndex = nil
+                let scopedCandidate: MeetingSpeakerAttribution? = {
+                    if let scopedPrior = existingByFoldedKey[foldName(scopedBaseKey)] {
+                        let scopedDisplaySegments = segmentIndicesByFoldedLabel[foldName(scopedPrior.displayName)] ?? []
+                        let scopedBelongsToDifferentSegment = foldName(scopedPrior.displayName) != foldedLabel
+                            && !scopedDisplaySegments.subtracting(labelSegments).isEmpty
+                        if !scopedBelongsToDifferentSegment {
+                            return scopedPrior
+                        }
                     }
+                    // Also check display-matched attributions (e.g. a rejected `segment-<ts>:Speaker 1`
+                    // row reverted to `displayName = "Speaker 1"` with `.manual` + `rejectedNames`)
+                    // before allocating a fresh key.
+                    return preferredDisplayMatchedPrior(for: foldedLabel)
+                }()
+                if let scopedCandidate {
+                    prior = scopedCandidate
+                    disambiguatedSegmentIndex = nil
                 } else {
                     prior = nil
                     disambiguatedSegmentIndex = segmentIndex
                 }
             } else {
-                prior = keyMatchedPrior ?? existingByFoldedDisplay[foldedLabel]
+                prior = keyMatchedPrior ?? preferredDisplayMatchedPrior(for: foldedLabel)
                 disambiguatedSegmentIndex = nil
             }
 

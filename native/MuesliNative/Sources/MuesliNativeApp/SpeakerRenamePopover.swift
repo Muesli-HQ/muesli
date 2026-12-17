@@ -6,17 +6,20 @@ struct SpeakerRenameSuggestion: Identifiable, Equatable, Hashable, Sendable {
     let displayName: String
     let subtitle: String?
     let personID: String?
+    let isInMeeting: Bool
 
     init(
         id: String? = nil,
         displayName: String,
         subtitle: String? = nil,
-        personID: String? = nil
+        personID: String? = nil,
+        isInMeeting: Bool = false
     ) {
         self.id = id ?? personID ?? "\(displayName)|\(subtitle ?? "")"
         self.displayName = displayName
         self.subtitle = subtitle
         self.personID = personID
+        self.isInMeeting = isInMeeting
     }
 }
 
@@ -215,6 +218,25 @@ struct SpeakerRenameContext: Equatable, Sendable {
         return (sanitized, matchedPersonID)
     }
 
+    /// Returns a concise opt-in checkbox label when renaming to `draft` could also add/link the person
+    /// in the local People directory for this meeting, or `nil` when already linked to this meeting or invalid.
+    func addToPeopleToggleLabel(for draft: String) -> String? {
+        guard canApply(draft: draft) else { return nil }
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(draft)
+        guard !Self.isGenericSpeakerLabel(sanitized) else { return nil }
+        let exactMatches = suggestedParticipants.filter {
+            $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                .localizedCaseInsensitiveCompare(sanitized) == .orderedSame
+        }
+        if exactMatches.contains(where: \.isInMeeting) {
+            return nil
+        }
+        if exactMatches.count == 1, exactMatches[0].personID != nil {
+            return "Also link to this meeting"
+        }
+        return "Also add to People & this meeting"
+    }
+
     func filteredSuggestions(matching query: String) -> [SpeakerRenameSuggestion] {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty else { return suggestedParticipants }
@@ -243,17 +265,18 @@ struct SpeakerRenameContext: Equatable, Sendable {
 
 struct SpeakerRenamePopover: View {
     let context: SpeakerRenameContext
-    let onRename: (String, String?) -> Void
+    let onRename: (String, String?, Bool) -> Void
     let onReject: (() -> Void)?
     let onDismiss: () -> Void
 
     @State private var draftName: String
+    @State private var addToPeople = false
     @State private var inlineErrorMessage: String?
     @FocusState private var isFieldFocused: Bool
 
     init(
         context: SpeakerRenameContext,
-        onRename: @escaping (String, String?) -> Void,
+        onRename: @escaping (String, String?, Bool) -> Void,
         onReject: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
@@ -315,6 +338,16 @@ struct SpeakerRenamePopover: View {
                 suggestionsSection
             }
 
+            if let toggleLabel = context.addToPeopleToggleLabel(for: draftName) {
+                Toggle(isOn: $addToPeople) {
+                    Text(toggleLabel)
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                }
+                .toggleStyle(.checkbox)
+                .tint(MuesliTheme.toggleAccent)
+            }
+
             footerActions
 
             if context.canRevertToFallback,
@@ -349,6 +382,7 @@ struct SpeakerRenamePopover: View {
         }
         .onChange(of: context.currentLabel) { _, _ in
             draftName = context.initialDraftName
+            addToPeople = false
             inlineErrorMessage = nil
         }
         .onChange(of: draftName) { _, _ in
@@ -491,7 +525,8 @@ struct SpeakerRenamePopover: View {
             return
         }
         guard let submission = context.resolvedSubmission(for: draftName) else { return }
-        onRename(submission.name, submission.personID)
+        let shouldAddToPeople = addToPeople && context.addToPeopleToggleLabel(for: draftName) != nil
+        onRename(submission.name, submission.personID, shouldAddToPeople)
         onDismiss()
     }
 
@@ -503,7 +538,8 @@ struct SpeakerRenamePopover: View {
         }
         guard context.canApply(draft: trimmed) else { return }
         let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(trimmed)
-        onRename(sanitized, suggestion.personID)
+        let shouldAddToPeople = addToPeople && !suggestion.isInMeeting
+        onRename(sanitized, suggestion.personID, shouldAddToPeople)
         onDismiss()
     }
 }

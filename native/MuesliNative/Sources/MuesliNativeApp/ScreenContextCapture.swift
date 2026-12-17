@@ -538,9 +538,12 @@ enum ScreenContextCapture {
 
     /// Captures a screenshot of the focused window and runs on-device OCR.
     /// Used for meeting context only — heavier than AX but provides visual content.
-    static func captureOnce() async -> ScreenContext? {
+    static func captureOnce(
+        shouldCapture: (@Sendable () async -> Bool)? = nil
+    ) async -> ScreenContext? {
         await captureFrontmostWindow(
             logLabel: "meeting OCR",
+            shouldCapture: shouldCapture,
             allowTitleFallback: true
         )
     }
@@ -755,18 +758,34 @@ actor MeetingScreenContextCollector {
     private var captureTask: Task<Void, Never>?
     private var isPaused = false
     private var generation: UInt64 = 0
-    private let captureOnceProvider: @Sendable () async -> ScreenContext?
+    private let captureOnceProvider: @Sendable ((@Sendable () async -> Bool)?) async -> ScreenContext?
     private let appContextProvider: @Sendable () -> DictationContext
     private let onCaptureResultHandled: (@Sendable () -> Void)?
 
     init(
-        captureOnceProvider: @escaping @Sendable () async -> ScreenContext? = { await ScreenContextCapture.captureOnce() },
+        captureOnceProvider: (@Sendable () async -> ScreenContext?)? = nil,
         appContextProvider: @escaping @Sendable () -> DictationContext = { DictationContextCapture.capture() },
         onCaptureResultHandled: (@Sendable () -> Void)? = nil
     ) {
-        self.captureOnceProvider = captureOnceProvider
+        if let captureOnceProvider {
+            self.captureOnceProvider = { shouldCapture in
+                if let shouldCapture, !(await shouldCapture()) {
+                    return nil
+                }
+                return await captureOnceProvider()
+            }
+        } else {
+            self.captureOnceProvider = { shouldCapture in
+                await ScreenContextCapture.captureOnce(shouldCapture: shouldCapture)
+            }
+        }
         self.appContextProvider = appContextProvider
         self.onCaptureResultHandled = onCaptureResultHandled
+    }
+
+    func isActivelyCapturing() -> Bool {
+        guard let task = captureTask else { return false }
+        return !task.isCancelled
     }
 
     private static func isMeaningfulAppContext(_ text: String, appName: String) -> Bool {
@@ -778,7 +797,12 @@ actor MeetingScreenContextCollector {
     /// - Parameter useOCR: When `true`, uses screenshot + OCR (richer context).
     ///   Safe only when CoreAudio tap is active (no SCStream conflict).
     ///   When `false`, uses Accessibility API only (lightweight, no screenshots).
-    func startPeriodicCapture(interval: TimeInterval = 60, useOCR: Bool = false) {
+    /// - Parameter shouldCapture: Live consent predicate checked before AX read and again at screenshot capture.
+    func startPeriodicCapture(
+        interval: TimeInterval = 60,
+        useOCR: Bool = false,
+        shouldCapture: (@Sendable () -> Bool)? = nil
+    ) {
         captureTask?.cancel()
         generation &+= 1
         let activeGeneration = generation
@@ -786,11 +810,17 @@ actor MeetingScreenContextCollector {
         let captureOnce = self.captureOnceProvider
         let captureAppContext = self.appContextProvider
         let onCaptureResultHandled = self.onCaptureResultHandled
+        let asyncShouldCapture: (@Sendable () async -> Bool)? = shouldCapture.map { predicate in
+            { predicate() }
+        }
         captureTask = Task {
             while !Task.isCancelled && self.generation == activeGeneration {
                 if isPaused {
                     try? await Task.sleep(for: .seconds(2))
                     continue
+                }
+                if let shouldCapture, !shouldCapture() {
+                    break
                 }
 
                 let timestamp = Date()
@@ -801,8 +831,15 @@ actor MeetingScreenContextCollector {
                     ? appContextText
                     : ""
 
-                let screenContext = useOCR ? await captureOnce() : nil
+                if let shouldCapture, !shouldCapture() {
+                    break
+                }
+                let screenContext = useOCR ? await captureOnce(asyncShouldCapture) : nil
                 guard !Task.isCancelled, self.generation == activeGeneration else {
+                    onCaptureResultHandled?()
+                    break
+                }
+                if let shouldCapture, !shouldCapture() {
                     onCaptureResultHandled?()
                     break
                 }

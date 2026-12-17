@@ -1354,18 +1354,20 @@ struct MeetingSpeakerIntegrationTests {
         #expect(lines[2] == "[00:00:20] Participant 15")
         #expect(lines[3] == "[00:00:28] Participant 2")
 
-        func exactParticipantNames(from line: String, prefix: String) throws -> Set<String> {
+        func exactParticipantNames(from line: String, prefix: String) throws -> [String] {
             try #require(line.hasPrefix(prefix))
             let body = String(line.dropFirst(prefix.count))
-            return Set(body.components(separatedBy: " | ").map {
+            return body.components(separatedBy: " | ").map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            })
+            }
         }
 
         let frame1Names = try exactParticipantNames(from: lines[0], prefix: "[00:00:04] ")
         let frame2Names = try exactParticipantNames(from: lines[1], prefix: "[00:00:08] ")
-        #expect(frame1Names == Set((1...12).map { "Participant \($0)" }))
-        #expect(frame2Names == Set((13...20).map { "Participant \($0)" }))
+        #expect(frame1Names.count == 12)
+        #expect(frame2Names.count == 8)
+        #expect(Set(frame1Names) == Set((1...12).map { "Participant \($0)" }))
+        #expect(Set(frame2Names) == Set((13...20).map { "Participant \($0)" }))
 
         // Still respects maxCharacters bound.
         let tightlyBounded = MeetingSpeakerAttributionPipeline.formatCallScreenOCR(from: frames, maxCharacters: lines[0].count + 5)
@@ -1392,10 +1394,12 @@ struct MeetingSpeakerIntegrationTests {
         try #require(lines[0].hasPrefix("[00:00:04] "))
         try #require(lines[1].hasPrefix("[00:00:10] "))
 
-        let frame1Names = Set(String(lines[0].dropFirst("[00:00:04] ".count)).components(separatedBy: " | "))
-        let frame2Names = Set(String(lines[1].dropFirst("[00:00:10] ".count)).components(separatedBy: " | "))
-        #expect(frame1Names == Set((1...12).map { "Participant \($0)" }))
-        #expect(frame2Names == Set((1...10).map { "Participant \($0)" }))
+        let frame1List = String(lines[0].dropFirst("[00:00:04] ".count)).components(separatedBy: " | ")
+        let frame2List = String(lines[1].dropFirst("[00:00:10] ".count)).components(separatedBy: " | ")
+        #expect(frame1List.count == 12)
+        #expect(frame2List.count == 10)
+        #expect(Set(frame1List) == Set((1...12).map { "Participant \($0)" }))
+        #expect(Set(frame2List) == Set((1...10).map { "Participant \($0)" }))
     }
 
     @Test("mergeVisualContexts enforces a single 20,000-char combined budget across 3 resumed segments while preserving header and newest rows")
@@ -2012,7 +2016,7 @@ struct MeetingSpeakerIntegrationTests {
     }
 
     @Test("MeetingScreenContextCollector discards in-flight capture completing after stopAndDiscard")
-    func screenContextCollectorIgnoresInFlightCaptureAfterStopAndDiscard() async {
+    func screenContextCollectorIgnoresInFlightCaptureAfterStopAndDiscard() async throws {
         struct SyncState {
             var captureStarted = false
             var startedWaiter: CheckedContinuation<Void, Never>?
@@ -2058,14 +2062,19 @@ struct MeetingSpeakerIntegrationTests {
         )
 
         await collector.startPeriodicCapture(interval: 60, useOCR: true)
-        await withCheckedContinuation { continuation in
-            let alreadyStarted = sync.withLock { state -> Bool in
-                if state.captureStarted { return true }
-                state.startedWaiter = continuation
-                return false
-            }
-            if alreadyStarted { continuation.resume() }
+        let startedDeadline = Date().addingTimeInterval(3.0)
+        while !sync.withLock({ $0.captureStarted }) && Date() < startedDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        let didStart = sync.withLock { $0.captureStarted }
+        defer {
+            let parked = sync.withLock { state -> CheckedContinuation<ScreenContext?, Never>? in
+                defer { state.releaseGate = nil }
+                return state.releaseGate
+            }
+            parked?.resume(returning: nil)
+        }
+        try #require(didStart, "captureOnceProvider did not start before deadline")
 
         // User opts out while ScreenContextCapture.captureOnce() is still in flight.
         await collector.stopAndDiscard()
@@ -2083,15 +2092,12 @@ struct MeetingSpeakerIntegrationTests {
             capturedAt: Date()
         ))
 
-        // Deterministically wait until the retired capture task handles and discards the late result.
-        await withCheckedContinuation { waiter in
-            let alreadyHandled = sync.withLock { state -> Bool in
-                if state.resultHandled { return true }
-                state.handledWaiter = waiter
-                return false
-            }
-            if alreadyHandled { waiter.resume() }
+        // Deterministically wait with a bounded deadline until the retired capture task handles the late result.
+        let handledDeadline = Date().addingTimeInterval(3.0)
+        while !sync.withLock({ $0.resultHandled }) && Date() < handledDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        try #require(sync.withLock { $0.resultHandled }, "onCaptureResultHandled did not fire before deadline")
 
         let drained = await collector.stopAndDrain()
         #expect(drained.isEmpty)
@@ -2410,6 +2416,11 @@ struct MeetingSpeakerIntegrationTests {
         let continueAfterScreenOptOut = await session1.startOptionalScreenContextCollectorsIfConsented()
         #expect(continueAfterScreenOptOut)
         #expect(!session1.isCapturedScreenContextStillValid())
+        // Verify collectors were stopped by startup BEFORE calling cleanup.
+        #expect(!(await screenCollector1.isActivelyCapturing()))
+        let speakerState1 = await speakerCollector1.lifecycleState()
+        #expect(!speakerState1.isRunning)
+        #expect(speakerState1.generation == 0) // Never started because consent withdrew before speakerCollector.start
         #expect(await screenCollector1.stopAndDrain().isEmpty)
         #expect(await speakerCollector1.currentFrames().isEmpty)
 
@@ -2452,6 +2463,11 @@ struct MeetingSpeakerIntegrationTests {
         let continueAfterSpeakerOptOut = await session2.startOptionalScreenContextCollectorsIfConsented()
         #expect(continueAfterSpeakerOptOut)
         #expect(!session2.isCapturedScreenContextStillValid())
+        // Verify both collectors were stopped by startup BEFORE calling cleanup.
+        #expect(!(await screenCollector2.isActivelyCapturing()))
+        let speakerState2 = await speakerCollector2.lifecycleState()
+        #expect(!speakerState2.isRunning)
+        #expect(speakerState2.generation >= 2) // Started (gen 1) then stopped/discarded (gen 2)
         #expect(await screenCollector2.stopAndDrain().isEmpty)
         #expect(await speakerCollector2.currentFrames().isEmpty)
     }
@@ -2880,7 +2896,188 @@ struct MeetingSpeakerIntegrationTests {
             )
         )
         let listed = try store.listMeetingParticipants(meetingID: meetingID)
-        #expect(listed.count == 1)
+        try #require(listed.count == 1)
         #expect(listed[0].personID?.isEmpty == false)
+    }
+
+    @Test("Resumed re-summary honors rejected segment-<ts>:Speaker 1 manual attribution and does not resurrect rejected name")
+    func resumedResummaryHonorsRejectedSegmentKeyManualRow() {
+        let transcript = """
+        [00:00:05] Alice Chen: Welcome back everyone.
+
+        — Resumed —
+
+        [00:00:08] Speaker 1: Thanks for resuming the call.
+        """
+        let existingAttributions = [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "Alice Chen",
+                source: .manual,
+                confidence: 1.0,
+                personID: "person:alice"
+            ),
+            MeetingSpeakerAttribution(
+                speakerKey: "segment-1789000600:Speaker 1",
+                displayName: "Speaker 1",
+                source: .manual,
+                confidence: 1.0,
+                personID: nil,
+                rejectedNames: ["Bob Smith"]
+            ),
+        ]
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Bob Smith", confidence: "high"),
+            ],
+            participants: ["Alice Chen", "Bob Smith"]
+        )
+        let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payload,
+            rawTranscript: transcript,
+            rosterEntries: [
+                ContactRosterEntry(displayName: "Alice Chen", email: "alice@acme.test", personID: "person:alice", source: "calendar"),
+                ContactRosterEntry(displayName: "Bob Smith", email: "bob@acme.test", personID: "person:bob", source: "calendar"),
+            ],
+            existingAttributions: existingAttributions
+        )
+        #expect(applied.appliedOverrides.isEmpty)
+        #expect(applied.attributions.isEmpty)
+        #expect(applied.updatedTranscript == transcript)
+    }
+
+    @Test("buildSpeakerRenameSuggestions preserves distinct same-name People records and SpeakerRenameContext offers opt-in People linking")
+    func buildSpeakerRenameSuggestionsPreservesSameNameRecordsAndAddToPeopleOption() {
+        let participants = [
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "calendar:alice@acme.test",
+                displayName: "Alice Chen",
+                emailAddress: "alice@acme.test",
+                insertionOrder: 0,
+                personID: "person:alice"
+            ),
+        ]
+        let rolodex = [
+            MeetingParticipantDraft(
+                participantIdentifier: "contact:alex-1",
+                displayName: "Alex Chen",
+                emailAddress: "alex1@acme.test",
+                personID: "person:alex-1"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "contact:alex-2",
+                displayName: "Alex Chen",
+                emailAddress: "alex2@partner.test",
+                personID: "person:alex-2"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "contact:priya",
+                displayName: "Priya Nair",
+                emailAddress: "priya@acme.test",
+                personID: "person:priya"
+            ),
+        ]
+
+        let suggestions = MuesliController.buildSpeakerRenameSuggestions(
+            participants: participants,
+            rolodex: rolodex
+        )
+        let alexSuggestions = suggestions.filter { $0.displayName == "Alex Chen" }
+        #expect(alexSuggestions.count == 2)
+        #expect(Set(alexSuggestions.compactMap(\.personID)) == ["person:alex-1", "person:alex-2"])
+
+        let context = SpeakerRenameContext(
+            currentLabel: "Speaker 1",
+            suggestedParticipants: suggestions,
+            otherSpeakerLabels: []
+        )
+        // Typing ambiguous "Alex Chen" stays unlinked (nil personID) and offers adding to People.
+        let typedAlex = context.resolvedSubmission(for: "Alex Chen")
+        #expect(typedAlex?.name == "Alex Chen")
+        #expect(typedAlex?.personID == nil)
+        #expect(context.addToPeopleToggleLabel(for: "Alex Chen") == "Also add to People & this meeting")
+
+        // Existing person not yet in this meeting offers linking to this meeting.
+        #expect(context.addToPeopleToggleLabel(for: "Priya Nair") == "Also link to this meeting")
+
+        // Person already in this meeting hides the toggle.
+        #expect(context.addToPeopleToggleLabel(for: "Alice Chen") == nil)
+
+        // Brand-new custom person offers adding to People & this meeting.
+        #expect(context.addToPeopleToggleLabel(for: "Jordan Patel") == "Also add to People & this meeting")
+    }
+
+    @Test("sanitizedResultForFinalConsent strips screen-context-derived notes and speaker attributions on revocation")
+    func sanitizedResultForFinalConsentStripsRevokedScreenContextSummary() {
+        let baseResult = MeetingSessionResult(
+            title: "Standup",
+            originalTitle: "Standup",
+            calendarEventID: nil,
+            startTime: Date(),
+            endTime: Date().addingTimeInterval(60),
+            durationSeconds: 60,
+            rawTranscript: "[00:00:05] Alice Chen: Hello.",
+            formattedNotes: "## Notes derived from screen context",
+            retainedRecordingURL: nil,
+            retainedRecordingError: nil,
+            systemRecordingURL: nil,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            visualContext: "Screen context",
+            screenContextConsentGeneration: 0,
+            usedScreenContextInSummary: true,
+            summaryScreenContextConsentGeneration: 0,
+            unattributedRawTranscript: "[00:00:05] Speaker 1: Hello.",
+            speakerAttributions: [
+                MeetingSpeakerAttribution(speakerKey: "Speaker 1", displayName: "Alice Chen", source: .llmSummarizer, confidence: 0.95),
+            ],
+            discoveredParticipants: [
+                SpeakerRosterCandidate(displayName: "Alice Chen", source: .calendar),
+            ]
+        )
+
+        let revokedState = ScreenContextConsentState(enabled: true, generation: 1) // off -> on
+        let sanitized = MuesliController.sanitizedResultForFinalConsent(
+            baseResult,
+            priorMeetingNotes: "## Prior Safe Notes",
+            currentConsentState: revokedState
+        )
+        #expect(sanitized.formattedNotes == "## Prior Safe Notes")
+        #expect(sanitized.rawTranscript == "[00:00:05] Speaker 1: Hello.")
+        #expect(sanitized.speakerAttributions.isEmpty)
+        #expect(sanitized.discoveredParticipants.isEmpty)
+        #expect(!sanitized.usedScreenContextInSummary)
+
+        let validState = ScreenContextConsentState(enabled: true, generation: 0)
+        let preserved = MuesliController.sanitizedResultForFinalConsent(
+            baseResult,
+            priorMeetingNotes: "## Prior Safe Notes",
+            currentConsentState: validState
+        )
+        #expect(preserved.formattedNotes == "## Notes derived from screen context")
+        #expect(preserved.speakerAttributions.count == 1)
+    }
+
+    @Test("MeetingScreenContextCollector checks live shouldCapture before AX read and screenshot capture")
+    func screenContextCollectorChecksLiveShouldCaptureBeforeAXAndScreenshot() async {
+        let axCalls = OSAllocatedUnfairLock(initialState: 0)
+        let screenshotCalls = OSAllocatedUnfairLock(initialState: 0)
+        let collector = MeetingScreenContextCollector(
+            captureOnceProvider: {
+                screenshotCalls.withLock { $0 += 1 }
+                return ScreenContext(appName: "Zoom", bundleID: "us.zoom.xos", documentIdentifier: nil, ocrText: "Secret", capturedAt: Date())
+            },
+            appContextProvider: {
+                axCalls.withLock { $0 += 1 }
+                return DictationContext(appName: "Zoom", bundleID: "us.zoom.xos", documentContext: "Secret Window", selectedText: "", url: nil, documentIdentifier: nil, ocrText: "")
+            }
+        )
+
+        await collector.startPeriodicCapture(interval: 60, useOCR: true, shouldCapture: { false })
+        try? await Task.sleep(for: .milliseconds(50))
+        let drained = await collector.stopAndDrain()
+        #expect(drained.isEmpty)
+        #expect(axCalls.withLock { $0 } == 0)
+        #expect(screenshotCalls.withLock { $0 } == 0)
     }
 }

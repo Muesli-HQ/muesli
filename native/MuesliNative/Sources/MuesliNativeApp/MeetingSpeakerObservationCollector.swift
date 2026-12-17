@@ -186,6 +186,10 @@ actor MeetingSpeakerObservationCollector {
 
     // MARK: - Lifecycle
 
+    func lifecycleState() -> (isRunning: Bool, generation: UInt64) {
+        (isRunning: isRunning, generation: generation)
+    }
+
     /// Starts periodic call-window speaker observation for an active meeting.
     func start(
         candidate: MeetingCandidate?,

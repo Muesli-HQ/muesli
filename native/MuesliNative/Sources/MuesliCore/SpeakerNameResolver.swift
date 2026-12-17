@@ -1464,6 +1464,26 @@ public enum SpeakerTranscriptRewriter {
         return labels
     }
 
+    /// Returns the set of exact speaker labels that appear on at least one untimestamped line in `transcript`.
+    /// Call once per transcript render instead of invoking `hasUntimestampedTurns` per row.
+    public static func untimestampedSpeakerLabels(
+        in transcript: String,
+        knownSpeakerLabels: Set<String> = []
+    ) -> Set<String> {
+        guard !transcript.isEmpty else { return [] }
+        let normalizedKnownLabels = normalizedKnownLabelSet(knownSpeakerLabels)
+        var labels = Set<String>()
+        for rawLine in transcript.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard let parsed = parseSpeakerLinePrefix(line, normalizedKnownLabels: normalizedKnownLabels),
+                  !parsed.hasTimestamp else {
+                continue
+            }
+            labels.insert(parsed.label)
+        }
+        return labels
+    }
+
     /// Returns `true` when `transcript` contains at least one untimestamped speaker line for `label`.
     public static func hasUntimestampedTurns(
         for label: String,
@@ -1540,8 +1560,12 @@ public enum SpeakerTranscriptRewriter {
                 return "Speaker name cannot be a reserved heading or URL label."
             }
         }
-        if requiresUntimestampedRecognition && !isSelfDescribingUntimestampedLabel(normalized) {
-            return "Untimestamped speaker names must start with a capital letter and use standard name characters so they stay recognized across devices."
+        if requiresUntimestampedRecognition {
+            if !isSelfDescribingUntimestampedLabel(normalized) {
+                return "Untimestamped speaker names must start with a capital letter and use standard name characters so they stay recognized across devices."
+            }
+        } else if !isLikelySpeakerLabel(normalized, allowLowercaseNonBuiltIn: true) {
+            return "Speaker name must be at least 2 characters and use standard name characters so it stays recognized across devices."
         }
         return nil
     }
