@@ -222,6 +222,96 @@ struct DictationAppFormattingTests {
         #expect(try database.recentDictations().isEmpty)
     }
 
+    @Test("Enabling cleanup without a downloaded local model shows only the setup prompt and no stacked error alert")
+    @MainActor
+    func enablingCleanupWithoutLocalModelShowsSingleSetupPrompt() async throws {
+        let (directory, _, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        var alerts: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, presentedAlert: { alerts.append($0) })
+        controller.updateConfig {
+            $0.postProcessorBackend = TranscriptCleanupBackendOption.gemma4LiteRT.backend
+            $0.enablePostProcessor = false
+        }
+        #expect(controller.selectedPostProcessorBackend == .gemma4LiteRT)
+        controller.onDeviceCleanupResolverForTesting = { _, _ in nil }
+
+        let didApply = await controller.applySettingFromUI(
+            "transcript_cleanup",
+            value: "on",
+            errorTitle: "Cleanup could not be changed"
+        )
+
+        #expect(!didApply)
+        #expect(!controller.config.enablePostProcessor)
+        #expect(alerts == ["local model setup"])
+    }
+
+    @Test("Enabling cleanup switches from missing Gemma backend to a downloaded local model without prompting")
+    @MainActor
+    func enablingCleanupFallsBackToDownloadedLocalModelWithoutPrompt() async throws {
+        let (directory, _, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        var alerts: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, presentedAlert: { alerts.append($0) })
+        controller.updateConfig {
+            $0.postProcessorBackend = TranscriptCleanupBackendOption.gemma4LiteRT.backend
+            $0.enablePostProcessor = false
+        }
+        #expect(controller.selectedPostProcessorBackend == .gemma4LiteRT)
+        let fallbackOption = PostProcessorOption.defaultOption
+        controller.onDeviceCleanupResolverForTesting = { _, _ in .local(fallbackOption) }
+
+        let didApply = await controller.applySettingFromUI(
+            "transcript_cleanup",
+            value: "on",
+            errorTitle: "Cleanup could not be changed"
+        )
+
+        #expect(didApply)
+        #expect(controller.config.enablePostProcessor)
+        #expect(controller.config.postProcessorBackend == TranscriptCleanupBackendOption.local.backend)
+        #expect(controller.config.activePostProcessorId == fallbackOption.id)
+        #expect(alerts.isEmpty)
+    }
+
+    @Test("Deferred alert presentation cancels stale warnings and reports missing sheet hosts")
+    @MainActor
+    func deferredAlertPresentationHandlesCancellationAndMissingHost() {
+        var attached: [String] = []
+        var failures = 0
+
+        let cancelled = DeferredAlertPresentation.complete(
+            shouldPresent: { false },
+            resolveWindow: { "dashboard" },
+            attach: { attached.append($0) },
+            onFailure: { failures += 1 }
+        )
+        #expect(cancelled == .cancelled)
+        #expect(attached.isEmpty)
+        #expect(failures == 0)
+
+        let failed = DeferredAlertPresentation.complete(
+            shouldPresent: { true },
+            resolveWindow: { () -> String? in nil },
+            attach: { attached.append($0) },
+            onFailure: { failures += 1 }
+        )
+        #expect(failed == .failed)
+        #expect(attached.isEmpty)
+        #expect(failures == 1)
+
+        let shown = DeferredAlertPresentation.complete(
+            shouldPresent: { true },
+            resolveWindow: { "dashboard" },
+            attach: { attached.append($0) },
+            onFailure: { failures += 1 }
+        )
+        #expect(shown == .attached)
+        #expect(attached == ["dashboard"])
+        #expect(failures == 1)
+    }
+
     @Test("Chinese and Japanese stream before stop including a trailing partial word", arguments: ["你好世界。", "こんにちは、"])
     @MainActor
     func streamingWithoutSpaces(sentence: String) throws {
