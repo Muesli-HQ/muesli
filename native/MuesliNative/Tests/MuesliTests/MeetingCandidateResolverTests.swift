@@ -1166,4 +1166,28 @@ struct MeetingCandidateResolverTests {
         #expect(MeetingURLNormalizer.normalize("https://meet.google.com/meet/") == nil)
         #expect(MeetingURLNormalizer.normalize("https://meet.google.com/meet/landing") == nil)
     }
+
+    @Test("Zen browser audio input resolves even when call is in a background tab")
+    func zenBrowserAudioInputResolvesWithoutURL() {
+        let candidate = resolver().resolve(snapshot(
+            micActive: true,
+            cameraActive: true,
+            runningApps: [RunningAppInfo(bundleID: "app.zen-browser.zen", isActive: false)],
+            audioInputProcesses: [
+                AudioProcessActivity(
+                    pid: 53945,
+                    bundleID: "app.zen-browser.zen",
+                    appName: "Zen",
+                    isRunningInput: true,
+                    isRunningOutput: true
+                ),
+            ],
+            foregroundBundleID: "com.apple.Terminal"
+        ))
+
+        #expect(candidate?.appName == "Zen")
+        #expect(candidate?.sourceBundleID == "app.zen-browser.zen")
+        #expect(candidate?.sourcePID == 53945)
+        #expect(candidate?.evidence.contains(.audioInputProcess) == true)
+    }
 }

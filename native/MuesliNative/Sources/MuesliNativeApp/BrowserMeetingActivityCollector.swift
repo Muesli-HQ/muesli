@@ -104,12 +104,14 @@ final class BrowserMeetingActivityCollector {
         shouldAttemptActiveTabFallback: (String) -> Bool
     ) async -> BrowserMeetingURLProbeResult {
         var observedFocusedNonMeetingDocumentURL = false
+        var observedAnyNonMeetingDocumentURL = false
         if let focusedDocumentURLProvider {
             if let rawURL = focusedDocumentURLProvider(app) {
                 if let normalized = MeetingURLNormalizer.normalize(rawURL) {
                     return .meeting(normalized, isFocused: app.isActive)
                 }
                 observedFocusedNonMeetingDocumentURL = true
+                observedAnyNonMeetingDocumentURL = true
             }
         }
 
@@ -118,6 +120,7 @@ final class BrowserMeetingActivityCollector {
         case .meeting(let normalized, let isFocused):
             return .meeting(normalized, isFocused: app.isActive && isFocused)
         case .nonMeetingDocument(let isFocused):
+            observedAnyNonMeetingDocumentURL = true
             if isFocused {
                 observedFocusedNonMeetingDocumentURL = true
             }
@@ -125,8 +128,12 @@ final class BrowserMeetingActivityCollector {
             break
         }
 
-        guard activeTabFallbackEnabled || activeTabURLProviderOverride != nil || activeTabProbeResultProvider != nil else {
-            return observedFocusedNonMeetingDocumentURL ? .noMeeting : .skipped
+        let hasActiveTabOverride = activeTabURLProviderOverride != nil || activeTabProbeResultProvider != nil
+        let supportsScriptingBridge = Self.browserSupportsScriptingBridgeActiveTab(app.bundleID)
+        guard hasActiveTabOverride || (activeTabFallbackEnabled && supportsScriptingBridge) else {
+            // Gecko browsers (Zen, Firefox) do not expose a ScriptingBridge tab
+            // dictionary, so their URLs come only from Accessibility.
+            return observedAnyNonMeetingDocumentURL ? .noMeeting : .skipped
         }
         guard shouldAttemptActiveTabFallback(app.bundleID) else {
             return observedFocusedNonMeetingDocumentURL ? .noMeeting : .skipped
@@ -181,13 +188,16 @@ final class BrowserMeetingActivityCollector {
 
     private func axDocumentURLProbe(for app: RunningAppSnapshot) -> BrowserDocumentURLProbeResult {
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, Self.axMessagingTimeout)
+        let allowWebAreaFallback = Self.accessibilityOnlyBrowserBundleIDs.contains(app.bundleID)
+        let deadline = Date().addingTimeInterval(Self.axWebAreaProbeDeadline)
         var observedFocusedNonMeetingDocumentURL = false
         var observedBackgroundNonMeetingDocumentURL = false
         var probedWindowIDs = Set<CFHashCode>()
 
         if let window = axWindowAttribute(kAXFocusedWindowAttribute, from: axApp) {
             probedWindowIDs.insert(CFHash(window))
-            switch documentURLProbe(from: window, isFocused: true) {
+            switch documentURLProbe(from: window, isFocused: true, allowWebAreaFallback: allowWebAreaFallback, deadline: deadline) {
             case .meeting(let normalized, let isFocused):
                 return .meeting(normalized, isFocused: isFocused)
             case .nonMeetingDocument:
@@ -198,7 +208,7 @@ final class BrowserMeetingActivityCollector {
         }
         if let window = axWindowAttribute(kAXMainWindowAttribute, from: axApp) {
             if probedWindowIDs.insert(CFHash(window)).inserted {
-                switch documentURLProbe(from: window, isFocused: false) {
+                switch documentURLProbe(from: window, isFocused: false, allowWebAreaFallback: allowWebAreaFallback, deadline: deadline) {
                 case .meeting(let normalized, let isFocused):
                     return .meeting(normalized, isFocused: isFocused)
                 case .nonMeetingDocument:
@@ -222,7 +232,7 @@ final class BrowserMeetingActivityCollector {
             guard probedWindowIDs.insert(CFHash(window)).inserted else {
                 continue
             }
-            switch documentURLProbe(from: window, isFocused: false) {
+            switch documentURLProbe(from: window, isFocused: false, allowWebAreaFallback: allowWebAreaFallback, deadline: deadline) {
             case .meeting(let normalized, let isFocused):
                 return .meeting(normalized, isFocused: isFocused)
             case .nonMeetingDocument:
@@ -249,17 +259,34 @@ final class BrowserMeetingActivityCollector {
         return (window as! AXUIElement)
     }
 
-    private func documentURLProbe(from window: AXUIElement, isFocused: Bool) -> BrowserDocumentURLProbeResult {
-        var documentRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &documentRef) == .success,
-              let rawURL = documentRef as? String else {
-            return .noDocumentURL
+    private func documentURLProbe(
+        from window: AXUIElement,
+        isFocused: Bool,
+        allowWebAreaFallback: Bool,
+        deadline: Date
+    ) -> BrowserDocumentURLProbeResult {
+        if allowWebAreaFallback {
+            AXUIElementSetMessagingTimeout(window, Self.axMessagingTimeout)
         }
+        let rawURLs = BrowserAccessibilityURLReader.documentURLs(
+            in: window,
+            allowWebAreaFallback: allowWebAreaFallback,
+            deadline: deadline
+        )
+        return Self.classifyDocumentURLs(rawURLs, isFocused: isFocused)
+    }
 
-        if let normalized = MeetingURLNormalizer.normalize(rawURL) {
-            return .meeting(normalized, isFocused: isFocused)
+    static func classifyDocumentURLs(_ rawURLs: [String], isFocused: Bool) -> BrowserDocumentURLProbeResult {
+        var sawNonEmptyURL = false
+        for rawURL in rawURLs {
+            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            sawNonEmptyURL = true
+            if let normalized = MeetingURLNormalizer.normalize(trimmed) {
+                return .meeting(normalized, isFocused: isFocused)
+            }
         }
-        return .nonMeetingDocument(isFocused: isFocused)
+        return sawNonEmptyURL ? .nonMeetingDocument(isFocused: isFocused) : .noDocumentURL
     }
 
     private func activeTabURL(for app: RunningAppSnapshot) async -> BrowserActiveTabProbeResult {
@@ -272,6 +299,11 @@ final class BrowserMeetingActivityCollector {
         return await Self.activeTabURLViaScriptingBridge(for: app, deadline: Self.activeTabFallbackDeadline)
     }
 
+    /// Each Accessibility call to a browser may block this long. An unresponsive browser (Arc's
+    /// tree is large) otherwise holds every evaluation for seconds, and a prompt or a call-end
+    /// waits on the evaluation.
+    private static let axMessagingTimeout: Float = 0.4
+    private static let axWebAreaProbeDeadline: TimeInterval = 0.6
     private static let activeTabFallbackDeadline: TimeInterval = 1.8
     private static let appleEventTicksPerSecond = 60
     private static let scriptingBridgeTimeoutSlackTicks = 12
@@ -326,9 +358,9 @@ final class BrowserMeetingActivityCollector {
     }
 
     // Keep aligned with MeetingCandidateResolver.browserApps in
-    // native/MuesliNative/Sources/MuesliNativeApp/MeetingCandidateResolver.swift.
-    // This remains an explicit allowlist because these bundle IDs are known to
-    // expose window and active-tab URL fields through ScriptingBridge.
+    // native/MuesliNative/Sources/MuesliNativeApp/MeetingCandidateResolver.swift:
+    // every supported browser must be classified either here (ScriptingBridge) or in
+    // `accessibilityOnlyBrowserBundleIDs` (AXWebArea fallback).
     static let scriptingBridgeActiveTabBrowserBundleIDs: Set<String> = [
         "com.apple.Safari",
         "com.google.Chrome",
@@ -337,8 +369,95 @@ final class BrowserMeetingActivityCollector {
         "com.microsoft.edgemac",
     ]
 
+    /// Gecko-based browsers do not ship an AppleScript/ScriptingBridge tab dictionary;
+    /// their active tab URLs come from Accessibility (`AXWebArea` -> `AXURL`).
+    static let accessibilityOnlyBrowserBundleIDs: Set<String> = [
+        "app.zen-browser.zen",
+        "org.mozilla.firefox",
+    ]
+
     private static func browserSupportsScriptingBridgeActiveTab(_ bundleID: String) -> Bool {
         scriptingBridgeActiveTabBrowserBundleIDs.contains(bundleID)
+    }
+}
+
+enum BrowserAccessibilityURLReader {
+    static let defaultMaxDepth = 16
+    static let defaultMaxNodes = 1_000
+
+    /// Reads the window's URL from `kAXDocumentAttribute`, falling back to `AXWebArea`
+    /// `AXURL` attributes when `allowWebAreaFallback` is enabled (for Gecko browsers such as
+    /// Zen and Firefox that do not populate `kAXDocumentAttribute` on windows).
+    /// Traversal stops at each `AXWebArea` so it never walks page DOM, and honors
+    /// `maxDepth`, `maxNodes`, and `deadline`.
+    static func documentURLs(
+        in window: AXUIElement,
+        allowWebAreaFallback: Bool,
+        deadline: Date,
+        maxDepth: Int = defaultMaxDepth,
+        maxNodes: Int = defaultMaxNodes
+    ) -> [String] {
+        var documentRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &documentRef) == .success,
+           let rawURL = documentRef as? String,
+           !rawURL.isEmpty {
+            return [rawURL]
+        }
+
+        guard allowWebAreaFallback, AXIsProcessTrusted() else { return [] }
+        return webAreaURLs(in: window, deadline: deadline, maxDepth: maxDepth, maxNodes: maxNodes)
+    }
+
+    static func webAreaURLs(
+        in root: AXUIElement,
+        deadline: Date,
+        maxDepth: Int = defaultMaxDepth,
+        maxNodes: Int = defaultMaxNodes
+    ) -> [String] {
+        var visited = 0
+        var urls: [String] = []
+
+        func visit(_ element: AXUIElement, depth: Int) {
+            guard depth < maxDepth, visited < maxNodes, Date() < deadline else { return }
+            visited += 1
+
+            if axString(element, kAXRoleAttribute) == "AXWebArea" {
+                if let url = axURLString(element), !url.isEmpty {
+                    urls.append(url)
+                }
+                return
+            }
+
+            var childrenRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                  let children = childrenRef as? [AXUIElement] else {
+                return
+            }
+            for child in children {
+                visit(child, depth: depth + 1)
+                if visited >= maxNodes || Date() >= deadline { return }
+            }
+        }
+
+        visit(root, depth: 0)
+        return urls
+    }
+
+    private static func axString(_ element: AXUIElement, _ attribute: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
+            return nil
+        }
+        return value as? String
+    }
+
+    private static func axURLString(_ element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXURL" as CFString, &value) == .success,
+              let value else {
+            return nil
+        }
+        return (value as? URL)?.absoluteString ?? (value as? String)
     }
 }
 

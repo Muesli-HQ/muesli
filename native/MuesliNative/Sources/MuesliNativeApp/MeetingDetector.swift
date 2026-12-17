@@ -98,6 +98,8 @@ final class MeetingDetector {
         "company.thebrowser.Browser": "Arc",
         "com.microsoft.edgemac": "Edge",
         "com.apple.Safari": "Safari",
+        "app.zen-browser.zen": "Zen",
+        "org.mozilla.firefox": "Firefox",
     ]
 
     /// Bundle ID to exclude from detection (our own app).
