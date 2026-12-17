@@ -290,8 +290,11 @@ public struct PromptLookupProposer: Sendable {
         }
         if accepted > 0 {
             consecutiveZeroAcceptPasses = 0
-            // Ramp back up smoothly to full draft width once drafts are hitting.
-            activeDraftWidth = min(config.maxDraftTokens, max(activeDraftWidth * 2, 8))
+            // Ramp back up smoothly to full draft width once drafts are hitting (overflow-safe).
+            let doubled = activeDraftWidth <= config.maxDraftTokens / 2
+                ? activeDraftWidth * 2
+                : config.maxDraftTokens
+            activeDraftWidth = min(config.maxDraftTokens, max(doubled, 8))
         } else {
             consecutiveZeroAcceptPasses += 1
             if consecutiveZeroAcceptPasses >= config.adaptiveThrottleThreshold {

@@ -254,4 +254,21 @@ struct PromptLookupDecodingTests {
         let clampedLo = CleanupMetalEvaluation.resolvedPLDConfig(environment: ["MUESLI_CLEANUP_PLD_K": "-5"])
         #expect(clampedLo.maxDraftTokens == 0)
     }
+
+    @Test func oversizedMaxDraftTokensDoesNotOverflow() throws {
+        let source = Array(10..<40)
+        let oracle = MockRecurrentOracleEngine(targetSequence: source, startPosition: 100, stopToken: 999)
+        let stats = try PromptLookupRunner.decode(
+            engine: oracle,
+            firstToken: source[0],
+            startPosition: 100,
+            sourceTokens: source,
+            stopTokenIDs: [999],
+            primaryStopTokenID: 999,
+            maxTokens: 64,
+            config: PromptLookupConfig(maxDraftTokens: Int.max)
+        )
+        #expect(stats.tokens == source)
+        #expect(stats.stoppedByStopToken)
+    }
 }

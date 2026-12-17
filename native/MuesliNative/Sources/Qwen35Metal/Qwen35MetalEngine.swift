@@ -594,6 +594,7 @@ public final class Qwen35MetalEngine {
             && cappedMax > 1
             && pldConfig.maxDraftTokens > 0
             && validDraftSource.count >= pldConfig.minSourceTokens
+            && ((try? ensurePLDBuffers()) != nil)
 
         if usePLD {
             let decodeStart = Date()
@@ -1097,7 +1098,7 @@ extension Qwen35MetalEngine: PromptLookupVerifiableEngine {
         guard (1...Self.pldMaxBatchSize).contains(tokens.count) else {
             throw Qwen35MetalError.invalidInput("verifyBatch requires 1...\(Self.pldMaxBatchSize) tokens, got \(tokens.count)")
         }
-        guard position >= 0, position + tokens.count <= Self.maxSeqLen else {
+        guard position >= 0, position <= Self.maxSeqLen - tokens.count else {
             throw Qwen35MetalError.exceedsCapacity(
                 promptTokens: position,
                 maxTokens: tokens.count,
