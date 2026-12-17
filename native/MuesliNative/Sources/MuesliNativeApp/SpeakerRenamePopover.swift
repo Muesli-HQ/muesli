@@ -385,8 +385,11 @@ struct SpeakerRenamePopover: View {
             addToPeople = false
             inlineErrorMessage = nil
         }
-        .onChange(of: draftName) { _, _ in
+        .onChange(of: draftName) { _, newValue in
             inlineErrorMessage = nil
+            if context.addToPeopleToggleLabel(for: newValue) == nil {
+                addToPeople = false
+            }
         }
         .onExitCommand {
             onDismiss()
@@ -538,7 +541,9 @@ struct SpeakerRenamePopover: View {
         }
         guard context.canApply(draft: trimmed) else { return }
         let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(trimmed)
-        let shouldAddToPeople = addToPeople && !suggestion.isInMeeting
+        let shouldAddToPeople = addToPeople
+            && context.addToPeopleToggleLabel(for: draftName) != nil
+            && !suggestion.isInMeeting
         onRename(sanitized, suggestion.personID, shouldAddToPeople)
         onDismiss()
     }

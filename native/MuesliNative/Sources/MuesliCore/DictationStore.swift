@@ -4903,29 +4903,16 @@ public final class DictationStore {
         requestedPersonID: String?,
         db: OpaquePointer?
     ) throws -> String {
-        let identifier: String
+        let identifier = "manual:speaker:\(UUID().uuidString)"
         let effectiveRequestedPersonID: String?
         if let requestedPersonID, !requestedPersonID.isEmpty {
-            let existingPerson = try MeetingChatSQL.rows(
+            effectiveRequestedPersonID = try MeetingChatSQL.rows(
                 "SELECT id FROM meeting_people WHERE id = ? LIMIT 1",
                 [.text(requestedPersonID)],
                 db: db
             ) { MeetingChatSQL.text($0, 0) }.first
-            if let existingPerson {
-                effectiveRequestedPersonID = existingPerson
-                let existingIdentifier = try MeetingChatSQL.rows(
-                    "SELECT identifier FROM meeting_person_identifiers WHERE person_id = ? ORDER BY rowid ASC LIMIT 1",
-                    [.text(existingPerson)],
-                    db: db
-                ) { MeetingChatSQL.text($0, 0) }.first
-                identifier = existingIdentifier ?? existingPerson
-            } else {
-                effectiveRequestedPersonID = nil
-                identifier = "manual:speaker:\(UUID().uuidString)"
-            }
         } else {
             effectiveRequestedPersonID = nil
-            identifier = "manual:speaker:\(UUID().uuidString)"
         }
         let draft = MeetingParticipantDraft(
             participantIdentifier: identifier,

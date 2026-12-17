@@ -11594,7 +11594,7 @@ public final class MuesliController: NSObject {
         } catch {
             fputs("[muesli-native] resume summary regeneration failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
             regeneratedNotes = MeetingSummaryClient.summaryFailureNotes(
-                transcript: effectiveCombined,
+                transcript: unattributedCombined,
                 meetingTitle: result.title,
                 error: error
             )

@@ -2425,7 +2425,7 @@ struct MeetingSpeakerIntegrationTests {
         #expect(await speakerCollector1.currentFrames().isEmpty)
 
         // Case 2: User toggles Meeting Context OFF -> ON while awaiting speakerObservationCollector.start.
-        let consentReads2 = OSAllocatedUnfairLock(initialState: 0)
+        let consentState2 = OSAllocatedUnfairLock(initialState: ScreenContextConsentState(enabled: true, generation: 0))
         let screenCollector2 = MeetingScreenContextCollector(
             captureOnceProvider: { nil },
             appContextProvider: { DictationContext(appName: "Zoom", bundleID: "us.zoom.xos", documentContext: "", selectedText: "", url: nil, documentIdentifier: nil, ocrText: "") }
@@ -2434,7 +2434,13 @@ struct MeetingSpeakerIntegrationTests {
             captureWindowPayload: { _, _ in nil },
             hasScreenPermission: { true },
             thermalStateProvider: { .nominal },
-            contentPrivacyPermits: { true }
+            contentPrivacyPermits: { true },
+            nowProvider: {
+                // Deterministically flip consent to off -> on (gen 1) as soon as speakerCollector2.start executes,
+                // independent of how many times the periodic screen collector reads consent.
+                consentState2.withLock { $0 = ScreenContextConsentState(enabled: true, generation: 1) }
+                return Date()
+            }
         )
         let session2 = MeetingSession(
             title: "Mid-Start Opt-Out 2",
@@ -2447,17 +2453,7 @@ struct MeetingSpeakerIntegrationTests {
             screenContextCollector: screenCollector2,
             speakerObservationCollector: speakerCollector2,
             hasScreenCapturePermission: { true },
-            screenContextConsentProvider: {
-                let read = consentReads2.withLock { count -> Int in
-                    count += 1
-                    return count
-                }
-                // Init (1), claimForStart (2), and post-screenCollector (3) are enabled at gen 0;
-                // post-speakerObservationCollector.start check (4+) sees off -> on (enabled: true, gen: 1).
-                return read <= 3
-                    ? ScreenContextConsentState(enabled: true, generation: 0)
-                    : ScreenContextConsentState(enabled: true, generation: 1)
-            }
+            screenContextConsentProvider: { consentState2.withLock { $0 } }
         )
 
         let continueAfterSpeakerOptOut = await session2.startOptionalScreenContextCollectorsIfConsented()
