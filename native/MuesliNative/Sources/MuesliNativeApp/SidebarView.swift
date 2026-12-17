@@ -108,12 +108,12 @@ struct SidebarView: View {
         case .downloaded(let version):
             let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateCTA(
-                label: "Restart",
-                icon: "arrow.clockwise",
-                accessibilityLabel: "Update \(displayVersion) ready to install",
-                tooltip: "muesli \(displayVersion) is ready — open About to install"
+                label: "Install",
+                icon: "arrow.down",
+                accessibilityLabel: "Install update \(displayVersion)",
+                tooltip: "muesli \(displayVersion) is downloaded — open About to install"
             )
-        case .idle, .checking, .busy, .downloading, .installing, .upToDate, .disabled, .failed:
+        case .idle, .checking, .busy, .downloading, .preparing, .installing, .upToDate, .disabled, .failed:
             return nil
         }
     }

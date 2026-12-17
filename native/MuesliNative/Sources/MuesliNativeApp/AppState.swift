@@ -129,6 +129,7 @@ enum SparkleUpdateStatus: Equatable {
     case available(version: String)
     case downloading(version: String, progress: Double? = nil)
     case downloaded(version: String)
+    case preparing(version: String)
     case readyToRestart(version: String)
     case installing(version: String)
     case upToDate

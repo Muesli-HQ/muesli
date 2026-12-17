@@ -117,7 +117,7 @@ struct UpdateActionRoutingTests {
         #expect(!source.contains("restoreStaleUpdateCheck(generation: generation, to: restoreStatus)"))
     }
 
-    @Test("About page exposes direct update and restart actions without coupling to MuesliController")
+    @Test("About page exposes direct update, install, and restart actions without coupling to MuesliController")
     func aboutPageExposesDirectUpdateActions() throws {
         let source = try aboutViewSource()
 
@@ -127,6 +127,8 @@ struct UpdateActionRoutingTests {
         #expect(source.contains("let onPerformUpdateAction: () -> Void"))
         #expect(source.contains("Restart to Update"))
         #expect(source.contains("Update Now"))
+        #expect(source.contains("Install Update"))
+        #expect(source.contains("case .preparing(let version):"))
         #expect(source.contains("Download Manually"))
         #expect(source.contains("Check Now"))
     }
@@ -169,6 +171,11 @@ struct UpdateActionRoutingTests {
         let downloaded = SparkleUpdatePresentation.pendingMenuItem(for: .downloaded(version: "0.8.8"))
         #expect(downloaded?.title == "Install Update (v0.8.8)…")
         #expect(downloaded?.isEnabled == true)
+
+        let preparing = SparkleUpdatePresentation.pendingMenuItem(for: .preparing(version: "0.8.8"))
+        #expect(preparing?.title == "Preparing Update (v0.8.8)…")
+        #expect(preparing?.isEnabled == false)
+        #expect(SparkleUpdatePresentation.showsStatusBarUpdateBadge(for: .preparing(version: "0.8.8")))
 
         let downloading = SparkleUpdatePresentation.pendingMenuItem(for: .downloading(version: "0.8.8", progress: 0.42))
         #expect(downloading?.title == "Downloading Update (v0.8.8 — 42%)…")
@@ -217,7 +224,7 @@ struct UpdateActionRoutingTests {
             readyChoice = choice
         }
         #expect(delegate.hasPendingRestartAction)
-        #expect(delegate.performPendingAction())
+        #expect(delegate.invokePendingImmediateInstall())
         #expect(readyChoice == .install)
 
         // 3. Cancelled termination restores readyToRestart and supports retry
@@ -255,6 +262,93 @@ struct UpdateActionRoutingTests {
         }
         #expect(errorAcknowledged)
         #expect(appState.sparkleUpdateStatus == .failed(message: "Install failed", showManualDownload: true))
+    }
+
+    @Test("passive update offers release Sparkle reply immediately so later checks are never blocked, and downloaded offers advance to preparing on install")
+    @MainActor
+    func passiveUpdateOfferReleasesReplyAndDownloadedAdvancesToPreparing() {
+        let appState = AppState()
+        let delegate = SparkleUpdateDelegate()
+        delegate.appState = appState
+
+        // Passive not-downloaded offer replies .dismiss immediately so Sparkle finishes the session
+        var passiveReply: SPUUserUpdateChoice?
+        delegate.handleUpdateFound(
+            version: "0.8.9",
+            infoURL: nil,
+            isInformationOnly: false,
+            stage: .notDownloaded,
+            userInitiated: false
+        ) { passiveReply = $0 }
+        #expect(passiveReply == .dismiss)
+        #expect(appState.sparkleUpdateStatus == .available(version: "0.8.9"))
+
+        // Passive downloaded offer (e.g. awaiting admin authorization) replies .dismiss and stays .downloaded (awaiting Install Update)
+        var downloadedPassiveReply: SPUUserUpdateChoice?
+        delegate.handleUpdateFound(
+            version: "0.8.9",
+            infoURL: nil,
+            isInformationOnly: false,
+            stage: .downloaded,
+            userInitiated: false
+        ) { downloadedPassiveReply = $0 }
+        #expect(downloadedPassiveReply == .dismiss)
+        #expect(appState.sparkleUpdateStatus == .downloaded(version: "0.8.9"))
+
+        // User clicks Install Update -> requests install on next check -> replies .install and transitions to .preparing
+        delegate.requestInstallOnNextUpdateFound()
+        var installReply: SPUUserUpdateChoice?
+        delegate.handleUpdateFound(
+            version: "0.8.9",
+            infoURL: nil,
+            isInformationOnly: false,
+            stage: .downloaded,
+            userInitiated: true
+        ) { installReply = $0 }
+        #expect(installReply == .install)
+        #expect(appState.sparkleUpdateStatus == .preparing(version: "0.8.9"))
+
+        // Subsequent passive offer after install request is consumed must NOT auto-install
+        var laterPassiveReply: SPUUserUpdateChoice?
+        delegate.handleUpdateFound(
+            version: "0.8.10",
+            infoURL: nil,
+            isInformationOnly: false,
+            stage: .notDownloaded,
+            userInitiated: false
+        ) { laterPassiveReply = $0 }
+        #expect(laterPassiveReply == .dismiss)
+        #expect(appState.sparkleUpdateStatus == .available(version: "0.8.10"))
+    }
+
+    @Test("app menu pending update item unhides directly on status changes without waiting for validateMenuItem")
+    @MainActor
+    func appMenuPendingUpdateItemUnhidesDirectly() throws {
+        let delegate = AppDelegate()
+        let appMenu = try #require(delegate.standardMenus().mainMenu.items.first?.submenu)
+        let pendingItem = try #require(appMenu.items.first { $0.action == #selector(AppDelegate.performUpdateAction(_:)) })
+
+        // Initially hidden
+        #expect(pendingItem.isHidden)
+
+        // Transitioning to available/readyToRestart directly unhides and updates title
+        delegate.refreshAppMenuPendingUpdateItem(status: .available(version: "0.8.9"), updaterAvailable: true)
+        #expect(!pendingItem.isHidden)
+        #expect(pendingItem.title == "Update Available (v0.8.9)…")
+        #expect(pendingItem.isEnabled)
+
+        delegate.refreshAppMenuPendingUpdateItem(status: .readyToRestart(version: "0.8.9"), updaterAvailable: true)
+        #expect(!pendingItem.isHidden)
+        #expect(pendingItem.title == "Restart to Update (v0.8.9)")
+        #expect(pendingItem.isEnabled)
+
+        delegate.refreshAppMenuPendingUpdateItem(status: .preparing(version: "0.8.9"), updaterAvailable: true)
+        #expect(!pendingItem.isHidden)
+        #expect(pendingItem.title == "Preparing Update (v0.8.9)…")
+        #expect(!pendingItem.isEnabled)
+
+        delegate.refreshAppMenuPendingUpdateItem(status: .upToDate, updaterAvailable: true)
+        #expect(pendingItem.isHidden)
     }
 
     @Test("Status bar menu places pending update first and toggles green update badge")

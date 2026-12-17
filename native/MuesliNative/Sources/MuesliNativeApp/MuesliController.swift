@@ -7247,6 +7247,7 @@ public final class MuesliController: NSObject {
     }
 
     @objc func checkForUpdates() {
+        sparkleUpdateDelegate?.clearPendingInstallRequest()
         // NSMenu may restore the dashboard's key window as tracking ends.
         // Let that finish before updating UI or starting a check.
         SparkleUpdatePresentation.afterMenuTracking { [weak self] in
@@ -7255,25 +7256,25 @@ public final class MuesliController: NSObject {
     }
 
     private func executePendingUpdateAction() {
-        if let sparkleUpdateDelegate, sparkleUpdateDelegate.performPendingAction() {
-            // If we just kicked off a download/extraction from the menu bar,
-            // surface About so the user can watch live progress in-app.
-            if case .downloading = appState.sparkleUpdateStatus {
-                openAboutTab()
-            } else if case .downloaded = appState.sparkleUpdateStatus {
-                openAboutTab()
-            }
+        if sparkleUpdateDelegate?.invokePendingImmediateInstall() == true {
             return
         }
+        guard updater != nil else {
+            presentStandardUpdateCheck()
+            return
+        }
+        sparkleUpdateDelegate?.requestInstallOnNextUpdateFound()
         presentStandardUpdateCheck()
     }
 
     private func presentStandardUpdateCheck() {
         if let sparkleUpdateDelegate, sparkleUpdateDelegate.hasPendingRestartAction {
+            sparkleUpdateDelegate.clearPendingInstallRequest()
             openAboutTab()
             return
         }
         guard let updater else {
+            sparkleUpdateDelegate?.clearPendingInstallRequest()
             appState.sparkleUpdateStatus = .disabled(message: "Update checks are disabled for this build.")
             statusBarController?.refresh()
             return
@@ -7283,8 +7284,9 @@ public final class MuesliController: NSObject {
         // `sessionInProgress == true && !canCheckForUpdates`. Surface live
         // status in About instead of letting the user's click do nothing.
         if updater.sessionInProgress && !updater.canCheckForUpdates {
+            sparkleUpdateDelegate?.clearPendingInstallRequest()
             switch appState.sparkleUpdateStatus {
-            case .downloading, .downloaded, .checking, .installing:
+            case .downloading, .preparing, .checking, .installing:
                 break
             default:
                 appState.sparkleUpdateStatus = .checking

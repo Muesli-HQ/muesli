@@ -270,6 +270,8 @@ struct AboutView<AnalyticsControl: View>: View {
         case .available(let version):
             updateRowStatus("\(SparkleUpdatePresentation.formattedVersion(version)) available")
         case .downloaded(let version):
+            updateRowStatus("\(SparkleUpdatePresentation.formattedVersion(version)) downloaded")
+        case .preparing(let version):
             updateRowStatus("Preparing \(SparkleUpdatePresentation.formattedVersion(version))…")
         case .readyToRestart(let version):
             updateRowStatus("\(SparkleUpdatePresentation.formattedVersion(version)) ready")
@@ -331,6 +333,20 @@ struct AboutView<AnalyticsControl: View>: View {
                 progress: progress
             )
         case .downloaded(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
+            return UpdateBanner(
+                icon: "arrow.up.circle.fill",
+                title: "muesli \(displayVersion) is ready to install",
+                message: "The update has been downloaded and is ready to install.",
+                tint: MuesliTheme.transcribing,
+                action: UpdateBannerAction(
+                    title: "Install Update",
+                    icon: "arrow.down.circle",
+                    isPrimary: true,
+                    handler: onPerformUpdateAction
+                )
+            )
+        case .preparing(let version):
             let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateBanner(
                 icon: "arrow.clockwise.circle.fill",

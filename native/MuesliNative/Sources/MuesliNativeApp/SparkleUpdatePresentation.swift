@@ -42,7 +42,7 @@ enum SparkleUpdatePresentation {
 
     static func showsStatusBarUpdateBadge(for status: SparkleUpdateStatus) -> Bool {
         switch status {
-        case .available, .downloading, .downloaded, .readyToRestart:
+        case .available, .downloading, .downloaded, .preparing, .readyToRestart:
             return true
         case .idle, .checking, .busy, .installing, .upToDate, .disabled, .failed:
             return false
@@ -70,6 +70,14 @@ enum SparkleUpdatePresentation {
                 title: "Install Update (\(formattedVersion(version)))…",
                 symbolName: "arrow.up.circle.fill",
                 isEnabled: true,
+                isRestart: false
+            )
+        case .preparing(let version):
+            let suffix = version.isEmpty ? "" : " (\(formattedVersion(version)))"
+            return SparklePendingUpdateMenuItem(
+                title: "Preparing Update\(suffix)…",
+                symbolName: "arrow.up.circle",
+                isEnabled: false,
                 isRestart: false
             )
         case .downloading(let version, let progress):
