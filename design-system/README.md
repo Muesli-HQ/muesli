@@ -374,6 +374,10 @@ packaged app’s `UTExportedTypeDeclarations`, not just constructed in Swift.
 Without that declaration macOS can start a drag but fail to recognize its drop targets.
 Verify registration and actual pointer drops in the installed app, not only order logic.
 
+### Resizable sidebar
+
+The expanded sidebar defaults to 240pt and resizes between 240pt and 480pt by dragging its 1pt divider (9pt hit area, horizontal resize cursor, and 20pt VoiceOver adjustments). Dragging left past 160pt snaps the sidebar into the 68pt collapsed icon rail without overwriting the locally persisted expanded width (`dashboard.sidebar.width.v1`), and dragging the collapsed divider right past 160pt expands it back (tracking smoothly if dragged wider than the saved width). Narrow windows cap the displayed width so the detail pane and divider keep at least 280pt without overwriting the saved expanded width.
+
 ### What's New tour
 
 The 0.8.6 tour introduces Chat, Time Turner, live dictation, Quill, AutoType,

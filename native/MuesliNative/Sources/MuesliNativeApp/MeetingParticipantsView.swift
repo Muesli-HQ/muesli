@@ -8,6 +8,7 @@ import SwiftUI
 
 extension Notification.Name {
     static let meetingParticipantsDidChange = Notification.Name("MuesliMeetingParticipantsDidChange")
+    static let meetingSpeakerAttributionsDidChange = Notification.Name("MuesliMeetingSpeakerAttributionsDidChange")
 }
 
 struct MeetingParticipantsView: View {

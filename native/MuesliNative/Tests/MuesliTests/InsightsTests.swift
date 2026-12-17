@@ -911,6 +911,27 @@ struct InsightsTests {
         #expect(result.points == [CGPoint(x: 0, y: 0), CGPoint(x: 80, y: 0)])
     }
 
+    @Test("meeting word frequencies strip timestamped named speaker labels without dropping speech")
+    func meetingFrequenciesStripNamedSpeakerLabels() {
+        let transcript = """
+        [00:01:05] Alice Chen: Hello world
+        [00:01:12] Dr. R. Patel: Hello roadmap
+        [00:01:20] Speaker 1: World roadmap
+        You: Roadmap review
+        """
+        let frequencies = InsightsWordAnalyzer.meetingFrequencies(in: transcript)
+        let counts = Dictionary(uniqueKeysWithValues: frequencies.map { ($0.word, $0.count) })
+
+        #expect(counts["hello"] == 2)
+        #expect(counts["world"] == 2)
+        #expect(counts["roadmap"] == 3)
+        #expect(counts["review"] == 1)
+        #expect(counts["alice"] == nil)
+        #expect(counts["chen"] == nil)
+        #expect(counts["patel"] == nil)
+        #expect(counts["speaker"] == nil)
+    }
+
     private func encodedVarint(_ value: UInt64) -> Data {
         var remaining = value
         var result = Data()

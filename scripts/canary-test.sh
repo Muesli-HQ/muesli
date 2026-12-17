@@ -131,6 +131,10 @@ configure_postproc_override() {
   fi
 }
 
+# Canary shares the default debug cache. Claim it before touching the running app or its data.
+source "$ROOT/scripts/muesli_spm_cache.sh"
+muesli_lock_slot default
+
 pkill -f "MuesliCanary.app" 2>/dev/null || true
 sleep 0.5
 
@@ -169,7 +173,7 @@ MUESLI_TELEMETRY_CHANNEL="canary" \
 
 log ""
 log "Launching MuesliCanary..."
-open "$CANARY_APP"
+open "$CANARY_APP" 9>&-
 
 log ""
 log "=== Canary Test Ready ==="

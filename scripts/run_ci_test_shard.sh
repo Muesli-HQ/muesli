@@ -108,6 +108,7 @@ case "${shard}" in
       BodhanBackendTests
       BodhanArtifactValidationTests
       BodhanLifecycleTests
+      BodhanMetalDecoderTests
       DictationBackendPreparationTests
       BufferedTranscriptionBackendIntegrationTests
       ContributionMilestoneTests
@@ -175,6 +176,8 @@ case "${shard}" in
       MuesliCleanupV2Tests
       ManagedCleanupV12Tests
       CleanupMLXEvaluationTests
+      Qwen35MetalTests
+      LFM3MetalTests
       CleanupModelUpdateTests
       DictationModelUpdateTests
       QwenMLXDownloadTests
@@ -261,6 +264,7 @@ case "${shard}" in
       AudioAttributionServiceTests
       CameraActivityMonitorTests
       MicrophoneActivityMonitorTests
+      AudioFileImportBatchTests
       AudioFileImportControllerTests
       MeetingHookIntegrationTests
       # Spawns /bin/sh hooks, including a 1 s timeout kill.
@@ -292,7 +296,12 @@ case "${shard}" in
       DiagnosticIncidentTests
       DictationAudioRouteControllerTests
       MeetingContactIdentityTests
+      MeetingContactIndexTests
       MeetingContactResolverTests
+      ActiveSpeakerHighlightDetectorTests
+      SpeakerNameResolverTests
+      MeetingSpeakerAttributionStoreTests
+      MeetingSpeakerIntegrationTests
       MeetingDetectorTests
       MeetingParticipantStoreTests
       MeetingProcessingStageTests

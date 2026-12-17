@@ -46,6 +46,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     private var requestedDocuments: [CalendarInviteDocument]?
     private var documentTitleTask: Task<Void, Never>?
     private let captureDot = NSView(frame: .zero)
+    private let updateBadge = NSView(frame: .zero)
+    private var updateBadgeLeadingConstraint: NSLayoutConstraint?
     private var captureIndicatorTimer: Timer?
 
     private var calendarTitleTimer: Timer?
@@ -71,6 +73,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         menu.delegate = self
         build()
         installCaptureIndicator()
+        installUpdateBadge()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -92,6 +95,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             requestedDocuments = nil
         }
         updateMenuBarTitle()
+        updateUpdateBadge()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -156,6 +160,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     func setCountdownOverride(_ text: String?) {
         countdownOverride = text
         updateMenuBarTitle()
+        updateUpdateBadge()
     }
 
     private var statusIcon: NSImage? {
@@ -165,6 +170,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     func refreshIcon() {
         statusItem.button?.image = statusIcon
         updateMenuBarTitle()
+        updateUpdateBadge()
     }
 
     func updateMenuBarTitle() {
@@ -186,6 +192,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             detail: detail,
             badge: AppIdentity.buildBadgeShort
         )
+        positionUpdateBadge()
         calendarTitleTimer?.invalidate()
         let deadline = CalendarMenuPresentation.nextRefresh(controller.appState.visibleUpcomingCalendarEvents, now: Date())
         let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
@@ -247,9 +254,76 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         if !active { captureDot.layer?.removeAnimation(forKey: "capturePulse") }
     }
 
+    private func installUpdateBadge() {
+        guard let button = statusItem.button else { return }
+        updateBadge.wantsLayer = true
+        updateBadge.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        updateBadge.layer?.cornerRadius = 5.5
+        updateBadge.layer?.borderWidth = 1
+        updateBadge.layer?.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        updateBadge.translatesAutoresizingMaskIntoConstraints = false
+        updateBadge.isHidden = true
+
+        let arrowView = NSImageView()
+        arrowView.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 6.5, weight: .heavy)
+        if let arrow = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: "Update available")?
+            .withSymbolConfiguration(symbolConfig) {
+            arrowView.image = arrow
+            arrowView.contentTintColor = .white
+        }
+        updateBadge.addSubview(arrowView)
+        button.addSubview(updateBadge)
+
+        let leading = updateBadge.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 16)
+        updateBadgeLeadingConstraint = leading
+        NSLayoutConstraint.activate([
+            updateBadge.widthAnchor.constraint(equalToConstant: 11),
+            updateBadge.heightAnchor.constraint(equalToConstant: 11),
+            leading,
+            updateBadge.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -1),
+            arrowView.centerXAnchor.constraint(equalTo: updateBadge.centerXAnchor),
+            arrowView.centerYAnchor.constraint(equalTo: updateBadge.centerYAnchor),
+        ])
+        positionUpdateBadge()
+        updateUpdateBadge()
+    }
+
+    private func positionUpdateBadge() {
+        guard let button = statusItem.button, let leading = updateBadgeLeadingConstraint else { return }
+        let hasTitle = !button.attributedTitle.string.isEmpty
+        // Place the green arrow on the bottom-right corner of the 18pt app mark
+        // without colliding with either the top-right capture dot or the title/badge.
+        if hasTitle {
+            leading.constant = 16
+        } else {
+            let iconRight = button.bounds.width > 0 ? (button.bounds.midX + 9) : 24
+            leading.constant = max(14, iconRight - 8)
+        }
+    }
+
+    var isUpdateBadgeVisibleForTesting: Bool {
+        !updateBadge.isHidden
+    }
+
+    private func updateUpdateBadge() {
+        let visible = SparkleUpdatePresentation.showsStatusBarUpdateBadge(
+            for: controller.appState.sparkleUpdateStatus
+        )
+        updateBadge.isHidden = !visible
+        if visible {
+            positionUpdateBadge()
+        }
+    }
+
     private func rebuildMenu() {
         documentMenuItems.removeAll()
         menu.removeAllItems()
+
+        if let pendingUpdateItem = pendingUpdateMenuItem() {
+            menu.addItem(pendingUpdateItem)
+            menu.addItem(.separator())
+        }
 
         // Upcoming calendar events
         let upcomingEvents = controller.appState.visibleUpcomingCalendarEvents
@@ -742,6 +816,40 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         return item
     }
 
+    private func pendingUpdateMenuItem() -> NSMenuItem? {
+        guard let presentation = SparkleUpdatePresentation.pendingMenuItem(
+            for: controller.appState.sparkleUpdateStatus
+        ) else {
+            return nil
+        }
+        let canInvoke = presentation.isEnabled && (
+            controller.updater != nil
+                || controller.sparkleUpdateDelegate?.hasPendingAction == true
+        )
+        let item = NSMenuItem(
+            title: presentation.title,
+            action: canInvoke ? #selector(MuesliController.performUpdateAction) : nil,
+            keyEquivalent: ""
+        )
+        item.target = canInvoke ? controller : nil
+        item.isEnabled = canInvoke
+        if let symbol = NSImage(
+            systemSymbolName: presentation.symbolName,
+            accessibilityDescription: presentation.title
+        ) {
+            if canInvoke {
+                let palette = NSImage.SymbolConfiguration(paletteColors: [.white, .systemGreen])
+                let configured = symbol.withSymbolConfiguration(palette) ?? symbol
+                configured.isTemplate = false
+                item.image = configured
+            } else {
+                symbol.isTemplate = true
+                item.image = symbol
+            }
+        }
+        return item
+    }
+
     private func checkForUpdatesItem() -> NSMenuItem {
         let item = NSMenuItem(
             title: "Check for Updates…",
@@ -749,7 +857,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             keyEquivalent: ""
         )
         item.target = controller
-        item.isEnabled = controller.updaterController != nil
+        item.isEnabled = controller.updater != nil
+            || controller.sparkleUpdateDelegate?.hasPendingAction == true
         return item
     }
 }

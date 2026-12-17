@@ -554,6 +554,9 @@ public final class MuesliController: NSObject {
     private var recapClockConfig = ""
     private let meetingNotification = MeetingNotificationController()
     private let meetingSourceWindowLocator = MeetingSourceWindowLocator()
+    private var granolaImportReminderTimer: Timer?
+    private var granolaImportReminderTask: Task<Void, Never>?
+    private var granolaImportReminderWakeObserver: NSObjectProtocol?
 
     private let chatGPTAuth: ChatGPTAuthManager
     private var authCredentialError: String?
@@ -590,6 +593,17 @@ public final class MuesliController: NSObject {
     private var historyWindowController: RecentHistoryWindowController?
     private var preferencesWindowController: PreferencesWindowController?
     private var onboardingWindowController: OnboardingWindowController?
+    private let accessibilityGrantedAtLaunch: Bool = AXIsProcessTrusted()
+    private let inputMonitoringGrantedAtLaunch: Bool = CGPreflightListenEventAccess()
+    private var onRelaunchRefused: (() -> Void)?
+
+    func hadPushToTalkPermissionsAtLaunch(for useCase: OnboardingUseCase) -> Bool {
+        guard useCase.includesPushToTalk else { return true }
+        if useCase.includesDictation {
+            return accessibilityGrantedAtLaunch && inputMonitoringGrantedAtLaunch
+        }
+        return inputMonitoringGrantedAtLaunch
+    }
     private lazy var systemPermissionGuideController: AccessibilityPermissionGuideController = {
         let guide = AccessibilityPermissionGuideController.shared
         guide.onPresentationChanged = { [weak self] presentation in
@@ -599,8 +613,8 @@ public final class MuesliController: NSObject {
     }()
     private let featureTourStore = FeatureTourStore()
     private var isFeatureTourPresentationQueued = false
-    var updaterController: SPUStandardUpdaterController?
-    private let updateFocusRecovery = SparkleUpdateFocusRecovery()
+    var updater: SPUUpdater?
+    var sparkleUpdateDelegate: SparkleUpdateDelegate?
     private var busyStatusGeneration = 0
 
     let appState = AppState()
@@ -680,6 +694,8 @@ public final class MuesliController: NSObject {
                 }, copy: { [weak capture] in
                     guard capture?.presentationID == presentation, let captureID else { return }
                     Task { [weak capture] in _ = await capture?.copy(id: captureID, expectedPresentationID: presentation) }
+                }, dismiss: { [weak capture] in
+                    capture?.dismissCompletion(expectedPresentationID: presentation)
                 })
         }
         return capture
@@ -786,6 +802,7 @@ public final class MuesliController: NSObject {
     }
 
     lazy var visualMemory = VisualMemoryController(databaseURL: dictationStore.resolvedDatabaseURL, supportDirectory: configStore.supportDirectory())
+    private let meetingContactIndex = MeetingContactIndex()
     private var meetingCapture: (id: Int64, session: MeetingSession, occurrenceKey: String?)?
     private var activeMeetingSession: MeetingSession? {
         guard let capture = meetingCapture, capture.session.capturePhase.isRecording else { return nil }
@@ -821,6 +838,9 @@ public final class MuesliController: NSObject {
     }
     private var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
     private var meetingSystemAudioPermissionDenied: Set<Int64> = []
+    private var dismissedSystemAudioWarningMeetingIDs: Set<Int64> = []
+    private var isReconnectingMeetingSystemAudio = false
+    private var systemAudioReconnectFeedbackTask: Task<Void, Never>?
     private var liveMeetingTitleCache: [Int64: String] = [:]
     private var liveManualNotesCache: [Int64: String] = [:]
     private var liveManualNotesLastPersistedAt: [Int64: Date] = [:]
@@ -1010,7 +1030,7 @@ public final class MuesliController: NSObject {
     private var iCloudWakeObserver: NSObjectProtocol?
     private var permissionSettingsActivationObserver: NSObjectProtocol?
     private var isStartingMeetingRecording: Bool {
-        meetingCapture?.session.capturePhase == .preparing || importSessionID != nil
+        meetingCapture?.session.capturePhase == .preparing || importTask != nil
     }
     private var meetingStartStatus: String?
     private var isShowingCalendarNotification = false
@@ -1061,11 +1081,30 @@ public final class MuesliController: NSObject {
     private var meetingStartAttempt: (id: Int64, owner: ObjectIdentifier, task: Task<Void, Never>)?
     private var meetingStartMeetingID: Int64? { meetingStartAttempt?.id }
     private var importTask: Task<Void, Never>?
-    private var importSessionID: UUID?
+    private var importFileID: UUID?
+    private var meetingListRevision: UInt = 0
     /// Prior transcript captured when resuming a finished meeting, keyed by meeting id.
     /// Present only while a resume is in flight; consumed at stop to merge old + new
     /// transcript, and cleared on success or restored-on-failure.
     private var pendingResumePriorTranscript: [Int64: String] = [:]
+    /// Session owner (`ObjectIdentifier(MeetingSession)`) for each in-flight resume so an older
+    /// stop's late async cleanup never clears a newer resume's pending state.
+    private var pendingResumeSessionOwner: [Int64: ObjectIdentifier] = [:]
+    struct SpeakerAttributionPersistenceOutcome: Equatable, Sendable {
+        let committedAttribution: Bool
+        let addedParticipants: Int
+    }
+
+    /// Notification center used for meeting speaker attribution and participant change notifications.
+    /// Defaults to `.default`; tests can assign an isolated `NotificationCenter()` to avoid parallel cross-talk.
+    var notificationCenter: NotificationCenter = .default
+
+    /// Thread-safe mirror of `config.enableScreenContext` paired with a monotonic opt-out generation
+    /// so active `MeetingSession` instances, retries, and persistence paths reject context captured
+    /// before an off → on toggle.
+    private let screenContextConsentState = OSAllocatedUnfairLock<ScreenContextConsentState>(
+        initialState: ScreenContextConsentState(enabled: false, generation: 0)
+    )
     private var iCloudSyncTask: Task<Void, Never>?
     private var ckSyncEngine: MuesliCKSyncEngine?
     private var ckSyncEngineLifecycleID = UUID()
@@ -1163,6 +1202,10 @@ public final class MuesliController: NSObject {
         self.dictationAudioRoutingController.selectedInputDeviceUID = loadedConfig.dictationInputDeviceUID
         self.dictationAudioRoutingController.selectedMeetingInputDeviceUID = loadedConfig.meetingInputDeviceUID
         self.config = loadedConfig
+        let initialScreenContextEnabled = loadedConfig.enableScreenContext
+        self.screenContextConsentState.withLock { state in
+            state.enabled = initialScreenContextEnabled
+        }
         if loadedConfig.recordingColorHex != "1e1e2e" {
             MuesliTheme.accentOverrideHex = loadedConfig.recordingColorHex
         }
@@ -1563,6 +1606,7 @@ public final class MuesliController: NSObject {
 
         if canRunMainApp {
             configureRecapClock()
+            evaluateGranolaImportReminderIfNeeded()
             PostInstallChecker.check()
             if let automaticFeatureTour {
                 DispatchQueue.main.async { [weak self] in
@@ -1587,6 +1631,9 @@ public final class MuesliController: NSObject {
         // Suspend asynchronously (never block the main thread) until retry
         // cancellation and its deferred state cleanup finish. Do this before
         // tearing down any shared resources those jobs may still access.
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
         let retranscriptionTasks = Array(meetingRetranscriptionTasks.values)
         retranscriptionTasks.forEach { $0.cancel() }
         for task in retranscriptionTasks { await task.value }
@@ -1676,6 +1723,7 @@ public final class MuesliController: NSObject {
         meetingDetectionMonitorStarted = false
         dismissPresentedMeetingDetection()
         meetingNotification.close()
+        stopGranolaImportReminderObservers()
         dictationCorrectionMonitor.cancel()
         if let capture = meetingCapture {
             capture.session.discard()
@@ -1728,8 +1776,133 @@ public final class MuesliController: NSObject {
             syncAppState()
             scheduleICloudSyncAfterLocalChange()
         }
+        cancelGranolaImportReminder()
         analytics.finish(.success)
         return report
+    }
+
+    func scheduleGranolaImportReminder(now: Date = Date()) {
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = Task { [weak self] in
+            let detected = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.isGranolaDetected()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                guard detected else {
+                    self.cancelGranolaImportReminder()
+                    return
+                }
+                let schedule = GranolaImportReminder.makeSchedule(now: now)
+                GranolaImportReminder.save(schedule)
+                self.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+    }
+
+    func cancelGranolaImportReminder() {
+        stopGranolaImportReminderObservers()
+        GranolaImportReminder.clear()
+    }
+
+    func evaluateGranolaImportReminderIfNeeded() {
+        guard !isShuttingDown else { return }
+        guard let schedule = GranolaImportReminder.load() else {
+            stopGranolaImportReminderObservers()
+            return
+        }
+        installGranolaReminderWakeObserverIfNeeded()
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = Task { [weak self] in
+            let granolaApp = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.detectGranola()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                let canPresentNow = !self.isMeetingRecording()
+                    && self.dictationState == .idle
+                    && !self.meetingNotification.isVisible
+                    && !self.appState.isGranolaImportPresented
+                let decision = GranolaImportReminder.decision(
+                    for: schedule,
+                    now: Date(),
+                    granolaDetected: granolaApp != nil,
+                    onboardingCompleted: self.config.hasCompletedOnboarding,
+                    canPresentNow: canPresentNow
+                )
+                switch decision {
+                case .none:
+                    self.stopGranolaImportReminderObservers()
+                case .clearUnavailable:
+                    self.cancelGranolaImportReminder()
+                case .wait(let delay):
+                    self.armGranolaReminderTimer(after: delay)
+                case .deliver:
+                    self.cancelGranolaImportReminder()
+                    let icon = granolaApp.flatMap { ExternalAppIconCache.icon(for: $0) }
+                    _ = self.meetingNotification.show(
+                        promptID: GranolaImportReminder.promptID,
+                        title: GranolaImportReminder.notificationTitle,
+                        subtitle: GranolaImportReminder.notificationSubtitle,
+                        actionLabel: GranolaImportReminder.notificationActionLabel,
+                        opensFromBody: true,
+                        icon: icon,
+                        dismissAfter: 20,
+                        onStartRecording: { [weak self] in
+                            self?.presentGranolaImportInMeetings()
+                        },
+                        onClose: { [weak self] in
+                            self?.showPendingMeetingCompletionNotificationIfPossible()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    func presentGranolaImportInMeetings() {
+        clearSearch()
+        openHistoryWindow(tab: .meetings)
+        appState.isGranolaImportPresented = true
+    }
+
+    private func armGranolaReminderTimer(after interval: TimeInterval) {
+        granolaImportReminderTimer?.invalidate()
+        // Cap timer interval to 1 hour so system sleep/wake drift never misses the 24h boundary.
+        let bounded = min(max(interval, 1), 3600)
+        let timer = Timer.scheduledTimer(withTimeInterval: bounded, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        granolaImportReminderTimer = timer
+    }
+
+    private func installGranolaReminderWakeObserverIfNeeded() {
+        guard granolaImportReminderWakeObserver == nil else { return }
+        granolaImportReminderWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateGranolaImportReminderIfNeeded()
+            }
+        }
+    }
+
+    private func stopGranolaImportReminderObservers() {
+        granolaImportReminderTimer?.invalidate()
+        granolaImportReminderTimer = nil
+        granolaImportReminderTask?.cancel()
+        granolaImportReminderTask = nil
+        if let observer = granolaImportReminderWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            granolaImportReminderWakeObserver = nil
+        }
     }
 
     var timeTurnerRecapDatabaseURL: URL { dictationStore.resolvedDatabaseURL }
@@ -2054,7 +2227,39 @@ public final class MuesliController: NSObject {
         guard appState.config != config else { return }
         let pathChanged = appState.config.claudeCodeExecutablePath != config.claudeCodeExecutablePath
         appState.config = config
+        let currentScreenContextEnabled = config.enableScreenContext
+        syncScreenContextConsentState(enabled: currentScreenContextEnabled)
         if pathChanged { refreshSettingsModelAvailability() }
+    }
+
+    func currentScreenContextConsentState() -> ScreenContextConsentState {
+        screenContextConsentState.withLock { $0 }
+    }
+
+    private func syncScreenContextConsentState(enabled: Bool) {
+        screenContextConsentState.withLock { state in
+            if !enabled && state.enabled {
+                state.generation &+= 1
+            }
+            state.enabled = enabled
+        }
+    }
+
+    private func makeScreenContextConsentProvider() -> @Sendable () -> ScreenContextConsentState {
+        let lock = self.screenContextConsentState
+        return { lock.withLock { $0 } }
+    }
+
+    nonisolated static func makeScreenContextValidityCheck(
+        capturedGeneration: UInt64?,
+        consentStateProvider: @escaping @Sendable () -> ScreenContextConsentState
+    ) -> @Sendable () -> Bool {
+        return {
+            ScreenContextConsentState.isCapturedConsentValid(
+                capturedGeneration: capturedGeneration,
+                currentState: consentStateProvider()
+            )
+        }
     }
 
     func refreshSettingsModelAvailability(force: Bool = false) {
@@ -2105,6 +2310,17 @@ public final class MuesliController: NSObject {
         }
     }
 
+    private func publishMeetingList(
+        _ rows: [MeetingRecord],
+        counts: (total: Int, byFolder: [Int64: Int], directByFolder: [Int64: Int])
+    ) {
+        meetingListRevision &+= 1
+        appState.meetingRows = rows
+        appState.totalMeetingCount = counts.total
+        appState.meetingCountsByFolder = counts.byFolder
+        appState.directMeetingCountsByFolder = counts.directByFolder
+    }
+
     func syncAppState() {
         refreshICloudBridgeDeviceState()
         if hasStarted && !hasCheckedMobileHistory { refreshMobileHistoryEvidence() }
@@ -2132,16 +2348,14 @@ public final class MuesliController: NSObject {
         appState.hasMoreDictations = rows.count >= appState.dictationPageSize
         appState.dictationTargetApplications = (try? dictationStore.dictationTargetApplications()) ?? []
         appState.timelineTargetApplications = (try? dictationStore.timelineTargetApplications()) ?? []
-        appState.meetingRows = (try? dictationStore.recentMeetings(
+        let meetings = (try? dictationStore.recentMeetings(
             limit: 200,
             folderID: appState.selectedFolderID,
             origin: appState.meetingOriginFilter
         )) ?? []
         let counts = (try? dictationStore.meetingCounts(origin: appState.meetingOriginFilter))
             ?? (total: 0, byFolder: [:], directByFolder: [:])
-        appState.totalMeetingCount = counts.total
-        appState.meetingCountsByFolder = counts.byFolder
-        appState.directMeetingCountsByFolder = counts.directByFolder
+        publishMeetingList(meetings, counts: counts)
         if let selectedMeetingID = appState.selectedMeetingID {
             appState.selectedMeetingRecord = appState.meetingRows.first(where: { $0.id == selectedMeetingID })
                 ?? meeting(id: selectedMeetingID)
@@ -2171,6 +2385,7 @@ public final class MuesliController: NSObject {
         appState.meetingStartStatus = meetingStartStatus
         appState.activeMeetingAudioWarning = activeMeetingAudioWarning
         appState.completedMeetingAudioWarning = completedMeetingAudioWarning
+        appState.isReconnectingMeetingSystemAudio = isReconnectingMeetingSystemAudio
         indicator.setMeetingRecordingPaused(appState.isMeetingRecordingPaused, config: config)
         appState.isChatGPTAuthenticated = chatGPTAuth.isAuthenticated
         appState.isOpenRouterAuthenticated = openRouterAuth.isAuthenticated
@@ -2356,8 +2571,14 @@ public final class MuesliController: NSObject {
         let previousMeetingRecordingHotkeyTriggerThresholdMS = config.meetingRecordingHotkeyTriggerThresholdMS
         let previousEnableDictionaryCorrectionPrompts = config.enableDictionaryCorrectionPrompts
         let previousEnableLiveStreamingPartials = config.enableLiveStreamingPartials
+        let previousEnableScreenContext = config.enableScreenContext
         let previousConfig = config
         mutate(&config)
+        let updatedScreenContextEnabled = config.enableScreenContext
+        syncScreenContextConsentState(enabled: updatedScreenContextEnabled)
+        if previousEnableScreenContext != updatedScreenContextEnabled {
+            meetingCapture?.session.handleScreenContextPreferenceChanged(enabled: updatedScreenContextEnabled)
+        }
         config.reconcileOptionalShortcuts()
         if (!config.shortcutUpgradeSuggestions.isEmpty || !config.dictionarySuggestions.isEmpty)
             && previousConfig.customWords != config.customWords {
@@ -3608,6 +3829,13 @@ public final class MuesliController: NSObject {
         dictationAudioRoutingController.cachedAvailableInputDevices()
     }
 
+    /// Resolves the input device ID through the same dictation routing policy
+    /// used by `DictationAudioSessionManager` (built-in mic on open-lid AirPods/headphones,
+    /// system default on speakers or closed-lid clamshell, or explicit user choice).
+    func preferredDictationPreviewInputDeviceID() -> AudioObjectID? {
+        dictationAudioRoutingController.preferredInputDeviceIDForDictation()
+    }
+
     func refreshDictationInputDevices() async -> [AudioInputDeviceInfo] {
         await withCheckedContinuation { continuation in
             dictationAudioRoutingController.refreshAvailableInputDevices { devices in
@@ -3742,6 +3970,12 @@ public final class MuesliController: NSObject {
         openHistoryWindow(tab: .settings)
     }
 
+    func showMeetingContextSettings() {
+        appState.selectedSettingsPane = .meetings
+        appState.requestsMeetingContextSettings = true
+        openHistoryWindow(tab: .settings)
+    }
+
     func restorePermissionRestartDestination(_ destination: PermissionRestartDestination) {
         switch destination {
         case .permissions:
@@ -3780,9 +4014,20 @@ public final class MuesliController: NSObject {
 
     func setSettingFromUI(_ id: String, value: String) {
         Task { @MainActor in
-            do { try await applySetting(id, value: value) }
-            catch is CancellationError { return }
-            catch { presentErrorAlert(title: "Setting could not be changed", message: error.localizedDescription) }
+            _ = await applySettingFromUI(id, value: value)
+        }
+    }
+
+    @discardableResult
+    func applySettingFromUI(_ id: String, value: String) async -> Bool {
+        do {
+            try await applySetting(id, value: value)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            presentErrorAlert(title: "Setting could not be changed", message: error.localizedDescription)
+            return false
         }
     }
 
@@ -5737,10 +5982,11 @@ public final class MuesliController: NSObject {
     }
 
     func validateOnboardingDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation) -> ShortcutHotkeyUpdateResult {
-        if activation == .toggle && !hotkey.isCombination {
-            return .conflict(message: "Choose a key combination or F13–F20 for Press to toggle.")
-        }
-        return validateDictationHotkey(hotkey, activation: activation)
+        ShortcutHotkeyPolicy.validateOnboardingDictationHotkey(
+            hotkey,
+            activation: activation,
+            pasteHotkey: PasteKeyboardLayout.resolve(config.pasteShortcut)?.hotkey
+        )
     }
 
     private func validateDictationHotkey(_ hotkey: HotkeyConfig, activation: HotkeyMonitor.CombinationActivation? = nil) -> ShortcutHotkeyUpdateResult {
@@ -6198,16 +6444,19 @@ public final class MuesliController: NSObject {
     }
 
     /// Both onboarding and permission recovery use normal AppKit termination and cleanup.
-    func relaunchApp() {
+    func relaunchApp(onRefused: (() -> Void)? = nil) {
         guard !isRelaunchRequested, !isShuttingDown else { return }
         if let message = permissionRestartActivity.blockingMessage {
             presentErrorAlert(title: "Finish your current work first", message: message, aboveExistingSheet: true)
+            onRefused?()
             return
         }
         isRelaunchRequested = true
+        onRelaunchRefused = onRefused
         ApplicationTermination.request(afterTerminate: { [weak self] in
             guard let self, self.isRelaunchRequested, !self.isShuttingDown else { return }
             self.isRelaunchRequested = false
+            self.consumeRelaunchRefused()
             self.presentErrorAlert(
                 title: "muesli couldn’t restart",
                 message: "Close any other open dialogs, then try Restart muesli again in Permissions.",
@@ -6216,23 +6465,32 @@ public final class MuesliController: NSObject {
         })
     }
 
+    private func consumeRelaunchRefused() {
+        let handler = onRelaunchRefused
+        onRelaunchRefused = nil
+        handler?()
+    }
+
     /// Revalidate at termination admission: work may have started after the notice.
     /// Schedule reopening only after admission succeeds, so cancellation cannot relaunch later.
     func prepareRequestedRelaunch() -> Bool {
         guard isRelaunchRequested else { return true }
         if let message = permissionRestartActivity.blockingMessage {
             isRelaunchRequested = false
+            consumeRelaunchRefused()
             presentErrorAlert(title: "Finish your current work first", message: message, aboveExistingSheet: true)
             return false
         }
         do {
             try ApplicationRelaunch.schedule(restorePermissions: config.hasCompletedOnboarding)
+            onRelaunchRefused = nil
             stopHotkeyMonitor()
             quilHotkeyMonitor.stop()
             isShuttingDown = true
             return true
         } catch {
             isRelaunchRequested = false
+            consumeRelaunchRefused()
             presentErrorAlert(title: "Couldn’t restart muesli", message: "Quit and reopen muesli to apply permission changes.", aboveExistingSheet: true)
             return false
         }
@@ -6279,6 +6537,10 @@ public final class MuesliController: NSObject {
         dictationTestTask = nil
         dictationAudioSessionManager.cancel(reason: "test-cancel")
         setState(.idle)
+    }
+
+    func currentDictationPower() -> Float {
+        dictationAudioSessionManager.currentPower()
     }
 
     func startHotkeyMonitor(hotkey: HotkeyConfig? = nil, activation: HotkeyMonitor.CombinationActivation? = nil) {
@@ -6495,6 +6757,7 @@ public final class MuesliController: NSObject {
             if onboardingUseCase.includesPushToTalk {
                 config.dictationHotkey = hotkey
                 config.dictationCombinationActivation = hotkey.isCombination ? dictationActivation : .pushToTalk
+                ShortcutHotkeyPolicy.applyOnboardingDictationPrecedence(hotkey: hotkey, to: &config)
             }
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
@@ -6558,6 +6821,7 @@ public final class MuesliController: NSObject {
         ])
         let completionTab = OnboardingFlow.completionTab(for: onboardingUseCase)
         openHistoryWindow(tab: completionTab)
+        evaluateGranolaImportReminderIfNeeded()
     }
 
     @objc func openHistoryWindow() {
@@ -7027,6 +7291,14 @@ public final class MuesliController: NSObject {
         openHistoryWindow(tab: .settings)
     }
 
+    @objc func openAboutTab() {
+        openHistoryWindow(tab: .about)
+    }
+
+    func refreshStatusBar() {
+        statusBarController?.refresh()
+    }
+
     @objc func focusSearchField() {
         guard ensureOnboardingBeforeDashboard() else { return }
         presentHistoryWindow()
@@ -7035,40 +7307,69 @@ public final class MuesliController: NSObject {
         }
     }
 
+    @objc func performUpdateAction() {
+        SparkleUpdatePresentation.afterMenuTracking { [weak self] in
+            self?.executePendingUpdateAction()
+        }
+    }
+
     @objc func checkForUpdates() {
-        updateFocusRecovery.cancel()
+        sparkleUpdateDelegate?.clearPendingInstallRequest()
         // NSMenu may restore the dashboard's key window as tracking ends.
-        // Let that finish before Sparkle presents or refocuses its own UI.
+        // Let that finish before updating UI or starting a check.
         SparkleUpdatePresentation.afterMenuTracking { [weak self] in
             self?.presentStandardUpdateCheck()
         }
     }
 
-    private func presentStandardUpdateCheck() {
-        guard let updaterController else {
-            appState.sparkleUpdateStatus = .disabled(message: "Update checks are disabled for this build.")
-            return
-        }
-        activateApplicationForSparkle()
-        // Always enter Sparkle's standard path. Sparkle uses this same call to
-        // refocus existing updater UI, so local availability gates would make
-        // in-app buttons less reliable than the status-bar action.
-        updaterController.checkForUpdates(nil)
-        focusUpdaterWindowsAfterUpdateAction()
+    func cancelSparkleUpdateOperation() {
+        sparkleUpdateDelegate?.cancelActiveUpdateOperation()
     }
 
-    private func focusUpdaterWindowsAfterUpdateAction() {
-        updateFocusRecovery.start { [weak self] in
-            guard let self else { return true }
-            let windows = NSApplication.shared.windows.filter(SparkleUpdatePresentation.isUpdaterWindow)
-            guard !windows.isEmpty else { return false }
-            self.activateApplicationForSparkle()
-            for window in windows {
-                if window.isMiniaturized { window.deminiaturize(nil) }
-                window.makeKeyAndOrderFront(nil)
-            }
-            return true
+    private func executePendingUpdateAction() {
+        if sparkleUpdateDelegate?.invokePendingImmediateInstall() == true {
+            return
         }
+        guard updater != nil else {
+            presentStandardUpdateCheck()
+            return
+        }
+        sparkleUpdateDelegate?.requestInstallOnNextUpdateFound()
+        presentStandardUpdateCheck()
+    }
+
+    private func presentStandardUpdateCheck() {
+        if let sparkleUpdateDelegate, sparkleUpdateDelegate.hasPendingRestartAction {
+            sparkleUpdateDelegate.clearPendingInstallRequest()
+            openAboutTab()
+            return
+        }
+        guard let updater else {
+            sparkleUpdateDelegate?.clearPendingInstallRequest()
+            appState.sparkleUpdateStatus = .disabled(message: "Update checks are disabled for this build.")
+            statusBarController?.refresh()
+            return
+        }
+        // When Sparkle is downloading the appcast or an update silently in the
+        // background, `checkForUpdates()` is a silent no-op while
+        // `sessionInProgress == true && !canCheckForUpdates`. Surface live
+        // status in About instead of letting the user's click do nothing.
+        if updater.sessionInProgress && !updater.canCheckForUpdates {
+            sparkleUpdateDelegate?.clearPendingInstallRequest()
+            switch appState.sparkleUpdateStatus {
+            case .downloading, .preparing, .checking, .installing:
+                break
+            default:
+                appState.sparkleUpdateStatus = .checking
+                statusBarController?.refresh()
+            }
+            openAboutTab()
+            return
+        }
+        // Sparkle uses our non-modal `SPUUserDriver` (`SparkleUpdateDelegate`),
+        // so update status, progress, up-to-date, and errors render inside
+        // Muesli's own UI without ever calling `NSAlert.runModal()`.
+        updater.checkForUpdates()
     }
 
     private func showBusyStatus(_ message: String, restoring previousStatus: SparkleUpdateStatus) {
@@ -7090,14 +7391,6 @@ public final class MuesliController: NSObject {
             return .idle
         }
         return status
-    }
-
-    @MainActor
-    private func activateApplicationForSparkle() {
-        // Sparkle UI is opened from an LSUIElement menu-bar app. This is a
-        // user-initiated update action, so use strong activation even though
-        // AppKit deprecated the argumented API on macOS 14.
-        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     @objc func quitApp() {
@@ -7242,16 +7535,55 @@ public final class MuesliController: NSObject {
         runMeetingResummary(operation: { [self] in
             let plan = MeetingResummarizationPolicy.plan(for: meeting)
             let participantNames = await summaryParticipantNames(meetingID: meeting.id)
-            let notes = try await MeetingSummaryClient.summarize(
-                transcript: meeting.rawTranscript,
-                meetingTitle: plan.promptTitle,
-                config: summaryConfig,
-                template: templateSnapshot,
-                existingNotes: notesContextForResummary(meeting),
-                manualNotesToRetain: summaryManualNotes,
-                participantNames: participantNames,
-                openRouterAPIKeyOverride: openRouterKey
+            let (rawScreenContext, rawCallScreenOCR) = MeetingSpeakerAttributionPipeline.splitPersistedVisualContext(meeting.visualContext)
+            let initialConsent = self.currentScreenContextConsentState()
+            let resummaryConsentGeneration: UInt64? = (summaryConfig.enableScreenContext && initialConsent.enabled)
+                ? initialConsent.generation
+                : nil
+            let isScreenContextStillValid = Self.makeScreenContextValidityCheck(
+                capturedGeneration: resummaryConsentGeneration,
+                consentStateProvider: self.makeScreenContextConsentProvider()
             )
+            let allowInitialScreenContext = isScreenContextStillValid()
+            let splitScreenContext = allowInitialScreenContext ? rawScreenContext : nil
+            let splitCallScreenOCR = allowInitialScreenContext ? rawCallScreenOCR : nil
+            let hasGenericSpeakers = SpeakerTranscriptRewriter.extractSpeakerLabels(from: meeting.rawTranscript)
+                .contains(where: { SpeakerRenameContext.isGenericSpeakerLabel($0) })
+            let shouldIdentifySpeakers = hasGenericSpeakers || splitCallScreenOCR != nil
+            let summaryOutput: MeetingSummaryClient.MeetingSummaryOutput
+            if shouldIdentifySpeakers {
+                summaryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+                    transcript: meeting.rawTranscript,
+                    meetingTitle: plan.promptTitle,
+                    config: summaryConfig,
+                    template: templateSnapshot,
+                    existingNotes: notesContextForResummary(meeting),
+                    manualNotesToRetain: summaryManualNotes,
+                    participantNames: participantNames,
+                    visualContext: splitScreenContext,
+                    callScreenOCR: splitCallScreenOCR,
+                    openRouterAPIKeyOverride: openRouterKey,
+                    isScreenContextAllowed: isScreenContextStillValid
+                )
+            } else {
+                let rawNotes = try await MeetingSummaryClient.summarize(
+                    transcript: meeting.rawTranscript,
+                    meetingTitle: plan.promptTitle,
+                    config: summaryConfig,
+                    template: templateSnapshot,
+                    existingNotes: notesContextForResummary(meeting),
+                    manualNotesToRetain: summaryManualNotes,
+                    participantNames: participantNames,
+                    visualContext: splitScreenContext,
+                    openRouterAPIKeyOverride: openRouterKey,
+                    isScreenContextAllowed: isScreenContextStillValid
+                )
+                summaryOutput = try MeetingSummaryClient.extractValidatedSpeakerAttribution(
+                    from: rawNotes,
+                    backend: MeetingSummaryBackendOption.resolved(summaryConfig.meetingSummaryBackend).label
+                )
+            }
+            let notes = summaryOutput.formattedNotes
             let generatedTitle: String?
             if MeetingResummarizationPolicy.shouldGenerateTitle(for: meeting) {
                 generatedTitle = await MeetingSummaryClient.generateTitle(
@@ -7282,6 +7614,85 @@ public final class MuesliController: NSObject {
                 )
             } catch {
                 throw MeetingSummaryPersistenceError.failedToSaveSummary(underlying: error)
+            }
+            if let payload = summaryOutput.speakerAttribution,
+               meetingCapture?.id != meeting.id {
+                let rosterEntries = await meetingContactIndex.loadRosterSnapshot(
+                    meetingID: meeting.id,
+                    store: dictationStore,
+                    selfNameHints: selfSpeakerIdentityHints(),
+                    forceRefreshContacts: true
+                )
+                let databaseURL = dictationStore.resolvedDatabaseURL
+                let targetMeetingID = meeting.id
+                let expectedRawTranscript = meeting.rawTranscript
+                let outcome = await Task.detached(priority: .utility) { () -> SpeakerAttributionPersistenceOutcome in
+                    let store = DictationStore(databaseURL: databaseURL)
+                    let existingAttributions = (try? store.listMeetingSpeakerAttributions(meetingID: targetMeetingID)) ?? []
+                    let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+                        payload: payload,
+                        rawTranscript: expectedRawTranscript,
+                        rosterEntries: rosterEntries,
+                        existingAttributions: existingAttributions
+                    )
+                    let discoveredDrafts = MuesliController.discoveredParticipantDrafts(
+                        meetingID: targetMeetingID,
+                        from: applied.discoveredParticipants
+                    )
+                    let hasTranscriptOrAttributionChanges = !applied.attributions.isEmpty
+                        || applied.updatedTranscript != expectedRawTranscript
+                    guard hasTranscriptOrAttributionChanges || !discoveredDrafts.isEmpty else {
+                        return SpeakerAttributionPersistenceOutcome(committedAttribution: false, addedParticipants: 0)
+                    }
+                    var committedAttribution = false
+                    do {
+                        if hasTranscriptOrAttributionChanges {
+                            let didApply = try store.applyAutomaticSpeakerAttribution(
+                                meetingID: targetMeetingID,
+                                expectedRawTranscript: expectedRawTranscript,
+                                updatedRawTranscript: applied.updatedTranscript,
+                                attributions: applied.attributions
+                            )
+                            guard didApply else {
+                                return SpeakerAttributionPersistenceOutcome(committedAttribution: false, addedParticipants: 0)
+                            }
+                            committedAttribution = true
+                        }
+                        let addedParticipants: Int
+                        if !discoveredDrafts.isEmpty {
+                            let transcriptGuard = hasTranscriptOrAttributionChanges
+                                ? applied.updatedTranscript
+                                : expectedRawTranscript
+                            addedParticipants = try store.attachDiscoveredMeetingParticipants(
+                                meetingID: targetMeetingID,
+                                participants: discoveredDrafts,
+                                expectedRawTranscript: transcriptGuard
+                            )
+                        } else {
+                            addedParticipants = 0
+                        }
+                        return SpeakerAttributionPersistenceOutcome(
+                            committedAttribution: committedAttribution,
+                            addedParticipants: addedParticipants
+                        )
+                    } catch {
+                        fputs("[muesli-native] failed to apply automatic speaker attribution on re-summary for meeting \(targetMeetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                        return SpeakerAttributionPersistenceOutcome(
+                            committedAttribution: committedAttribution,
+                            addedParticipants: 0
+                        )
+                    }
+                }.value
+                if outcome.committedAttribution {
+                    notificationCenter.post(
+                        name: .meetingSpeakerAttributionsDidChange,
+                        object: meeting.id,
+                        userInfo: ["meetingID": meeting.id]
+                    )
+                }
+                if outcome.addedParticipants > 0 {
+                    notificationCenter.post(name: .meetingParticipantsDidChange, object: meeting.id)
+                }
             }
             scheduleICloudSyncAfterLocalChange()
             syncAppState()
@@ -7537,6 +7948,176 @@ public final class MuesliController: NSObject {
         return try await Task.detached(priority: .userInitiated) {
             try DictationStore(databaseURL: databaseURL).listMeetingParticipants(meetingID: meetingID)
         }.value
+    }
+
+    func meetingSpeakerAttributions(meetingID: Int64) async throws -> [MeetingSpeakerAttribution] {
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        return try await Task.detached(priority: .userInitiated) {
+            try DictationStore(databaseURL: databaseURL, readOnly: true)
+                .listMeetingSpeakerAttributions(meetingID: meetingID)
+        }.value
+    }
+
+    func speakerRenameSuggestions(meetingID: Int64, limit: Int = 100) async throws -> [SpeakerRenameSuggestion] {
+        await waitForCalendarAttendeePersistence(meetingID: meetingID)
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        return try await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL, readOnly: true)
+            let participants = (try? store.listMeetingParticipants(meetingID: meetingID)) ?? []
+            let rolodex = (try? store.searchMeetingPeople(query: "", limit: limit)) ?? []
+            return Self.buildSpeakerRenameSuggestions(participants: participants, rolodex: rolodex)
+        }.value
+    }
+
+    nonisolated static func buildSpeakerRenameSuggestions(
+        participants: [MeetingParticipant],
+        rolodex: [MeetingParticipantDraft]
+    ) -> [SpeakerRenameSuggestion] {
+        var rolodexByEmail: [String: MeetingParticipantDraft] = [:]
+        for person in rolodex {
+            for email in person.emailAddresses + [person.emailAddress].compactMap({ $0 }) {
+                let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !key.isEmpty, rolodexByEmail[key] == nil {
+                    rolodexByEmail[key] = person
+                }
+            }
+        }
+
+        var suggestions: [SpeakerRenameSuggestion] = []
+        var seenPersonIDs: Set<String> = []
+        var seenUnlinkedNames: Set<String> = []
+        var seenLinkedNamesByPersonKey: Set<String> = []
+
+        func appendIfNew(displayName: String, subtitle: String?, personID: String?, isInMeeting: Bool) {
+            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let folded = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            guard folded != "you", folded != "me" else { return }
+            if let personID, !personID.isEmpty {
+                guard seenPersonIDs.insert(personID).inserted else { return }
+                seenLinkedNamesByPersonKey.insert("\(personID)|\(folded)")
+            } else {
+                guard seenUnlinkedNames.insert(folded).inserted else { return }
+            }
+            suggestions.append(SpeakerRenameSuggestion(
+                displayName: trimmed,
+                subtitle: subtitle,
+                personID: personID,
+                isInMeeting: isInMeeting
+            ))
+        }
+
+        for participant in participants {
+            let storedPersonID = participant.personID?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedStoredPersonID = (storedPersonID?.isEmpty == false) ? storedPersonID : nil
+            let emailKey = participant.emailAddress?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let hasEmail = !(emailKey?.isEmpty ?? true)
+            let resolvedPersonID: String?
+            if let normalizedStoredPersonID {
+                resolvedPersonID = normalizedStoredPersonID
+            } else if let emailKey, hasEmail {
+                // Only match by verified email; never guess a personID from the capped top-100 People list by name.
+                resolvedPersonID = rolodexByEmail[emailKey]?.personID
+            } else {
+                resolvedPersonID = nil
+            }
+            let subtitle = participant.emailAddress ?? "In this meeting"
+            appendIfNew(
+                displayName: participant.displayName,
+                subtitle: subtitle,
+                personID: resolvedPersonID,
+                isInMeeting: true
+            )
+        }
+
+        for person in rolodex {
+            appendIfNew(
+                displayName: person.displayName,
+                subtitle: person.emailAddress ?? person.emailAddresses.first,
+                personID: person.personID,
+                isInMeeting: false
+            )
+        }
+
+        return suggestions
+    }
+
+    func renameMeetingSpeaker(
+        meetingID: Int64,
+        currentLabel: String,
+        newLabel: String,
+        speakerKey: String? = nil,
+        personID: String? = nil,
+        addToPeople: Bool = false
+    ) async throws -> (transcript: String, attributions: [MeetingSpeakerAttribution]) {
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let updated = try await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL)
+            let rewritten = try store.renameMeetingSpeaker(
+                meetingID: meetingID,
+                currentLabel: currentLabel,
+                newLabel: newLabel,
+                speakerKey: speakerKey,
+                personID: personID,
+                addToPeople: addToPeople
+            )
+            let attributions = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+            return (rewritten, attributions)
+        }.value
+        notificationCenter.post(
+            name: .meetingSpeakerAttributionsDidChange,
+            object: meetingID,
+            userInfo: ["meetingID": meetingID]
+        )
+        if addToPeople {
+            notificationCenter.post(name: .meetingParticipantsDidChange, object: meetingID)
+        }
+        scheduleICloudSyncAfterLocalChange()
+        syncAppState()
+        return updated
+    }
+
+    func rejectMeetingSpeakerAttribution(
+        meetingID: Int64,
+        currentLabel: String,
+        fallbackLabel: String,
+        speakerKey: String? = nil
+    ) async throws -> (transcript: String, attributions: [MeetingSpeakerAttribution]) {
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let updated = try await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL)
+            let rewritten = try store.rejectMeetingSpeakerAttribution(
+                meetingID: meetingID,
+                currentLabel: currentLabel,
+                fallbackLabel: fallbackLabel,
+                speakerKey: speakerKey
+            )
+            let attributions = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+            return (rewritten, attributions)
+        }.value
+        scheduleICloudSyncAfterLocalChange()
+        syncAppState()
+        return updated
+    }
+
+    private func selfSpeakerIdentityHints() -> [String] {
+        var hints: [String] = []
+        let fullName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fullName.isEmpty {
+            hints.append(fullName)
+        }
+        for calendar in appState.availableEventKitCalendars {
+            for candidate in [calendar.title, calendar.sourceTitle] {
+                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.contains("@"), !trimmed.contains(where: \.isWhitespace) {
+                    hints.append(trimmed)
+                }
+            }
+        }
+        return hints
     }
 
     func relatedMeetings(meetingID: Int64, limit: Int = 20, offset: Int = 0) async throws -> [RelatedMeeting] {
@@ -8396,6 +8977,10 @@ public final class MuesliController: NSObject {
         }
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
 
         updateMeetingStartStatus(nil)
         updateMeetingNotificationVisibility()
@@ -8863,10 +9448,10 @@ public final class MuesliController: NSObject {
         return true
     }
 
-    /// Presents a file picker and imports an audio file for offline transcription.
-    func importAudioFile(folderID: Int64? = nil) {
+    /// Use the same import session for a Finder drop or a selection from the open panel.
+    func importAudioFiles(_ droppedFiles: [URL]? = nil, folderID: Int64? = nil) {
         guard ensureNoMeetingRetranscription() else { return }
-        guard !isMeetingRecording(), !isStartingMeetingRecording, appState.modelFileMutationCount == 0 else { return }
+        guard !isMeetingRecording(), appState.modelFileMutationCount == 0 else { return }
         guard normalizeMeetingTranscriptionSelectionForAvailability() != nil else {
             presentErrorAlert(
                 title: "Import Failed",
@@ -8875,120 +9460,127 @@ public final class MuesliController: NSObject {
             return
         }
 
-        let sessionID = UUID()
-        importSessionID = sessionID
-
         importTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let sourceURL = await AudioFileImportController.selectFile() else {
-
+            guard let self, !Task.isCancelled else { return }
+            let files = if let droppedFiles {
+                droppedFiles
+            } else {
+                await AudioFileImportController.selectFiles()
+            }
+            guard !Task.isCancelled else { return }
+            guard !files.isEmpty else {
                 self.importTask = nil
-                self.importSessionID = nil
                 self.syncAppState()
                 return
             }
-            await self.importAudioFile(from: sourceURL, sessionID: sessionID, folderID: folderID)
+            await self.runAudioImport(files, folderID: folderID)
         }
     }
 
-    /// Imports an audio file from a URL (drag-and-drop or file picker).
-    func importAudioFileFromURL(_ url: URL, folderID: Int64? = nil) {
-        guard ensureNoMeetingRetranscription() else { return }
-        guard !isMeetingRecording(), !isStartingMeetingRecording, appState.modelFileMutationCount == 0 else { return }
-        guard AudioFileImportController.isSupportedFileURL(url) else {
-            presentErrorAlert(
-                title: "Import Failed",
-                message: "This audio file format is not supported."
-            )
-            return
-        }
-        guard normalizeMeetingTranscriptionSelectionForAvailability() != nil else {
-            presentErrorAlert(
-                title: "Import Failed",
-                message: "Download a transcription model before importing audio files."
-            )
-            return
-        }
-
-        let sessionID = UUID()
-        importSessionID = sessionID
-
-        importTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.importAudioFile(from: url, sessionID: sessionID, folderID: folderID)
-        }
-    }
-
-    private func importAudioFile(from sourceURL: URL, sessionID: UUID, folderID: Int64?) async {
-        let analytics = AnalyticsAttempt(.workflow, fields: [.feature: .imported])
-        defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+    private func runAudioImport(_ files: [URL], folderID: Int64?) async {
         // Cancellation may clear UI ownership before an in-flight model call
         // returns. Keep its runtime protected until the operation really exits.
         appState.activeAudioImportCount += 1
         defer { appState.activeAudioImportCount -= 1 }
-        let filename = sourceURL.deletingPathExtension().lastPathComponent
-        let title = filename.isEmpty ? "Imported Recording" : filename
+        beginMeetingActivity(reason: "Importing audio files for transcription")
 
-        self.updateImportProgressStatus("Importing audio file...", sessionID: sessionID)
-        self.beginMeetingActivity(reason: "Importing audio file for transcription")
-
-        do {
-            let result = try await AudioFileImportController.importAudioFile(
-                sourceURL: sourceURL,
-                title: title,
-                folderID: folderID,
-                controller: self,
-                progress: { [weak self] status in
-                    Task { @MainActor in
-                        guard let self,
-                              self.importSessionID == sessionID else { return }
-                        self.updateImportProgressStatus(status, sessionID: sessionID)
+        var preloadedModelKey: AudioFileImportController.PreloadKey?
+        let batch = await AudioFileImportBatch.run(files) { item in
+            guard !self.isShuttingDown else { throw CancellationError() }
+            // Late progress from a finished file must not overwrite the next one.
+            self.importFileID = item.id
+            self.updateImportProgressStatus("Importing audio file...", item: item)
+            let result = try await AnalyticsAttempt.measure(.workflow, fields: [.feature: .imported]) {
+                try await AudioFileImportController.importAudioFile(
+                    sourceURL: item.url,
+                    title: item.title,
+                    folderID: folderID,
+                    controller: self,
+                    alreadyPreloaded: preloadedModelKey,
+                    onModelPreloaded: { preloadedModelKey = $0 },
+                    progress: { [weak self] status in
+                        Task { @MainActor in
+                            self?.updateImportProgressStatus(status, item: item)
+                        }
                     }
-                }
-            )
-
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-                analytics.finish(.success)
-                self.historyWindowController?.reload()
-                self.showMeetingDocument(id: result.meetingID)
-            }
-        } catch is CancellationError {
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-            }
-        } catch {
-            await MainActor.run {
-                self.importTask = nil
-                self.importSessionID = nil
-
-                self.updateMeetingStartStatus(nil)
-                self.indicator.hideLoading()
-                self.endMeetingActivity()
-                self.statusBarController?.setStatus("Idle")
-                self.statusBarController?.refresh()
-                self.syncAppState()
-                self.presentErrorAlert(
-                    title: "Import Failed",
-                    message: error.localizedDescription
                 )
             }
+            await self.refreshAfterAudioImport(item)
+            return result.meetingID
+        }
+
+        // cancelMeetingPreparation or shutdown already cleared the UI.
+        guard !Task.isCancelled, !isShuttingDown else { return }
+        importTask = nil
+        importFileID = nil
+        updateMeetingStartStatus(nil)
+        indicator.hideLoading()
+        endMeetingActivity()
+        statusBarController?.setStatus("Idle")
+        statusBarController?.refresh()
+        syncAppState()
+        if files.count == 1, let id = batch.meetingIDs.first {
+            showMeetingDocument(id: id)
+        }
+        if let message = batch.failureMessage {
+            presentErrorAlert(
+                title: batch.meetingIDs.isEmpty ? "Import Failed" : "Some Files Couldn’t Be Imported",
+                message: message
+            )
+        }
+    }
+
+    func refreshAfterAudioImport(_ item: AudioFileImportBatch.Item) async {
+        // The last file normally gets a full refresh at batch completion. A save
+        // can also finish after Cancel has refreshed the list and released the UI.
+        let isCancelled = Task.isCancelled
+        guard item.number < item.total || isCancelled else { return }
+        let fileID = importFileID
+        let revision = meetingListRevision
+        let folderID = appState.selectedFolderID
+        let origin = appState.meetingOriginFilter
+        let timelineRevision = appState.timelineHistoryRevision
+        let timelinePageSize = appState.timelinePageSize
+        let timelineFromDate = appState.timelineFromDate
+        let timelineToDate = appState.timelineToDate
+        let timelineOriginFilter = appState.timelineOriginFilter
+        let timelineApplicationFilter = appState.timelineApplicationFilter
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let snapshot = try? await Task.detached(priority: .userInitiated) {
+            let store = DictationStore(databaseURL: databaseURL, readOnly: true)
+            let rows = try store.recentMeetings(limit: 200, folderID: folderID, origin: origin)
+            let counts = try store.meetingCounts(origin: origin)
+            let timelineRows: [TimelineEntry]? = isCancelled
+                ? try store.timelineEntries(
+                    limit: timelinePageSize,
+                    offset: 0,
+                    fromDate: timelineFromDate,
+                    toDate: timelineToDate,
+                    origin: timelineOriginFilter,
+                    targetApplication: timelineApplicationFilter
+                )
+                : nil
+            return (rows, counts, timelineRows)
+        }.value
+
+        guard let (rows, counts, timelineRows) = snapshot, !isShuttingDown else { return }
+        // Navigation, cancellation or a newer history refresh may have won the race.
+        if importFileID == fileID, meetingListRevision == revision,
+           appState.selectedFolderID == folderID, appState.meetingOriginFilter == origin {
+            publishMeetingList(rows, counts: counts)
+        }
+        if isCancelled, let timelineRows,
+           appState.timelineHistoryRevision == timelineRevision,
+           appState.timelinePageSize == timelinePageSize,
+           appState.timelineFromDate == timelineFromDate,
+           appState.timelineToDate == timelineToDate,
+           appState.timelineOriginFilter == timelineOriginFilter,
+           appState.timelineApplicationFilter == timelineApplicationFilter {
+            appState.timelineRows = timelineRows
+            appState.hasMoreTimelineEntries = timelineRows.count >= timelinePageSize
+        }
+        if isCancelled {
+            storedMeetingChatCoordinator?.refreshForSourceChanges()
         }
     }
 
@@ -9062,7 +9654,7 @@ public final class MuesliController: NSObject {
             // Audio import cancellation
             importTask?.cancel()
             importTask = nil
-            importSessionID = nil
+            importFileID = nil
             indicator.hideLoading()
         }
 
@@ -9123,12 +9715,33 @@ public final class MuesliController: NSObject {
                 pendingRetentionDecision: config.meetingRecordingSavePolicy == .prompt ? true : false
             )
         }
+        let initialCandidate = Self.resolvedInitialSpeakerCandidate(
+            presented: presentedMeetingCandidate,
+            recent: recentMeetingActivityCandidate(),
+            title: title,
+            calendarEventID: calendarEventID
+        )
+        let isResumedSession = pendingResumePriorTranscript[id] != nil
+        let consentProvider = makeScreenContextConsentProvider()
         let session = MeetingSession(title: title, calendarEventID: calendarEventID,
             backend: backend, runtime: runtime, config: config, templateSnapshot: templateSnapshot,
             transcriptionCoordinator: transcriptionCoordinator, meetingMicRecorder: microphone,
             retainedRecordingDestination: retainedDestination,
-            retainedRecordingRecoveryReference: retainedRecoveryReference)
+            retainedRecordingRecoveryReference: retainedRecoveryReference,
+            meetingID: id,
+            dictationStore: dictationStore,
+            meetingCandidate: initialCandidate,
+            selfNameHints: selfSpeakerIdentityHints(),
+            isResumedSession: isResumedSession,
+            contactIndex: meetingContactIndex,
+            screenContextConsentProvider: consentProvider)
+        session.awaitPendingRosterPersistence = { [weak self] in
+            await self?.waitForCalendarAttendeePersistence(meetingID: id)
+        }
         let owner = ObjectIdentifier(session)
+        if isResumedSession {
+            pendingResumeSessionOwner[id] = owner
+        }
         session.onCaptureQuiesced = { [weak self] in
             Task { @MainActor [weak self] in self?.completeMeetingCaptureShutdown(owner: owner) }
         }
@@ -9427,11 +10040,13 @@ public final class MuesliController: NSObject {
                     }
                 }
                 meetingSystemAudioPermissionDenied.remove(meetingID)
+                dismissedSystemAudioWarningMeetingIDs.remove(meetingID)
                 meetingSession.onSystemAudioSilenceWarningChanged = { [weak self] isSilent in
                     Task { @MainActor [weak self] in
                         guard let self, let capture = self.meetingCapture,
                               ObjectIdentifier(capture.session) == owner,
-                              capture.id == meetingID else { return }
+                              capture.id == meetingID,
+                              !capture.session.capturePhase.isEnding else { return }
                         self.updateSystemAudioSilenceWarning(meetingID: meetingID, owner: owner, isSilent: isSilent)
                     }
                 }
@@ -9452,7 +10067,8 @@ public final class MuesliController: NSObject {
                         await MainActor.run { [weak self] in
                             guard let self, let capture = self.meetingCapture,
                                   ObjectIdentifier(capture.session) == owner,
-                                  capture.id == meetingID else { return }
+                                  capture.id == meetingID,
+                                  !capture.session.capturePhase.isEnding else { return }
                             self.presentSystemAudioPermissionWarning(meetingID: meetingID)
                         }
                     }
@@ -9777,6 +10393,10 @@ public final class MuesliController: NSObject {
         let meetingID = capture.id
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
         meetingRecordingHotkeyMonitor.cancelToggleMode()
         clearLiveMeetingTranscript()
         beginMeetingCaptureShutdown(session: capture.session)
@@ -9866,6 +10486,7 @@ public final class MuesliController: NSObject {
             updateMeetingStatusAndScheduleSync(id: id, status: .completed)
         }
         pendingResumePriorTranscript[id] = nil
+        pendingResumeSessionOwner[id] = nil
         clearActiveMeetingAudioWarnings(for: id)
         syncAppState()
         return true
@@ -9997,15 +10618,27 @@ public final class MuesliController: NSObject {
         )
     }
 
+    private func clearSystemAudioReconnectFeedback() {
+        systemAudioReconnectFeedbackTask?.cancel()
+        systemAudioReconnectFeedbackTask = nil
+        isReconnectingMeetingSystemAudio = false
+    }
+
     private func clearActiveMeetingAudioWarnings(for meetingID: Int64? = nil) {
         if let meetingID {
             if activeRecordingWriteWarning?.meetingID == meetingID { activeRecordingWriteWarning = nil }
             if activeMicAudioWarning?.meetingID == meetingID { activeMicAudioWarning = nil }
             if activeSystemAudioWarning?.meetingID == meetingID { activeSystemAudioWarning = nil }
+            dismissedSystemAudioWarningMeetingIDs.remove(meetingID)
+            if meetingCapture == nil || meetingCapture?.id == meetingID {
+                clearSystemAudioReconnectFeedback()
+            }
         } else {
             activeRecordingWriteWarning = nil
             activeMicAudioWarning = nil
             activeSystemAudioWarning = nil
+            dismissedSystemAudioWarningMeetingIDs.removeAll()
+            clearSystemAudioReconnectFeedback()
         }
     }
 
@@ -10033,14 +10666,22 @@ public final class MuesliController: NSObject {
         syncAppState()
     }
 
+    private func syncMeetingAudioWarningState() {
+        appState.activeMeetingAudioWarning = activeMeetingAudioWarning
+        appState.completedMeetingAudioWarning = completedMeetingAudioWarning
+        appState.isReconnectingMeetingSystemAudio = isReconnectingMeetingSystemAudio
+    }
+
     private func presentSystemAudioPermissionWarning(meetingID: Int64) {
         meetingSystemAudioPermissionDenied.insert(meetingID)
+        guard !dismissedSystemAudioWarningMeetingIDs.contains(meetingID) else { return }
         activeSystemAudioWarning = ActiveMeetingAudioWarning(
             meetingID: meetingID,
             message: "System audio permission is off — only your microphone will be recorded until enabled.",
-            action: .openSystemAudioSettings
+            action: .openSystemAudioSettings,
+            isDismissible: true
         )
-        syncAppState()
+        syncMeetingAudioWarningState()
         let promptID = "meeting-system-audio-permission-\(meetingID)"
         if !meetingNotification.isVisible {
             _ = meetingNotification.show(
@@ -10059,6 +10700,7 @@ public final class MuesliController: NSObject {
     private func updateSystemAudioSilenceWarning(meetingID: Int64, owner: ObjectIdentifier, isSilent: Bool) {
         let promptID = "meeting-system-audio-silent-\(meetingID)"
         if isSilent {
+            guard !dismissedSystemAudioWarningMeetingIDs.contains(meetingID) else { return }
             // Preserve a more specific permission warning if already active.
             if activeSystemAudioWarning?.meetingID == meetingID,
                activeSystemAudioWarning?.action == .openSystemAudioSettings {
@@ -10067,9 +10709,10 @@ public final class MuesliController: NSObject {
             activeSystemAudioWarning = ActiveMeetingAudioWarning(
                 meetingID: meetingID,
                 message: "No other participants' audio detected yet. Check System Audio permission or your output device.",
-                action: .reconnectSystemAudio
+                action: .reconnectSystemAudio,
+                isDismissible: true
             )
-            syncAppState()
+            syncMeetingAudioWarningState()
             if !meetingNotification.isVisible {
                 _ = meetingNotification.show(
                     promptID: promptID,
@@ -10083,9 +10726,16 @@ public final class MuesliController: NSObject {
                 )
             }
         } else {
-            if activeSystemAudioWarning?.meetingID == meetingID {
+            let clearedWarning = activeSystemAudioWarning?.meetingID == meetingID
+            let clearedFeedback = isReconnectingMeetingSystemAudio
+            if clearedWarning {
                 activeSystemAudioWarning = nil
-                syncAppState()
+            }
+            if clearedFeedback {
+                clearSystemAudioReconnectFeedback()
+            }
+            if clearedWarning || clearedFeedback {
+                syncMeetingAudioWarningState()
             }
             if meetingNotification.currentPromptID == promptID
                 || meetingNotification.currentPromptID == "meeting-system-audio-permission-\(meetingID)" {
@@ -10100,14 +10750,76 @@ public final class MuesliController: NSObject {
               capture.session.capturePhase == .capturing else { return false }
         if let meetingID, capture.id != meetingID { return false }
         if let owner, ObjectIdentifier(capture.session) != owner { return false }
-        return capture.session.reconnectSystemAudio()
+        let accepted = capture.session.reconnectSystemAudio()
+        if accepted {
+            let captureOwner = ObjectIdentifier(capture.session)
+            let captureID = capture.id
+            clearSystemAudioReconnectFeedback()
+            isReconnectingMeetingSystemAudio = true
+            syncMeetingAudioWarningState()
+            systemAudioReconnectFeedbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled, let self else { return }
+                guard let current = self.meetingCapture,
+                      ObjectIdentifier(current.session) == captureOwner,
+                      current.id == captureID else { return }
+                self.clearSystemAudioReconnectFeedback()
+                self.syncMeetingAudioWarningState()
+            }
+        }
+        return accepted
+    }
+
+    func dismissActiveMeetingAudioWarning(meetingID: Int64) {
+        guard activeSystemAudioWarning?.meetingID == meetingID else { return }
+        dismissedSystemAudioWarningMeetingIDs.insert(meetingID)
+        activeSystemAudioWarning = nil
+        clearSystemAudioReconnectFeedback()
+        if let promptID = meetingNotification.currentPromptID,
+           promptID == "meeting-system-audio-silent-\(meetingID)"
+            || promptID == "meeting-system-audio-permission-\(meetingID)" {
+            meetingNotification.close()
+        }
+        syncMeetingAudioWarningState()
     }
 
     func dismissCompletedMeetingAudioWarning(meetingID: Int64) {
         guard completedMeetingAudioWarning?.meetingID == meetingID else { return }
         completedMeetingAudioWarning = nil
-        syncAppState()
+        syncMeetingAudioWarningState()
     }
+
+    #if DEBUG
+    func testingPresentSystemAudioPermissionWarning(meetingID: Int64) {
+        presentSystemAudioPermissionWarning(meetingID: meetingID)
+    }
+
+    func testingUpdateSystemAudioSilenceWarning(meetingID: Int64, isSilent: Bool) {
+        updateSystemAudioSilenceWarning(meetingID: meetingID, owner: ObjectIdentifier(self), isSilent: isSilent)
+    }
+
+    func testingSetRecordingWriteWarning(meetingID: Int64, message: String) {
+        activeRecordingWriteWarning = ActiveMeetingAudioWarning(meetingID: meetingID, message: message)
+        syncMeetingAudioWarningState()
+    }
+
+    func testingBeginSystemAudioReconnectFeedback(duration: Duration = .seconds(2.5)) {
+        clearSystemAudioReconnectFeedback()
+        isReconnectingMeetingSystemAudio = true
+        syncMeetingAudioWarningState()
+        systemAudioReconnectFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            self.clearSystemAudioReconnectFeedback()
+            self.syncMeetingAudioWarningState()
+        }
+    }
+
+    func testingClearActiveMeetingAudioWarnings(for meetingID: Int64) {
+        clearActiveMeetingAudioWarnings(for: meetingID)
+        syncMeetingAudioWarningState()
+    }
+    #endif
 
     /// Freeze the choice and lock the picker synchronously, before stop awaits any work.
     func lockMeetingTemplateForProcessing(id: Int64) -> MeetingTemplateSnapshot? {
@@ -10132,8 +10844,14 @@ public final class MuesliController: NSObject {
         if !preservingCalendarSwitch { pendingCalendarRecordingSwitch = nil }
         meetingRecordingHotkeyMonitor.cancelToggleMode()
         guard let sessionToStop = activeMeetingSession else { return }
+        let stoppedSessionOwner = ObjectIdentifier(sessionToStop)
+        let stoppedLiveTranscriptGeneration = liveMeetingTranscriptGeneration
         meetingStartAttempt?.task.cancel()
         meetingStartAttempt = nil
+        importTask?.cancel()
+        importTask = nil
+        importFileID = nil
+        indicator.hideLoading()
 
         disarmMeetingAutoStop()
         meetingEndTimer?.invalidate()
@@ -10260,21 +10978,58 @@ public final class MuesliController: NSObject {
                     preparedRecordingSave = await self.prepareMeetingRecordingSave(for: result, saveDecision: recordingSaveDecision)
                 }
                 let persistenceResult = try await MainActor.run {
-                    try self.persistCompletedMeetingResultAndDispatchHook(
-                        result,
-                        existingMeetingID: liveMeetingID,
-                        preparedRecordingSave: preparedRecordingSave
+                    let currentConsent = self.currentScreenContextConsentState()
+                    let newSessionConsentValid = ScreenContextConsentState.isCapturedConsentValid(
+                        capturedGeneration: stopped.screenContextConsentGeneration,
+                        currentState: currentConsent
                     )
+                    let priorMeetingRecord = isResumedMeeting
+                        ? liveMeetingID.flatMap { self.meeting(id: $0) }
+                        : nil
+                    let preserveExistingVisualContext = isResumedMeeting && !newSessionConsentValid
+                    var resultToPersist = Self.sanitizedResultForFinalConsent(
+                        result,
+                        priorMeetingNotes: priorMeetingRecord?.formattedNotes,
+                        currentConsentState: currentConsent
+                    )
+                    resultToPersist.visualContext = Self.finalPersistedVisualContext(
+                        resultVisualContext: result.visualContext,
+                        priorMeetingVisualContext: priorMeetingRecord?.visualContext,
+                        newSessionVisualContext: stopped.visualContext,
+                        isResumedMeeting: isResumedMeeting,
+                        capturedConsentGeneration: stopped.screenContextConsentGeneration,
+                        currentConsentState: currentConsent
+                    )
+                    let saved = try self.persistCompletedMeetingResultAndDispatchHook(
+                        resultToPersist,
+                        existingMeetingID: liveMeetingID,
+                        preparedRecordingSave: preparedRecordingSave,
+                        deferSpeakerMetadataPersistence: true,
+                        preserveExistingVisualContext: preserveExistingVisualContext
+                    )
+                    if let liveMeetingID {
+                        self.clearPendingResumeIfOwned(
+                            meetingID: liveMeetingID,
+                            sessionOwner: stoppedSessionOwner
+                        )
+                    }
+                    return (saved: saved, persistedResult: resultToPersist)
                 }
-                completedMeetingID = persistenceResult.meetingID
+                await self.persistCompletedMeetingSpeakerMetadataOffMain(
+                    meetingID: persistenceResult.saved.meetingID,
+                    expectedRawTranscript: persistenceResult.persistedResult.rawTranscript,
+                    attributions: persistenceResult.persistedResult.speakerAttributions,
+                    discoveredParticipants: persistenceResult.persistedResult.discoveredParticipants
+                )
+                completedMeetingID = persistenceResult.saved.meetingID
                 if deferredRetentionDecision, let path = preparedRecordingSave.path {
-                    self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.meetingID, path: path, title: result.title)
+                    self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.saved.meetingID, path: path, title: result.title)
                 }
                 var meetingFinishedFields: [AnalyticsField: AnalyticsValue] = [.saved: .yes]
                 if let systemAudioStatus = result.systemAudioCaptureStatus {
                     meetingFinishedFields[.system_audio_status] = systemAudioStatus
                 }
-                analytics?.finish(persistenceResult.recordingSaveError == nil ? .success : .partial,
+                analytics?.finish(persistenceResult.saved.recordingSaveError == nil ? .success : .partial,
                     fields: meetingFinishedFields)
                 let shouldShowPostMeetingSystemAudioNotice: Bool = {
                     guard !isResumedMeeting,
@@ -10294,7 +11049,7 @@ public final class MuesliController: NSObject {
                 if shouldShowPostMeetingSystemAudioNotice {
                     await MainActor.run {
                         self.completedMeetingAudioWarning = ActiveMeetingAudioWarning(
-                            meetingID: persistenceResult.meetingID,
+                            meetingID: persistenceResult.saved.meetingID,
                             message: "Only your microphone was recorded in this meeting — no system audio was captured.",
                             action: .openSystemAudioSettings
                         )
@@ -10302,7 +11057,7 @@ public final class MuesliController: NSObject {
                     }
                 } else if isResumedMeeting, result.systemAudioCaptureStatus == .active {
                     await MainActor.run {
-                        if self.completedMeetingAudioWarning?.meetingID == persistenceResult.meetingID {
+                        if self.completedMeetingAudioWarning?.meetingID == persistenceResult.saved.meetingID {
                             self.completedMeetingAudioWarning = nil
                             self.syncAppState()
                         }
@@ -10311,7 +11066,7 @@ public final class MuesliController: NSObject {
                 if let path = preparedRecordingSave.path, !deferredRetentionDecision {
                     try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path)))
                 }
-                if let recordingSaveError = persistenceResult.recordingSaveError {
+                if let recordingSaveError = persistenceResult.saved.recordingSaveError {
                     await MainActor.run {
                         self.recordDiagnosticIncident(
                             kind: .meetingRecordingSaveFailed,
@@ -10346,17 +11101,31 @@ public final class MuesliController: NSObject {
             await MainActor.run {
                 self.removeMeetingProcessing(processingID: processingID)
                 self.backgroundMeetingProcessingCount -= 1
+                let ownsMeetingState = self.stopCleanupOwnsMeetingState(
+                    meetingID: liveMeetingID,
+                    stoppedSessionOwner: stoppedSessionOwner
+                )
                 if let failedLiveMeetingID {
-                    self.resolveLiveMeetingAfterStopFailure(id: failedLiveMeetingID, retainedRecordingPath: earlyRecordingSave?.path)
+                    if ownsMeetingState {
+                        self.resolveLiveMeetingAfterStopFailure(id: failedLiveMeetingID, retainedRecordingPath: earlyRecordingSave?.path)
+                    }
                 } else if let liveMeetingID {
-                    // Resume merged + persisted successfully — drop the prior-transcript marker.
-                    self.pendingResumePriorTranscript[liveMeetingID] = nil
+                    // Resume merged + persisted successfully — drop the prior-transcript marker only if still owned by this stop.
+                    self.clearPendingResumeIfOwned(
+                        meetingID: liveMeetingID,
+                        sessionOwner: stoppedSessionOwner
+                    )
                 }
                 self.reconcileFinishedMeetingPresentation()
                 self.endMeetingActivity()
                 self.historyWindowController?.reload()
                 self.syncAppState()
-                self.clearLiveMeetingTranscript(ownerID: liveMeetingID)
+                if ownsMeetingState {
+                    self.clearLiveMeetingTranscript(
+                        ownerID: liveMeetingID,
+                        generation: stoppedLiveTranscriptGeneration
+                    )
+                }
                 if let meetingResult {
                     self.cleanupTemporaryMeetingAudioFiles(for: meetingResult)
                 }
@@ -10419,10 +11188,188 @@ public final class MuesliController: NSObject {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
+    nonisolated static func discoveredParticipantDrafts(
+        meetingID: Int64,
+        from candidates: [SpeakerRosterCandidate]
+    ) -> [MeetingParticipantDraft] {
+        candidates.compactMap { candidate in
+            guard !candidate.isSelf else { return nil }
+            let trimmedName = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { return nil }
+            let normalizedEmail = candidate.email?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let identifier: String
+            if let normalizedEmail, normalizedEmail.contains("@") {
+                identifier = "ocr:email:\(normalizedEmail)"
+            } else {
+                let slug = trimmedName
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                    .split(whereSeparator: \.isWhitespace)
+                    .joined(separator: "-")
+                identifier = "ocr:meeting:\(meetingID):name:\(slug)"
+            }
+            return MeetingParticipantDraft(
+                participantIdentifier: identifier,
+                displayName: trimmedName,
+                emailAddress: normalizedEmail,
+                personID: candidate.personID
+            )
+        }
+    }
+
+    nonisolated static func resolvedInitialSpeakerCandidate(
+        presented: MeetingCandidate?,
+        recent: MeetingCandidate?,
+        title: String,
+        calendarEventID: String?
+    ) -> MeetingCandidate? {
+        if let presented {
+            if calendarEventID == nil || isSpeakerCandidateCompatible(presented, title: title) {
+                return presented
+            }
+            return nil
+        }
+        guard let recent else { return nil }
+        return isSpeakerCandidateCompatible(recent, title: title) ? recent : nil
+    }
+
+    private nonisolated static func isSpeakerCandidateCompatible(
+        _ candidate: MeetingCandidate,
+        title: String
+    ) -> Bool {
+        let normalizedTitle = normalizedCandidateTitle(title)
+        guard !normalizedTitle.isEmpty, normalizedTitle != "meeting" else {
+            return true
+        }
+        guard let rawCandidateTitle = candidate.meetingTitle else {
+            return true
+        }
+        let normalizedCandidate = normalizedCandidateTitle(rawCandidateTitle)
+        let platformName = normalizedCandidateTitle(candidate.platform.displayName)
+        let appName = normalizedCandidateTitle(candidate.appName)
+        guard !normalizedCandidate.isEmpty,
+              normalizedCandidate != "meeting",
+              normalizedCandidate != platformName,
+              normalizedCandidate != appName else {
+            return true
+        }
+        return normalizedCandidate == normalizedTitle
+            || normalizedCandidate.contains(normalizedTitle)
+            || normalizedTitle.contains(normalizedCandidate)
+    }
+
+    private nonisolated static func normalizedCandidateTitle(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    func ownsPendingResume(meetingID: Int64, sessionOwner: ObjectIdentifier) -> Bool {
+        guard pendingResumePriorTranscript[meetingID] != nil else { return false }
+        guard let currentOwner = pendingResumeSessionOwner[meetingID] else { return true }
+        return currentOwner == sessionOwner
+    }
+
+    @discardableResult
+    func clearPendingResumeIfOwned(meetingID: Int64, sessionOwner: ObjectIdentifier) -> Bool {
+        guard ownsPendingResume(meetingID: meetingID, sessionOwner: sessionOwner) else { return false }
+        pendingResumePriorTranscript[meetingID] = nil
+        pendingResumeSessionOwner[meetingID] = nil
+        return true
+    }
+
+    func stopCleanupOwnsMeetingState(meetingID: Int64?, stoppedSessionOwner: ObjectIdentifier) -> Bool {
+        guard let meetingID else { return true }
+        if let capture = meetingCapture,
+           capture.id == meetingID,
+           ObjectIdentifier(capture.session) != stoppedSessionOwner {
+            return false
+        }
+        if let currentResumeOwner = pendingResumeSessionOwner[meetingID],
+           currentResumeOwner != stoppedSessionOwner {
+            return false
+        }
+        return true
+    }
+
+    #if DEBUG
+    func testingRegisterPendingResume(meetingID: Int64, priorTranscript: String, sessionOwner: ObjectIdentifier) {
+        pendingResumePriorTranscript[meetingID] = priorTranscript
+        pendingResumeSessionOwner[meetingID] = sessionOwner
+    }
+    #endif
+
+    @discardableResult
+    func persistCompletedMeetingSpeakerMetadataOffMain(
+        meetingID: Int64,
+        expectedRawTranscript: String,
+        attributions: [MeetingSpeakerAttribution],
+        discoveredParticipants: [SpeakerRosterCandidate]
+    ) async -> SpeakerAttributionPersistenceOutcome {
+        guard !attributions.isEmpty || !discoveredParticipants.isEmpty else {
+            return SpeakerAttributionPersistenceOutcome(committedAttribution: false, addedParticipants: 0)
+        }
+        let databaseURL = dictationStore.resolvedDatabaseURL
+        let discoveredDrafts = Self.discoveredParticipantDrafts(
+            meetingID: meetingID,
+            from: discoveredParticipants
+        )
+        let outcome = await Task.detached(priority: .utility) { () -> SpeakerAttributionPersistenceOutcome in
+            let store = DictationStore(databaseURL: databaseURL)
+            var committedAttribution = false
+            if !attributions.isEmpty {
+                do {
+                    let didApply = try store.applyAutomaticSpeakerAttribution(
+                        meetingID: meetingID,
+                        expectedRawTranscript: expectedRawTranscript,
+                        updatedRawTranscript: expectedRawTranscript,
+                        attributions: attributions
+                    )
+                    guard didApply else {
+                        return SpeakerAttributionPersistenceOutcome(committedAttribution: false, addedParticipants: 0)
+                    }
+                    committedAttribution = true
+                } catch {
+                    fputs("[muesli-native] failed to save speaker attributions for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                }
+            }
+            guard !discoveredDrafts.isEmpty else {
+                return SpeakerAttributionPersistenceOutcome(committedAttribution: committedAttribution, addedParticipants: 0)
+            }
+            do {
+                let added = try store.attachDiscoveredMeetingParticipants(
+                    meetingID: meetingID,
+                    participants: discoveredDrafts,
+                    expectedRawTranscript: expectedRawTranscript
+                )
+                return SpeakerAttributionPersistenceOutcome(committedAttribution: committedAttribution, addedParticipants: added)
+            } catch {
+                fputs("[muesli-native] failed to attach OCR-discovered participants for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                return SpeakerAttributionPersistenceOutcome(committedAttribution: committedAttribution, addedParticipants: 0)
+            }
+        }.value
+        if outcome.committedAttribution {
+            notificationCenter.post(
+                name: .meetingSpeakerAttributionsDidChange,
+                object: meetingID,
+                userInfo: ["meetingID": meetingID]
+            )
+        }
+        if outcome.addedParticipants > 0 {
+            notificationCenter.post(name: .meetingParticipantsDidChange, object: meetingID)
+            scheduleICloudSyncAfterLocalChange()
+        }
+        return outcome
+    }
+
     func persistCompletedMeetingResult(
         _ result: MeetingSessionResult,
         existingMeetingID: Int64? = nil,
-        preparedRecordingSave: PreparedMeetingRecordingSave
+        preparedRecordingSave: PreparedMeetingRecordingSave,
+        deferSpeakerMetadataPersistence: Bool = false,
+        preserveExistingVisualContext: Bool = false
     ) throws -> CompletedMeetingPersistenceResult {
         let meetingID: Int64
         let savedRecordingPath = preparedRecordingSave.path
@@ -10449,7 +11396,8 @@ public final class MuesliController: NSObject {
                 selectedTemplateName: result.templateSnapshot.name,
                 selectedTemplateKind: result.templateSnapshot.kind,
                 selectedTemplatePrompt: result.templateSnapshot.prompt,
-                visualContext: result.visualContext
+                visualContext: result.visualContext,
+                preserveExistingVisualContext: preserveExistingVisualContext
             )
             meetingID = existingMeetingID
             clearCachedMeetingManualNotes(id: existingMeetingID)
@@ -10471,6 +11419,20 @@ public final class MuesliController: NSObject {
                 selectedTemplatePrompt: result.templateSnapshot.prompt,
                 visualContext: result.visualContext
             )
+        }
+        if !deferSpeakerMetadataPersistence,
+           (!result.speakerAttributions.isEmpty || !result.discoveredParticipants.isEmpty) {
+            let attributions = result.speakerAttributions
+            let discovered = result.discoveredParticipants
+            let expectedRawTranscript = result.rawTranscript
+            Task { @MainActor [weak self] in
+                await self?.persistCompletedMeetingSpeakerMetadataOffMain(
+                    meetingID: meetingID,
+                    expectedRawTranscript: expectedRawTranscript,
+                    attributions: attributions,
+                    discoveredParticipants: discovered
+                )
+            }
         }
         scheduleICloudSyncAfterLocalChange()
         return CompletedMeetingPersistenceResult(meetingID: meetingID, recordingSaveError: recordingSaveError)
@@ -10504,12 +11466,16 @@ public final class MuesliController: NSObject {
     func persistCompletedMeetingResultAndDispatchHook(
         _ result: MeetingSessionResult,
         existingMeetingID: Int64? = nil,
-        preparedRecordingSave: PreparedMeetingRecordingSave
+        preparedRecordingSave: PreparedMeetingRecordingSave,
+        deferSpeakerMetadataPersistence: Bool = false,
+        preserveExistingVisualContext: Bool = false
     ) throws -> CompletedMeetingPersistenceResult {
         let persistenceResult = try persistCompletedMeetingResult(
             result,
             existingMeetingID: existingMeetingID,
-            preparedRecordingSave: preparedRecordingSave
+            preparedRecordingSave: preparedRecordingSave,
+            deferSpeakerMetadataPersistence: deferSpeakerMetadataPersistence,
+            preserveExistingVisualContext: preserveExistingVisualContext
         )
         meetingHookDispatcher.dispatchCompletedMeetingHook(
             meetingID: persistenceResult.meetingID,
@@ -10559,10 +11525,18 @@ public final class MuesliController: NSObject {
             .flatMap { ISO8601DateFormatter().date(from: $0.startTime) }
         let accumulatedDuration = (originalMeeting?.durationSeconds ?? 0) + result.durationSeconds
         // Persisting the resumed session's context alone would overwrite what
-        // earlier sessions of this meeting captured.
-        let mergedVisualContext = MeetingResumePolicy.combinedResumeVisualContext(
+        // earlier sessions of this meeting captured; merge screen context and
+        // call-window OCR timelines separately under one header, and never leak
+        // new visual/OCR context when consent was withdrawn (including off -> on).
+        let initialConsent = currentScreenContextConsentState()
+        let newSessionConsentValid = ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: result.screenContextConsentGeneration,
+            currentState: initialConsent
+        )
+        let resolvedVisual = Self.resolvedResumeVisualContext(
             prior: originalMeeting?.visualContext,
-            new: result.visualContext
+            new: newSessionConsentValid ? result.visualContext : nil,
+            enableScreenContext: initialConsent.enabled
         )
 
         guard MeetingResumePolicy.hasNewTranscriptContent(prior: prior, new: result.rawTranscript) else {
@@ -10571,37 +11545,217 @@ public final class MuesliController: NSObject {
                 durationSeconds: accumulatedDuration,
                 rawTranscript: combined,
                 formattedNotes: originalMeeting?.formattedNotes ?? result.formattedNotes,
-                visualContext: mergedVisualContext
+                visualContext: resolvedVisual.persisted,
+                replaceVisualContext: true,
+                screenContextConsentGeneration: newSessionConsentValid ? result.screenContextConsentGeneration : nil,
+                replaceScreenContextConsentGeneration: true
             )
         }
 
         let participantNames = await summaryParticipantNames(meetingID: meetingID)
+        let summaryStartConsent = currentScreenContextConsentState()
+        let summaryConsentGeneration: UInt64? = summaryStartConsent.enabled ? summaryStartConsent.generation : nil
+        let isScreenContextStillValid = Self.makeScreenContextValidityCheck(
+            capturedGeneration: summaryConsentGeneration,
+            consentStateProvider: makeScreenContextConsentProvider()
+        )
+        let newSessionAllowedForSummary = ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: result.screenContextConsentGeneration,
+            currentState: summaryStartConsent
+        )
+        let effectiveNewRawTranscript: String
+        let effectiveAttributions: [MeetingSpeakerAttribution]
+        let effectiveDiscovered: [SpeakerRosterCandidate]
+        if result.usedScreenContextInSummary && !ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: result.summaryScreenContextConsentGeneration,
+            currentState: summaryStartConsent
+        ) {
+            effectiveNewRawTranscript = result.unattributedRawTranscript ?? result.rawTranscript
+            effectiveAttributions = []
+            effectiveDiscovered = []
+        } else {
+            effectiveNewRawTranscript = result.rawTranscript
+            effectiveAttributions = result.speakerAttributions
+            effectiveDiscovered = result.discoveredParticipants
+        }
+        let effectiveCombined = MeetingResumePolicy.combinedResumeTranscript(prior: prior, new: effectiveNewRawTranscript)
+        let unattributedCombined = MeetingResumePolicy.combinedResumeTranscript(
+            prior: prior,
+            new: result.unattributedRawTranscript ?? result.rawTranscript
+        )
         let regeneratedNotes: String
+        var resumeSummaryUsedScreenContext = false
+        var resumeSummaryConsentGeneration: UInt64? = nil
         do {
-            regeneratedNotes = try await MeetingSummaryClient.summarize(
-                transcript: combined,
+            let liveVisual = Self.resolvedResumeVisualContext(
+                prior: originalMeeting?.visualContext,
+                new: newSessionAllowedForSummary ? result.visualContext : nil,
+                enableScreenContext: isScreenContextStillValid()
+            )
+            let didDispatchResumeScreenContext = liveVisual.promptScreenContext != nil || liveVisual.promptCallScreenOCR != nil
+            let candidateNotes = try await MeetingSummaryClient.summarize(
+                transcript: effectiveCombined,
                 meetingTitle: result.title,
                 config: config,
                 template: result.templateSnapshot,
                 existingNotes: originalMeeting.flatMap(Self.notesContextForResummary),
                 manualNotesToRetain: manualNotes,
                 participantNames: participantNames,
-                visualContext: mergedVisualContext
+                visualContext: liveVisual.promptScreenContext,
+                callScreenOCR: liveVisual.promptCallScreenOCR,
+                isScreenContextAllowed: isScreenContextStillValid
             )
+            if didDispatchResumeScreenContext && !isScreenContextStillValid() {
+                // Consent was revoked while the resume summary request was in flight; regenerate without screen context.
+                regeneratedNotes = try await MeetingSummaryClient.summarize(
+                    transcript: unattributedCombined,
+                    meetingTitle: result.title,
+                    config: config,
+                    template: result.templateSnapshot,
+                    existingNotes: originalMeeting.flatMap(Self.notesContextForResummary),
+                    manualNotesToRetain: manualNotes,
+                    participantNames: participantNames,
+                    visualContext: nil,
+                    callScreenOCR: nil,
+                    isScreenContextAllowed: { false }
+                )
+                resumeSummaryUsedScreenContext = false
+                resumeSummaryConsentGeneration = nil
+            } else {
+                regeneratedNotes = candidateNotes
+                resumeSummaryUsedScreenContext = didDispatchResumeScreenContext
+                resumeSummaryConsentGeneration = didDispatchResumeScreenContext ? summaryConsentGeneration : nil
+            }
         } catch {
             fputs("[muesli-native] resume summary regeneration failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
             regeneratedNotes = MeetingSummaryClient.summaryFailureNotes(
-                transcript: combined,
+                transcript: unattributedCombined,
                 meetingTitle: result.title,
                 error: error
             )
         }
+        let postSummaryConsent = currentScreenContextConsentState()
+        let postSummaryNewAllowed = ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: result.screenContextConsentGeneration,
+            currentState: postSummaryConsent
+        )
+        let postSummaryAttributionAllowed = !result.usedScreenContextInSummary || ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: result.summaryScreenContextConsentGeneration,
+            currentState: postSummaryConsent
+        )
+        let finalVisual = Self.resolvedResumeVisualContext(
+            prior: originalMeeting?.visualContext,
+            new: postSummaryNewAllowed ? result.visualContext : nil,
+            enableScreenContext: postSummaryNewAllowed
+        )
         return result.overriding(
             startTime: originalStart,
             durationSeconds: accumulatedDuration,
-            rawTranscript: combined,
+            rawTranscript: postSummaryAttributionAllowed ? effectiveCombined : unattributedCombined,
             formattedNotes: regeneratedNotes,
-            visualContext: mergedVisualContext
+            visualContext: finalVisual.persisted,
+            replaceVisualContext: true,
+            screenContextConsentGeneration: postSummaryNewAllowed ? result.screenContextConsentGeneration : nil,
+            replaceScreenContextConsentGeneration: true,
+            usedScreenContextInSummary: resumeSummaryUsedScreenContext,
+            summaryScreenContextConsentGeneration: resumeSummaryConsentGeneration,
+            replaceSummaryConsentGeneration: true,
+            unattributedRawTranscript: unattributedCombined,
+            speakerAttributions: postSummaryAttributionAllowed ? effectiveAttributions : [],
+            discoveredParticipants: postSummaryAttributionAllowed ? effectiveDiscovered : []
+        )
+    }
+
+    /// Re-verifies consent for notes and speaker labels derived from a screen-context summary right before persistence.
+    /// If consent was revoked after the response arrived, strips screen-context-derived notes & attributions.
+    nonisolated static func sanitizedResultForFinalConsent(
+        _ result: MeetingSessionResult,
+        priorMeetingNotes: String?,
+        currentConsentState: ScreenContextConsentState
+    ) -> MeetingSessionResult {
+        guard result.usedScreenContextInSummary else { return result }
+        guard !ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: result.summaryScreenContextConsentGeneration,
+            currentState: currentConsentState
+        ) else {
+            return result
+        }
+        let safeTranscript = result.unattributedRawTranscript ?? result.rawTranscript
+        let fallbackNotes: String
+        if let priorMeetingNotes, !priorMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fallbackNotes = priorMeetingNotes
+        } else {
+            fallbackNotes = MeetingSummaryClient.summaryFailureNotes(
+                transcript: safeTranscript,
+                meetingTitle: result.title,
+                error: CancellationError()
+            )
+        }
+        return result.overriding(
+            rawTranscript: safeTranscript,
+            formattedNotes: fallbackNotes,
+            usedScreenContextInSummary: false,
+            summaryScreenContextConsentGeneration: nil,
+            replaceSummaryConsentGeneration: true,
+            speakerAttributions: [],
+            discoveredParticipants: []
+        )
+    }
+
+    nonisolated static func finalPersistedVisualContext(
+        resultVisualContext: String?,
+        priorMeetingVisualContext: String?,
+        newSessionVisualContext: String?,
+        isResumedMeeting: Bool,
+        enableScreenContext: Bool
+    ) -> String? {
+        guard !enableScreenContext else { return resultVisualContext }
+        guard isResumedMeeting else { return nil }
+        return resolvedResumeVisualContext(
+            prior: priorMeetingVisualContext,
+            new: newSessionVisualContext,
+            enableScreenContext: false
+        ).persisted
+    }
+
+    nonisolated static func finalPersistedVisualContext(
+        resultVisualContext: String?,
+        priorMeetingVisualContext: String?,
+        newSessionVisualContext: String?,
+        isResumedMeeting: Bool,
+        capturedConsentGeneration: UInt64?,
+        currentConsentState: ScreenContextConsentState
+    ) -> String? {
+        let isStillValid = ScreenContextConsentState.isCapturedConsentValid(
+            capturedGeneration: capturedConsentGeneration,
+            currentState: currentConsentState
+        )
+        return finalPersistedVisualContext(
+            resultVisualContext: resultVisualContext,
+            priorMeetingVisualContext: priorMeetingVisualContext,
+            newSessionVisualContext: newSessionVisualContext,
+            isResumedMeeting: isResumedMeeting,
+            enableScreenContext: isStillValid
+        )
+    }
+
+    nonisolated static func resolvedResumeVisualContext(
+        prior: String?,
+        new: String?,
+        enableScreenContext: Bool
+    ) -> (persisted: String?, promptScreenContext: String?, promptCallScreenOCR: String?) {
+        let merged = MeetingSpeakerAttributionPipeline.mergeVisualContexts(
+            prior: prior,
+            new: enableScreenContext ? new : nil
+        )
+        guard enableScreenContext else {
+            return (persisted: merged, promptScreenContext: nil, promptCallScreenOCR: nil)
+        }
+        let (screenContext, callScreenOCR) = MeetingSpeakerAttributionPipeline.splitPersistedVisualContext(merged)
+        return (
+            persisted: merged,
+            promptScreenContext: screenContext,
+            promptCallScreenOCR: callScreenOCR
         )
     }
 
@@ -11439,14 +12593,13 @@ public final class MuesliController: NSObject {
         appState.meetingStartStatus = status
     }
 
-    private func updateImportProgressStatus(_ status: String, sessionID: UUID) {
-        guard importTask != nil,
-              importSessionID == sessionID,
-              isStartingMeetingRecording else { return }
+    private func updateImportProgressStatus(_ stage: String, item: AudioFileImportBatch.Item) {
+        guard importFileID == item.id else { return }
+        let status = item.progressLabel(stage)
         updateMeetingStartStatus(status)
         statusBarController?.setStatus(status)
         statusBarController?.refresh()
-        indicator.showLoading(AudioFileImportController.floatingProgressLabel(status))
+        indicator.showLoading(item.progressLabel(AudioFileImportController.floatingProgressLabel(stage)))
     }
 
     private func blockDictationForMeetingActivityIfNeeded() -> Bool {
@@ -11460,6 +12613,7 @@ public final class MuesliController: NSObject {
 
     private func endMeetingActivity() {
         guard backgroundMeetingProcessingCount == 0,
+              !isStartingMeetingRecording,
               activeMeetingSession?.isRecording != true else { return }
         guard let activity = meetingActivity else { return }
         ProcessInfo.processInfo.endActivity(activity)
@@ -11724,6 +12878,11 @@ public final class MuesliController: NSObject {
     }
 
     private func handleMeetingActivityCandidate(_ candidate: MeetingCandidate?) {
+        if let candidate,
+           (isMeetingRecording() || isStartingMeetingRecording),
+           !isStoppingMeetingRecording {
+            meetingCapture?.session.updateMeetingCandidate(candidate)
+        }
         if !activeMeetingAutoStop.isArmed,
            !isMeetingRecording(),
            !isStartingMeetingRecording {

@@ -34,7 +34,8 @@ enum TranscriptFormatter {
         meetingStart: Date,
         conservativeSpeakerAttribution: Bool = false,
         systemSegmentsAreTokenTimed: Bool = false,
-        outputLanguage: String? = nil
+        outputLanguage: String? = nil,
+        speakerLabelOverrides: [String: String] = [:]
     ) -> String {
         // The formatter is intentionally source-agnostic: upstream capture decides
         // which mic/system segments are valid, then this layer only labels/merges.
@@ -60,7 +61,11 @@ enum TranscriptFormatter {
 
         let taggedSystem: [TaggedSegment]
         if let diarizationSegments, !diarizationSegments.isEmpty {
-            let speakerLabelMap = speakerLabelMap(for: diarizationSegments, prefix: "Speaker")
+            let speakerLabelMap = speakerLabelMap(
+                for: diarizationSegments,
+                prefix: "Speaker",
+                overrides: speakerLabelOverrides
+            )
 
             // Only token-timed input holds word fragments. Completed chunks are
             // trimmed, so neighboring replies would look like fragments of one word.
@@ -104,17 +109,25 @@ enum TranscriptFormatter {
         }.joined(separator: "\n")
     }
 
-    /// Raw diarizer ID → "<prefix> 1", "<prefix> 2", … in first-appearance order.
+    /// Raw diarizer ID → overridden display name or "<prefix> 1", "<prefix> 2", … in first-appearance order.
+    /// Keeps ordinal numbering deterministic even when earlier speakers are overridden.
     private static func speakerLabelMap(
         for diarizationSegments: [TimedSpeakerSegment],
-        prefix: String
+        prefix: String,
+        overrides: [String: String] = [:]
     ) -> [String: String] {
         var labelMap: [String: String] = [:]
         var nextSpeakerNumber = 1
         for seg in diarizationSegments.sorted(by: { $0.startTimeSeconds < $1.startTimeSeconds }) {
             if labelMap[seg.speakerId] == nil {
-                labelMap[seg.speakerId] = "\(prefix) \(nextSpeakerNumber)"
+                let defaultLabel = "\(prefix) \(nextSpeakerNumber)"
                 nextSpeakerNumber += 1
+                if let rawOverride = overrides[seg.speakerId] {
+                    let override = SpeakerTranscriptRewriter.sanitizeReplacementLabel(rawOverride)
+                    labelMap[seg.speakerId] = override.isEmpty ? defaultLabel : override
+                } else {
+                    labelMap[seg.speakerId] = defaultLabel
+                }
             }
         }
         return labelMap
@@ -347,4 +360,29 @@ enum TranscriptFormatter {
 private struct TaggedSegment {
     let segment: SpeechSegment
     let speaker: String
+}
+
+extension SpeakerNameResolver {
+    /// Convenience bridge accepting FluidAudio's `TimedSpeakerSegment` directly from `MuesliNativeApp`.
+    static func resolveSpeakers(
+        segments: [TimedSpeakerSegment],
+        observations: [SpeakerVisualObservation],
+        roster: [SpeakerRosterCandidate],
+        existingAttributions: [MeetingSpeakerAttribution] = []
+    ) -> [String: MeetingSpeakerAttribution] {
+        let intervals = segments.map {
+            SpeakerDiarizationInterval(
+                speakerId: $0.speakerId,
+                startTimeSeconds: Double($0.startTimeSeconds),
+                endTimeSeconds: Double($0.endTimeSeconds),
+                qualityScore: $0.qualityScore
+            )
+        }
+        return resolveSpeakers(
+            segments: intervals,
+            observations: observations,
+            roster: roster,
+            existingAttributions: existingAttributions
+        )
+    }
 }

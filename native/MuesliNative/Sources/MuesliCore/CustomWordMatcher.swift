@@ -13,21 +13,25 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
     public var aliases: [String]
     public var replacement: String?
     public var matchingThreshold: Double
+    public var importSource: String?
 
     enum CodingKeys: String, CodingKey {
         case id, kind
         case word, aliases
         case replacement
         case matchingThreshold = "matching_threshold"
+        case importSource = "import_source"
     }
 
-    public init(id: UUID = UUID(), word: String, replacement: String? = nil, matchingThreshold: Double = 0.85, aliases: [String] = [], kind: Kind? = nil) {
+    public init(id: UUID = UUID(), word: String, replacement: String? = nil, matchingThreshold: Double = 0.85, aliases: [String] = [], kind: Kind? = nil, importSource: String? = nil) {
         self.kind = kind ?? (replacement == "" ? .shortcut : .vocabulary)
         self.id = id
         self.aliases = aliases
         self.word = word
         self.replacement = replacement
         self.matchingThreshold = Self.clampedThreshold(matchingThreshold)
+        let trimmedSource = importSource?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.importSource = (trimmedSource?.isEmpty == false) ? trimmedSource : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -38,6 +42,9 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         replacement = try c.decodeIfPresent(String.self, forKey: .replacement)
         kind = (try? c.decode(Kind.self, forKey: .kind)) ?? (replacement == "" ? .shortcut : .vocabulary)
         matchingThreshold = Self.clampedThreshold(try c.decodeIfPresent(Double.self, forKey: .matchingThreshold) ?? 0.85)
+        let decodedSource = try c.decodeIfPresent(String.self, forKey: .importSource)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        importSource = (decodedSource?.isEmpty == false) ? decodedSource : nil
     }
 
     /// Older spelling pairs store the mishearing in word and the preferred spelling in replacement.
@@ -46,7 +53,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         let source = word.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !target.isEmpty, source.caseInsensitiveCompare(target) != .orderedSame else { return nil }
-        var preferred = CustomWord(id: id, word: replacement, matchingThreshold: matchingThreshold)
+        var preferred = CustomWord(id: id, word: replacement, matchingThreshold: matchingThreshold, importSource: importSource)
         preferred.addAliases([source] + aliases)
         return preferred
     }
@@ -70,6 +77,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         if kind == .vocabulary || matchingThreshold != 0.85 {
             try c.encode(matchingThreshold, forKey: .matchingThreshold)
         }
+        try c.encodeIfPresent(importSource, forKey: .importSource)
     }
 
     public var displayLabel: String {
