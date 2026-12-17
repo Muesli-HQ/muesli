@@ -20,6 +20,41 @@ struct SpeakerRenameSuggestion: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+enum SpeakerRenameSuggestionStatus: Equatable, Sendable {
+    case selectable
+    case current
+    case conflicting(String)
+    case invalid(String)
+
+    var isSelectable: Bool {
+        self == .selectable
+    }
+
+    var badgeText: String? {
+        switch self {
+        case .selectable:
+            return nil
+        case .current:
+            return "Current"
+        case .conflicting:
+            return "In use"
+        case .invalid:
+            return "Invalid"
+        }
+    }
+
+    func helpText(for displayName: String) -> String {
+        switch self {
+        case .selectable:
+            return "Rename speaker to \(displayName)"
+        case .current:
+            return "Current speaker label"
+        case .conflicting(let message), .invalid(let message):
+            return message
+        }
+    }
+}
+
 struct SpeakerRenameContext: Equatable, Sendable {
     let currentLabel: String
     let provenanceLabel: String?
@@ -27,6 +62,7 @@ struct SpeakerRenameContext: Equatable, Sendable {
     let canReject: Bool
     let suggestedParticipants: [SpeakerRenameSuggestion]
     let otherSpeakerLabels: Set<String>
+    let requiresUntimestampedRecognition: Bool
 
     static let collisionErrorMessage = "That speaker name is already used in this transcript."
 
@@ -36,7 +72,8 @@ struct SpeakerRenameContext: Equatable, Sendable {
         fallbackLabel: String? = nil,
         canReject: Bool = false,
         suggestedParticipants: [SpeakerRenameSuggestion] = [],
-        otherSpeakerLabels: Set<String> = []
+        otherSpeakerLabels: Set<String> = [],
+        requiresUntimestampedRecognition: Bool = false
     ) {
         self.currentLabel = currentLabel
         self.provenanceLabel = provenanceLabel
@@ -44,6 +81,7 @@ struct SpeakerRenameContext: Equatable, Sendable {
         self.canReject = canReject
         self.suggestedParticipants = suggestedParticipants
         self.otherSpeakerLabels = otherSpeakerLabels
+        self.requiresUntimestampedRecognition = requiresUntimestampedRecognition
     }
 
     static func isGenericSpeakerLabel(_ label: String) -> Bool {
@@ -122,18 +160,48 @@ struct SpeakerRenameContext: Equatable, Sendable {
     func validationMessage(for draft: String) -> String? {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let invalidMessage = SpeakerTranscriptRewriter.validateSpeakerLabel(draft) {
+        if let invalidMessage = SpeakerTranscriptRewriter.speakerLabelValidationError(
+            for: draft,
+            currentLabel: currentLabel,
+            requiresUntimestampedRecognition: requiresUntimestampedRecognition
+        ) {
             return invalidMessage
         }
         return collisionMessage(for: draft)
     }
 
     func canApply(draft: String) -> Bool {
-        guard SpeakerTranscriptRewriter.validateSpeakerLabel(draft) == nil else { return false }
+        guard SpeakerTranscriptRewriter.speakerLabelValidationError(
+            for: draft,
+            currentLabel: currentLabel,
+            requiresUntimestampedRecognition: requiresUntimestampedRecognition
+        ) == nil else { return false }
         let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(draft)
         guard !sanitized.isEmpty else { return false }
         guard sanitized != trimmedCurrentLabel else { return false }
         return collisionMessage(for: sanitized) == nil
+    }
+
+    func suggestionStatus(for suggestion: SpeakerRenameSuggestion) -> SpeakerRenameSuggestionStatus {
+        let trimmed = suggestion.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let invalidMessage = SpeakerTranscriptRewriter.speakerLabelValidationError(
+            for: trimmed,
+            currentLabel: currentLabel,
+            requiresUntimestampedRecognition: requiresUntimestampedRecognition
+        ) {
+            return .invalid(invalidMessage)
+        }
+        if let collision = collisionMessage(for: trimmed) {
+            return .conflicting(collision)
+        }
+        let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(trimmed)
+        if sanitized == trimmedCurrentLabel {
+            return .current
+        }
+        guard canApply(draft: trimmed) else {
+            return .invalid("Speaker name cannot be applied.")
+        }
+        return .selectable
     }
 
     func resolvedSubmission(for draft: String) -> (name: String, personID: String?)? {
@@ -345,10 +413,8 @@ struct SpeakerRenamePopover: View {
 
     private func suggestionRow(_ suggestion: SpeakerRenameSuggestion) -> some View {
         let subtitle = suggestion.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validationError = context.validationMessage(for: suggestion.displayName)
-        let isConflicting = context.collisionMessage(for: suggestion.displayName) != nil
-        let isInvalid = validationError != nil && !isConflicting
-        let isUnavailable = validationError != nil
+        let status = context.suggestionStatus(for: suggestion)
+        let isUnavailable = !status.isSelectable || !context.canApply(draft: suggestion.displayName)
         return Button {
             applySuggestion(suggestion)
         } label: {
@@ -376,12 +442,8 @@ struct SpeakerRenamePopover: View {
 
                 Spacer(minLength: 0)
 
-                if isConflicting {
-                    Text("In use")
-                        .font(MuesliTheme.metadata())
-                        .foregroundStyle(MuesliTheme.textTertiary)
-                } else if isInvalid {
-                    Text("Invalid")
+                if let badgeText = status.badgeText {
+                    Text(badgeText)
                         .font(MuesliTheme.metadata())
                         .foregroundStyle(MuesliTheme.textTertiary)
                 }
@@ -393,7 +455,7 @@ struct SpeakerRenamePopover: View {
         }
         .buttonStyle(.muesli(.quiet, compresses: false))
         .disabled(isUnavailable)
-        .help(validationError ?? "Rename speaker to \(suggestion.displayName)")
+        .help(status.helpText(for: suggestion.displayName))
     }
 
     private var footerActions: some View {

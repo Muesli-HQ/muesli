@@ -2437,9 +2437,14 @@ struct TranscriptChatMessage: Identifiable, Equatable {
 
         var messages: [TranscriptChatMessage] = []
         for rawLine in rawLines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            let parsed = parseLine(line, id: firstID + messages.count, knownSpeakerLabels: normalizedKnownLabels)
+            let trimmedLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            let parsed = parseLine(
+                rawLine,
+                trimmedLine: trimmedLine,
+                id: firstID + messages.count,
+                knownSpeakerLabels: normalizedKnownLabels
+            )
             messages.append(parsed)
         }
 
@@ -2447,65 +2452,45 @@ struct TranscriptChatMessage: Identifiable, Equatable {
     }
 
     private static func parseLine(
-        _ line: String,
+        _ rawLine: String,
+        trimmedLine: String,
         id: Int,
         knownSpeakerLabels: Set<String>
     ) -> TranscriptChatMessage {
-        if line.hasPrefix("["),
-           let timestampEnd = line.firstIndex(of: "]") {
-            let timestamp = String(line[line.index(after: line.startIndex)..<timestampEnd])
-            let remainderStart = line.index(after: timestampEnd)
-            let remainder = line[remainderStart...]
+        if let parsed = SpeakerTranscriptRewriter.parseSpeakerLinePrefix(
+            rawLine,
+            knownSpeakerLabels: knownSpeakerLabels
+        ) {
+            let fallbackText = String(rawLine.dropFirst(parsed.prefix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let speakerText = splitSpeakerAndText(
-                remainder,
-                hasTimestamp: !timestamp.isEmpty,
-                knownSpeakerLabels: knownSpeakerLabels
+            return TranscriptChatMessage(
+                id: id,
+                timestamp: parsed.timestamp,
+                speaker: parsed.label,
+                text: parsed.body.isEmpty ? fallbackText : parsed.body
             )
+        }
+
+        if rawLine.hasPrefix("["),
+           let timestampEnd = rawLine.firstIndex(of: "]") {
+            let timestamp = String(rawLine[rawLine.index(after: rawLine.startIndex)..<timestampEnd])
+            let remainderStart = rawLine.index(after: timestampEnd)
+            let remainder = rawLine[remainderStart...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return TranscriptChatMessage(
                 id: id,
                 timestamp: timestamp.isEmpty ? nil : timestamp,
-                speaker: speakerText.speaker,
-                text: speakerText.text
+                speaker: nil,
+                text: remainder.isEmpty ? trimmedLine : remainder
             )
         }
 
-        let speakerText = splitSpeakerAndText(
-            line,
-            hasTimestamp: false,
-            knownSpeakerLabels: knownSpeakerLabels
-        )
         return TranscriptChatMessage(
             id: id,
             timestamp: nil,
-            speaker: speakerText.speaker,
-            text: speakerText.text
+            speaker: nil,
+            text: trimmedLine
         )
-    }
-
-    private static func splitSpeakerAndText(
-        _ text: String,
-        hasTimestamp: Bool,
-        knownSpeakerLabels: Set<String>
-    ) -> (speaker: String?, text: String) {
-        guard let separator = text.firstIndex(of: ":") else {
-            return (nil, text)
-        }
-
-        let candidate = text[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
-        let afterSeparator = text.index(after: separator)
-        let hasWhitespaceOrEOL = afterSeparator == text.endIndex || text[afterSeparator].isWhitespace
-        guard hasWhitespaceOrEOL || isBuiltInSpeakerLabel(candidate) else {
-            return (nil, text)
-        }
-
-        let isKnownLabel = !knownSpeakerLabels.isEmpty && knownSpeakerLabels.contains(candidate)
-        guard isKnownLabel || isLikelySpeakerLabel(candidate, allowLowercaseNonBuiltIn: hasTimestamp) else {
-            return (nil, text)
-        }
-
-        let body = text[afterSeparator...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return (candidate, body.isEmpty ? text : body)
     }
 
     static func isBuiltInSpeakerLabel(_ candidate: String) -> Bool {
@@ -2616,9 +2601,6 @@ enum MeetingSpeakerPresentation {
         return attributions.first {
             $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                 .localizedCaseInsensitiveCompare(trimmed) == .orderedSame
-        } ?? attributions.first {
-            $0.speakerKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                .localizedCaseInsensitiveCompare(trimmed) == .orderedSame
         }
     }
 
@@ -2676,7 +2658,9 @@ enum MeetingSpeakerPresentation {
         for speakerLabel: String,
         attributions: [MeetingSpeakerAttribution],
         suggestions: [SpeakerRenameSuggestion],
-        existingLabels: [String] = []
+        existingLabels: [String] = [],
+        rawTranscript: String = "",
+        knownSpeakerLabels: Set<String> = []
     ) -> (context: SpeakerRenameContext, attribution: MeetingSpeakerAttribution?) {
         let attribution = matchingAttribution(for: speakerLabel, in: attributions)
         let provenance = attribution.map { provenanceLabel(for: $0.source) }
@@ -2704,13 +2688,22 @@ enum MeetingSpeakerPresentation {
             guard !trimmed.isEmpty, SpeakerRenameContext.foldedSpeakerLabel(trimmed) != currentFolded else { continue }
             otherSpeakerLabels.insert(trimmed)
         }
+        let effectiveKnownLabels = knownSpeakerLabels.isEmpty
+            ? Set(attributions.map(\.displayName)).union([speakerLabel])
+            : knownSpeakerLabels.union([speakerLabel])
+        let requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+            for: speakerLabel,
+            in: rawTranscript,
+            knownSpeakerLabels: effectiveKnownLabels
+        )
         let context = SpeakerRenameContext(
             currentLabel: speakerLabel,
             provenanceLabel: provenance,
             fallbackLabel: fallback,
             canReject: canReject,
             suggestedParticipants: filteredSuggestions,
-            otherSpeakerLabels: otherSpeakerLabels
+            otherSpeakerLabels: otherSpeakerLabels,
+            requiresUntimestampedRecognition: requiresUntimestampedRecognition
         )
         return (context, attribution)
     }
@@ -2802,7 +2795,9 @@ private struct MeetingTranscriptView: View {
                                 for: speaker,
                                 attributions: attributions,
                                 suggestions: suggestedParticipants,
-                                existingLabels: existingLabels
+                                existingLabels: existingLabels,
+                                rawTranscript: displayedTranscript,
+                                knownSpeakerLabels: knownLabels
                             )
                         }
                         TranscriptChatBubble(
@@ -2861,6 +2856,14 @@ private struct MeetingTranscriptView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .meetingParticipantsDidChange)) { notification in
             if let changedMeetingID = notification.object as? Int64, changedMeetingID != meetingID {
+                return
+            }
+            Task { await reloadSpeakerMetadata() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakerAttributionsDidChange)) { notification in
+            let changedMeetingID = (notification.userInfo?["meetingID"] as? Int64)
+                ?? (notification.object as? Int64)
+            if let changedMeetingID, changedMeetingID != meetingID {
                 return
             }
             Task { await reloadSpeakerMetadata() }

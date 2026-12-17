@@ -2519,7 +2519,7 @@ public final class DictationStore {
         defer { sqlite3_close(db) }
 
         let sql = """
-        SELECT meeting_id, participant_identifier, display_name, email_address, insertion_order
+        SELECT meeting_id, participant_identifier, display_name, email_address, insertion_order, person_id
         FROM (
             SELECT p.*, ROW_NUMBER() OVER (
                 PARTITION BY COALESCE(person_id, participant_identifier)
@@ -2547,7 +2547,10 @@ public final class DictationStore {
                     emailAddress: sqlite3_column_type(statement, 3) == SQLITE_NULL
                         ? nil
                         : stringColumn(statement, index: 3),
-                    insertionOrder: Int(sqlite3_column_int64(statement, 4))
+                    insertionOrder: Int(sqlite3_column_int64(statement, 4)),
+                    personID: sqlite3_column_type(statement, 5) == SQLITE_NULL
+                        ? nil
+                        : stringColumn(statement, index: 5)
                 ))
             case SQLITE_DONE:
                 return participants

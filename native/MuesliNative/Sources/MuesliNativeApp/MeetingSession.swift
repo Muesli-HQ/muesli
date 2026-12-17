@@ -106,6 +106,19 @@ final class MeetingChunkCollector {
     }
 }
 
+struct ScreenContextConsentState: Equatable, Sendable {
+    var enabled: Bool
+    var generation: UInt64
+
+    static func isCapturedConsentValid(
+        capturedGeneration: UInt64?,
+        currentState: ScreenContextConsentState
+    ) -> Bool {
+        guard let capturedGeneration else { return false }
+        return currentState.enabled && currentState.generation == capturedGeneration
+    }
+}
+
 struct MeetingSessionResult {
     let title: String
     let originalTitle: String
@@ -120,6 +133,7 @@ struct MeetingSessionResult {
     let systemRecordingURL: URL?
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
+    var screenContextConsentGeneration: UInt64? = nil
     var systemAudioCaptureStatus: AnalyticsValue? = nil
     var speakerAttributions: [MeetingSpeakerAttribution] = []
     var discoveredParticipants: [SpeakerRosterCandidate] = []
@@ -135,13 +149,18 @@ extension MeetingSessionResult {
         rawTranscript: String,
         formattedNotes: String,
         visualContext newVisualContext: String? = nil,
-        replaceVisualContext: Bool = false
+        replaceVisualContext: Bool = false,
+        screenContextConsentGeneration newScreenContextConsentGeneration: UInt64? = nil,
+        replaceScreenContextConsentGeneration: Bool = false
     ) -> MeetingSessionResult {
         let resolvedStart = newStartTime ?? startTime
         let resolvedDuration = newDurationSeconds ?? durationSeconds
         let resolvedVisualContext: String? = replaceVisualContext
             ? newVisualContext
             : (newVisualContext ?? visualContext)
+        let resolvedConsentGeneration: UInt64? = replaceScreenContextConsentGeneration
+            ? newScreenContextConsentGeneration
+            : (newScreenContextConsentGeneration ?? screenContextConsentGeneration)
         return MeetingSessionResult(
             title: title,
             originalTitle: originalTitle,
@@ -156,6 +175,7 @@ extension MeetingSessionResult {
             systemRecordingURL: systemRecordingURL,
             templateSnapshot: templateSnapshot,
             visualContext: resolvedVisualContext,
+            screenContextConsentGeneration: resolvedConsentGeneration,
             systemAudioCaptureStatus: systemAudioCaptureStatus,
             speakerAttributions: speakerAttributions,
             discoveredParticipants: discoveredParticipants
@@ -315,9 +335,17 @@ final class MeetingSession {
         var isShutDown = false
     }
     private let partialSessionsStorage = OSAllocatedUnfairLock(initialState: PartialSessionsStorage())
-    private let screenContextCollector = MeetingScreenContextCollector()
+    private let screenContextCollector: MeetingScreenContextCollector
     private let speakerObservationCollector: MeetingSpeakerObservationCollector
-    private let screenContextEnabledLock: OSAllocatedUnfairLock<Bool>
+    private let hasScreenCapturePermissionProvider: @Sendable () -> Bool
+    private struct SessionScreenContextConsentState: Sendable {
+        var localEnabled: Bool
+        var localGeneration: UInt64 = 0
+        var capturedGeneration: UInt64?
+        var invalidated: Bool = false
+    }
+    private let screenContextConsentLock: OSAllocatedUnfairLock<SessionScreenContextConsentState>
+    private let liveScreenContextConsentProvider: (@Sendable () -> ScreenContextConsentState)?
     private let liveScreenContextEnabledProvider: (@Sendable () -> Bool)?
     private struct PauseTransitionState: Sendable {
         var sequence: UInt64 = 0
@@ -376,7 +404,10 @@ final class MeetingSession {
         selfNameHints: [String] = [],
         isResumedSession: Bool = false,
         contactIndex: MeetingContactIndex = MeetingContactIndex(),
+        screenContextCollector: MeetingScreenContextCollector = MeetingScreenContextCollector(),
         speakerObservationCollector: MeetingSpeakerObservationCollector = MeetingSpeakerObservationCollector(),
+        hasScreenCapturePermission: @escaping @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() },
+        screenContextConsentProvider: (@Sendable () -> ScreenContextConsentState)? = nil,
         isScreenContextEnabled: (@Sendable () -> Bool)? = nil
     ) {
         self.title = title
@@ -397,9 +428,28 @@ final class MeetingSession {
         self.selfNameHints = selfNameHints
         self.isResumedSession = isResumedSession
         self.contactIndex = contactIndex
+        self.screenContextCollector = screenContextCollector
         self.speakerObservationCollector = speakerObservationCollector
-        self.screenContextEnabledLock = OSAllocatedUnfairLock(initialState: config.enableScreenContext)
+        self.hasScreenCapturePermissionProvider = hasScreenCapturePermission
+        self.liveScreenContextConsentProvider = screenContextConsentProvider
         self.liveScreenContextEnabledProvider = isScreenContextEnabled
+        if let screenContextConsentProvider {
+            let initial = screenContextConsentProvider()
+            self.screenContextConsentLock = OSAllocatedUnfairLock(initialState: SessionScreenContextConsentState(
+                localEnabled: initial.enabled,
+                localGeneration: initial.generation,
+                capturedGeneration: initial.enabled ? initial.generation : nil,
+                invalidated: !initial.enabled
+            ))
+        } else {
+            let initialEnabled = config.enableScreenContext && (isScreenContextEnabled?() ?? true)
+            self.screenContextConsentLock = OSAllocatedUnfairLock(initialState: SessionScreenContextConsentState(
+                localEnabled: initialEnabled,
+                localGeneration: 0,
+                capturedGeneration: initialEnabled ? 0 : nil,
+                invalidated: !initialEnabled
+            ))
+        }
         if let systemAudioCapture {
             self.systemAudioRecorder = systemAudioCapture
         } else if config.useCoreAudioTap {
@@ -497,9 +547,21 @@ final class MeetingSession {
     }
 
     /// Honors live `enableScreenContext` preference changes mid-recording.
-    /// When disabled, immediately stops screen/OCR capture and discards all buffered observations.
+    /// When disabled, immediately stops screen/OCR capture, discards all buffered observations,
+    /// and permanently invalidates this session's captured screen-context consent generation.
     func handleScreenContextPreferenceChanged(enabled: Bool) {
-        screenContextEnabledLock.withLock { $0 = enabled }
+        screenContextConsentLock.withLock { state in
+            if !enabled {
+                if state.localEnabled {
+                    state.localGeneration &+= 1
+                }
+                state.localEnabled = false
+                state.capturedGeneration = nil
+                state.invalidated = true
+            } else {
+                state.localEnabled = true
+            }
+        }
         guard !enabled else { return }
         Task { [screenContextCollector, speakerObservationCollector] in
             await screenContextCollector.stopAndDiscard()
@@ -507,13 +569,89 @@ final class MeetingSession {
         }
     }
 
-    func isScreenContextCurrentlyEnabled() -> Bool {
-        let localEnabled = screenContextEnabledLock.withLock { $0 }
-        guard localEnabled else { return false }
-        if let liveScreenContextEnabledProvider {
-            return liveScreenContextEnabledProvider()
+    func currentScreenContextConsentState() -> ScreenContextConsentState {
+        if let liveScreenContextConsentProvider {
+            return liveScreenContextConsentProvider()
         }
-        return true
+        let local = screenContextConsentLock.withLock { $0 }
+        let enabled = local.localEnabled && (liveScreenContextEnabledProvider?() ?? true)
+        return ScreenContextConsentState(enabled: enabled, generation: local.localGeneration)
+    }
+
+    func isScreenContextCurrentlyEnabled() -> Bool {
+        isCapturedScreenContextStillValid()
+    }
+
+    func activeCapturedScreenContextGeneration() -> UInt64? {
+        let current = currentScreenContextConsentState()
+        return screenContextConsentLock.withLock { state in
+            guard !state.invalidated,
+                  let captured = state.capturedGeneration,
+                  current.enabled,
+                  current.generation == captured else {
+                state.invalidated = true
+                state.capturedGeneration = nil
+                return nil
+            }
+            return captured
+        }
+    }
+
+    func isCapturedScreenContextStillValid() -> Bool {
+        activeCapturedScreenContextGeneration() != nil
+    }
+
+    private func invalidateCapturedScreenContextConsent() {
+        screenContextConsentLock.withLock { state in
+            state.invalidated = true
+            state.capturedGeneration = nil
+        }
+    }
+
+    private func claimCapturedScreenContextGenerationForStart() -> UInt64? {
+        let current = currentScreenContextConsentState()
+        guard current.enabled else {
+            invalidateCapturedScreenContextConsent()
+            return nil
+        }
+        return screenContextConsentLock.withLock { state in
+            guard !state.invalidated,
+                  state.capturedGeneration == nil || state.capturedGeneration == current.generation else {
+                state.invalidated = true
+                state.capturedGeneration = nil
+                return nil
+            }
+            state.capturedGeneration = current.generation
+            return current.generation
+        }
+    }
+
+    func makeLiveScreenContextValidityCheck(capturedGeneration: UInt64?) -> @Sendable () -> Bool {
+        let consentLock = self.screenContextConsentLock
+        let consentProvider = self.liveScreenContextConsentProvider
+        let legacyEnabledProvider = self.liveScreenContextEnabledProvider
+        return {
+            guard let capturedGeneration else { return false }
+            let current: ScreenContextConsentState
+            if let consentProvider {
+                current = consentProvider()
+            } else {
+                let local = consentLock.withLock { $0 }
+                let enabled = local.localEnabled && (legacyEnabledProvider?() ?? true)
+                current = ScreenContextConsentState(enabled: enabled, generation: local.localGeneration)
+            }
+            return consentLock.withLock { state in
+                guard !state.invalidated,
+                      state.capturedGeneration == capturedGeneration,
+                      current.enabled,
+                      current.generation == capturedGeneration else {
+                    state.invalidated = true
+                    state.capturedGeneration = nil
+                    return false
+                }
+                return true
+            }
+        }
     }
 
     func currentRecordedAudioOffsetSeconds() -> TimeInterval {
@@ -578,15 +716,34 @@ final class MeetingSession {
         } else {
             fputs("[meeting] VAD not available, using max-duration fallback only\n", stderr)
         }
-        if Self.shouldCaptureCallScreenOCR(
-            enableScreenContext: isScreenContextCurrentlyEnabled(),
-            hasScreenCapturePermission: CGPreflightScreenCaptureAccess()
-        ) {
+        let shouldContinueStartup = await startOptionalScreenContextCollectorsIfConsented()
+        guard shouldContinueStartup, !captureLifecycle.isEnding else { return }
+        startSpeakerRosterPreload()
+        setupStreamingPartialsIfAvailable()
+    }
+
+    /// Starts optional screen-context and call-screen speaker-OCR collectors when consented.
+    /// Returns `true` if `start()` should proceed to roster preload and live streaming captions;
+    /// returns `false` ONLY when the meeting session itself is stopping/ending.
+    func startOptionalScreenContextCollectorsIfConsented() async -> Bool {
+        guard !captureLifecycle.isEnding else { return false }
+        if let capturedGeneration = claimCapturedScreenContextGenerationForStart(),
+           Self.shouldCaptureCallScreenOCR(
+               enableScreenContext: true,
+               hasScreenCapturePermission: hasScreenCapturePermissionProvider()
+           ) {
+            let isStillConsented = makeLiveScreenContextValidityCheck(capturedGeneration: capturedGeneration)
             // OCR screenshots are safe when using CoreAudio tap (no SCStream conflict)
             await screenContextCollector.startPeriodicCapture(useOCR: config.useCoreAudioTap)
-            guard !captureLifecycle.isEnding, isScreenContextCurrentlyEnabled() else {
+            if captureLifecycle.isEnding {
+                invalidateCapturedScreenContextConsent()
                 await screenContextCollector.stopAndDiscard()
-                return
+                return false
+            }
+            guard isStillConsented() else {
+                invalidateCapturedScreenContextConsent()
+                await screenContextCollector.stopAndDiscard()
+                return !captureLifecycle.isEnding
             }
             let initialPauseSnapshot = pauseTransitionState.withLock { $0 }
             let timelineLock = self.recordedAudioTimeline
@@ -603,10 +760,17 @@ final class MeetingSession {
                 initialTransitionSequence: initialPauseSnapshot.sequence > 0 ? initialPauseSnapshot.sequence : nil,
                 audioOffsetProvider: audioOffsetProvider
             )
-            if captureLifecycle.isEnding || !isScreenContextCurrentlyEnabled() {
+            if captureLifecycle.isEnding {
+                invalidateCapturedScreenContextConsent()
                 await screenContextCollector.stopAndDiscard()
                 await speakerObservationCollector.stopAndDiscard()
-                return
+                return false
+            }
+            guard isStillConsented() else {
+                invalidateCapturedScreenContextConsent()
+                await screenContextCollector.stopAndDiscard()
+                await speakerObservationCollector.stopAndDiscard()
+                return !captureLifecycle.isEnding
             }
             // Reconcile if a pause/resume occurred while awaiting collector startup.
             let postStartPauseSnapshot = pauseTransitionState.withLock { $0 }
@@ -618,9 +782,7 @@ final class MeetingSession {
                 }
             }
         }
-        guard !captureLifecycle.isEnding else { return }
-        startSpeakerRosterPreload()
-        setupStreamingPartialsIfAvailable()
+        return !captureLifecycle.isEnding
     }
 
     static func shouldCaptureCallScreenOCR(
@@ -1315,7 +1477,7 @@ final class MeetingSession {
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
         let rosterSnapshot = await loadFreshSpeakerRosterSnapshot()
-        let callScreenOCR = isScreenContextCurrentlyEnabled()
+        let callScreenOCR = isCapturedScreenContextStillValid()
             ? MeetingSpeakerAttributionPipeline.formatCallScreenOCR(
                 from: capturedSpeakerFrames,
                 meetingStart: meetingStart
@@ -1364,7 +1526,9 @@ final class MeetingSession {
         }
 
         let rawVisualContext = await screenContextCollector.stopAndDrain()
-        let screenContextEnabledBeforeSummary = isScreenContextCurrentlyEnabled()
+        let capturedConsentGeneration = activeCapturedScreenContextGeneration()
+        let isScreenContextStillValid = makeLiveScreenContextValidityCheck(capturedGeneration: capturedConsentGeneration)
+        let screenContextEnabledBeforeSummary = isScreenContextStillValid()
         let visualContext = screenContextEnabledBeforeSummary ? rawVisualContext : ""
         let promptCallScreenOCR = screenContextEnabledBeforeSummary ? callScreenOCR : ""
         Self.logger.info("visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(self.config.useCoreAudioTap)")
@@ -1378,7 +1542,7 @@ final class MeetingSession {
         var speakerAttributionResult = MeetingSpeakerAttributionResult.empty
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)
-            let allowContextForDispatch = isScreenContextCurrentlyEnabled()
+            let allowContextForDispatch = isScreenContextStillValid()
             let summaryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
@@ -1389,7 +1553,8 @@ final class MeetingSession {
                 participantNames: participantNames,
                 visualContext: (allowContextForDispatch && !visualContext.isEmpty) ? visualContext : nil,
                 callScreenOCR: (allowContextForDispatch && !promptCallScreenOCR.isEmpty) ? promptCallScreenOCR : nil,
-                previousMeetingNotes: previousMeetingNotes
+                previousMeetingNotes: previousMeetingNotes,
+                isScreenContextAllowed: isScreenContextStillValid
             )
             formattedNotes = summaryOutput.formattedNotes
 
@@ -1417,11 +1582,15 @@ final class MeetingSession {
             )
         }
 
-        let persistedVisualContext = isScreenContextCurrentlyEnabled()
+        let persistedConsentStillValid = isScreenContextStillValid()
+        let persistedVisualContext = persistedConsentStillValid
             ? MeetingSpeakerAttributionPipeline.combinedVisualContext(
                 screenContext: visualContext.isEmpty ? nil : visualContext,
                 callScreenOCR: promptCallScreenOCR.isEmpty ? nil : promptCallScreenOCR
             )
+            : nil
+        let resultConsentGeneration = (persistedConsentStillValid && persistedVisualContext != nil)
+            ? capturedConsentGeneration
             : nil
 
         let speakerLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.muesli.app", category: "SpeakerIdentification")
@@ -1476,6 +1645,7 @@ final class MeetingSession {
             systemRecordingURL: systemAudioURL,
             templateSnapshot: templateSnapshot,
             visualContext: persistedVisualContext,
+            screenContextConsentGeneration: resultConsentGeneration,
             systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus,
             speakerAttributions: speakerAttributionResult.attributions,
             discoveredParticipants: speakerAttributionResult.discoveredParticipants

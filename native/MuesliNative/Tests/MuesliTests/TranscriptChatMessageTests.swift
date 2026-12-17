@@ -491,4 +491,152 @@ struct TranscriptChatMessageTests {
         #expect(context.validationMessage(for: "Bob Smith") == SpeakerRenameContext.collisionErrorMessage)
         #expect(!context.canApply(draft: "Bob Smith"))
     }
+
+    @Test("Indented speaker lines do not render as editable speaker messages, preserving parity with SpeakerTranscriptRewriter")
+    func indentedSpeakerLinesMatchRewriterParity() {
+        let transcript = """
+          Speaker 1: Indented untimestamped line
+        \tSpeaker 2: Tab-indented untimestamped line
+          [00:00:05] Speaker 1: Indented timestamped line
+        [00:00:08]Speaker 1: Missing space after bracket
+        Speaker 1: Unindented untimestamped line
+        [00:00:10] Speaker 2: Unindented timestamped line
+        """
+        let messages = TranscriptChatMessage.messages(from: transcript)
+        #expect(messages.count == 6)
+        #expect(messages[0].speaker == nil)
+        #expect(messages[0].text == "Speaker 1: Indented untimestamped line")
+        #expect(messages[1].speaker == nil)
+        #expect(messages[1].text == "Speaker 2: Tab-indented untimestamped line")
+        #expect(messages[2].speaker == nil)
+        #expect(messages[3].speaker == nil)
+        #expect(messages[4].speaker == "Speaker 1")
+        #expect(messages[4].text == "Unindented untimestamped line")
+        #expect(messages[5].speaker == "Speaker 2")
+        #expect(messages[5].timestamp == "00:00:10")
+        #expect(messages[5].text == "Unindented timestamped line")
+
+        let extracted = SpeakerTranscriptRewriter.extractSpeakerLabels(from: transcript)
+        #expect(extracted == ["Speaker 1", "Speaker 2"])
+    }
+
+    @Test("MeetingSpeakerPresentation.matchingAttribution matches displayName only and never hijacks another speaker's key")
+    func matchingAttributionMatchesDisplayNameOnly() {
+        let attributions = [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "Alice Chen",
+                source: .llmSummarizer,
+                confidence: 0.95
+            ),
+        ]
+
+        // Editing Alice Chen resolves Alice's attribution row and enables Revert.
+        let aliceResult = MeetingSpeakerPresentation.renameContext(
+            for: "Alice Chen",
+            attributions: attributions,
+            suggestions: [],
+            existingLabels: ["Alice Chen", "Speaker 1"]
+        )
+        #expect(aliceResult.attribution?.speakerKey == "Speaker 1")
+        #expect(aliceResult.context.canReject)
+        #expect(aliceResult.context.provenanceLabel == "Identified from call & notes")
+
+        // After Speaker 1 is manually edited back into the transcript alongside Alice Chen,
+        // Speaker 1 must NOT claim Alice's attribution row by speakerKey.
+        let speaker1Result = MeetingSpeakerPresentation.renameContext(
+            for: "Speaker 1",
+            attributions: attributions,
+            suggestions: [],
+            existingLabels: ["Alice Chen", "Speaker 1"]
+        )
+        #expect(speaker1Result.attribution == nil)
+        #expect(!speaker1Result.context.canReject)
+        #expect(speaker1Result.context.provenanceLabel == nil)
+    }
+
+    @Test("SpeakerRenameContext enforces reserved You, leading bracket, and untimestamped self-describing rules")
+    func renameContextValidatesYouBracketsAndUntimestampedRules() {
+        let timestampedTranscript = "[00:00:05] Speaker 1: Hello there."
+        let (timestampedContext, _) = MeetingSpeakerPresentation.renameContext(
+            for: "Speaker 1",
+            attributions: [],
+            suggestions: [],
+            existingLabels: ["Speaker 1"],
+            rawTranscript: timestampedTranscript
+        )
+        #expect(!timestampedContext.requiresUntimestampedRecognition)
+        #expect(timestampedContext.validationMessage(for: "You") != nil)
+        #expect(timestampedContext.validationMessage(for: "you") != nil)
+        #expect(timestampedContext.validationMessage(for: "YOU") != nil)
+        #expect(!timestampedContext.canApply(draft: "you"))
+        #expect(timestampedContext.validationMessage(for: "[Alice]") != nil)
+        #expect(!timestampedContext.canApply(draft: "[Alice]"))
+        // Lowercase names remain allowed when all turns for this speaker are timestamped.
+        #expect(timestampedContext.validationMessage(for: "alice chen") == nil)
+        #expect(timestampedContext.canApply(draft: "alice chen"))
+
+        let untimestampedTranscript = "Speaker 1: Hello without timestamp."
+        let (untimestampedContext, _) = MeetingSpeakerPresentation.renameContext(
+            for: "Speaker 1",
+            attributions: [],
+            suggestions: [],
+            existingLabels: ["Speaker 1"],
+            rawTranscript: untimestampedTranscript
+        )
+        #expect(untimestampedContext.requiresUntimestampedRecognition)
+        // Untimestamped turns require a self-describing label for cross-device sync compatibility.
+        #expect(untimestampedContext.validationMessage(for: "alice chen") != nil)
+        #expect(!untimestampedContext.canApply(draft: "alice chen"))
+        #expect(untimestampedContext.validationMessage(for: "Alice Chen") == nil)
+        #expect(untimestampedContext.canApply(draft: "Alice Chen"))
+    }
+
+    @Test("SpeakerRenameContext disables exact current-label suggestions while keeping case-only edits selectable")
+    func suggestionStatusMatchesCanApplyAndMarksCurrentLabel() {
+        let exactAlice = SpeakerRenameSuggestion(displayName: "Alice Chen", subtitle: "alice@acme.com", personID: "p:alice")
+        let bob = SpeakerRenameSuggestion(displayName: "Bob Smith", subtitle: "bob@acme.com", personID: "p:bob")
+        let carol = SpeakerRenameSuggestion(displayName: "Carol Diaz", subtitle: "carol@acme.com", personID: "p:carol")
+        let bracketed = SpeakerRenameSuggestion(displayName: "[Guest]", subtitle: "In this meeting", personID: nil)
+        let lowercase = SpeakerRenameSuggestion(displayName: "dan park", subtitle: "In this meeting", personID: nil)
+
+        let currentAliceContext = SpeakerRenameContext(
+            currentLabel: "Alice Chen",
+            suggestedParticipants: [exactAlice, bob, carol, bracketed, lowercase],
+            otherSpeakerLabels: ["Bob Smith"],
+            requiresUntimestampedRecognition: true
+        )
+
+        #expect(currentAliceContext.suggestionStatus(for: exactAlice) == .current)
+        #expect(currentAliceContext.suggestionStatus(for: exactAlice).badgeText == "Current")
+        #expect(!currentAliceContext.suggestionStatus(for: exactAlice).isSelectable)
+        #expect(!currentAliceContext.canApply(draft: exactAlice.displayName))
+
+        #expect(currentAliceContext.suggestionStatus(for: bob) == .conflicting(SpeakerRenameContext.collisionErrorMessage))
+        #expect(currentAliceContext.suggestionStatus(for: bob).badgeText == "In use")
+        #expect(!currentAliceContext.suggestionStatus(for: bob).isSelectable)
+        #expect(!currentAliceContext.canApply(draft: bob.displayName))
+
+        #expect(currentAliceContext.suggestionStatus(for: carol) == .selectable)
+        #expect(currentAliceContext.suggestionStatus(for: carol).badgeText == nil)
+        #expect(currentAliceContext.canApply(draft: carol.displayName))
+
+        #expect(currentAliceContext.suggestionStatus(for: bracketed).badgeText == "Invalid")
+        #expect(!currentAliceContext.suggestionStatus(for: bracketed).isSelectable)
+        #expect(!currentAliceContext.canApply(draft: bracketed.displayName))
+
+        #expect(currentAliceContext.suggestionStatus(for: lowercase).badgeText == "Invalid")
+        #expect(!currentAliceContext.suggestionStatus(for: lowercase).isSelectable)
+        #expect(!currentAliceContext.canApply(draft: lowercase.displayName))
+
+        // Valid case-only edit on the current speaker stays selectable!
+        let lowercaseCurrentContext = SpeakerRenameContext(
+            currentLabel: "alice chen",
+            suggestedParticipants: [exactAlice],
+            otherSpeakerLabels: ["Bob Smith"],
+            requiresUntimestampedRecognition: true
+        )
+        #expect(lowercaseCurrentContext.suggestionStatus(for: exactAlice) == .selectable)
+        #expect(lowercaseCurrentContext.canApply(draft: exactAlice.displayName))
+    }
 }

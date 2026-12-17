@@ -2267,15 +2267,17 @@ struct MeetingSpeakerIntegrationTests {
             configStore: configStore
         )
 
+        let notificationCenter = NotificationCenter()
+        controller.notificationCenter = notificationCenter
         var participantChangeNotified = false
-        let token = NotificationCenter.default.addObserver(
+        let token = notificationCenter.addObserver(
             forName: .meetingParticipantsDidChange,
             object: meetingID,
             queue: .main
         ) { _ in
             participantChangeNotified = true
         }
-        defer { NotificationCenter.default.removeObserver(token) }
+        defer { notificationCenter.removeObserver(token) }
 
         let record = try #require(try store.meeting(id: meetingID))
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -2357,5 +2359,528 @@ struct MeetingSpeakerIntegrationTests {
         #expect(controller.stopCleanupOwnsMeetingState(meetingID: meetingID, stoppedSessionOwner: owner2))
         #expect(controller.clearPendingResumeIfOwned(meetingID: meetingID, sessionOwner: owner2))
         #expect(!controller.ownsPendingResume(meetingID: meetingID, sessionOwner: owner2))
+    }
+
+    @Test("Disabling Meeting Context mid-collector-startup discards optional collectors but continues caption startup")
+    func disablingMeetingContextMidStartContinuesCaptionStartup() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var config = AppConfig()
+        config.enableScreenContext = true
+        config.useCoreAudioTap = true
+
+        // Case 1: User turns Meeting Context OFF while awaiting screenContextCollector.startPeriodicCapture.
+        let consentReads1 = OSAllocatedUnfairLock(initialState: 0)
+        let screenCollector1 = MeetingScreenContextCollector(
+            captureOnceProvider: { nil },
+            appContextProvider: { DictationContext(appName: "Zoom", bundleID: "us.zoom.xos", documentContext: "", selectedText: "", url: nil, documentIdentifier: nil, ocrText: "") }
+        )
+        let speakerCollector1 = MeetingSpeakerObservationCollector(
+            captureWindowPayload: { _, _ in nil },
+            hasScreenPermission: { true },
+            thermalStateProvider: { .nominal },
+            contentPrivacyPermits: { true }
+        )
+        let session1 = MeetingSession(
+            title: "Mid-Start Opt-Out 1",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            screenContextCollector: screenCollector1,
+            speakerObservationCollector: speakerCollector1,
+            hasScreenCapturePermission: { true },
+            screenContextConsentProvider: {
+                let read = consentReads1.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                // Initial init (1) + claimForStart (2) are enabled at gen 0;
+                // post-screenContextCollector.startPeriodicCapture check (3+) sees opt-out at gen 1.
+                return read <= 2
+                    ? ScreenContextConsentState(enabled: true, generation: 0)
+                    : ScreenContextConsentState(enabled: false, generation: 1)
+            }
+        )
+
+        let continueAfterScreenOptOut = await session1.startOptionalScreenContextCollectorsIfConsented()
+        #expect(continueAfterScreenOptOut)
+        #expect(!session1.isCapturedScreenContextStillValid())
+        #expect(await screenCollector1.stopAndDrain().isEmpty)
+        #expect(await speakerCollector1.currentFrames().isEmpty)
+
+        // Case 2: User toggles Meeting Context OFF -> ON while awaiting speakerObservationCollector.start.
+        let consentReads2 = OSAllocatedUnfairLock(initialState: 0)
+        let screenCollector2 = MeetingScreenContextCollector(
+            captureOnceProvider: { nil },
+            appContextProvider: { DictationContext(appName: "Zoom", bundleID: "us.zoom.xos", documentContext: "", selectedText: "", url: nil, documentIdentifier: nil, ocrText: "") }
+        )
+        let speakerCollector2 = MeetingSpeakerObservationCollector(
+            captureWindowPayload: { _, _ in nil },
+            hasScreenPermission: { true },
+            thermalStateProvider: { .nominal },
+            contentPrivacyPermits: { true }
+        )
+        let session2 = MeetingSession(
+            title: "Mid-Start Opt-Out 2",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            screenContextCollector: screenCollector2,
+            speakerObservationCollector: speakerCollector2,
+            hasScreenCapturePermission: { true },
+            screenContextConsentProvider: {
+                let read = consentReads2.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                // Init (1), claimForStart (2), and post-screenCollector (3) are enabled at gen 0;
+                // post-speakerObservationCollector.start check (4+) sees off -> on (enabled: true, gen: 1).
+                return read <= 3
+                    ? ScreenContextConsentState(enabled: true, generation: 0)
+                    : ScreenContextConsentState(enabled: true, generation: 1)
+            }
+        )
+
+        let continueAfterSpeakerOptOut = await session2.startOptionalScreenContextCollectorsIfConsented()
+        #expect(continueAfterSpeakerOptOut)
+        #expect(!session2.isCapturedScreenContextStillValid())
+        #expect(await screenCollector2.stopAndDrain().isEmpty)
+        #expect(await speakerCollector2.currentFrames().isEmpty)
+    }
+
+    @MainActor
+    @Test("Monotonic screenContextConsentGeneration blocks off -> on resurrection across controller, session, retries, and persistence")
+    func monotonicConsentGenerationBlocksOffOnResurrection() async throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configStore = ConfigStore(supportDirectory: dir)
+        var initialConfig = AppConfig()
+        initialConfig.enableScreenContext = true
+        _ = configStore.save(initialConfig)
+
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store,
+            configStore: configStore
+        )
+
+        let initialState = controller.currentScreenContextConsentState()
+        #expect(initialState.enabled)
+        let capturedGeneration = initialState.generation
+
+        let sharedConsentLock = OSAllocatedUnfairLock(initialState: initialState)
+        let sendableConsentProvider: @Sendable () -> ScreenContextConsentState = {
+            sharedConsentLock.withLock { $0 }
+        }
+
+        let session = MeetingSession(
+            title: "Consent Generation Test",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: initialConfig,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            screenContextConsentProvider: sendableConsentProvider
+        )
+        #expect(session.activeCapturedScreenContextGeneration() == capturedGeneration)
+        let liveValidityCheck = session.makeLiveScreenContextValidityCheck(capturedGeneration: capturedGeneration)
+        #expect(liveValidityCheck())
+
+        // Toggle OFF -> ON on controller: generation must advance and stay advanced.
+        controller.updateConfig { $0.enableScreenContext = false }
+        let afterOff = controller.currentScreenContextConsentState()
+        #expect(!afterOff.enabled)
+        #expect(afterOff.generation == capturedGeneration + 1)
+
+        controller.updateConfig { $0.enableScreenContext = true }
+        let afterOn = controller.currentScreenContextConsentState()
+        #expect(afterOn.enabled)
+        #expect(afterOn.generation == capturedGeneration + 1)
+
+        // Sync lock to reflect controller's off -> on state and verify session & validity check reject generation 0.
+        sharedConsentLock.withLock { $0 = afterOn }
+        #expect(!liveValidityCheck())
+        #expect(!session.isCapturedScreenContextStillValid())
+        #expect(session.activeCapturedScreenContextGeneration() == nil)
+
+        // Summary retry backoff: fail attempt 1 while valid (gen 0), toggle off -> on (gen 1) before attempt 2.
+        let countURL = dir.appendingPathComponent("off-on-retry-attempts.txt")
+        let attempt1PromptURL = dir.appendingPathComponent("off-on-attempt1.txt")
+        let attempt2PromptURL = dir.appendingPathComponent("off-on-attempt2.txt")
+        let retryStubURL = dir.appendingPathComponent("claude-off-on-retry.sh")
+        let retryStubScript = """
+        #!/bin/sh
+        COUNT_FILE="\(countURL.path)"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT=$(cat "$COUNT_FILE")
+        fi
+        COUNT=$((COUNT + 1))
+        echo "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -eq 1 ]; then
+          cat > "\(attempt1PromptURL.path)"
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"```json\\n<muesli_speaker_attribution>{\\"speakers\\":[],\\"participants\\":[]}</muesli_speaker_attribution>\\n```"}
+        EOF
+        else
+          cat > "\(attempt2PromptURL.path)"
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Shipped cleanly.\\n\\n<muesli_speaker_attribution>{\\"speakers\\":[],\\"participants\\":[]}</muesli_speaker_attribution>"}
+        EOF
+        fi
+        """
+        try retryStubScript.write(to: retryStubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: retryStubURL.path)
+
+        let retryConsentLock = OSAllocatedUnfairLock(initialState: ScreenContextConsentState(enabled: true, generation: 0))
+        let retryCalls = OSAllocatedUnfairLock(initialState: 0)
+        let retryValidity = MuesliController.makeScreenContextValidityCheck(
+            capturedGeneration: 0,
+            consentStateProvider: {
+                let call = retryCalls.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if call == 3 {
+                    // Simulate off -> on toggle during retry backoff before attempt 2.
+                    retryConsentLock.withLock { state in
+                        state.enabled = false
+                        state.generation &+= 1
+                    }
+                    retryConsentLock.withLock { state in
+                        state.enabled = true
+                    }
+                }
+                return retryConsentLock.withLock { $0 }
+            }
+        )
+        var summaryConfig = AppConfig()
+        summaryConfig.meetingSummaryBackend = MeetingSummaryBackendOption.claudeCode.backend
+        summaryConfig.claudeCodeExecutablePath = retryStubURL.path
+        summaryConfig.meetingSummaryRetryCount = 1
+
+        let retryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+            transcript: "[00:00:05] Speaker 1: Let's ship.",
+            meetingTitle: "Release",
+            config: summaryConfig,
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "App: Zoom — Secret Slide Deck",
+            callScreenOCR: "[00:00:05] Active: Alice Chen",
+            isScreenContextAllowed: retryValidity
+        )
+        #expect(retryOutput.formattedNotes.contains("Shipped cleanly."))
+        let attempt1Prompt = try String(contentsOf: attempt1PromptURL, encoding: .utf8)
+        let attempt2Prompt = try String(contentsOf: attempt2PromptURL, encoding: .utf8)
+        #expect(attempt1Prompt.contains("Secret Slide Deck"))
+        #expect(attempt1Prompt.contains("Active: Alice Chen"))
+        #expect(!attempt2Prompt.contains("Secret Slide Deck"))
+        #expect(!attempt2Prompt.contains("Active: Alice Chen"))
+
+        // Also verify Anthropic model-limit discovery off -> on toggle strips screen context & OCR.
+        let anthropicURL = try #require(URL(string: "https://summary.example.test/v1/messages"))
+        let anthropicConsentLock = OSAllocatedUnfairLock(initialState: ScreenContextConsentState(enabled: true, generation: 0))
+        let anthropicValidity = MuesliController.makeScreenContextValidityCheck(
+            capturedGeneration: 0,
+            consentStateProvider: { anthropicConsentLock.withLock { $0 } }
+        )
+        let observedAnthropicPrompt = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let anthropicNotes = try await MeetingSummaryClient.summarizeWithAnthropicMessages(
+            backend: "Anthropic",
+            requestURL: anthropicURL,
+            apiKey: "test-key",
+            model: "future/custom-model",
+            transcript: "[00:00:05] Speaker 1: Let's ship.",
+            meetingTitle: "Release",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: AppConfig(),
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "App: Zoom — Secret Slide Deck",
+            callScreenOCR: "[00:00:05] Active: Alice Chen",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            timeout: 300,
+            isScreenContextAllowed: anthropicValidity,
+            send: { request in
+                if request.httpMethod == "GET" {
+                    // Simulate off -> on toggle while model-limit discovery is in flight.
+                    anthropicConsentLock.withLock { state in
+                        state.enabled = false
+                        state.generation &+= 1
+                    }
+                    anthropicConsentLock.withLock { state in
+                        state.enabled = true
+                    }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"max_tokens":64000}"#.utf8), response)
+                }
+                let body = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                observedAnthropicPrompt.withLock { $0 = messages.first?["content"] }
+                let response = try #require(HTTPURLResponse(url: anthropicURL, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let responseBody = try JSONSerialization.data(withJSONObject: [
+                    "content": [["type": "text", "text": "## Summary\n- Shipped."]],
+                ])
+                return (responseBody, response)
+            }
+        )
+        #expect(anthropicNotes == "## Summary\n- Shipped.")
+        let sentAnthropicPrompt = try #require(observedAnthropicPrompt.withLock { $0 })
+        #expect(!sentAnthropicPrompt.contains("Secret Slide Deck"))
+        #expect(!sentAnthropicPrompt.contains("Active: Alice Chen"))
+
+        // Persistence check: off -> on during prepareMeetingRecordingSave drops new-session visual context
+        // while preserving previously persisted prior-session context on resumed meetings.
+        let nonResumedAfterOffOn = MuesliController.finalPersistedVisualContext(
+            resultVisualContext: "New session context",
+            priorMeetingVisualContext: nil,
+            newSessionVisualContext: "New session context",
+            isResumedMeeting: false,
+            capturedConsentGeneration: capturedGeneration,
+            currentConsentState: afterOn
+        )
+        #expect(nonResumedAfterOffOn == nil)
+
+        let resumedAfterOffOn = MuesliController.finalPersistedVisualContext(
+            resultVisualContext: "Prior context\n\(MeetingResumePolicy.resumeSeparator)\nNew session context",
+            priorMeetingVisualContext: "Prior context",
+            newSessionVisualContext: "New session context",
+            isResumedMeeting: true,
+            capturedConsentGeneration: capturedGeneration,
+            currentConsentState: afterOn
+        )
+        #expect(resumedAfterOffOn == "Prior context")
+
+        // When consent generation still matches and is enabled, merged context persists normally.
+        let resumedUnchanged = MuesliController.finalPersistedVisualContext(
+            resultVisualContext: "Prior context\n\(MeetingResumePolicy.resumeSeparator)\nNew session context",
+            priorMeetingVisualContext: "Prior context",
+            newSessionVisualContext: "New session context",
+            isResumedMeeting: true,
+            capturedConsentGeneration: capturedGeneration,
+            currentConsentState: initialState
+        )
+        #expect(resumedUnchanged == "Prior context\n\(MeetingResumePolicy.resumeSeparator)\nNew session context")
+    }
+
+    @MainActor
+    @Test("Attribution commit posts meetingSpeakerAttributionsDidChange even when 0 new participants are added")
+    func attributionCommitPostsNotificationWithZeroAddedParticipants() async throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rawTranscript = "[00:00:05] Speaker 1: Hi, I'm Alice Chen."
+        let meetingID = try store.insertMeeting(
+            title: "1:1 with Alice",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_789_000_000),
+            endTime: Date(timeIntervalSince1970: 1_789_000_600),
+            rawTranscript: rawTranscript,
+            formattedNotes: "## Notes\n- Initial",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        // Alice is already a calendar attendee, so attaching discovered participants adds 0 rows.
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@acme.test",
+                displayName: "Alice Chen",
+                emailAddress: "alice@acme.test"
+            ),
+        ])
+
+        let stubURL = dir.appendingPathComponent("claude-zero-added-stub.sh")
+        let stubScript = """
+        #!/bin/sh
+        cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Synced with Alice Chen.\\n\\n<muesli_speaker_attribution>{\\"speakers\\":[{\\"label\\":\\"Speaker 1\\",\\"name\\":\\"Alice Chen\\",\\"confidence\\":\\"high\\"}],\\"participants\\":[\\"Alice Chen\\"]}</muesli_speaker_attribution>"}
+        EOF
+        """
+        try stubScript.write(to: stubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubURL.path)
+
+        let configStore = ConfigStore(supportDirectory: dir)
+        var config = AppConfig()
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.claudeCode.backend
+        config.claudeCodeExecutablePath = stubURL.path
+        config.meetingSummaryRetryCount = 0
+        _ = configStore.save(config)
+
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store,
+            configStore: configStore
+        )
+
+        let notificationCenter = NotificationCenter()
+        controller.notificationCenter = notificationCenter
+        var attributionNotifiedMeetingIDs: [Int64] = []
+        var participantNotified = false
+        let attrToken = notificationCenter.addObserver(
+            forName: .meetingSpeakerAttributionsDidChange,
+            object: nil,
+            queue: .main
+        ) { notification in
+            if let id = notification.userInfo?["meetingID"] as? Int64 {
+                attributionNotifiedMeetingIDs.append(id)
+            }
+        }
+        let partToken = notificationCenter.addObserver(
+            forName: .meetingParticipantsDidChange,
+            object: nil,
+            queue: .main
+        ) { _ in
+            participantNotified = true
+        }
+        defer {
+            notificationCenter.removeObserver(attrToken)
+            notificationCenter.removeObserver(partToken)
+        }
+
+        // 1. Re-summary path with 0 new participants.
+        let record = try #require(try store.meeting(id: meetingID))
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            controller.resummarize(meeting: record) { result in
+                continuation.resume(with: result)
+            }
+        }
+        #expect(attributionNotifiedMeetingIDs == [meetingID])
+        #expect(!participantNotified)
+        #expect(try store.listMeetingSpeakerAttributions(meetingID: meetingID).map(\.displayName) == ["Alice Chen"])
+
+        // 2. Completed-meeting stop path with 0 new participants.
+        attributionNotifiedMeetingIDs.removeAll()
+        let meetingID2 = try store.insertMeeting(
+            title: "Completed 1:1 with Alice",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_789_001_000),
+            endTime: Date(timeIntervalSince1970: 1_789_001_600),
+            rawTranscript: "[00:00:05] Alice Chen: Hello.",
+            formattedNotes: "## Notes\n- Done",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID2, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "calendar:alice@acme.test",
+                displayName: "Alice Chen",
+                emailAddress: "alice@acme.test"
+            ),
+        ])
+
+        let outcome = await controller.persistCompletedMeetingSpeakerMetadataOffMain(
+            meetingID: meetingID2,
+            expectedRawTranscript: "[00:00:05] Alice Chen: Hello.",
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Speaker 1",
+                    displayName: "Alice Chen",
+                    source: .llmSummarizer,
+                    confidence: 0.95
+                ),
+            ],
+            discoveredParticipants: [
+                SpeakerRosterCandidate(displayName: "Alice Chen", email: "alice@acme.test", source: .calendar),
+            ]
+        )
+        #expect(outcome == MuesliController.SpeakerAttributionPersistenceOutcome(committedAttribution: true, addedParticipants: 0))
+        #expect(attributionNotifiedMeetingIDs == [meetingID2])
+        #expect(!participantNotified)
+    }
+
+    @Test("speakerRenameSuggestions never infers personID from top-100 rolodex by name for email-less participants")
+    func speakerRenameSuggestionsNeverInfersEmailLessPersonIDFromRolodex() throws {
+        let participants = [
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "ocr:meeting:1:name:jordan-lee",
+                displayName: "Jordan Lee",
+                emailAddress: nil,
+                insertionOrder: 0,
+                personID: nil
+            ),
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "contact:stored-morgan",
+                displayName: "Morgan Yu",
+                emailAddress: nil,
+                insertionOrder: 1,
+                personID: "person:stored-morgan"
+            ),
+            MeetingParticipant(
+                meetingID: 1,
+                participantIdentifier: "cal:priya",
+                displayName: "Priya Nair",
+                emailAddress: "priya@acme.com",
+                insertionOrder: 2,
+                personID: nil
+            ),
+        ]
+        // Rolodex has a SINGLE Jordan Lee (simulating a capped top-100 list where another namesake was cut off).
+        let rolodex = [
+            MeetingParticipantDraft(
+                participantIdentifier: "person:jordan-from-top-100",
+                displayName: "Jordan Lee",
+                emailAddress: "jordan@other-company.com",
+                personID: "person:jordan-from-top-100"
+            ),
+            MeetingParticipantDraft(
+                participantIdentifier: "person:priya-acme",
+                displayName: "Priya Nair",
+                emailAddress: "priya@acme.com",
+                personID: "person:priya-acme"
+            ),
+        ]
+
+        let suggestions = MuesliController.buildSpeakerRenameSuggestions(participants: participants, rolodex: rolodex)
+
+        // Email-less participant with no stored personID must stay name-only (personID == nil).
+        let jordan = try #require(suggestions.first(where: { $0.displayName == "Jordan Lee" }))
+        #expect(jordan.subtitle == "In this meeting")
+        #expect(jordan.personID == nil)
+
+        // Email-less participant with a stored personID retains its own stored personID.
+        let morgan = try #require(suggestions.first(where: { $0.displayName == "Morgan Yu" }))
+        #expect(morgan.personID == "person:stored-morgan")
+
+        // Participant with a verified email match resolves its personID.
+        let priya = try #require(suggestions.first(where: { $0.displayName == "Priya Nair" }))
+        #expect(priya.personID == "person:priya-acme")
+
+        // Also verify DictationStore.listMeetingParticipants populates stored personID.
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meetingID = try store.insertMeeting(
+            title: "Stored Person ID Check",
+            calendarEventID: nil,
+            startTime: Date(),
+            endTime: Date().addingTimeInterval(60),
+            rawTranscript: "",
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+        try store.attachMeetingParticipant(
+            meetingID: meetingID,
+            participant: MeetingParticipantDraft(
+                participantIdentifier: "contact:morgan",
+                displayName: "Morgan Yu"
+            )
+        )
+        let listed = try store.listMeetingParticipants(meetingID: meetingID)
+        #expect(listed.count == 1)
+        #expect(listed[0].personID?.isEmpty == false)
     }
 }
