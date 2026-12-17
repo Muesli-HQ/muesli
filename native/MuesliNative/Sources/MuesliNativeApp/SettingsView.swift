@@ -744,6 +744,10 @@ struct SettingsView: View {
                 settingsCompactRow("Open dashboard on launch") {
                     settingsControl("open_dashboard")
                 }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsCompactRow("Automatically download updates") {
+                    settingsControl("automatically_download_updates")
+                }
             }
 
             syncSettingsPane
