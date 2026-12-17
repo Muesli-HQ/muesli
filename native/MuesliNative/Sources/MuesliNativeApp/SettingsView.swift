@@ -2480,6 +2480,7 @@ struct SettingsView: View {
                 screenContextRow("Meeting context", includesScreenOCR: true)
             }
             .id("settings.meetingContext")
+            .featureTourTarget(.meetingContext)
 
             meetingSummarySettingsSection
 
