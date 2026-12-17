@@ -787,13 +787,13 @@ struct MeetingSpeakerAttributionStoreTests {
         #expect(speaker1Row.source == .manual)
     }
 
-    @Test("renameMeetingSpeaker rejects >60-char and invalid labels, and round-trips persisted lowercase untimestamped labels")
+    @Test("renameMeetingSpeaker rejects >60-char, invalid, and non-self-describing untimestamped labels while allowing timestamped lowercase round-trips")
     func renameMeetingSpeakerMaxLengthAndLowercaseRoundTrip() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let initialTranscript = "Speaker 1: Hello.\nSpeaker 2: Hi there."
-        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+        let untimestampedTranscript = "Speaker 1: Hello.\nSpeaker 2: Hi there."
+        let meetingID = try insertTestMeeting(in: store, transcript: untimestampedTranscript)
 
         let over60 = String(repeating: "A", count: 61)
         do {
@@ -809,7 +809,7 @@ struct MeetingSpeakerAttributionStoreTests {
                 return
             }
         }
-        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == untimestampedTranscript)
 
         do {
             _ = try store.renameMeetingSpeaker(
@@ -825,21 +825,61 @@ struct MeetingSpeakerAttributionStoreTests {
             }
         }
 
-        // Rename to a lowercase custom label on an untimestamped transcript, then verify collision and round-trip rename.
-        let lowered = try store.renameMeetingSpeaker(
-            meetingID: meetingID,
-            currentLabel: "Speaker 1",
-            newLabel: "alice chen"
-        )
-        #expect(lowered == "alice chen: Hello.\nSpeaker 2: Hi there.")
-
+        // Untimestamped speakers must use a self-describing label so synced devices without local attributions still recognize them.
         do {
             _ = try store.renameMeetingSpeaker(
                 meetingID: meetingID,
+                currentLabel: "Speaker 1",
+                newLabel: "alice chen"
+            )
+            Issue.record("Expected invalidSpeakerLabel for lowercase untimestamped speaker label")
+        } catch let error as DictationStoreError {
+            guard case .invalidSpeakerLabel = error else {
+                Issue.record("Expected invalidSpeakerLabel, got \(error)")
+                return
+            }
+        }
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == untimestampedTranscript)
+
+        // Legacy persisted lowercase untimestamped speakers can still be upgraded to a self-describing label.
+        let legacyMeetingID = try insertTestMeeting(
+            in: store,
+            transcript: "alice chen: Hello.\nSpeaker 2: Hi there."
+        )
+        try store.saveMeetingSpeakerAttributions(meetingID: legacyMeetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "alice chen",
+                source: .manual,
+                confidence: 1.0
+            ),
+        ])
+        let upgradedLegacy = try store.renameMeetingSpeaker(
+            meetingID: legacyMeetingID,
+            currentLabel: "alice chen",
+            newLabel: "Alice Chen"
+        )
+        #expect(upgradedLegacy == "Alice Chen: Hello.\nSpeaker 2: Hi there.")
+
+        // Timestamped turns continue to accept lowercase labels, enforce collisions, and round-trip cleanly.
+        let timestampedID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Speaker 1: Hello.\n[00:00:12] Speaker 2: Hi there."
+        )
+        let lowered = try store.renameMeetingSpeaker(
+            meetingID: timestampedID,
+            currentLabel: "Speaker 1",
+            newLabel: "alice chen"
+        )
+        #expect(lowered == "[00:00:05] alice chen: Hello.\n[00:00:12] Speaker 2: Hi there.")
+
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: timestampedID,
                 currentLabel: "Speaker 2",
                 newLabel: "Alice Chen"
             )
-            Issue.record("Expected speakerLabelCollision against persisted lowercase untimestamped speaker")
+            Issue.record("Expected speakerLabelCollision against persisted lowercase timestamped speaker")
         } catch let error as DictationStoreError {
             guard case .speakerLabelCollision = error else {
                 Issue.record("Expected speakerLabelCollision, got \(error)")
@@ -848,11 +888,283 @@ struct MeetingSpeakerAttributionStoreTests {
         }
 
         let roundTripped = try store.renameMeetingSpeaker(
-            meetingID: meetingID,
+            meetingID: timestampedID,
             currentLabel: "alice chen",
             newLabel: "Alice Chen"
         )
-        #expect(roundTripped == "Alice Chen: Hello.\nSpeaker 2: Hi there.")
+        #expect(roundTripped == "[00:00:05] Alice Chen: Hello.\n[00:00:12] Speaker 2: Hi there.")
+
+        // Mixed transcript: timestamped-only speaker accepts lowercase, while untimestamped speaker requires self-describing label.
+        let mixedID = try insertTestMeeting(
+            in: store,
+            transcript: "[00:00:05] Speaker 1: Timestamped.\nSpeaker 2: Untimestamped."
+        )
+        let mixedTimestampedLower = try store.renameMeetingSpeaker(
+            meetingID: mixedID,
+            currentLabel: "Speaker 1",
+            newLabel: "alice chen"
+        )
+        #expect(mixedTimestampedLower == "[00:00:05] alice chen: Timestamped.\nSpeaker 2: Untimestamped.")
+        do {
+            _ = try store.renameMeetingSpeaker(
+                meetingID: mixedID,
+                currentLabel: "Speaker 2",
+                newLabel: "bob smith"
+            )
+            Issue.record("Expected invalidSpeakerLabel for untimestamped Speaker 2 in mixed transcript")
+        } catch let error as DictationStoreError {
+            guard case .invalidSpeakerLabel = error else {
+                Issue.record("Expected invalidSpeakerLabel, got \(error)")
+                return
+            }
+        }
+        let mixedUntimestampedValid = try store.renameMeetingSpeaker(
+            meetingID: mixedID,
+            currentLabel: "Speaker 2",
+            newLabel: "Bob Smith"
+        )
+        #expect(mixedUntimestampedValid == "[00:00:05] alice chen: Timestamped.\nBob Smith: Untimestamped.")
+    }
+
+    @Test("applyAutomaticSpeakerAttribution union-merges resumed distinct speakerKeys even when returning speaker matches an earlier manual displayName")
+    func applyAutomaticSpeakerAttributionResumedUnionMerge() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = """
+        [00:00:05] Alice: Opening remarks.
+
+        — Resumed —
+
+        [00:05:00] Speaker 1: Back for part two.
+        [00:05:10] Speaker 2: Happy to join.
+        """
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "Speaker 1",
+                displayName: "Alice",
+                source: .manual,
+                confidence: 1.0
+            ),
+        ])
+
+        // Re-attributing the already-manually-named label ("Alice") as a new automatic speakerKey must still abort.
+        let reattributeManualLabel = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: initialTranscript,
+            updatedRawTranscript: initialTranscript,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "Alice",
+                    displayName: "Wrong Name",
+                    source: .llmSummarizer,
+                    confidence: 0.90
+                ),
+            ]
+        )
+        #expect(reattributeManualLabel == false)
+
+        // Distinct resumed speakerKeys (including returning speaker Alice!) union-merge cleanly alongside earlier manual Alice.
+        let updatedTranscript = """
+        [00:00:05] Alice: Opening remarks.
+
+        — Resumed —
+
+        [00:05:00] Alice: Back for part two.
+        [00:05:10] Bob: Happy to join.
+        """
+        let merged = try store.applyAutomaticSpeakerAttribution(
+            meetingID: meetingID,
+            expectedRawTranscript: initialTranscript,
+            updatedRawTranscript: updatedTranscript,
+            attributions: [
+                MeetingSpeakerAttribution(
+                    speakerKey: "resume-1:Speaker 1",
+                    displayName: "Alice",
+                    source: .llmSummarizer,
+                    confidence: 0.92
+                ),
+                MeetingSpeakerAttribution(
+                    speakerKey: "resume-1:Speaker 2",
+                    displayName: "Bob",
+                    source: .llmSummarizer,
+                    confidence: 0.94
+                ),
+            ]
+        )
+        #expect(merged == true)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == updatedTranscript)
+
+        let attrs = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrs.count == 3)
+        let manualAlice = try #require(attrs.first(where: { $0.speakerKey == "Speaker 1" }))
+        #expect(manualAlice.displayName == "Alice")
+        #expect(manualAlice.source == .manual)
+        #expect(manualAlice.confidence == 1.0)
+
+        let resumedAlice = try #require(attrs.first(where: { $0.speakerKey == "resume-1:Speaker 1" }))
+        #expect(resumedAlice.displayName == "Alice")
+        #expect(resumedAlice.source == .llmSummarizer)
+
+        let resumedBob = try #require(attrs.first(where: { $0.speakerKey == "resume-1:Speaker 2" }))
+        #expect(resumedBob.displayName == "Bob")
+        #expect(resumedBob.source == .llmSummarizer)
+    }
+
+    @Test("renameMeetingSpeaker and rejectMeetingSpeakerAttribution reserve You (even without You turns) and reject leading bracket labels")
+    func renameAndRejectReserveYouAndRejectLeadingBracket() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Transcript intentionally has ZERO "You" turns.
+        let initialTranscript = """
+        [00:00:05] Alice Chen: Hello team.
+        [00:00:12] Speaker 2: Sounds good.
+        """
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+        try store.saveMeetingSpeakerAttributions(meetingID: meetingID, attributions: [
+            MeetingSpeakerAttribution(
+                speakerKey: "1",
+                displayName: "Alice Chen",
+                source: .ocrActiveSpeaker,
+                confidence: 0.90
+            ),
+        ])
+
+        for forbidden in ["You", "you", "YOU", "[Alex]", "  [Alex]"] {
+            do {
+                _ = try store.renameMeetingSpeaker(
+                    meetingID: meetingID,
+                    currentLabel: "Speaker 2",
+                    newLabel: forbidden
+                )
+                Issue.record("Expected invalidSpeakerLabel when renaming to \(forbidden)")
+            } catch let error as DictationStoreError {
+                guard case .invalidSpeakerLabel = error else {
+                    Issue.record("Expected invalidSpeakerLabel for \(forbidden), got \(error)")
+                    return
+                }
+            }
+
+            do {
+                _ = try store.rejectMeetingSpeakerAttribution(
+                    meetingID: meetingID,
+                    currentLabel: "Alice Chen",
+                    fallbackLabel: forbidden
+                )
+                Issue.record("Expected invalidSpeakerLabel when rejecting with fallback \(forbidden)")
+            } catch let error as DictationStoreError {
+                guard case .invalidSpeakerLabel = error else {
+                    Issue.record("Expected invalidSpeakerLabel for fallback \(forbidden), got \(error)")
+                    return
+                }
+            }
+        }
+
+        #expect(try store.meeting(id: meetingID)?.rawTranscript == initialTranscript)
+        let attrs = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrs.count == 1)
+        #expect(attrs[0].displayName == "Alice Chen")
+        #expect(attrs[0].rejectedNames.isEmpty)
+    }
+
+    @Test("renameMeetingSpeaker and rejectMeetingSpeakerAttribution do not overwrite occupied attribution keys after Edit Transcript")
+    func editTranscriptDoesNotOverwriteOccupiedAttributionKey() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let initialTranscript = "[00:00:05] Speaker 1: Welcome everyone."
+        let meetingID = try insertTestMeeting(in: store, transcript: initialTranscript)
+
+        // Step 1: User renames Speaker 1 -> Alice Chen (creates speakerKey = "Speaker 1", displayName = "Alice Chen").
+        let afterAlice = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "Alice Chen"
+        )
+        #expect(afterAlice == "[00:00:05] Alice Chen: Welcome everyone.")
+
+        // Step 2: User edits transcript to add a new Speaker 1 turn while keeping Alice Chen's turn.
+        let editedTranscript = """
+        [00:00:05] Alice Chen: Welcome everyone.
+        [00:00:12] Speaker 1: Hello from edited turn.
+        """
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: editedTranscript)
+
+        // Step 3: User renames the new Speaker 1 turn -> Bob Smith (without explicit speakerKey).
+        let afterBob = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "Bob Smith"
+        )
+        #expect(afterBob == """
+        [00:00:05] Alice Chen: Welcome everyone.
+        [00:00:12] Bob Smith: Hello from edited turn.
+        """)
+
+        let attrsAfterBob = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterBob.count == 2)
+        let aliceRow = try #require(attrsAfterBob.first(where: { $0.speakerKey == "Speaker 1" }))
+        #expect(aliceRow.displayName == "Alice Chen")
+        #expect(aliceRow.source == .manual)
+
+        let bobRow = try #require(attrsAfterBob.first(where: { $0.displayName == "Bob Smith" }))
+        #expect(bobRow.speakerKey != "Speaker 1")
+        #expect(bobRow.source == .manual)
+
+        // Step 4: Even if a stale explicit speakerKey ("Speaker 1") is passed when renaming another edited-in Speaker 1 turn,
+        // Alice's row must STILL remain untouched and a fresh non-colliding key must be allocated.
+        let editedAgain = """
+        [00:00:05] Alice Chen: Welcome everyone.
+        [00:00:12] Bob Smith: Hello from edited turn.
+        [00:00:20] Speaker 1: Third person added.
+        """
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: editedAgain)
+
+        let afterCarol = try store.renameMeetingSpeaker(
+            meetingID: meetingID,
+            currentLabel: "Speaker 1",
+            newLabel: "Carol Wu",
+            speakerKey: "Speaker 1"
+        )
+        #expect(afterCarol.contains("[00:00:05] Alice Chen: Welcome everyone."))
+        #expect(afterCarol.contains("[00:00:12] Bob Smith: Hello from edited turn."))
+        #expect(afterCarol.contains("[00:00:20] Carol Wu: Third person added."))
+
+        let attrsAfterCarol = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterCarol.count == 3)
+        #expect(attrsAfterCarol.first(where: { $0.speakerKey == "Speaker 1" })?.displayName == "Alice Chen")
+        #expect(attrsAfterCarol.first(where: { $0.speakerKey == bobRow.speakerKey })?.displayName == "Bob Smith")
+        let carolRow = try #require(attrsAfterCarol.first(where: { $0.displayName == "Carol Wu" }))
+        #expect(carolRow.speakerKey != "Speaker 1")
+        #expect(carolRow.speakerKey != bobRow.speakerKey)
+
+        // Step 5: Rejecting an unattributed edited-in label with fallback "Speaker 1" (Alice's occupied key)
+        // also allocates a fresh non-colliding key instead of overwriting Alice's row.
+        let editedWithWrongGuess = """
+        [00:00:05] Alice Chen: Welcome everyone.
+        [00:00:12] Bob Smith: Hello from edited turn.
+        [00:00:20] Carol Wu: Third person added.
+        [00:00:28] Wrong Guess: Mystery speaker.
+        """
+        try store.updateMeetingTranscript(id: meetingID, rawTranscript: editedWithWrongGuess)
+
+        let afterReject = try store.rejectMeetingSpeakerAttribution(
+            meetingID: meetingID,
+            currentLabel: "Wrong Guess",
+            fallbackLabel: "Speaker 1",
+            speakerKey: "Speaker 1"
+        )
+        #expect(afterReject.contains("[00:00:05] Alice Chen: Welcome everyone."))
+        #expect(afterReject.contains("[00:00:28] Speaker 1: Mystery speaker."))
+
+        let attrsAfterReject = try store.listMeetingSpeakerAttributions(meetingID: meetingID)
+        #expect(attrsAfterReject.count == 4)
+        #expect(attrsAfterReject.first(where: { $0.speakerKey == "Speaker 1" })?.displayName == "Alice Chen")
+        let rejectedRow = try #require(attrsAfterReject.first(where: { $0.displayName == "Speaker 1" }))
+        #expect(rejectedRow.speakerKey != "Speaker 1")
+        #expect(rejectedRow.rejectedNames == ["Wrong Guess"])
     }
 
     @Test("attachDiscoveredMeetingParticipants enforces expectedRawTranscript CAS and keeps removed or deleted OCR attendees suppressed")

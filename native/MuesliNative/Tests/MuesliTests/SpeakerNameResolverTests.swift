@@ -126,6 +126,25 @@ struct SpeakerNameResolverTests {
         #expect(OCRNameplateParser.canonicalize("Pranav Hari", against: roster) == nil)
         #expect(OCRNameplateParser.canonicalize("Pranav", against: roster) == nil)
         #expect(OCRNameplateParser.canonicalize("Pranav Hari (You)", against: roster) == nil)
+
+        // Ambiguous last-initial lookup must stop immediately instead of falling through to fuzzy matching another person.
+        let ambiguousInitialRoster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alice Chen", email: "achen@example.com", personID: "p-alice-c1", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alice Clark", email: "aclark@example.com", personID: "p-alice-c2", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alice D", email: "ad@example.com", personID: "p-alice-d", source: .calendar),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alice C", against: ambiguousInitialRoster) == nil)
+        #expect(OCRNameplateParser.canonicalize("Alice C.", against: ambiguousInitialRoster) == nil)
+        // Exact match for Alice D still resolves cleanly.
+        #expect(OCRNameplateParser.canonicalize("Alice D", against: ambiguousInitialRoster)?.personID == "p-alice-d")
+
+        // Same person duplicated across sources for a last initial still resolves unambiguously.
+        let samePersonInitialRoster: [SpeakerRosterCandidate] = [
+            SpeakerRosterCandidate(displayName: "Alice Chen", email: "achen@example.com", personID: "p-alice-c1", source: .calendar),
+            SpeakerRosterCandidate(displayName: "Alice Chen", email: "ACHEN@EXAMPLE.COM", source: .contacts),
+            SpeakerRosterCandidate(displayName: "Alice D", email: "ad@example.com", personID: "p-alice-d", source: .calendar),
+        ]
+        #expect(OCRNameplateParser.canonicalize("Alice C.", against: samePersonInitialRoster)?.personID == "p-alice-c1")
     }
 
     @Test("fails closed on exact full-name matches when distinct roster people share a displayName with conflicting emails or personIDs")
@@ -703,5 +722,87 @@ struct SpeakerNameResolverTests {
             "Speaker 2: Thanks for joining.",
             "Note: Follow up tomorrow.",
         ].joined(separator: "\n"))
+    }
+
+    @Test("SpeakerTranscriptRewriter rejects reserved You, leading brackets, and non-self-describing untimestamped labels")
+    func validationRejectsReservedYouLeadingBracketAndUntimestampedLowercase() {
+        // Reserve "You" case-insensitively for any non-You speaker.
+        for candidate in ["You", "you", "YOU", "  You  "] {
+            #expect(SpeakerTranscriptRewriter.validateSpeakerLabel(candidate) != nil, "Expected reserved error for \(candidate)")
+            #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: candidate, currentLabel: "Speaker 1") != nil)
+            #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: candidate, currentLabel: "You") == nil)
+        }
+
+        // Reject leading '[' labels because timestamp parsing treats leading '[' as timestamp prefixes.
+        for bracketed in ["[Alex]", "  [Alex]", ":[Alex]", "[00:05]"] {
+            #expect(SpeakerTranscriptRewriter.validateSpeakerLabel(bracketed) != nil, "Expected leading '[' error for \(bracketed)")
+            #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: bracketed) != nil)
+        }
+
+        // Cross-device untimestamped recognition enforcement.
+        #expect(SpeakerTranscriptRewriter.isSelfDescribingUntimestampedLabel("Alice Chen"))
+        #expect(SpeakerTranscriptRewriter.isSelfDescribingUntimestampedLabel("Speaker 1"))
+        #expect(SpeakerTranscriptRewriter.isSelfDescribingUntimestampedLabel("Others"))
+        #expect(SpeakerTranscriptRewriter.isSelfDescribingUntimestampedLabel("Dr. R. Patel"))
+        #expect(!SpeakerTranscriptRewriter.isSelfDescribingUntimestampedLabel("alice chen"))
+        #expect(!SpeakerTranscriptRewriter.isSelfDescribingUntimestampedLabel("Alice_1"))
+
+        #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: "alice chen", requiresUntimestampedRecognition: false) == nil)
+        #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: "alice chen", requiresUntimestampedRecognition: true) != nil)
+        #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: "Alice Chen", requiresUntimestampedRecognition: true) == nil)
+        #expect(SpeakerTranscriptRewriter.speakerLabelValidationError(for: "Speaker 1", requiresUntimestampedRecognition: true) == nil)
+    }
+
+    @Test("SpeakerTranscriptRewriter.parseSpeakerLinePrefix preserves indentation boundaries and detects untimestamped turns")
+    func parseSpeakerLinePrefixAndHasUntimestampedTurns() {
+        let timestamped = SpeakerTranscriptRewriter.parseSpeakerLinePrefix("[00:00:05] Alice Chen: Hello team.")
+        #expect(timestamped == SpeakerTranscriptRewriter.ParsedSpeakerLine(
+            prefix: "[00:00:05] ",
+            timestamp: "00:00:05",
+            label: "Alice Chen",
+            separator: ": ",
+            suffix: " Hello team.",
+            body: "Hello team."
+        ))
+        #expect(timestamped?.hasTimestamp == true)
+
+        let compactBuiltIn = SpeakerTranscriptRewriter.parseSpeakerLinePrefix("Speaker 1:Hello")
+        #expect(compactBuiltIn == SpeakerTranscriptRewriter.ParsedSpeakerLine(
+            prefix: "",
+            timestamp: nil,
+            label: "Speaker 1",
+            separator: ":",
+            suffix: "Hello",
+            body: "Hello"
+        ))
+        #expect(compactBuiltIn?.hasTimestamp == false)
+
+        // Indented lines must NOT be trimmed or recognized as speaker headers.
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("  Speaker 1: Indented line") == nil)
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("\t[00:00:05] Speaker 1: Indented timestamp") == nil)
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("  Alice Chen: Indented named speaker") == nil)
+
+        // Timestamped lowercase is recognized; untimestamped lowercase requires knownSpeakerLabels.
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("[00:00:12] alice chen: Timestamped lowercase")?.label == "alice chen")
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("alice chen: Untimestamped lowercase") == nil)
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("alice chen: Untimestamped lowercase", knownSpeakerLabels: ["alice chen"])?.label == "alice chen")
+
+        // Timestamped prose headings are rejected to match renderer rules.
+        #expect(SpeakerTranscriptRewriter.parseSpeakerLinePrefix("[00:00:15] Note: remember this") == nil)
+
+        let mixedTranscript = [
+            "[00:00:05] Speaker 1: Timestamped turn.",
+            "  Speaker 1: Indented non-speaker line.",
+            "Speaker 2: Untimestamped turn.",
+            "[00:00:12] Speaker 3: Timestamped turn.",
+            "Speaker 3: Untimestamped follow-up.",
+            "alice chen: Legacy untimestamped lowercase.",
+        ].joined(separator: "\n")
+
+        #expect(!SpeakerTranscriptRewriter.hasUntimestampedTurns(for: "Speaker 1", in: mixedTranscript))
+        #expect(SpeakerTranscriptRewriter.hasUntimestampedTurns(for: "Speaker 2", in: mixedTranscript))
+        #expect(SpeakerTranscriptRewriter.hasUntimestampedTurns(for: "Speaker 3", in: mixedTranscript))
+        #expect(!SpeakerTranscriptRewriter.hasUntimestampedTurns(for: "alice chen", in: mixedTranscript))
+        #expect(SpeakerTranscriptRewriter.hasUntimestampedTurns(for: "alice chen", in: mixedTranscript, knownSpeakerLabels: ["alice chen"]))
     }
 }

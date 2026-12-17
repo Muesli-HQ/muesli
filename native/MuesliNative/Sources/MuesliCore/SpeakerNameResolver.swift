@@ -566,9 +566,8 @@ public enum OCRNameplateParser {
             let secondRaw = tokens[1].trimmingCharacters(in: CharacterSet(charactersIn: "."))
             if first.count >= 2, secondRaw.count == 1, let initialChar = secondRaw.first {
                 let key = "\(first)\u{0}\(initialChar)"
-                if let matches = index.byFirstAndLastInitial[key],
-                   distinctPeopleCount(matches, limit: 2) == 1 {
-                    return matches.first
+                if let matches = index.byFirstAndLastInitial[key], !matches.isEmpty {
+                    return distinctPeopleCount(matches, limit: 2) == 1 ? matches.first : nil
                 }
             }
         }
@@ -1298,10 +1297,37 @@ public enum SpeakerNameResolver {
 // MARK: - Speaker Transcript Rewriter
 
 public enum SpeakerTranscriptRewriter {
+    public struct ParsedSpeakerLine: Equatable, Sendable {
+        public let prefix: String
+        public let timestamp: String?
+        public let label: String
+        public let separator: String
+        public let suffix: String
+        public let body: String
+
+        public var hasTimestamp: Bool { timestamp != nil }
+
+        public init(
+            prefix: String,
+            timestamp: String?,
+            label: String,
+            separator: String,
+            suffix: String,
+            body: String
+        ) {
+            self.prefix = prefix
+            self.timestamp = timestamp
+            self.label = label
+            self.separator = separator
+            self.suffix = suffix
+            self.body = body
+        }
+    }
+
     public static let maxSpeakerLabelLength = 60
 
     private static let timestampedSpeakerLinePattern = try! NSRegularExpression(
-        pattern: #"^(\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]\s+)([^:\r\n]+):"#
+        pattern: #"^(\[([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)\]\s+)([^:\r\n]+):"#
     )
 
     private static let builtInSpeakerNumberPattern = try! NSRegularExpression(
@@ -1391,10 +1417,7 @@ public enum SpeakerTranscriptRewriter {
             let lineEnd = transcript[cursor...].firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) ?? transcript.endIndex
             let line = String(transcript[cursor..<lineEnd])
 
-            if let parsed = parseSpeakerLinePrefix(line),
-               parsed.hasTimestamp
-                   || normalizedKnownLabels.contains(parsed.label)
-                   || isLikelyUntimestampedSpeakerLabel(parsed.label),
+            if let parsed = parseSpeakerLinePrefix(line, normalizedKnownLabels: normalizedKnownLabels),
                let replacement = sanitizedOverrides[parsed.label] {
                 let needsSpacer = !parsed.suffix.isEmpty
                     && !(parsed.suffix.first?.isWhitespace ?? false)
@@ -1431,10 +1454,7 @@ public enum SpeakerTranscriptRewriter {
 
         for rawLine in transcript.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
-            guard let parsed = parseSpeakerLinePrefix(line) else { continue }
-            if !parsed.hasTimestamp
-                && !normalizedKnownLabels.contains(parsed.label)
-                && !isLikelyUntimestampedSpeakerLabel(parsed.label) {
+            guard let parsed = parseSpeakerLinePrefix(line, normalizedKnownLabels: normalizedKnownLabels) else {
                 continue
             }
             guard seen.insert(parsed.label).inserted else { continue }
@@ -1442,6 +1462,33 @@ public enum SpeakerTranscriptRewriter {
         }
 
         return labels
+    }
+
+    /// Returns `true` when `transcript` contains at least one untimestamped speaker line for `label`.
+    public static func hasUntimestampedTurns(
+        for label: String,
+        in transcript: String,
+        knownSpeakerLabels: Set<String> = []
+    ) -> Bool {
+        let trimmedTarget = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty, !transcript.isEmpty else { return false }
+        let normalizedKnownLabels = normalizedKnownLabelSet(knownSpeakerLabels)
+        for rawLine in transcript.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard let parsed = parseSpeakerLinePrefix(line, normalizedKnownLabels: normalizedKnownLabels) else {
+                continue
+            }
+            if !parsed.hasTimestamp && parsed.label == trimmedTarget {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` if `label` is recognized on an untimestamped transcript line without local
+    /// `meeting_speaker_attributions` metadata (safe for cross-device sync).
+    public static func isSelfDescribingUntimestampedLabel(_ label: String) -> Bool {
+        isBuiltInSpeakerLabel(label) || isLikelyUntimestampedSpeakerLabel(label)
     }
 
     public static func sanitizeReplacementLabel(_ raw: String) -> String {
@@ -1453,8 +1500,19 @@ public enum SpeakerTranscriptRewriter {
     }
 
     /// Validates a replacement or user-entered speaker label, returning a user-facing error message
-    /// when empty, longer than `maxSpeakerLabelLength` (60), or containing disallowed prose/URL patterns.
+    /// when empty, longer than `maxSpeakerLabelLength` (60), starting with `[`, reserved (`You`),
+    /// or containing disallowed prose/URL patterns.
     public static func validateSpeakerLabel(_ raw: String) -> String? {
+        speakerLabelValidationError(for: raw, requiresUntimestampedRecognition: false)
+    }
+
+    /// Validates a replacement or user-entered speaker label with full context, returning a clear
+    /// user-facing reason when invalid.
+    public static func speakerLabelValidationError(
+        for raw: String,
+        currentLabel: String? = nil,
+        requiresUntimestampedRecognition: Bool = false
+    ) -> String? {
         let normalized = normalizedLabelText(raw)
         if normalized.isEmpty {
             return "Speaker name cannot be empty."
@@ -1462,16 +1520,28 @@ public enum SpeakerTranscriptRewriter {
         if normalized.count > maxSpeakerLabelLength {
             return "Speaker name must be \(maxSpeakerLabelLength) characters or fewer."
         }
+        if normalized.hasPrefix("[") {
+            return "Speaker name cannot start with '['."
+        }
         if raw.contains("://")
             || raw.localizedCaseInsensitiveContains("www.")
             || normalized.localizedCaseInsensitiveContains("www.") {
             return "Speaker name cannot contain a URL."
         }
+        let lower = normalized.lowercased()
+        if lower == "you" {
+            let trimmedCurrent = currentLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmedCurrent.lowercased() != "you" {
+                return "\"You\" is reserved for your own microphone audio."
+            }
+        }
         if !isBuiltInSpeakerLabel(normalized) {
-            let lower = normalized.lowercased()
             if urlSchemeBlocklist.contains(lower) || prosePrefixBlocklist.contains(lower) {
                 return "Speaker name cannot be a reserved heading or URL label."
             }
+        }
+        if requiresUntimestampedRecognition && !isSelfDescribingUntimestampedLabel(normalized) {
+            return "Untimestamped speaker names must start with a capital letter and use standard name characters so they stay recognized across devices."
         }
         return nil
     }
@@ -1493,16 +1563,28 @@ public enum SpeakerTranscriptRewriter {
         )
     }
 
+    /// Parses a single transcript line into its speaker prefix, label, separator, suffix, and trimmed body
+    /// without trimming leading indentation, so transcript rendering and rewriting share identical recognition rules.
+    public static func parseSpeakerLinePrefix(
+        _ line: String,
+        knownSpeakerLabels: Set<String> = []
+    ) -> ParsedSpeakerLine? {
+        let normalizedKnownLabels = normalizedKnownLabelSet(knownSpeakerLabels)
+        return parseSpeakerLinePrefix(line, normalizedKnownLabels: normalizedKnownLabels)
+    }
+
     private static func parseSpeakerLinePrefix(
-        _ line: String
-    ) -> (prefix: Substring, label: String, suffix: Substring, hasTimestamp: Bool)? {
+        _ line: String,
+        normalizedKnownLabels: Set<String>
+    ) -> ParsedSpeakerLine? {
         guard !line.isEmpty else { return nil }
 
         let range = NSRange(line.startIndex..., in: line)
         if let match = timestampedSpeakerLinePattern.firstMatch(in: line, range: range),
-           match.numberOfRanges > 2,
+           match.numberOfRanges > 3,
            let prefixRange = Range(match.range(at: 1), in: line),
-           let labelRange = Range(match.range(at: 2), in: line) {
+           let timestampRange = Range(match.range(at: 2), in: line),
+           let labelRange = Range(match.range(at: 3), in: line) {
             let label = line[labelRange].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !label.isEmpty else { return nil }
             let afterColon = line.index(after: labelRange.upperBound)
@@ -1510,7 +1592,22 @@ public enum SpeakerTranscriptRewriter {
             guard hasWhitespaceOrEOL || isBuiltInSpeakerLabel(label) else {
                 return nil
             }
-            return (line[prefixRange], label, line[afterColon...], true)
+            guard normalizedKnownLabels.contains(label)
+                    || isLikelySpeakerLabel(label, allowLowercaseNonBuiltIn: true) else {
+                return nil
+            }
+            let firstNonWhitespace = line[afterColon...].firstIndex(where: { !$0.isWhitespace }) ?? line.endIndex
+            let separator = ":" + String(line[afterColon..<firstNonWhitespace])
+            let suffix = String(line[afterColon...])
+            let body = line[afterColon...].trimmingCharacters(in: .whitespacesAndNewlines)
+            return ParsedSpeakerLine(
+                prefix: String(line[prefixRange]),
+                timestamp: String(line[timestampRange]),
+                label: label,
+                separator: separator,
+                suffix: suffix,
+                body: body
+            )
         }
 
         // Do not misparse bracketed lines (e.g. malformed timestamps) or indented text as untimestamped speakers.
@@ -1527,8 +1624,22 @@ public enum SpeakerTranscriptRewriter {
         guard hasWhitespaceOrEOL || isBuiltInSpeakerLabel(label) else {
             return nil
         }
-        let emptyPrefix = line[line.startIndex..<line.startIndex]
-        return (emptyPrefix, label, line[afterColon...], false)
+        guard normalizedKnownLabels.contains(label)
+                || isLikelyUntimestampedSpeakerLabel(label) else {
+            return nil
+        }
+        let firstNonWhitespace = line[afterColon...].firstIndex(where: { !$0.isWhitespace }) ?? line.endIndex
+        let separator = ":" + String(line[afterColon..<firstNonWhitespace])
+        let suffix = String(line[afterColon...])
+        let body = line[afterColon...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return ParsedSpeakerLine(
+            prefix: "",
+            timestamp: nil,
+            label: label,
+            separator: separator,
+            suffix: suffix,
+            body: body
+        )
     }
 
     public static func isBuiltInSpeakerLabel(_ label: String) -> Bool {

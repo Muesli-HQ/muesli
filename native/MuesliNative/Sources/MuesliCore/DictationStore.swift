@@ -30,7 +30,7 @@ public enum DictationStoreError: Error, LocalizedError {
         case .staleParticipantSuggestion:
             return "The meeting changed. Find participants again to review current evidence."
         case .invalidSpeakerLabel:
-            return "Speaker name must be between 1 and \(SpeakerTranscriptRewriter.maxSpeakerLabelLength) characters and cannot be a URL or reserved heading."
+            return "Speaker name must be between 1 and \(SpeakerTranscriptRewriter.maxSpeakerLabelLength) characters and cannot be \"You\", start with \"[\", or be a URL or reserved heading."
         case .speakerLabelCollision:
             return "That speaker name is already used by another speaker in this transcript."
         }
@@ -4434,26 +4434,26 @@ public final class DictationStore {
             let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
             let existingManualRows = existing.filter { $0.source == .manual }
             if !existingManualRows.isEmpty && !attributions.isEmpty {
+                let existingManualKeys = Set(existingManualRows.map(\.speakerKey))
+                let existingManualKeysFolded = Set(
+                    existingManualRows
+                        .map { OCRNameplateParser.foldName($0.speakerKey) }
+                        .filter { !$0.isEmpty }
+                )
+                let existingManualDisplayNamesFolded = Set(
+                    existingManualRows
+                        .map { OCRNameplateParser.foldName($0.displayName) }
+                        .filter { !$0.isEmpty }
+                )
                 let hasManualConflict = attributions.contains { attribution in
                     guard attribution.source != .manual else { return false }
-                    let foldedIncomingKey = OCRNameplateParser.foldName(attribution.speakerKey)
-                    let foldedIncomingDisplay = OCRNameplateParser.foldName(attribution.displayName)
-                    return existingManualRows.contains { manualRow in
-                        if manualRow.speakerKey == attribution.speakerKey {
-                            return true
-                        }
-                        let foldedManualKey = OCRNameplateParser.foldName(manualRow.speakerKey)
-                        let foldedManualDisplay = OCRNameplateParser.foldName(manualRow.displayName)
-                        if !foldedIncomingKey.isEmpty
-                            && (foldedManualKey == foldedIncomingKey || foldedManualDisplay == foldedIncomingKey) {
-                            return true
-                        }
-                        if !foldedIncomingDisplay.isEmpty
-                            && (foldedManualKey == foldedIncomingDisplay || foldedManualDisplay == foldedIncomingDisplay) {
-                            return true
-                        }
-                        return false
+                    if existingManualKeys.contains(attribution.speakerKey) {
+                        return true
                     }
+                    let foldedIncomingKey = OCRNameplateParser.foldName(attribution.speakerKey)
+                    guard !foldedIncomingKey.isEmpty else { return false }
+                    return existingManualKeysFolded.contains(foldedIncomingKey)
+                        || existingManualDisplayNamesFolded.contains(foldedIncomingKey)
                 }
                 if hasManualConflict {
                     _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
@@ -4503,7 +4503,11 @@ public final class DictationStore {
         let sanitizedNew = SpeakerTranscriptRewriter.sanitizeReplacementLabel(newLabel)
         guard !trimmedCurrent.isEmpty,
               !sanitizedNew.isEmpty,
-              SpeakerTranscriptRewriter.validateSpeakerLabel(newLabel) == nil else {
+              SpeakerTranscriptRewriter.speakerLabelValidationError(
+                  for: newLabel,
+                  currentLabel: trimmedCurrent,
+                  requiresUntimestampedRecognition: false
+              ) == nil else {
             throw DictationStoreError.invalidSpeakerLabel
         }
 
@@ -4515,13 +4519,32 @@ public final class DictationStore {
                 throw DictationStoreError.meetingNotFound(id: meetingID)
             }
             let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+            let knownSpeakerLabels = Set(existing.map(\.displayName)).union([trimmedCurrent])
+            let requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+                for: trimmedCurrent,
+                in: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            if SpeakerTranscriptRewriter.speakerLabelValidationError(
+                for: newLabel,
+                currentLabel: trimmedCurrent,
+                requiresUntimestampedRecognition: requiresUntimestampedRecognition
+            ) != nil {
+                throw DictationStoreError.invalidSpeakerLabel
+            }
+
+            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let ownedKeys = ownedSpeakerKeys(
                 explicitKey: speakerKey,
                 matchingLabel: trimmedCurrent,
-                existing: existing
+                existing: existing,
+                existingByKey: existingByKey
             )
-            let targetKeys = ownedKeys.isEmpty ? [trimmedCurrent] : ownedKeys
-            let knownSpeakerLabels = Set(existing.map(\.displayName)).union([trimmedCurrent])
+            let targetKeys = resolvedTargetSpeakerKeys(
+                ownedKeys: ownedKeys,
+                preferredKey: trimmedCurrent,
+                existingByKey: existingByKey
+            )
             let foldedNew = OCRNameplateParser.foldName(sanitizedNew)
             let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
                 from: currentTranscript,
@@ -4539,7 +4562,6 @@ public final class DictationStore {
                 throw DictationStoreError.speakerLabelCollision
             }
 
-            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let normalizedPersonID = personID?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedPersonID = (normalizedPersonID?.isEmpty == false) ? normalizedPersonID : nil
             let now = Date().timeIntervalSince1970
@@ -4597,7 +4619,11 @@ public final class DictationStore {
         let sanitizedFallback = SpeakerTranscriptRewriter.sanitizeReplacementLabel(fallbackLabel)
         guard !trimmedCurrent.isEmpty,
               !sanitizedFallback.isEmpty,
-              SpeakerTranscriptRewriter.validateSpeakerLabel(fallbackLabel) == nil else {
+              SpeakerTranscriptRewriter.speakerLabelValidationError(
+                  for: fallbackLabel,
+                  currentLabel: trimmedCurrent,
+                  requiresUntimestampedRecognition: false
+              ) == nil else {
             throw DictationStoreError.invalidSpeakerLabel
         }
 
@@ -4609,13 +4635,32 @@ public final class DictationStore {
                 throw DictationStoreError.meetingNotFound(id: meetingID)
             }
             let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+            let knownSpeakerLabels = Set(existing.map(\.displayName)).union([trimmedCurrent])
+            let requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+                for: trimmedCurrent,
+                in: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            if SpeakerTranscriptRewriter.speakerLabelValidationError(
+                for: fallbackLabel,
+                currentLabel: trimmedCurrent,
+                requiresUntimestampedRecognition: requiresUntimestampedRecognition
+            ) != nil {
+                throw DictationStoreError.invalidSpeakerLabel
+            }
+
+            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let ownedKeys = ownedSpeakerKeys(
                 explicitKey: speakerKey,
                 matchingLabel: trimmedCurrent,
-                existing: existing
+                existing: existing,
+                existingByKey: existingByKey
             )
-            let targetKeys = ownedKeys.isEmpty ? [sanitizedFallback] : ownedKeys
-            let knownSpeakerLabels = Set(existing.map(\.displayName)).union([trimmedCurrent])
+            let targetKeys = resolvedTargetSpeakerKeys(
+                ownedKeys: ownedKeys,
+                preferredKey: sanitizedFallback,
+                existingByKey: existingByKey
+            )
             let foldedFallback = OCRNameplateParser.foldName(sanitizedFallback)
             let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
                 from: currentTranscript,
@@ -4627,14 +4672,12 @@ public final class DictationStore {
             let ownedKeySet = Set(ownedKeys)
             let collidesWithAttribution = existing.contains { attribution in
                 !ownedKeySet.contains(attribution.speakerKey)
-                    && (OCRNameplateParser.foldName(attribution.displayName) == foldedFallback
-                        || (ownedKeys.isEmpty && attribution.speakerKey == sanitizedFallback))
+                    && OCRNameplateParser.foldName(attribution.displayName) == foldedFallback
             }
             if collidesWithTranscriptSpeaker || collidesWithAttribution {
                 throw DictationStoreError.speakerLabelCollision
             }
 
-            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
             let foldedRejected = OCRNameplateParser.foldName(trimmedCurrent)
             let now = Date().timeIntervalSince1970
 
@@ -4846,9 +4889,12 @@ public final class DictationStore {
     private func ownedSpeakerKeys(
         explicitKey: String?,
         matchingLabel: String,
-        existing: [MeetingSpeakerAttribution]
+        existing: [MeetingSpeakerAttribution],
+        existingByKey: [String: MeetingSpeakerAttribution]
     ) -> [String] {
-        let exactMatches = existing.filter { $0.displayName == matchingLabel }.map(\.speakerKey)
+        let exactMatches = existing.filter {
+            $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) == matchingLabel
+        }.map(\.speakerKey)
         let foldedTarget = OCRNameplateParser.foldName(matchingLabel)
         let matchingKeys: [String]
         if !exactMatches.isEmpty {
@@ -4860,13 +4906,55 @@ public final class DictationStore {
         }
 
         if let explicit = explicitKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            var keys: [String] = [explicit]
-            for key in matchingKeys where !keys.contains(key) {
-                keys.append(key)
+            let explicitAllowed: Bool
+            if let existingRow = existingByKey[explicit] {
+                let existingDisplay = existingRow.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                explicitAllowed = existingDisplay == matchingLabel
+                    || OCRNameplateParser.foldName(existingDisplay) == foldedTarget
+            } else {
+                explicitAllowed = true
             }
-            return keys
+
+            if explicitAllowed {
+                var keys: [String] = [explicit]
+                for key in matchingKeys where !keys.contains(key) {
+                    keys.append(key)
+                }
+                return keys
+            }
         }
         return matchingKeys
+    }
+
+    private func resolvedTargetSpeakerKeys(
+        ownedKeys: [String],
+        preferredKey: String,
+        existingByKey: [String: MeetingSpeakerAttribution]
+    ) -> [String] {
+        if !ownedKeys.isEmpty {
+            return ownedKeys
+        }
+        let trimmedPreferred = preferredKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPreferred.isEmpty && existingByKey[trimmedPreferred] == nil {
+            return [trimmedPreferred]
+        }
+        return [nextAvailableManualSpeakerKey(base: trimmedPreferred, existingKeys: Set(existingByKey.keys))]
+    }
+
+    private func nextAvailableManualSpeakerKey(
+        base: String,
+        existingKeys: Set<String>
+    ) -> String {
+        let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = trimmedBase.isEmpty ? "speaker" : trimmedBase
+        var index = 1
+        while true {
+            let candidate = "manual-\(index):\(suffix)"
+            if !existingKeys.contains(candidate) {
+                return candidate
+            }
+            index += 1
+        }
     }
 
     /// Returns the stored raw transcript for a meeting, or `nil` if the meeting does not exist.
