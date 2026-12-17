@@ -447,7 +447,12 @@ extension MuesliController {
         settings.append(appearanceDefinition())
         toggle("sound", "Sound effects", \.soundEnabled)
         toggle("quill_sound", "Quill sounds", \.quilSoundEnabled)
-        toggle("pause_media", "Pause media during dictation", \.pauseMediaDuringDictation)
+        add("pause_media", "Pause media during dictation", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { $0.pauseMediaDuringDictation ? "on" : "off" },
+            requestPermission: self.showPermissionsSettings,
+            voiceUnavailable: { self.pauseMediaVoicePrerequisite(value: $0) }) { value in
+            self.updateConfig { $0.pauseMediaDuringDictation = value == "on" }
+        }
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)
