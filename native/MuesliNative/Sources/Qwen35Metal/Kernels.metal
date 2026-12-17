@@ -905,36 +905,44 @@ kernel void gemm_affine_q8_m16_f32(
     float4 a3 = float4(0.0f);
 
     // Input scratch buffers are allocated for prefillChunkSize (32) rows, so rows 0..15 are always in-bounds.
+    // Reproduce gemv_affine_q8_f32's exact `dot(q, x) * sc + x_sum * bi` FP32 evaluation order.
+    #define Q35_ACC_ROW(ACC_COMP, ROW_IDX) do { \
+        float4 xm = Xc[(ROW_IDX) * k4]; \
+        float x_sum = xm.x + xm.y + xm.z + xm.w; \
+        (ACC_COMP) += dot(qf, xm) * sc + x_sum * bi; \
+    } while (0)
+
     for (int col4 = int(lane), g = half_warp; col4 < k4; col4 += 32, g += 2) {
         float sc = load_bf16(s, g);
         float bi = load_bf16(b, g);
-        float4 wf = load_u8x4(w, col4) * sc + bi;
+        float4 qf = load_u8x4(w, col4);
 
         device const float4 *Xc = X + col4;
-        a0.x += dot(wf, Xc[0 * k4]);
-        a0.y += dot(wf, Xc[1 * k4]);
-        a0.z += dot(wf, Xc[2 * k4]);
-        a0.w += dot(wf, Xc[3 * k4]);
+        Q35_ACC_ROW(a0.x, 0);
+        Q35_ACC_ROW(a0.y, 1);
+        Q35_ACC_ROW(a0.z, 2);
+        Q35_ACC_ROW(a0.w, 3);
 
         if (M > 4) {
-            a1.x += dot(wf, Xc[4 * k4]);
-            a1.y += dot(wf, Xc[5 * k4]);
-            a1.z += dot(wf, Xc[6 * k4]);
-            a1.w += dot(wf, Xc[7 * k4]);
+            Q35_ACC_ROW(a1.x, 4);
+            Q35_ACC_ROW(a1.y, 5);
+            Q35_ACC_ROW(a1.z, 6);
+            Q35_ACC_ROW(a1.w, 7);
         }
         if (M > 8) {
-            a2.x += dot(wf, Xc[8 * k4]);
-            a2.y += dot(wf, Xc[9 * k4]);
-            a2.z += dot(wf, Xc[10 * k4]);
-            a2.w += dot(wf, Xc[11 * k4]);
+            Q35_ACC_ROW(a2.x, 8);
+            Q35_ACC_ROW(a2.y, 9);
+            Q35_ACC_ROW(a2.z, 10);
+            Q35_ACC_ROW(a2.w, 11);
         }
         if (M > 12) {
-            a3.x += dot(wf, Xc[12 * k4]);
-            a3.y += dot(wf, Xc[13 * k4]);
-            a3.z += dot(wf, Xc[14 * k4]);
-            a3.w += dot(wf, Xc[15 * k4]);
+            Q35_ACC_ROW(a3.x, 12);
+            Q35_ACC_ROW(a3.y, 13);
+            Q35_ACC_ROW(a3.z, 14);
+            Q35_ACC_ROW(a3.w, 15);
         }
     }
+    #undef Q35_ACC_ROW
 
     a0 = simd_sum(a0);
     if (M > 4)  a1 = simd_sum(a1);
@@ -1215,37 +1223,45 @@ kernel void lm_head_argmax_batch_q8(
     float4 a3 = float4(0.0f);
 
     // normBuf is allocated for prefillChunkSize (32) rows, so rows 0..15 are always in-bounds.
+    // Reproduce lm_head_argmax_q8's exact `dot(q, x) * sc + x_sum * bi` FP32 evaluation order.
+    #define Q35_LM_ACC_ROW(ACC_COMP, ROW_IDX) do { \
+        float4 xm = Xc[(ROW_IDX) * k4]; \
+        float x_sum = xm.x + xm.y + xm.z + xm.w; \
+        (ACC_COMP) += dot(qf, xm) * sc + x_sum * bi; \
+    } while (0)
+
     for (int col4 = int(lane), g = half_warp; col4 < k4; col4 += 32, g += 2) {
         float sc = load_bf16(s, g);
         float bi = load_bf16(b, g);
-        float4 wf = load_u8x4(w, col4) * sc + bi;
+        float4 qf = load_u8x4(w, col4);
 
         device const float4 *Xc = X + col4;
-        a0.x += dot(wf, Xc[0 * k4]);
-        a0.y += dot(wf, Xc[1 * k4]);
+        Q35_LM_ACC_ROW(a0.x, 0);
+        Q35_LM_ACC_ROW(a0.y, 1);
         if (M > 2) {
-            a0.z += dot(wf, Xc[2 * k4]);
-            a0.w += dot(wf, Xc[3 * k4]);
+            Q35_LM_ACC_ROW(a0.z, 2);
+            Q35_LM_ACC_ROW(a0.w, 3);
         }
         if (M > 4) {
-            a1.x += dot(wf, Xc[4 * k4]);
-            a1.y += dot(wf, Xc[5 * k4]);
-            a1.z += dot(wf, Xc[6 * k4]);
-            a1.w += dot(wf, Xc[7 * k4]);
+            Q35_LM_ACC_ROW(a1.x, 4);
+            Q35_LM_ACC_ROW(a1.y, 5);
+            Q35_LM_ACC_ROW(a1.z, 6);
+            Q35_LM_ACC_ROW(a1.w, 7);
         }
         if (M > 8) {
-            a2.x += dot(wf, Xc[8 * k4]);
-            a2.y += dot(wf, Xc[9 * k4]);
-            a2.z += dot(wf, Xc[10 * k4]);
-            a2.w += dot(wf, Xc[11 * k4]);
+            Q35_LM_ACC_ROW(a2.x, 8);
+            Q35_LM_ACC_ROW(a2.y, 9);
+            Q35_LM_ACC_ROW(a2.z, 10);
+            Q35_LM_ACC_ROW(a2.w, 11);
         }
         if (M > 12) {
-            a3.x += dot(wf, Xc[12 * k4]);
-            a3.y += dot(wf, Xc[13 * k4]);
-            a3.z += dot(wf, Xc[14 * k4]);
-            a3.w += dot(wf, Xc[15 * k4]);
+            Q35_LM_ACC_ROW(a3.x, 12);
+            Q35_LM_ACC_ROW(a3.y, 13);
+            Q35_LM_ACC_ROW(a3.z, 14);
+            Q35_LM_ACC_ROW(a3.w, 15);
         }
     }
+    #undef Q35_LM_ACC_ROW
 
     a0 = simd_sum(a0);
     if (M > 4)  a1 = simd_sum(a1);

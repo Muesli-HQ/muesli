@@ -975,7 +975,7 @@ public final class LFM3MetalEngine {
             enc.setBuffer(inBuf, offset: 0, index: 3)
             enc.setBuffer(outBuf, offset: 0, index: 4)
             enc.setBytes(&params, length: MemoryLayout<GemvParams>.stride, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: 1, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: (N + 31) / 32, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else if M <= 32 {
             enc.setComputePipelineState(psoGemmM32)

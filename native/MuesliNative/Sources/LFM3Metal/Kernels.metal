@@ -580,15 +580,35 @@ kernel void gemv_small_q8_f32(
 
         uint q0, q1, q2, q3;
         load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
-        float4 fq0 = float4(as_type<uchar4>(q0)) * sc + bi;
-        float4 fq1 = float4(as_type<uchar4>(q1)) * sc + bi;
-        float4 fq2 = float4(as_type<uchar4>(q2)) * sc + bi;
-        float4 fq3 = float4(as_type<uchar4>(q3)) * sc + bi;
+        float4 qf0 = float4(as_type<uchar4>(q0));
+        float4 qf1 = float4(as_type<uchar4>(q1));
+        float4 qf2 = float4(as_type<uchar4>(q2));
+        float4 qf3 = float4(as_type<uchar4>(q3));
 
-        a0 += dot(fq0, X0[c4]) + dot(fq1, X0[c4 + 1]) + dot(fq2, X0[c4 + 2]) + dot(fq3, X0[c4 + 3]);
-        if (M > 1) a1 += dot(fq0, X1[c4]) + dot(fq1, X1[c4 + 1]) + dot(fq2, X1[c4 + 2]) + dot(fq3, X1[c4 + 3]);
-        if (M > 2) a2 += dot(fq0, X2[c4]) + dot(fq1, X2[c4 + 1]) + dot(fq2, X2[c4 + 2]) + dot(fq3, X2[c4 + 3]);
-        if (M > 3) a3 += dot(fq0, X3[c4]) + dot(fq1, X3[c4 + 1]) + dot(fq2, X3[c4 + 2]) + dot(fq3, X3[c4 + 3]);
+        {
+            float4 x0 = X0[c4], x1 = X0[c4 + 1], x2 = X0[c4 + 2], x3 = X0[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a0 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
+        if (M > 1) {
+            float4 x0 = X1[c4], x1 = X1[c4 + 1], x2 = X1[c4 + 2], x3 = X1[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a1 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
+        if (M > 2) {
+            float4 x0 = X2[c4], x1 = X2[c4 + 1], x2 = X2[c4 + 2], x3 = X2[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a2 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
+        if (M > 3) {
+            float4 x0 = X3[c4], x1 = X3[c4 + 1], x2 = X3[c4 + 2], x3 = X3[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a3 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
     }
 
     a0 = simd_sum(a0);
@@ -607,9 +627,10 @@ kernel void gemv_small_q8_f32(
 }
 
 // ============================================================================
-// 3d. Medium-M (5 <= M <= 16) PLD Verify GEMM via simdgroup_matrix (TM=16, TN=64, TK=64)
-//     Zero wasted rows, 4 SGs arranged 1x4 of 16x16 tiles, 2x sX reuse vs TM=32/TN=32.
-//     Grid: ((N + 63) / 64, 1, 1), Threads: (128, 1, 1)
+// 3d. Medium-M (5 <= M <= 16) PLD Verify GEMM via full-FP32 simdgroup_float8x8
+//     (TM=16, TN=32, TK=64). Zero FP16 truncation, zero +-65000 clamp, zero wasted rows.
+//     4 SGs arranged 1x4 of 16x8 tiles; 12.75 KB threadgroup memory.
+//     Grid: ((N + 31) / 32, 1, 1), Threads: (128, 1, 1)
 // ============================================================================
 kernel void gemm_affine_q8_m16_f32(
     device const uint4  *W      [[buffer(0)]],
@@ -623,7 +644,7 @@ kernel void gemm_affine_q8_m16_f32(
     uint sg    [[simdgroup_index_in_threadgroup]],
     uint lane  [[thread_index_in_simdgroup]]
 ) {
-    const int n0 = int(tgid.x) * 64;
+    const int n0 = int(tgid.x) * 32;
     if (n0 >= p.N) return;
 
     const int k4 = p.K >> 2;
@@ -633,36 +654,30 @@ kernel void gemm_affine_q8_m16_f32(
 
     threadgroup union {
         struct {
-            half sX[16][72];
-            half sW[64][72];
+            float sX[16][68];
+            float sW[32][68];
         } tiles;
-        float sOut[16][64];
+        float sOut[16][32];
     } smem;
 
-    simdgroup_float8x8 c00(0.0f), c01(0.0f);
-    simdgroup_float8x8 c10(0.0f), c11(0.0f);
+    simdgroup_float8x8 c0(0.0f);
+    simdgroup_float8x8 c1(0.0f);
 
     const int xr_base = int(tid >> 4);     // 0..7
     const int xc4 = int(tid & 15);         // 0..15
 
-    const int wr0 = int(tid >> 2);         // 0..31
-    const int wr1 = wr0 + 32;              // 32..63
+    const int wr = int(tid >> 2);          // 0..31
     const int wc16 = int(tid & 3);         // 0..3
-    const bool valid_w0 = (n0 + wr0) < p.N;
-    const bool valid_w1 = (n0 + wr1) < p.N;
+    const bool valid_w = (n0 + wr) < p.N;
     const ushort grp_leader = ushort(lane & ~3u);
     const bool is_leader = (wc16 == 0);
     const bool is_edge = (wc16 == 3);
 
-    device const uint4 *w_row0 = W + (valid_w0 ? (n0 + wr0) * k16 : 0);
-    device const uchar *s_row0 = scales + (valid_w0 ? ((n0 + wr0) * ng) * 2 : 0);
-    device const uchar *b_row0 = biases + (valid_w0 ? ((n0 + wr0) * ng) * 2 : 0);
+    device const uint4 *w_row = W + (valid_w ? (n0 + wr) * k16 : 0);
+    device const uchar *s_row = scales + (valid_w ? ((n0 + wr) * ng) * 2 : 0);
+    device const uchar *b_row = biases + (valid_w ? ((n0 + wr) * ng) * 2 : 0);
 
-    device const uint4 *w_row1 = W + (valid_w1 ? (n0 + wr1) * k16 : 0);
-    device const uchar *s_row1 = scales + (valid_w1 ? ((n0 + wr1) * ng) * 2 : 0);
-    device const uchar *b_row1 = biases + (valid_w1 ? ((n0 + wr1) * ng) * 2 : 0);
-
-    const int sg_n = int(sg) * 16;         // 0, 16, 32, 48
+    const int sg_n = int(sg) * 8;          // 0, 8, 16, 24
 
     for (int g = 0; g < ng; ++g) {
         const int g4 = g << 4;
@@ -671,90 +686,60 @@ kernel void gemm_affine_q8_m16_f32(
         #pragma unroll
         for (int dr = 0; dr < 16; dr += 8) {
             int r = dr + xr_base;
-            half4 hv = (r < p.M)
-                ? half4(clamp(X[r * k4 + g4 + xc4], -65000.0f, 65000.0f))
-                : half4(0.0h);
-            ((threadgroup half4 *)&smem.tiles.sX[r][xc4 << 2])[0] = hv;
+            float4 fv = (r < p.M) ? X[r * k4 + g4 + xc4] : float4(0.0f);
+            ((threadgroup float4 *)&smem.tiles.sX[r][xc4 << 2])[0] = fv;
         }
 
-        // Load weight rows 0..31
-        {
-            float sc_raw = (valid_w0 && is_leader) ? load_bf16(s_row0, g) : 0.0f;
-            float bi_raw = (valid_w0 && is_leader) ? load_bf16(b_row0, g) : 0.0f;
-            half sc = half(simd_shuffle(sc_raw, grp_leader));
-            half bi = half(simd_shuffle(bi_raw, grp_leader));
+        float sc_raw = (valid_w && is_leader) ? load_bf16(s_row, g) : 0.0f;
+        float bi_raw = (valid_w && is_leader) ? load_bf16(b_row, g) : 0.0f;
+        float sc = simd_shuffle(sc_raw, grp_leader);
+        float bi = simd_shuffle(bi_raw, grp_leader);
 
-            uint q0, q1, q2, q3;
-            load_u8x16_aligned16(w_row0, g16 + wc16, bshift, is_edge, q0, q1, q2, q3);
+        uint q0, q1, q2, q3;
+        load_u8x16_aligned16(w_row, g16 + wc16, bshift, is_edge, q0, q1, q2, q3);
 
-            threadgroup half4 *dw = (threadgroup half4 *)&smem.tiles.sW[wr0][wc16 << 4];
-            if (valid_w0) {
-                dw[0] = half4(as_type<uchar4>(q0)) * sc + bi;
-                dw[1] = half4(as_type<uchar4>(q1)) * sc + bi;
-                dw[2] = half4(as_type<uchar4>(q2)) * sc + bi;
-                dw[3] = half4(as_type<uchar4>(q3)) * sc + bi;
-            } else {
-                dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
-            }
-        }
-
-        // Load weight rows 32..63
-        {
-            float sc_raw = (valid_w1 && is_leader) ? load_bf16(s_row1, g) : 0.0f;
-            float bi_raw = (valid_w1 && is_leader) ? load_bf16(b_row1, g) : 0.0f;
-            half sc = half(simd_shuffle(sc_raw, grp_leader));
-            half bi = half(simd_shuffle(bi_raw, grp_leader));
-
-            uint q0, q1, q2, q3;
-            load_u8x16_aligned16(w_row1, g16 + wc16, bshift, is_edge, q0, q1, q2, q3);
-
-            threadgroup half4 *dw = (threadgroup half4 *)&smem.tiles.sW[wr1][wc16 << 4];
-            if (valid_w1) {
-                dw[0] = half4(as_type<uchar4>(q0)) * sc + bi;
-                dw[1] = half4(as_type<uchar4>(q1)) * sc + bi;
-                dw[2] = half4(as_type<uchar4>(q2)) * sc + bi;
-                dw[3] = half4(as_type<uchar4>(q3)) * sc + bi;
-            } else {
-                dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
-            }
+        threadgroup float4 *dw = (threadgroup float4 *)&smem.tiles.sW[wr][wc16 << 4];
+        if (valid_w) {
+            dw[0] = float4(as_type<uchar4>(q0)) * sc + bi;
+            dw[1] = float4(as_type<uchar4>(q1)) * sc + bi;
+            dw[2] = float4(as_type<uchar4>(q2)) * sc + bi;
+            dw[3] = float4(as_type<uchar4>(q3)) * sc + bi;
+        } else {
+            dw[0] = float4(0.0f); dw[1] = float4(0.0f); dw[2] = float4(0.0f); dw[3] = float4(0.0f);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (int kk = 0; kk < 64; kk += 8) {
-            simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &smem.tiles.sX[0][kk], 72, ulong2(0, 0), false);
-            simdgroup_load(a1, &smem.tiles.sX[8][kk], 72, ulong2(0, 0), false);
-            simdgroup_load(b0, &smem.tiles.sW[sg_n + 0][kk], 72, ulong2(0, 0), true);
-            simdgroup_load(b1, &smem.tiles.sW[sg_n + 8][kk], 72, ulong2(0, 0), true);
+            simdgroup_float8x8 a0, a1, b0;
+            simdgroup_load(a0, &smem.tiles.sX[0][kk], 68, ulong2(0, 0), false);
+            simdgroup_load(a1, &smem.tiles.sX[8][kk], 68, ulong2(0, 0), false);
+            simdgroup_load(b0, &smem.tiles.sW[sg_n][kk], 68, ulong2(0, 0), true);
 
-            simdgroup_multiply_accumulate(c00, a0, b0, c00);
-            simdgroup_multiply_accumulate(c01, a0, b1, c01);
-            simdgroup_multiply_accumulate(c10, a1, b0, c10);
-            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+            simdgroup_multiply_accumulate(c0, a0, b0, c0);
+            simdgroup_multiply_accumulate(c1, a1, b0, c1);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(c00, &smem.sOut[0][sg_n + 0], 64, ulong2(0, 0), false);
-    simdgroup_store(c01, &smem.sOut[0][sg_n + 8], 64, ulong2(0, 0), false);
-    simdgroup_store(c10, &smem.sOut[8][sg_n + 0], 64, ulong2(0, 0), false);
-    simdgroup_store(c11, &smem.sOut[8][sg_n + 8], 64, ulong2(0, 0), false);
+    simdgroup_store(c0, &smem.sOut[0][sg_n], 32, ulong2(0, 0), false);
+    simdgroup_store(c1, &smem.sOut[8][sg_n], 32, ulong2(0, 0), false);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (int dr = 0; dr < 16; dr += 8) {
         int r = dr + xr_base;
         if (r < p.M) {
-            int col = xc4 * 4;
+            int col = xc4 * 2;
             device float *dst = Y + r * p.out_stride + p.out_col_offset + n0 + col;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (n0 + col + j < p.N) {
-                    if (p.epilogue == 1) dst[j] += smem.sOut[r][col + j];
-                    else dst[j] = smem.sOut[r][col + j];
-                }
+            if (n0 + col < p.N) {
+                if (p.epilogue == 1) dst[0] += smem.sOut[r][col];
+                else dst[0] = smem.sOut[r][col];
+            }
+            if (n0 + col + 1 < p.N) {
+                if (p.epilogue == 1) dst[1] += smem.sOut[r][col + 1];
+                else dst[1] = smem.sOut[r][col + 1];
             }
         }
     }
@@ -1520,6 +1505,16 @@ kernel void lm_head_argmax_batch_q8(
     float4 a3 = float4(0.0f);
 
     // normBuf is allocated for prefillChunkSize (64) rows, so row indices 0..15 are always in-bounds.
+    // Reproduce lm_head_argmax_q8's exact `dot(q, x) * sc + x_sum * bi` FP32 order per row.
+    #define LFM3_LM_ACC_ROW(ACC_COMP, ROW_IDX) do { \
+        device const float4 *Xr = X + (ROW_IDX) * k4 + c4; \
+        float4 x0 = Xr[0], x1 = Xr[1], x2 = Xr[2], x3 = Xr[3]; \
+        float4 xsum4 = x0 + x1 + x2 + x3; \
+        float x_sum = xsum4.x + xsum4.y + xsum4.z + xsum4.w; \
+        float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3); \
+        (ACC_COMP) += d * sc + x_sum * bi; \
+    } while (0)
+
     for (int g = int(lane >> 2), col16 = int(lane); g < ng; g += 8, col16 += 32) {
         int c4 = col16 << 2;
         float sc = simd_shuffle(is_leader ? load_bf16(s, g) : 0.0f, grp_leader);
@@ -1528,37 +1523,37 @@ kernel void lm_head_argmax_batch_q8(
         uint q0, q1, q2, q3;
         load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
 
-        uint qs[4] = { q0, q1, q2, q3 };
-        #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
-            float4 wf = float4(as_type<uchar4>(qs[sub])) * sc + bi;
-            device const float4 *Xc = X + c4 + sub;
-            a0.x += dot(wf, Xc[0 * k4]);
-            a0.y += dot(wf, Xc[1 * k4]);
-            if (M > 2) {
-                a0.z += dot(wf, Xc[2 * k4]);
-                a0.w += dot(wf, Xc[3 * k4]);
-            }
-            if (M > 4) {
-                a1.x += dot(wf, Xc[4 * k4]);
-                a1.y += dot(wf, Xc[5 * k4]);
-                a1.z += dot(wf, Xc[6 * k4]);
-                a1.w += dot(wf, Xc[7 * k4]);
-            }
-            if (M > 8) {
-                a2.x += dot(wf, Xc[8 * k4]);
-                a2.y += dot(wf, Xc[9 * k4]);
-                a2.z += dot(wf, Xc[10 * k4]);
-                a2.w += dot(wf, Xc[11 * k4]);
-            }
-            if (M > 12) {
-                a3.x += dot(wf, Xc[12 * k4]);
-                a3.y += dot(wf, Xc[13 * k4]);
-                a3.z += dot(wf, Xc[14 * k4]);
-                a3.w += dot(wf, Xc[15 * k4]);
-            }
+        float4 qf0 = float4(as_type<uchar4>(q0));
+        float4 qf1 = float4(as_type<uchar4>(q1));
+        float4 qf2 = float4(as_type<uchar4>(q2));
+        float4 qf3 = float4(as_type<uchar4>(q3));
+
+        LFM3_LM_ACC_ROW(a0.x, 0);
+        LFM3_LM_ACC_ROW(a0.y, 1);
+        if (M > 2) {
+            LFM3_LM_ACC_ROW(a0.z, 2);
+            LFM3_LM_ACC_ROW(a0.w, 3);
+        }
+        if (M > 4) {
+            LFM3_LM_ACC_ROW(a1.x, 4);
+            LFM3_LM_ACC_ROW(a1.y, 5);
+            LFM3_LM_ACC_ROW(a1.z, 6);
+            LFM3_LM_ACC_ROW(a1.w, 7);
+        }
+        if (M > 8) {
+            LFM3_LM_ACC_ROW(a2.x, 8);
+            LFM3_LM_ACC_ROW(a2.y, 9);
+            LFM3_LM_ACC_ROW(a2.z, 10);
+            LFM3_LM_ACC_ROW(a2.w, 11);
+        }
+        if (M > 12) {
+            LFM3_LM_ACC_ROW(a3.x, 12);
+            LFM3_LM_ACC_ROW(a3.y, 13);
+            LFM3_LM_ACC_ROW(a3.z, 14);
+            LFM3_LM_ACC_ROW(a3.w, 15);
         }
     }
+    #undef LFM3_LM_ACC_ROW
 
     a0 = simd_sum(a0);
     if (M > 4)  a1 = simd_sum(a1);
