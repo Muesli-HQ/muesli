@@ -854,4 +854,83 @@ struct MeetingSpeakerAttributionStoreTests {
         )
         #expect(roundTripped == "Alice Chen: Hello.\nSpeaker 2: Hi there.")
     }
+
+    @Test("attachDiscoveredMeetingParticipants enforces expectedRawTranscript CAS and keeps removed or deleted OCR attendees suppressed")
+    func attachDiscoveredParticipantsCASSuppressionAndNoResurrection() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let originalTranscript = "[00:00:05] Speaker 1: Hello.\n[00:00:10] Speaker 2: Hi."
+        let meetingID = try insertTestMeeting(in: store, transcript: originalTranscript)
+
+        // Stale expectedRawTranscript aborts without attaching anything.
+        let staleCount = try store.attachDiscoveredMeetingParticipants(
+            meetingID: meetingID,
+            participants: [
+                MeetingParticipantDraft(
+                    participantIdentifier: "ocr:meeting:\(meetingID):name:alice-chen",
+                    displayName: "Alice Chen"
+                ),
+            ],
+            expectedRawTranscript: "[00:00:05] Speaker 1: Edited."
+        )
+        #expect(staleCount == 0)
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).isEmpty)
+
+        // Matching expectedRawTranscript attaches both OCR-discovered participants.
+        let freshCount = try store.attachDiscoveredMeetingParticipants(
+            meetingID: meetingID,
+            participants: [
+                MeetingParticipantDraft(
+                    participantIdentifier: "ocr:meeting:\(meetingID):name:alice-chen",
+                    displayName: "Alice Chen"
+                ),
+                MeetingParticipantDraft(
+                    participantIdentifier: "ocr:email:bob@acme.test",
+                    displayName: "Bob Smith",
+                    emailAddress: "bob@acme.test"
+                ),
+            ],
+            expectedRawTranscript: originalTranscript
+        )
+        #expect(freshCount == 2)
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName) == ["Alice Chen", "Bob Smith"])
+
+        // Removing an OCR participant suppresses it so re-summarization cannot resurrect it.
+        try store.removeMeetingParticipant(
+            meetingID: meetingID,
+            participantIdentifier: "ocr:meeting:\(meetingID):name:alice-chen"
+        )
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName) == ["Bob Smith"])
+        #expect(try store.searchMeetingPeople(query: "Alice").isEmpty)
+
+        // Deleting an OCR-discovered person from People also suppresses their OCR row on the meeting.
+        let bobID = try #require(store.searchMeetingPeople(query: "Bob Smith").first?.personID)
+        #expect(try store.deleteMeetingPerson(id: bobID) == true)
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).isEmpty)
+        #expect(try store.searchMeetingPeople(query: "Bob").isEmpty)
+
+        // Re-summarization discovering Alice, Bob, and a new attendee Carol attaches ONLY Carol.
+        let resummaryAttached = try store.attachDiscoveredMeetingParticipants(
+            meetingID: meetingID,
+            participants: [
+                MeetingParticipantDraft(
+                    participantIdentifier: "ocr:meeting:\(meetingID):name:alice-chen",
+                    displayName: "Alice Chen"
+                ),
+                MeetingParticipantDraft(
+                    participantIdentifier: "ocr:email:bob@acme.test",
+                    displayName: "Bob Smith",
+                    emailAddress: "bob@acme.test"
+                ),
+                MeetingParticipantDraft(
+                    participantIdentifier: "ocr:meeting:\(meetingID):name:carol-diaz",
+                    displayName: "Carol Diaz"
+                ),
+            ],
+            expectedRawTranscript: originalTranscript
+        )
+        #expect(resummaryAttached == 1)
+        #expect(try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName) == ["Carol Diaz"])
+    }
 }

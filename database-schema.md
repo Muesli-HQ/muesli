@@ -483,8 +483,9 @@ and maintained by database triggers. Keep that index consistent when adding new
 mutation paths.
 
 The `source` column distinguishes `calendar` from `manual` meeting rows. Removing
-a calendar attendee sets `is_suppressed` so a later EventKit refresh does not make
-that row visible again; removing a manually added Contact deletes its row. Only
+a calendar attendee or OCR-discovered (`ocr:`) attendee sets `is_suppressed` so a
+later EventKit refresh or summary regeneration does not make that row visible
+again; removing a manually added Contact deletes its row. Only
 unsuppressed associations on undeleted meetings are shown in People or related
 meetings. Clearing meetings also clears local people, identifiers and emails.
 Deleting an individual meeting removes its participant snapshots and suggestions,

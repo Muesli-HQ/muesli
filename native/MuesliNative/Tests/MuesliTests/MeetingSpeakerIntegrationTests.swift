@@ -2,6 +2,7 @@ import Contacts
 import CoreGraphics
 import FluidAudio
 import Foundation
+import os
 @testable import MuesliCore
 @testable import MuesliNativeApp
 import Testing
@@ -1625,5 +1626,410 @@ struct MeetingSpeakerIntegrationTests {
         let alexPeople = try store.searchMeetingPeople(query: "Alex Chen", limit: 10)
         #expect(alexPeople.count == 2)
         #expect(Set(alexPeople.compactMap(\.personID)).count == 2)
+
+        // Frame-based extractDiscoveredParticipants also isolates Meeting B's email-less Alex Chen from Meeting A's personID.
+        let frameDiscoveredB = MeetingSpeakerAttributionPipeline.extractDiscoveredParticipants(
+            from: [
+                CapturedSpeakerFrame(
+                    meetingOffsetSeconds: 5.0,
+                    epochID: 0,
+                    platform: .zoom,
+                    nameplates: [makeNameplate("Alex Chen")],
+                    ocrLineCount: 1
+                ),
+            ],
+            roster: MeetingSpeakerAttributionPipeline.rosterCandidates(from: rosterB)
+        )
+        let frameAlexB = try #require(frameDiscoveredB.first(where: { $0.displayName == "Alex Chen" }))
+        #expect(frameAlexB.personID == nil)
+    }
+
+    @Test("applyLLMAttribution and extractDiscoveredParticipants scale cleanly via O(N) RosterIndex on 5,000 contacts")
+    func pipelineUsesONRosterIndexForLargeRoster() {
+        var rosterEntries: [ContactRosterEntry] = (0..<5_000).map { idx in
+            ContactRosterEntry(
+                displayName: "Contact\(idx) Last\(idx)",
+                email: "contact\(idx)@example.test",
+                personID: "person:\(idx)",
+                source: "contacts",
+                isSelf: false
+            )
+        }
+        rosterEntries.append(ContactRosterEntry(
+            displayName: "Pranav Hari",
+            email: "pranav@example.test",
+            personID: nil,
+            source: "self",
+            isSelf: true
+        ))
+        rosterEntries.append(ContactRosterEntry(
+            displayName: "Alice Chen",
+            email: "alice@acme.test",
+            personID: "person:alice",
+            source: "contacts",
+            isSelf: false
+        ))
+
+        let transcript = "[00:00:05] Speaker 1: Hi, I'm Alice.\n[00:00:10] Speaker 2: Contact4242 speaking."
+        let payload = MeetingSummaryClient.LLMSpeakerAttributionPayload(
+            speakers: [
+                .init(label: "Speaker 1", name: "Alice C.", confidence: "high"),
+                .init(label: "Speaker 2", name: "Contact4242 Last4242", confidence: "high"),
+            ],
+            participants: ["Pranav Hari", "Alice C.", "Contact4242 Last4242"]
+        )
+
+        let applied = MeetingSpeakerAttributionPipeline.applyLLMAttribution(
+            payload: payload,
+            rawTranscript: transcript,
+            rosterEntries: rosterEntries
+        )
+        #expect(applied.appliedOverrides == [
+            "Speaker 1": "Alice Chen",
+            "Speaker 2": "Contact4242 Last4242",
+        ])
+        #expect(applied.attributions.first(where: { $0.speakerKey == "Speaker 1" })?.personID == "person:alice")
+        #expect(applied.discoveredParticipants.map(\.displayName) == ["Alice Chen", "Contact4242 Last4242"])
+
+        let frames = [
+            CapturedSpeakerFrame(
+                meetingOffsetSeconds: 4.0,
+                epochID: 0,
+                platform: .zoom,
+                nameplates: [
+                    makeNameplate("Pranav Hari"),
+                    makeNameplate("Alice C."),
+                    makeNameplate("Contact4242 Last4242"),
+                ],
+                ocrLineCount: 3
+            ),
+        ]
+        let discovered = MeetingSpeakerAttributionPipeline.extractDiscoveredParticipants(
+            from: frames,
+            roster: MeetingSpeakerAttributionPipeline.rosterCandidates(from: rosterEntries)
+        )
+        #expect(discovered.map(\.displayName) == ["Alice Chen", "Contact4242 Last4242"])
+    }
+
+    @Test("resolvedResumeVisualContext merges both sessions when enabled and blocks new OCR leak when disabled")
+    func resolvedResumeVisualContextRespectsConsentAndMergesSeparately() {
+        let prior = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: "App: Chrome — Spec",
+            callScreenOCR: "[10:00:05] Alice Chen"
+        )
+        let newSession = MeetingSpeakerAttributionPipeline.combinedVisualContext(
+            screenContext: "App: Figma — Prototype",
+            callScreenOCR: "[10:30:05] Bob Smith"
+        )
+
+        // When enabled: preserves BOTH sessions' screenContext and callScreenOCR under one header
+        // and supplies both to the resumed summary LLM prompt.
+        let enabled = MuesliController.resolvedResumeVisualContext(
+            prior: prior,
+            new: newSession,
+            enableScreenContext: true
+        )
+        let headerParts = enabled.persisted?
+            .components(separatedBy: MeetingSpeakerAttributionPipeline.persistedCallScreenOCRHeader) ?? []
+        #expect(headerParts.count == 2)
+        #expect(enabled.promptScreenContext == "App: Chrome — Spec\n\n— Resumed —\n\nApp: Figma — Prototype")
+        #expect(enabled.promptCallScreenOCR == "[10:00:05] Alice Chen\n\n— Resumed —\n\n[10:30:05] Bob Smith")
+
+        // When disabled: never leaks new callScreenOCR/screenContext into persisted visual_context
+        // or into the LLM prompt (both promptScreenContext and promptCallScreenOCR are nil).
+        let disabled = MuesliController.resolvedResumeVisualContext(
+            prior: prior,
+            new: newSession,
+            enableScreenContext: false
+        )
+        #expect(disabled.promptScreenContext == nil)
+        #expect(disabled.promptCallScreenOCR == nil)
+        #expect(disabled.persisted?.contains("Bob Smith") == false)
+        #expect(disabled.persisted?.contains("Figma") == false)
+        #expect(disabled.persisted?.contains("Alice Chen") == true)
+
+        // MeetingSessionResult.overriding(visualContext: nil) explicitly clears visualContext,
+        // while omitting visualContext preserves the existing value.
+        let baseResult = MeetingSessionResult(
+            title: "Sync",
+            originalTitle: "Sync",
+            calendarEventID: nil,
+            startTime: Date(),
+            endTime: Date(),
+            durationSeconds: 60,
+            rawTranscript: "a",
+            formattedNotes: "b",
+            retainedRecordingURL: nil,
+            retainedRecordingError: nil,
+            systemRecordingURL: nil,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            visualContext: newSession
+        )
+        let preserved = baseResult.overriding(rawTranscript: "a", formattedNotes: "b")
+        #expect(preserved.visualContext == newSession)
+        let cleared = baseResult.overriding(rawTranscript: "a", formattedNotes: "b", visualContext: nil, replaceVisualContext: true)
+        #expect(cleared.visualContext == nil)
+    }
+
+    @Test("mid-recording enableScreenContext opt-out stops OCR capture, purges buffered frames, and overrides start-time config")
+    func midRecordingScreenContextOptOutPurgesFramesAndDisablesLiveGate() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try #require(CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 64 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 20.0 / 255.0, green: 30.0 / 255.0, blue: 40.0 / 255.0, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let image = try #require(context.makeImage())
+        let collector = MeetingSpeakerObservationCollector(
+            captureWindowImage: { _ in image },
+            recognizeText: { _, _ in
+                [OCRTextObservation(text: "Alice Chen", normalizedBox: CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.05), confidence: 0.95)]
+            },
+            hasScreenPermission: { true },
+            thermalStateProvider: { .nominal },
+            contentPrivacyPermits: { true }
+        )
+
+        var config = AppConfig()
+        config.enableScreenContext = true
+        config.useCoreAudioTap = true
+
+        let liveEnabled = OSAllocatedUnfairLock<Bool>(initialState: true)
+        let session = MeetingSession(
+            title: "Consent Test",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            speakerObservationCollector: collector,
+            isScreenContextEnabled: { liveEnabled.withLock { $0 } }
+        )
+
+        await collector.start(candidate: nil, useCoreAudioTap: true, startBackgroundLoop: false)
+        let captured = await collector.pollOnce()
+        #expect(captured)
+        #expect(await collector.currentFrames().count == 1)
+        #expect(session.isScreenContextCurrentlyEnabled())
+
+        // Simulate mid-recording opt-out in Settings / controller.
+        session.handleScreenContextPreferenceChanged(enabled: false)
+        #expect(!session.isScreenContextCurrentlyEnabled())
+
+        // Wait briefly for the collector actor's stopAndDiscard task to execute.
+        for _ in 0..<40 {
+            if await collector.currentFrames().isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await collector.currentFrames().isEmpty)
+        // Subsequent polls after opt-out must not capture any frames.
+        #expect(await collector.pollOnce() == false)
+        #expect(await collector.currentFrames().isEmpty)
+
+        // Even if handleScreenContextPreferenceChanged wasn't called yet, live closure returning false gates off dispatch/persistence.
+        let session2 = MeetingSession(
+            title: "Live Closure Gate",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config,
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            isScreenContextEnabled: { liveEnabled.withLock { $0 } }
+        )
+        #expect(session2.isScreenContextCurrentlyEnabled())
+        liveEnabled.withLock { $0 = false }
+        #expect(!session2.isScreenContextCurrentlyEnabled())
+    }
+
+    @Test("MeetingSession recorded audio offset provider returns NaN before audio and aligns with recorded audio clock once samples arrive")
+    func sessionAudioOffsetProviderPreAndPostAudio() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let session = MeetingSession(
+            title: "Audio Clock Test",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(),
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator()
+        )
+        // Before any samples arrive, offset is NaN so MeetingSpeakerObservationCollector falls back to wall-clock active offset.
+        #expect(session.currentRecordedAudioOffsetSeconds().isNaN)
+
+        // Mic-only recording falls back to mic recorded sample clock (16 kHz).
+        session.testingAppendRecordedAudioSamples(mic: 32_000)
+        #expect(abs(session.currentRecordedAudioOffsetSeconds() - 2.0) < 0.001)
+
+        // Once system audio samples flow, system audio timeline is authoritative for remote speaker alignment.
+        session.testingAppendRecordedAudioSamples(system: 80_000)
+        #expect(abs(session.currentRecordedAudioOffsetSeconds() - 5.0) < 0.001)
+    }
+
+    @MainActor
+    @Test("regenerateMeetingSummary attaches newly discovered participants while keeping removed/suppressed attendees excluded")
+    func regenerateMeetingSummaryAttachesDiscoveredParticipantsAndRespectsSuppression() async throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rawTranscript = """
+        [00:00:05] Speaker 1: Hi, I'm Alice Chen.
+        [00:00:12] Speaker 2: Bob Smith here, glad to join.
+        """
+        let meetingID = try store.insertMeeting(
+            title: "Weekly Review",
+            calendarEventID: nil,
+            startTime: Date(timeIntervalSince1970: 1_788_000_000),
+            endTime: Date(timeIntervalSince1970: 1_788_000_600),
+            rawTranscript: rawTranscript,
+            formattedNotes: "## Summary\n- Initial summary failed.",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        // Seed Carol as a suppressed calendar attendee and Dave as a removed OCR attendee — neither may come back.
+        try store.attachCalendarMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "calendar:carol@acme.test",
+                displayName: "Carol Diaz",
+                emailAddress: "carol@acme.test"
+            ),
+        ])
+        try store.removeMeetingParticipant(meetingID: meetingID, participantIdentifier: "calendar:carol@acme.test")
+        _ = try store.attachDiscoveredMeetingParticipants(meetingID: meetingID, participants: [
+            MeetingParticipantDraft(
+                participantIdentifier: "ocr:meeting:\(meetingID):name:dave-kim",
+                displayName: "Dave Kim"
+            ),
+        ])
+        try store.removeMeetingParticipant(meetingID: meetingID, participantIdentifier: "ocr:meeting:\(meetingID):name:dave-kim")
+
+        let stubURL = dir.appendingPathComponent("claude-resummary-stub.sh")
+        let stubScript = """
+        #!/bin/sh
+        cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Alice Chen and Bob Smith aligned on milestones.\\n\\n<muesli_speaker_attribution>{\\"speakers\\":[{\\"label\\":\\"Speaker 1\\",\\"name\\":\\"Alice Chen\\",\\"confidence\\":\\"high\\"},{\\"label\\":\\"Speaker 2\\",\\"name\\":\\"Bob Smith\\",\\"confidence\\":\\"high\\"}],\\"participants\\":[\\"Alice Chen\\",\\"Bob Smith\\",\\"Carol Diaz\\",\\"Dave Kim\\"]}</muesli_speaker_attribution>"}
+        EOF
+        """
+        try stubScript.write(to: stubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubURL.path)
+
+        let configStore = ConfigStore(supportDirectory: dir)
+        var config = AppConfig()
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.claudeCode.backend
+        config.claudeCodeExecutablePath = stubURL.path
+        config.meetingSummaryRetryCount = 0
+        _ = configStore.save(config)
+
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store,
+            configStore: configStore
+        )
+
+        var participantChangeNotified = false
+        let token = NotificationCenter.default.addObserver(
+            forName: .meetingParticipantsDidChange,
+            object: meetingID,
+            queue: .main
+        ) { _ in
+            participantChangeNotified = true
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let record = try #require(try store.meeting(id: meetingID))
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            controller.resummarize(meeting: record) { result in
+                continuation.resume(with: result)
+            }
+        }
+
+        let updatedRecord = try #require(try store.meeting(id: meetingID))
+        #expect(updatedRecord.rawTranscript.contains("[00:00:05] Alice Chen: Hi, I'm Alice Chen."))
+        #expect(updatedRecord.rawTranscript.contains("[00:00:12] Bob Smith: Bob Smith here, glad to join."))
+        let participants = try store.listMeetingParticipants(meetingID: meetingID).map(\.displayName)
+        #expect(participants == ["Alice Chen", "Bob Smith"])
+        #expect(!participants.contains("Carol Diaz"))
+        #expect(!participants.contains("Dave Kim"))
+        #expect(participantChangeNotified)
+    }
+
+    @MainActor
+    @Test("stale Stop cleanup never clears a newer Resume session's pendingResumePriorTranscript or ownership")
+    func staleStopCleanupDoesNotClearNewerResumeState() throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configStore = ConfigStore(supportDirectory: dir)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store,
+            configStore: configStore
+        )
+        let meetingID = try store.insertMeeting(
+            title: "Resumed Sync",
+            calendarEventID: nil,
+            startTime: Date(),
+            endTime: Date().addingTimeInterval(60),
+            rawTranscript: "[00:00:05] Alice Chen: Part 1.",
+            formattedNotes: "## Notes\n- Part 1",
+            micAudioPath: nil,
+            systemAudioPath: nil
+        )
+
+        let session1 = MeetingSession(
+            title: "Stop 1",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(),
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            meetingID: meetingID,
+            dictationStore: store
+        )
+        let session2 = MeetingSession(
+            title: "Resume 2",
+            calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: AppConfig(),
+            templateSnapshot: MeetingTemplates.auto.snapshot,
+            transcriptionCoordinator: TranscriptionCoordinator(),
+            meetingID: meetingID,
+            dictationStore: store,
+            isResumedSession: true
+        )
+
+        let owner1 = ObjectIdentifier(session1)
+        let owner2 = ObjectIdentifier(session2)
+
+        // Register a newer resume owned by session2 while session1's late stop cleanup is still in flight.
+        controller.testingRegisterPendingResume(meetingID: meetingID, priorTranscript: "[00:00:05] Alice Chen: Part 1.", sessionOwner: owner2)
+
+        // Session 1 does NOT own session 2's resume or meeting state.
+        #expect(!controller.ownsPendingResume(meetingID: meetingID, sessionOwner: owner1))
+        #expect(!controller.stopCleanupOwnsMeetingState(meetingID: meetingID, stoppedSessionOwner: owner1))
+        #expect(!controller.clearPendingResumeIfOwned(meetingID: meetingID, sessionOwner: owner1))
+
+        // Session 2's pending resume marker MUST still be intact.
+        #expect(controller.ownsPendingResume(meetingID: meetingID, sessionOwner: owner2))
+        #expect(controller.stopCleanupOwnsMeetingState(meetingID: meetingID, stoppedSessionOwner: owner2))
+        #expect(controller.clearPendingResumeIfOwned(meetingID: meetingID, sessionOwner: owner2))
+        #expect(!controller.ownsPendingResume(meetingID: meetingID, sessionOwner: owner2))
     }
 }

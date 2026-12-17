@@ -322,6 +322,17 @@ actor MeetingSpeakerObservationCollector {
         resetState()
     }
 
+    /// Stops active OCR capture and immediately purges all buffered observations.
+    /// Used when the user opts out of `enableScreenContext` mid-recording.
+    func stopAndDiscard() {
+        resetState()
+    }
+
+    /// Alias for `stopAndDiscard()` that stops capture and clears buffered observations.
+    func discardBufferedObservations() {
+        resetState()
+    }
+
     /// Returns a snapshot of frames collected so far without draining.
     func currentFrames() -> [CapturedSpeakerFrame] {
         frames

@@ -2441,15 +2441,15 @@ public final class DictationStore {
                 )
             }
 
-            // Retain suppression for calendar-sourced rows so EventKit refreshes don't resurrect them;
-            // remove manual/OCR participant rows outright.
+            // Retain suppression for calendar-sourced and OCR-discovered rows so EventKit
+            // refreshes and summary regeneration don't resurrect them; remove manual Contact rows outright.
             try MeetingChatSQL.execute(
-                "UPDATE meeting_participants SET is_suppressed = 1, person_id = NULL WHERE person_id = ? AND source = ?",
+                "UPDATE meeting_participants SET is_suppressed = 1, person_id = NULL WHERE person_id = ? AND (source = ? OR participant_identifier LIKE 'ocr:%')",
                 [.text(normalizedID), .text(MeetingParticipantSource.calendar.rawValue)],
                 db: db
             )
             try MeetingChatSQL.execute(
-                "DELETE FROM meeting_participants WHERE person_id = ? AND source != ?",
+                "DELETE FROM meeting_participants WHERE person_id = ? AND source != ? AND participant_identifier NOT LIKE 'ocr:%'",
                 [.text(normalizedID), .text(MeetingParticipantSource.calendar.rawValue)],
                 db: db
             )
@@ -2583,10 +2583,13 @@ public final class DictationStore {
     /// Attaches newly OCR-discovered participants that are not already attached to
     /// (and not suppressed on) `meetingID`. Never overwrites calendar/manual rows
     /// and never un-suppresses a previously removed attendee.
+    /// When `expectedRawTranscript` is provided, aborts without writing if the meeting
+    /// was deleted or its `raw_transcript` changed concurrently.
     @discardableResult
     public func attachDiscoveredMeetingParticipants(
         meetingID: Int64,
-        participants: [MeetingParticipantDraft]
+        participants: [MeetingParticipantDraft],
+        expectedRawTranscript: String? = nil
     ) throws -> Int {
         guard !participants.isEmpty else { return 0 }
         let normalizedParticipants = try Self.normalizedMeetingParticipants(participants)
@@ -2596,9 +2599,17 @@ public final class DictationStore {
 
         try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
         do {
-            guard try isLiveMeeting(id: meetingID, db: db) else {
-                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-                return 0
+            if let expectedRawTranscript {
+                guard let currentTranscript = try liveMeetingRawTranscript(id: meetingID, db: db),
+                      currentTranscript == expectedRawTranscript else {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return 0
+                }
+            } else {
+                guard try isLiveMeeting(id: meetingID, db: db) else {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return 0
+                }
             }
             let existingRows = try MeetingChatSQL.rows(
                 """
@@ -2768,7 +2779,7 @@ public final class DictationStore {
                     (MeetingChatSQL.text($0, 0), MeetingChatSQL.text($0, 1))
                 }
             for (identifier, source) in ids {
-                if source == MeetingParticipantSource.calendar.rawValue {
+                if source == MeetingParticipantSource.calendar.rawValue || identifier.hasPrefix("ocr:") {
                     try suppressMeetingParticipant(meetingID: meetingID, participantIdentifier: identifier, db: db)
                 } else {
                     try deleteMeetingParticipant(meetingID: meetingID, participantIdentifier: identifier, db: db)
@@ -2878,7 +2889,7 @@ public final class DictationStore {
                 AND NOT EXISTS (SELECT 1 FROM meeting_person_identifiers i
                                 WHERE i.person_id=? AND i.identifier NOT LIKE 'calendar:%' AND i.identifier NOT LIKE 'email:%')
                 AND NOT EXISTS (SELECT 1 FROM meeting_participants p
-                                WHERE p.person_id=? AND p.source='manual')
+                                WHERE p.person_id=? AND p.source='manual' AND p.is_suppressed = 0)
                 AND NOT EXISTS (SELECT 1 FROM meeting_people_merges m
                                 WHERE m.undone=0 AND m.target_id=?)
               """, [.text(participant.displayName), .text(id), .text(id), .text(id), .text(id)], db: db)

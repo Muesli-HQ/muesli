@@ -119,7 +119,17 @@ struct SpeakerRenameContext: Equatable, Sendable {
         return nil
     }
 
+    func validationMessage(for draft: String) -> String? {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let invalidMessage = SpeakerTranscriptRewriter.validateSpeakerLabel(draft) {
+            return invalidMessage
+        }
+        return collisionMessage(for: draft)
+    }
+
     func canApply(draft: String) -> Bool {
+        guard SpeakerTranscriptRewriter.validateSpeakerLabel(draft) == nil else { return false }
         let sanitized = SpeakerTranscriptRewriter.sanitizeReplacementLabel(draft)
         guard !sanitized.isEmpty else { return false }
         guard sanitized != trimmedCurrentLabel else { return false }
@@ -170,7 +180,7 @@ struct SpeakerRenamePopover: View {
     let onDismiss: () -> Void
 
     @State private var draftName: String
-    @State private var inlineCollisionMessage: String?
+    @State private var inlineErrorMessage: String?
     @FocusState private var isFieldFocused: Bool
 
     init(
@@ -190,8 +200,8 @@ struct SpeakerRenamePopover: View {
         context.filteredSuggestions(matching: draftName)
     }
 
-    private var displayedCollisionMessage: String? {
-        context.collisionMessage(for: draftName) ?? inlineCollisionMessage
+    private var displayedErrorMessage: String? {
+        context.validationMessage(for: draftName) ?? inlineErrorMessage
     }
 
     private var placeholderText: String {
@@ -217,17 +227,17 @@ struct SpeakerRenamePopover: View {
                 .overlay {
                     RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
                         .strokeBorder(
-                            displayedCollisionMessage != nil
+                            displayedErrorMessage != nil
                                 ? MuesliTheme.destructiveText
                                 : (isFieldFocused ? MuesliTheme.accentText : MuesliTheme.surfaceBorder),
-                            lineWidth: (isFieldFocused || displayedCollisionMessage != nil) ? 1.5 : 1
+                            lineWidth: (isFieldFocused || displayedErrorMessage != nil) ? 1.5 : 1
                         )
                         .allowsHitTesting(false)
                 }
                 .accessibilityLabel("Speaker name")
 
-            if let collisionMessage = displayedCollisionMessage {
-                Text(collisionMessage)
+            if let errorMessage = displayedErrorMessage {
+                Text(errorMessage)
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.destructiveText)
                     .fixedSize(horizontal: false, vertical: true)
@@ -271,10 +281,10 @@ struct SpeakerRenamePopover: View {
         }
         .onChange(of: context.currentLabel) { _, _ in
             draftName = context.initialDraftName
-            inlineCollisionMessage = nil
+            inlineErrorMessage = nil
         }
         .onChange(of: draftName) { _, _ in
-            inlineCollisionMessage = nil
+            inlineErrorMessage = nil
         }
         .onExitCommand {
             onDismiss()
@@ -335,8 +345,10 @@ struct SpeakerRenamePopover: View {
 
     private func suggestionRow(_ suggestion: SpeakerRenameSuggestion) -> some View {
         let subtitle = suggestion.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let collision = context.collisionMessage(for: suggestion.displayName)
-        let isConflicting = collision != nil
+        let validationError = context.validationMessage(for: suggestion.displayName)
+        let isConflicting = context.collisionMessage(for: suggestion.displayName) != nil
+        let isInvalid = validationError != nil && !isConflicting
+        let isUnavailable = validationError != nil
         return Button {
             applySuggestion(suggestion)
         } label: {
@@ -349,7 +361,7 @@ struct SpeakerRenamePopover: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(suggestion.displayName)
                         .font(MuesliTheme.callout())
-                        .foregroundStyle(isConflicting ? MuesliTheme.textTertiary : MuesliTheme.textPrimary)
+                        .foregroundStyle(isUnavailable ? MuesliTheme.textTertiary : MuesliTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -368,16 +380,20 @@ struct SpeakerRenamePopover: View {
                     Text("In use")
                         .font(MuesliTheme.metadata())
                         .foregroundStyle(MuesliTheme.textTertiary)
+                } else if isInvalid {
+                    Text("Invalid")
+                        .font(MuesliTheme.metadata())
+                        .foregroundStyle(MuesliTheme.textTertiary)
                 }
             }
             .padding(.horizontal, MuesliTheme.spacing8)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-            .opacity(isConflicting ? 0.6 : 1)
+            .opacity(isUnavailable ? 0.6 : 1)
         }
         .buttonStyle(.muesli(.quiet, compresses: false))
-        .disabled(isConflicting)
-        .help(collision ?? "Rename speaker to \(suggestion.displayName)")
+        .disabled(isUnavailable)
+        .help(validationError ?? "Rename speaker to \(suggestion.displayName)")
     }
 
     private var footerActions: some View {
@@ -408,8 +424,8 @@ struct SpeakerRenamePopover: View {
     }
 
     private func applyDraft() {
-        if let collision = context.collisionMessage(for: draftName) {
-            inlineCollisionMessage = collision
+        if let error = context.validationMessage(for: draftName) {
+            inlineErrorMessage = error
             return
         }
         guard let submission = context.resolvedSubmission(for: draftName) else { return }
@@ -419,8 +435,8 @@ struct SpeakerRenamePopover: View {
 
     private func applySuggestion(_ suggestion: SpeakerRenameSuggestion) {
         let trimmed = suggestion.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let collision = context.collisionMessage(for: trimmed) {
-            inlineCollisionMessage = collision
+        if let error = context.validationMessage(for: trimmed) {
+            inlineErrorMessage = error
             return
         }
         guard context.canApply(draft: trimmed) else { return }

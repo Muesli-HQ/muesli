@@ -40,9 +40,11 @@ enum MeetingSpeakerAttributionPipeline {
     static func visualObservations(
         from frames: [CapturedSpeakerFrame],
         roster: [SpeakerRosterCandidate],
-        canonicalNameMap: [String: String] = [:]
+        canonicalNameMap: [String: String] = [:],
+        rosterIndex: OCRNameplateParser.RosterIndex? = nil
     ) -> [SpeakerVisualObservation] {
         guard !frames.isEmpty else { return [] }
+        let resolvedIndex = rosterIndex ?? OCRNameplateParser.buildRosterIndex(from: roster)
 
         var observations: [SpeakerVisualObservation] = []
         observations.reserveCapacity(frames.count)
@@ -62,8 +64,8 @@ enum MeetingSpeakerAttributionPipeline {
                 guard !OCRNameplateParser.isSelfTagged(nameplate.text) else { continue }
 
                 if let rawBannerName = OCRNameplateParser.extractTalkingBannerName(from: nameplate.text) {
-                    guard !OCRNameplateParser.isSelfName(rawBannerName, roster: roster) else { continue }
-                    let rawCanonical = canonicalDisplayName(for: rawBannerName, roster: roster)
+                    guard !OCRNameplateParser.isSelfName(rawBannerName, using: resolvedIndex) else { continue }
+                    let rawCanonical = canonicalDisplayName(for: rawBannerName, using: resolvedIndex)
                     let canonical = canonicalNameMap[foldName(rawCanonical)] ?? rawCanonical
                     let folded = foldName(canonical)
                     guard !folded.isEmpty else { continue }
@@ -83,11 +85,11 @@ enum MeetingSpeakerAttributionPipeline {
                 }
 
                 guard let cleaned = OCRNameplateParser.cleanNameplate(nameplate.text),
-                      !OCRNameplateParser.isSelfName(cleaned, roster: roster) else {
+                      !OCRNameplateParser.isSelfName(cleaned, using: resolvedIndex) else {
                     continue
                 }
 
-                let rawCanonical = canonicalDisplayName(for: cleaned, roster: roster)
+                let rawCanonical = canonicalDisplayName(for: cleaned, using: resolvedIndex)
                 let canonical = canonicalNameMap[foldName(rawCanonical)] ?? rawCanonical
                 let folded = foldName(canonical)
                 guard !folded.isEmpty else { continue }
@@ -150,9 +152,11 @@ enum MeetingSpeakerAttributionPipeline {
 
     private static func extractDiscoveredAndCanonicalMap(
         from frames: [CapturedSpeakerFrame],
-        roster: [SpeakerRosterCandidate]
+        roster: [SpeakerRosterCandidate],
+        rosterIndex: OCRNameplateParser.RosterIndex? = nil
     ) -> (discovered: [SpeakerRosterCandidate], canonicalNameMap: [String: String]) {
         guard !frames.isEmpty else { return ([], [:]) }
+        let resolvedIndex = rosterIndex ?? OCRNameplateParser.buildRosterIndex(from: roster)
 
         struct ObservedStats {
             var displayName: String
@@ -170,11 +174,11 @@ enum MeetingSpeakerAttributionPipeline {
                 let candidateText = OCRNameplateParser.extractTalkingBannerName(from: nameplate.text)
                     ?? OCRNameplateParser.cleanNameplate(nameplate.text)
                 guard let cleaned = candidateText,
-                      !OCRNameplateParser.isSelfName(cleaned, roster: roster) else {
+                      !OCRNameplateParser.isSelfName(cleaned, using: resolvedIndex) else {
                     continue
                 }
 
-                let matched = OCRNameplateParser.canonicalize(cleaned, against: roster)
+                let matched = OCRNameplateParser.canonicalize(cleaned, using: resolvedIndex)
                 let canonical = matched?.displayName ?? cleaned
                 let folded = foldName(canonical)
                 guard !folded.isEmpty, seenInFrame.insert(folded).inserted else { continue }
@@ -239,7 +243,7 @@ enum MeetingSpeakerAttributionPipeline {
             }
 
             if cluster.totalFrameCount >= minimumStandaloneDiscoveredFrameCount,
-               !OCRNameplateParser.isSelfName(cluster.canonicalDisplayName, roster: roster) {
+               !OCRNameplateParser.isSelfName(cluster.canonicalDisplayName, using: resolvedIndex) {
                 let compact = OCRNameplateParser.compactKey(cluster.canonicalDisplayName)
                 if seenDiscoveredCompact.insert(compact).inserted {
                     discovered.append(SpeakerRosterCandidate(
@@ -291,9 +295,11 @@ enum MeetingSpeakerAttributionPipeline {
         existingAttributions: [MeetingSpeakerAttribution] = []
     ) -> MeetingSpeakerAttributionResult {
         let baseRoster = rosterCandidates(from: rosterEntries)
+        let baseRosterIndex = OCRNameplateParser.buildRosterIndex(from: baseRoster)
         let (discoveredParticipants, canonicalNameMap) = extractDiscoveredAndCanonicalMap(
             from: frames,
-            roster: baseRoster
+            roster: baseRoster,
+            rosterIndex: baseRosterIndex
         )
 
         guard !segments.isEmpty else {
@@ -307,7 +313,8 @@ enum MeetingSpeakerAttributionPipeline {
         let observations = visualObservations(
             from: frames,
             roster: baseRoster,
-            canonicalNameMap: canonicalNameMap
+            canonicalNameMap: canonicalNameMap,
+            rosterIndex: baseRosterIndex
         )
         let combinedRoster = baseRoster + discoveredParticipants
         let resolvedMap = SpeakerNameResolver.resolveSpeakers(
@@ -560,6 +567,7 @@ enum MeetingSpeakerAttributionPipeline {
         }
 
         let baseRoster = rosterCandidates(from: rosterEntries)
+        let rosterIndex = OCRNameplateParser.buildRosterIndex(from: baseRoster)
         let ambiguousResumedFoldedLabels = Self.reusedGenericFoldedLabelsAcrossResumedSegments(in: rawTranscript)
         // Snapshot original transcript labels once so mappings never match or cascade through mutated labels.
         let originalLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(from: rawTranscript)
@@ -611,11 +619,11 @@ enum MeetingSpeakerAttributionPipeline {
                 continue
             }
 
-            guard let sanitizedName = validatedLLMPersonName(mapping.name, roster: baseRoster) else {
+            guard let sanitizedName = validatedLLMPersonName(mapping.name, rosterIndex: rosterIndex) else {
                 continue
             }
 
-            let matchedRoster = OCRNameplateParser.canonicalize(sanitizedName, against: baseRoster)
+            let matchedRoster = OCRNameplateParser.canonicalize(sanitizedName, using: rosterIndex)
             if matchedRoster?.isSelf == true { continue }
 
             let finalName = SpeakerTranscriptRewriter.sanitizeReplacementLabel(
@@ -681,11 +689,11 @@ enum MeetingSpeakerAttributionPipeline {
         let candidateNames = payload.participants + attributedNamesForParticipants
 
         for rawName in candidateNames {
-            guard let sanitized = validatedLLMPersonName(rawName, roster: baseRoster) else {
+            guard let sanitized = validatedLLMPersonName(rawName, rosterIndex: rosterIndex) else {
                 continue
             }
 
-            let matched = OCRNameplateParser.canonicalize(sanitized, against: baseRoster)
+            let matched = OCRNameplateParser.canonicalize(sanitized, using: rosterIndex)
             if let matched {
                 if matched.isSelf || matched.source == .calendar { continue }
                 let compact = OCRNameplateParser.compactKey(matched.displayName)
@@ -784,7 +792,7 @@ enum MeetingSpeakerAttributionPipeline {
     /// UI chrome, URLs, timestamps, generic speaker labels, and self-identities.
     private static func validatedLLMPersonName(
         _ rawName: String,
-        roster: [SpeakerRosterCandidate]
+        rosterIndex: OCRNameplateParser.RosterIndex
     ) -> String? {
         guard !rawName.contains(where: \.isNewline),
               !rawName.contains("<"),
@@ -803,7 +811,7 @@ enum MeetingSpeakerAttributionPipeline {
               folded != "you",
               folded != "me",
               folded != "others",
-              !OCRNameplateParser.isSelfName(sanitized, roster: roster) else {
+              !OCRNameplateParser.isSelfName(sanitized, using: rosterIndex) else {
             return nil
         }
         return sanitized
@@ -915,9 +923,9 @@ enum MeetingSpeakerAttributionPipeline {
 
     private static func canonicalDisplayName(
         for cleanedName: String,
-        roster: [SpeakerRosterCandidate]
+        using rosterIndex: OCRNameplateParser.RosterIndex
     ) -> String {
-        if let matched = OCRNameplateParser.canonicalize(cleanedName, against: roster) {
+        if let matched = OCRNameplateParser.canonicalize(cleanedName, using: rosterIndex) {
             return matched.displayName
         }
         return cleanedName

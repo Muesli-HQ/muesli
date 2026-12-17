@@ -380,4 +380,115 @@ struct TranscriptChatMessageTests {
             #expect(!TranscriptChatMessage.isLikelySpeakerLabel(label), "Expected invalid speaker label: \(label)")
         }
     }
+
+    @Test("Trailing initial and credential periods, compact built-in colons, and knownSpeakerLabels round-trip cleanly")
+    func trailingPeriodsCompactBuiltInsAndKnownLabels() {
+        // #4: Valid trailing initial / credential periods match SpeakerTranscriptRewriter.
+        let validPeriodLabels = [
+            "Alice C.",
+            "John Smith Jr.",
+            "Cr Grahame W.",
+            "Dr. R. Patel",
+            "PhD.",
+        ]
+        for label in validPeriodLabels {
+            #expect(TranscriptChatMessage.isLikelySpeakerLabel(label), "Expected valid period label: \(label)")
+            #expect(SpeakerTranscriptRewriter.isLikelyUntimestampedSpeakerLabel(label), "Expected rewriter parity for: \(label)")
+        }
+
+        let invalidPeriodLabels = [
+            "Hello world.",
+            "Good Luck.",
+        ]
+        for label in invalidPeriodLabels {
+            #expect(!TranscriptChatMessage.isLikelySpeakerLabel(label), "Expected rejected prose period label: \(label)")
+            #expect(!SpeakerTranscriptRewriter.isLikelyUntimestampedSpeakerLabel(label), "Expected rewriter rejection for: \(label)")
+        }
+
+        let periodTranscript = """
+        [00:00:05] Alice C.: Opening update.
+        John Smith Jr.: Untimestamped response.
+        Cr Grahame W.: Seconded.
+        Hello world.: This is prose.
+        """
+        let periodMessages = TranscriptChatMessage.messages(from: periodTranscript)
+        #expect(periodMessages.map(\.speaker) == ["Alice C.", "John Smith Jr.", "Cr Grahame W.", nil])
+
+        // #19: Compact separators without space after colon work for built-in labels only.
+        let compactTranscript = """
+        Speaker 1:Hello
+        [00:00:05] Speaker 2:Hi there
+        You:Confirmed
+        Others:Thanks
+        Local speaker 1:In the room
+        Alice:NoSpaceShouldNotSplit
+        http://example.com
+        """
+        let compactMessages = TranscriptChatMessage.messages(from: compactTranscript)
+        #expect(compactMessages.map(\.speaker) == [
+            "Speaker 1",
+            "Speaker 2",
+            "You",
+            "Others",
+            "Local speaker 1",
+            nil,
+            nil,
+        ])
+        #expect(compactMessages[0].text == "Hello")
+        #expect(compactMessages[1].text == "Hi there")
+
+        // #20: Persisted knownSpeakerLabels preserve speaker headers for lowercase/custom untimestamped labels.
+        let customTranscript = """
+        alice chen: Untimestamped lowercase speaker.
+        unknown lowercase: Not a speaker.
+        """
+        let withoutKnown = TranscriptChatMessage.messages(from: customTranscript)
+        #expect(withoutKnown.map(\.speaker) == [nil, nil])
+
+        let withKnown = TranscriptChatMessage.messages(
+            from: customTranscript,
+            knownSpeakerLabels: ["alice chen"]
+        )
+        #expect(withKnown.map(\.speaker) == ["alice chen", nil])
+        #expect(withKnown[0].text == "Untimestamped lowercase speaker.")
+    }
+
+    @Test("SpeakerRenameContext validates typed drafts and suggestions against length, URL, and reserved-heading rules")
+    func speakerRenameContextValidatesTypedDraftsAndSuggestions() {
+        let over60 = String(repeating: "A", count: SpeakerTranscriptRewriter.maxSpeakerLabelLength + 1)
+        let context = SpeakerRenameContext(
+            currentLabel: "Speaker 1",
+            suggestedParticipants: [
+                SpeakerRenameSuggestion(displayName: over60),
+                SpeakerRenameSuggestion(displayName: "https://evil.test/steal"),
+                SpeakerRenameSuggestion(displayName: "www.example.com"),
+                SpeakerRenameSuggestion(displayName: "Note"),
+                SpeakerRenameSuggestion(displayName: "Summary"),
+                SpeakerRenameSuggestion(displayName: "Alice C."),
+            ],
+            otherSpeakerLabels: ["Bob Smith"]
+        )
+
+        // Empty/whitespace draft produces no inline error while still disabling Apply.
+        #expect(context.validationMessage(for: "") == nil)
+        #expect(context.validationMessage(for: "   ") == nil)
+        #expect(!context.canApply(draft: ""))
+        #expect(!context.canApply(draft: "   "))
+
+        // Invalid drafts and suggestions surface clear validation errors and cannot be applied.
+        for invalid in [over60, "https://evil.test/steal", "www.example.com", "Note", "Summary", "http", ":::"] {
+            #expect(context.validationMessage(for: invalid) != nil, "Expected validation error for: \(invalid)")
+            #expect(!context.canApply(draft: invalid), "Expected canApply == false for: \(invalid)")
+            #expect(context.resolvedSubmission(for: invalid) == nil, "Expected nil submission for: \(invalid)")
+        }
+
+        // Valid names including trailing initial periods pass validation.
+        #expect(context.validationMessage(for: "Alice C.") == nil)
+        #expect(context.canApply(draft: "Alice C."))
+        #expect(context.resolvedSubmission(for: "Alice C.")?.name == "Alice C.")
+
+        // Colliding names still surface collisionErrorMessage.
+        #expect(context.validationMessage(for: "Bob Smith") == SpeakerRenameContext.collisionErrorMessage)
+        #expect(!context.canApply(draft: "Bob Smith"))
+    }
 }

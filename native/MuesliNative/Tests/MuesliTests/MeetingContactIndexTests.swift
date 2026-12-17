@@ -883,6 +883,7 @@ struct MeetingContactIndexTests {
     @Test("contacts enumeration errors are never cached, and cache refreshes on TTL, forceRefresh, and CNContactStoreDidChange")
     func contactsCacheRetriesErrorsAndRefreshesOnTTLForceAndNotification() async {
         let clock = FakeClock()
+        let notificationCenter = NotificationCenter()
         let reader = FakeAuthorizedContactsReader(
             status: .authorized,
             records: [AuthorizedContactRecord(displayName: "Alice Chen", emails: ["alice@acme.test"])]
@@ -893,7 +894,8 @@ struct MeetingContactIndexTests {
             contactsReader: reader,
             selfFullNameProvider: { "Pranav Hari" },
             cacheMaxAge: 300,
-            nowProvider: { clock.now() }
+            nowProvider: { clock.now() },
+            notificationCenter: notificationCenter
         )
 
         // 1. First load fails -> returns empty contacts without caching `[]`.
@@ -911,9 +913,9 @@ struct MeetingContactIndexTests {
         _ = await index.loadRosterSnapshot(meetingID: nil, store: nil)
         #expect(reader.enumerateCalls == 2)
 
-        // 4. CNContactStoreDidChange on NotificationCenter.default invalidates immediately.
+        // 4. CNContactStoreDidChange invalidates immediately.
         reader.setRecords([AuthorizedContactRecord(displayName: "Alice Renamed", emails: ["alice@acme.test"])])
-        NotificationCenter.default.post(name: .CNContactStoreDidChange, object: nil)
+        notificationCenter.post(name: .CNContactStoreDidChange, object: nil)
         let afterChange = await index.loadRosterSnapshot(meetingID: nil, store: nil)
         #expect(afterChange.map(\.displayName) == ["Alice Renamed"])
         #expect(reader.enumerateCalls == 3)

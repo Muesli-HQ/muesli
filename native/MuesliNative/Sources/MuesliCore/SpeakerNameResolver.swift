@@ -515,7 +515,7 @@ public enum OCRNameplateParser {
         )
     }
 
-    static func isSelfName(_ candidateName: String, using index: RosterIndex) -> Bool {
+    public static func isSelfName(_ candidateName: String, using index: RosterIndex) -> Bool {
         if isSelfTagged(candidateName) { return true }
         guard let cleaned = cleanNameplate(candidateName) else { return false }
         let foldedCandidate = foldName(cleaned)
@@ -1531,18 +1531,27 @@ public enum SpeakerTranscriptRewriter {
         return (emptyPrefix, label, line[afterColon...], false)
     }
 
-    private static func isBuiltInSpeakerLabel(_ label: String) -> Bool {
-        let lower = label.lowercased()
+    public static func isBuiltInSpeakerLabel(_ label: String) -> Bool {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
         if lower == "you" || lower == "others" || lower == "multiple speakers" || lower == "unknown speaker" {
             return true
         }
-        let range = NSRange(label.startIndex..., in: label)
-        return builtInSpeakerNumberPattern.firstMatch(in: label, range: range) != nil
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return builtInSpeakerNumberPattern.firstMatch(in: trimmed, range: range) != nil
     }
 
-    private static func isLikelyUntimestampedSpeakerLabel(_ candidate: String) -> Bool {
+    public static func isLikelyUntimestampedSpeakerLabel(_ candidate: String) -> Bool {
+        isLikelySpeakerLabel(candidate, allowLowercaseNonBuiltIn: false)
+    }
+
+    public static func isLikelySpeakerLabel(
+        _ candidate: String,
+        allowLowercaseNonBuiltIn: Bool = true
+    ) -> Bool {
         let label = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard label.count >= 2, label.count <= 60 else { return false }
+        guard label.count >= 2, label.count <= maxSpeakerLabelLength else { return false }
         if label.contains(where: { $0.isNewline || $0 == "\t" }) { return false }
 
         if isBuiltInSpeakerLabel(label) { return true }
@@ -1622,7 +1631,11 @@ public enum SpeakerTranscriptRewriter {
             guard isAllowedAbbreviationToken(core, isTrailingWord: isTrailingWord) else { return false }
         }
 
-        return hasProperNameCasing(words)
+        if !allowLowercaseNonBuiltIn {
+            guard hasProperNameCasing(words) else { return false }
+        }
+
+        return true
     }
 
     private static func isAllowedAbbreviationToken(_ token: String, isTrailingWord: Bool) -> Bool {

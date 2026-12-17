@@ -134,10 +134,14 @@ extension MeetingSessionResult {
         durationSeconds newDurationSeconds: Double? = nil,
         rawTranscript: String,
         formattedNotes: String,
-        visualContext newVisualContext: String? = nil
+        visualContext newVisualContext: String? = nil,
+        replaceVisualContext: Bool = false
     ) -> MeetingSessionResult {
         let resolvedStart = newStartTime ?? startTime
         let resolvedDuration = newDurationSeconds ?? durationSeconds
+        let resolvedVisualContext: String? = replaceVisualContext
+            ? newVisualContext
+            : (newVisualContext ?? visualContext)
         return MeetingSessionResult(
             title: title,
             originalTitle: originalTitle,
@@ -151,7 +155,7 @@ extension MeetingSessionResult {
             retainedRecordingError: retainedRecordingError,
             systemRecordingURL: systemRecordingURL,
             templateSnapshot: templateSnapshot,
-            visualContext: newVisualContext ?? visualContext,
+            visualContext: resolvedVisualContext,
             systemAudioCaptureStatus: systemAudioCaptureStatus,
             speakerAttributions: speakerAttributions,
             discoveredParticipants: discoveredParticipants
@@ -313,6 +317,18 @@ final class MeetingSession {
     private let partialSessionsStorage = OSAllocatedUnfairLock(initialState: PartialSessionsStorage())
     private let screenContextCollector = MeetingScreenContextCollector()
     private let speakerObservationCollector: MeetingSpeakerObservationCollector
+    private let screenContextEnabledLock: OSAllocatedUnfairLock<Bool>
+    private let liveScreenContextEnabledProvider: (@Sendable () -> Bool)?
+    private struct PauseTransitionState: Sendable {
+        var sequence: UInt64 = 0
+        var isPaused: Bool = false
+    }
+    private let pauseTransitionState = OSAllocatedUnfairLock(initialState: PauseTransitionState())
+    private struct RecordedAudioTimelineState: Sendable {
+        var systemSamples: Int64 = 0
+        var micSamples: Int64 = 0
+    }
+    private let recordedAudioTimeline = OSAllocatedUnfairLock(initialState: RecordedAudioTimelineState())
     private let contactIndex: MeetingContactIndex
     private let meetingID: Int64?
     private let dictationStore: DictationStore?
@@ -360,7 +376,8 @@ final class MeetingSession {
         selfNameHints: [String] = [],
         isResumedSession: Bool = false,
         contactIndex: MeetingContactIndex = MeetingContactIndex(),
-        speakerObservationCollector: MeetingSpeakerObservationCollector = MeetingSpeakerObservationCollector()
+        speakerObservationCollector: MeetingSpeakerObservationCollector = MeetingSpeakerObservationCollector(),
+        isScreenContextEnabled: (@Sendable () -> Bool)? = nil
     ) {
         self.title = title
         self.calendarEventID = calendarEventID
@@ -381,6 +398,8 @@ final class MeetingSession {
         self.isResumedSession = isResumedSession
         self.contactIndex = contactIndex
         self.speakerObservationCollector = speakerObservationCollector
+        self.screenContextEnabledLock = OSAllocatedUnfairLock(initialState: config.enableScreenContext)
+        self.liveScreenContextEnabledProvider = isScreenContextEnabled
         if let systemAudioCapture {
             self.systemAudioRecorder = systemAudioCapture
         } else if config.useCoreAudioTap {
@@ -477,6 +496,33 @@ final class MeetingSession {
         }
     }
 
+    /// Honors live `enableScreenContext` preference changes mid-recording.
+    /// When disabled, immediately stops screen/OCR capture and discards all buffered observations.
+    func handleScreenContextPreferenceChanged(enabled: Bool) {
+        screenContextEnabledLock.withLock { $0 = enabled }
+        guard !enabled else { return }
+        Task { [screenContextCollector, speakerObservationCollector] in
+            await screenContextCollector.stopAndDiscard()
+            await speakerObservationCollector.stopAndDiscard()
+        }
+    }
+
+    func isScreenContextCurrentlyEnabled() -> Bool {
+        let localEnabled = screenContextEnabledLock.withLock { $0 }
+        guard localEnabled else { return false }
+        if let liveScreenContextEnabledProvider {
+            return liveScreenContextEnabledProvider()
+        }
+        return true
+    }
+
+    func currentRecordedAudioOffsetSeconds() -> TimeInterval {
+        let state = recordedAudioTimeline.withLock { $0 }
+        let samples = state.systemSamples > 0 ? state.systemSamples : state.micSamples
+        guard samples > 0 else { return .nan }
+        return Double(samples) / Double(MeetingChunkTimingTracker.sampleRate)
+    }
+
     func setPreferredMicrophoneInputDeviceID(_ deviceID: AudioObjectID?) {
         inputMuted.withLock { $0 = nil }
         inputObservationQueue.async { [inputObserver] in inputObserver.selectInput(deviceID) }
@@ -520,6 +566,7 @@ final class MeetingSession {
             startTime = now
             chunkTimingTracker.start()
             systemChunkTimingTracker.start()
+            recordedAudioTimeline.withLock { $0 = RecordedAudioTimelineState() }
             try prepareRealtimeAudioPipeline(vadManager: vadManager)
             setupRetainedRecordingWriterIfNeeded()
         }
@@ -532,19 +579,42 @@ final class MeetingSession {
             fputs("[meeting] VAD not available, using max-duration fallback only\n", stderr)
         }
         if Self.shouldCaptureCallScreenOCR(
-            enableScreenContext: config.enableScreenContext,
+            enableScreenContext: isScreenContextCurrentlyEnabled(),
             hasScreenCapturePermission: CGPreflightScreenCaptureAccess()
         ) {
             // OCR screenshots are safe when using CoreAudio tap (no SCStream conflict)
             await screenContextCollector.startPeriodicCapture(useOCR: config.useCoreAudioTap)
-            guard !captureLifecycle.isEnding else { return }
+            guard !captureLifecycle.isEnding, isScreenContextCurrentlyEnabled() else {
+                await screenContextCollector.stopAndDiscard()
+                return
+            }
+            let initialPauseSnapshot = pauseTransitionState.withLock { $0 }
+            let timelineLock = self.recordedAudioTimeline
+            let audioOffsetProvider: @Sendable () -> TimeInterval = {
+                let state = timelineLock.withLock { $0 }
+                let samples = state.systemSamples > 0 ? state.systemSamples : state.micSamples
+                guard samples > 0 else { return .nan }
+                return Double(samples) / Double(MeetingChunkTimingTracker.sampleRate)
+            }
             await speakerObservationCollector.start(
                 candidate: initialMeetingCandidate,
-                useCoreAudioTap: config.useCoreAudioTap
+                useCoreAudioTap: config.useCoreAudioTap,
+                initiallyPaused: initialPauseSnapshot.isPaused || isPaused,
+                audioOffsetProvider: audioOffsetProvider
             )
-            if captureLifecycle.isEnding {
-                await speakerObservationCollector.discard()
+            if captureLifecycle.isEnding || !isScreenContextCurrentlyEnabled() {
+                await screenContextCollector.stopAndDiscard()
+                await speakerObservationCollector.stopAndDiscard()
                 return
+            }
+            // Reconcile if a pause/resume occurred while awaiting collector startup.
+            let postStartPauseSnapshot = pauseTransitionState.withLock { $0 }
+            if postStartPauseSnapshot.sequence != initialPauseSnapshot.sequence {
+                if postStartPauseSnapshot.isPaused {
+                    await speakerObservationCollector.pause(sequence: postStartPauseSnapshot.sequence)
+                } else {
+                    await speakerObservationCollector.resume(sequence: postStartPauseSnapshot.sequence)
+                }
             }
         }
         guard !captureLifecycle.isEnding else { return }
@@ -569,7 +639,8 @@ final class MeetingSession {
             let entries = await contactIndex.loadRosterSnapshot(
                 meetingID: meetingID,
                 store: store,
-                selfNameHints: selfNameHints
+                selfNameHints: selfNameHints,
+                forceRefreshContacts: true
             )
             let existingAttributions: [MeetingSpeakerAttribution]
             if let meetingID, let store {
@@ -610,7 +681,8 @@ final class MeetingSession {
             let entries = await contactIndex.loadRosterSnapshot(
                 meetingID: meetingID,
                 store: store,
-                selfNameHints: selfNameHints
+                selfNameHints: selfNameHints,
+                forceRefreshContacts: true
             )
             let existingAttributions: [MeetingSpeakerAttribution]
             if let meetingID, let store {
@@ -836,6 +908,7 @@ final class MeetingSession {
                 startTime = Date()
                 chunkTimingTracker.start()
                 systemChunkTimingTracker.start()
+                recordedAudioTimeline.withLock { $0 = RecordedAudioTimelineState() }
                 try prepareRealtimeAudioPipeline(vadManager: nil)
                 retainedRecordingWriter = try MeetingRecordingWriter()
             }
@@ -879,6 +952,13 @@ final class MeetingSession {
     }
 
     func testingWaitForDiscard() async { await discardCleanup.withLock { $0 }?.value }
+
+    func testingAppendRecordedAudioSamples(system: Int = 0, mic: Int = 0) {
+        recordedAudioTimeline.withLock {
+            $0.systemSamples += Int64(max(0, system))
+            $0.micSamples += Int64(max(0, mic))
+        }
+    }
     #endif
 
     func pause() {
@@ -899,8 +979,13 @@ final class MeetingSession {
         systemAudioWatchdog.suspendVerification()
         systemAudioSilenceMonitor.resetPendingSpeechWindow()
 
+        let sequence = pauseTransitionState.withLock { state -> UInt64 in
+            state.sequence &+= 1
+            state.isPaused = true
+            return state.sequence
+        }
         Task { await screenContextCollector.setPaused(true) }
-        Task { await speakerObservationCollector.pause() }
+        Task { await speakerObservationCollector.pause(sequence: sequence) }
         fputs("[meeting] recording paused\n", stderr)
     }
 
@@ -915,8 +1000,13 @@ final class MeetingSession {
 
         systemAudioWatchdog.noteRouteChange()
         systemAudioSilenceMonitor.resetPendingSpeechWindow()
+        let sequence = pauseTransitionState.withLock { state -> UInt64 in
+            state.sequence &+= 1
+            state.isPaused = false
+            return state.sequence
+        }
         Task { await screenContextCollector.setPaused(false) }
-        Task { await speakerObservationCollector.resume() }
+        Task { await speakerObservationCollector.resume(sequence: sequence) }
         fputs("[meeting] recording resumed\n", stderr)
     }
 
@@ -942,12 +1032,13 @@ final class MeetingSession {
             task?.cancel()
             task = nil
         }
-        Task { await screenContextCollector.stopAndDrain() }
-        Task { await speakerObservationCollector.discard() }
+        Task { await screenContextCollector.stopAndDiscard() }
+        Task { await speakerObservationCollector.stopAndDiscard() }
         let (rawRecorder, systemRecorder, micDiarizationRecorder) = chunkRotationQueue.sync {
             () -> (PCMChunkRecorder?, PCMChunkRecorder?, PCMChunkRecorder?) in
             chunkTimingTracker.discard()
             systemChunkTimingTracker.discard()
+            recordedAudioTimeline.withLock { $0 = RecordedAudioTimelineState() }
             let rawRecorder = rawMicChunkRecorder
             let systemRecorder = systemChunkRecorder
             let micDiarizationRecorder = self.micDiarizationRecorder
@@ -1223,7 +1314,7 @@ final class MeetingSession {
         let protectedTranscriptInputs = reconciledTranscriptInputs
 
         let rosterSnapshot = await loadFreshSpeakerRosterSnapshot()
-        let callScreenOCR = config.enableScreenContext
+        let callScreenOCR = isScreenContextCurrentlyEnabled()
             ? MeetingSpeakerAttributionPipeline.formatCallScreenOCR(
                 from: capturedSpeakerFrames,
                 meetingStart: meetingStart
@@ -1272,7 +1363,9 @@ final class MeetingSession {
         }
 
         let rawVisualContext = await screenContextCollector.stopAndDrain()
-        let visualContext = config.enableScreenContext ? rawVisualContext : ""
+        let screenContextEnabledBeforeSummary = isScreenContextCurrentlyEnabled()
+        let visualContext = screenContextEnabledBeforeSummary ? rawVisualContext : ""
+        let promptCallScreenOCR = screenContextEnabledBeforeSummary ? callScreenOCR : ""
         Self.logger.info("visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(self.config.useCoreAudioTap)")
         fputs("[meeting] visual context drained chars=\(visualContext.count) includedInPrompt=\(!visualContext.isEmpty) useOCR=\(config.useCoreAudioTap)\n", stderr)
         onProgress?(.summarizingNotes)
@@ -1284,6 +1377,7 @@ final class MeetingSession {
         var speakerAttributionResult = MeetingSpeakerAttributionResult.empty
         do {
             analytics.finish(transcriptHadFailures ? .partial : .success, model: analyticsModel)
+            let allowContextForDispatch = isScreenContextCurrentlyEnabled()
             let summaryOutput = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
@@ -1292,8 +1386,8 @@ final class MeetingSession {
                 existingNotes: nil,
                 manualNotesToRetain: manualNotes,
                 participantNames: participantNames,
-                visualContext: visualContext.isEmpty ? nil : visualContext,
-                callScreenOCR: callScreenOCR.isEmpty ? nil : callScreenOCR,
+                visualContext: (allowContextForDispatch && !visualContext.isEmpty) ? visualContext : nil,
+                callScreenOCR: (allowContextForDispatch && !promptCallScreenOCR.isEmpty) ? promptCallScreenOCR : nil,
                 previousMeetingNotes: previousMeetingNotes
             )
             formattedNotes = summaryOutput.formattedNotes
@@ -1322,10 +1416,12 @@ final class MeetingSession {
             )
         }
 
-        let persistedVisualContext = MeetingSpeakerAttributionPipeline.combinedVisualContext(
-            screenContext: visualContext.isEmpty ? nil : visualContext,
-            callScreenOCR: callScreenOCR.isEmpty ? nil : callScreenOCR
-        )
+        let persistedVisualContext = isScreenContextCurrentlyEnabled()
+            ? MeetingSpeakerAttributionPipeline.combinedVisualContext(
+                screenContext: visualContext.isEmpty ? nil : visualContext,
+                callScreenOCR: promptCallScreenOCR.isEmpty ? nil : promptCallScreenOCR
+            )
+            : nil
 
         let speakerLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.muesli.app", category: "SpeakerIdentification")
         let platformLabel = speakerCollectorDiagnostics.lastResolvedPlatform?.rawValue ?? "none"
@@ -1744,6 +1840,7 @@ final class MeetingSession {
                 self.reportRecordingWriteFailure(error, source: "system")
             }
             self.systemChunkTimingTracker.append(sampleCount: samples.count)
+            self.recordedAudioTimeline.withLock { $0.systemSamples += Int64(samples.count) }
 
             let floatSamples = samples.map { Float($0) / 32767.0 }
             self.feedSystemPartialSession(floatSamples)
@@ -1782,6 +1879,7 @@ final class MeetingSession {
                 reportRecordingWriteFailure(error, source: "mic diarization")
             }
             chunkTimingTracker.append(sampleCount: samples.count)
+            recordedAudioTimeline.withLock { $0.micSamples += Int64(samples.count) }
             diagnostics?.appendCleanedMicSamples(samples)
         }
     }

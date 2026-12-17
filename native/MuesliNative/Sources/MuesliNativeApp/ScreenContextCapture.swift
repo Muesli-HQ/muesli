@@ -815,6 +815,14 @@ actor MeetingScreenContextCollector {
         isPaused = paused
     }
 
+    /// Cancels periodic screen context capture and immediately discards all buffered snapshots.
+    func stopAndDiscard() {
+        captureTask?.cancel()
+        captureTask = nil
+        isPaused = false
+        snapshots = []
+    }
+
     @discardableResult
     func stopAndDrain() -> String {
         captureTask?.cancel()
