@@ -1109,8 +1109,8 @@ struct TranscriptCleanupBackendOptionTests {
             transcriptionBackend: .whisper,
             configuredLocalID: lfmID,
             configuredGemmaRepoID: Gemma4LiteRTModel.e2b.repoID,
-            downloadedLocalIDs: [lfmID],
-            hasLocalDevOverride: false,
+            downloadedLocalIDs: { [lfmID] },
+            hasLocalDevOverride: { false },
             isGemmaAvailable: { _ in false }
         )
         #expect(resolved == .local(PostProcessorOption.resolve(id: lfmID)))
@@ -1123,26 +1123,34 @@ struct TranscriptCleanupBackendOptionTests {
             transcriptionBackend: .whisper,
             configuredLocalID: PostProcessorOption.defaultOption.id,
             configuredGemmaRepoID: Gemma4LiteRTModel.e2b.repoID,
-            downloadedLocalIDs: [],
-            hasLocalDevOverride: false,
+            downloadedLocalIDs: { [] },
+            hasLocalDevOverride: { false },
             isGemmaAvailable: { $0 == .e2b }
         )
         #expect(resolved == .gemma4LiteRT(.e2b))
     }
 
-    @Test("On-device cleanup enablement keeps configured Gemma when downloaded and compatible")
+    @Test("On-device cleanup enablement keeps configured Gemma without scanning local models")
     func onDeviceCleanupPrefersConfiguredGemmaWhenAvailable() {
         let lfmID = PostProcessorOption.defaultOption.id
+        var scannedLocalModels = false
         let resolved = OnDeviceCleanupEnablementResolver.resolve(
             selectedCleanupBackend: .gemma4LiteRT,
             transcriptionBackend: .whisper,
             configuredLocalID: lfmID,
             configuredGemmaRepoID: Gemma4LiteRTModel.e4b.repoID,
-            downloadedLocalIDs: [lfmID],
-            hasLocalDevOverride: false,
+            downloadedLocalIDs: {
+                scannedLocalModels = true
+                return [lfmID]
+            },
+            hasLocalDevOverride: {
+                scannedLocalModels = true
+                return false
+            },
             isGemmaAvailable: { $0 == .e4b }
         )
         #expect(resolved == .gemma4LiteRT(.e4b))
+        #expect(!scannedLocalModels)
     }
 
     @Test("On-device cleanup enablement respects Gemma dictation incompatibility and returns nil when none downloaded")
@@ -1152,8 +1160,8 @@ struct TranscriptCleanupBackendOptionTests {
             transcriptionBackend: .whisper,
             configuredLocalID: PostProcessorOption.defaultOption.id,
             configuredGemmaRepoID: Gemma4LiteRTModel.e2b.repoID,
-            downloadedLocalIDs: [],
-            hasLocalDevOverride: false,
+            downloadedLocalIDs: { [] },
+            hasLocalDevOverride: { false },
             isGemmaAvailable: { _ in false }
         )
         #expect(noneDownloaded == nil)
@@ -1164,8 +1172,8 @@ struct TranscriptCleanupBackendOptionTests {
             transcriptionBackend: .gemma4E2BLiteRT,
             configuredLocalID: PostProcessorOption.defaultOption.id,
             configuredGemmaRepoID: Gemma4LiteRTModel.e2b.repoID,
-            downloadedLocalIDs: [],
-            hasLocalDevOverride: false,
+            downloadedLocalIDs: { [] },
+            hasLocalDevOverride: { false },
             isGemmaAvailable: { _ in true }
         )
         #expect(blockedGemmaFallback == nil)

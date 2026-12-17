@@ -275,6 +275,43 @@ struct DictationAppFormattingTests {
         #expect(alerts.isEmpty)
     }
 
+    @Test("Deferred alert presentation cancels stale warnings and reports missing sheet hosts")
+    @MainActor
+    func deferredAlertPresentationHandlesCancellationAndMissingHost() {
+        var attached: [String] = []
+        var failures = 0
+
+        let cancelled = DeferredAlertPresentation.complete(
+            shouldPresent: { false },
+            resolveWindow: { "dashboard" },
+            attach: { attached.append($0) },
+            onFailure: { failures += 1 }
+        )
+        #expect(cancelled == .cancelled)
+        #expect(attached.isEmpty)
+        #expect(failures == 0)
+
+        let failed = DeferredAlertPresentation.complete(
+            shouldPresent: { true },
+            resolveWindow: { () -> String? in nil },
+            attach: { attached.append($0) },
+            onFailure: { failures += 1 }
+        )
+        #expect(failed == .failed)
+        #expect(attached.isEmpty)
+        #expect(failures == 1)
+
+        let shown = DeferredAlertPresentation.complete(
+            shouldPresent: { true },
+            resolveWindow: { "dashboard" },
+            attach: { attached.append($0) },
+            onFailure: { failures += 1 }
+        )
+        #expect(shown == .attached)
+        #expect(attached == ["dashboard"])
+        #expect(failures == 1)
+    }
+
     @Test("Chinese and Japanese stream before stop including a trailing partial word", arguments: ["你好世界。", "こんにちは、"])
     @MainActor
     func streamingWithoutSpaces(sentence: String) throws {

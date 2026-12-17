@@ -427,23 +427,25 @@ enum OnDeviceCleanupEnablementResolver {
         transcriptionBackend: BackendOption,
         configuredLocalID: String,
         configuredGemmaRepoID: String,
-        downloadedLocalIDs: Set<String>,
-        hasLocalDevOverride: Bool,
+        downloadedLocalIDs: () -> Set<String>,
+        hasLocalDevOverride: () -> Bool,
         isGemmaAvailable: (Gemma4LiteRTModel) -> Bool
     ) -> OnDeviceCleanupTarget? {
         guard selectedCleanupBackend.isOnDevice else { return nil }
 
         func availableLocal() -> OnDeviceCleanupTarget? {
             guard TranscriptCleanupBackendOption.local.isCompatible(with: transcriptionBackend) else { return nil }
+            let localIDs = downloadedLocalIDs()
+            let devOverride = hasLocalDevOverride()
             if let option = PostProcessorOption.runtimeOption(
                 id: configuredLocalID,
-                downloadedIDs: downloadedLocalIDs,
-                hasDevOverride: hasLocalDevOverride
+                downloadedIDs: localIDs,
+                hasDevOverride: devOverride
             ), option.isCompatible(with: transcriptionBackend) {
                 return .local(option)
             }
             if let fallback = PostProcessorOption.all.first(where: {
-                downloadedLocalIDs.contains($0.id) && $0.isCompatible(with: transcriptionBackend)
+                localIDs.contains($0.id) && $0.isCompatible(with: transcriptionBackend)
             }) {
                 return .local(fallback)
             }
@@ -470,6 +472,31 @@ enum OnDeviceCleanupEnablementResolver {
         default:
             return nil
         }
+    }
+}
+
+enum DeferredAlertPresentation {
+    enum Outcome: Equatable {
+        case cancelled
+        case attached
+        case failed
+    }
+
+    @MainActor
+    @discardableResult
+    static func complete<Window>(
+        shouldPresent: () -> Bool,
+        resolveWindow: () -> Window?,
+        attach: (Window) -> Void,
+        onFailure: () -> Void
+    ) -> Outcome {
+        guard shouldPresent() else { return .cancelled }
+        guard let window = resolveWindow() else {
+            onFailure()
+            return .failed
+        }
+        attach(window)
+        return .attached
     }
 }
 
@@ -4635,8 +4662,8 @@ public final class MuesliController: NSObject {
                     transcriptionBackend: selectedBackend,
                     configuredLocalID: config.activePostProcessorId,
                     configuredGemmaRepoID: config.postProcessorGemmaModel,
-                    downloadedLocalIDs: PostProcessorOption.downloadedIDs,
-                    hasLocalDevOverride: Qwen3PostProcessorConfig.devOverrideURL() != nil,
+                    downloadedLocalIDs: { PostProcessorOption.downloadedIDs },
+                    hasLocalDevOverride: { Qwen3PostProcessorConfig.devOverrideURL() != nil },
                     isGemmaAvailable: { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }
                 )
             }
@@ -4646,8 +4673,8 @@ public final class MuesliController: NSObject {
                 transcriptionBackend: selectedBackend,
                 configuredLocalID: config.activePostProcessorId,
                 configuredGemmaRepoID: config.postProcessorGemmaModel,
-                downloadedLocalIDs: PostProcessorOption.downloadedIDs,
-                hasLocalDevOverride: Qwen3PostProcessorConfig.devOverrideURL() != nil,
+                downloadedLocalIDs: { PostProcessorOption.downloadedIDs },
+                hasLocalDevOverride: { Qwen3PostProcessorConfig.devOverrideURL() != nil },
                 isGemmaAvailable: { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }
             )
             #endif
@@ -6576,22 +6603,26 @@ public final class MuesliController: NSObject {
                 }
             } else { onLater() }
         }
-        let presented: Bool
+        let handlePresentationFailure: @MainActor () -> Void = { [weak self] in
+            self?.isPresentingPermissionRestart = false
+            onLater()
+        }
         if onboarding {
             if let window = onboardingWindowController?.presentationWindow {
                 PermissionRestartPresentation.allowTermination(from: window)
                 onboardingWindowController?.bringToFront()
                 alert.beginSheetModal(for: PermissionRestartPresentation.host(in: window), completionHandler: completion)
-                presented = true
             } else {
-                presented = false
+                handlePresentationFailure()
             }
         } else {
-            presented = presentAlert(alert, fallbackLogContext: "permission restart", aboveExistingSheet: true, completion: completion)
-        }
-        if !presented {
-            isPresentingPermissionRestart = false
-            onLater()
+            presentAlert(
+                alert,
+                fallbackLogContext: "permission restart",
+                aboveExistingSheet: true,
+                onPresentationFailure: handlePresentationFailure,
+                completion: completion
+            )
         }
     }
 
@@ -9102,19 +9133,23 @@ public final class MuesliController: NSObject {
         alert.addButton(withTitle: "Quit Anyway")
 
         isPresentingMeetingTerminationConfirmation = true
-        let didPresent = presentAlert(alert, fallbackLogContext: "meeting termination confirmation") { [weak self] response in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isPresentingMeetingTerminationConfirmation = false
-                guard response == .alertSecondButtonReturn else { return }
-                ApplicationTermination.request { [weak self] in
-                    self?.isTerminatingAfterMeetingConfirmation = true
+        presentAlert(
+            alert,
+            fallbackLogContext: "meeting termination confirmation",
+            onPresentationFailure: { [weak self] in
+                self?.isPresentingMeetingTerminationConfirmation = false
+            },
+            completion: { [weak self] response in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPresentingMeetingTerminationConfirmation = false
+                    guard response == .alertSecondButtonReturn else { return }
+                    ApplicationTermination.request { [weak self] in
+                        self?.isTerminatingAfterMeetingConfirmation = true
+                    }
                 }
             }
-        }
-        if !didPresent {
-            isPresentingMeetingTerminationConfirmation = false
-        }
+        )
 
         return false
     }
@@ -12471,8 +12506,11 @@ public final class MuesliController: NSObject {
         fallbackLogContext: String,
         includeInformativeTextInFallbackLog: Bool = true,
         aboveExistingSheet: Bool = false,
+        shouldPresent: (@MainActor () -> Bool)? = nil,
+        onPresentationFailure: (@MainActor () -> Void)? = nil,
         completion: ((NSApplication.ModalResponse) -> Void)? = nil
     ) -> Bool {
+        guard shouldPresent?() ?? true else { return false }
         presentedAlertEpoch &+= 1
         #if DEBUG
         if let observe = dictationOutputTestHooks?.presentedAlert {
@@ -12481,6 +12519,15 @@ public final class MuesliController: NSObject {
         }
         #endif
         alert.window.preventsApplicationTerminationWhenModal = false
+
+        let failPresentation: @MainActor () -> Void = { [weak self] in
+            self?.logAlertFallback(
+                alert,
+                context: fallbackLogContext,
+                includeInformativeText: includeInformativeTextInFallbackLog
+            )
+            onPresentationFailure?()
+        }
 
         let attachSheet: @MainActor (NSWindow) -> Void = { window in
             NSApp.activate(ignoringOtherApps: true)
@@ -12504,26 +12551,19 @@ public final class MuesliController: NSObject {
             historyWindowController.show(whenReady: { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    if let window = self.alertPresentationWindow(showHistoryIfNeeded: false) {
-                        attachSheet(window)
-                    } else {
-                        self.logAlertFallback(
-                            alert,
-                            context: fallbackLogContext,
-                            includeInformativeText: includeInformativeTextInFallbackLog
-                        )
-                    }
+                    DeferredAlertPresentation.complete(
+                        shouldPresent: { shouldPresent?() ?? true },
+                        resolveWindow: { self.alertPresentationWindow(showHistoryIfNeeded: false) },
+                        attach: attachSheet,
+                        onFailure: failPresentation
+                    )
                 }
             })
             return true
         }
 
         guard let window = alertPresentationWindow(showHistoryIfNeeded: false) else {
-            logAlertFallback(
-                alert,
-                context: fallbackLogContext,
-                includeInformativeText: includeInformativeTextInFallbackLog
-            )
+            failPresentation()
             return false
         }
         attachSheet(window)
@@ -15283,7 +15323,23 @@ public final class MuesliController: NSObject {
         alert.addButton(withTitle: "Keep Waiting")
         alert.addButton(withTitle: "Cancel Dictation")
         microphoneStartupWarning = (id, manager, alert)
-        let shown = presentAlert(alert, fallbackLogContext: "microphone startup warning") { [weak self] response in
+        presentAlert(
+            alert,
+            fallbackLogContext: "microphone startup warning",
+            shouldPresent: { [weak self] in
+                guard let self else { return false }
+                guard self.microphoneStartupWarning?.id == id else { return false }
+                guard manager.isStartupPending(id) else {
+                    self.microphoneStartupWarning = nil
+                    return false
+                }
+                return true
+            },
+            onPresentationFailure: { [weak self] in
+                guard let self, self.microphoneStartupWarning?.id == id else { return }
+                self.microphoneStartupWarning = nil
+            }
+        ) { [weak self] response in
             guard let self, self.microphoneStartupWarning?.id == id else { return }
             self.microphoneStartupWarning = nil
             guard response == .alertSecondButtonReturn, manager.currentSessionID == id,
@@ -15294,7 +15350,6 @@ public final class MuesliController: NSObject {
             case .computerUse: self.handleComputerUseCancel()
             }
         }
-        if !shown { microphoneStartupWarning = nil }
     }
 
     private func presentMicrophoneStartupFailure(_ error: DictationMicrophoneStartupError) {
@@ -17342,10 +17397,15 @@ public final class MuesliController: NSObject {
         let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             if response == .alertSecondButtonReturn { self?.copyToClipboard(text) }
         }
-        if !presentAlert(alert, fallbackLogContext: "temporary voice note",
-                         includeInformativeTextInFallbackLog: false, completion: finish) {
-            finish(alert.runModal())
-        }
+        presentAlert(
+            alert,
+            fallbackLogContext: "temporary voice note",
+            includeInformativeTextInFallbackLog: false,
+            onPresentationFailure: {
+                finish(alert.runModal())
+            },
+            completion: finish
+        )
     }
 
     private func presentRecoveredDictation(_ text: String) {
