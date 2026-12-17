@@ -181,7 +181,7 @@ enum FeatureTourCatalog {
             id: "speaker-identification",
             eyebrow: "MEETINGS",
             title: "Identify speakers automatically",
-            message: "Turn on Meeting Context to match call speakers with names from your call window, Calendar, and Contacts. Click any speaker label to rename, revert, or link them to People.",
+            message: "Turn on Meeting Context (which shares on-device screen context with dictation) to match call speakers with names from your call window, Calendar, and Contacts. Click any speaker label to rename, revert, or link them to People.",
             icon: .symbol("person.2.wave.2"),
             target: .meetingContext,
             liveDemo: .speakerIdentification
@@ -199,7 +199,7 @@ enum FeatureTourCatalog {
             id: "faster-metal-models",
             eyebrow: "MODELS",
             title: "Faster, lighter local models",
-            message: "Native Apple Silicon Metal engines now speed up dictation and cleanup across Bodhan, Cleanup Lite, Pro Cleanup, and LFM3, with faster, lower-memory Cohere, Muesli Pro, and Muesli Lite on macOS 26+.",
+            message: "Native Apple Silicon Metal engines now speed up dictation and cleanup across Bodhan, Cleanup Lite, Pro Cleanup, and LFM3, with faster, lower-memory Cohere, muesli Pro, and muesli Lite on macOS 26+.",
             icon: .symbol("bolt.fill"),
             target: .modelLibrary,
             liveDemo: .fasterMetalModels

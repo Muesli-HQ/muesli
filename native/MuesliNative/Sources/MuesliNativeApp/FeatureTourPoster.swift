@@ -166,14 +166,15 @@ struct FeatureTourLiveDemoView: View {
                     }
                 } label: {
                     Image(systemName: finished ? "arrow.counterclockwise" : paused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.muesli(.quiet))
                 .foregroundStyle(MuesliTheme.textTertiary)
                 .accessibilityLabel(controlLabel)
                 .help(controlLabel)
-                .padding(6)
+                .padding(4)
             }
         }
         .accessibilityElement(children: .contain)
@@ -196,13 +197,13 @@ struct FeatureTourLiveDemoView: View {
     @MainActor private func play() async {
         let finalPhase = Self.settledPhase(for: demo)
         if reduceMotion {
-            phase = finalPhase
-            paused = false
-            finished = true
+            if phase != finalPhase { phase = finalPhase }
+            if paused { paused = false }
+            if !finished { finished = true }
             return
         }
         guard !Task.isCancelled, !paused else { return }
-        finished = false
+        if finished { finished = false }
         let delay = Self.stepDelaySeconds(for: demo)
         while !Task.isCancelled, phase < finalPhase {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
@@ -212,7 +213,7 @@ struct FeatureTourLiveDemoView: View {
             }
         }
         guard !Task.isCancelled else { return }
-        finished = true
+        if !finished { finished = true }
     }
 
     @ViewBuilder
@@ -500,22 +501,13 @@ private struct FasterMetalModelsTourDemo: View {
         Row(id: 0, logo: "bodhan-logo", fallbackSymbol: "waveform", name: "Bodhan", engine: "Metal", highlight: "4.1× faster", isMemoryWin: false),
         Row(id: 1, logo: "qwen-logo", fallbackSymbol: "sparkles", name: "Cleanup Lite & Pro", engine: "Metal", highlight: "2.7× faster", isMemoryWin: false),
         Row(id: 2, logo: "liquid-logo", fallbackSymbol: "sparkles", name: "Pro Cleanup LFM3", engine: "Metal", highlight: "1.9× faster", isMemoryWin: false),
-        Row(id: 3, logo: "muesli_app_icon", fallbackSymbol: "cpu", name: "Muesli Pro & Lite", engine: "Metal 4", highlight: "5× less RAM", isMemoryWin: true),
+        Row(id: 3, logo: "muesli_app_icon", fallbackSymbol: "cpu", name: "muesli Pro & Lite", engine: "Metal 4", highlight: "Up to 5× less RAM", isMemoryWin: true),
         Row(id: 4, logo: "cohere-logo", fallbackSymbol: "bolt.fill", name: "Cohere Transcribe 2", engine: "Metal 4", highlight: "macOS 26+", isMemoryWin: false),
     ]
 
-    private static let cachedLogos: [String: NSImage] = {
-        let names = ["bodhan-logo", "qwen-logo", "liquid-logo", "muesli_app_icon", "cohere-logo"]
-        var result: [String: NSImage] = [:]
-        for name in names {
-            if let url = Bundle.main.url(forResource: name, withExtension: "png")
-                ?? Bundle.main.url(forResource: name, withExtension: "svg"),
-               let image = NSImage(contentsOf: url) {
-                result[name] = image
-            }
-        }
-        return result
-    }()
+    private static let logoNames = ["bodhan-logo", "qwen-logo", "liquid-logo", "muesli_app_icon", "cohere-logo"]
+    @MainActor private static var sharedLogos: [String: NSImage]?
+    @State private var logos: [String: NSImage] = Self.sharedLogos ?? [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
@@ -526,41 +518,42 @@ private struct FasterMetalModelsTourDemo: View {
                 Text("Apple Silicon Metal")
                     .font(MuesliTheme.font(size: 11, weight: .semibold))
                     .foregroundStyle(MuesliTheme.textSecondary)
-                Spacer(minLength: 24)
+                Spacer(minLength: 28)
             }
 
             VStack(spacing: 0) {
                 ForEach(rows) { row in
                     let active = phase > row.id
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         brandBadge(logo: row.logo, fallbackSymbol: row.fallbackSymbol)
 
                         Text(row.name)
-                            .font(MuesliTheme.font(size: 12.5, weight: .semibold))
+                            .font(MuesliTheme.font(size: 12, weight: .semibold))
                             .foregroundStyle(MuesliTheme.textPrimary)
                             .lineLimit(1)
 
-                        Spacer(minLength: 6)
+                        Spacer(minLength: 4)
 
                         Text(row.engine)
-                            .font(MuesliTheme.font(size: 10.5, weight: .semibold))
+                            .font(MuesliTheme.font(size: 10, weight: .semibold))
                             .foregroundStyle(active ? MuesliTheme.accentText : MuesliTheme.textTertiary)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(
                                 Capsule()
                                     .fill(active ? MuesliTheme.accentSubtle : MuesliTheme.surfacePrimary)
                             )
+                            .fixedSize()
 
                         Text(row.highlight)
-                            .font(MuesliTheme.font(size: 11.5, weight: .semibold))
+                            .font(MuesliTheme.font(size: 11, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(
                                 active
-                                    ? (row.isMemoryWin ? MuesliTheme.success : MuesliTheme.textPrimary)
+                                    ? (row.isMemoryWin ? MuesliTheme.successText : MuesliTheme.textPrimary)
                                     : MuesliTheme.textTertiary
                             )
-                            .frame(width: 74, alignment: .trailing)
+                            .fixedSize()
                     }
                     .padding(.vertical, 5.5)
                     .padding(.horizontal, 8)
@@ -581,11 +574,37 @@ private struct FasterMetalModelsTourDemo: View {
                     .allowsHitTesting(false)
             )
         }
+        .task {
+            if let cached = Self.sharedLogos {
+                if logos.isEmpty { logos = cached }
+                return
+            }
+            let urls: [(String, URL)] = Self.logoNames.compactMap { name in
+                guard let url = Bundle.main.url(forResource: name, withExtension: "png")
+                    ?? Bundle.main.url(forResource: name, withExtension: "svg") else { return nil }
+                return (name, url)
+            }
+            let loadedData: [(String, Data)] = await Task.detached(priority: .utility) {
+                urls.compactMap { name, url in
+                    guard let data = try? Data(contentsOf: url) else { return nil }
+                    return (name, data)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            var images: [String: NSImage] = [:]
+            for (name, data) in loadedData {
+                if let image = NSImage(data: data) {
+                    images[name] = image
+                }
+            }
+            Self.sharedLogos = images
+            logos = images
+        }
     }
 
     @ViewBuilder
     private func brandBadge(logo: String, fallbackSymbol: String) -> some View {
-        if let image = Self.cachedLogos[logo] {
+        if let image = logos[logo] {
             Image(nsImage: image)
                 .resizable()
                 .interpolation(.high)
