@@ -6,6 +6,22 @@
         <language>en</language>
         <!-- Items are added by scripts/release-preprod.sh -->
         <item>
+            <title>0.8.8-preprod.2</title>
+            <pubDate>Fri, 18 Dec 2026 11:49:56 +0530</pubDate>
+            <description><![CDATA[
+<h2>muesli 0.8.8 preproduction 2</h2>
+<ul>
+<li>Preproduction follow-up build to validate the new non-modal Sparkle update flow end-to-end (silent background download, green menu bar update badge, top-of-menu Restart to Update, direct About controls, and Settings → General toggle) upgrading from 0.8.8-preprod.1.</li>
+</ul>
+<p>This build uses the preproduction channel and leaves stable Muesli untouched.</p>
+]]></description>
+            <sparkle:version>8008002</sparkle:version>
+            <sparkle:shortVersionString>0.8.8-preprod.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/v0.8.8-preprod.2/MuesliPreprod-0.8.8-preprod.2.dmg" length="166803193" type="application/octet-stream" sparkle:edSignature="QBghflz2p/1TfZRZxa8ycfJhzqsxkVx6QQDYZ0zbjmyAuSf/xNTCqVI+/DgaDk90C/M13R7ybddd85leoRd/Ag=="/>
+        </item>
+        <item>
             <title>0.8.8-preprod.1</title>
             <pubDate>Fri, 18 Dec 2026 11:31:44 +0530</pubDate>
             <description><![CDATA[
