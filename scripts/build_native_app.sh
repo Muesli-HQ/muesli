@@ -90,6 +90,9 @@ if [[ -z "$TELEMETRYDECK_APP_ID" && "$TELEMETRY_CHANNEL" != "unconfigured" ]]; t
 fi
 
 SWIFT_BUILD_ARGS=(--package-path "$PACKAGE_DIR" -c "$BUILD_CONFIG")
+if [[ -n "${MUESLI_SWIFTPM_BUILD_SYSTEM:-}" ]]; then
+  SWIFT_BUILD_ARGS+=(--build-system "$MUESLI_SWIFTPM_BUILD_SYSTEM")
+fi
 if DEV_SLOT="$(muesli_dev_slot "$APP_NAME")" || [[ "$BUILD_CONFIG" == debug ]]; then
   DEV_SLOT="${DEV_SLOT:-default}"
   muesli_lock_slot "$DEV_SLOT"

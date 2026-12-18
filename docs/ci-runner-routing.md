@@ -15,27 +15,31 @@ triggering actor (`github.actor`) is `pHequals7`:
 | Explicit manual Blacksmith cache warm-up on `main` by `pHequals7` | Blacksmith |
 | All other workflows and fork-repository runs | GitHub |
 
-## Native test groups
+## Native checks and single-VM hosted PR pipeline
 
-On the default hosted path, one `macos-26` job prepares the Swift test build
-and Metal library once. It runs core, dictation-transcription and meetings in
-separate processes using that build. The job checks each group’s reported
-methods against SwiftPM discovery. Its result feeds the required `ci-gate`.
+On the default hosted path, one `macos-26` job (`test (native)`) prepares the
+Swift debug test build and Metal library once in a shared scratch path, runs
+`core`, `dictation-transcription`, and `meetings` in separate processes using
+that build, reuses the same debug SwiftPM graph for `./scripts/test_packaged_cli.sh`
+(with `MUESLI_SWIFTPM_BUILD_SYSTEM=native`), and runs `AIElementsSwift` tests
+plus generated-icon verification. Each shard checks its reported methods against
+SwiftPM discovery and logs its top 10 slowest test cases.
 
-## Hosted community PR staggering
+This caps peak hosted `macos-26` VM demand at **1 VM per ordinary PR** (down
+from 4) and eliminates duplicate dependency compilation across separate runners.
 
-Community PRs (fork PRs or PRs authored by contributors other than `pHequals7`)
-that run on GitHub-hosted `macos-26` — i.e., without active `ci:blacksmith`
-acceleration — combine `ai-elements` and `cli-smoke` into a single
-`ai-elements & cli-smoke (community)` job (`community_macos_checks`) chained
-after `build_release`. This limits peak simultaneous `macos-26` requests to 2
-(`build_release` + `test (native)` in wave 1, or `test (native)` +
-`community_macos_checks` on drafts where `build_release` is skipped) to avoid
-GitHub-hosted `macos-26` queue starvation and 15–20 minute runner-acquisition
-cancellations. Maintainer same-repo PRs, `self-host` M5 runs, `ci:blacksmith`
-runs, `main` pushes, and manual dispatches keep their existing parallel routing.
-`ci-gate` fails closed if `community_macos_checks` does not succeed when
-required.
+## Hosted release compilation and Merge Queue
+
+Hosted `build_release` runs automatically on:
+- `push` to `main` (clean build + updates the main release cache),
+- `merge_group` batches (GitHub Merge Queue pre-merge validation),
+- `workflow_dispatch` (including Blacksmith cache warm-up), and
+- ready-for-review PRs explicitly opted in with the `ci:release-check` label.
+
+Ordinary hosted PRs skip `build_release` to avoid adding 35+ minutes of cold
+release compilation to every PR iteration; `ci-gate` still fails closed when
+`build_release` or `test (native)` is required. Self-hosted `self-host` M5 PRs
+continue to run release compilation on every ready PR via `pr-macos.yml`.
 
 ## Accelerate a selected PR
 

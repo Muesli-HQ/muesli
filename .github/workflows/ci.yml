@@ -10,12 +10,14 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+  merge_group:
+    branches: [main]
   push:
     branches: [main]
 
 concurrency:
   # Ignore unrelated labels without cancelling real checks; warming is independent of main CI.
-  group: ci-${{ github.ref }}${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host') && format('-ignored-label-{0}', github.run_id) || (inputs.warm_blacksmith_cache && '-blacksmith-warm' || '') }}
+  group: ci-${{ github.ref }}${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check') && format('-ignored-label-{0}', github.run_id) || (inputs.warm_blacksmith_cache && '-blacksmith-warm' || '') }}
   cancel-in-progress: true
 
 permissions:
@@ -28,7 +30,7 @@ jobs:
   # checks live in security.yml and are intentionally not path-filtered here.
   changes:
     if: >-
-      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host')
+      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check')
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
@@ -40,7 +42,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       self_host: ${{ vars.M5_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.event_name == 'pull_request' && github.actor == 'pHequals7' && github.triggering_actor == 'pHequals7' && github.event.pull_request.user.login == 'pHequals7' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'self-host') && !contains(github.event.pull_request.labels.*.name, 'ci:blacksmith') }}
-      stagger_hosted_macos: ${{ github.event_name == 'pull_request' && (github.event.pull_request.user.login != 'pHequals7' || github.event.pull_request.head.repo.full_name != github.repository) && !(github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) }}
+      release_check: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'ci:release-check')) }}
       warm_blacksmith_cache: ${{ github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_blacksmith_cache == true }}
       cache_write_allowed: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_blacksmith_cache == true) }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
@@ -86,7 +88,7 @@ jobs:
               FILES=""
             fi
           else
-            # Manual dispatch is an explicit request for the complete pipeline.
+            # Manual dispatch and merge_group run the complete pipeline.
             # Empty input makes the classifier fail closed to all checks.
             FILES=""
           fi
@@ -97,7 +99,7 @@ jobs:
 
   classifier-tests:
     if: >-
-      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host')
+      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check')
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
@@ -141,8 +143,9 @@ jobs:
           python3 ./scripts/test_ci_blacksmith_cache.py
 
   # MLX Swift 0.31.6 requires Swift 6.3; Xcode 26.6 is available on macos-26.
-  # Drafts get debug tests and packaging feedback; release compilation is
-  # required once ready for review, and on main/manual runs.
+  # Hosted release compilation runs on main pushes, merge_group batches,
+  # manual dispatches, and PRs explicitly opted in via ci:release-check.
+  # Self-hosted M5 PRs still run release compilation via pr-macos.yml.
   build_release:
     needs: changes
     outputs:
@@ -156,7 +159,7 @@ jobs:
     if: >-
       needs.changes.outputs.self_host != 'true' &&
       needs.changes.outputs.native_or_packaging == 'true' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      needs.changes.outputs.release_check == 'true'
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
@@ -364,11 +367,11 @@ jobs:
           CACHE_DISABLED: ${{ vars.MUESLI_CI_RELEASE_CACHE_DISABLED }}
         run: python3 scripts/ci_release_cache_cleanup.py --backend "$CACHE_BACKEND" --delete
 
-  # Swift tests — includes AppleSpeechAnalyzerBackendTests on macOS 26 in
-  # dictation-transcription; a separate same-toolchain job would duplicate it.
-  # One runner builds the test products once, then runs every shard against
-  # that build. Later shards still run after an earlier shard fails, so a
-  # single run reports every failure; cancellation stops the remaining shards.
+  # Swift tests, packaged CLI smoke test, and AIElementsSwift checks on one
+  # macos-26 runner. Builds the debug SwiftPM graph once, runs all three test
+  # shards, then reuses the same scratch path and native build system for
+  # packaged CLI verification before running AIElementsSwift tests + icon check.
+  # Keeps hosted PR peak macos-26 VM usage at 1 (down from 4).
   test_shards:
     needs: changes
     if: needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true'
@@ -383,9 +386,11 @@ jobs:
     timeout-minutes: 100
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      MUESLI_SWIFTPM_SCRATCH_PATH: ${{ runner.temp }}/muesli-spm-debug
     name: test (native)
     steps:
       - name: Check out repository
+        id: checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -463,6 +468,32 @@ jobs:
         timeout-minutes: 25
         run: bash ./scripts/run_ci_test_shard.sh --reuse-build meetings
 
+      - name: Cache LocalVQE runtime build
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/MuesliNative/LocalVQE/lib
+            /tmp/LocalVQE
+          key: localvqe-${{ runner.os }}-${{ hashFiles('scripts/build_localvqe.sh') }}
+
+      - name: Verify packaged CLI bundle
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          MUESLI_SWIFTPM_BUILD_SYSTEM: native
+        # Reuses the prepared debug SwiftPM build; builds LocalVQE when missing
+        # and asserts the packaged app includes LocalVQE + muesli-cli.
+        run: ./scripts/test_packaged_cli.sh
+
+      - name: Test reusable chat components and verify generated icons
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          swift test --package-path native/AIElementsSwift
+          python3 native/AIElementsSwift/Scripts/generate_icons.py
+          git diff --exit-code -- native/AIElementsSwift/Sources/AIElementsSwift/AIIcon.swift
+
   m5-tests:
     name: macOS build and tests (M5)
     needs: changes
@@ -489,120 +520,6 @@ jobs:
           done
           echo "::error::Timed out waiting for the private runner. Remove self-host for hosted CI."
           exit 1
-
-  # Dependency test targets are not executed by the application's test shards.
-  ai-elements:
-    needs: changes
-    if: needs.changes.outputs.self_host != 'true' && needs.changes.outputs.stagger_hosted_macos != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true'
-    runs-on: >-
-      ${{ github.repository == 'Muesli-HQ/muesli' &&
-          github.actor == 'pHequals7' &&
-          ((github.event_name == 'pull_request' &&
-            contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
-           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
-          'blacksmith-6vcpu-macos-26' || 'macos-26' }}
-    timeout-minutes: 10
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Test reusable chat components
-        run: swift test --package-path native/AIElementsSwift
-      - name: Verify generated icons
-        run: |
-          python3 native/AIElementsSwift/Scripts/generate_icons.py
-          git diff --exit-code -- native/AIElementsSwift/Sources/AIElementsSwift/AIIcon.swift
-
-  # Packaged CLI smoke test — verify the app bundle contains muesli-cli
-  cli-smoke:
-    needs: changes
-    if: needs.changes.outputs.self_host != 'true' && needs.changes.outputs.stagger_hosted_macos != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true'
-    runs-on: >-
-      ${{ github.repository == 'Muesli-HQ/muesli' &&
-          github.actor == 'pHequals7' &&
-          ((github.event_name == 'pull_request' &&
-            contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
-           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
-          'blacksmith-6vcpu-macos-26' || 'macos-26' }}
-    timeout-minutes: 30
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Report native toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-
-      - name: Cache LocalVQE runtime build
-        uses: actions/cache@v4
-        with:
-          path: |
-            native/MuesliNative/LocalVQE/lib
-            /tmp/LocalVQE
-          key: localvqe-${{ runner.os }}-${{ hashFiles('scripts/build_localvqe.sh') }}
-
-      - name: Verify packaged CLI bundle
-        # Builds LocalVQE when missing, then asserts the packaged app includes
-        # a complete LocalVQE runtime + the committed GGUF model.
-        run: ./scripts/test_packaged_cli.sh
-
-  # Hosted community PRs stagger ai-elements and cli-smoke behind build_release
-  # into one macos-26 job so at most 2 hosted macos-26 VMs are requested at once.
-  community_macos_checks:
-    name: ai-elements & cli-smoke (community)
-    needs: [changes, build_release]
-    if: >-
-      !cancelled() &&
-      needs.changes.result == 'success' &&
-      needs.changes.outputs.self_host != 'true' &&
-      needs.changes.outputs.stagger_hosted_macos == 'true' &&
-      needs.changes.outputs.native_or_packaging == 'true' &&
-      needs.changes.outputs.warm_blacksmith_cache != 'true' &&
-      (needs.build_release.result == 'success' ||
-       needs.build_release.result == 'failure' ||
-       needs.build_release.result == 'skipped')
-    runs-on: macos-26
-    timeout-minutes: 40
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Report native toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-
-      - name: Test reusable chat components
-        run: swift test --package-path native/AIElementsSwift
-
-      - name: Verify generated icons
-        run: |
-          python3 native/AIElementsSwift/Scripts/generate_icons.py
-          git diff --exit-code -- native/AIElementsSwift/Sources/AIElementsSwift/AIIcon.swift
-
-      - name: Cache LocalVQE runtime build
-        uses: actions/cache@v4
-        with:
-          path: |
-            native/MuesliNative/LocalVQE/lib
-            /tmp/LocalVQE
-          key: localvqe-${{ runner.os }}-${{ hashFiles('scripts/build_localvqe.sh') }}
-
-      - name: Verify packaged CLI bundle
-        run: ./scripts/test_packaged_cli.sh
 
   # Sparkle appcast/update metadata smoke test — catches broken release URLs,
   # missing signatures, accidental delta entries, and malformed appcast XML.
@@ -633,10 +550,10 @@ jobs:
   # Unrelated labels must not publish a skipped check named ci-gate.
   # Warm-up has its own name because it does not execute the full test suite.
   ci-gate:
-    name: ${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host') && 'ignored-label-event' || (inputs.warm_blacksmith_cache && 'blacksmith-cache-warm' || 'ci-gate') }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check') && 'ignored-label-event' || (inputs.warm_blacksmith_cache && 'blacksmith-cache-warm' || 'ci-gate') }}
     if: >-
-      always() && !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host')
-    needs: [changes, classifier-tests, build_release, release_cache_cleanup, m5-tests, test_shards, ai-elements, cli-smoke, community_macos_checks, update-flow]
+      always() && !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check')
+    needs: [changes, classifier-tests, build_release, release_cache_cleanup, m5-tests, test_shards, update-flow]
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
@@ -647,7 +564,7 @@ jobs:
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     steps:
       # A successful draft gate could otherwise be reused on the same SHA when
-      # the PR becomes ready, before its release build finishes.
+      # the PR becomes ready, before required merge checks finish.
       - name: Require a ready-for-review run
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
         run: |
@@ -656,8 +573,8 @@ jobs:
 
       - name: Check result
         env:
-          RELEASE_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-          COMMUNITY_MACOS_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.stagger_hosted_macos == 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
+          RELEASE_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.release_check == 'true' }}
+          TEST_SHARDS_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
         run: |
           if [[ "${{ needs.changes.outputs.self_host }}" == true && "${{ needs.changes.outputs.native_or_packaging }}" == true && "${{ needs.m5-tests.result }}" != success ]]; then
             echo "Required M5 macOS checks did not succeed."
@@ -667,8 +584,8 @@ jobs:
             echo "Required release build did not succeed."
             exit 1
           fi
-          if [[ "$COMMUNITY_MACOS_REQUIRED" == "true" && "${{ needs.community_macos_checks.result }}" != "success" ]]; then
-            echo "Required community macOS checks (ai-elements & cli-smoke) did not succeed."
+          if [[ "$TEST_SHARDS_REQUIRED" == "true" && "${{ needs.test_shards.result }}" != "success" ]]; then
+            echo "Required native tests, packaged CLI, and AIElements checks did not succeed."
             exit 1
           fi
           if [[ "${{ needs.changes.result }}" == "success" ]] && \
@@ -676,12 +593,9 @@ jobs:
              [[ "${{ needs.build_release.result }}" =~ ^(success|skipped)$ ]] && \
              [[ "${{ needs.release_cache_cleanup.result }}" =~ ^(success|skipped)$ ]] && \
              [[ "${{ needs.test_shards.result }}" =~ ^(success|skipped)$ ]] && \
-             [[ "${{ needs.ai-elements.result }}" =~ ^(success|skipped)$ ]] && \
-             [[ "${{ needs.cli-smoke.result }}" =~ ^(success|skipped)$ ]] && \
-             [[ "${{ needs.community_macos_checks.result }}" =~ ^(success|skipped)$ ]] && \
              [[ "${{ needs.update-flow.result }}" =~ ^(success|skipped)$ ]]; then
-            echo "CI passed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, test_shards: ${{ needs.test_shards.result }}, ai-elements: ${{ needs.ai-elements.result }}, cli-smoke: ${{ needs.cli-smoke.result }}, community_macos_checks: ${{ needs.community_macos_checks.result }}, update-flow: ${{ needs.update-flow.result }})"
+            echo "CI passed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, test_shards: ${{ needs.test_shards.result }}, update-flow: ${{ needs.update-flow.result }})"
           else
-            echo "CI failed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, test_shards: ${{ needs.test_shards.result }}, ai-elements: ${{ needs.ai-elements.result }}, cli-smoke: ${{ needs.cli-smoke.result }}, community_macos_checks: ${{ needs.community_macos_checks.result }}, update-flow: ${{ needs.update-flow.result }})"
+            echo "CI failed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, test_shards: ${{ needs.test_shards.result }}, update-flow: ${{ needs.update-flow.result }})"
             exit 1
           fi
