@@ -58,6 +58,47 @@ extension MuesliController {
             readPersisted: { UserDefaults.standard.bool(forKey: ContentPrivacy.preferenceKey) ? "on" : "off" })
     }
 
+    func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+        if let updater {
+            updater.automaticallyDownloadsUpdates = enabled
+            appState.automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
+        } else {
+            UserDefaults.standard.set(enabled, forKey: SparkleUpdatePreferences.automaticDownloadsKey)
+            appState.automaticallyDownloadsUpdates = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
+        }
+    }
+
+    func automaticUpdateDownloadsDefinition() -> MuesliSetting {
+        MuesliSetting(
+            id: "automatically_download_updates",
+            label: "Automatically download updates",
+            choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in
+                _ = self.appState.automaticallyDownloadsUpdates
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            },
+            unavailable: { _ in
+                if SparkleUpdatePreferences.isAutomaticDownloadsManaged() {
+                    return "Managed by your organization's configuration profile."
+                }
+                if let updater = self.updater, !updater.allowsAutomaticUpdates {
+                    return "Automatic update downloads are disabled for this build."
+                }
+                return nil
+            },
+            apply: { self.setAutomaticallyDownloadsUpdates($0 == "on") },
+            readPersisted: {
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            }
+        )
+    }
+
     func setAnonymousAnalyticsDisabled(_ disabled: Bool) {
         MuesliTelemetry.setDisabled(disabled)
         appState.anonymousAnalyticsDisabled = UserDefaults.standard.bool(forKey: TelemetryPrivacyGate.disabledKey)
@@ -402,10 +443,16 @@ extension MuesliController {
 
         toggle("launch_at_login", "Launch at login", \.launchAtLogin, apply: setLaunchAtLogin)
         toggle("open_dashboard", "Open dashboard on launch", \.openDashboardOnLaunch)
+        settings.append(automaticUpdateDownloadsDefinition())
         settings.append(appearanceDefinition())
         toggle("sound", "Sound effects", \.soundEnabled)
         toggle("quill_sound", "Quill sounds", \.quilSoundEnabled)
-        toggle("pause_media", "Pause media during dictation", \.pauseMediaDuringDictation)
+        add("pause_media", "Pause media during dictation", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { $0.pauseMediaDuringDictation ? "on" : "off" },
+            requestPermission: self.showPermissionsSettings,
+            voiceUnavailable: { self.pauseMediaVoicePrerequisite(value: $0) }) { value in
+            self.updateConfig { $0.pauseMediaDuringDictation = value == "on" }
+        }
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)

@@ -164,15 +164,19 @@ struct SettingsView: View {
     @AppStorage("settings.pendingScreenContextEnable") private var pendingScreenContextEnable = false
     @AppStorage("settings.pendingScreenContextRequestedAt") private var pendingScreenContextRequestedAt = 0.0
     @State private var systemAudioGranted = false
+    @State private var hasCheckedSystemAudioPermission = false
     @State private var isCheckingSystemAudioPermission = false
     @State private var calendarPermission = CalendarPermissionState()
     @State private var calendarSourcesRefresh = CalendarSourceRefreshState()
     @State private var isShowingICloudSyncReconnectConfirmation = false
     @State private var isShowingICloudSyncResetConfirmation = false
     @State private var isShowingIPhoneBridgeQRCode = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var openAIDictationAPIKey: String = ""
     @State private var openAITestState: OpenAIConnectionTestState = .idle
     @State private var stacksSettingsControls = false
+    @State private var isHighlightingMeetingContext = false
+    @State private var meetingContextHighlightTask: Task<Void, Never>?
 
     init(appState: AppState, controller: MuesliController) {
         self.appState = appState
@@ -466,10 +470,16 @@ struct SettingsView: View {
                 isPreviewingClip = false
                 audioInputDeviceRefreshTask?.cancel()
                 audioInputDeviceRefreshTask = nil
+                clearMeetingContextHighlight()
                 stopPermissionMonitoring()
             }
             .onChange(of: appState.selectedTab) { _, tab in
-                if tab != .settings { appState.requestsPermissionsSettings = false; appState.requestsMCPSettings = false }
+                if tab != .settings {
+                    appState.requestsPermissionsSettings = false
+                    appState.requestsMCPSettings = false
+                    appState.requestsMeetingContextSettings = false
+                    clearMeetingContextHighlight()
+                }
                 if tab == .settings {
                     selectedPane = appState.selectedSettingsPane
                     refreshDownloadedModelOptions(force: true)
@@ -483,10 +493,19 @@ struct SettingsView: View {
             .onChange(of: selectedPane) { _, pane in
                 if pane != .general { appState.requestsPermissionsSettings = false }
                 if pane != .experimental { appState.requestsMCPSettings = false }
+                if pane != .meetings {
+                    appState.requestsMeetingContextSettings = false
+                    clearMeetingContextHighlight()
+                }
                 appState.selectedSettingsPane = pane
                 calendarPermission.refresh()
                 if pane == .dictation || pane == .meetings {
                     loadCachedAudioInputDevices()
+                }
+            }
+            .onChange(of: appState.config.enableScreenContext) { _, enabled in
+                if enabled {
+                    clearMeetingContextHighlight()
                 }
             }
             .task(id: appState.requestsMCPSettings && selectedPane == .experimental && appState.selectedTab == .settings) {
@@ -506,6 +525,20 @@ struct SettingsView: View {
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { scrollProxy.scrollTo("settings.permissions", anchor: .top) }
                 appState.requestsPermissionsSettings = false
+            }
+            .task(id: appState.requestsMeetingContextSettings && selectedPane == .meetings && appState.selectedTab == .settings) {
+                guard appState.requestsMeetingContextSettings, selectedPane == .meetings,
+                      appState.selectedTab == .settings else { return }
+                await Task.yield()
+                guard !Task.isCancelled, selectedPane == .meetings,
+                      appState.selectedTab == .settings else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { scrollProxy.scrollTo("settings.meetingContext", anchor: .center) }
+                appState.requestsMeetingContextSettings = false
+                if !appState.config.enableScreenContext {
+                    startMeetingContextHighlight()
+                }
             }
             .task(id: scrollID) {
                 guard let scrollID else { return }
@@ -743,6 +776,10 @@ struct SettingsView: View {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Open dashboard on launch") {
                     settingsControl("open_dashboard")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsCompactRow("Automatically download updates") {
+                    settingsControl("automatically_download_updates")
                 }
             }
 
@@ -2022,8 +2059,16 @@ struct SettingsView: View {
                         .help("Custom applies to keyboard paste in Dictation, Quill, and Computer Use. Browser Paste commands and live streaming are unchanged. Re-record custom shortcuts after changing keyboard layouts.")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow("Pause media during dictation") {
+                settingsCompactRow(
+                    "Pause media during dictation",
+                    description: pauseMediaPermissionDescription
+                ) {
                     settingsControl("pause_media")
+                }
+                .onChange(of: appState.config.pauseMediaDuringDictation) { _, enabled in
+                    if enabled {
+                        refreshSystemAudioPermissionIfNeeded()
+                    }
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Mute system audio during dictation") {
@@ -2427,9 +2472,15 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             meetingTranscriptionSettingsSection
 
-            settingsSection("Meeting Context") {
+            settingsSection(
+                "Meeting Context",
+                highlighted: isHighlightingMeetingContext,
+                highlightHint: "Toggle on to identify speakers"
+            ) {
                 screenContextRow("Meeting context", includesScreenOCR: true)
             }
+            .id("settings.meetingContext")
+            .featureTourTarget(.meetingContext)
 
             meetingSummarySettingsSection
 
@@ -3209,7 +3260,7 @@ struct SettingsView: View {
                 action: FeaturePermission.screenRecording.request,
                 pane: "Privacy_ScreenCapture"
             )
-            if appState.config.useCoreAudioTap {
+            if appState.config.useCoreAudioTap || MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
                 Divider().background(MuesliTheme.surfaceBorder)
                 permissionStatusRow(
                     "System Audio",
@@ -3219,7 +3270,10 @@ struct SettingsView: View {
                         isCheckingSystemAudioPermission = true
                         Task { @MainActor in
                             defer { isCheckingSystemAudioPermission = false }
-                            systemAudioGranted = await CoreAudioSystemRecorder.requestSystemAudioAccess()
+                            let granted = await CoreAudioSystemRecorder.requestSystemAudioAccess()
+                            systemAudioGranted = granted
+                            hasCheckedSystemAudioPermission = true
+                            appState.systemAudioPermissionGranted = granted
                         }
                     },
                     pane: "Privacy_ScreenCapture",
@@ -3418,8 +3472,20 @@ struct SettingsView: View {
         pendingScreenContextRequestedAt = 0
     }
 
+    private var pauseMediaPermissionDescription: String? {
+        guard appState.config.pauseMediaDuringDictation,
+              MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS,
+              hasCheckedSystemAudioPermission,
+              !systemAudioGranted else {
+            return nil
+        }
+        return "Requires System Audio permission in General to confirm active playback on macOS 15.4+."
+    }
+
     private func refreshSystemAudioPermissionIfNeeded() {
-        guard appState.config.useCoreAudioTap, !isCheckingSystemAudioPermission else { return }
+        let needsSystemAudioCheck = appState.config.useCoreAudioTap
+            || MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS
+        guard needsSystemAudioCheck, !isCheckingSystemAudioPermission else { return }
         isCheckingSystemAudioPermission = true
 
         Task {
@@ -3428,6 +3494,8 @@ struct SettingsView: View {
             }.value
             await MainActor.run {
                 self.systemAudioGranted = granted
+                self.hasCheckedSystemAudioPermission = true
+                self.appState.systemAudioPermissionGranted = granted
                 self.isCheckingSystemAudioPermission = false
             }
         }
@@ -3435,27 +3503,75 @@ struct SettingsView: View {
 
     // MARK: - Layout Primitives
 
+    private func startMeetingContextHighlight() {
+        meetingContextHighlightTask?.cancel()
+        isHighlightingMeetingContext = true
+        meetingContextHighlightTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled else { return }
+            isHighlightingMeetingContext = false
+            meetingContextHighlightTask = nil
+        }
+    }
+
+    private func clearMeetingContextHighlight() {
+        meetingContextHighlightTask?.cancel()
+        meetingContextHighlightTask = nil
+        isHighlightingMeetingContext = false
+    }
+
     @ViewBuilder
     private func settingsSection(
         _ title: String,
         icon: NSImage? = nil,
         newFeature: NewFeature? = nil,
+        highlighted: Bool = false,
+        highlightHint: String? = nil,
         @ViewBuilder content: () -> some View
     ) -> some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
-            SettingsSectionHeading(title: title, icon: icon, newFeature: newFeature)
+            HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
+                SettingsSectionHeading(title: title, icon: icon, newFeature: newFeature)
+                if highlighted, let highlightHint {
+                    Spacer(minLength: MuesliTheme.spacing8)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(highlightHint)
+                            .font(MuesliTheme.font(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(MuesliTheme.onAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(MuesliTheme.accent)
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("settings.sectionHighlightHint")
+                }
+            }
 
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
             .padding(MuesliTheme.spacing16)
             .background(MuesliTheme.backgroundRaised)
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
+                    .fill(MuesliTheme.accent.opacity(highlighted ? 0.06 : 0))
+                    .allowsHitTesting(false)
+            )
             .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
             .overlay(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
-                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .strokeBorder(
+                        highlighted ? MuesliTheme.accent : MuesliTheme.surfaceBorder,
+                        lineWidth: highlighted ? 2 : 1
+                    )
+                    .allowsHitTesting(false)
             )
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: highlighted)
     }
 
     /// Menus, fields and compound controls: a bounded trailing column that stacks in narrow windows.

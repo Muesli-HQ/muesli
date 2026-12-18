@@ -23,7 +23,7 @@ struct DictationContext {
 
 /// One line of screen OCR, its frame in global top-left screen coordinates, and Vision's
 /// confidence in the reading (0–1).
-struct OCRLine: Equatable {
+struct OCRLine: Equatable, Sendable {
     let text: String
     let frame: CGRect
     var confidence: Float = 1
@@ -505,7 +505,7 @@ final class QuilSelectionSnapshot {
 
 // MARK: - Meeting context (Screenshot + OCR — richer, for cloud LLMs)
 
-struct ScreenContext {
+struct ScreenContext: Sendable {
     let appName: String
     let bundleID: String
     let documentIdentifier: String?
@@ -538,9 +538,12 @@ enum ScreenContextCapture {
 
     /// Captures a screenshot of the focused window and runs on-device OCR.
     /// Used for meeting context only — heavier than AX but provides visual content.
-    static func captureOnce() async -> ScreenContext? {
+    static func captureOnce(
+        shouldCapture: (@Sendable () async -> Bool)? = nil
+    ) async -> ScreenContext? {
         await captureFrontmostWindow(
             logLabel: "meeting OCR",
+            shouldCapture: shouldCapture,
             allowTitleFallback: true
         )
     }
@@ -754,6 +757,36 @@ actor MeetingScreenContextCollector {
     private var snapshots: [Snapshot] = []
     private var captureTask: Task<Void, Never>?
     private var isPaused = false
+    private var generation: UInt64 = 0
+    private let captureOnceProvider: @Sendable ((@Sendable () async -> Bool)?) async -> ScreenContext?
+    private let appContextProvider: @Sendable () -> DictationContext
+    private let onCaptureResultHandled: (@Sendable () -> Void)?
+
+    init(
+        captureOnceProvider: (@Sendable () async -> ScreenContext?)? = nil,
+        appContextProvider: @escaping @Sendable () -> DictationContext = { DictationContextCapture.capture() },
+        onCaptureResultHandled: (@Sendable () -> Void)? = nil
+    ) {
+        if let captureOnceProvider {
+            self.captureOnceProvider = { shouldCapture in
+                if let shouldCapture, !(await shouldCapture()) {
+                    return nil
+                }
+                return await captureOnceProvider()
+            }
+        } else {
+            self.captureOnceProvider = { shouldCapture in
+                await ScreenContextCapture.captureOnce(shouldCapture: shouldCapture)
+            }
+        }
+        self.appContextProvider = appContextProvider
+        self.onCaptureResultHandled = onCaptureResultHandled
+    }
+
+    func isActivelyCapturing() -> Bool {
+        guard let task = captureTask else { return false }
+        return !task.isCancelled
+    }
 
     private static func isMeaningfulAppContext(_ text: String, appName: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -764,25 +797,57 @@ actor MeetingScreenContextCollector {
     /// - Parameter useOCR: When `true`, uses screenshot + OCR (richer context).
     ///   Safe only when CoreAudio tap is active (no SCStream conflict).
     ///   When `false`, uses Accessibility API only (lightweight, no screenshots).
-    func startPeriodicCapture(interval: TimeInterval = 60, useOCR: Bool = false) {
+    /// - Parameter shouldCapture: Live consent predicate checked before AX read and again at screenshot capture.
+    func startPeriodicCapture(
+        interval: TimeInterval = 60,
+        useOCR: Bool = false,
+        shouldCapture: (@Sendable () -> Bool)? = nil
+    ) {
         captureTask?.cancel()
+        generation &+= 1
+        let activeGeneration = generation
         isPaused = false
+        let captureOnce = self.captureOnceProvider
+        let captureAppContext = self.appContextProvider
+        let onCaptureResultHandled = self.onCaptureResultHandled
+        let asyncShouldCapture: (@Sendable () async -> Bool)? = shouldCapture.map { predicate in
+            { predicate() }
+        }
         captureTask = Task {
-            while !Task.isCancelled {
+            while !Task.isCancelled && self.generation == activeGeneration {
                 if isPaused {
                     try? await Task.sleep(for: .seconds(2))
                     continue
                 }
+                if let shouldCapture, !shouldCapture() {
+                    break
+                }
 
                 let timestamp = Date()
-                let appContext = DictationContextCapture.capture()
+                let appContext = captureAppContext()
                 let appContextText = DictationContextCapture.formatForPrompt(appContext)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let meaningfulAppContext = Self.isMeaningfulAppContext(appContextText, appName: appContext.appName)
                     ? appContextText
                     : ""
 
-                let screenContext = useOCR ? await ScreenContextCapture.captureOnce() : nil
+                if let shouldCapture, !shouldCapture() {
+                    break
+                }
+                let screenContext = useOCR ? await captureOnce(asyncShouldCapture) : nil
+                guard !Task.isCancelled, self.generation == activeGeneration else {
+                    onCaptureResultHandled?()
+                    break
+                }
+                if let shouldCapture, !shouldCapture() {
+                    onCaptureResultHandled?()
+                    break
+                }
+                if isPaused {
+                    onCaptureResultHandled?()
+                    try? await Task.sleep(for: .seconds(2))
+                    continue
+                }
                 let ocrText = screenContext?.ocrText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let appName = screenContext?.appName ?? appContext.appName
 
@@ -805,6 +870,7 @@ actor MeetingScreenContextCollector {
                         appContextCharCount: meaningfulAppContext.count
                     ))
                 }
+                onCaptureResultHandled?()
 
                 try? await Task.sleep(for: .seconds(interval))
             }
@@ -815,8 +881,18 @@ actor MeetingScreenContextCollector {
         isPaused = paused
     }
 
+    /// Cancels periodic screen context capture and immediately discards all buffered snapshots.
+    func stopAndDiscard() {
+        generation &+= 1
+        captureTask?.cancel()
+        captureTask = nil
+        isPaused = false
+        snapshots = []
+    }
+
     @discardableResult
     func stopAndDrain() -> String {
+        generation &+= 1
         captureTask?.cancel()
         captureTask = nil
         isPaused = false

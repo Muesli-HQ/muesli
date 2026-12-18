@@ -47,6 +47,8 @@ struct FeatureTourTests {
     @Test("settings tour scrolling only targets its mounted destination pane")
     func settingsScrollOwnership() {
         #expect(SettingsTourScrollRequest(target: .meetingSummaryProvider, pane: .meetings).scrollTarget == .meetingSummaryProvider)
+        #expect(SettingsTourScrollRequest(target: .meetingContext, pane: .meetings).scrollID(timeTurnerEnabled: false) == "settings.meetingContext")
+        #expect(SettingsTourScrollRequest(target: .meetingContext, pane: .general).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: .meetingSummaryProvider, pane: .general).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: .quillSettings, pane: .experimental).scrollTarget == .quillSettings)
         #expect(SettingsTourScrollRequest(target: .insightsEntry, pane: .general).scrollTarget == nil)
@@ -62,7 +64,7 @@ struct FeatureTourTests {
         #expect(try #require(MarketingVersion("0.8.6-preprod.2")) == #require(MarketingVersion("0.8.6")))
         #expect(MarketingVersion("not-a-version") == nil)
         #expect(MarketingVersion("999999999999999999999999.0") == nil)
-        #expect(tour.displayVersion == "0.8.7")
+        #expect(tour.displayVersion == "0.8.8")
         #expect(FeatureTour(version: "0.8.0", steps: []).displayVersion == "0.8")
     }
 
@@ -185,7 +187,7 @@ struct FeatureTourTests {
     @Test("existing users without legacy version markers see the first feature tour")
     func legacyUpgrade() {
         #expect(FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             previousVersion: nil,
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
@@ -196,15 +198,15 @@ struct FeatureTourTests {
     @Test("fresh installs and pre-target versions do not see the tour")
     func ineligibleLaunches() {
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             previousVersion: nil,
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: false,
             tour: tour
         ))
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.6",
-            previousVersion: "0.8.3",
+            currentVersion: "0.8.7",
+            previousVersion: "0.8.6",
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
             tour: tour
@@ -214,22 +216,22 @@ struct FeatureTourTests {
     @Test("upgrade crossing the target version presents once")
     func crossingTarget() {
         #expect(FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7-preprod.2",
-            previousVersion: "0.8.6",
-            lastPresentedTourVersion: "0.8.6",
+            currentVersion: "0.8.8-preprod.1",
+            previousVersion: "0.8.7",
+            lastPresentedTourVersion: "0.8.7",
+            hasCompletedOnboarding: true,
+            tour: tour
+        ))
+        #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
+            currentVersion: "0.8.8",
+            previousVersion: "0.8.7",
+            lastPresentedTourVersion: "0.8.8",
             hasCompletedOnboarding: true,
             tour: tour
         ))
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
             currentVersion: "0.8.7",
             previousVersion: "0.8.6",
-            lastPresentedTourVersion: "0.8.7",
-            hasCompletedOnboarding: true,
-            tour: tour
-        ))
-        #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.6",
-            previousVersion: "0.8.3",
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
             tour: tour
@@ -239,15 +241,15 @@ struct FeatureTourTests {
     @Test("prerelease upgrade at the target version presents only to established users")
     func prereleaseUpgradeAtTargetVersion() {
         #expect(FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7-preprod.2",
-            previousVersion: "0.8.7-preprod.1",
-            lastPresentedTourVersion: "0.8.6",
+            currentVersion: "0.8.8-preprod.2",
+            previousVersion: "0.8.8-preprod.1",
+            lastPresentedTourVersion: "0.8.7",
             hasCompletedOnboarding: true,
             tour: tour
         ))
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7-preprod.2",
-            previousVersion: "0.8.7-preprod.2",
+            currentVersion: "0.8.8-preprod.2",
+            previousVersion: "0.8.8-preprod.2",
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
             tour: tour
@@ -281,17 +283,36 @@ struct FeatureTourTests {
         #expect(FeatureTourTarget.cleanupModels.navigationRoute == .models(.postProcessing))
     }
 
-    @Test("0.8.7 tour includes all ten bundled demos")
+    @Test("0.8.8 tour uses native UI demos and preserves 0.8.7 bundled demos")
     func catalogShape() async throws {
         #expect(FeatureTourCatalog.forVersion("0.8.6").version == "0.8.6")
-        #expect(FeatureTourCatalog.forVersion("0.8.7-preprod.1") == tour)
-        #expect(tour.steps.map(\.target) == [.meetingsSidebar, .dictationRecordings, .spokenShortcuts, .modelLibrary, .modelSearch, .chatSidebar, .mcpConnections, .calendarMenu, .timelineSidebar, .excludedWebsites])
-        for step in tour.steps {
+        #expect(FeatureTourCatalog.forVersion("0.8.7-preprod.1") == FeatureTourCatalog.release087)
+        #expect(FeatureTourCatalog.forVersion("0.8.7") == FeatureTourCatalog.release087)
+        #expect(FeatureTourCatalog.forVersion("0.8.8-preprod.1") == tour)
+        #expect(FeatureTourCatalog.forVersion("0.8.8") == tour)
+
+        #expect(tour.version == "0.8.8")
+        #expect(tour.steps.map(\.id) == ["speaker-identification", "batch-audio-import", "faster-metal-models"])
+        #expect(tour.steps.map(\.target) == [.meetingContext, .granolaImport, .modelLibrary])
+        #expect(tour.steps.map(\.liveDemo) == [.speakerIdentification, .batchAudioImport, .fasterMetalModels])
+        #expect(tour.steps.allSatisfy { $0.poster == nil })
+        #expect(FeatureTourTarget.meetingContext.navigationRoute == .settings(.meetings))
+        for demo in FeatureTourLiveDemo.allCases {
+            #expect(FeatureTourLiveDemoView.settledPhase(for: demo) > 0)
+            #expect(FeatureTourLiveDemoView.stepDelaySeconds(for: demo) > 0)
+        }
+
+        for step in FeatureTourCatalog.release087.steps {
             let name = try #require(step.poster)
             for ext in ["gif", "png"] {
-                let decoder = FeatureTourFrameDecoder(name: name, ext: ext)
+                let decoder = FeatureTourFrameDecoder(
+                    name: name,
+                    ext: ext,
+                    subdirectory: FeatureTourCatalog.release087.posterSubdirectory
+                )
                 let frame = try #require(await decoder.frame(at: 0))
                 #expect(frame.image.width > 0)
+                #expect(frame.image.height > 0)
                 #expect(await decoder.frame(at: ext == "png" ? 1 : Int.max) == nil)
             }
         }
@@ -344,15 +365,15 @@ struct FeatureTourTests {
         let store = FeatureTourStore(defaults: defaults)
 
         #expect(store.automaticTour(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             hasCompletedOnboarding: false,
             canPresent: false
         ) == nil)
 
         // A fresh install that later completes onboarding is already recorded at
-        // 0.8.7 and does not receive a second onboarding-like flow.
+        // 0.8.8 and does not receive a second onboarding-like flow.
         #expect(store.automaticTour(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             hasCompletedOnboarding: true,
             canPresent: true
         ) == nil)
@@ -360,14 +381,14 @@ struct FeatureTourTests {
         defaults.removePersistentDomain(forName: suiteName)
         let legacyStore = FeatureTourStore(defaults: defaults)
         let presented = try #require(legacyStore.automaticTour(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             hasCompletedOnboarding: true,
             canPresent: true
         ))
         legacyStore.markOffered(presented)
 
         #expect(legacyStore.automaticTour(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             hasCompletedOnboarding: true,
             canPresent: true
         ) == nil)
@@ -381,12 +402,12 @@ struct FeatureTourTests {
         let store = FeatureTourStore(defaults: defaults)
 
         #expect(store.automaticTour(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             hasCompletedOnboarding: true,
             canPresent: false
         ) == nil)
         #expect(store.automaticTour(
-            currentVersion: "0.8.7",
+            currentVersion: "0.8.8",
             hasCompletedOnboarding: true,
             canPresent: true
         ) != nil)
