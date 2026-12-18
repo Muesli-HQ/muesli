@@ -216,7 +216,7 @@ class RunnerRoutingTests(unittest.TestCase):
             self.assertFalse(evaluate(expression, case), path)
 
     def test_hosted_prs_consolidate_macos_checks_and_gate_release_builds(self):
-        self.assertIn('  merge_group:\n    branches: [main]\n', self.workflow)
+        self.assertIn('  merge_group:\n    types: [checks_requested]\n', self.workflow)
         release_check = self.expression('release_check')
         cases = [
             ('ordinary ready PR', context(), False),
@@ -238,7 +238,7 @@ class RunnerRoutingTests(unittest.TestCase):
             self.assertIsNone(re.search(r'^  ' + re.escape(removed) + r':\n', self.workflow, re.M), removed)
 
         test_job = self.job('test_shards')
-        self.assertIn('MUESLI_SWIFTPM_SCRATCH_PATH: ${{ runner.temp }}/muesli-spm-debug', test_job)
+        self.assertIn('echo "MUESLI_SWIFTPM_SCRATCH_PATH=${RUNNER_TEMP}/muesli-spm-debug" >> "$GITHUB_ENV"', test_job)
         self.assertIn('MUESLI_SWIFTPM_BUILD_SYSTEM: native', test_job)
         self.assertIn('./scripts/test_packaged_cli.sh', test_job)
         self.assertIn('swift test --package-path native/AIElementsSwift', test_job)

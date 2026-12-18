@@ -11,7 +11,7 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
   merge_group:
-    branches: [main]
+    types: [checks_requested]
   push:
     branches: [main]
 
@@ -386,7 +386,6 @@ jobs:
     timeout-minutes: 100
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      MUESLI_SWIFTPM_SCRATCH_PATH: ${{ runner.temp }}/muesli-spm-debug
     name: test (native)
     steps:
       - name: Check out repository
@@ -399,6 +398,7 @@ jobs:
         run: |
           xcodebuild -version
           swift --version
+          echo "MUESLI_SWIFTPM_SCRATCH_PATH=${RUNNER_TEMP}/muesli-spm-debug" >> "$GITHUB_ENV"
 
       - name: Build tests once
         id: prepare
