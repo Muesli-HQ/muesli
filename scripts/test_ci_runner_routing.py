@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = {
-    'ci.yml': 9,
+    'ci.yml': 7,
     'ci-build-cache-experiment.yml': 2,
     'claude-code-review.yml': 2,
     'claude.yml': 1,
@@ -77,10 +77,11 @@ def evaluate(expression, context):
 
 def context(event='pull_request', actor='pHequals7', labels=(), ref='refs/pull/698/merge',
             warm=False, action='synchronize', changed_label='ci:blacksmith', author='pHequals7',
-            head_repo='Muesli-HQ/muesli'):
+            head_repo='Muesli-HQ/muesli', draft=False):
     return {'github': {'repository': 'Muesli-HQ/muesli', 'event_name': event, 'actor': actor,
                        'ref': ref, 'run_id': 123, 'event': {'action': action, 'label': {'name': changed_label},
-                       'pull_request': {'user': {'login': author},
+                       'pull_request': {'draft': draft,
+                                        'user': {'login': author},
                                         'head': {'repo': {'full_name': head_repo}},
                                         'labels': [{'name': l} for l in labels]}}},
             'inputs': {'warm_blacksmith_cache': warm}}
@@ -161,7 +162,7 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertIn('WARM_ALLOWED: ${{ ' + warm + ' }}', validation)
         self.assertIn('"$CACHE_DISABLED" == "true"', validation)
         self.assertIn('exit 1', validation)
-        for name in ('test_shards', 'ai-elements', 'cli-smoke', 'update-flow'):
+        for name in ('test_shards', 'update-flow'):
             condition = re.search(r'^    if: (.+)$', self.job(name), re.M)[1]
             for warm_mode in ('true', 'false'):
                 ctx = {'needs': {'changes': {'outputs': {'native_or_packaging': 'true', 'full_ci': 'true', 'warm_blacksmith_cache': warm_mode}}}}
@@ -176,9 +177,9 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertEqual(normal, 'ci-refs/pull/698/merge')
         gate_name = re.search(r'^    name: (.+)$', self.job('ci-gate'), re.M)[1]
         for action in ('labeled', 'unlabeled', 'synchronize'):
-            for label in ('ci:blacksmith', 'self-host', 'bug'):
+            for label in ('ci:blacksmith', 'self-host', 'ci:release-check', 'bug'):
                 ctx = context(action=action, changed_label=label)
-                relevant = action == 'synchronize' or label in ('ci:blacksmith', 'self-host')
+                relevant = action == 'synchronize' or label in ('ci:blacksmith', 'self-host', 'ci:release-check')
                 for job in ('changes', 'classifier-tests', 'ci-gate'):
                     condition = re.search(r'^    if: >-\n((?:      .+\n)+)', self.job(job), re.M)[1]
                     self.assertEqual(bool(evaluate(' '.join(condition.split()), ctx)), relevant)
@@ -214,64 +215,56 @@ class RunnerRoutingTests(unittest.TestCase):
             target[path[-1]] = value
             self.assertFalse(evaluate(expression, case), path)
 
-    def test_community_prs_stagger_hosted_macos_jobs(self):
-        stagger = self.expression('stagger_hosted_macos')
+    def test_hosted_prs_consolidate_macos_checks_and_gate_release_builds(self):
+        self.assertIn('  merge_group:\n    types: [checks_requested]\n', self.workflow)
+        release_check = self.expression('release_check')
         cases = [
-            ('contributor fork PR', context(actor='contributor', author='contributor', head_repo='contributor/muesli'), True),
-            ('maintainer pushes to contributor fork PR', context(actor='pHequals7', author='contributor', head_repo='contributor/muesli'), True),
-            ('contributor same-repo PR', context(actor='contributor', author='contributor', head_repo='Muesli-HQ/muesli'), True),
-            ('maintainer fork PR', context(actor='pHequals7', author='pHequals7', head_repo='pHequals7/muesli'), True),
-            ('contributor pushes to blacksmith-labelled fork PR', context(actor='contributor', author='contributor', head_repo='contributor/muesli', labels=['ci:blacksmith']), True),
-            ('maintainer selects community PR for blacksmith', context(actor='pHequals7', author='contributor', head_repo='contributor/muesli', labels=['ci:blacksmith']), False),
-            ('maintainer same-repo PR', context(), False),
-            ('maintainer self-host PR', context(labels=['self-host']), False),
-            ('push to main', context(event='push', ref='refs/heads/main'), False),
-            ('manual dispatch', context(event='workflow_dispatch', ref='refs/heads/main'), False),
+            ('ordinary ready PR', context(), False),
+            ('ordinary draft PR', context(draft=True), False),
+            ('ready PR with ci:release-check', context(labels=['ci:release-check']), True),
+            ('draft PR with ci:release-check', context(labels=['ci:release-check'], draft=True), False),
+            ('community ready PR with ci:release-check', context(actor='contributor', author='contributor', head_repo='contributor/muesli', labels=['ci:release-check']), True),
+            ('push to main', context(event='push', ref='refs/heads/main'), True),
+            ('merge_group batch', context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-1'), True),
+            ('manual dispatch', context(event='workflow_dispatch', ref='refs/heads/main'), True),
         ]
         for label, ctx, expected in cases:
             with self.subTest(case=label):
-                self.assertEqual(bool(evaluate(stagger, ctx)), expected)
+                self.assertEqual(bool(evaluate(release_check, ctx)), expected)
 
-        community_job = self.job('community_macos_checks')
-        self.assertIn('needs: [changes, build_release]', community_job)
-        self.assertIn('    runs-on: macos-26\n', community_job)
-        self.assertNotIn('blacksmith-', community_job)
-        community_if = ' '.join(re.search(r'^    if: >-\n((?:      .+\n)+)', community_job, re.M)[1].split())
-        ai_if = re.search(r'^    if: (.+)$', self.job('ai-elements'), re.M)[1]
-        cli_if = re.search(r'^    if: (.+)$', self.job('cli-smoke'), re.M)[1]
+        # Standalone ai-elements, cli-smoke, and community_macos_checks jobs
+        # are folded into test_shards so hosted PRs request at most one macos-26 VM.
+        for removed in ('ai-elements', 'cli-smoke', 'community_macos_checks'):
+            self.assertIsNone(re.search(r'^  ' + re.escape(removed) + r':\n', self.workflow, re.M), removed)
 
-        for staggered in ('true', 'false'):
-            for build_result in ('success', 'failure', 'skipped', 'cancelled'):
-                for is_cancelled in (False, True):
-                    ctx = {
-                        '_cancelled': is_cancelled,
-                        'needs': {
-                            'changes': {
-                                'result': 'success',
-                                'outputs': {
-                                    'self_host': 'false',
-                                    'stagger_hosted_macos': staggered,
-                                    'native_or_packaging': 'true',
-                                    'warm_blacksmith_cache': 'false',
-                                },
-                            },
-                            'build_release': {'result': build_result},
-                        },
-                    }
-                    expected_community = (
-                        staggered == 'true'
-                        and not is_cancelled
-                        and build_result in ('success', 'failure', 'skipped')
-                    )
-                    with self.subTest(staggered=staggered, build_result=build_result, cancelled=is_cancelled):
-                        self.assertEqual(bool(evaluate(community_if, ctx)), expected_community)
-                        self.assertEqual(bool(evaluate(ai_if, ctx)), staggered == 'false')
-                        self.assertEqual(bool(evaluate(cli_if, ctx)), staggered == 'false')
+        test_job = self.job('test_shards')
+        self.assertIn('echo "MUESLI_SWIFTPM_SCRATCH_PATH=${RUNNER_TEMP}/muesli-spm-debug" >> "$GITHUB_ENV"', test_job)
+        self.assertIn('MUESLI_SWIFTPM_BUILD_SYSTEM: native', test_job)
+        self.assertIn('./scripts/test_packaged_cli.sh', test_job)
+        self.assertIn('swift test --package-path native/AIElementsSwift', test_job)
+        self.assertLess(
+            test_job.index('./scripts/test_packaged_cli.sh'),
+            test_job.index('python3 native/AIElementsSwift/Scripts/generate_icons.py'),
+        )
+
+        build_if = ' '.join(re.search(r'^    if: >-\n((?:      .+\n)+)', self.job('build_release'), re.M)[1].split())
+        for self_host in ('true', 'false'):
+            for release_flag in ('true', 'false'):
+                ctx = {'needs': {'changes': {'outputs': {
+                    'self_host': self_host,
+                    'native_or_packaging': 'true',
+                    'release_check': release_flag,
+                }}}}
+                self.assertEqual(
+                    bool(evaluate(build_if, ctx)),
+                    self_host == 'false' and release_flag == 'true',
+                )
 
         gate = self.job('ci-gate')
-        self.assertIn('community_macos_checks', gate)
-        self.assertIn('COMMUNITY_MACOS_REQUIRED:', gate)
-        self.assertIn('needs.community_macos_checks.result', gate)
+        self.assertIn('RELEASE_REQUIRED:', gate)
+        self.assertIn('TEST_SHARDS_REQUIRED:', gate)
+        self.assertIn('needs.changes.outputs.release_check == \'true\'', gate)
+        self.assertIn('needs.test_shards.result', gate)
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)
