@@ -1440,6 +1440,7 @@ public final class MuesliController: NSObject {
         hotkeyMonitor.onStop = { [weak self] in self?.handleStop() }
         hotkeyMonitor.onCancel = { [weak self] in self?.handleCancel() }
         hotkeyMonitor.onShortTap = { [weak self] in self?.handleShortTap() }
+        hotkeyMonitor.onEscapeWithoutSession = { [weak self] in self?.handleEscapeWithoutHotkeySession() }
         hotkeyMonitor.onToggleStart = { [weak self] in
             // A refused start must not leave the next press acting as a stop.
             guard let self, !self.handleToggleStart() else { return }
@@ -15359,6 +15360,18 @@ public final class MuesliController: NSObject {
         }
     }
 
+    /// Escape cancels a plain dictation the hotkey does not hold while its
+    /// microphone is still starting or its words are still being processed:
+    /// the indicator shows no cancel control at those moments, and a take from
+    /// Shortcuts or the voice-note button has no hotkey session to cancel.
+    private func handleEscapeWithoutHotkeySession() {
+        guard dictationState == .preparing || dictationState == .transcribing,
+              !interactiveAudioSessionOwnership.computerUseIsActive,
+              !interactiveAudioSessionOwnership.quilIsActive else { return }
+        fputs("[muesli-native] escape → cancel dictation (\(dictationState))\n", stderr)
+        indicator.onCancelDictation?()
+    }
+
     /// The pill's and notch's cancel and finish actions for every activity.
     private func installDictationIndicatorActions() {
         indicator.onStopToggleDictation = { [weak self] in
@@ -15783,6 +15796,7 @@ public final class MuesliController: NSObject {
         hotkey.onStop = { [weak self] in self?.handleStop() }
         hotkey.onCancel = { [weak self] in self?.handleCancel() }
         hotkey.onShortTap = { [weak self] in self?.handleShortTap() }
+        hotkey.onEscapeWithoutSession = { [weak self] in self?.handleEscapeWithoutHotkeySession() }
         dictationAudioSessionManager = manager
         testingInstallMeetingCapture(meeting)
         manager.onEvent = { [weak self] event in
@@ -16422,6 +16436,9 @@ public final class MuesliController: NSObject {
         pendingDictationStopStartedAt = nil
         pendingReleaseSoundSessionID = nil
         resetDictationOutputMode()
+        // Every branch above ends the take, so none may leave hands-free sizing
+        // to the next held press.
+        indicator.isToggleDictation = false
         setState(.idle)
         if activeMeetingID != nil || isStartingMeetingRecording || isMeetingRecording() {
             meetingMonitor.suppressWhileActive()

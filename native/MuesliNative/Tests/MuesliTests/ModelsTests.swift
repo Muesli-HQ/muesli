@@ -2942,6 +2942,35 @@ struct AppConfigTests {
 @Suite("HotkeyMonitor")
 struct HotkeyMonitorTests {
 
+    @Test("a bare Escape with no hotkey press or session is offered to the owner, once")
+    @MainActor
+    func escapeWithoutSessionIsOffered() throws {
+        let scheduler = ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.targetKeyCode = 61
+        var offered = 0
+        var cancels = 0
+        monitor.onEscapeWithoutSession = { offered += 1 }
+        monitor.onCancel = { cancels += 1 }
+        func escape(_ flags: NSEvent.ModifierFlags = [], isRepeat: Bool = false) throws {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}", isARepeat: isRepeat, keyCode: 53))
+            _ = monitor.handleEventForTests(event)
+        }
+        try escape()
+        #expect(offered == 1)
+        try escape([.command])
+        try escape(isRepeat: true)
+        #expect(offered == 1, "Only a bare, fresh Escape")
+        // While the hotkey holds a press, Escape is the hotkey's own cancel.
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: 0.3)
+        try escape()
+        #expect(offered == 1)
+        #expect(cancels == 1)
+    }
+
     @Test("modifier changes do not inspect key-repeat state")
     func flagsChangedEventDoesNotReadRepeatState() throws {
         let monitor = HotkeyMonitor()
