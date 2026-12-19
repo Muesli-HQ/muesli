@@ -370,6 +370,8 @@ final class FloatingIndicatorController: NSObject {
     private(set) var compactTranscribing = false
     private(set) var showsMicrophoneStartupLabel = false
     private var microphoneStartupLabelWork: DispatchWorkItem?
+    /// When the preparing pill appeared; the Connecting delay counts from here.
+    private var preparingShownAt: Date?
     private var barLevels: [(amplitude: CGFloat, opacity: CGFloat)] = []
     /// Plain dictation draws voice dots; other work keeps the five bars.
     private var drawsVoiceDots = false
@@ -1081,6 +1083,13 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
+    /// What remains of the Connecting delay at `now`, counted from the
+    /// preparing pill's first appearance rather than from when the startup
+    /// became pending. Zero once the deadline has passed.
+    static func microphoneStartupLabelRemainingDelay(shownAt: Date, now: Date) -> TimeInterval {
+        max(0, microphoneStartupLabelDelay - max(0, now.timeIntervalSince(shownAt)))
+    }
+
     private func updateMicrophoneStartupLabel(for state: DictationState) {
         guard state == .preparing, microphoneStartupPending, !isPlainDictation else {
             microphoneStartupLabelWork?.cancel()
@@ -1089,6 +1098,13 @@ final class FloatingIndicatorController: NSObject {
             return
         }
         guard !showsMicrophoneStartupLabel, microphoneStartupLabelWork == nil else { return }
+        // Preparation can show the waiting pill before the startup is pending:
+        // wait only what remains of the delay, and none once it has passed.
+        let remaining = Self.microphoneStartupLabelRemainingDelay(shownAt: preparingShownAt ?? Date(), now: Date())
+        guard remaining > 0 else {
+            showsMicrophoneStartupLabel = true
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.microphoneStartupLabelWork = nil
@@ -1098,7 +1114,7 @@ final class FloatingIndicatorController: NSObject {
             self.setState(.preparing, config: config)
         }
         microphoneStartupLabelWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.microphoneStartupLabelDelay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
     }
 
     /// Dissolve a panel the controller has already released. A `shrinking`
@@ -1196,6 +1212,11 @@ final class FloatingIndicatorController: NSObject {
             exitComputerUseCursorMode(restoreFrame: false)
         }
         self.state = state
+        if state != .preparing {
+            preparingShownAt = nil
+        } else if previousState != .preparing || preparingShownAt == nil {
+            preparingShownAt = Date()
+        }
         if state != .idle {
             // Activity takes ownership of presentation from background loading.
             // Late progress/completion must not replace it or reset it to idle.
@@ -2047,6 +2068,7 @@ final class FloatingIndicatorController: NSObject {
         }
         microphoneStartupLabelWork?.cancel()
         microphoneStartupLabelWork = nil
+        preparingShownAt = nil
         powerProvider = nil
         hoverExitWorkItem?.cancel()
         hoverExitWorkItem = nil

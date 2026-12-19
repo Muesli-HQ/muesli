@@ -1245,6 +1245,59 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
+    @Test("the Connecting delay counts from the preparing pill's appearance")
+    func startupLabelRemainingDelay() {
+        let shown = Date(timeIntervalSinceReferenceDate: 1000)
+        let delay = FloatingIndicatorController.microphoneStartupLabelDelay
+        func remaining(after seconds: TimeInterval) -> TimeInterval {
+            FloatingIndicatorController.microphoneStartupLabelRemainingDelay(
+                shownAt: shown, now: shown.addingTimeInterval(seconds))
+        }
+        #expect(remaining(after: 0) == delay)
+        #expect(abs(remaining(after: 0.45) - (delay - 0.45)) < 1e-9)
+        #expect(remaining(after: delay) == 0)
+        #expect(remaining(after: 5) == 0, "Already past: no further wait")
+        #expect(remaining(after: -1) == delay, "A clock step back never lengthens the wait")
+    }
+
+    @MainActor
+    @Test("a startup that becomes pending after the deadline shows Connecting at once")
+    func lateStartupShowsLabelAtOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        // Preparation shows the waiting pill before the microphone starts opening.
+        indicator.instructionMode = .computerUse
+        indicator.setPreparingWaveformWaiting(config: config)
+        #expect(indicator.currentFrame != nil)
+        #expect(!indicator.showsMicrophoneStartupLabel)
+        try await Task.sleep(for: .seconds(FloatingIndicatorController.microphoneStartupLabelDelay + 0.1))
+        #expect(!indicator.showsMicrophoneStartupLabel, "Nothing is pending yet")
+        indicator.microphoneStartupPending = true
+        indicator.setPreparingWaveformWaiting(config: config)
+        #expect(indicator.showsMicrophoneStartupLabel, "The pill has waited 0.6 s already")
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.idle, config: config)
+
+        // Pending early still waits out the 0.6 s from the pill's appearance.
+        indicator.instructionMode = .computerUse
+        let appeared = ContinuousClock.now
+        indicator.setPreparingWaveformWaiting(config: config)
+        indicator.microphoneStartupPending = true
+        indicator.setPreparingWaveformWaiting(config: config)
+        #expect(!indicator.showsMicrophoneStartupLabel)
+        try #require(try await Self.waitUntil { indicator.showsMicrophoneStartupLabel })
+        #expect(ContinuousClock.now - appeared >= .seconds(FloatingIndicatorController.microphoneStartupLabelDelay))
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.idle, config: config)
+    }
+
+    @MainActor
     @Test("hold shows only the dots; hands-free adds cancel and a finish check")
     func dictationControlsMatchMode() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
