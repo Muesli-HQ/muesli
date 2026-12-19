@@ -1995,15 +1995,15 @@ extension AppConfig {
         guard shortcutUpgradeSuggestions.contains(suggestion) else { return }
         shortcutUpgradeSuggestions.removeAll { $0 == suggestion }
         guard addShortcut, let index = customWords.firstIndex(where: { $0.id == suggestion.wordID }) else { return }
+        // Keep one shortcut per trigger, matched the way sync matches duplicates. If one
+        // already exists, leave the word untouched so its spelling is not lost.
+        let key = SettingsSyncContract.vocabularyMergeKey(kind: .shortcut, word: suggestion.trigger)
+        guard !customWords.contains(where: { SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key }) else { return }
         customWords[index].aliases.removeAll { $0 == suggestion.trigger }
         if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
             customWords.remove(at: index)
         }
-        // Keep one shortcut per trigger, matched the way sync matches duplicates.
-        let key = SettingsSyncContract.vocabularyMergeKey(kind: .shortcut, word: suggestion.trigger)
-        if !customWords.contains(where: { SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key }) {
-            customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
-        }
+        customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
         pruneShortcutUpgradeSuggestions()
     }
 }

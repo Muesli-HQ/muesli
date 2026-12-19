@@ -44,6 +44,21 @@ struct DictionaryFileOperationsTests {
         #expect(!panel.isVisible)
     }
 
+    @Test func acceptingASuggestionForAnExistingShortcutLeavesTheWordAlone() {
+        var config = AppConfig()
+        let word = CustomWord(word: "person@example.org", aliases: ["my email"])
+        config.customWords = [word, CustomWord(word: "my  email", replacement: "other@example.org", kind: .shortcut)]
+        let suggestion = ShortcutUpgradeSuggestion(wordID: word.id, trigger: "my email",
+                                                   expansion: "person@example.org", createdFromPair: false)
+        config.shortcutUpgradeSuggestions = [suggestion]
+
+        config.resolveShortcutUpgradeSuggestion(suggestion, addShortcut: true)
+
+        #expect(config.shortcutUpgradeSuggestions.isEmpty)
+        #expect(config.customWords.first { $0.id == word.id }?.aliases == ["my email"])
+        #expect(config.customWords.filter { $0.kind == .shortcut }.map(\.targetWord) == ["other@example.org"])
+    }
+
     @Test func addingOrRenamingIntoADuplicateIsRefused() throws {
         let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[]}"#)
         defer { try? FileManager.default.removeItem(at: root) }
