@@ -67,6 +67,17 @@ final class IndicatorCardModel {
     private(set) var previewClosed = false
     var opensAbove = true
     var surface = NSColor.muesliHex(0x1e1e2e)
+    /// The pill's mark colours for this surface: white and blue by default,
+    /// near-black on a light accent.
+    var palette: (foreground: NSColor, voice: NSColor) { IndicatorWaveformDynamics.palette(surface: surface) }
+
+    /// The foreground at `opacity`, raised only where it would read under
+    /// `minimumContrast` on this surface: 4.5:1 for text, 3:1 for icons.
+    func ink(_ opacity: CGFloat = 1, minimumContrast: CGFloat = 4.5) -> NSColor {
+        let foreground = palette.foreground
+        return foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
+            opacity, foreground: foreground, surface: surface, minimumContrast: minimumContrast))
+    }
 
     @ObservationIgnored var copyText: (String) -> Void = { _ in }
     @ObservationIgnored var onLayoutChange: () -> Void = {}
@@ -410,7 +421,13 @@ struct IndicatorCardView: View {
     }
 
     private var surface: Color { Color(nsColor: model.surface) }
-    private var voice: Color { Color(nsColor: IndicatorWaveformDynamics.voiceColor) }
+    private var voice: Color { Color(nsColor: model.palette.voice) }
+    /// Text in the surface's foreground, kept readable.
+    private func ink(_ opacity: CGFloat = 1) -> Color { Color(nsColor: model.ink(opacity)) }
+    /// Icons in the surface's foreground, kept readable as marks.
+    private func mark(_ opacity: CGFloat) -> Color { Color(nsColor: model.ink(opacity, minimumContrast: 3)) }
+    /// Dividers and highlights: the foreground at a fixed tint.
+    private func tint(_ opacity: CGFloat) -> Color { Color(nsColor: model.palette.foreground).opacity(opacity) }
 
     @ViewBuilder
     private func chip(_ layout: IndicatorCardModel.Layout) -> some View {
@@ -421,15 +438,15 @@ struct IndicatorCardView: View {
                     .foregroundStyle(voice)
                 Text("Copied")
                     .font(MuesliTheme.font(size: 11))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(ink(0.92))
                 if model.showsHistory {
-                    Rectangle().fill(.white.opacity(0.18)).frame(width: 1, height: 12)
+                    Rectangle().fill(tint(0.18)).frame(width: 1, height: 12)
                     Button(action: model.toggleRecent) {
                         Image(systemName: "clock.arrow.circlepath")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(mark(0.85))
                             .frame(width: 20, height: 20)
-                            .background(Circle().fill(.white.opacity(model.menuOpen ? 0.16 : 0)))
+                            .background(Circle().fill(tint(model.menuOpen ? 0.16 : 0)))
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -454,7 +471,7 @@ struct IndicatorCardView: View {
             HStack(spacing: 6) {
                 Text(model.preview)
                     .font(MuesliTheme.font(size: 11))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(ink(0.92))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -471,7 +488,7 @@ struct IndicatorCardView: View {
                     .textCase(.uppercase)
                     .font(MuesliTheme.font(size: 9, weight: .semibold))
                     .tracking(0.54)
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(ink(0.5))
                     .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity, minHeight: IndicatorCardPanel.menuHeaderHeight,
                            maxHeight: IndicatorCardPanel.menuHeaderHeight, alignment: .leading)
@@ -488,18 +505,18 @@ struct IndicatorCardView: View {
                 HStack(alignment: .top, spacing: 8) {
                     Text(badge)
                         .font(.system(size: 11))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(ink())
                         .frame(width: 18, height: 18)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(.white.opacity(0.12)))
+                        .background(RoundedRectangle(cornerRadius: 5).fill(tint(0.12)))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
                             .font(MuesliTheme.font(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(ink())
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Text(detail)
                             .font(MuesliTheme.font(size: 10))
-                            .foregroundStyle(.white.opacity(0.62))
+                            .foregroundStyle(ink(0.62))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -524,18 +541,18 @@ struct IndicatorCardView: View {
             HStack(spacing: 10) {
                 Text(row.text.replacingOccurrences(of: "\n", with: " "))
                     .font(MuesliTheme.font(size: 11))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink())
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(copied ? "Copied" : row.age)
                     .font(MuesliTheme.font(size: 10))
-                    .foregroundStyle(copied ? voice : .white.opacity(0.5))
+                    .foregroundStyle(copied ? voice : ink(0.5))
                     .fixedSize()
             }
             .padding(.horizontal, 8)
             .frame(height: IndicatorCardPanel.menuRowHeight)
-            .background(RoundedRectangle(cornerRadius: 7).fill(.white.opacity(copied ? 0.1 : 0)))
+            .background(RoundedRectangle(cornerRadius: 7).fill(tint(copied ? 0.1 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -547,7 +564,7 @@ struct IndicatorCardView: View {
         Button(action: action) {
             Image(systemName: "xmark")
                 .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(mark(0.7))
                 .frame(width: 20, height: 20)
                 .contentShape(Circle())
         }

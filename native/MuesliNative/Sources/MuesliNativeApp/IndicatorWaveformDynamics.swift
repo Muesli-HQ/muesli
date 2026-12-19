@@ -93,8 +93,16 @@ enum IndicatorWaveformDynamics {
     /// The quiet cancel mark keeps today's 0.45 wherever that reads at 3:1, and
     /// strengthens just enough to reach it where it would not.
     static func cancelMarkOpacity(foreground: NSColor, surface: NSColor) -> CGFloat {
-        var opacity: CGFloat = 0.45
-        while opacity < 1, contrastRatio(composite(foreground, opacity: opacity, over: surface), surface) < 3 {
+        readableOpacity(0.45, foreground: foreground, surface: surface, minimumContrast: 3)
+    }
+
+    /// `opacity`, raised in 0.05 steps only where `foreground` would fall under
+    /// `minimumContrast` on `surface`, and never past 1. Text wants 4.5:1, marks 3:1.
+    static func readableOpacity(_ opacity: CGFloat, foreground: NSColor, surface: NSColor,
+                                minimumContrast: CGFloat) -> CGFloat {
+        var opacity = opacity
+        while opacity < 1,
+              contrastRatio(composite(foreground, opacity: opacity, over: surface), surface) < minimumContrast {
             opacity = min(1, opacity + 0.05)
         }
         return opacity

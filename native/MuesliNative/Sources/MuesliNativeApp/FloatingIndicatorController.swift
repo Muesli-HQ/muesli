@@ -898,10 +898,12 @@ final class FloatingIndicatorController: NSObject {
         iconLabel.isHidden = true
         iconLabel.alphaValue = 0
 
-        // The same solid surface the dictation used.
+        // The same solid surface the dictation used, and its readable mark colour.
+        let surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        let foreground = IndicatorWaveformDynamics.palette(surface: surface).foreground
         glassView?.isHidden = true
         tintLayer?.isHidden = false
-        tintLayer?.backgroundColor = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1).cgColor
+        tintLayer?.backgroundColor = surface.cgColor
         contentView.layer?.borderWidth = 1
         contentView.layer?.borderColor = NSColor.colorWith(hex: 0xFFFFFF, alpha: 0.14).cgColor
         contentView.layer?.cornerRadius = size.height / 2
@@ -910,7 +912,8 @@ final class FloatingIndicatorController: NSObject {
         Self.configureTextLabel(textLabel, forTranscript: false)
         textLabel.alignment = .center
         textLabel.font = AppFonts.font(size: 11, weight: .regular)
-        textLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        textLabel.textColor = foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
+            0.92, foreground: foreground, surface: surface, minimumContrast: 4.5))
         textLabel.stringValue = Self.nothingHeardTitle
         textLabel.toolTip = nil
         textLabel.setAccessibilityLabel(Self.nothingHeardTitle)

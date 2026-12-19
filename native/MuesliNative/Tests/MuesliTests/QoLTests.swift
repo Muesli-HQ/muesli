@@ -587,6 +587,42 @@ struct IndicatorFrameSizeTests {
         #expect(shake.contains { abs($0) > 1 })
     }
 
+    @Test("cards and the hint keep their text readable on every accent; the default keeps white and blue")
+    @MainActor
+    func cardInkStaysReadable() {
+        func rgb(_ color: NSColor) -> [CGFloat] {
+            guard let srgb = color.usingColorSpace(.sRGB) else { return [] }
+            return [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
+        }
+        func close(_ a: NSColor, _ b: NSColor) -> Bool {
+            rgb(a).count == 3 && zip(rgb(a), rgb(b)).allSatisfy { abs($0 - $1) < 0.002 }
+        }
+        let model = IndicatorCardModel()
+        // The default surface keeps every opacity the card was drawn with.
+        for opacity: CGFloat in [0.5, 0.62, 0.92, 1] {
+            #expect(close(model.ink(opacity), .white))
+            #expect(abs(model.ink(opacity).alphaComponent - opacity) < 0.001)
+        }
+        for opacity: CGFloat in [0.7, 0.85] {
+            #expect(abs(model.ink(opacity, minimumContrast: 3).alphaComponent - opacity) < 0.001)
+        }
+        #expect(close(model.palette.voice, IndicatorWaveformDynamics.voiceColor))
+        let dark = NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)
+        for hex in [0xf59e0b, 0x10b981] {
+            model.surface = .muesliHex(hex)
+            #expect(close(model.palette.foreground, dark), "\(String(hex, radix: 16)) text")
+            #expect(close(model.palette.voice, dark), "\(String(hex, radix: 16)) check")
+            for opacity: CGFloat in [0.5, 0.62, 0.92] {
+                let ink = model.ink(opacity)
+                #expect(close(ink, dark))
+                let shown = IndicatorWaveformDynamics.composite(ink.withAlphaComponent(1),
+                                                                opacity: ink.alphaComponent, over: model.surface)
+                #expect(IndicatorWaveformDynamics.contrastRatio(shown, model.surface) >= 4.5,
+                        "\(String(hex, radix: 16)) at \(opacity)")
+            }
+        }
+    }
+
     @Test("the hold hint names the configured key and badges its symbol")
     @MainActor
     func holdHintCopy() {
@@ -1401,6 +1437,36 @@ struct FloatingIndicatorPointerInteractionTests {
         while indicator.isShowingNothingHeard, clock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
         #expect(!indicator.isShowingNothingHeard)
         #expect(indicator.currentFrame == nil)
+    }
+
+    @MainActor
+    @Test("Didn't catch that reads in near-black on a light accent and in white by default")
+    func nothingHeardWordsStayReadable() throws {
+        func rgb(_ color: NSColor?) -> [CGFloat] {
+            guard let srgb = color?.usingColorSpace(.sRGB) else { return [] }
+            return [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
+        }
+        for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
+                           ("1e1e2e", NSColor.white)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let store = makeTestConfigStore(supportDirectory: directory)
+            var config = AppConfig()
+            config.indicatorAnchor = .bottomLeading
+            config.showFloatingIndicator = false
+            config.recordingColorHex = hex
+            store.save(config)
+            let indicator = FloatingIndicatorController(configStore: store)
+            defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+            indicator.setDictationState(.recording, config: config)
+            let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            #expect(indicator.showNothingHeard())
+            let words = try #require(pill.subviews.compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == FloatingIndicatorController.nothingHeardTitle })
+            #expect(zip(rgb(words.textColor), rgb(ink)).allSatisfy { abs($0 - $1) < 0.002 }
+                    && rgb(words.textColor).count == 3, "\(hex) words")
+            indicator.setDictationState(.idle, config: config)
+        }
     }
 
     @MainActor
