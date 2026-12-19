@@ -66,17 +66,37 @@ final class IndicatorCardModel {
     private(set) var copiedRow: Int?
     private(set) var previewClosed = false
     var opensAbove = true
-    var surface = NSColor.muesliHex(0x1e1e2e)
+    /// The card's fill. Its mark colours are derived here, once per change,
+    /// so drawing never computes contrast.
+    var surface = NSColor.muesliHex(0x1e1e2e) {
+        didSet {
+            guard surface != oldValue else { return }
+            palette = IndicatorWaveformDynamics.palette(surface: surface)
+            inkCache.removeAll()
+        }
+    }
     /// The pill's mark colours for this surface: white and blue by default,
     /// near-black on a light accent.
-    var palette: (foreground: NSColor, voice: NSColor) { IndicatorWaveformDynamics.palette(surface: surface) }
+    private(set) var palette: (foreground: NSColor, voice: NSColor) =
+        IndicatorWaveformDynamics.palette(surface: .muesliHex(0x1e1e2e))
+
+    private struct InkKey: Hashable {
+        let opacity: CGFloat
+        let minimumContrast: CGFloat
+    }
+    @ObservationIgnored private var inkCache: [InkKey: NSColor] = [:]
 
     /// The foreground at `opacity`, raised only where it would read under
     /// `minimumContrast` on this surface: 4.5:1 for text, 3:1 for icons.
+    /// Derived once per surface and opacity, then reused while drawing.
     func ink(_ opacity: CGFloat = 1, minimumContrast: CGFloat = 4.5) -> NSColor {
+        let key = InkKey(opacity: opacity, minimumContrast: minimumContrast)
+        if let cached = inkCache[key] { return cached }
         let foreground = palette.foreground
-        return foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
+        let color = foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
             opacity, foreground: foreground, surface: surface, minimumContrast: minimumContrast))
+        inkCache[key] = color
+        return color
     }
 
     @ObservationIgnored var copyText: (String) -> Void = { _ in }
@@ -177,17 +197,26 @@ final class IndicatorCardModel {
 final class IndicatorCardPanel {
     static let copiedDuration: TimeInterval = 6
     static let holdHintDuration: TimeInterval = 3
-    static let chipSize = NSSize(width: 104, height: 24)
-    static let compactChipWidth: CGFloat = 80
+    /// Every action on the card has a 28 pt hit region; menu rows are 32 pt.
+    static let targetSize: CGFloat = 28
+    static let chipSize = NSSize(width: 112, height: 28)
+    static let compactChipWidth: CGFloat = 84
     static let gap: CGFloat = 8
     static let bubbleHeight: CGFloat = 28
-    static let bubbleMaxWidth: CGFloat = 250
-    static let menuWidth: CGFloat = 236
-    static let menuRowHeight: CGFloat = 24
-    static let menuHeaderHeight: CGFloat = 18
+    static let bubbleMaxWidth: CGFloat = 260
+    static let menuWidth: CGFloat = 260
+    static let menuRowHeight: CGFloat = 32
+    static let menuHeaderHeight: CGFloat = 22
     static let menuPadding: CGFloat = 4
-    static let hintWidth: CGFloat = 240
-    static let hintHeight: CGFloat = 60
+    static let hintWidth: CGFloat = 272
+    static let hintHeight: CGFloat = 72
+    /// Card text follows the shared hierarchy: the hint's instruction is a
+    /// callout, messages and previews are helper text, ages and the menu
+    /// heading are metadata, and menu rows read at callout size.
+    static let instructionFontSize: CGFloat = 13
+    static let messageFontSize: CGFloat = 12
+    static let rowFontSize: CGFloat = 13
+    static let metadataFontSize: CGFloat = 11
     static let fadeDuration: TimeInterval = 0.16
     /// Leaving the card never dismisses it faster than this.
     static let minimumResumeDuration: TimeInterval = 1
@@ -300,9 +329,9 @@ final class IndicatorCardPanel {
     }
 
     static func bubbleWidth(for preview: String) -> CGFloat {
-        let textWidth = ceil((preview as NSString).size(withAttributes: [.font: AppFonts.font(size: 11)]).width)
-        // 12 pt lead, 6 pt gap, a 20 pt close button and 5 pt trail.
-        return min(bubbleMaxWidth, textWidth + 12 + 6 + 20 + 5)
+        let textWidth = ceil((preview as NSString).size(withAttributes: [.font: AppFonts.font(size: messageFontSize)]).width)
+        // 12 pt lead, 6 pt gap and the close button's 28 pt target at the edge.
+        return min(bubbleMaxWidth, textWidth + 12 + 6 + targetSize)
     }
 
     nonisolated static func menuHeight(rows: Int) -> CGFloat {
@@ -434,28 +463,29 @@ struct IndicatorCardView: View {
         if let width = layout.chipWidth {
             HStack(spacing: 5) {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(voice)
                 Text("Copied")
-                    .font(MuesliTheme.font(size: 11))
+                    .font(MuesliTheme.font(size: IndicatorCardPanel.messageFontSize))
                     .foregroundStyle(ink(0.92))
                 if model.showsHistory {
-                    Rectangle().fill(tint(0.18)).frame(width: 1, height: 12)
+                    Rectangle().fill(tint(0.18)).frame(width: 1, height: 14)
                     Button(action: model.toggleRecent) {
                         Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(mark(0.85))
-                            .frame(width: 20, height: 20)
+                            .frame(width: 22, height: 22)
                             .background(Circle().fill(tint(model.menuOpen ? 0.16 : 0)))
-                            .contentShape(Circle())
+                            .frame(width: IndicatorCardPanel.targetSize, height: IndicatorCardPanel.targetSize)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Recent dictations")
                     .help("Recent dictations")
                 }
             }
-            .padding(.leading, 9)
-            .padding(.trailing, model.showsHistory ? 2 : 9)
+            .padding(.leading, 10)
+            .padding(.trailing, model.showsHistory ? 0 : 10)
             .frame(width: width, height: IndicatorCardPanel.chipSize.height)
             .background(Capsule().fill(surface))
             .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
@@ -470,7 +500,7 @@ struct IndicatorCardView: View {
         case .bubble(let width):
             HStack(spacing: 6) {
                 Text(model.preview)
-                    .font(MuesliTheme.font(size: 11))
+                    .font(MuesliTheme.font(size: IndicatorCardPanel.messageFontSize))
                     .foregroundStyle(ink(0.92))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -478,7 +508,6 @@ struct IndicatorCardView: View {
                 closeButton(label: "Dismiss preview", action: model.closePreview)
             }
             .padding(.leading, 12)
-            .padding(.trailing, 5)
             .frame(width: width, height: IndicatorCardPanel.bubbleHeight)
             .background(RoundedRectangle(cornerRadius: 14).fill(surface))
             .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.14), lineWidth: 1))
@@ -486,7 +515,7 @@ struct IndicatorCardView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Recent dictations")
                     .textCase(.uppercase)
-                    .font(MuesliTheme.font(size: 9, weight: .semibold))
+                    .font(MuesliTheme.font(size: IndicatorCardPanel.metadataFontSize, weight: .semibold))
                     .tracking(0.54)
                     .foregroundStyle(ink(0.5))
                     .padding(.horizontal, 8)
@@ -504,18 +533,18 @@ struct IndicatorCardView: View {
             if case .holdHint(let badge, let title, let detail) = model.kind {
                 HStack(alignment: .top, spacing: 8) {
                     Text(badge)
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
                         .foregroundStyle(ink())
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                         .background(RoundedRectangle(cornerRadius: 5).fill(tint(0.12)))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
-                            .font(MuesliTheme.font(size: 11, weight: .semibold))
+                            .font(MuesliTheme.font(size: IndicatorCardPanel.instructionFontSize, weight: .semibold))
                             .foregroundStyle(ink())
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Text(detail)
-                            .font(MuesliTheme.font(size: 10))
+                            .font(MuesliTheme.font(size: IndicatorCardPanel.messageFontSize))
                             .foregroundStyle(ink(0.62))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -523,10 +552,9 @@ struct IndicatorCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     closeButton(label: "Dismiss hint", action: model.onClose)
                 }
-                .padding(.top, 8)
+                .padding(.top, 9)
                 .padding(.bottom, 9)
                 .padding(.leading, 10)
-                .padding(.trailing, 5)
                 .frame(width: IndicatorCardPanel.hintWidth, height: height, alignment: .top)
                 .background(RoundedRectangle(cornerRadius: 12).fill(surface))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14), lineWidth: 1))
@@ -540,13 +568,13 @@ struct IndicatorCardView: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Text(row.text.replacingOccurrences(of: "\n", with: " "))
-                    .font(MuesliTheme.font(size: 11))
+                    .font(MuesliTheme.font(size: IndicatorCardPanel.rowFontSize))
                     .foregroundStyle(ink())
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(copied ? "Copied" : row.age)
-                    .font(MuesliTheme.font(size: 10))
+                    .font(MuesliTheme.font(size: IndicatorCardPanel.metadataFontSize))
                     .foregroundStyle(copied ? voice : ink(0.5))
                     .fixedSize()
             }
@@ -563,10 +591,10 @@ struct IndicatorCardView: View {
     private func closeButton(label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(mark(0.7))
-                .frame(width: 20, height: 20)
-                .contentShape(Circle())
+                .frame(width: IndicatorCardPanel.targetSize, height: IndicatorCardPanel.targetSize)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

@@ -611,11 +611,12 @@ struct IndicatorFrameSizeTests {
         #expect(shown == [true, false, true, false])
     }
 
-    @Test("Didn't catch that widens the plain pill to 118 and keeps still under Reduce Motion")
+    @Test("Didn't catch that widens the plain pill to 128 and keeps still under Reduce Motion")
     func nothingHeardGeometry() {
         typealias F = FloatingIndicatorController
         #expect(F.nothingHeardTitle == "Didn't catch that")
-        #expect(F.nothingHeardSize == NSSize(width: 118, height: 22))
+        #expect(F.nothingHeardSize == NSSize(width: 128, height: 22))
+        #expect(F.nothingHeardFontSize == 12)
         #expect(F.nothingHeardDuration == 1.5)
         #expect(F.nothingHeardResizeDuration(reduceMotion: false) == 0.14)
         #expect(F.nothingHeardResizeDuration(reduceMotion: true) == 0)
@@ -660,6 +661,27 @@ struct IndicatorFrameSizeTests {
                         "\(String(hex, radix: 16)) at \(opacity)")
             }
         }
+    }
+
+    @Test("the card derives its ink once per surface, and its targets and text follow the design rules")
+    @MainActor
+    func cardCachesInkAndSizesTargets() {
+        let model = IndicatorCardModel()
+        let first = model.ink(0.92)
+        #expect(model.ink(0.92) === first, "Drawing reuses the derived colour")
+        #expect(model.ink(0.92, minimumContrast: 3) !== first)
+        model.surface = .muesliHex(0xf59e0b)
+        let amber = model.ink(0.92)
+        #expect(amber !== first, "A new surface derives again")
+        #expect(model.ink(0.92) === amber)
+
+        typealias P = IndicatorCardPanel
+        #expect(P.targetSize == 28)
+        #expect(P.chipSize.height >= P.targetSize && P.bubbleHeight >= P.targetSize)
+        #expect(P.menuRowHeight == 32)
+        #expect(P.instructionFontSize == 13 && P.messageFontSize == 12)
+        #expect(P.rowFontSize == 13 && P.metadataFontSize == 11)
+        #expect(P.menuHeight(rows: 3) == P.menuPadding * 2 + P.menuHeaderHeight + 3 * 32)
     }
 
     @Test("the hold hint names the configured key and badges its symbol")

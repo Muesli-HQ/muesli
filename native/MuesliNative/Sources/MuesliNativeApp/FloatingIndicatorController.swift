@@ -771,7 +771,7 @@ final class FloatingIndicatorController: NSObject {
         let card = copiedCardPanel ?? IndicatorCardPanel()
         copiedCardPanel = card
         copiedCardOwnsPill = true
-        card.model.surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        card.model.surface = RecordingIndicatorColors.forHex(config.recordingColorHex).surface
         card.onDismiss = { [weak self] in self?.copiedCardDidDismiss() }
         card.showCopied(text: text, recent: recent, anchor: anchor)
     }
@@ -795,7 +795,9 @@ final class FloatingIndicatorController: NSObject {
     // MARK: Quick tap and "Didn't catch that"
 
     nonisolated static let nothingHeardTitle = "Didn't catch that"
-    nonisolated static let nothingHeardSize = NSSize(width: 118, height: 22)
+    nonisolated static let nothingHeardSize = NSSize(width: 128, height: 22)
+    /// Helper-text size: the message is an explanation, not metadata.
+    nonisolated static let nothingHeardFontSize: CGFloat = 12
     nonisolated static let nothingHeardDuration: TimeInterval = 1.5
     nonisolated static let nothingHeardShakeDuration: TimeInterval = 0.36
 
@@ -839,7 +841,7 @@ final class FloatingIndicatorController: NSObject {
         let anchor = pillFrame ?? frameForState(.recording, config: config)
         let card = holdHintPanel ?? IndicatorCardPanel()
         holdHintPanel = card
-        card.model.surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        card.model.surface = RecordingIndicatorColors.forHex(config.recordingColorHex).surface
         card.showHoldHint(keyLabel: keyLabel, anchor: anchor)
     }
 
@@ -902,8 +904,9 @@ final class FloatingIndicatorController: NSObject {
         iconLabel.alphaValue = 0
 
         // The same solid surface the dictation used, and its readable mark colour.
-        let surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
-        let foreground = IndicatorWaveformDynamics.palette(surface: surface).foreground
+        let colors = RecordingIndicatorColors.forHex(config.recordingColorHex)
+        let surface = colors.surface
+        let foreground = colors.foreground
         glassView?.isHidden = true
         tintLayer?.isHidden = false
         tintLayer?.backgroundColor = surface.cgColor
@@ -914,7 +917,7 @@ final class FloatingIndicatorController: NSObject {
 
         Self.configureTextLabel(textLabel, forTranscript: false)
         textLabel.alignment = .center
-        textLabel.font = AppFonts.font(size: 11, weight: .regular)
+        textLabel.font = AppFonts.font(size: Self.nothingHeardFontSize, weight: .regular)
         textLabel.textColor = foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
             0.92, foreground: foreground, surface: surface, minimumContrast: 4.5))
         textLabel.stringValue = Self.nothingHeardTitle
@@ -922,7 +925,7 @@ final class FloatingIndicatorController: NSObject {
         textLabel.setAccessibilityLabel(Self.nothingHeardTitle)
         textLabel.isHidden = false
         // The words stay centred on the pill while it widens around them.
-        let labelSize = NSSize(width: size.width - 12, height: 16)
+        let labelSize = NSSize(width: size.width - 12, height: 17)
         let start = contentView.bounds.size
         textLabel.frame = NSRect(x: floor((start.width - labelSize.width) / 2),
                                  y: floor((start.height - labelSize.height) / 2), width: labelSize.width,
