@@ -16,7 +16,53 @@ struct PasteTargetProbeTests {
         for role in ["AXButton", "AXCheckBox", "AXList", "AXOutline", "AXSlider", "AXPopUpButton", "AXImage"] {
             #expect(PasteTargetProbe.classify(role: role, subrole: nil, selectedRangeSettable: false, focusError: nil) == .notText)
         }
-        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue) == .notText)
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue,
+                                          focusedWindow: false) == .notText)
+    }
+
+    /// Review finding: an app can report no focused element while one of its
+    /// windows is focused (canvases, some terminals). Only an app with no
+    /// focused window has nowhere to paste.
+    @Test("No focused element skips the paste only when no window is focused either")
+    func noFocusedElementNeedsNoFocusedWindow() {
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue,
+                                          focusedWindow: false) == .notText)
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue,
+                                          focusedWindow: true) == .unknown, "A focused window keeps today's paste")
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue,
+                                          focusedWindow: nil) == .unknown, "An unread window keeps today's paste")
+        // The window only speaks for an empty focus: it never turns a control into text.
+        #expect(PasteTargetProbe.classify(role: "AXButton", subrole: nil, selectedRangeSettable: false, focusError: nil,
+                                          focusedWindow: true) == .notText)
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false,
+                                          focusError: .cannotComplete, focusedWindow: false) == .unknown)
+        // Both reads find no element, but a window is focused: paste as today.
+        #expect(PasteTargetProbe.combine(frontmost: .unknown, systemWide: .unknown, samePid: true) == .unknown)
+    }
+
+    /// Live finding: with only the desktop in front, Finder focuses an AXGroup and
+    /// the paste landed nowhere. Finder with no focused window is its desktop;
+    /// every other ambiguous target keeps today's paste.
+    @Test("Finder's desktop is not a text box; other windowless groups still paste")
+    func finderDesktopIsNotText() {
+        let finder = "com.apple.finder"
+        func group(window: Bool?, app: String?) -> PasteTargetKind {
+            PasteTargetProbe.classify(role: "AXGroup", subrole: nil, selectedRangeSettable: false, focusError: nil,
+                                      focusedWindow: window, frontmostBundleID: app)
+        }
+        #expect(group(window: false, app: finder) == .notText)
+        #expect(group(window: true, app: finder) == .unknown, "A Finder window keeps today's paste")
+        #expect(group(window: nil, app: finder) == .unknown, "An unread window keeps today's paste")
+        #expect(group(window: false, app: "com.mitchellh.ghostty") == .unknown, "Only Finder's desktop")
+        #expect(group(window: false, app: nil) == .unknown)
+        // Renaming an icon on the desktop focuses a text field: it still pastes.
+        #expect(PasteTargetProbe.classify(role: "AXTextField", subrole: nil, selectedRangeSettable: true,
+                                          focusError: nil, focusedWindow: false, frontmostBundleID: finder) == .text)
+        // A launcher's search field over the desktop still gets the words.
+        #expect(PasteTargetProbe.combine(frontmost: group(window: false, app: finder), systemWide: .text,
+                                         samePid: false) == .text)
+        #expect(PasteTargetProbe.combine(frontmost: group(window: false, app: finder),
+                                         systemWide: group(window: false, app: finder), samePid: true) == .notText)
     }
 
     @Test("Ambiguous targets keep today's paste") func unknown() {

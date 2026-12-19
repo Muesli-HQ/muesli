@@ -6,7 +6,8 @@ import Foundation
 enum PasteTargetKind: Equatable {
     /// A text role, a search or secure field, or an element with a settable selection.
     case text
-    /// No focused element, or a control that never accepts text.
+    /// No focused element in an app with no focused window, Finder's desktop,
+    /// or a control that never accepts text.
     case notText
     /// Anything else. Terminals, canvases and web content keep today's paste.
     case unknown
@@ -25,6 +26,7 @@ enum PasteTargetKind: Equatable {
 enum PasteTargetProbe {
     /// The whole probe, every AX request included, must finish inside this budget.
     static let axBudget: TimeInterval = 0.05
+    static let finderBundleID = "com.apple.finder"
 
     private static let textRoles: Set<String> = [
         kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String,
@@ -43,16 +45,29 @@ enum PasteTargetProbe {
         kAXMenuButtonRole as String, kAXDisclosureTriangleRole as String, kAXBrowserRole as String,
     ]
 
+    /// `focusedWindow` is whether the frontmost app reports a focused window, nil
+    /// when unread. An empty focus skips the paste only without one: an app whose
+    /// focused window holds no focused element (a canvas, some terminals) keeps
+    /// today's paste. `frontmostBundleID` names the frontmost app when the element
+    /// belongs to it; Finder with no focused window is the desktop.
     nonisolated static func classify(role: String?, subrole: String?, selectedRangeSettable: Bool,
-                                     focusError: AXError?) -> PasteTargetKind {
+                                     focusError: AXError?, focusedWindow: Bool? = nil,
+                                     frontmostBundleID: String? = nil) -> PasteTargetKind {
         if let focusError, focusError != .success {
-            return focusError == .noValue ? .notText : .unknown
+            return focusError == .noValue && focusedWindow == false ? .notText : .unknown
         }
         if let role, textRoles.contains(role) { return .text }
         if let subrole, textSubroles.contains(subrole) { return .text }
         if selectedRangeSettable { return .text }
         if let role, controlRoles.contains(role) { return .notText }
+        if isFinderDesktop(bundleID: frontmostBundleID, focusedWindow: focusedWindow) { return .notText }
         return .unknown
+    }
+
+    /// The desktop's icons sit in an AXGroup, which elsewhere can be a terminal or
+    /// a canvas. Only Finder with no focused window is known to be the desktop.
+    nonisolated static func isFinderDesktop(bundleID: String?, focusedWindow: Bool?) -> Bool {
+        bundleID == finderBundleID && focusedWindow == false
     }
 
     /// Combines the frontmost app's focus with the system-wide keyboard focus.
@@ -87,6 +102,17 @@ enum PasteTargetProbe {
             return (.unknown, nil, "none")
         }
         let deadline = Date().addingTimeInterval(axBudget)
+        let frontmostPid = application.processIdentifier
+        let appElement = AXUIElementCreateApplication(frontmostPid)
+        // Read at most once, and only when the answer can matter: an empty focus,
+        // or Finder in front.
+        var windowAnswer: Bool??
+        func focusedWindow() -> Bool? {
+            if let windowAnswer { return windowAnswer }
+            let answer = readFocusedWindow(appElement, deadline: deadline)
+            windowAnswer = .some(answer)
+            return answer
+        }
 
         // The keyboard focus first: it can sit in a nonactivating panel of another app.
         var systemWide: (kind: PasteTargetKind, role: String?)?
@@ -94,14 +120,17 @@ enum PasteTargetProbe {
         if let systemFocus = readSystemWideFocus(deadline: deadline) {
             let (result, focused) = systemFocus
             if result != .success {
-                systemWide = (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: result), nil)
+                systemWide = (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: result,
+                                       focusedWindow: result == .noValue ? focusedWindow() : nil), nil)
             } else if let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
                 let element = focused as! AXUIElement
                 var pid: pid_t = 0
                 if AXUIElementGetPid(element, &pid) == .success {
                     if pid == ownPid { return (.unknown, nil, "muesli") }
                     systemWidePid = pid
-                    systemWide = describe(element, deadline: deadline)
+                    systemWide = describe(element, deadline: deadline,
+                                          bundleID: pid == frontmostPid ? application.bundleIdentifier : nil,
+                                          focusedWindow: focusedWindow)
                 } else {
                     systemWide = (.unknown, nil)
                 }
@@ -110,10 +139,20 @@ enum PasteTargetProbe {
             }
         }
 
-        let frontmost = readApplicationFocus(application.processIdentifier, deadline: deadline)
-        let samePid = systemWidePid.map { $0 == application.processIdentifier } ?? true
+        // The keyboard focus already sits in the frontmost app: it is that app's
+        // focused element too, so it is described once.
+        let frontmost: (kind: PasteTargetKind, role: String?)
+        if systemWidePid == frontmostPid, let systemWide {
+            frontmost = systemWide
+        } else {
+            frontmost = readApplicationFocus(appElement, bundleID: application.bundleIdentifier,
+                                             deadline: deadline, focusedWindow: focusedWindow)
+        }
+        let samePid = systemWidePid.map { $0 == frontmostPid } ?? true
         let kind = combine(frontmost: frontmost.kind, systemWide: systemWide?.kind, samePid: samePid)
-        let focus = systemWide == nil ? "unread" : (samePid ? "frontmost" : "other_app")
+        let onDesktop = kind == .notText
+            && isFinderDesktop(bundleID: application.bundleIdentifier, focusedWindow: windowAnswer ?? nil)
+        let focus = onDesktop ? "desktop" : systemWide == nil ? "unread" : (samePid ? "frontmost" : "other_app")
         return (kind, samePid ? frontmost.role : systemWide?.role, focus)
     }
 
@@ -129,28 +168,46 @@ enum PasteTargetProbe {
         return (result, focused)
     }
 
-    private static func readApplicationFocus(_ pid: pid_t, deadline: Date) -> (kind: PasteTargetKind, role: String?) {
-        let appElement = AXUIElementCreateApplication(pid)
+    private static func readApplicationFocus(_ appElement: AXUIElement, bundleID: String?, deadline: Date,
+                                             focusedWindow: () -> Bool?) -> (kind: PasteTargetKind, role: String?) {
         guard setTimeout(appElement, deadline: deadline) else { return (.unknown, nil) }
         var focused: CFTypeRef?
         let focusResult = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused)
         guard focusResult == .success else {
-            return (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: focusResult), nil)
+            return (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: focusResult,
+                             focusedWindow: focusResult == .noValue ? focusedWindow() : nil), nil)
         }
         guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return (.unknown, nil) }
-        return describe(focused as! AXUIElement, deadline: deadline)
+        return describe(focused as! AXUIElement, deadline: deadline, bundleID: bundleID, focusedWindow: focusedWindow)
     }
 
-    private static func describe(_ element: AXUIElement, deadline: Date) -> (kind: PasteTargetKind, role: String?) {
+    /// Whether the app reports a focused window. Nil when the read fails or the
+    /// budget is spent, so only a clear "no window" can skip the paste.
+    private static func readFocusedWindow(_ appElement: AXUIElement, deadline: Date) -> Bool? {
+        guard setTimeout(appElement, deadline: deadline) else { return nil }
+        var window: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &window) {
+        case .success: return window == nil ? nil : true
+        case .noValue: return false
+        default: return nil
+        }
+    }
+
+    /// `bundleID` is the frontmost app's when the element belongs to it, else nil.
+    private static func describe(_ element: AXUIElement, deadline: Date, bundleID: String?,
+                                 focusedWindow: () -> Bool?) -> (kind: PasteTargetKind, role: String?) {
         let role = string(element, kAXRoleAttribute, deadline: deadline)
         let subrole = string(element, kAXSubroleAttribute, deadline: deadline)
         var settable = DarwinBoolean(false)
         let rangeSettable = setTimeout(element, deadline: deadline)
             && AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success
             && settable.boolValue
-        // A read lost to the budget only removes evidence, so it can never turn
-        // a field into `.notText` unless its role already says it is a control.
-        return (classify(role: role, subrole: subrole, selectedRangeSettable: rangeSettable, focusError: nil), role)
+        // Only Finder's answer can change with its window, so only Finder pays for the read.
+        let window = bundleID == finderBundleID ? focusedWindow() : nil
+        // A read lost to the budget only removes evidence, so it can never turn a
+        // field into `.notText` unless its role or Finder's desktop already says so.
+        return (classify(role: role, subrole: subrole, selectedRangeSettable: rangeSettable, focusError: nil,
+                         focusedWindow: window, frontmostBundleID: bundleID), role)
     }
 
     private static func setTimeout(_ element: AXUIElement, deadline: Date) -> Bool {
