@@ -328,8 +328,19 @@ class RunnerRoutingTests(unittest.TestCase):
             base_sha = commit('README.md', 'base\n', 'base')
             docs_sha = commit('README.md', 'docs update\n', 'docs only')
             mixed_sha = commit('native/MuesliNative/Sources/App.swift', 'struct App {}\n', 'code change')
+            (repo / 'docs').mkdir(exist_ok=True)
+            git('mv', 'native/MuesliNative/Sources/App.swift', 'docs/moved-app.txt')
+            git('commit', '-q', '-m', 'move source into docs')
+            renamed_source_sha = git('rev-parse', 'HEAD')
+
             git('checkout', '-q', base_sha)
             metadata_sha = commit('docs/appcast.xml', '<rss/>\n', 'metadata only')
+            git('mv', 'docs/appcast.xml', 'docs/archived-appcast.txt')
+            git('commit', '-q', '-m', 'move appcast to generic docs path')
+            renamed_appcast_sha = git('rev-parse', 'HEAD')
+
+            git('checkout', '-q', base_sha)
+            model_catalog_sha = commit('docs/models/cleanup-models.json', '{}\n', 'cleanup model catalog')
 
             def run_classify(event_name, **extra_env):
                 output_file = repo / 'github_output.txt'
@@ -378,12 +389,41 @@ class RunnerRoutingTests(unittest.TestCase):
             self.assertEqual(mixed_out['full_ci'], 'true')
             self.assertEqual(evaluate_jobs(mixed_out), (True, True, True))
 
+            renamed_source_out = run_classify(
+                'merge_group',
+                MERGE_GROUP_BASE_SHA=mixed_sha,
+                MERGE_GROUP_HEAD_SHA=renamed_source_sha,
+            )
+            self.assertEqual(renamed_source_out['app_source'], 'true')
+            self.assertEqual(renamed_source_out['native_or_packaging'], 'true')
+            self.assertEqual(evaluate_jobs(renamed_source_out), (True, True, True))
+
+            renamed_appcast_out = run_classify(
+                'merge_group',
+                MERGE_GROUP_BASE_SHA=metadata_sha,
+                MERGE_GROUP_HEAD_SHA=renamed_appcast_sha,
+            )
+            self.assertEqual(renamed_appcast_out['release_surface'], 'true')
+            self.assertEqual(renamed_appcast_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(renamed_appcast_out), (False, False, True))
+
+            catalog_out = run_classify(
+                'merge_group',
+                MERGE_GROUP_BASE_SHA=base_sha,
+                MERGE_GROUP_HEAD_SHA=model_catalog_sha,
+            )
+            self.assertEqual(catalog_out['native_or_packaging'], 'true')
+            self.assertEqual(catalog_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(catalog_out), (True, True, True))
+
             zero_sha = '0' * 40
             fail_closed_cases = [
                 ('missing base_sha', {'MERGE_GROUP_HEAD_SHA': docs_sha}),
                 ('zero base_sha', {'MERGE_GROUP_BASE_SHA': zero_sha, 'MERGE_GROUP_HEAD_SHA': docs_sha}),
                 ('missing head_sha', {'MERGE_GROUP_BASE_SHA': base_sha}),
                 ('zero head_sha', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': zero_sha}),
+                ('flag-like base_sha', {'MERGE_GROUP_BASE_SHA': '--stat', 'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('ref-like head_sha', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': 'HEAD'}),
                 ('invalid sha', {'MERGE_GROUP_BASE_SHA': 'deadbeef' * 5, 'MERGE_GROUP_HEAD_SHA': docs_sha}),
                 ('empty diff', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': base_sha}),
             ]
@@ -399,6 +439,8 @@ class RunnerRoutingTests(unittest.TestCase):
             self.assertEqual(dispatch_out['unknown'], 'true')
             self.assertEqual(dispatch_out['native_or_packaging'], 'true')
             self.assertEqual(evaluate_jobs(dispatch_out), (True, True, True))
+
+        self.assertIn('UPDATE_FLOW_REQUIRED:', self.job('ci-gate'))
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)
