@@ -157,6 +157,36 @@ its menu, and finish fills the right wing. The edge light uses the recording
 colour, or the default accent blue while the recording colour is the default
 `1e1e2e`.
 
+### Dictation feedback
+
+When a plain dictation cannot land, or a press of the key does nothing, a small
+card beside the pill says so. Cards use the pill's solid surface, 1pt white 14%
+border and mark colours; `IndicatorCardModel` derives its ink once per surface,
+never while drawing. Cards never take keyboard focus, and a new dictation
+dismisses them at once.
+
+- **Copied.** When focus is on no text field (a control such as a button, list
+  or outline; an app with no focused window that reports no value; Finder's
+  desktop), or a paste is refused, the words stay on the clipboard. A 112×28pt
+  chip shows a check in the voice colour and “Copied” at 12pt, plus a
+  recent-dictations button when History has entries (84pt wide without). A
+  28pt-high bubble above previews the text at 12pt, at most 260pt wide, with a
+  dismiss ✕. The button opens a 260pt menu: an 11pt uppercase heading, then
+  32pt rows at 13pt with 11pt ages; a row copies its dictation again. The card
+  stays 6s, pauses while hovered, and fades over 0.16s.
+- **Hold hint.** A clean quick tap of the dictation key (a bare key or a
+  hold-to-talk combination, released before recording starts, with no other
+  key, click or scroll in between) shows a 272×72pt card: a 20pt key badge,
+  “Hold <key> while you speak” at 13pt semibold and “Let go when you're done
+  and your words get typed.” at 12pt. It shows for 3s, at most once a minute.
+- **Didn't catch that.** A dictation with no words widens the plain pill to
+  128×22pt with “Didn't catch that” at 12pt for 1.5s, with a 0.36s shake that
+  Reduce Motion removes.
+- **Targets.** Every card action has a 28pt hit region; menu rows are 32pt.
+- **Notch.** The same messages appear as notch statuses titled “Copied”, “Tip”
+  and “Dictation”, without the recent-dictations menu. Copied shows a check
+  instead of a spinner; the tip and “Didn't catch that” show none.
+
 ### Recording interactions
 
 While dictating during a meeting, the floating indicator is a 28pt-high single
