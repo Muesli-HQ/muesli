@@ -456,6 +456,49 @@ struct IndicatorFrameSizeTests {
             bounds: CGRect(x: 0, y: 0, width: 64, height: 22)).minX == 10.75)
     }
 
+    @Test("pill marks pick a readable colour for every accent; the default keeps white and blue")
+    func surfacePaletteStaysReadable() {
+        typealias D = IndicatorWaveformDynamics
+        func rgb(_ color: NSColor) -> [CGFloat] {
+            let c = color.usingColorSpace(.sRGB)!
+            return [c.redComponent, c.greenComponent, c.blueComponent]
+        }
+        func close(_ a: NSColor, _ b: NSColor) -> Bool { zip(rgb(a), rgb(b)).allSatisfy { abs($0 - $1) < 0.002 } }
+        func color(_ value: String) -> NSColor { .muesliHex(Int(value, radix: 16)!) }
+        let defaultSurface = color("1e1e2e")
+        let standard = D.palette(surface: defaultSurface)
+        #expect(standard.foreground == NSColor.white, "Today's white marks, unchanged")
+        #expect(standard.voice == D.voiceColor, "Today's blue speech, unchanged")
+        let dark = NSColor.muesliHex(D.darkForegroundRGB)
+        for hex in ["f59e0b", "10b981"] { // Amber, Green
+            let light = D.palette(surface: color(hex))
+            #expect(close(light.foreground, dark), "\(hex): near-black marks")
+            #expect(close(light.voice, dark), "\(hex): voiced dots differ by height and opacity")
+        }
+        for hex in ["1e1e2e", "f59e0b", "10b981"] {
+            let surface = color(hex)
+            let palette = D.palette(surface: surface)
+            #expect(D.contrastRatio(palette.foreground, surface) >= 4.5, "\(hex) foreground")
+            #expect(D.contrastRatio(palette.voice, surface) >= 3, "\(hex) voice")
+        }
+        // Every preset keeps the stronger of white and near-black for its marks.
+        for (hex, _) in MuesliSettings.accentPresets {
+            let surface = color(hex)
+            let palette = D.palette(surface: surface)
+            let best = max(D.contrastRatio(.white, surface), D.contrastRatio(dark, surface))
+            #expect(D.contrastRatio(palette.foreground, surface) >= min(4.5, best) - 0.001, "\(hex)")
+            #expect(D.contrastRatio(palette.voice, surface) >= 3 || palette.voice == palette.foreground, "\(hex)")
+        }
+        // The quiet cancel mark keeps today's 0.45 where it reads, and darkens on light accents.
+        #expect(D.cancelMarkOpacity(foreground: standard.foreground, surface: defaultSurface) == 0.45)
+        for hex in ["f59e0b", "10b981"] {
+            let surface = color(hex)
+            let foreground = D.palette(surface: surface).foreground
+            let opacity = D.cancelMarkOpacity(foreground: foreground, surface: surface)
+            #expect(D.contrastRatio(D.composite(foreground, opacity: opacity, over: surface), surface) >= 3, "\(hex)")
+        }
+    }
+
     @Test("shimmer dots hold still under Reduce Motion")
     func shimmerHoldsStillUnderReduceMotion() {
         let a = IndicatorWaveformDynamics.shimmerDot(index: 3, count: 9, elapsed: 0.2, reduceMotion: true)
@@ -1162,6 +1205,46 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(indicator.currentFrame?.size == collapsed)
         #expect(!showsCancel(handsFree))
         indicator.isToggleDictation = false
+    }
+
+    @MainActor
+    @Test("a light accent draws the pill's dots, cancel and finish in near-black; the default keeps white")
+    func lightAccentDrawsDarkMarks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        func components(_ color: CGColor?) -> [CGFloat] {
+            guard let color, let ns = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return [] }
+            return [ns.redComponent, ns.greenComponent, ns.blueComponent]
+        }
+        func matches(_ color: CGColor?, _ expected: NSColor) -> Bool {
+            let a = components(color), b = components(expected.cgColor)
+            return a.count == 3 && zip(a, b).allSatisfy { abs($0 - $1) < 0.002 }
+        }
+        indicator.isToggleDictation = true
+        defer { indicator.isToggleDictation = false }
+        for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
+                           ("1e1e2e", NSColor.white)] {
+            config.recordingColorHex = hex
+            indicator.setDictationState(.recording, config: config)
+            let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            let dots = pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
+            #expect(dots.count == 9)
+            #expect(dots.allSatisfy { matches($0.backgroundColor, ink) }, "\(hex) dots")
+            let circle = try #require(pill.layer?.sublayers?.first {
+                $0.frame.size == CGSize(width: 14, height: 14) && $0.cornerRadius == 7 })
+            #expect(matches(circle.backgroundColor, ink), "\(hex) finish circle")
+            let cancel = try #require(pill.subviews.compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == "\u{2715}" })
+            #expect(matches(cancel.textColor?.cgColor, ink), "\(hex) cancel")
+            indicator.setDictationState(.idle, config: config)
+        }
     }
 
     @MainActor

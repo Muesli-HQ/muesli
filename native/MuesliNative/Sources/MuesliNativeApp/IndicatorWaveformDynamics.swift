@@ -72,8 +72,59 @@ enum IndicatorWaveformDynamics {
     static let dotCount = 9
     /// Blue shown on dots while the microphone hears speech.
     static let voiceColorRGB = 0x89b4fa
-    static let voiceColorHex = String(voiceColorRGB, radix: 16)
     static var voiceColor: NSColor { .muesliHex(voiceColorRGB) }
+    /// Near-black ink for marks on a light accent; also the default surface.
+    static let darkForegroundRGB = 0x1e1e2e
+
+    // MARK: Surface palette
+
+    /// Marks (silent dots, shimmer, cancel, finish, text) and voiced dots that
+    /// stay readable on a solid pill `surface`. The default dark surface keeps
+    /// white marks and blue speech; a light accent such as amber gets near-black
+    /// ink, and its voiced dots differ from silent ones by height and opacity.
+    static func palette(surface: NSColor) -> (foreground: NSColor, voice: NSColor) {
+        let dark = NSColor.muesliHex(darkForegroundRGB)
+        let white = contrastRatio(.white, surface)
+        guard white >= 4.5 || white > contrastRatio(dark, surface) else { return (dark, dark) }
+        let voice = voiceColor
+        return (.white, contrastRatio(voice, surface) >= 3 ? voice : .white)
+    }
+
+    /// The quiet cancel mark keeps today's 0.45 wherever that reads at 3:1, and
+    /// strengthens just enough to reach it where it would not.
+    static func cancelMarkOpacity(foreground: NSColor, surface: NSColor) -> CGFloat {
+        var opacity: CGFloat = 0.45
+        while opacity < 1, contrastRatio(composite(foreground, opacity: opacity, over: surface), surface) < 3 {
+            opacity = min(1, opacity + 0.05)
+        }
+        return opacity
+    }
+
+    /// `color` at `opacity` composited over an opaque `surface`, in sRGB.
+    static func composite(_ color: NSColor, opacity: CGFloat, over surface: NSColor) -> NSColor {
+        let top = srgbComponents(color), bottom = srgbComponents(surface)
+        let a = max(0, min(1, opacity))
+        return NSColor(srgbRed: top.r * a + bottom.r * (1 - a), green: top.g * a + bottom.g * (1 - a),
+                       blue: top.b * a + bottom.b * (1 - a), alpha: 1)
+    }
+
+    /// WCAG 2 contrast ratio between two opaque colours, from 1 to 21.
+    static func contrastRatio(_ a: NSColor, _ b: NSColor) -> CGFloat {
+        let la = relativeLuminance(a), lb = relativeLuminance(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+
+    /// WCAG 2 relative luminance of an sRGB colour.
+    static func relativeLuminance(_ color: NSColor) -> CGFloat {
+        func linear(_ c: CGFloat) -> CGFloat { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+        let c = srgbComponents(color)
+        return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+
+    private static func srgbComponents(_ color: NSColor) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        guard let c = color.usingColorSpace(.sRGB) else { return (0, 0, 0) }
+        return (c.redComponent, c.greenComponent, c.blueComponent)
+    }
     private static let dotWidth: CGFloat = 2.5
     private static let dotGap: CGFloat = 2.5
     private static let dotMaxHeight: CGFloat = 14

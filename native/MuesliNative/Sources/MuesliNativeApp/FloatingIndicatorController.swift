@@ -373,6 +373,10 @@ final class FloatingIndicatorController: NSObject {
     private var barLevels: [(amplitude: CGFloat, opacity: CGFloat)] = []
     /// Plain dictation draws voice dots; other work keeps the five bars.
     private var drawsVoiceDots = false
+    /// Mark colours readable on the solid accent surface, refreshed with each layout.
+    private var markPalette = IndicatorWaveformDynamics.palette(
+        surface: .muesliHex(IndicatorWaveformDynamics.darkForegroundRGB))
+    private var cancelMarkOpacity: CGFloat = 0.45
     /// Whether the panel last laid out a plain dictation activity, whose exit
     /// also shrinks. Read after `setState(.idle)` has reset the activity.
     private var pillShowsPlainDictation = false
@@ -1287,6 +1291,9 @@ final class FloatingIndicatorController: NSObject {
         }
         guard let panel, let contentView, let iconLabel, let textLabel else { return }
         pillShowsPlainDictation = state != .idle && isPlainDictation
+        let surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        markPalette = IndicatorWaveformDynamics.palette(surface: surface)
+        cancelMarkOpacity = IndicatorWaveformDynamics.cancelMarkOpacity(foreground: markPalette.foreground, surface: surface)
 
         // The bars persist from preparing through compact transcribing; only
         // their motion changes. Every other exit from those states retires them.
@@ -1374,7 +1381,9 @@ final class FloatingIndicatorController: NSObject {
                 iconLabel.isHidden = isMeetingRecording || !recordingShowsControls
                 iconLabel.animator().alphaValue = 1
                 iconLabel.stringValue = recordingControlSymbol()
-                iconLabel.textColor = .white.withAlphaComponent(isMeetingRecording ? 0.86 : 0.45)
+                iconLabel.textColor = usesSolidSurface(state, config: config)
+                    ? markPalette.foreground.withAlphaComponent(cancelMarkOpacity)
+                    : .white.withAlphaComponent(isMeetingRecording ? 0.86 : 0.45)
                 iconLabel.font = NSFont.systemFont(ofSize: isMeetingRecording ? 8 : 7, weight: .semibold)
                 let xSize: CGFloat = 10
                 iconLabel.frame = NSRect(
@@ -2229,7 +2238,7 @@ final class FloatingIndicatorController: NSObject {
     }
 
     /// The right-hand control: a stop square, or with `finishColorHex` a check
-    /// in that colour on a white circle.
+    /// in that colour on a circle in the surface's mark colour (white by default).
     private func addStopLayer(in size: NSSize, finishColorHex: String? = nil) {
         removeStopLayer()
         guard let contentView else { return }
@@ -2240,7 +2249,7 @@ final class FloatingIndicatorController: NSObject {
             stop.frame = CGRect(x: size.width - diameter - 4, y: floor((size.height - diameter) / 2),
                                 width: diameter, height: diameter)
             stop.cornerRadius = diameter / 2
-            stop.backgroundColor = NSColor.white.cgColor
+            stop.backgroundColor = markPalette.foreground.cgColor
             let check = CAShapeLayer()
             check.frame = stop.bounds
             check.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
@@ -2367,7 +2376,7 @@ final class FloatingIndicatorController: NSObject {
             if drawsVoiceDots {
                 // Dots start silent and ease into whatever the mode draws.
                 let silent = IndicatorWaveformDynamics.voiceDot(amplitude: 0)
-                bar.backgroundColor = NSColor.white.cgColor
+                bar.backgroundColor = markPalette.foreground.cgColor
                 bar.opacity = Float(silent.opacity)
                 bar.frame = IndicatorWaveformDynamics.dotFrame(index: i, count: barCount, height: silent.height, bounds: bounds)
             } else {
@@ -2480,12 +2489,13 @@ final class FloatingIndicatorController: NSObject {
 
     /// Plain dictation's dots: blue while the microphone hears speech, a white
     /// breath while it opens, and a white shimmer while the text is produced.
+    /// A light accent draws all three in near-black ink instead.
     private func drawVoiceDots(level: CGFloat, elapsed: CGFloat, reduceMotion: Bool, in contentView: NSView) {
         // Follow the pill's on-screen width while it eases between hold and hands-free.
         let bounds = contentView.layer?.presentation()?.bounds ?? contentView.bounds
         let count = barLayers.count
-        let white = NSColor.white.cgColor
-        let voice = IndicatorWaveformDynamics.voiceColor.cgColor
+        let ink = markPalette.foreground.cgColor
+        let voice = markPalette.voice.cgColor
         let mode: IndicatorWaveformDynamics.VoiceDotMode = switch waveformAnimationMode {
         case .waiting: .waiting
         case .level: .live(level)
@@ -2497,7 +2507,7 @@ final class FloatingIndicatorController: NSObject {
             let step = IndicatorWaveformDynamics.voiceDotStep(
                 mode: mode, index: i, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
                 current: (dot.frame.height, CGFloat(dot.opacity)))
-            dot.backgroundColor = step.voiced ? voice : white
+            dot.backgroundColor = step.voiced ? voice : ink
             dot.opacity = Float(step.opacity)
             dot.frame = IndicatorWaveformDynamics.dotFrame(index: i, count: count, height: step.height, bounds: bounds)
         }
