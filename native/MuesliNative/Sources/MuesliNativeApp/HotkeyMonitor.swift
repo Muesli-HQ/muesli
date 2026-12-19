@@ -114,10 +114,12 @@ final class HotkeyMonitor {
     var onCancel: (() -> Void)?
     var onToggleStart: (() -> Void)?
     var onToggleStop: (() -> Void)?
-    /// A clean tap of the target key (no other key in between) ended before
-    /// recording started, and no double-tap followed. Fires once, just before
-    /// that press's `onCancel`; a press that had already prepared has cancelled
-    /// at release, so it reports once the double-tap window passes.
+    /// A clean tap of the target key ended before recording started, and no
+    /// double-tap followed. Clean means no other key, click or scroll anywhere
+    /// from the press until the report. Fires once, usually just before that
+    /// press's `onCancel`. A press that had prepared while double-tap is on has
+    /// already cancelled at release, so it reports after `onCancel`, once the
+    /// double-tap window passes.
     var onShortTap: (() -> Void)?
     var targetKeyCode: UInt16 = 55
     var doubleTapEnabled: Bool = true
@@ -168,6 +170,8 @@ final class HotkeyMonitor {
     // Double-tap detection
     private var lastTapUpTime: Date?
     private var lastTapWasShort = false
+    /// System-wide input counts when the target key went down.
+    private var tapInputCounts: [UInt32] = []
     private var toggleActive = false
     private var sessionGeneration: UInt64 = 0
 
@@ -176,6 +180,7 @@ final class HotkeyMonitor {
     private var doubleTapWindow: TimeInterval
     private let scheduleAfter: (TimeInterval, DispatchWorkItem) -> Void
     private let now: () -> Date
+    private let inputEventCounts: () -> [UInt32]
     private let registerEvents: (() -> (() -> Void))?
     private var unregisterEvents: (() -> Void)?
 
@@ -187,8 +192,10 @@ final class HotkeyMonitor {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         },
         now: @escaping () -> Date = Date.init,
+        inputEventCounts: @escaping () -> [UInt32] = HotkeyMonitor.systemInputEventCounts,
         registerEvents: (() -> (() -> Void))? = nil
     ) {
+        self.inputEventCounts = inputEventCounts
         self.registerEvents = registerEvents
         self.prepareDelay = prepareDelay
         self.startDelay = startDelay
@@ -769,6 +776,7 @@ final class HotkeyMonitor {
                     targetKeyDown = true
                     otherKeyPressed = false
                     prepared = false
+                    tapInputCounts = inputEventCounts()
 
                     // If in toggle mode, stop it on next key press
                     if toggleActive {
@@ -845,14 +853,14 @@ final class HotkeyMonitor {
                 } else if prepared {
                     prepared = false
                     if lastTapWasShort {
-                        if doubleTapEnabled { scheduleShortTapReport() } else { onShortTap?() }
+                        if doubleTapEnabled { scheduleShortTapReport() } else if tapStayedClean { onShortTap?() }
                     }
                     onCancel?()
                 } else if wasArmed {
                     if doubleTapEnabled, lastTapWasShort {
                         scheduleArmCancel()
                     } else {
-                        if lastTapWasShort { onShortTap?() }
+                        if lastTapWasShort, tapStayedClean { onShortTap?() }
                         onCancel?()
                     }
                 }
@@ -970,13 +978,26 @@ final class HotkeyMonitor {
                   !self.active
             else { return }
             self.armCancelWorkItem = nil
-            // Only a clean tap waits out the double-tap window.
-            self.onShortTap?()
+            // Only a short tap waits out the double-tap window; it reports if it stayed clean.
+            if self.tapStayedClean { self.onShortTap?() }
             self.onCancel?()
         }
         armCancelWorkItem = item
         scheduleAfter(doubleTapWindow, item)
     }
+
+    /// Input that interrupts a quick tap. The monitor never sees clicks or scrolls,
+    /// and misses keys where its event tap is blind, so it reads the system's counts.
+    static let shortTapInterruptions: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown,
+                                                       .otherMouseDown, .scrollWheel]
+
+    /// Per-type counts of `shortTapInterruptions` from every source since login.
+    static func systemInputEventCounts() -> [UInt32] {
+        shortTapInterruptions.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
+    }
+
+    /// No key, click or scroll anywhere since the target key went down.
+    private var tapStayedClean: Bool { inputEventCounts() == tapInputCounts }
 
     /// A prepared tap has already cancelled; report it once no double-tap follows.
     private func scheduleShortTapReport() {
@@ -987,7 +1008,7 @@ final class HotkeyMonitor {
                   !self.targetKeyDown, !self.toggleActive, !self.prepared, !self.active
             else { return }
             self.shortTapWorkItem = nil
-            self.onShortTap?()
+            if self.tapStayedClean { self.onShortTap?() }
         }
         shortTapWorkItem = item
         scheduleAfter(doubleTapWindow, item)

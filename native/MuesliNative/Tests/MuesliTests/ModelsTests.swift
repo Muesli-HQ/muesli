@@ -3130,6 +3130,14 @@ struct HotkeyMonitorTests {
         private var now: TimeInterval = 0
         private var nextOrder = 0
         private var scheduled: [ScheduledItem] = []
+        /// The system-wide key, click and scroll counts the monitor reads, in
+        /// `HotkeyMonitor.shortTapInterruptions` order. Tests bump them.
+        var inputEventCounts = [UInt32](repeating: 0, count: HotkeyMonitor.shortTapInterruptions.count)
+
+        func countInput(_ type: CGEventType) {
+            guard let index = HotkeyMonitor.shortTapInterruptions.firstIndex(of: type) else { return }
+            inputEventCounts[index] &+= 1
+        }
 
         func schedule(after delay: TimeInterval, item: DispatchWorkItem) {
             scheduled.append(ScheduledItem(deadline: now + delay, order: nextOrder, item: item))
@@ -3164,7 +3172,8 @@ struct HotkeyMonitorTests {
                 startDelay: startDelay,
                 doubleTapWindow: doubleTapWindow,
                 scheduleAfter: { self.schedule(after: $0, item: $1) },
-                now: currentDate
+                now: currentDate,
+                inputEventCounts: { self.inputEventCounts }
             )
         }
     }
@@ -3762,6 +3771,67 @@ struct HotkeyMonitorTests {
         scheduler.advance(by: 1)
         #expect(events().filter { $0 == "cancel" }.count == 1)
         #expect(!events().contains("shortTap"))
+    }
+
+    /// Review finding: the monitor never sees clicks or scrolls, and misses keys
+    /// where its event tap is blind, so a tap with any of them in between was
+    /// reported. The system's own counts withdraw the report.
+    @Test("a click, scroll or unseen key during a quick tap withdraws its report",
+          arguments: [0.1, 0.2], ["keyDown", "leftMouseDown", "rightMouseDown", "otherMouseDown", "scrollWheel"])
+    @MainActor
+    func interruptedTapDoesNotReport(release: Double, input: String) {
+        let types: [String: CGEventType] = [
+            "keyDown": .keyDown, "leftMouseDown": .leftMouseDown, "rightMouseDown": .rightMouseDown,
+            "otherMouseDown": .otherMouseDown, "scrollWheel": .scrollWheel,
+        ]
+        for doubleTap in [true, false] {
+            let scheduler = ManualHotkeyScheduler()
+            let (monitor, events) = makeShortTapMonitor(scheduler, doubleTap: doubleTap)
+            monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+            scheduler.advance(by: release / 2)
+            // Counted by the system; the monitor's own handlers never hear of it.
+            scheduler.countInput(types[input]!)
+            scheduler.advance(by: release / 2)
+            monitor.handleFlagsChanged(keyCode: 61, flags: [])
+            scheduler.advance(by: 1)
+            #expect(!events().contains("shortTap"), "\(input), double-tap \(doubleTap)")
+            #expect(events().filter { $0 == "cancel" }.count == 1)
+        }
+    }
+
+    @Test("a clean tap still reports when input came before the press or after the report",
+          arguments: [0.1, 0.2], [true, false])
+    @MainActor
+    func cleanTapReportsDespiteInputAround(release: Double, doubleTap: Bool) {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler, doubleTap: doubleTap)
+        scheduler.countInput(.keyDown)
+        scheduler.countInput(.leftMouseDown)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: release)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        #expect(events().filter { $0 == "shortTap" }.count == 1)
+        scheduler.countInput(.scrollWheel)
+        scheduler.advance(by: 1)
+        #expect(events().filter { $0 == "shortTap" }.count == 1)
+    }
+
+    @Test("a click after a quick tap, before its delayed report, withdraws the report")
+    @MainActor
+    func clickBeforeDelayedReportWithdrawsIt() {
+        for release in [0.1, 0.2] {
+            let scheduler = ManualHotkeyScheduler()
+            let (monitor, events) = makeShortTapMonitor(scheduler)
+            monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+            scheduler.advance(by: release)
+            monitor.handleFlagsChanged(keyCode: 61, flags: [])
+            #expect(!events().contains("shortTap"), "The report waits out the double-tap window")
+            scheduler.countInput(.leftMouseDown)
+            scheduler.advance(by: 1)
+            #expect(!events().contains("shortTap"))
+            #expect(events().filter { $0 == "cancel" }.count == 1)
+        }
     }
 
     @Test("low trigger threshold starts quickly when double-tap is disabled")
