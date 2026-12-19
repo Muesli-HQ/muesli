@@ -14909,7 +14909,11 @@ public final class MuesliController: NSObject {
     private func handleArm() {
         dictationPressAdmitted = false
         if shouldRejectDictationForComputerUseActivity() { return }
-        guard canBeginDictationInteraction else { return }
+        // The same checks as `handlePrepare`: a press that cannot record arms nothing.
+        guard canBeginDictationInteraction,
+              FeaturePermission.missingForRecording(currentOnboardingPermissionSnapshot(),
+                  pastesText: defaultDictationOutputMode == .paste,
+                  isDictationTest: isDictationTestMode) == nil else { return }
         guard ensureDictationBackendReady() else { return }
         if blockDictationForMeetingActivityIfNeeded() { return }
         dictationPressAdmitted = true

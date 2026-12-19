@@ -928,6 +928,55 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
     }
 
+    /// Review finding: the arm path skipped the permission check its prepare path
+    /// makes, so a refused press drew the connecting pill and counted as admitted
+    /// for the hold hint.
+    @MainActor
+    @Test("a press without microphone access arms nothing and draws no pill")
+    func pressWithoutMicrophoneArmsNothing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.hasCompletedOnboarding = true
+        config.soundEnabled = false
+        config.enableScreenContext = false
+        config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
+        config.indicatorAnchor = .bottomLeading
+        configStore.save(config)
+        let route = FakeDictationRoute(routeKind: .headphoneLike, preferredInputDeviceID: nil)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
+            dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
+        controller.testingIndicator.presentsWindows = false
+        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        let recorder = FakeDictationRecorder()
+        let manager = DictationAudioSessionManager(recorder: recorder, duckingController: FakeDuckingManager(),
+            routingController: route, queue: DispatchQueue(label: "arm.manager"),
+            eventQueue: DispatchQueue(label: "arm.events"))
+        let scheduler = HotkeyMonitorTests.ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+
+        for microphone in [false, true] {
+            controller.testingPermissionSnapshot = .init(microphone: microphone, accessibility: false,
+                inputMonitoring: false, systemAudio: false, screenRecording: false)
+            monitor.handleFlagsChanged(keyCode: 55, flags: .command)
+            #expect(controller.appState.dictationState == (microphone ? .preparing : .idle),
+                    "microphone \(microphone)")
+            #expect(manager.hasActiveSession == microphone)
+            monitor.handleFlagsChanged(keyCode: 55, flags: [])
+            scheduler.advance(by: 1)
+            #expect(try await Self.waitUntil {
+                controller.appState.dictationState == .idle && !manager.hasActiveSession
+            })
+        }
+    }
+
     @MainActor
     @Test("connecting pill cancels pending startup instead of acting like an active recording")
     func connectingPillCancels() throws {
