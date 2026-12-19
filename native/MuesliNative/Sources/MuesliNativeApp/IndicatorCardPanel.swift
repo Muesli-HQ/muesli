@@ -85,10 +85,16 @@ final class IndicatorCardModel {
         previewClosed = false
     }
 
+    /// Shared with the notch, which shows the same hint as a status.
+    nonisolated static func holdHintTitle(keyLabel: String) -> String {
+        "Hold \(keyLabel) while you speak"
+    }
+
     func presentHoldHint(keyLabel: String) {
-        let badge = keyLabel.split(separator: " ").first.map(String.init) ?? keyLabel
-        kind = .holdHint(badge: badge.count <= 2 ? badge : String(keyLabel.prefix(1)),
-                         title: "Hold \(keyLabel) while you speak",
+        // The symbol in a label such as "Right ⌥", else its first letter.
+        let symbol = keyLabel.split(separator: " ").first { $0.count <= 2 }.map(String.init)
+        kind = .holdHint(badge: symbol ?? String(keyLabel.prefix(1)),
+                         title: Self.holdHintTitle(keyLabel: keyLabel),
                          detail: "Let go when you're done and your words get typed.")
         preview = ""
         recent = []

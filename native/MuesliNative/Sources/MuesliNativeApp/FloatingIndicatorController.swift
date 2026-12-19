@@ -472,6 +472,14 @@ final class FloatingIndicatorController: NSObject {
         case .copied:
             let content = copiedCardContent ?? (text: message, recent: [])
             presentFloatingCopiedCard(text: content.text, recent: content.recent)
+        case .hint:
+            showHoldHint(keyLabel: holdHintKeyLabel ?? feedbackConfiguration().dictationHotkey.displayLabel)
+        case .nothingHeard:
+            // Too brief to move: the message ends and the dictation leaves as usual.
+            if nothingHeardWork != nil {
+                endNothingHeard(releasingPill: false)
+                if state == .idle { setState(.idle, config: feedbackConfiguration()) }
+            }
         }
         return true
     }
@@ -642,6 +650,16 @@ final class FloatingIndicatorController: NSObject {
     private var copiedCardOwnsPill = false
     private var copiedCardContent: (text: String, recent: [(text: String, age: String)])?
     var isShowingCopiedCard: Bool { copiedCardPanel?.isPresented == true }
+    /// The hold-to-talk hint after a quick tap: a card beside the pill's place.
+    private var holdHintPanel: IndicatorCardPanel?
+    private var holdHintKeyLabel: String?
+    var isShowingHoldHint: Bool { holdHintPanel?.isPresented == true || notchIndicator.status == .hint }
+    /// "Didn't catch that". While it is pending, the finished dictation keeps its pill.
+    private var nothingHeardWork: DispatchWorkItem?
+    private var nothingHeardShake: (timer: Timer, base: NSPoint, offsets: [CGFloat], step: Int)?
+    var isShowingNothingHeard: Bool { nothingHeardWork != nil }
+    /// A floating notice (warning or success) owns the pill until its next refresh.
+    private var isShowingFloatingNotice = false
 
     func dismissFeedbackCapturePreservingActivity() {
         feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil
@@ -722,6 +740,7 @@ final class FloatingIndicatorController: NSObject {
         if showMeetingFeedback("Dictation copied", loading: false, duration: IndicatorCardPanel.copiedDuration) { return }
         guard state == .idle else { return }
         guard presentsWindows else { return }
+        endNothingHeard(releasingPill: false)
         // Like a notice, the card takes ownership from idle loading.
         isShowingLoading = false
         deferredLoadingMessage = nil
@@ -768,6 +787,199 @@ final class FloatingIndicatorController: NSObject {
         copiedCardContent = nil
         card.onDismiss = nil
         card.dismiss()
+    }
+
+    // MARK: Quick tap and "Didn't catch that"
+
+    nonisolated static let nothingHeardTitle = "Didn't catch that"
+    nonisolated static let nothingHeardSize = NSSize(width: 118, height: 22)
+    nonisolated static let nothingHeardDuration: TimeInterval = 1.5
+    nonisolated static let nothingHeardShakeDuration: TimeInterval = 0.36
+
+    /// The pill eases to its new width like the other plain-pill width changes,
+    /// and snaps under Reduce Motion.
+    nonisolated static func nothingHeardResizeDuration(reduceMotion: Bool) -> TimeInterval {
+        reduceMotion ? 0 : handsFreeResizeDuration
+    }
+
+    /// The shared shake sampled at about 60 Hz, ending at rest; none under Reduce Motion.
+    nonisolated static func nothingHeardShakeOffsets(reduceMotion: Bool) -> [CGFloat] {
+        guard !reduceMotion else { return [] }
+        let steps = 22
+        return (0...steps).map {
+            IndicatorWaveformDynamics.shakeOffset(
+                elapsed: CGFloat(nothingHeardShakeDuration) * CGFloat($0) / CGFloat(steps), reduceMotion: false)
+        }
+    }
+
+    /// The hint needs the indicator otherwise free: no activity, card, notice or answer.
+    var canShowHoldHint: Bool {
+        presentsWindows && state == .idle && dictationPresentation == .idle && !isMeetingRecording
+            && instructionMode == nil && question == nil && !feedbackCaptureIsPresented
+            && !isShowingLoading && !isShowingFloatingNotice && !isShowingCopiedCard
+            && !isShowingHoldHint && !isShowingNothingHeard && !isComputerUseCursorMode
+            && notchIndicator.status == nil && notchIndicator.quillAnswer == nil && notchIndicator.outcome == nil
+    }
+
+    /// A quick tap of the dictation key: how to hold it. The notch shows the same
+    /// event as a status when it owns presentation; otherwise a card beside the pill.
+    func showHoldHint(keyLabel: String) {
+        guard presentsWindows else { return }
+        holdHintKeyLabel = keyLabel
+        if showNotchStatus(.hint, message: IndicatorCardModel.holdHintTitle(keyLabel: keyLabel),
+                           duration: IndicatorCardPanel.holdHintDuration) {
+            holdHintPanel?.dismiss()
+            return
+        }
+        let config = feedbackConfiguration()
+        let pillFrame = panel?.isVisible == true ? indicatorScreenFrame : nil
+        let anchor = pillFrame ?? frameForState(.recording, config: config)
+        let card = holdHintPanel ?? IndicatorCardPanel()
+        holdHintPanel = card
+        card.model.surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        card.showHoldHint(keyLabel: keyLabel, anchor: anchor)
+    }
+
+    /// A new dictation retires the quick-tap hint and "Didn't catch that" at once.
+    func retireDictationFeedback() {
+        holdHintPanel?.dismiss()
+        if notchIndicator.status?.isQuiet == true { notchIndicator.hide() }
+        endNothingHeard(releasingPill: true)
+    }
+
+    /// A plain dictation that produced no words says so in its own pill, or in
+    /// the notch while that shows the dictation. The words hold for 1.5 s, then
+    /// the pill leaves as any finished dictation does. Call before the idle update.
+    @discardableResult
+    func showNothingHeard() -> Bool {
+        guard presentsWindows, isPlainDictation, !feedbackCaptureIsPresented, question == nil,
+              state == .preparing || state == .recording || state == .transcribing else { return false }
+        endNothingHeard(releasingPill: false)
+        if notchIndicator.isVisible {
+            guard showNotchStatus(.nothingHeard, message: Self.nothingHeardTitle, preferNotch: true) else { return false }
+        } else if panel?.isVisible == true {
+            presentFloatingNothingHeard()
+        } else {
+            return false
+        }
+        let work = DispatchWorkItem { [weak self] in self?.finishNothingHeard() }
+        nothingHeardWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nothingHeardDuration, execute: work)
+        return true
+    }
+
+    private func finishNothingHeard() {
+        guard nothingHeardWork != nil else { return }
+        nothingHeardWork = nil
+        stopNothingHeardShake()
+        guard state == .idle else { return }
+        setState(.idle, config: configStore.loadForReading())
+    }
+
+    /// Stop the message early. `releasingPill` dissolves the pill for a new activity.
+    private func endNothingHeard(releasingPill: Bool) {
+        guard let work = nothingHeardWork else { return }
+        work.cancel()
+        nothingHeardWork = nil
+        stopNothingHeardShake()
+        if releasingPill, panel?.isVisible == true, !notchIndicator.isVisible { close(animated: true) }
+    }
+
+    private func presentFloatingNothingHeard() {
+        guard let panel, let contentView, let iconLabel, let textLabel else { return }
+        let config = feedbackConfiguration()
+        let reduceMotion = Self.reducesMotion
+        let size = Self.nothingHeardSize
+        let duration = Self.nothingHeardResizeDuration(reduceMotion: reduceMotion)
+        // The dots and any controls retire; the words take their place.
+        stopWaveformAnimation()
+        powerProvider = nil
+        hideInstructionProgress()
+        iconLabel.isHidden = true
+        iconLabel.alphaValue = 0
+
+        // The same solid surface the dictation used.
+        glassView?.isHidden = true
+        tintLayer?.isHidden = false
+        tintLayer?.backgroundColor = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1).cgColor
+        contentView.layer?.borderWidth = 1
+        contentView.layer?.borderColor = NSColor.colorWith(hex: 0xFFFFFF, alpha: 0.14).cgColor
+        contentView.layer?.cornerRadius = size.height / 2
+        applyTintLayerGeometry(size: size, radius: size.height / 2, duration: duration)
+
+        Self.configureTextLabel(textLabel, forTranscript: false)
+        textLabel.alignment = .center
+        textLabel.font = AppFonts.font(size: 11, weight: .regular)
+        textLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        textLabel.stringValue = Self.nothingHeardTitle
+        textLabel.toolTip = nil
+        textLabel.setAccessibilityLabel(Self.nothingHeardTitle)
+        textLabel.isHidden = false
+        // The words stay centred on the pill while it widens around them.
+        let labelSize = NSSize(width: size.width - 12, height: 16)
+        let start = contentView.bounds.size
+        textLabel.frame = NSRect(x: floor((start.width - labelSize.width) / 2),
+                                 y: floor((start.height - labelSize.height) / 2), width: labelSize.width,
+                                 height: labelSize.height)
+        let labelFrame = NSRect(x: floor((size.width - labelSize.width) / 2),
+                                y: floor((size.height - labelSize.height) / 2), width: labelSize.width,
+                                height: labelSize.height)
+
+        let current = panel.frame
+        var target = NSRect(x: current.midX - size.width / 2, y: current.midY - size.height / 2,
+                            width: size.width, height: size.height)
+        if let visible = (NSScreen.screens.first { $0.frame.intersects(current) } ?? NSScreen.main)?.visibleFrame {
+            target.origin.x = min(max(target.minX, visible.minX), visible.maxX - size.width)
+        }
+        let offsets = Self.nothingHeardShakeOffsets(reduceMotion: reduceMotion)
+        textLabel.alphaValue = duration > 0 ? 0 : 1
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.allowsImplicitAnimation = duration > 0
+            (duration > 0 ? panel.animator() : panel).setFrame(target, display: true)
+            (duration > 0 ? contentView.animator() : contentView).frame = NSRect(origin: .zero, size: size)
+            (duration > 0 ? textLabel.animator() : textLabel).frame = labelFrame
+        } completionHandler: { [weak self, weak panel] in
+            MainActor.assumeIsolated {
+                guard let self, let panel, self.panel === panel, self.nothingHeardWork != nil else { return }
+                self.startNothingHeardShake(offsets)
+            }
+        }
+        if duration > 0 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.controlFadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                textLabel.animator().alphaValue = 1
+            }
+        }
+    }
+
+    /// Shake the window, not its content, so the pill's edges are never clipped.
+    private func startNothingHeardShake(_ offsets: [CGFloat]) {
+        stopNothingHeardShake()
+        guard offsets.count > 1, let panel else { return }
+        let timer = Timer(timeInterval: Self.nothingHeardShakeDuration / Double(offsets.count - 1), target: self,
+                          selector: #selector(nothingHeardShakeFired(_:)), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        nothingHeardShake = (timer: timer, base: panel.frame.origin, offsets: offsets, step: 0)
+    }
+
+    @objc private func nothingHeardShakeFired(_ timer: Timer) {
+        guard var shake = nothingHeardShake, shake.timer === timer, let panel,
+              shake.step < shake.offsets.count else {
+            timer.invalidate()
+            return
+        }
+        panel.setFrameOrigin(NSPoint(x: shake.base.x + shake.offsets[shake.step], y: shake.base.y))
+        shake.step += 1
+        nothingHeardShake = shake
+        if shake.step == shake.offsets.count { stopNothingHeardShake() }
+    }
+
+    private func stopNothingHeardShake() {
+        nothingHeardShake?.timer.invalidate()
+        nothingHeardShake = nil
     }
 
     func cancelNotchActivity() {
@@ -1227,12 +1439,22 @@ final class FloatingIndicatorController: NSObject {
 
     func setState(_ requestedState: DictationState, config: AppConfig) {
         if feedbackCaptureIsPresented && requestedState == .idle { return }
+        if requestedState != .idle || isMeetingRecording { retireDictationFeedback() }
+        isShowingFloatingNotice = false
         // A new activity retires the Copied card at once. While the card is up,
         // the idle pill stays hidden beneath it instead of reappearing.
         if requestedState != .idle {
             dismissCopiedCard()
         } else if copiedCardOwnsPill, !isMeetingRecording {
             self.state = .idle
+            lastLoadedConfig = config
+            return
+        } else if nothingHeardWork != nil {
+            // The finished pill keeps "Didn't catch that" until it has been read.
+            self.state = .idle
+            compactTranscribing = false
+            insertionStopReason = nil
+            updateMicrophoneStartupLabel(for: .idle)
             lastLoadedConfig = config
             return
         }
@@ -1621,6 +1843,7 @@ final class FloatingIndicatorController: NSObject {
         // requires a separate panel; switching this one would hide Stop.
         guard state == .idle, !isComputerUseCancellationAvailable, notchIndicator.quillAnswer == nil else { return }
         computerUseCursorPoint = quartzPoint
+        endNothingHeard(releasingPill: false)
         if showNotchStatus(.cursor, message: rawLabel ?? "Computer use") { return }
         notchIndicator.hide()
         hideShortcutPillChrome()
@@ -1759,6 +1982,7 @@ final class FloatingIndicatorController: NSObject {
         guard state == .idle else { return }
         guard presentsWindows else { return }
         dismissCopiedCard()
+        endNothingHeard(releasingPill: false)
         hideShortcutPillChrome()
         // A notice takes ownership from loading before either presentation is chosen.
         isShowingLoading = false
@@ -1822,6 +2046,7 @@ final class FloatingIndicatorController: NSObject {
             layoutLabels(iconLabel: iconLabel, textLabel: textLabel, in: warningSize, hasTitle: true, animated: true)
         }
         panel.orderFrontRegardless()
+        isShowingFloatingNotice = true
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self, self.state == .idle else { return }
@@ -1849,6 +2074,7 @@ final class FloatingIndicatorController: NSObject {
         guard state == .idle, !isMeetingRecording, notchIndicator.quillAnswer == nil else { return }
         guard presentsWindows else { isShowingLoading = true; return }
         dismissCopiedCard()
+        endNothingHeard(releasingPill: false)
         if isDragging {
             deferredLoadingMessage = message
             return
@@ -2041,7 +2267,8 @@ final class FloatingIndicatorController: NSObject {
             showMeetingTranscript()
             return
         }
-        guard state == .idle, !isShowingLoading, !isDragging, isHovered != hovered else { return }
+        guard state == .idle, !isShowingLoading, !isDragging, nothingHeardWork == nil,
+              isHovered != hovered else { return }
         hoverExitWorkItem?.cancel()
         isHovered = hovered
         let config = configStore.loadForReading()
@@ -2099,8 +2326,12 @@ final class FloatingIndicatorController: NSObject {
     /// a fresh panel rather than racing the fade.
     func close(animated: Bool = false) {
         recordingUsesFloatingFallback = false
-        // Shutdown and settings changes close at once; an idle dissolve keeps the card.
-        if !animated { dismissCopiedCard() }
+        // Shutdown and settings changes close at once; an idle dissolve keeps the cards.
+        if !animated { dismissCopiedCard(); holdHintPanel?.dismiss() }
+        nothingHeardWork?.cancel()
+        nothingHeardWork = nil
+        stopNothingHeardShake()
+        isShowingFloatingNotice = false
         feedbackCapturePanel?.close(); feedbackCapturePanel = nil; feedbackCaptureIsPresented = false
         let pendingQuestion = question
         question = nil

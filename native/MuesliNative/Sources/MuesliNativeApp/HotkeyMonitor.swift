@@ -114,6 +114,11 @@ final class HotkeyMonitor {
     var onCancel: (() -> Void)?
     var onToggleStart: (() -> Void)?
     var onToggleStop: (() -> Void)?
+    /// A clean tap of the target key (no other key in between) ended before
+    /// recording started, and no double-tap followed. Fires once, just before
+    /// that press's `onCancel`; a press that had already prepared has cancelled
+    /// at release, so it reports once the double-tap window passes.
+    var onShortTap: (() -> Void)?
     var targetKeyCode: UInt16 = 55
     var doubleTapEnabled: Bool = true
     var combinationActivation: CombinationActivation = .toggle
@@ -150,6 +155,7 @@ final class HotkeyMonitor {
     private var prepareWorkItem: DispatchWorkItem?
     private var startWorkItem: DispatchWorkItem?
     private var armCancelWorkItem: DispatchWorkItem?
+    private var shortTapWorkItem: DispatchWorkItem?
     private var combinationWorkItem: DispatchWorkItem?
     private var targetKeyDown = false
     private var otherKeyPressed = false
@@ -757,6 +763,9 @@ final class HotkeyMonitor {
                     let owesCancellation = armCancelWorkItem != nil
                     armCancelWorkItem?.cancel()
                     armCancelWorkItem = nil
+                    // A new press, double-tap or not, supersedes the last tap's report.
+                    shortTapWorkItem?.cancel()
+                    shortTapWorkItem = nil
                     targetKeyDown = true
                     otherKeyPressed = false
                     prepared = false
@@ -835,11 +844,15 @@ final class HotkeyMonitor {
                     onStop?()
                 } else if prepared {
                     prepared = false
+                    if lastTapWasShort {
+                        if doubleTapEnabled { scheduleShortTapReport() } else { onShortTap?() }
+                    }
                     onCancel?()
                 } else if wasArmed {
                     if doubleTapEnabled, lastTapWasShort {
                         scheduleArmCancel()
                     } else {
+                        if lastTapWasShort { onShortTap?() }
                         onCancel?()
                     }
                 }
@@ -879,6 +892,9 @@ final class HotkeyMonitor {
         guard !feedbackReleaseToggle else { return }
         // Escape cancels any active recording
         if keyCode == 53 {
+            // Escape withdraws a quick tap's pending report as well.
+            shortTapWorkItem?.cancel()
+            shortTapWorkItem = nil
             if toggleActive || active || armed || prepared || armCancelWorkItem != nil {
                 cancelCurrentSession()
                 onCancel?()
@@ -954,9 +970,26 @@ final class HotkeyMonitor {
                   !self.active
             else { return }
             self.armCancelWorkItem = nil
+            // Only a clean tap waits out the double-tap window.
+            self.onShortTap?()
             self.onCancel?()
         }
         armCancelWorkItem = item
+        scheduleAfter(doubleTapWindow, item)
+    }
+
+    /// A prepared tap has already cancelled; report it once no double-tap follows.
+    private func scheduleShortTapReport() {
+        shortTapWorkItem?.cancel()
+        let generation = sessionGeneration
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionGeneration == generation,
+                  !self.targetKeyDown, !self.toggleActive, !self.prepared, !self.active
+            else { return }
+            self.shortTapWorkItem = nil
+            self.onShortTap?()
+        }
+        shortTapWorkItem = item
         scheduleAfter(doubleTapWindow, item)
     }
 
@@ -977,10 +1010,12 @@ final class HotkeyMonitor {
         prepareWorkItem?.cancel()
         startWorkItem?.cancel()
         armCancelWorkItem?.cancel()
+        shortTapWorkItem?.cancel()
         combinationWorkItem?.cancel()
         prepareWorkItem = nil
         startWorkItem = nil
         armCancelWorkItem = nil
+        shortTapWorkItem = nil
         combinationWorkItem = nil
     }
 

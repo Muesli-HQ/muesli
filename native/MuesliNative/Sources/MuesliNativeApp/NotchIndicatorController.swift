@@ -21,7 +21,11 @@ struct NotchToolResult: Identifiable, Equatable {
 
 enum NotchStatus: Equatable {
     /// `copied`: a dictation stayed on the clipboard because it could not be pasted.
-    case loading, warning, success, cursor, copied
+    /// `hint`: a quick tap of the dictation key; `nothingHeard`: a dictation without words.
+    case loading, warning, success, cursor, copied, hint, nothingHeard
+
+    /// Explanations rather than work: no spinner, no result glyph.
+    var isQuiet: Bool { self == .hint || self == .nothingHeard }
 }
 
 enum NotchOutcome: Equatable {
@@ -671,8 +675,15 @@ final class NotchIndicatorController {
         case .success: title = "Done"; color = .systemGreen
         case .cursor: title = "Computer use"; color = .systemBlue
         case .copied: title = "Copied"; color = IndicatorWaveformDynamics.voiceColor
+        case .hint: title = "Tip"; color = IndicatorWaveformDynamics.voiceColor
+        case .nothingHeard: title = "Dictation"; color = IndicatorWaveformDynamics.voiceColor
         }
-        let symbol = kind == .copied ? "doc.on.clipboard" : "waveform"
+        let symbol: String
+        switch kind {
+        case .copied: symbol = "doc.on.clipboard"
+        case .hint: symbol = "keyboard"
+        default: symbol = "waveform"
+        }
         guard show(on: screen, title: title, detail: message, recording: false,
                    paused: false, meeting: false, handsFree: false, active: true,
                    icon: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage(),
@@ -761,7 +772,7 @@ final class NotchIndicatorController {
             onStopRecording: { [weak self] in self?.onStopRecording?() },
             onOpenHome: { [weak self] in self?.onOpenHome?() },
             hasInstruction: instruction != nil || question != nil, expanded: expanded, requiresReview: requiresReview, outcome: outcome, isStatus: status != nil || quillAnswer != nil, isQuillAnswer: quillAnswer != nil,
-            isCopied: status == .copied,
+            isCopied: status == .copied, isQuietStatus: status?.isQuiet == true,
             onToggleInstruction: { [weak self] in self?.toggleInstructionExpansion() },
             power: { [weak self] in self?.powerProvider?() ?? -160 },
             onHover: { [weak self] in self?.setMeetingTranscriptHovered($0) },
@@ -1054,6 +1065,8 @@ struct NotchIndicatorView: View {
     var isQuillAnswer = false
     /// A finished check instead of the working spinner, like the pill's Copied chip.
     var isCopied = false
+    /// A tip or "Didn't catch that": nothing is working, so no spinner.
+    var isQuietStatus = false
     let onToggleInstruction: () -> Void
     let power: () -> Float
     var onHover: (Bool) -> Void = { _ in }
@@ -1212,6 +1225,8 @@ struct NotchIndicatorView: View {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(Color(nsColor: accent))
+                        } else if isQuietStatus {
+                            Color.clear
                         } else if active {
                             ProgressView().controlSize(.mini).tint(Color(nsColor: accent))
                         } else {

@@ -1061,6 +1061,10 @@ public final class MuesliController: NSObject {
     private var pendingDictationStopSessionID: UUID?
     private var pendingReleaseSoundSessionID: UUID?
     private var pendingPreparingIndicatorWorkItem: DispatchWorkItem?
+    /// Whether the current dictation key press passed its start checks. A press
+    /// refused for another reason (permissions, a meeting) earns no hold hint.
+    private var dictationPressAdmitted = false
+    private var holdHintThrottle = HoldHintThrottle()
     private var activeComputerUseAudioSessionID: UUID?
     private var computerUseCommandStartedAt: Date?
     private var pendingComputerUseStopStartedAt: Date?
@@ -1432,6 +1436,7 @@ public final class MuesliController: NSObject {
         hotkeyMonitor.onStart = { [weak self] in self?.handleStart() }
         hotkeyMonitor.onStop = { [weak self] in self?.handleStop() }
         hotkeyMonitor.onCancel = { [weak self] in self?.handleCancel() }
+        hotkeyMonitor.onShortTap = { [weak self] in self?.handleShortTap() }
         hotkeyMonitor.onToggleStart = { [weak self] in
             // A refused start must not leave the next press acting as a stop.
             guard let self, !self.handleToggleStart() else { return }
@@ -12602,6 +12607,9 @@ public final class MuesliController: NSObject {
         }
         pendingPreparingIndicatorWorkItem?.cancel()
         pendingPreparingIndicatorWorkItem = nil
+        // A new dictation retires a quick-tap hint or "Didn't catch that" at once,
+        // even while its own pill waits out the preparing delay.
+        if state != .idle { indicator.retireDictationFeedback() }
         dictationState = state
         appState.dictationState = state
         let status: String
@@ -14871,6 +14879,7 @@ public final class MuesliController: NSObject {
     }
 
     private func handlePrepare() {
+        dictationPressAdmitted = false
         if shouldRejectDictationForComputerUseActivity() { return }
         guard canBeginDictationInteraction,
               FeaturePermission.missingForRecording(currentOnboardingPermissionSnapshot(),
@@ -14878,6 +14887,7 @@ public final class MuesliController: NSObject {
                   isDictationTest: isDictationTestMode) == nil else { return }
         guard ensureDictationBackendReady() else { return }
         if blockDictationForMeetingActivityIfNeeded() { return }
+        dictationPressAdmitted = true
         fputs("[muesli-native] prepare\n", stderr)
         if dictationLatencyTraceID == nil {
             beginDictationLatencyTrace(reason: "prepare")
@@ -14897,10 +14907,12 @@ public final class MuesliController: NSObject {
     }
 
     private func handleArm() {
+        dictationPressAdmitted = false
         if shouldRejectDictationForComputerUseActivity() { return }
         guard canBeginDictationInteraction else { return }
         guard ensureDictationBackendReady() else { return }
         if blockDictationForMeetingActivityIfNeeded() { return }
+        dictationPressAdmitted = true
         if dictationLatencyTraceID == nil {
             beginDictationLatencyTrace(reason: "hotkey")
         }
@@ -15763,6 +15775,7 @@ public final class MuesliController: NSObject {
         hotkey.onStart = { [weak self] in self?.handleStart() }
         hotkey.onStop = { [weak self] in self?.handleStop() }
         hotkey.onCancel = { [weak self] in self?.handleCancel() }
+        hotkey.onShortTap = { [weak self] in self?.handleShortTap() }
         dictationAudioSessionManager = manager
         testingInstallMeetingCapture(meeting)
         manager.onEvent = { [weak self] event in
@@ -16081,6 +16094,27 @@ public final class MuesliController: NSObject {
         meetingMonitor.refreshState()
         finishDictationLatencyTrace("nemotron_runtime_failed")
         syncDictationRecorderWarmup(intent: .idlePrewarm(.backendRecovery))
+    }
+
+    /// The dictation key was tapped, not held: say how to hold it. The press's
+    /// cancel follows synchronously, so the hint waits for the idle indicator.
+    private func handleShortTap() {
+        guard dictationPressAdmitted, !isDictationTestMode else { return }
+        dictationPressAdmitted = false
+        DispatchQueue.main.async { [weak self] in self?.showHoldHintIfIdle() }
+    }
+
+    /// A plain dictation finished without words. Call before the idle update.
+    private func showNothingHeard() {
+        guard indicator.showNothingHeard() else { return }
+        fputs("[muesli-native] dictation_hint=nothing_heard\n", stderr)
+    }
+
+    private func showHoldHintIfIdle() {
+        guard dictationState == .idle, !isInteractiveAudioActivityInProgress, !isMeetingRecording(),
+              indicator.canShowHoldHint, holdHintThrottle.shouldShow(now: Date()) else { return }
+        fputs("[muesli-native] dictation_hint=short_tap\n", stderr)
+        indicator.showHoldHint(keyLabel: config.dictationHotkey.displayLabel)
     }
 
     private func handleCancel() {
@@ -16770,6 +16804,8 @@ public final class MuesliController: NSObject {
             try? FileManager.default.removeItem(at: wavURL)
             if isDictationTestMode {
                 dictationTestCallback?("")
+            } else {
+                showNothingHeard()
             }
             clearCapturedDictationSessionContext()
             resetDictationOutputMode()
@@ -16972,6 +17008,8 @@ public final class MuesliController: NSObject {
                         // Empty final recognition is not permission to erase a
                         // previously visible hypothesis or the user's selection.
                         liveContext?.target.cancel()
+                        // Provisional text keeps today's warning; otherwise say nothing was heard.
+                        if liveContext?.target.hasAttemptedWrite != true { self.showNothingHeard() }
                         self.clearCapturedDictationSessionContext()
                         self.resetDictationOutputMode()
                         self.setState(.idle)
