@@ -24,6 +24,7 @@ enum SoundController {
             case .bundled(let name): bundledNames.append(name)
             }
         }
+        _ = dictationStartCueDuckingDelay
         SystemSoundPlayer.prewarm(names: systemNames)
         SystemSoundPlayer.prewarmBundled(names: bundledNames)
     }
@@ -32,6 +33,11 @@ enum SoundController {
         guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
         play(lifecycleSound)
     }
+
+    /// How long system audio stays unmuted after the start cue, so the cue is heard.
+    static let dictationStartCueDuckingDelay = DictationAudioSessionManager.duckingDelay(
+        forStartCueDuration: NSSound(named: "Tink")?.duration
+    )
 
     static func playDictationInsert(enabled: Bool, sound: DictationSound) {
         guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
