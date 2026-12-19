@@ -16600,7 +16600,8 @@ public final class MuesliController: NSObject {
                 if didPersist {
                     showCopiedCard(copied)
                 } else {
-                    showWarning("Dictation wasn't pasted and could not be saved to History.")
+                    // The words are on the clipboard; only History missed them.
+                    showWarning(Self.copiedButNotSavedWarning)
                 }
                 finishDictationLatencyTrace("bookkeeping_completed", trace: latencyTrace)
                 #if DEBUG
@@ -16650,9 +16651,14 @@ public final class MuesliController: NSObject {
                     model: .catalog(provider: transcriptionModel.backend, model: transcriptionModel.model))
                 let warning: String?
                 if !didPersist {
-                    warning = didDispatchPaste
-                        ? "Dictation was pasted, but could not be saved to History."
-                        : "Dictation wasn't pasted and could not be saved to History."
+                    if didDispatchPaste {
+                        warning = "Dictation was pasted, but could not be saved to History."
+                    } else if didRetainText {
+                        fputs("[muesli-native] dictation_delivery=copied reason=paste_failed\n", stderr)
+                        warning = Self.copiedButNotSavedWarning
+                    } else {
+                        warning = "Dictation wasn't pasted and could not be saved to History."
+                    }
                 } else if !didDispatchPaste {
                     if didRetainText {
                         warning = nil
@@ -16678,6 +16684,9 @@ public final class MuesliController: NSObject {
                 self?.markDictationLatency("paste_\(event.rawValue)", trace: latencyTrace)
             })
     }
+
+    /// The words stayed on the clipboard, but History could not keep them.
+    static let copiedButNotSavedWarning = "Dictation was copied, but could not be saved to History."
 
     /// The last three History rows for the Copied card, or none while privacy keeps History off.
     private func copiedCardRecentDictations(privacy: ContentPrivacy.Session?) -> [(text: String, age: String)] {

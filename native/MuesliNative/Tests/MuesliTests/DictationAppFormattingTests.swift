@@ -482,9 +482,10 @@ struct DictationAppFormattingTests {
             }
         }
         if !didPersist {
+            // A refused paste keeps the words on the clipboard: they were copied, not lost.
             #expect(warnings == [didPaste
                 ? "Dictation was pasted, but could not be saved to History."
-                : "Dictation wasn't pasted and could not be saved to History."])
+                : "Dictation was copied, but could not be saved to History."])
         } else if !didPaste {
             // The words stayed on the clipboard: the card replaces "Find it in History".
             #expect(warnings.isEmpty)
@@ -531,6 +532,33 @@ struct DictationAppFormattingTests {
         // Nothing restores the old clipboard after the usual paste window.
         try await Task.sleep(for: .milliseconds(700))
         #expect(board.string(forType: .string) == "Copied without a text box.")
+    }
+
+    /// Review finding: with nowhere to paste and History failing, the words sat on
+    /// the clipboard while the warning said they were not pasted.
+    @Test("No text box and a failed History save says the words were copied")
+    @MainActor
+    func noTextBoxWithHistoryFailureSaysCopied() async throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        // This is a disposable synthetic database: a directory at its path fails every open.
+        try FileManager.default.removeItem(at: database.resolvedDatabaseURL)
+        try FileManager.default.createDirectory(at: database.resolvedDatabaseURL, withIntermediateDirectories: false)
+        var cards: [String] = []
+        var warnings: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { _ in Issue.record("Unexpected live typing") },
+            dispatchPaste: { _ in Issue.record("Nothing to paste into"); return true },
+            warning: { warnings.append($0) })
+        controller.dictationOutputTestHooks?.pasteTarget = { .notText }
+        controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Copied, not saved.")
+        }
+        #expect(board.string(forType: .string) == "Copied, not saved.")
+        #expect(warnings == ["Dictation was copied, but could not be saved to History."])
+        #expect(cards.isEmpty, "The card's recent list would hide the History failure")
     }
 
     @Test("A blocked paste keeps the words on the clipboard and shows the Copied card")
