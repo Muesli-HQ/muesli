@@ -34,10 +34,11 @@ enum PasteTargetProbe {
     ]
     /// Controls that never accept pasted text. Generic containers (groups, web
     /// areas, scroll areas, windows) stay `.unknown` because terminals and
-    /// canvases report them for their editable surfaces.
+    /// canvases report them for their editable surfaces. Tables stay `.unknown`
+    /// too: a selected spreadsheet cell (Numbers, Excel) reports AXTable and pastes.
     private static let controlRoles: Set<String> = [
         kAXButtonRole as String, kAXCheckBoxRole as String, kAXListRole as String,
-        kAXOutlineRole as String, kAXTableRole as String, kAXSliderRole as String,
+        kAXOutlineRole as String, kAXSliderRole as String,
         kAXPopUpButtonRole as String, kAXImageRole as String, kAXRadioButtonRole as String,
         kAXMenuButtonRole as String, kAXDisclosureTriangleRole as String, kAXBrowserRole as String,
     ]

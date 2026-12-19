@@ -13,14 +13,15 @@ struct PasteTargetProbeTests {
     }
 
     @Test("Controls and empty focus are not text") func notText() {
-        for role in ["AXButton", "AXCheckBox", "AXList", "AXOutline", "AXTable", "AXSlider", "AXPopUpButton", "AXImage"] {
+        for role in ["AXButton", "AXCheckBox", "AXList", "AXOutline", "AXSlider", "AXPopUpButton", "AXImage"] {
             #expect(PasteTargetProbe.classify(role: role, subrole: nil, selectedRangeSettable: false, focusError: nil) == .notText)
         }
         #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue) == .notText)
     }
 
     @Test("Ambiguous targets keep today's paste") func unknown() {
-        for role in ["AXGroup", "AXWindow", "AXWebArea", "AXScrollArea"] {
+        // A selected spreadsheet cell (Numbers, Excel) reports AXTable and must still paste.
+        for role in ["AXGroup", "AXWindow", "AXWebArea", "AXScrollArea", "AXTable"] {
             #expect(PasteTargetProbe.classify(role: role, subrole: nil, selectedRangeSettable: false, focusError: nil) == .unknown)
         }
         #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .cannotComplete) == .unknown)
