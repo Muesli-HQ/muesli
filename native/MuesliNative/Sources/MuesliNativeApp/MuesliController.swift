@@ -15344,6 +15344,9 @@ public final class MuesliController: NSObject {
     /// microphone is still starting or its words are still being processed:
     /// the indicator shows no cancel control at those moments, and a take from
     /// Shortcuts or the voice-note button has no hotkey session to cancel.
+    /// Escape reaches this through the dictation hotkey's monitor, so it needs
+    /// the dictation hotkey enabled; with it off, those takes end only by their
+    /// own stop.
     private func handleEscapeWithoutHotkeySession() {
         guard dictationState == .preparing || dictationState == .transcribing,
               !interactiveAudioSessionOwnership.computerUseIsActive,

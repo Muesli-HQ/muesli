@@ -113,7 +113,8 @@ final class HotkeyMonitor {
     var onStop: (() -> Void)?
     var onCancel: (() -> Void)?
     /// A bare Escape while this monitor holds no press or session of its own,
-    /// so its owner can cancel work the hotkey no longer holds.
+    /// so its owner can cancel work the hotkey no longer holds. It is heard only
+    /// while the monitor runs, that is, while the dictation hotkey is enabled.
     var onEscapeWithoutSession: (() -> Void)?
     var onToggleStart: (() -> Void)?
     var onToggleStop: (() -> Void)?
