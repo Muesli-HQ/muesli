@@ -31,6 +31,9 @@ struct RecordingIndicatorColors {
     /// The notch's accent, for its edge light.
     let notchAccent: NSColor
 
+    /// Bounded by its inputs: keys are only the seven Appearance presets and
+    /// the saved `recordingColorHex` (there is no free colour picker), so the
+    /// cache and the DEBUG count hold a handful of entries for the process.
     @MainActor private static var cache: [String: RecordingIndicatorColors] = [:]
     #if DEBUG
     /// How often each hex was derived, so tests can see the cache at work.

@@ -16180,6 +16180,9 @@ public final class MuesliController: NSObject {
         pendingDictationStopSessionID = nil
         pendingDictationStopStartedAt = nil
         pendingReleaseSoundSessionID = nil
+        // A cancelled hands-free take must not leave its controls to the next
+        // held press, which would prepare at the hands-free width.
+        indicator.isToggleDictation = false
         setState(.idle)
         resumeMeetingDetectionAfterDictation()
         meetingMonitor.refreshState()

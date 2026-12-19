@@ -1019,6 +1019,15 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(!indicator.isToggleDictation)
         #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
 
+        // Escape on a hands-free take clears its controls, so the next held
+        // press prepares at the held width.
+        #expect(controller.startDictationForShortcuts())
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .recording })
+        #expect(indicator.isToggleDictation)
+        controller.testingDictationAction("cancel")
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+        #expect(!indicator.isToggleDictation, "Cancel leaves no hands-free flag behind")
+
         // A later held take never inherits hands-free controls, even from a
         // flag another path left behind.
         indicator.isToggleDictation = true
