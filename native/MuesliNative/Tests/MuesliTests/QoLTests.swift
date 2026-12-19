@@ -947,6 +947,79 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
+    @Test("Escape cancels a Shortcuts dictation only while its microphone starts or its words are processed",
+          arguments: ["idle", "startup", "recording", "processing"])
+    func escapeCancelsUnheldDictation(phase: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.hasCompletedOnboarding = true
+        config.soundEnabled = false
+        config.enableScreenContext = false
+        config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
+        config.indicatorAnchor = .bottomLeading
+        configStore.save(config)
+        let route = FakeDictationRoute(routeKind: .headphoneLike, preferredInputDeviceID: nil)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
+            dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
+        controller.testingPermissionSnapshot = .init(microphone: true, accessibility: false,
+            inputMonitoring: false, systemAudio: false, screenRecording: false)
+        controller.testingIndicator.presentsWindows = false
+        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        await controller.transcriptionCoordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            try await Task.sleep(for: .seconds(1))
+            return .init(text: "Synthetic note.", segments: [])
+        })
+        let recorder = FakeDictationRecorder()
+        recorder.stopURL = try WavWriter.writeTemporaryWAV(samples: Array(repeating: 0.25, count: 16_000))
+        defer { if let url = recorder.stopURL { try? FileManager.default.removeItem(at: url) } }
+        if phase != "startup" {
+            recorder.onStart = { [weak recorder] in recorder?.onFirstCapturedAudioBuffer?(Date(timeIntervalSinceNow: -1)) }
+        }
+        let manager = DictationAudioSessionManager(recorder: recorder, duckingController: FakeDuckingManager(),
+            routingController: route, queue: DispatchQueue(label: "escape.manager"),
+            eventQueue: DispatchQueue(label: "escape.events"))
+        let monitor = HotkeyMonitorTests.ManualHotkeyScheduler().makeMonitor()
+        controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+        controller.testingInstallDictationIndicatorActions()
+        let indicator = controller.testingIndicator
+        let indicatorCancel = indicator.onCancelDictation
+        var cancels = 0
+        indicator.onCancelDictation = { cancels += 1; indicatorCancel?() }
+        let escape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+
+        if phase != "idle" {
+            #expect(controller.startDictationForShortcuts())
+            let reached: DictationState = phase == "startup" ? .preparing : .recording
+            #expect(try await Self.waitUntil { controller.appState.dictationState == reached })
+        }
+        if phase == "processing" {
+            controller.testingDictationAction("stop")
+            #expect(try await Self.waitUntil { controller.appState.dictationState == .transcribing })
+        }
+        _ = monitor.handleEventForTests(escape)
+        let cancelsHere = phase == "startup" || phase == "processing"
+        #expect(cancels == (cancelsHere ? 1 : 0),
+                "Escape takes the indicator's cancel route only where the indicator shows no cancel")
+        if phase == "startup" {
+            #expect(try await Self.waitUntil(timeout: .milliseconds(500)) { controller.appState.dictationState == .idle })
+            #expect(try await Self.waitUntil(timeout: .seconds(1)) { !manager.hasActiveSession },
+                    "The microphone startup is withdrawn")
+        }
+        if phase == "recording" { controller.testingDictationAction("cancel") }
+        // Let any take left running settle before the controller goes away.
+        _ = try await Self.waitUntil(timeout: .seconds(2)) { controller.appState.dictationState == .idle }
+    }
+
+    @MainActor
     @Test("connecting pill cancels pending startup instead of acting like an active recording")
     func connectingPillCancels() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
