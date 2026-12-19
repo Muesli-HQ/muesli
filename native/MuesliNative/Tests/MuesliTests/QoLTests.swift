@@ -212,6 +212,18 @@ struct IndicatorFrameSizeTests {
             handsFree: false, insertionStopTitle: title, cursorInsertionStopped: true))
     }
 
+    @Test("only a hands-free plain pill eases its width as recording starts")
+    func handsFreeStartEasesWidth() {
+        func duration(plain: Bool = true, handsFree: Bool, widthChanges: Bool) -> TimeInterval {
+            FloatingIndicatorController.preparingToRecordingResizeDuration(
+                plainDictation: plain, handsFree: handsFree, widthChanges: widthChanges)
+        }
+        #expect(duration(handsFree: true, widthChanges: true) == 0.14)
+        #expect(duration(handsFree: false, widthChanges: false) == 0, "Hold keeps its size and snaps as before")
+        #expect(duration(handsFree: true, widthChanges: false) == 0, "Already wide while preparing")
+        #expect(duration(plain: false, handsFree: true, widthChanges: true) == 0, "Quill and Computer Use keep today's snap")
+    }
+
     @Test("default indicator center is right-middle of the screen")
     @MainActor
     func defaultIndicatorCenterUsesScreenMidpoint() {
@@ -754,8 +766,14 @@ struct FloatingIndicatorPointerInteractionTests {
         clickEverywhere()
         #expect(cancels == 0)
         #expect(stops == 0)
-        // An insertion stop draws today's cancel and stop, which act as before.
+        // An insertion stop draws today's cancel and stop, which act as before,
+        // on today's translucent accent rather than the solid surface.
         indicator.setCursorInsertionStopped(true, config: config)
+        let stopped = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+            .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        #expect(stopped.layer?.sublayers?.contains {
+            $0.frame.width > 20 && abs(($0.backgroundColor?.alpha ?? 0) - 0.85) < 0.001 } == true)
+        #expect(abs((stopped.layer?.borderColor?.alpha ?? 0) - 0.16) < 0.001)
         indicator.handleClick(atX: 10)
         #expect(cancels == 1)
         indicator.handleClick(atX: 60)
@@ -769,6 +787,70 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.handleClick(atX: 89)
         #expect(stops == 2)
         indicator.isToggleDictation = false
+    }
+
+    @MainActor
+    @Test("a hands-free start grows from the preparing pill into its controls")
+    func handsFreeStartGrowsIntoControls() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.setDictationState(.preparing, config: config)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(indicator.currentFrame?.size == NSSize(width: 64, height: 22))
+        let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+            .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        func settled() -> Bool {
+            indicator.currentFrame?.size == NSSize(width: 100, height: 22)
+                && pill.subviews.contains { ($0 as? NSTextField)?.stringValue == "\u{2715}" && !$0.isHidden && $0.alphaValue == 1 }
+                && pill.layer?.sublayers?.contains { $0.frame.size == CGSize(width: 14, height: 14) && $0.frame.maxX == 96
+                    && $0.cornerRadius == 7 && $0.opacity == 1 } == true
+        }
+        // Hands-free becomes known as recording starts.
+        indicator.isToggleDictation = true
+        indicator.setDictationState(.recording, config: config)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        while !settled(), clock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(settled())
+        indicator.isToggleDictation = false
+    }
+
+    @MainActor
+    @Test("waiting dots keep the silent height and only breathe their opacity")
+    func waitingDotsStaySilentHeight() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        indicator.setDictationState(.preparing, config: config)
+        let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+            .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        // Sample across several animation ticks: a waiting dot never looks like speech.
+        for _ in 0..<8 {
+            try await Task.sleep(for: .milliseconds(50))
+            let dots = pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
+            #expect(dots.count == 9)
+            for dot in dots {
+                #expect(dot.frame.height == 2.5)
+                let opacity = CGFloat(dot.opacity)
+                if reduceMotion {
+                    #expect(abs(opacity - 0.35) < 0.001)
+                } else {
+                    #expect(opacity >= 0.2 - 0.001 && opacity <= 0.5 + 0.001)
+                }
+            }
+        }
     }
 
     @MainActor
