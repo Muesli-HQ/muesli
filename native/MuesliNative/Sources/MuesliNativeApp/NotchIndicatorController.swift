@@ -1006,8 +1006,12 @@ struct NotchLiveInstructionView: View {
 
 struct NotchIndicatorView: View {
     private static let recordingMark = MenuBarIconRenderer.make()
-    /// Room the finish check takes beside the dots: its 20 pt target and a 4 pt gap.
-    private static let finishSlotWidth: CGFloat = 24
+    /// The design guide's smallest hit region for an icon action.
+    static let controlTarget: CGFloat = 28
+    /// Hands-free cancel and finish sit this far in from the notch's outer edges.
+    private static let controlEdgeInset: CGFloat = 2
+    /// Home's inset at each end of the left wing, as before cancel had a target.
+    private static let homeInset: CGFloat = 7
     /// Where the edge light rests after an activation's brief flare.
     nonisolated static let settledEdgeIntensity = 0.18
 
@@ -1022,6 +1026,31 @@ struct NotchIndicatorView: View {
     /// cancels), cancel and finish hands-free. Meetings keep pause and stop.
     static func dictationControls(handsFree: Bool, recording: Bool, meeting: Bool) -> [NotchDictationControl] {
         recording && handsFree && !meeting ? [.cancel, .finish] : []
+    }
+
+    /// Plain dictation's hit targets, each in its own wing's coordinates.
+    struct PlainTargets: Equatable {
+        /// Opens Home; it starts after cancel while cancel is shown.
+        var home: CGRect
+        /// Hands-free cancel, at the left wing's outer edge.
+        var cancel: CGRect
+        /// Hands-free finish, at the right wing's outer edge.
+        var finish: CGRect
+    }
+
+    /// Cancel and finish each get a full-height target at least 28 pt square,
+    /// and Home gives way to cancel, so no two targets overlap. The mark, the
+    /// glyphs and the dots keep their places; only cancel moves, to mirror finish.
+    static func plainTargets(in geometry: NotchIndicatorGeometry, showsCancel: Bool) -> PlainTargets {
+        let height = geometry.cutout.height
+        let controlHeight = max(controlTarget, height)
+        let cancel = CGRect(x: controlEdgeInset, y: 0, width: controlTarget, height: controlHeight)
+        let homeStart = showsCancel ? cancel.maxX : homeInset
+        let home = CGRect(x: homeStart, y: 0,
+                          width: max(0, geometry.leftWingWidth - homeInset - homeStart), height: height)
+        let finish = CGRect(x: geometry.rightWingWidth - controlEdgeInset - controlTarget, y: 0,
+                            width: controlTarget, height: controlHeight)
+        return PlainTargets(home: home, cancel: cancel, finish: finish)
     }
 
     let geometry: NotchIndicatorGeometry
@@ -1120,8 +1149,13 @@ struct NotchIndicatorView: View {
                 Color.black.frame(width: geometry.cutout.width).allowsHitTesting(false).accessibilityHidden(true)
                 Group {
                     if plainDictation && active {
-                        // Hands-free finishes here; cancel stays in the wing's menu.
-                        Button(action: onStopRecording) { finishMark }
+                        // Hands-free finishes here, across the wing it has to
+                        // itself; cancel stays in the wing's menu.
+                        Button(action: onStopRecording) {
+                            finishMark
+                                .frame(width: geometry.rightWingWidth, height: geometry.cutout.height)
+                                .contentShape(Rectangle())
+                        }
                             .accessibilityLabel("Finish dictation")
                             .help("Finish dictation")
                             .modifier(NotchControlFade(visible: plainControls.contains(.finish)))
@@ -1279,27 +1313,31 @@ struct NotchIndicatorView: View {
     }
 
     /// The pill's finish check: a white disc with the check cut out of it.
+    /// Each caller gives it a target.
     private var finishMark: some View {
         Image(systemName: "checkmark")
             .font(.system(size: 7, weight: .heavy))
             .foregroundStyle(.black)
             .frame(width: 14, height: 14)
             .background(Circle().fill(.white))
-            .frame(width: 20, height: 22)
-            .contentShape(Rectangle())
     }
 
     /// The mark alone. Hands-free puts cancel on the left, as the pill does,
     /// which leaves the right wing room for the dots and the finish check.
+    /// Cancel has its own target and Home's begins where it ends.
     private var plainLeftWing: some View {
-        ZStack(alignment: .leading) {
+        let targets = Self.plainTargets(in: geometry, showsCancel: plainControls.contains(.cancel))
+        return ZStack(alignment: .leading) {
             Button(action: onOpenHome) {
                 Image(nsImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
-                    .frame(maxWidth: .infinity, minHeight: geometry.cutout.height)
+                    // The mark stays at the wing's centre while Home's target gives way to cancel.
+                    .offset(x: geometry.leftWingWidth / 2 - targets.home.midX)
+                    .frame(width: targets.home.width, height: targets.home.height)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("\(title). Open muesli home")
             .help("Open muesli home")
+            .padding(.leading, targets.home.minX)
             Button(action: onCancel) {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
                     .frame(width: 22, height: 22)
@@ -1308,26 +1346,30 @@ struct NotchIndicatorView: View {
                                                      startPoint: .top, endPoint: .bottom))
                     }
                     .overlay { Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
-                    .contentShape(Circle())
+                    .frame(width: targets.cancel.width, height: targets.cancel.height)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Cancel dictation")
             .help("Cancel · Esc")
+            .padding(.leading, targets.cancel.minX)
             .modifier(NotchControlFade(visible: plainControls.contains(.cancel)))
         }
-        .padding(.horizontal, 7)
-        .frame(width: geometry.leftWingWidth)
+        .frame(width: geometry.leftWingWidth, alignment: .leading)
     }
 
-    /// Voice dots, then the finish check hands-free. The dots glide aside
-    /// for the check instead of jumping.
+    /// Voice dots, then the finish check hands-free in its own target. The
+    /// dots glide aside for the check instead of jumping.
     private var plainRightWing: some View {
         let showsFinish = plainControls.contains(.finish)
-        return ZStack(alignment: .trailing) {
+        let finish = Self.plainTargets(in: geometry, showsCancel: false).finish
+        let dotsPadding: CGFloat = 6
+        return ZStack(alignment: .leading) {
             Group {
                 if showsWaveform {
+                    // The dots end where finish's target begins.
                     NotchWaveform(power: power, scrolling: false, reduceMotion: reduceMotion, accent: accent,
                                   activity: recording ? nil : waveformActivity, voiceDots: true,
-                                  trailingInset: showsFinish ? Self.finishSlotWidth : 0)
+                                  trailingInset: showsFinish ? geometry.rightWingWidth - dotsPadding - finish.minX : 0)
                         .frame(height: min(20, geometry.cutout.height - 8))
                 } else if active {
                     ProgressView().controlSize(.mini).tint(Color(nsColor: accent))
@@ -1337,12 +1379,17 @@ struct NotchIndicatorView: View {
             }
             .frame(maxWidth: .infinity)
             .accessibilityHidden(true)
-            Button(action: onStopRecording) { finishMark }
-                .accessibilityLabel("Finish dictation")
-                .help("Finish dictation")
-                .modifier(NotchControlFade(visible: showsFinish))
+            .padding(.horizontal, dotsPadding)
+            Button(action: onStopRecording) {
+                finishMark
+                    .frame(width: finish.width, height: finish.height)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Finish dictation")
+            .help("Finish dictation")
+            .padding(.leading, finish.minX)
+            .modifier(NotchControlFade(visible: showsFinish))
         }
-        .padding(.horizontal, 6)
         .frame(width: geometry.rightWingWidth)
     }
 }
