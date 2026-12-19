@@ -713,6 +713,8 @@ struct FloatingIndicatorPointerInteractionTests {
         var cancels = 0, stops = 0
         indicator.onCancelDictation = { cancels += 1 }
         indicator.onStopToggleDictation = { stops += 1 }
+        // Computer Use keeps its labelled pill and its click actions.
+        indicator.instructionMode = .computerUse
         indicator.microphoneStartupPending = true
         indicator.setPreparingWaveformWaiting(config: config)
         indicator.handleClick(atX: 60)
@@ -722,6 +724,83 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.setState(.recording, config: config)
         indicator.handleClick(atX: 60)
         #expect(stops == 1)
+    }
+
+    @MainActor
+    @Test("a held plain dictation pill ignores clicks; hands-free and insertion stops keep their controls")
+    func heldPillIgnoresClicks() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        var cancels = 0, stops = 0
+        indicator.onCancelDictation = { cancels += 1 }
+        indicator.onStopToggleDictation = { stops += 1 }
+        func clickEverywhere() {
+            for x in [CGFloat(4), 10, 29, 32, 50, 60] { indicator.handleClick(atX: x) }
+            indicator.handleClick()
+            indicator.handleOptionClick()
+        }
+        // No control is drawn, so nothing is clickable: Esc still cancels.
+        indicator.microphoneStartupPending = true
+        indicator.setDictationState(.preparing, config: config)
+        clickEverywhere()
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.recording, config: config)
+        clickEverywhere()
+        #expect(cancels == 0)
+        #expect(stops == 0)
+        // An insertion stop draws today's cancel and stop, which act as before.
+        indicator.setCursorInsertionStopped(true, config: config)
+        indicator.handleClick(atX: 10)
+        #expect(cancels == 1)
+        indicator.handleClick(atX: 60)
+        #expect(stops == 1)
+        indicator.setCursorInsertionStopped(false, config: config)
+        // Hands-free: cancel on the left, finish on the right.
+        indicator.isToggleDictation = true
+        indicator.setDictationState(.recording, config: config)
+        indicator.handleClick(atX: 10)
+        #expect(cancels == 2)
+        indicator.handleClick(atX: 89)
+        #expect(stops == 2)
+        indicator.isToggleDictation = false
+    }
+
+    @MainActor
+    @Test("only a finished plain dictation shrinks as it fades")
+    func onlyPlainDictationShrinksOnExit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        func pill() throws -> HoverIndicatorView {
+            try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        }
+        let scale: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0.94
+        // Let each pill finish fading in so its exit dissolves rather than cuts.
+        indicator.setDictationState(.recording, config: config)
+        try await Task.sleep(for: .milliseconds(250))
+        let dictation = try pill()
+        indicator.setDictationState(.idle, config: config)
+        #expect(dictation.layer?.transform.m11 == scale)
+        #expect(dictation.layer?.transform.m22 == scale)
+
+        indicator.setMeetingRecording(true, config: config)
+        try await Task.sleep(for: .milliseconds(250))
+        let meeting = try pill()
+        indicator.setMeetingRecording(false, config: config)
+        #expect(meeting.window != nil)
+        #expect(CATransform3DIsIdentity(try #require(meeting.layer?.transform)))
     }
 
     @MainActor
@@ -866,8 +945,14 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.setDictationState(.transcribing, config: config)
         #expect(indicator.compactTranscribing)
         #expect(finish(handsFree) == nil)
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(indicator.currentFrame?.size == NSSize(width: 64, height: 22))
+        // A loaded main actor can delay AppKit's animation steps; wait for the end state.
+        let collapsed = NSSize(width: 64, height: 22)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        while indicator.currentFrame?.size != collapsed || showsCancel(handsFree), clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(indicator.currentFrame?.size == collapsed)
         #expect(!showsCancel(handsFree))
         indicator.isToggleDictation = false
     }

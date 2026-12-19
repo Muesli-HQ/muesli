@@ -352,7 +352,7 @@ final class FloatingIndicatorController: NSObject {
     private var meetingDiscardButton: NSButton?
     private var meetingStopButton: NSButton?
     private var computerUseStopButton: NSButton?
-    static let defaultTranscribingTitle = "Transcribing"
+    nonisolated static let defaultTranscribingTitle = "Transcribing"
     private var transcribingTitle = defaultTranscribingTitle
     /// Quill, Computer Use and meeting work explain a slow microphone startup
     /// after this delay. Plain dictation keeps its waiting dots however long it takes.
@@ -372,6 +372,9 @@ final class FloatingIndicatorController: NSObject {
     private var barLevels: [(amplitude: CGFloat, opacity: CGFloat)] = []
     /// Plain dictation draws voice dots; other work keeps the five bars.
     private var drawsVoiceDots = false
+    /// Whether the panel last laid out a plain dictation activity, whose exit
+    /// also shrinks. Read after `setState(.idle)` has reset the activity.
+    private var pillShowsPlainDictation = false
     private var instructionTranscriptText: String?
     private var instructionTranscriptShowsProgress = false
     private var loadingSpinner: NSProgressIndicator?
@@ -601,6 +604,7 @@ final class FloatingIndicatorController: NSObject {
     }
 
     func handleClick(atX x: CGFloat? = nil) {
+        guard !ignoresPointerActions else { return }
         if state == .preparing, microphoneStartupPending {
             onCancelDictation?()
             return
@@ -718,6 +722,7 @@ final class FloatingIndicatorController: NSObject {
     }
 
     func handleOptionClick() {
+        guard !ignoresPointerActions else { return }
         if hasDictationOverlap {
             onCancelDictation?()
         } else if isMeetingRecording, state == .recording {
@@ -1031,6 +1036,12 @@ final class FloatingIndicatorController: NSObject {
         !isPlainDictation || isToggleDictation || cursorInsertionStopped
     }
 
+    /// Plain dictation answers clicks only while it draws its controls, so a
+    /// preparing or held pill has no invisible actions. Esc still cancels.
+    private var ignoresPointerActions: Bool {
+        isPlainDictation && (state == .preparing || (state == .recording && !recordingShowsControls))
+    }
+
     /// The solid surface: plain dictation from press to dismissal, and the
     /// Classic idle pill. Everything else keeps today's glass and tint.
     private func usesSolidSurface(_ state: DictationState, config: AppConfig) -> Bool {
@@ -1070,9 +1081,9 @@ final class FloatingIndicatorController: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.microphoneStartupLabelDelay, execute: work)
     }
 
-    /// Dissolve a panel the controller has already released. Its pill shrinks
-    /// slightly toward its centre as it fades, unless Reduce Motion is on.
-    private static func fadeOutAndClose(_ panel: NSPanel, content: NSView?) {
+    /// Dissolve a panel the controller has already released. A `shrinking`
+    /// view scales slightly toward its centre as it fades, unless Reduce Motion is on.
+    private static func fadeOutAndClose(_ panel: NSPanel, shrinking content: NSView?) {
         panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
         if !reducesMotion, let layer = content?.layer {
@@ -1263,6 +1274,7 @@ final class FloatingIndicatorController: NSObject {
             createPanel(config: config)
         }
         guard let panel, let contentView, let iconLabel, let textLabel else { return }
+        pillShowsPlainDictation = state != .idle && isPlainDictation
 
         // The bars persist from preparing through compact transcribing; only
         // their motion changes. Every other exit from those states retires them.
@@ -2005,10 +2017,11 @@ final class FloatingIndicatorController: NSObject {
         isDragging = false
         preservesCollapsedLeftEdge = false
         if let retiringPanel {
-            Self.fadeOutAndClose(retiringPanel, content: contentView)
+            Self.fadeOutAndClose(retiringPanel, shrinking: pillShowsPlainDictation ? contentView : nil)
         } else {
             panel?.close()
         }
+        pillShowsPlainDictation = false
         panel = nil
         meetingDiscardButton = nil
         meetingStopButton = nil
