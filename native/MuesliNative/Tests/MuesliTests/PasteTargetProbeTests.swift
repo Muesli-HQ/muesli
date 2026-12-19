@@ -48,6 +48,28 @@ struct PasteTargetProbeTests {
         #expect(PasteTargetProbe.classify(role: "AXTextField", subrole: "AXSearchField", selectedRangeSettable: false, focusError: nil) == .text)
     }
 
+    /// Review finding: launcher panels (Raycast, Alfred, Spotlight) take the keyboard
+    /// focus without becoming frontmost. Only agreeing evidence skips the paste.
+    @Test("Keyboard focus in another app decides; only agreement skips the paste")
+    func combinesFrontmostAndKeyboardFocus() {
+        // A launcher's search field over Finder with a file selected.
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: .text, samePid: false) == .text)
+        #expect(PasteTargetProbe.combine(frontmost: .text, systemWide: .text, samePid: false) == .text)
+        // Disagreement keeps today's paste.
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: .unknown, samePid: false) == .unknown)
+        #expect(PasteTargetProbe.combine(frontmost: .text, systemWide: .notText, samePid: false) == .unknown)
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: .unknown, samePid: true) == .unknown)
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: .text, samePid: true) == .unknown)
+        #expect(PasteTargetProbe.combine(frontmost: .text, systemWide: .notText, samePid: true) == .unknown)
+        // Both sources agree there is nothing to type into.
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: .notText, samePid: true) == .notText)
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: .notText, samePid: false) == .notText)
+        // No keyboard-focus evidence: never skip the paste on the frontmost answer alone.
+        #expect(PasteTargetProbe.combine(frontmost: .text, systemWide: nil, samePid: true) == .text)
+        #expect(PasteTargetProbe.combine(frontmost: .unknown, systemWide: nil, samePid: true) == .unknown)
+        #expect(PasteTargetProbe.combine(frontmost: .notText, systemWide: nil, samePid: true) == .unknown)
+    }
+
     @Test("Ages read as just now, minutes, hours, then a date")
     func ages() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
