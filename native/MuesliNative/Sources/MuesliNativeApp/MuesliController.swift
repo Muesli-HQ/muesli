@@ -15370,14 +15370,13 @@ public final class MuesliController: NSObject {
     }
 
     private func activateDictationRecordingIndicator() {
+        // Publish hands-free before the single recording render, so neither
+        // surface draws hold-style controls for one pass and then redraws.
         if hotkeyMonitor.isToggleRecording {
-            setState(.recording)
-            indicator.setToggleDictation(true, config: config)
-            indicator.setRecordingWaveformLevel(config: config)
-        } else {
-            setState(.recording)
-            indicator.setRecordingWaveformLevel(config: config)
+            indicator.isToggleDictation = true
         }
+        setState(.recording)
+        indicator.setRecordingWaveformLevel(config: config)
         indicator.powerProvider = { [weak self] in
             self?.dictationAudioSessionManager.currentPower() ?? -160
         }

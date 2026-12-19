@@ -465,6 +465,35 @@ struct NotchIndicatorTests {
         #expect(!indicator.cursorInsertionStopped)
     }
 
+    @Test("Notch keeps its waveform from preparing through processing, like the pill")
+    @MainActor
+    func waveformPersistsAcrossDictation() async throws {
+        _ = try #require(NSScreen.main)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        let notch = makeNotch()
+        let indicator = FloatingIndicatorController(configStore: store, notchIndicator: notch)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        var config = AppConfig()
+        config.indicatorAnchor = .notch
+        store.save(config)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(notch.waveformActivity == .waiting)
+        indicator.setDictationState(.recording, config: config)
+        #expect(notch.waveformActivity == nil, "Recording draws live levels")
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(notch.waveformActivity == .processing)
+        indicator.setTranscribingTitle("Parsing command", config: config)
+        #expect(notch.waveformActivity == nil, "Custom statuses keep the spinner")
+        indicator.setDictationState(.idle, config: config)
+        #expect(notch.waveformActivity == nil)
+        // Dismissal dissolves, then releases the panel.
+        for _ in 0..<100 where notch.isVisible { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!notch.isVisible)
+        indicator.setDictationState(.recording, config: config)
+        #expect(notch.isVisible, "A new activity is not hidden by the previous dissolve")
+    }
+
     @Test("Idle feedback uses the selected notch and retains its message",
           arguments: [NotchStatus.loading, .warning, .success, .cursor])
     @MainActor

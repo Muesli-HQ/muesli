@@ -204,6 +204,8 @@ final class NotchIndicatorController {
     private var title = "Ready"
     private var detail = ""
     private var recording = false
+    /// Bars shown while preparing or processing, matching the floating pill.
+    private(set) var waveformActivity: IndicatorWaveformDynamics.SyntheticActivity?
     private(set) var insertionStopReason: BufferedDictationInsertionStopReason?
     private var paused = false
     private var meeting = false
@@ -434,7 +436,8 @@ final class NotchIndicatorController {
               accent: NSColor, instruction: String? = nil, instructionStatus: String = "",
               appName: String = "", appIcon: NSImage? = nil, question: ComputerUseQuestionSession? = nil,
               toolResults: [NotchToolResult] = [], status: NotchStatus? = nil,
-              meetingStatus: String? = nil, insertionStopReason: BufferedDictationInsertionStopReason? = nil, renderImmediately: Bool = true) -> Bool {
+              meetingStatus: String? = nil, insertionStopReason: BufferedDictationInsertionStopReason? = nil,
+              waveformActivity: IndicatorWaveformDynamics.SyntheticActivity? = nil, renderImmediately: Bool = true) -> Bool {
         guard let geometry = resolveGeometry(screen) else { hide(); return false }
         if !recording { cancelRecordingPanelCheck() }
         let continuesStatus = status != nil && self.status == status && isVisible
@@ -477,6 +480,7 @@ final class NotchIndicatorController {
         self.detail = detail
         self.meetingStatus = meetingStatus
         self.recording = recording
+        self.waveformActivity = recording || !active || status != nil ? nil : waveformActivity
         self.insertionStopReason = recording && !meeting ? insertionStopReason : nil
         self.paused = paused
         if !meeting || !recording {
@@ -562,15 +566,18 @@ final class NotchIndicatorController {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.visibility.active,
                       self.visibility.dismissAt == deadline else { return }
-                self.hide()
+                self.hide(fadingOut: true)
             }
             dismissActivity = work
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow), execute: work)
         }
     }
 
-    func hide(reason: String = #function) {
+    /// `fadingOut` dissolves a finished activity. The panel is released at once,
+    /// so a new activity builds a fresh one instead of racing the fade.
+    func hide(reason: String = #function, fadingOut: Bool = false) {
         cancelRecordingPanelCheck()
+        waveformActivity = nil
         clearanceTask?.cancel()
         closeMeetingTranscript(renderImmediately: false)
         transcriptDismissed = false
@@ -592,6 +599,22 @@ final class NotchIndicatorController {
         dismissActivity = nil
         visibility = NotchActivityVisibility()
         completionID = 0
+        if fadingOut, let retiring = panel, retiring.isVisible,
+           retiring.contentView is NSHostingView<NotchIndicatorView> {
+            panel = nil
+            retiring.ignoresMouseEvents = true
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = FloatingIndicatorController.exitFadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                retiring.animator().alphaValue = 0
+            } completionHandler: {
+                retiring.orderOut(nil)
+                // Releasing the hosted view cancels waveform/activation tasks.
+                retiring.contentView = nil
+                retiring.close()
+            }
+            return
+        }
         panel?.orderOut(nil)
         // Releasing the hosted view cancels waveform/activation tasks while hidden.
         panel?.contentView = nil
@@ -722,7 +745,8 @@ final class NotchIndicatorController {
             hasInstruction: instruction != nil || question != nil, expanded: expanded, requiresReview: requiresReview, outcome: outcome, isStatus: status != nil || quillAnswer != nil, isQuillAnswer: quillAnswer != nil,
             onToggleInstruction: { [weak self] in self?.toggleInstructionExpansion() },
             power: { [weak self] in self?.powerProvider?() ?? -160 },
-            onHover: { [weak self] in self?.setMeetingTranscriptHovered($0) })
+            onHover: { [weak self] in self?.setMeetingTranscriptHovered($0) },
+            waveformActivity: waveformActivity)
         if let hosting = panel.contentView as? NSHostingView<NotchIndicatorView> {
             hosting.rootView = view
         } else {
@@ -995,8 +1019,15 @@ private struct NotchIndicatorView: View {
     let onToggleInstruction: () -> Void
     let power: () -> Float
     var onHover: (Bool) -> Void = { _ in }
+    var waveformActivity: IndicatorWaveformDynamics.SyntheticActivity? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Live bars while recording; synthetic bars while preparing or processing,
+    /// so the waveform persists from press to dismissal like the floating pill.
+    private var showsWaveform: Bool {
+        (recording && !paused) || (active && waveformActivity != nil && outcome == nil && !isStatus)
+    }
     @State private var edgeIntensity = 0.18
 
     private var silhouette: UnevenRoundedRectangle {
@@ -1037,8 +1068,9 @@ private struct NotchIndicatorView: View {
                     HStack(spacing: 5) {
                         Image(nsImage: recording && !paused ? (Self.recordingMark ?? icon) : icon)
                             .resizable().scaledToFit().frame(width: 16, height: 16)
-                        if recording && !paused && geometry.leftWingWidth >= 38 {
-                            NotchWaveform(power: power, scrolling: handsFree, reduceMotion: reduceMotion, accent: accent)
+                        if showsWaveform && geometry.leftWingWidth >= 38 {
+                            NotchWaveform(power: power, scrolling: handsFree, reduceMotion: reduceMotion, accent: accent,
+                                          activity: recording ? nil : waveformActivity)
                                 .frame(width: min(48, geometry.leftWingWidth - 29), height: 18)
                         }
                     }
@@ -1108,8 +1140,9 @@ private struct NotchIndicatorView: View {
 
                 HStack(spacing: 4) {
                     Group {
-                        if recording && !paused {
-                            NotchWaveform(power: power, scrolling: handsFree, reduceMotion: reduceMotion, accent: accent)
+                        if showsWaveform {
+                            NotchWaveform(power: power, scrolling: handsFree, reduceMotion: reduceMotion, accent: accent,
+                                          activity: recording ? nil : waveformActivity)
                                 .frame(width: waveformWidth,
                                        height: min(20, geometry.cutout.height - 8))
                         } else if paused {
@@ -1206,10 +1239,13 @@ struct NotchWaveform: NSViewRepresentable {
     let scrolling: Bool
     let reduceMotion: Bool
     let accent: NSColor
+    /// Nil draws live audio levels.
+    var activity: IndicatorWaveformDynamics.SyntheticActivity? = nil
 
     func makeNSView(context: Context) -> NotchWaveformView { NotchWaveformView() }
     func updateNSView(_ view: NotchWaveformView, context: Context) {
-        view.configure(power: power, scrolling: scrolling, reduceMotion: reduceMotion, accent: accent)
+        view.configure(power: power, scrolling: scrolling, reduceMotion: reduceMotion, accent: accent,
+                       activity: activity)
     }
     static func dismantleNSView(_ view: NotchWaveformView, coordinator: ()) { view.stop() }
 }
@@ -1224,6 +1260,9 @@ final class NotchWaveformView: NSView {
     private var smoothed: CGFloat = 0
     private var samples = Array(repeating: CGFloat(0), count: 15)
     private var nextSample = 0
+    private(set) var activity: IndicatorWaveformDynamics.SyntheticActivity?
+    private var activityStartedAt = Date()
+    private var syntheticLevels = Array(repeating: (amplitude: CGFloat(0), opacity: CGFloat(1)), count: 15)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1242,8 +1281,19 @@ final class NotchWaveformView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(power: @escaping () -> Float, scrolling: Bool, reduceMotion: Bool, accent: NSColor) {
+    func configure(power: @escaping () -> Float, scrolling: Bool, reduceMotion: Bool, accent: NSColor,
+                   activity: IndicatorWaveformDynamics.SyntheticActivity? = nil) {
         self.power = power
+        if self.activity != activity {
+            if self.activity == nil {
+                // Start synthetic motion from the bars currently drawn.
+                for (index, bar) in bars.enumerated() {
+                    syntheticLevels[index] = (max(0, (bar.frame.height - 3) / 11), CGFloat(bar.opacity))
+                }
+            }
+            self.activity = activity
+            activityStartedAt = Date()
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for bar in bars {
@@ -1303,14 +1353,29 @@ final class NotchWaveformView: NSView {
     private func drawBars() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let isStanding = !scrolling || reduceMotion
+        // Synthetic bars always stand: they describe activity, not a level history.
+        let isStanding = !scrolling || reduceMotion || activity != nil
         let count = isStanding ? 7 : bars.count
+        let elapsed = CGFloat(Date().timeIntervalSince(activityStartedAt))
         for (index, bar) in bars.enumerated() {
             bar.isHidden = index >= count
             guard index < count else { continue }
-            let amplitude = scrolling && !reduceMotion
-                ? samples[(nextSample + index) % samples.count]
-                : smoothed * IndicatorWaveformDynamics.standingWeight(index: index, count: count)
+            let amplitude: CGFloat
+            if let activity {
+                let target = IndicatorWaveformDynamics.syntheticBar(
+                    activity, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+                let level = (
+                    amplitude: IndicatorWaveformDynamics.approach(syntheticLevels[index].amplitude, target.amplitude),
+                    opacity: IndicatorWaveformDynamics.approach(syntheticLevels[index].opacity, target.opacity))
+                syntheticLevels[index] = level
+                amplitude = level.amplitude
+                bar.opacity = Float(level.opacity)
+            } else {
+                amplitude = scrolling && !reduceMotion
+                    ? samples[(nextSample + index) % samples.count]
+                    : smoothed * IndicatorWaveformDynamics.standingWeight(index: index, count: count)
+                bar.opacity = 1
+            }
             if isStanding {
                 bar.frame = IndicatorWaveformDynamics.standingBarFrame(
                     index: index, count: count, amplitude: amplitude, bounds: bounds)

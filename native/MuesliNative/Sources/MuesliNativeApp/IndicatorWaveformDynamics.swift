@@ -34,4 +34,41 @@ enum IndicatorWaveformDynamics {
         let fraction = position - CGFloat(lower)
         return profile[lower] + (profile[lower + 1] - profile[lower]) * fraction
     }
+
+    /// Bars shown while no live audio level is drawn. The same bars persist
+    /// from key press to dismissal, so surfaces change motion, not shape.
+    enum SyntheticActivity: Equatable {
+        /// The microphone is opening: bars breathe in place.
+        case waiting
+        /// Speech is being turned into text: bars rest low while a soft
+        /// highlight glides back and forth.
+        case processing
+    }
+
+    /// One processing sweep, out and back.
+    static let processingSweepPeriod: CGFloat = 1.1
+
+    /// Amplitude (0...1) and opacity for a synthetic bar. Reduce Motion holds
+    /// both activities still instead of animating them.
+    static func syntheticBar(_ activity: SyntheticActivity, index: Int, count: Int,
+                             elapsed: CGFloat, reduceMotion: Bool) -> (amplitude: CGFloat, opacity: CGFloat) {
+        let weight = standingWeight(index: index, count: count)
+        switch activity {
+        case .waiting:
+            guard !reduceMotion else { return (0.28 + 0.22 * weight, 0.56) }
+            let wave = sin(elapsed * 5.8 + CGFloat(index) * 0.72) + 1
+            return (0.28 + wave * 0.22 * weight, 0.38 + wave * 0.18)
+        case .processing:
+            guard !reduceMotion, count > 1 else { return (0.12, 0.6) }
+            let progress = (1 - cos(elapsed * 2 * .pi / processingSweepPeriod)) / 2
+            let distance = abs(CGFloat(index) - CGFloat(count - 1) * progress)
+            let highlight = max(0, 1 - distance / max(1.2, CGFloat(count) * 0.3))
+            return (0.12 + 0.2 * highlight * weight, 0.32 + 0.63 * highlight)
+        }
+    }
+
+    /// Ease toward a target each frame so mode changes never jump.
+    static func approach(_ current: CGFloat, _ target: CGFloat, rate: CGFloat = 0.35) -> CGFloat {
+        current + (target - current) * rate
+    }
 }
