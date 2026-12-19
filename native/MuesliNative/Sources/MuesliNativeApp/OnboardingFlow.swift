@@ -133,8 +133,19 @@ enum OnboardingFlow {
         previousUseCase: OnboardingUseCase,
         permissions: OnboardingPermissionSnapshot
     ) -> Bool {
-        previousUseCase == .voiceNotes
+        previousUseCase.includesVoiceNotes
+            && !previousUseCase.includesDictation
             && OnboardingPermissionGate.hasRequiredDictationPermissions(permissions)
+    }
+
+    static func reclassifiedDictationUseCase(
+        from previousUseCase: OnboardingUseCase
+    ) -> OnboardingUseCase {
+        OnboardingUseCase.from(
+            capabilities: previousUseCase.capabilities
+                .subtracting([.voiceNotes])
+                .union([.dictation])
+        )
     }
 
     static func shouldStartDictationTestMonitor(

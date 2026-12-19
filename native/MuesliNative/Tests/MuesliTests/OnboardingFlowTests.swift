@@ -313,7 +313,7 @@ struct OnboardingFlowTests {
         ))
     }
 
-    @Test("automatic dictation reclassification applies only to legacy Voice Notes")
+    @Test("automatic dictation reclassification applies to all voice-note-only onboarding workflows")
     func voiceNoteReclassificationPolicy() {
         let granted = OnboardingPermissionSnapshot(
             microphone: true,
@@ -323,21 +323,113 @@ struct OnboardingFlowTests {
             screenRecording: false
         )
 
-        #expect(OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
-            previousUseCase: .voiceNotes,
-            permissions: granted
-        ))
-        #expect(!OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
-            previousUseCase: .voiceNotesAndMeetings,
-            permissions: granted
-        ))
+        let voiceNotesAndTimeTurner = OnboardingUseCase.from(capabilities: [.voiceNotes, .timeTurner])
+        let voiceNotesMeetingsTimeTurner = OnboardingUseCase.from(capabilities: [.voiceNotes, .meetings, .timeTurner])
+        let upgradeCases: [(OnboardingUseCase, OnboardingUseCase)] = [
+            (.voiceNotes, .dictation),
+            (.voiceNotesAndMeetings, .dictationAndMeetings),
+            (voiceNotesAndTimeTurner, OnboardingUseCase.from(capabilities: [.dictation, .timeTurner])),
+            (voiceNotesMeetingsTimeTurner, OnboardingUseCase.from(capabilities: [.dictation, .meetings, .timeTurner])),
+        ]
+        for (source, expected) in upgradeCases {
+            #expect(OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
+                previousUseCase: source,
+                permissions: granted
+            ))
+            #expect(OnboardingFlow.reclassifiedDictationUseCase(from: source) == expected)
+        }
 
-        var missingAccessibility = granted
-        missingAccessibility.accessibility = false
-        #expect(!OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
-            previousUseCase: .voiceNotes,
-            permissions: missingAccessibility
-        ))
+        let unchangedCases: [OnboardingUseCase] = [
+            .dictation,
+            .dictationAndMeetings,
+            .meetings,
+            .voiceNotesAndDictation,
+            .everything,
+        ]
+        for useCase in unchangedCases {
+            #expect(!OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
+                previousUseCase: useCase,
+                permissions: granted
+            ))
+        }
+
+        for missing in [
+            OnboardingPermissionSnapshot(microphone: false, accessibility: true, inputMonitoring: true, systemAudio: false, screenRecording: false),
+            OnboardingPermissionSnapshot(microphone: true, accessibility: false, inputMonitoring: true, systemAudio: false, screenRecording: false),
+            OnboardingPermissionSnapshot(microphone: true, accessibility: true, inputMonitoring: false, systemAudio: false, screenRecording: false),
+        ] {
+            #expect(!OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
+                previousUseCase: .voiceNotes,
+                permissions: missing
+            ))
+            #expect(!OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
+                previousUseCase: .voiceNotesAndMeetings,
+                permissions: missing
+            ))
+        }
+    }
+
+    @Test("reclassifyVoiceNotesAsDictationIfReady upgrades voice_notes_and_meetings and ignores incomplete onboarding")
+    @MainActor
+    func reclassifyVoiceNotesAndMeetingsPersistsDictationAndMeetings() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-reclassify-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+
+        var completedConfig = AppConfig()
+        completedConfig.hasCompletedOnboarding = true
+        completedConfig.onboardingUseCase = OnboardingUseCase.voiceNotesAndMeetings.rawValue
+        configStore.save(completedConfig)
+
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store,
+            configStore: configStore
+        )
+
+        controller.reclassifyVoiceNotesAsDictationIfReady(
+            microphoneGranted: true,
+            accessibilityGranted: false,
+            inputMonitoringGranted: true
+        )
+        #expect(controller.config.resolvedOnboardingUseCase == .voiceNotesAndMeetings)
+        #expect(configStore.load().resolvedOnboardingUseCase == .voiceNotesAndMeetings)
+
+        controller.reclassifyVoiceNotesAsDictationIfReady(
+            microphoneGranted: true,
+            accessibilityGranted: true,
+            inputMonitoringGranted: true
+        )
+        #expect(controller.config.resolvedOnboardingUseCase == .dictationAndMeetings)
+        #expect(configStore.load().resolvedOnboardingUseCase == .dictationAndMeetings)
+
+        let incompleteDirectory = directory.appendingPathComponent("incomplete")
+        try FileManager.default.createDirectory(at: incompleteDirectory, withIntermediateDirectories: true)
+        let incompleteStore = DictationStore(databaseURL: incompleteDirectory.appendingPathComponent("muesli.db"))
+        try incompleteStore.migrateIfNeeded()
+        let incompleteConfigStore = makeTestConfigStore(supportDirectory: incompleteDirectory)
+
+        var incompleteConfig = AppConfig()
+        incompleteConfig.hasCompletedOnboarding = false
+        incompleteConfig.onboardingUseCase = OnboardingUseCase.voiceNotesAndMeetings.rawValue
+        incompleteConfigStore.save(incompleteConfig)
+
+        let incompleteController = MuesliController(
+            runtime: RuntimePaths(repoRoot: incompleteDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: incompleteStore,
+            configStore: incompleteConfigStore
+        )
+        incompleteController.reclassifyVoiceNotesAsDictationIfReady(
+            microphoneGranted: true,
+            accessibilityGranted: true,
+            inputMonitoringGranted: true
+        )
+        #expect(incompleteController.config.resolvedOnboardingUseCase == .voiceNotesAndMeetings)
+        #expect(incompleteConfigStore.load().resolvedOnboardingUseCase == .voiceNotesAndMeetings)
     }
 
     @Test("dictation monitor stops and cancels active testing when readiness is lost")
