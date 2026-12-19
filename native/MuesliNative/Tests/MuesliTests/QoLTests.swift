@@ -426,6 +426,8 @@ struct IndicatorFrameSizeTests {
         #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0) == (2.5, 0.35, false))
         #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0.06) == (2.5, 0.35, false))
         #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 1) == (14, 1, true))
+        #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0.07).voiced)
+        #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0.5) == (8.25, 1, true))
         #expect(IndicatorWaveformDynamics.dotFrame(index: 0, count: 9, height: 2.5,
             bounds: CGRect(x: 0, y: 0, width: 64, height: 22)).minX == 10.75)
     }

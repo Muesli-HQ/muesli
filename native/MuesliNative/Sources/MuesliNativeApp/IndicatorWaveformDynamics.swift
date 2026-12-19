@@ -76,13 +76,13 @@ enum IndicatorWaveformDynamics {
     private static let dotGap: CGFloat = 2.5
     private static let dotMaxHeight: CGFloat = 14
     /// Below this level a dot counts as silence and stays grey.
-    private static let voiceThreshold: CGFloat = 0.08
+    private static let voiceThreshold: CGFloat = 0.06
 
     /// Height, opacity and whether the dot is tinted for a live level (0...1).
     static func voiceDot(amplitude: CGFloat) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
         let level = max(0, min(1, amplitude))
         guard level > voiceThreshold else { return (dotWidth, 0.35, false) }
-        return (dotWidth + (dotMaxHeight - dotWidth) * level, 0.35 + 0.65 * level, true)
+        return (dotWidth + (dotMaxHeight - dotWidth) * level, 1, true)
     }
 
     /// Centred dot frame inside `bounds`.
