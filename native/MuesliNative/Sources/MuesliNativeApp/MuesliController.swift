@@ -16482,6 +16482,9 @@ public final class MuesliController: NSObject {
 
         if cleaned.isEmpty {
             if let recording { recoverEmptyStreamingRecording(recording, startedAt: startedAt, duration: duration) }
+            // As on the standard path: no words, nothing typed live and no
+            // recording kept, so say so instead of vanishing.
+            else if !hadStreamingInsertion, !isDictationTestMode { showNothingHeard() }
             dictationAnalytics?.finish(.discarded, fields: [.saved: .no, .delivery: .none])
             dictationAnalytics = nil
         } else {
