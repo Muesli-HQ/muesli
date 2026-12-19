@@ -69,6 +69,11 @@ enum NotchOutcome: Equatable {
     }
 }
 
+/// Plain dictation's notch controls, left to right, matching the floating pill.
+enum NotchDictationControl: Equatable {
+    case cancel, finish
+}
+
 /// Visual noise gate only; never changes captured audio or transcription.
 enum NotchWaveformLevel {
     static func amplitude(decibels: Float) -> CGFloat {
@@ -211,6 +216,10 @@ final class NotchIndicatorController {
     private var meeting = false
     private(set) var meetingStatus: String?
     private var handsFree = false
+    /// Plain dictation drops its words and draws voice dots, exactly while
+    /// the floating pill draws its plain look. A finished session keeps it
+    /// while it dissolves.
+    private(set) var plainDictation = false
     private var activationID = 0
     private var completionID = 0
     private var dismissActivity: DispatchWorkItem?
@@ -437,7 +446,8 @@ final class NotchIndicatorController {
               appName: String = "", appIcon: NSImage? = nil, question: ComputerUseQuestionSession? = nil,
               toolResults: [NotchToolResult] = [], status: NotchStatus? = nil,
               meetingStatus: String? = nil, insertionStopReason: BufferedDictationInsertionStopReason? = nil,
-              waveformActivity: IndicatorWaveformDynamics.SyntheticActivity? = nil, renderImmediately: Bool = true) -> Bool {
+              waveformActivity: IndicatorWaveformDynamics.SyntheticActivity? = nil, plainDictation: Bool = false,
+              renderImmediately: Bool = true) -> Bool {
         guard let geometry = resolveGeometry(screen) else { hide(); return false }
         if !recording { cancelRecordingPanelCheck() }
         let continuesStatus = status != nil && self.status == status && isVisible
@@ -482,6 +492,10 @@ final class NotchIndicatorController {
         self.recording = recording
         self.waveformActivity = recording || !active || status != nil ? nil : waveformActivity
         self.insertionStopReason = recording && !meeting ? insertionStopReason : nil
+        if active {
+            // Statuses and insertion stops keep their labelled presentation.
+            self.plainDictation = plainDictation && status == nil && self.insertionStopReason == nil
+        }
         self.paused = paused
         if !meeting || !recording {
             closeMeetingTranscript(renderImmediately: false)
@@ -578,6 +592,7 @@ final class NotchIndicatorController {
     func hide(reason: String = #function, fadingOut: Bool = false) {
         cancelRecordingPanelCheck()
         waveformActivity = nil
+        plainDictation = false
         clearanceTask?.cancel()
         closeMeetingTranscript(renderImmediately: false)
         transcriptDismissed = false
@@ -746,7 +761,7 @@ final class NotchIndicatorController {
             onToggleInstruction: { [weak self] in self?.toggleInstructionExpansion() },
             power: { [weak self] in self?.powerProvider?() ?? -160 },
             onHover: { [weak self] in self?.setMeetingTranscriptHovered($0) },
-            waveformActivity: waveformActivity)
+            waveformActivity: waveformActivity, plainDictation: plainDictation)
         if let hosting = panel.contentView as? NSHostingView<NotchIndicatorView> {
             hosting.rootView = view
         } else {
@@ -989,8 +1004,16 @@ struct NotchLiveInstructionView: View {
     }
 }
 
-private struct NotchIndicatorView: View {
+struct NotchIndicatorView: View {
     private static let recordingMark = MenuBarIconRenderer.make()
+    /// Room the finish check takes beside the dots: its 20 pt target and a 4 pt gap.
+    private static let finishSlotWidth: CGFloat = 24
+
+    /// Plain dictation's controls: none while the key is held (Esc still
+    /// cancels), cancel and finish hands-free. Meetings keep pause and stop.
+    static func dictationControls(handsFree: Bool, recording: Bool, meeting: Bool) -> [NotchDictationControl] {
+        recording && handsFree && !meeting ? [.cancel, .finish] : []
+    }
 
     let geometry: NotchIndicatorGeometry
     let active: Bool
@@ -1020,8 +1043,15 @@ private struct NotchIndicatorView: View {
     let power: () -> Float
     var onHover: (Bool) -> Void = { _ in }
     var waveformActivity: IndicatorWaveformDynamics.SyntheticActivity? = nil
+    /// Mark and voice dots without state words, like the floating pill.
+    var plainDictation = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var plainControls: [NotchDictationControl] {
+        plainDictation && active
+            ? Self.dictationControls(handsFree: handsFree, recording: recording, meeting: meeting) : []
+    }
 
     /// Live bars while recording; synthetic bars while preparing or processing,
     /// so the waveform persists from press to dismissal like the floating pill.
@@ -1070,7 +1100,7 @@ private struct NotchIndicatorView: View {
                             .resizable().scaledToFit().frame(width: 16, height: 16)
                         if showsWaveform && geometry.leftWingWidth >= 38 {
                             NotchWaveform(power: power, scrolling: handsFree, reduceMotion: reduceMotion, accent: accent,
-                                          activity: recording ? nil : waveformActivity)
+                                          activity: recording ? nil : waveformActivity, voiceDots: plainDictation)
                                 .frame(width: min(48, geometry.leftWingWidth - 29), height: 18)
                         }
                     }
@@ -1080,7 +1110,13 @@ private struct NotchIndicatorView: View {
                 .clipped()
                 Color.black.frame(width: geometry.cutout.width).allowsHitTesting(false).accessibilityHidden(true)
                 Group {
-                    if active && (meeting || (recording && handsFree)) {
+                    if plainDictation && active {
+                        // Hands-free finishes here; cancel stays in the wing's menu.
+                        Button(action: onStopRecording) { finishMark }
+                            .accessibilityLabel("Finish dictation")
+                            .help("Finish dictation")
+                            .modifier(NotchControlFade(visible: plainControls.contains(.finish)))
+                    } else if active && (meeting || (recording && handsFree)) {
                         Button(action: meeting ? onStopMeeting : onStopRecording) {
                             Image(systemName: "stop.fill")
                         }.accessibilityLabel(meeting ? "Stop meeting recording" : "Finish recording")
@@ -1094,6 +1130,12 @@ private struct NotchIndicatorView: View {
                 }
                 .frame(width: geometry.rightWingWidth)
                 .clipped()
+            } else if plainDictation {
+                plainLeftWing
+                // The physical camera region must stay black and noninteractive.
+                Color.black.frame(width: geometry.cutout.width).allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                plainRightWing
             } else {
                 HStack(spacing: 4) {
                     if active && meeting {
@@ -1230,6 +1272,87 @@ private struct NotchIndicatorView: View {
         .preferredColorScheme(.dark)
         .ignoresSafeArea()
     }
+
+    /// The pill's finish check: a white disc with the check cut out of it.
+    private var finishMark: some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: 7, weight: .heavy))
+            .foregroundStyle(.black)
+            .frame(width: 14, height: 14)
+            .background(Circle().fill(.white))
+            .frame(width: 20, height: 22)
+            .contentShape(Rectangle())
+    }
+
+    /// The mark alone. Hands-free puts cancel on the left, as the pill does,
+    /// which leaves the right wing room for the dots and the finish check.
+    private var plainLeftWing: some View {
+        ZStack(alignment: .leading) {
+            Button(action: onOpenHome) {
+                Image(nsImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
+                    .frame(maxWidth: .infinity, minHeight: geometry.cutout.height)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(title). Open muesli home")
+            .help("Open muesli home")
+            Button(action: onCancel) {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    .frame(width: 22, height: 22)
+                    .background {
+                        Circle().fill(LinearGradient(colors: [.white.opacity(0.16), .white.opacity(0.06)],
+                                                     startPoint: .top, endPoint: .bottom))
+                    }
+                    .overlay { Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel("Cancel dictation")
+            .help("Cancel · Esc")
+            .modifier(NotchControlFade(visible: plainControls.contains(.cancel)))
+        }
+        .padding(.horizontal, 7)
+        .frame(width: geometry.leftWingWidth)
+    }
+
+    /// Voice dots, then the finish check hands-free. The dots glide aside
+    /// for the check instead of jumping.
+    private var plainRightWing: some View {
+        let showsFinish = plainControls.contains(.finish)
+        return ZStack(alignment: .trailing) {
+            Group {
+                if showsWaveform {
+                    NotchWaveform(power: power, scrolling: false, reduceMotion: reduceMotion, accent: accent,
+                                  activity: recording ? nil : waveformActivity, voiceDots: true,
+                                  trailingInset: showsFinish ? Self.finishSlotWidth : 0)
+                        .frame(height: min(20, geometry.cutout.height - 8))
+                } else if active {
+                    ProgressView().controlSize(.mini).tint(Color(nsColor: accent))
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityHidden(true)
+            Button(action: onStopRecording) { finishMark }
+                .accessibilityLabel("Finish dictation")
+                .help("Finish dictation")
+                .modifier(NotchControlFade(visible: showsFinish))
+        }
+        .padding(.horizontal, 6)
+        .frame(width: geometry.rightWingWidth)
+    }
+}
+
+/// Controls fade over the pill's 0.12 s instead of popping in or out.
+private struct NotchControlFade: ViewModifier {
+    let visible: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .animation(.easeOut(duration: FloatingIndicatorController.controlFadeDuration), value: visible)
+    }
 }
 
 /// Keep per-frame work out of SwiftUI layout, matching the floating pill's
@@ -1241,11 +1364,15 @@ struct NotchWaveform: NSViewRepresentable {
     let accent: NSColor
     /// Nil draws live audio levels.
     var activity: IndicatorWaveformDynamics.SyntheticActivity? = nil
+    /// Plain dictation's voice dots instead of accent bars.
+    var voiceDots = false
+    /// Trailing room the dots leave clear for a control.
+    var trailingInset: CGFloat = 0
 
     func makeNSView(context: Context) -> NotchWaveformView { NotchWaveformView() }
     func updateNSView(_ view: NotchWaveformView, context: Context) {
         view.configure(power: power, scrolling: scrolling, reduceMotion: reduceMotion, accent: accent,
-                       activity: activity)
+                       activity: activity, voiceDots: voiceDots, trailingInset: trailingInset)
     }
     static func dismantleNSView(_ view: NotchWaveformView, coordinator: ()) { view.stop() }
 }
@@ -1263,6 +1390,16 @@ final class NotchWaveformView: NSView {
     private(set) var activity: IndicatorWaveformDynamics.SyntheticActivity?
     private var activityStartedAt = Date()
     private var syntheticLevels = Array(repeating: (amplitude: CGFloat(0), opacity: CGFloat(1)), count: 15)
+    /// Plain dictation draws the pill's voice dots, fewer than the pill's 9
+    /// because the wing is narrow, with the same size, gap, colours and threshold.
+    private static let voiceDotCount = 7
+    private static let voiceColor = NSColor.muesliHex(
+        Int(IndicatorWaveformDynamics.voiceColorHex, radix: 16) ?? 0x89b4fa).cgColor
+    private var voiceDots = false
+    /// The pill's level scale, so both surfaces call the same sound speech.
+    private var voiceLevel: CGFloat = 0
+    private var trailingInset: CGFloat = 0
+    private var shownInset: CGFloat?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1282,10 +1419,16 @@ final class NotchWaveformView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func configure(power: @escaping () -> Float, scrolling: Bool, reduceMotion: Bool, accent: NSColor,
-                   activity: IndicatorWaveformDynamics.SyntheticActivity? = nil) {
+                   activity: IndicatorWaveformDynamics.SyntheticActivity? = nil,
+                   voiceDots: Bool = false, trailingInset: CGFloat = 0) {
         self.power = power
+        if self.voiceDots != voiceDots {
+            self.voiceDots = voiceDots
+            if voiceDots { resetToSilentDots() }
+        }
+        self.trailingInset = trailingInset
         if self.activity != activity {
-            if self.activity == nil {
+            if self.activity == nil && !voiceDots {
                 // Start synthetic motion from the bars currently drawn.
                 for (index, bar) in bars.enumerated() {
                     syntheticLevels[index] = (max(0, (bar.frame.height - 3) / 11), CGFloat(bar.opacity))
@@ -1294,13 +1437,15 @@ final class NotchWaveformView: NSView {
             self.activity = activity
             activityStartedAt = Date()
         }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for bar in bars {
-            bar.backgroundColor = accent.cgColor
-            bar.shadowColor = accent.cgColor
+        if !voiceDots {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for bar in bars {
+                bar.backgroundColor = accent.cgColor
+                bar.shadowColor = accent.cgColor
+            }
+            CATransaction.commit()
         }
-        CATransaction.commit()
         let changed = self.scrolling != scrolling
         self.scrolling = scrolling
         if changed {
@@ -1339,8 +1484,15 @@ final class NotchWaveformView: NSView {
 
     @objc private func timerFired(_ timer: Timer) { tick() }
 
-    private func tick() {
-        let level = NotchWaveformLevel.amplitude(decibels: power())
+    func tick() {
+        let decibels = power()
+        if voiceDots {
+            voiceLevel = IndicatorWaveformDynamics.smooth(
+                IndicatorWaveformDynamics.amplitude(decibels: decibels), previous: voiceLevel)
+            drawBars()
+            return
+        }
+        let level = NotchWaveformLevel.amplitude(decibels: decibels)
         smoothed = IndicatorWaveformDynamics.smooth(level, previous: smoothed)
         if level == 0 {
             for index in samples.indices { samples[index] *= 0.55 }
@@ -1350,7 +1502,85 @@ final class NotchWaveformView: NSView {
         drawBars()
     }
 
+    /// Dots start silent and ease into whatever the mode draws.
+    private func resetToSilentDots() {
+        let silent = IndicatorWaveformDynamics.voiceDot(amplitude: 0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            bar.backgroundColor = NSColor.white.cgColor
+            bar.shadowOpacity = 0
+            bar.opacity = Float(silent.opacity)
+            bar.frame = IndicatorWaveformDynamics.dotFrame(
+                index: index, count: Self.voiceDotCount, height: silent.height, bounds: bounds)
+        }
+        CATransaction.commit()
+        voiceLevel = 0
+        shownInset = nil
+    }
+
+    /// The pill's dots: blue while the microphone hears speech, a white breath
+    /// while it opens, a white shimmer while the text is produced.
+    private func drawVoiceDots() {
+        // The notch ticks at 10 Hz under Reduce Motion; ease as far per tick as
+        // three of the pill's 30 Hz frames so live levels do not lag.
+        let rate: CGFloat = reduceMotion ? 1 - pow(0.65, 3) : 0.35
+        var inset = trailingInset
+        if !reduceMotion, let shown = shownInset {
+            let next = IndicatorWaveformDynamics.approach(shown, trailingInset, rate: rate)
+            if abs(next - trailingInset) > 0.25 { inset = next }
+        }
+        shownInset = inset
+        let available = max(0, bounds.width - trailingInset)
+        let count = min(Self.voiceDotCount, Int((available + 2.5) / 5))
+        let area = CGRect(x: bounds.minX, y: bounds.minY, width: max(0, bounds.width - inset), height: bounds.height)
+        let elapsed = CGFloat(Date().timeIntervalSince(activityStartedAt))
+        let silent = IndicatorWaveformDynamics.voiceDot(amplitude: 0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, dot) in bars.enumerated() {
+            dot.isHidden = index >= count
+            guard index < count else { continue }
+            var color = NSColor.white.cgColor
+            let height: CGFloat
+            let opacity: CGFloat
+            switch activity {
+            case .waiting:
+                // A waiting dot must not look like speech: it keeps the silent
+                // height and only breathes its opacity, held still under Reduce Motion.
+                let breath = IndicatorWaveformDynamics.syntheticBar(
+                    .waiting, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+                height = silent.height
+                opacity = IndicatorWaveformDynamics.approach(CGFloat(dot.opacity),
+                    reduceMotion ? silent.opacity : min(0.5, max(0.2, breath.opacity)), rate: rate)
+            case .processing, nil:
+                let target: (height: CGFloat, opacity: CGFloat)
+                if activity == nil {
+                    let live = IndicatorWaveformDynamics.voiceDot(
+                        amplitude: voiceLevel * IndicatorWaveformDynamics.standingWeight(index: index, count: count))
+                    target = (live.height, live.opacity)
+                    if live.voiced { color = Self.voiceColor }
+                } else {
+                    target = IndicatorWaveformDynamics.shimmerDot(
+                        index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+                }
+                height = IndicatorWaveformDynamics.approach(dot.frame.height, target.height, rate: rate)
+                opacity = IndicatorWaveformDynamics.approach(CGFloat(dot.opacity), target.opacity, rate: rate)
+            }
+            dot.backgroundColor = color
+            dot.opacity = Float(opacity)
+            dot.frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: height, bounds: area)
+            dot.cornerRadius = dot.frame.width / 2
+            dot.shadowOpacity = 0
+        }
+        CATransaction.commit()
+    }
+
     private func drawBars() {
+        if voiceDots {
+            drawVoiceDots()
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // Synthetic bars always stand: they describe activity, not a level history.

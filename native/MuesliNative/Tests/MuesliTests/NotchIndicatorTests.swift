@@ -1515,4 +1515,204 @@ struct NotchIndicatorTests {
             topInset: 32, left: CGRect(x: 0, y: 868, width: 800, height: 32),
             right: CGRect(x: 700, y: 868, width: 740, height: 32)) == nil)
     }
+
+    @Test("Notch dictation controls follow the trigger: none while held, cancel and finish hands-free")
+    func notchControlsFollowTrigger() {
+        #expect(NotchIndicatorView.dictationControls(handsFree: false, recording: true, meeting: false) == [])
+        #expect(NotchIndicatorView.dictationControls(handsFree: true, recording: true, meeting: false) == [.cancel, .finish])
+        #expect(NotchIndicatorView.dictationControls(handsFree: true, recording: false, meeting: false) == [])
+        // Meetings keep their own pause and stop controls.
+        #expect(NotchIndicatorView.dictationControls(handsFree: true, recording: true, meeting: true) == [])
+    }
+
+    @Test("Only plain dictation drops the notch's words, exactly while the pill draws its plain look")
+    @MainActor
+    func notchPlainDictationFollowsPill() throws {
+        _ = NSApplication.shared
+        _ = try #require(NSScreen.main)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        let notch = makeNotch()
+        let indicator = FloatingIndicatorController(configStore: store, notchIndicator: notch)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        var config = AppConfig()
+        config.indicatorAnchor = .notch
+        store.save(config)
+
+        indicator.setDictationState(.preparing, config: config)
+        #expect(notch.plainDictation)
+        indicator.setDictationState(.recording, config: config)
+        #expect(notch.plainDictation)
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(notch.plainDictation, "Compact transcribing keeps the wordless dots")
+        indicator.setTranscribingTitle("Parsing command", config: config)
+        #expect(!notch.plainDictation, "A custom status keeps its label, like the pill")
+        indicator.setDictationState(.idle, config: config)
+        notch.hide()
+
+        indicator.setDictationState(.recording, config: config)
+        #expect(notch.plainDictation)
+        indicator.setDictationState(.idle, config: config)
+        #expect(notch.plainDictation, "A finished plain session dissolves as it looked")
+        notch.hide()
+        #expect(!notch.plainDictation)
+
+        indicator.setToggleDictation(true, config: config)
+        #expect(notch.plainDictation)
+        indicator.setCursorInsertionStopped(true, config: config)
+        #expect(!notch.plainDictation, "An insertion stop keeps today's labelled controls, like the pill")
+        indicator.setToggleDictation(false, config: config)
+        notch.hide()
+
+        for mode in [FloatingIndicatorController.InstructionMode.quill, .computerUse] {
+            indicator.instructionMode = mode
+            indicator.setState(.recording, config: config)
+            #expect(!notch.plainDictation)
+            indicator.setState(.idle, config: config)
+            notch.hide()
+        }
+
+        indicator.setMeetingRecording(true, config: config)
+        indicator.setState(.recording, config: config)
+        #expect(!notch.plainDictation)
+        indicator.setDictationState(.recording, config: config)
+        #expect(!notch.plainDictation, "Dictation over a meeting keeps its labels")
+    }
+
+    @Test("Plain dictation notch draws seven voice dots that turn blue only while it hears speech")
+    @MainActor
+    func notchVoiceDots() {
+        var power: Float = -160
+        let view = NotchWaveformView(frame: CGRect(x: 0, y: 0, width: 66, height: 20))
+        func dots() -> [CALayer] { (view.layer?.sublayers ?? []).filter { !$0.isHidden } }
+        func isVoiceBlue(_ layer: CALayer) -> Bool {
+            guard let color = layer.backgroundColor.flatMap({ NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }) else { return false }
+            return abs(color.redComponent - 0x89 / 255.0) < 0.02 && abs(color.greenComponent - 0xb4 / 255.0) < 0.02
+                && abs(color.blueComponent - 0xfa / 255.0) < 0.02
+        }
+        func isWhite(_ layer: CALayer) -> Bool {
+            guard let color = layer.backgroundColor.flatMap({ NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }) else { return false }
+            return color.redComponent > 0.99 && color.greenComponent > 0.99 && color.blueComponent > 0.99
+        }
+        view.configure(power: { power }, scrolling: false, reduceMotion: false, accent: .systemRed, voiceDots: true)
+        view.tick()
+        var drawn = dots()
+        #expect(drawn.count == 7)
+        for dot in drawn {
+            #expect(dot.frame.width == 2.5)
+            #expect(dot.frame.height == 2.5)
+            #expect(abs(Double(dot.opacity) - 0.35) < 0.001)
+            #expect(isWhite(dot), "Silence stays grey, never the recording accent")
+        }
+        #expect(drawn[1].frame.minX - drawn[0].frame.maxX == 2.5)
+        #expect((drawn[0].frame.minX + drawn[6].frame.maxX) / 2 == 33)
+
+        // -50 dB is speech to the pill; the notch must agree on the same event.
+        power = -50
+        for _ in 0..<30 { view.tick() }
+        drawn = dots()
+        #expect(drawn.allSatisfy(isVoiceBlue))
+        #expect(drawn.allSatisfy { $0.frame.height > 2.5 && $0.opacity > 0.95 })
+        power = 0
+        for _ in 0..<30 { view.tick() }
+        #expect(dots()[3].frame.height > 13.5)
+        power = -160
+        for _ in 0..<40 { view.tick() }
+        drawn = dots()
+        #expect(drawn.allSatisfy { isWhite($0) && abs($0.frame.height - 2.5) < 0.01 })
+
+        // The finish control's room is left clear: dots glide, and snap under Reduce Motion.
+        view.configure(power: { power }, scrolling: false, reduceMotion: false, accent: .systemRed,
+                       voiceDots: true, trailingInset: 24)
+        view.tick()
+        var centre = (dots()[0].frame.minX + dots()[6].frame.maxX) / 2
+        #expect(centre < 33 && centre > 21)
+        for _ in 0..<40 { view.tick() }
+        centre = (dots()[0].frame.minX + dots()[6].frame.maxX) / 2
+        #expect(abs(centre - 21) < 0.01)
+        view.configure(power: { power }, scrolling: false, reduceMotion: true, accent: .systemRed,
+                       voiceDots: true, trailingInset: 0)
+        view.tick()
+        #expect((dots()[0].frame.minX + dots()[6].frame.maxX) / 2 == 33)
+
+        // Waiting never grows a dot; Reduce Motion holds the breath and the shimmer still.
+        view.configure(power: { power }, scrolling: false, reduceMotion: false, accent: .systemRed,
+                       activity: .waiting, voiceDots: true)
+        for _ in 0..<20 { view.tick() }
+        #expect(dots().allSatisfy { $0.frame.height == 2.5 && $0.opacity >= 0.2 && $0.opacity <= 0.5 && isWhite($0) })
+        view.configure(power: { power }, scrolling: false, reduceMotion: true, accent: .systemRed,
+                       activity: .processing, voiceDots: true)
+        for _ in 0..<40 { view.tick() }
+        let held = dots()
+        #expect(held.count == 7)
+        #expect(held.allSatisfy { abs($0.frame.height - held[0].frame.height) < 0.001 && isWhite($0) })
+        #expect(held.allSatisfy { abs($0.opacity - held[0].opacity) < 0.001 })
+    }
+
+    @Test("Narrow notch containers draw fewer dots instead of clipping them",
+          arguments: [CGFloat(9), 21, 32.5, 48])
+    @MainActor
+    func notchVoiceDotsFitTheirContainer(width: CGFloat) {
+        let view = NotchWaveformView(frame: CGRect(x: 0, y: 0, width: width, height: 18))
+        view.configure(power: { 0 }, scrolling: true, reduceMotion: false, accent: .systemRed, voiceDots: true)
+        for _ in 0..<10 { view.tick() }
+        let drawn = (view.layer?.sublayers ?? []).filter { !$0.isHidden }
+        #expect(drawn.count == min(7, Int((width + 2.5) / 5)))
+        for dot in drawn {
+            #expect(dot.frame.width == 2.5)
+            #expect(dot.frame.minX >= 0 && dot.frame.maxX <= width + 0.0001)
+        }
+    }
+
+    @Test("Plain notch shows the mark without words; hands-free adds cancel and finish")
+    @MainActor
+    func plainNotchLayout() async throws {
+        let screen = try #require(NSScreen.main)
+        var recordingPanel: NSPanel?
+        let notch = NotchIndicatorController(resolveGeometry: { screen in
+            NotchIndicatorGeometry(cutout: CGRect(x: screen.frame.midX - 92, y: screen.frame.maxY - 32,
+                                                  width: 185, height: 32), wingWidth: 78)
+        }, isPanelOnScreen: { panel in recordingPanel = panel; return true })
+        notch.powerProvider = { -160 }
+        defer { notch.hide() }
+
+        // Bright pixels: text, glyphs and the finish disc. Silent dots (white at 0.35) and the edge stay below.
+        func render(plain: Bool, handsFree: Bool) async throws -> (CGRect) -> Int {
+            notch.hide()
+            recordingPanel = nil
+            #expect(notch.show(on: screen, title: "Listening", detail: "", recording: true, paused: false,
+                meeting: false, handsFree: handsFree, active: true, icon: NSImage(), accent: .systemBlue,
+                plainDictation: plain))
+            for _ in 0..<100 where recordingPanel == nil { try await Task.sleep(for: .milliseconds(20)) }
+            let view = try #require(recordingPanel?.contentView)
+            view.layoutSubtreeIfNeeded()
+            return { rect in
+                guard let bitmap = view.bitmapImageRepForCachingDisplay(in: rect) else { return -1 }
+                view.cacheDisplay(in: rect, to: bitmap)
+                var count = 0
+                for y in 0..<bitmap.pixelsHigh {
+                    for x in 0..<bitmap.pixelsWide {
+                        guard let rgb = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        if rgb.redComponent > 0.65 && rgb.greenComponent > 0.65 && rgb.blueComponent > 0.65 { count += 1 }
+                    }
+                }
+                return count
+            }
+        }
+        let height: CGFloat = 32
+        let leftWing = CGRect(x: 0, y: 0, width: 78, height: height)
+        let cancelSlot = CGRect(x: 0, y: 0, width: 32, height: height)
+        let markSlot = CGRect(x: 32, y: 0, width: 46, height: height)
+        let finishSlot = CGRect(x: 341 - 32, y: 0, width: 32, height: height)
+
+        let today = try await render(plain: false, handsFree: false)
+        #expect(today(leftWing) > 0, "Other activity keeps its title")
+        let held = try await render(plain: true, handsFree: false)
+        #expect(held(leftWing) == 0, "Plain dictation shows no words")
+        #expect(held(finishSlot) == 0, "Held dictation has no controls")
+        let handsFree = try await render(plain: true, handsFree: true)
+        #expect(handsFree(cancelSlot) > 0)
+        #expect(handsFree(markSlot) == 0)
+        #expect(handsFree(finishSlot) > 20)
+    }
 }

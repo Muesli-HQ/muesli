@@ -1262,7 +1262,9 @@ final class FloatingIndicatorController: NSObject {
                 appName: instructionMode == .quill ? "Quill" : instructionAppName,
                 appIcon: instructionMode == .quill ? nil : instructionAppIcon, question: question,
                 toolResults: notchToolResults, meetingStatus: overlapMeetingStatus, insertionStopReason: insertionStopReason,
-                waveformActivity: syntheticWaveformActivity(for: state)) {
+                waveformActivity: syntheticWaveformActivity(for: state),
+                // Same event, same state: the notch drops its words exactly while the pill is plain.
+                plainDictation: state != .idle && usesSolidSurface(state, config: config)) {
                 prepareForNotchPresentation()
                 if state == .idle { powerProvider = nil }
                 else if isMeetingRecording && !hasDictationOverlap { powerProvider = meetingPowerProvider }
