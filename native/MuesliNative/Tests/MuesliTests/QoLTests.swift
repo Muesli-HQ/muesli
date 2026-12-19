@@ -421,6 +421,29 @@ struct IndicatorFrameSizeTests {
         }
     }
 
+    @Test("voice dots stay grey in silence and turn blue with speech")
+    func voiceDotsStayGreyInSilence() {
+        #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0) == (2.5, 0.35, false))
+        #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0.06) == (2.5, 0.35, false))
+        #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 1) == (14, 1, true))
+        #expect(IndicatorWaveformDynamics.dotFrame(index: 0, count: 9, height: 2.5,
+            bounds: CGRect(x: 0, y: 0, width: 64, height: 22)).minX == 10.75)
+    }
+
+    @Test("shimmer dots hold still under Reduce Motion")
+    func shimmerHoldsStillUnderReduceMotion() {
+        let a = IndicatorWaveformDynamics.shimmerDot(index: 3, count: 9, elapsed: 0.2, reduceMotion: true)
+        let b = IndicatorWaveformDynamics.shimmerDot(index: 3, count: 9, elapsed: 0.7, reduceMotion: true)
+        #expect(a == b)
+    }
+
+    @Test("shake settles to rest")
+    func shakeSettles() {
+        #expect(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.1, reduceMotion: true) == 0)
+        #expect(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.36, reduceMotion: false) == 0)
+        #expect(abs(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.06, reduceMotion: false)) > 1)
+    }
+
     @Test("CUA transcript pill wraps and grows vertically instead of truncating")
     @MainActor
     func computerUseTranscriptPillWrapsAndExpands() {

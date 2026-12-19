@@ -67,6 +67,52 @@ enum IndicatorWaveformDynamics {
         }
     }
 
+    // MARK: Voice dots
+
+    static let dotCount = 9
+    /// Blue shown on dots while the microphone hears speech.
+    static let voiceColorHex = "89b4fa"
+    private static let dotWidth: CGFloat = 2.5
+    private static let dotGap: CGFloat = 2.5
+    private static let dotMaxHeight: CGFloat = 14
+    /// Below this level a dot counts as silence and stays grey.
+    private static let voiceThreshold: CGFloat = 0.08
+
+    /// Height, opacity and whether the dot is tinted for a live level (0...1).
+    static func voiceDot(amplitude: CGFloat) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
+        let level = max(0, min(1, amplitude))
+        guard level > voiceThreshold else { return (dotWidth, 0.35, false) }
+        return (dotWidth + (dotMaxHeight - dotWidth) * level, 0.35 + 0.65 * level, true)
+    }
+
+    /// Centred dot frame inside `bounds`.
+    static func dotFrame(index: Int, count: Int, height: CGFloat, bounds: CGRect) -> CGRect {
+        guard count > 0, index >= 0, index < count else { return .zero }
+        let total = CGFloat(count) * dotWidth + CGFloat(count - 1) * dotGap
+        return CGRect(x: bounds.midX - total / 2 + CGFloat(index) * (dotWidth + dotGap),
+                      y: bounds.midY - height / 2, width: dotWidth, height: height)
+    }
+
+    /// Soft highlight gliding across the dots while speech is processed.
+    /// Reduce Motion holds every dot at a fixed mid highlight.
+    static func shimmerDot(index: Int, count: Int, elapsed: CGFloat,
+                           reduceMotion: Bool) -> (height: CGFloat, opacity: CGFloat) {
+        var h: CGFloat = 0.4
+        if !reduceMotion, count > 1 {
+            let progress = (1 - cos(elapsed * 2 * .pi / processingSweepPeriod)) / 2
+            let distance = abs(CGFloat(index) - CGFloat(count - 1) * progress)
+            h = max(0, 1 - distance / max(1.2, CGFloat(count) * 0.3))
+        }
+        return (2.5 + 2.5 * h, 0.3 + 0.7 * h)
+    }
+
+    /// Horizontal shake for a refused action: a damped wobble over 0.36 s.
+    static func shakeOffset(elapsed s: CGFloat, reduceMotion: Bool) -> CGFloat {
+        let duration: CGFloat = 0.36
+        guard !reduceMotion, s >= 0, s < duration else { return 0 }
+        return sin(s / duration * 3 * .pi) * 3 * (1 - s / duration)
+    }
+
     /// Ease toward a target each frame so mode changes never jump.
     static func approach(_ current: CGFloat, _ target: CGFloat, rate: CGFloat = 0.35) -> CGFloat {
         current + (target - current) * rate
