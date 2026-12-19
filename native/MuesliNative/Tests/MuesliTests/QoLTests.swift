@@ -378,6 +378,49 @@ struct IndicatorFrameSizeTests {
         #expect(size.height == 32)
     }
 
+    @Test("only ordinary dictation keeps the recording pill while transcribing")
+    func compactTranscribingEligibility() {
+        let title = FloatingIndicatorController.defaultTranscribingTitle
+        func compact(from previous: DictationState, wasCompact: Bool = false, expired: Bool = false,
+                     title: String = title, plain: Bool = true) -> Bool {
+            FloatingIndicatorController.usesCompactTranscribing(
+                previousState: previous, wasCompact: wasCompact, expired: expired,
+                title: title, isPlainDictation: plain)
+        }
+        #expect(compact(from: .recording))
+        #expect(compact(from: .transcribing, wasCompact: true), "Redundant refreshes keep the compact pill")
+        #expect(!compact(from: .recording, expired: true), "Slow work keeps its label once shown")
+        #expect(!compact(from: .recording, title: "Parsing command"), "Custom statuses stay labeled")
+        #expect(!compact(from: .recording, plain: false), "Instructions, questions and meetings stay labeled")
+        #expect(!compact(from: .idle), "Background work that never recorded stays labeled")
+        #expect(!compact(from: .transcribing), "A labeled pill never shrinks back")
+    }
+
+    @Test("synthetic bars hold still under Reduce Motion and move otherwise",
+          arguments: [IndicatorWaveformDynamics.SyntheticActivity.waiting, .processing])
+    func syntheticBars(activity: IndicatorWaveformDynamics.SyntheticActivity) {
+        let period = IndicatorWaveformDynamics.processingSweepPeriod
+        func bars(at elapsed: CGFloat, reduceMotion: Bool) -> [CGFloat] {
+            (0..<5).map {
+                IndicatorWaveformDynamics.syntheticBar(activity, index: $0, count: 5,
+                    elapsed: elapsed, reduceMotion: reduceMotion).opacity
+            }
+        }
+        #expect(bars(at: 0, reduceMotion: true) == bars(at: period / 2, reduceMotion: true))
+        #expect(bars(at: 0, reduceMotion: false) != bars(at: period / 2, reduceMotion: false))
+        for elapsed in stride(from: CGFloat(0), through: period * 2, by: period / 7) {
+            for index in 0..<5 {
+                let bar = IndicatorWaveformDynamics.syntheticBar(activity, index: index, count: 5,
+                    elapsed: elapsed, reduceMotion: false)
+                #expect((0...1).contains(bar.amplitude) && (0...1).contains(bar.opacity))
+                if activity == .processing {
+                    // Processing rests lower than any waiting pulse so the change reads.
+                    #expect(bar.amplitude < 0.34)
+                }
+            }
+        }
+    }
+
     @Test("CUA transcript pill wraps and grows vertically instead of truncating")
     @MainActor
     func computerUseTranscriptPillWrapsAndExpands() {
@@ -642,6 +685,76 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.setState(.recording, config: config)
         indicator.handleClick(atX: 60)
         #expect(stops == 1)
+    }
+
+    @MainActor
+    @Test("dictation keeps one pill from press to dismissal", arguments: [false, true])
+    func dictationKeepsOnePill(startupPending: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        let pill = NSSize(width: 76, height: 22)
+        indicator.microphoneStartupPending = startupPending
+        indicator.setDictationState(.preparing, config: config)
+        #expect(!indicator.showsMicrophoneStartupLabel, "A fast startup never shows text")
+        #expect(indicator.currentFrame?.size == pill)
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.recording, config: config)
+        #expect(indicator.currentFrame?.size == pill)
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(indicator.compactTranscribing)
+        #expect(indicator.currentFrame?.size == pill)
+        // As before, the transcribing pill is not a control: the retired cancel
+        // glyph must not discard finished speech.
+        var cancels = 0
+        indicator.onCancelDictation = { cancels += 1 }
+        indicator.handleClick(atX: 10)
+        #expect(cancels == 0)
+        indicator.setDictationState(.idle, config: config)
+        #expect(!indicator.compactTranscribing)
+        // The finished pill dissolves, but the controller releases it at once.
+        #expect(indicator.currentFrame == nil)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(indicator.currentFrame?.size == pill, "A new press builds a fresh pill mid-dissolve")
+    }
+
+    @MainActor
+    @Test("slow startup and slow transcription still explain themselves")
+    func slowWorkEarnsLabels() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.microphoneStartupPending = true
+        indicator.setDictationState(.preparing, config: config)
+        try await Task.sleep(for: .seconds(FloatingIndicatorController.microphoneStartupLabelDelay + 0.25))
+        #expect(indicator.showsMicrophoneStartupLabel)
+        #expect(indicator.currentFrame?.width == 116)
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.recording, config: config)
+        #expect(!indicator.showsMicrophoneStartupLabel)
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(indicator.compactTranscribing)
+        try await Task.sleep(for: .seconds(FloatingIndicatorController.compactTranscribingLabelDelay + 0.4))
+        #expect(!indicator.compactTranscribing)
+        #expect(try #require(indicator.currentFrame).width > 76)
+        // A custom status always shows its label, even straight from recording.
+        indicator.setDictationState(.idle, config: config)
+        indicator.setDictationState(.recording, config: config)
+        indicator.setDictationState(.transcribing, config: config)
+        indicator.setTranscribingTitle("Parsing command", config: config)
+        #expect(!indicator.compactTranscribing)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(try #require(indicator.currentFrame).width > 76)
     }
 
     @MainActor
