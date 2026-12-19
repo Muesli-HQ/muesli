@@ -2485,42 +2485,21 @@ final class FloatingIndicatorController: NSObject {
         let bounds = contentView.layer?.presentation()?.bounds ?? contentView.bounds
         let count = barLayers.count
         let white = NSColor.white.cgColor
-        let voice = NSColor.colorWith(hexString: IndicatorWaveformDynamics.voiceColorHex, alpha: 1).cgColor
-        let silent = IndicatorWaveformDynamics.voiceDot(amplitude: 0)
+        let voice = IndicatorWaveformDynamics.voiceColor.cgColor
+        let mode: IndicatorWaveformDynamics.VoiceDotMode = switch waveformAnimationMode {
+        case .waiting: .waiting
+        case .level: .live(level)
+        case .processing: .processing
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, dot) in barLayers.enumerated() {
-            let height: CGFloat
-            let opacity: CGFloat
-            var color = white
-            switch waveformAnimationMode {
-            case .waiting:
-                // A waiting dot must not look like speech: it keeps the silent
-                // height and only breathes its opacity, held still under Reduce Motion.
-                let breath = IndicatorWaveformDynamics.syntheticBar(
-                    .waiting, index: i, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-                height = silent.height
-                opacity = IndicatorWaveformDynamics.approach(
-                    CGFloat(dot.opacity), reduceMotion ? silent.opacity : min(0.5, max(0.2, breath.opacity)))
-            case .level, .processing:
-                // Ease toward the target so neither the waiting-to-speech nor the
-                // speech-to-processing handoff jumps.
-                let target: (height: CGFloat, opacity: CGFloat)
-                if waveformAnimationMode == .level {
-                    let live = IndicatorWaveformDynamics.voiceDot(
-                        amplitude: level * IndicatorWaveformDynamics.standingWeight(index: i, count: count))
-                    target = (live.height, live.opacity)
-                    if live.voiced { color = voice }
-                } else {
-                    target = IndicatorWaveformDynamics.shimmerDot(
-                        index: i, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-                }
-                height = IndicatorWaveformDynamics.approach(dot.frame.height, target.height)
-                opacity = IndicatorWaveformDynamics.approach(CGFloat(dot.opacity), target.opacity)
-            }
-            dot.backgroundColor = color
-            dot.opacity = Float(opacity)
-            dot.frame = IndicatorWaveformDynamics.dotFrame(index: i, count: count, height: height, bounds: bounds)
+            let step = IndicatorWaveformDynamics.voiceDotStep(
+                mode: mode, index: i, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
+                current: (dot.frame.height, CGFloat(dot.opacity)))
+            dot.backgroundColor = step.voiced ? voice : white
+            dot.opacity = Float(step.opacity)
+            dot.frame = IndicatorWaveformDynamics.dotFrame(index: i, count: count, height: step.height, bounds: bounds)
         }
         CATransaction.commit()
     }

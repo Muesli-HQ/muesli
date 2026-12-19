@@ -1393,8 +1393,6 @@ final class NotchWaveformView: NSView {
     /// Plain dictation draws the pill's voice dots, fewer than the pill's 9
     /// because the wing is narrow, with the same size, gap, colours and threshold.
     private static let voiceDotCount = 7
-    private static let voiceColor = NSColor.muesliHex(
-        Int(IndicatorWaveformDynamics.voiceColorHex, radix: 16) ?? 0x89b4fa).cgColor
     private var voiceDots = false
     /// The pill's level scale, so both surfaces call the same sound speech.
     private var voiceLevel: CGFloat = 0
@@ -1524,52 +1522,35 @@ final class NotchWaveformView: NSView {
     private func drawVoiceDots() {
         // The notch ticks at 10 Hz under Reduce Motion; ease as far per tick as
         // three of the pill's 30 Hz frames so live levels do not lag.
-        let rate: CGFloat = reduceMotion ? 1 - pow(0.65, 3) : 0.35
+        let pillRate = IndicatorWaveformDynamics.approachRate
+        let rate = reduceMotion ? 1 - pow(1 - pillRate, 3) : pillRate
         var inset = trailingInset
         if !reduceMotion, let shown = shownInset {
             let next = IndicatorWaveformDynamics.approach(shown, trailingInset, rate: rate)
             if abs(next - trailingInset) > 0.25 { inset = next }
         }
         shownInset = inset
-        let available = max(0, bounds.width - trailingInset)
-        let count = min(Self.voiceDotCount, Int((available + 2.5) / 5))
+        let count = min(Self.voiceDotCount, IndicatorWaveformDynamics.dotsThatFit(width: bounds.width - trailingInset))
         let area = CGRect(x: bounds.minX, y: bounds.minY, width: max(0, bounds.width - inset), height: bounds.height)
         let elapsed = CGFloat(Date().timeIntervalSince(activityStartedAt))
-        let silent = IndicatorWaveformDynamics.voiceDot(amplitude: 0)
+        let mode: IndicatorWaveformDynamics.VoiceDotMode = switch activity {
+        case .waiting: .waiting
+        case .processing: .processing
+        case nil: .live(voiceLevel)
+        }
+        let white = NSColor.white.cgColor
+        let voice = IndicatorWaveformDynamics.voiceColor.cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (index, dot) in bars.enumerated() {
             dot.isHidden = index >= count
             guard index < count else { continue }
-            var color = NSColor.white.cgColor
-            let height: CGFloat
-            let opacity: CGFloat
-            switch activity {
-            case .waiting:
-                // A waiting dot must not look like speech: it keeps the silent
-                // height and only breathes its opacity, held still under Reduce Motion.
-                let breath = IndicatorWaveformDynamics.syntheticBar(
-                    .waiting, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-                height = silent.height
-                opacity = IndicatorWaveformDynamics.approach(CGFloat(dot.opacity),
-                    reduceMotion ? silent.opacity : min(0.5, max(0.2, breath.opacity)), rate: rate)
-            case .processing, nil:
-                let target: (height: CGFloat, opacity: CGFloat)
-                if activity == nil {
-                    let live = IndicatorWaveformDynamics.voiceDot(
-                        amplitude: voiceLevel * IndicatorWaveformDynamics.standingWeight(index: index, count: count))
-                    target = (live.height, live.opacity)
-                    if live.voiced { color = Self.voiceColor }
-                } else {
-                    target = IndicatorWaveformDynamics.shimmerDot(
-                        index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-                }
-                height = IndicatorWaveformDynamics.approach(dot.frame.height, target.height, rate: rate)
-                opacity = IndicatorWaveformDynamics.approach(CGFloat(dot.opacity), target.opacity, rate: rate)
-            }
-            dot.backgroundColor = color
-            dot.opacity = Float(opacity)
-            dot.frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: height, bounds: area)
+            let step = IndicatorWaveformDynamics.voiceDotStep(
+                mode: mode, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
+                current: (dot.frame.height, CGFloat(dot.opacity)), rate: rate)
+            dot.backgroundColor = step.voiced ? voice : white
+            dot.opacity = Float(step.opacity)
+            dot.frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: step.height, bounds: area)
             dot.cornerRadius = dot.frame.width / 2
             dot.shadowOpacity = 0
         }

@@ -463,6 +463,51 @@ struct IndicatorFrameSizeTests {
         #expect(a == b)
     }
 
+    @Test("one voice-dot step serves both surfaces: waiting stays silent, live and processing ease to their targets")
+    func voiceDotStepFollowsMode() {
+        typealias D = IndicatorWaveformDynamics
+        let start: (height: CGFloat, opacity: CGFloat) = (8, 0.9)
+        for elapsed: CGFloat in [0, 0.13, 0.4, 0.77, 1.3] {
+            // Rate 1 lands on the target, so the waiting clamp is visible directly.
+            let waiting = D.voiceDotStep(mode: .waiting, index: 2, count: 9, elapsed: elapsed,
+                                         reduceMotion: false, current: start, rate: 1)
+            #expect(waiting.height == 2.5)
+            #expect(waiting.opacity >= 0.2 && waiting.opacity <= 0.5)
+            #expect(!waiting.voiced)
+            let still = D.voiceDotStep(mode: .waiting, index: 2, count: 9, elapsed: elapsed,
+                                       reduceMotion: true, current: start, rate: 1)
+            #expect(still.height == 2.5 && abs(still.opacity - 0.35) < 1e-9)
+        }
+        let eased = D.voiceDotStep(mode: .waiting, index: 2, count: 9, elapsed: 0,
+                                   reduceMotion: true, current: start)
+        #expect(eased.opacity == D.approach(0.9, 0.35))
+
+        let target = D.voiceDot(amplitude: 0.8 * D.standingWeight(index: 1, count: 9))
+        let live = D.voiceDotStep(mode: .live(0.8), index: 1, count: 9, elapsed: 0,
+                                  reduceMotion: false, current: (2.5, 0.35))
+        #expect(live.voiced && target.voiced)
+        #expect(live.height == D.approach(2.5, target.height))
+        #expect(live.opacity == D.approach(0.35, target.opacity))
+        #expect(!D.voiceDotStep(mode: .live(0), index: 4, count: 9, elapsed: 0,
+                                reduceMotion: false, current: start).voiced)
+
+        let shimmer = D.shimmerDot(index: 4, count: 9, elapsed: 0.3, reduceMotion: false)
+        let processing = D.voiceDotStep(mode: .processing, index: 4, count: 9, elapsed: 0.3,
+                                        reduceMotion: false, current: start)
+        #expect(processing.height == D.approach(8, shimmer.height))
+        #expect(processing.opacity == D.approach(0.9, shimmer.opacity))
+        #expect(!processing.voiced)
+    }
+
+    @Test("dotsThatFit counts whole 2.5 pt dots with 2.5 pt gaps")
+    func dotsThatFitWidth() {
+        let cases: [(CGFloat, Int)] = [(-10, 0), (0, 0), (2.4, 0), (2.5, 1), (7.4, 1), (7.5, 2),
+                                       (32.4, 6), (32.5, 7), (42.5, 9), (.infinity, 0), (.nan, 0)]
+        for (width, expected) in cases {
+            #expect(IndicatorWaveformDynamics.dotsThatFit(width: width) == expected, "width \(width)")
+        }
+    }
+
     @Test("shake settles to rest")
     func shakeSettles() {
         #expect(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.1, reduceMotion: true) == 0)

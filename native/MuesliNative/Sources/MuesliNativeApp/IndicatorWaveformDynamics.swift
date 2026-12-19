@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// Shared by the floating pill and notch. Rendering remains owned by each surface.
 enum IndicatorWaveformDynamics {
@@ -71,18 +71,28 @@ enum IndicatorWaveformDynamics {
 
     static let dotCount = 9
     /// Blue shown on dots while the microphone hears speech.
-    static let voiceColorHex = "89b4fa"
+    static let voiceColorRGB = 0x89b4fa
+    static let voiceColorHex = String(voiceColorRGB, radix: 16)
+    static var voiceColor: NSColor { .muesliHex(voiceColorRGB) }
     private static let dotWidth: CGFloat = 2.5
     private static let dotGap: CGFloat = 2.5
     private static let dotMaxHeight: CGFloat = 14
     /// Below this level a dot counts as silence and stays grey.
     private static let voiceThreshold: CGFloat = 0.06
+    /// A waiting dot breathes within this opacity so it never reads as speech.
+    private static let waitingOpacity: ClosedRange<CGFloat> = 0.2...0.5
 
     /// Height, opacity and whether the dot is tinted for a live level (0...1).
     static func voiceDot(amplitude: CGFloat) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
         let level = max(0, min(1, amplitude))
         guard level > voiceThreshold else { return (dotWidth, 0.35, false) }
         return (dotWidth + (dotMaxHeight - dotWidth) * level, 1, true)
+    }
+
+    /// Whole dots, with their gaps, that fit across `width`.
+    static func dotsThatFit(width: CGFloat) -> Int {
+        guard width.isFinite, width >= dotWidth else { return 0 }
+        return Int((width + dotGap) / (dotWidth + dotGap))
     }
 
     /// Centred dot frame inside `bounds`.
@@ -106,6 +116,41 @@ enum IndicatorWaveformDynamics {
         return (2.5 + 2.5 * h, 0.3 + 0.7 * h)
     }
 
+    /// What a voice dot draws this frame.
+    enum VoiceDotMode: Equatable {
+        /// The microphone is opening: a silent dot breathes its opacity.
+        case waiting
+        /// A live, already smoothed level (0...1).
+        case live(CGFloat)
+        /// Speech is being turned into text: a white shimmer.
+        case processing
+    }
+
+    /// One frame of a voice dot on either surface, eased from `current` toward
+    /// its mode's target so no handoff (waiting to speech to processing) jumps.
+    static func voiceDotStep(mode: VoiceDotMode, index: Int, count: Int, elapsed: CGFloat, reduceMotion: Bool,
+                             current: (height: CGFloat, opacity: CGFloat),
+                             rate: CGFloat = approachRate) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
+        let silent = voiceDot(amplitude: 0)
+        switch mode {
+        case .waiting:
+            // A waiting dot must not look like speech: it keeps the silent
+            // height and only breathes its opacity, held still under Reduce Motion.
+            let breath = syntheticBar(.waiting, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+            let target = reduceMotion ? silent.opacity
+                : min(waitingOpacity.upperBound, max(waitingOpacity.lowerBound, breath.opacity))
+            return (silent.height, approach(current.opacity, target, rate: rate), false)
+        case .live(let level):
+            let live = voiceDot(amplitude: level * standingWeight(index: index, count: count))
+            return (approach(current.height, live.height, rate: rate),
+                    approach(current.opacity, live.opacity, rate: rate), live.voiced)
+        case .processing:
+            let target = shimmerDot(index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+            return (approach(current.height, target.height, rate: rate),
+                    approach(current.opacity, target.opacity, rate: rate), false)
+        }
+    }
+
     /// Horizontal shake for a refused action: a damped wobble over 0.36 s.
     static func shakeOffset(elapsed s: CGFloat, reduceMotion: Bool) -> CGFloat {
         let duration: CGFloat = 0.36
@@ -113,8 +158,11 @@ enum IndicatorWaveformDynamics {
         return sin(s / duration * 3 * .pi) * 3 * (1 - s / duration)
     }
 
+    /// Share of the remaining distance eased per 30 Hz frame.
+    static let approachRate: CGFloat = 0.35
+
     /// Ease toward a target each frame so mode changes never jump.
-    static func approach(_ current: CGFloat, _ target: CGFloat, rate: CGFloat = 0.35) -> CGFloat {
+    static func approach(_ current: CGFloat, _ target: CGFloat, rate: CGFloat = approachRate) -> CGFloat {
         current + (target - current) * rate
     }
 }
