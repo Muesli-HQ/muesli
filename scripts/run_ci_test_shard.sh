@@ -44,6 +44,7 @@ case "${shard}" in
       ComputerUseToolRegistryTests
       ComputerUseTraceFormatterTests
       MuesliCKSyncEngineTests
+      SettingsSyncTests
       MuesliBridgeDeviceIdentityTests
       MuesliBridgeDeviceRefreshPolicyTests
       ICloudBridgeAppStateTests

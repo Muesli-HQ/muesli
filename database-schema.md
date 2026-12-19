@@ -733,6 +733,27 @@ Opaque key/value state used by the CloudKit sync engine. Values are binary and
 must be treated as implementation-owned serialization, not application data for
 manual editing.
 
+#### `settings_sync_items`
+
+Outbox and last-known state for iCloud settings sync: dictionary words, spoken
+shortcuts and custom meeting templates (`MuesliSettingsItem` records; contract
+in [docs/icloud-settings-sync.md](docs/icloud-settings-sync.md)).
+
+- Key: `record_name` (`vocabulary-<lowercased UUID>` or `template-<id>`)
+- `item_type` is `vocabulary` or `template`; `payload` is canonical JSON and
+  is NULL for tombstones (`deleted_at` set)
+- `config.json` (`custom_words`, `custom_meeting_templates`) stays the source
+  the app reads. Every `updateConfig` diffs those lists against this table by
+  payload, so unchanged entries are never re-uploaded
+- `needs_projection = 1` marks a newer remote change not yet applied to
+  `config.json`; reconciliation skips those rows so a pending remote item is
+  never mistaken for a local delete
+- Sync bookkeeping: `updated_at`, `sync_dirty`, `cloud_change_tag`,
+  `cloud_system_fields`, `last_synced_at`. Account resets requeue every row
+- Local-only fields such as `import_source` and the default template choice
+  are not in the payload. Words, shortcuts and prompts never enter logs or
+  telemetry
+
 #### `local_migrations`
 
 Records one-time local data migrations that cannot be represented by idempotent
