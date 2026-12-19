@@ -15824,6 +15824,7 @@ public final class MuesliController: NSObject {
         case "models-ready":
             _ = dictationBackendPreparation.begin(isHosted: true)
             _ = ensureNativeModelsReady()
+        case "backend-ready": _ = dictationBackendPreparation.begin(isHosted: true)
         case "meeting-restart": cancelDictationAudioSessionForMeetingRecordingIfNeeded()
         case "prepare": handlePrepare()
         case "arm": handleArm()
@@ -16144,6 +16145,22 @@ public final class MuesliController: NSObject {
                 pastesText: defaultDictationOutputMode == .paste, isDictationTest: isDictationTestMode) == nil
             && !dictationAudioSessionManager.isRetiringStartup
             && !isStartingMeetingRecording
+            && dictationBackendCouldStart
+    }
+
+    /// `ensureDictationBackendReady`'s verdict on the speech backend for a plain
+    /// dictation, without its notices or model preparation: a hosted provider
+    /// needs its credentials, a local backend must have finished warming up.
+    private var dictationBackendCouldStart: Bool {
+        guard !isDictationTestMode else { return true }
+        guard HostedDictationActivationPolicy.blockingMessage(
+            provider: selectedDictationProvider,
+            openAIAPIKey: resolvedOpenAIAPIKey(),
+            openRouterAPIKey: openRouterAuth.resolvedAPIKey(legacyAPIKey: config.openRouterAPIKey),
+            openRouterModel: config.openRouterDictationModel,
+            requiresTranscript: true
+        ) == nil else { return false }
+        return selectedDictationProvider.isHosted || dictationBackendReadiness.allowsDictation
     }
 
     /// A plain dictation finished without words. Call before the idle update.

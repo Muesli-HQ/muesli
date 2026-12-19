@@ -1100,8 +1100,9 @@ struct FloatingIndicatorPointerInteractionTests {
 
     @MainActor
     @Test("a quick tap of a combination hotkey shows the hold hint on a fresh launch, only when a hold could record",
-          arguments: [true, false])
-    func combinationTapAdmitsHoldHint(microphone: Bool) async throws {
+          arguments: ["ready", "no microphone", "model warming up"])
+    func combinationTapAdmitsHoldHint(condition: String) async throws {
+        let microphone = condition != "no microphone"
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1132,6 +1133,8 @@ struct FloatingIndicatorPointerInteractionTests {
         monitor.combinationModifiers = [.control, .option]
         monitor.combinationKeyCode = 49
         controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+        // A fresh controller's local model is still warming up.
+        if condition != "model warming up" { controller.testingDictationAction("backend-ready") }
         let indicator = controller.testingIndicator
         defer { indicator.close() }
 
@@ -1140,7 +1143,7 @@ struct FloatingIndicatorPointerInteractionTests {
         scheduler.advance(by: 0.05)
         monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option])
         let shown = try await Self.waitUntil(timeout: .seconds(1)) { indicator.isShowingHoldHint }
-        #expect(shown == microphone, "The hint shows only when a held press could record")
+        #expect(shown == (condition == "ready"), "The hint shows only when a held press could record")
     }
 
     @MainActor
