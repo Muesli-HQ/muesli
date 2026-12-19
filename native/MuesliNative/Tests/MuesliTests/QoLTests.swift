@@ -924,6 +924,13 @@ struct FloatingIndicatorPointerInteractionTests {
         controller.testingDictationAction("cancel")
         #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
         #expect(!indicator.isToggleDictation, "Cancel leaves no hands-free flag behind")
+        // So does a meeting that ends the take as it starts.
+        controller.toggleVoiceNoteRecording()
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .recording })
+        #expect(indicator.isToggleDictation)
+        controller.testingDictationAction("meeting-restart")
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+        #expect(!indicator.isToggleDictation, "A meeting start leaves no hands-free flag behind")
 
         // A later held take never inherits hands-free controls, even from a
         // flag another path left behind.

@@ -16362,6 +16362,9 @@ public final class MuesliController: NSObject {
         pendingDictationStopStartedAt = nil
         pendingReleaseSoundSessionID = nil
         resetDictationOutputMode()
+        // Every branch above ends the take, so none may leave hands-free sizing
+        // to the next held press.
+        indicator.isToggleDictation = false
         setState(.idle)
         if activeMeetingID != nil || isStartingMeetingRecording || isMeetingRecording() {
             meetingMonitor.suppressWhileActive()
