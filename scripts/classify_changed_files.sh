@@ -58,14 +58,14 @@ while IFS= read -r file; do
       esac
       ;;
 
-    .github/FUNDING.yml|README.md|LICENSE|database-schema.md|docs/*.md|docs/reports/*|docs/plans/*|Context/*)
-      ;;
-
-    docs/download/*)
+    docs/download/*|docs/models/*)
       release_surface=true
       packaging_surface=true
       site_or_metadata=true
       docs_only=false
+      ;;
+
+    .github/FUNDING.yml|README.md|LICENSE|database-schema.md|docs/*.md|docs/reports/*|docs/plans/*|Context/*)
       ;;
 
     docs/appcast*.xml|docs/index.html|docs/llms.txt)

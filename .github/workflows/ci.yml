@@ -76,19 +76,41 @@ jobs:
 
       - name: Classify changed files
         id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if ! FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"); then
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          is_valid_sha() {
+            [[ "$1" =~ ^[0-9a-fA-F]{40}$ && "$1" != "$ZERO_SHA" ]]
+          }
+          diff_range() {
+            if is_valid_sha "$1" && is_valid_sha "$2"; then
+              git diff --no-renames --name-only "$1" "$2" --
+            else
+              return 1
+            fi
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! FILES=$(diff_range "$PR_BASE_SHA" "$PR_HEAD_SHA"); then
               FILES=""
             fi
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            if [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            if ! FILES=$(diff_range "$MERGE_GROUP_BASE_SHA" "$MERGE_GROUP_HEAD_SHA"); then
               FILES=""
-            elif ! FILES=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}"); then
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if ! FILES=$(diff_range "$PUSH_BEFORE_SHA" "$PUSH_HEAD_SHA"); then
               FILES=""
             fi
           else
-            # Manual dispatch and merge_group run the complete pipeline.
+            # Manual dispatch is an explicit request for the complete pipeline.
             # Empty input makes the classifier fail closed to all checks.
             FILES=""
           fi
@@ -575,6 +597,7 @@ jobs:
         env:
           RELEASE_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.release_check == 'true' }}
           TEST_SHARDS_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
+          UPDATE_FLOW_REQUIRED: ${{ needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
         run: |
           if [[ "${{ needs.changes.outputs.self_host }}" == true && "${{ needs.changes.outputs.native_or_packaging }}" == true && "${{ needs.m5-tests.result }}" != success ]]; then
             echo "Required M5 macOS checks did not succeed."
@@ -586,6 +609,10 @@ jobs:
           fi
           if [[ "$TEST_SHARDS_REQUIRED" == "true" && "${{ needs.test_shards.result }}" != "success" ]]; then
             echo "Required native tests, packaged CLI, and AIElements checks did not succeed."
+            exit 1
+          fi
+          if [[ "$UPDATE_FLOW_REQUIRED" == "true" && "${{ needs.update-flow.result }}" != "success" ]]; then
+            echo "Required update-flow check did not succeed."
             exit 1
           fi
           if [[ "${{ needs.changes.result }}" == "success" ]] && \
