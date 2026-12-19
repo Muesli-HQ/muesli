@@ -91,10 +91,8 @@ enum PasteTargetProbe {
         // The keyboard focus first: it can sit in a nonactivating panel of another app.
         var systemWide: (kind: PasteTargetKind, role: String?)?
         var systemWidePid: pid_t?
-        let systemElement = AXUIElementCreateSystemWide()
-        if setTimeout(systemElement, deadline: deadline) {
-            var focused: CFTypeRef?
-            let result = AXUIElementCopyAttributeValue(systemElement, kAXFocusedUIElementAttribute as CFString, &focused)
+        if let systemFocus = readSystemWideFocus(deadline: deadline) {
+            let (result, focused) = systemFocus
             if result != .success {
                 systemWide = (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: result), nil)
             } else if let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
@@ -117,6 +115,18 @@ enum PasteTargetProbe {
         let kind = combine(frontmost: frontmost.kind, systemWide: systemWide?.kind, samePid: samePid)
         let focus = systemWide == nil ? "unread" : (samePid ? "frontmost" : "other_app")
         return (kind, samePid ? frontmost.role : systemWide?.role, focus)
+    }
+
+    /// The system-wide focused element, read with a bounded timeout. Nil when the
+    /// budget is already spent.
+    private static func readSystemWideFocus(deadline: Date) -> (AXError, CFTypeRef?)? {
+        let systemElement = AXUIElementCreateSystemWide()
+        guard setTimeout(systemElement, deadline: deadline) else { return nil }
+        // The system-wide element's timeout is the process-wide AX default; restore it (0 = system default).
+        defer { _ = AXUIElementSetMessagingTimeout(systemElement, 0) }
+        var focused: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(systemElement, kAXFocusedUIElementAttribute as CFString, &focused)
+        return (result, focused)
     }
 
     private static func readApplicationFocus(_ pid: pid_t, deadline: Date) -> (kind: PasteTargetKind, role: String?) {
