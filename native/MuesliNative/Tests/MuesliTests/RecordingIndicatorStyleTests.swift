@@ -190,8 +190,9 @@ struct RecordingIndicatorStyleTests {
     }
 }
 
-/// One Appearance preview card rendered at 2x, read back in sRGB, and saved
-/// to `~/Library/Caches/muesli-spm/preview-shots/` so a person can look at it.
+/// One Appearance preview card rendered at 2x and read back in sRGB. A copy is
+/// saved for a person to look at: in the temporary folder, or in
+/// `MUESLI_PREVIEW_SHOTS_DIR` when that is set. Saving never fails the test.
 @MainActor
 private struct PreviewShot {
     static let scale = 2
@@ -221,11 +222,20 @@ private struct PreviewShot {
         height = h
         bytes = pixels
 
-        let folder = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/muesli-spm/preview-shots", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let png = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-        try png.write(to: folder.appendingPathComponent(name))
+        Self.save(image, name: name)
+    }
+
+    private static func save(_ image: CGImage, name: String) {
+        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return }
+        let file: URL
+        if let folder = ProcessInfo.processInfo.environment["MUESLI_PREVIEW_SHOTS_DIR"], !folder.isEmpty {
+            let url = URL(fileURLWithPath: folder, isDirectory: true)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            file = url.appendingPathComponent(name)
+        } else {
+            file = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-preview-\(name)")
+        }
+        try? png.write(to: file)
     }
 
     private func rgb(_ x: Int, _ y: Int) -> (r: Int, g: Int, b: Int) {
