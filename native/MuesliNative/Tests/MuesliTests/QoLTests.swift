@@ -1258,7 +1258,14 @@ struct FloatingIndicatorPointerInteractionTests {
             let cancel = try #require(pill.subviews.compactMap { $0 as? NSTextField }
                 .first { $0.stringValue == "\u{2715}" })
             #expect(matches(cancel.textColor?.cgColor, ink), "\(hex) cancel")
-            indicator.setDictationState(.idle, config: config)
+            // The Classic idle pill shares the solid surface, so its mark follows the same ink.
+            var idle = config
+            idle.showFloatingIndicator = true
+            indicator.setDictationState(.idle, config: idle)
+            let idlePill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            let mark = try #require(idlePill.subviews.compactMap { $0 as? NSImageView }.first { !$0.isHidden })
+            #expect(matches(mark.contentTintColor?.cgColor, ink), "\(hex) idle mark")
         }
     }
 

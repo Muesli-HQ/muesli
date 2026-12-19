@@ -2697,6 +2697,9 @@ final class FloatingIndicatorController: NSObject {
 
         switch state {
         case .idle:
+            // The solid Classic pill draws its mark in the accent's readable ink;
+            // the shortcut pill's mark sits on its own dark capsule.
+            micIconView?.contentTintColor = isSolid ? markPalette.foreground : .white
             if config.indicatorHoverStyle == .shortcutPill {
                 layoutShortcutPillIdle(frameSize: frameSize, config: config)
                 return
@@ -2744,7 +2747,7 @@ final class FloatingIndicatorController: NSObject {
                             for: config.dictationHotkey
                         )
                         textLabel.font = NSFont.monospacedSystemFont(ofSize: 8, weight: .semibold)
-                        textLabel.textColor = .white.withAlphaComponent(0.78)
+                        textLabel.textColor = markPalette.foreground.withAlphaComponent(0.78)
                         textLabel.alignment = .center
                         textLabel.isHidden = false
                         textLabel.alphaValue = 1
@@ -3387,13 +3390,15 @@ final class FloatingIndicatorController: NSObject {
         let border = NSColor.colorWith(hex: 0xFFFFFF, alpha: isSolid ? 0.14 : 0.16)
         switch state {
         case .idle:
+            // The solid Classic pill draws its prompt in the accent's readable ink.
+            let ink = isSolid ? markPalette.foreground.withAlphaComponent(0.75) : .colorWith(hex: 0xFFFFFF, alpha: 0.75)
             return (
                 .clear,
                 isSolid ? border : .colorWith(hex: 0xFFFFFF, alpha: isHovered ? 0.14 : 0.22),
                 "",
                 isHovered ? config.dictationStartPrompt : "",
-                .colorWith(hex: 0xFFFFFF, alpha: 0.75),
-                .colorWith(hex: 0xFFFFFF, alpha: 0.75),
+                ink,
+                ink,
                 isHovered || isSolid ? 1.0 : 0.90
             )
         case .preparing:
