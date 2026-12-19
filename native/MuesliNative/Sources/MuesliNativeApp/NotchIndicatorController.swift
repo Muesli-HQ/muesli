@@ -1053,7 +1053,7 @@ struct NotchIndicatorView: View {
         var finish: CGRect
     }
 
-    /// Cancel and finish each get a full-height target at least 28 pt square,
+    /// Cancel and finish each get a target 28 pt wide and the notch's full height,
     /// and Home gives way to cancel, so no two targets overlap. The mark, the
     /// glyphs and the dots keep their places; only cancel moves, to mirror finish.
     static func plainTargets(in geometry: NotchIndicatorGeometry, showsCancel: Bool) -> PlainTargets {
