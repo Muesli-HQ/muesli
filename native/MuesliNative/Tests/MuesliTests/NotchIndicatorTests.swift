@@ -495,7 +495,7 @@ struct NotchIndicatorTests {
     }
 
     @Test("Idle feedback uses the selected notch and retains its message",
-          arguments: [NotchStatus.loading, .warning, .success, .cursor])
+          arguments: [NotchStatus.loading, .warning, .success, .cursor, .copied])
     @MainActor
     func statusRouting(kind: NotchStatus) throws {
         _ = try #require(NSScreen.main)
@@ -513,6 +513,7 @@ struct NotchIndicatorTests {
         case .warning: indicator.showWarning(message)
         case .success: indicator.showSuccess(message)
         case .cursor: indicator.showComputerUseCursor(at: .zero, label: message)
+        case .copied: indicator.showCopiedCard(text: message + "\nSecond line", recent: [(text: message, age: "Just now")])
         }
         #expect(notch.isVisible)
         #expect(notch.status == kind)
@@ -574,7 +575,7 @@ struct NotchIndicatorTests {
     }
 
     @Test("Existing statuses transfer to the pill when notch geometry disappears",
-          arguments: [NotchStatus.loading, .cursor, .warning, .success])
+          arguments: [NotchStatus.loading, .cursor, .warning, .success, .copied])
     @MainActor
     func statusDisplayFallback(kind: NotchStatus) throws {
         _ = try #require(NSScreen.main)
@@ -595,12 +596,46 @@ struct NotchIndicatorTests {
         case .cursor: indicator.showComputerUseCursor(at: .zero, label: "Click")
         case .warning: indicator.showWarning("Notice")
         case .success: indicator.showSuccess("Done")
+        case .copied: indicator.showCopiedCard(text: "Copied words", recent: [])
         }
         #expect(notch.isVisible)
         supported = false
         #expect(indicator.refreshNotchFeedbackPlacement())
         #expect(!notch.isVisible)
-        #expect(indicator.currentFrame != nil)
+        if kind == .copied {
+            // The pill's place belongs to the Copied card instead.
+            #expect(indicator.isShowingCopiedCard)
+        } else {
+            #expect(indicator.currentFrame != nil)
+        }
+    }
+
+    @Test("A new dictation retires the Copied card at once and the pill returns after it")
+    @MainActor
+    func copiedCardYieldsToNewDictation() throws {
+        _ = try #require(NSScreen.main)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        let notch = makeNotch()
+        let indicator = FloatingIndicatorController(configStore: store, notchIndicator: notch)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        var config = AppConfig()
+        config.indicatorAnchor = .notch
+        store.save(config)
+        indicator.showCopiedCard(text: "Copied words", recent: [])
+        #expect(notch.status == .copied)
+        #expect(notch.statusMessage == "Copied words")
+        indicator.setDictationState(.preparing, config: config)
+        #expect(notch.status == nil)
+
+        config.indicatorAnchor = .bottomCenter
+        store.save(config)
+        indicator.setDictationState(.idle, config: config)
+        indicator.showCopiedCard(text: "Copied words", recent: [(text: "Copied words", age: "Just now")])
+        #expect(indicator.isShowingCopiedCard)
+        #expect(!notch.isVisible)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(!indicator.isShowingCopiedCard)
     }
 
     @Test("Identical loading update rejects unsupported notch geometry")

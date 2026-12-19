@@ -469,6 +469,9 @@ final class FloatingIndicatorController: NSObject {
         case .cursor: showComputerUseCursor(at: computerUseCursorPoint, label: message)
         case .warning: showWarning(message, duration: duration ?? 0)
         case .success: showSuccess(message, duration: duration ?? 0)
+        case .copied:
+            let content = copiedCardContent ?? (text: message, recent: [])
+            presentFloatingCopiedCard(text: content.text, recent: content.recent)
         }
         return true
     }
@@ -634,6 +637,11 @@ final class FloatingIndicatorController: NSObject {
 
     private var feedbackCapturePanel: NSPanel?
     private var feedbackCaptureIsPresented = false
+    /// The Copied card. While it owns the pill's place, idle refreshes leave the pill hidden.
+    private var copiedCardPanel: IndicatorCardPanel?
+    private var copiedCardOwnsPill = false
+    private var copiedCardContent: (text: String, recent: [(text: String, age: String)])?
+    var isShowingCopiedCard: Bool { copiedCardPanel?.isPresented == true }
 
     func dismissFeedbackCapturePreservingActivity() {
         feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil
@@ -705,6 +713,61 @@ final class FloatingIndicatorController: NSObject {
     func showDictationCompletion() {
         guard state == .idle else { return }
         notchIndicator.showCompletion()
+    }
+
+    /// The dictation stayed on the clipboard. The pill becomes the Copied chip with
+    /// a preview and recent dictations; the notch shows the same event as a status.
+    func showCopiedCard(text: String, recent: [(text: String, age: String)]) {
+        guard !feedbackCaptureIsPresented else { return }
+        if showMeetingFeedback("Dictation copied", loading: false, duration: IndicatorCardPanel.copiedDuration) { return }
+        guard state == .idle else { return }
+        guard presentsWindows else { return }
+        // Like a notice, the card takes ownership from idle loading.
+        isShowingLoading = false
+        deferredLoadingMessage = nil
+        loadingSpinner?.stopAnimation(nil)
+        loadingSpinner?.isHidden = true
+        // The recent list is pill-only for now; the notch shows the preview.
+        if showNotchStatus(.copied, message: CopiedCardModel.preview(text), duration: IndicatorCardPanel.copiedDuration) {
+            dismissCopiedCard()
+            copiedCardContent = (text: text, recent: recent)
+            return
+        }
+        copiedCardContent = (text: text, recent: recent)
+        presentFloatingCopiedCard(text: text, recent: recent)
+    }
+
+    private func presentFloatingCopiedCard(text: String, recent: [(text: String, age: String)]) {
+        guard presentsWindows else { return }
+        let config = feedbackConfiguration()
+        let pillFrame = panel?.isVisible == true ? indicatorScreenFrame : nil
+        let anchor = pillFrame ?? frameForState(.recording, config: config)
+        hoverExitWorkItem?.cancel()
+        isHovered = false
+        notchIndicator.hide()
+        panel?.orderOut(nil)
+        let card = copiedCardPanel ?? IndicatorCardPanel()
+        copiedCardPanel = card
+        copiedCardOwnsPill = true
+        card.model.surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        card.onDismiss = { [weak self] in self?.copiedCardDidDismiss() }
+        card.showCopied(text: text, recent: recent, anchor: anchor)
+    }
+
+    private func copiedCardDidDismiss() {
+        copiedCardOwnsPill = false
+        copiedCardContent = nil
+        guard state == .idle, presentsWindows else { return }
+        setState(.idle, config: configStore.loadForReading())
+    }
+
+    /// Retire the card without restoring the idle pill; the caller presents next.
+    private func dismissCopiedCard() {
+        copiedCardOwnsPill = false
+        guard let card = copiedCardPanel, card.isPresented else { return }
+        copiedCardContent = nil
+        card.onDismiss = nil
+        card.dismiss()
     }
 
     func cancelNotchActivity() {
@@ -1164,6 +1227,15 @@ final class FloatingIndicatorController: NSObject {
 
     func setState(_ requestedState: DictationState, config: AppConfig) {
         if feedbackCaptureIsPresented && requestedState == .idle { return }
+        // A new activity retires the Copied card at once. While the card is up,
+        // the idle pill stays hidden beneath it instead of reappearing.
+        if requestedState != .idle {
+            dismissCopiedCard()
+        } else if copiedCardOwnsPill, !isMeetingRecording {
+            self.state = .idle
+            lastLoadedConfig = config
+            return
+        }
         if requestedState != .idle {
             feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil; feedbackCaptureIsPresented = false
         }
@@ -1686,6 +1758,7 @@ final class FloatingIndicatorController: NSObject {
         if showMeetingFeedback(message, loading: false, duration: duration) { return }
         guard state == .idle else { return }
         guard presentsWindows else { return }
+        dismissCopiedCard()
         hideShortcutPillChrome()
         // A notice takes ownership from loading before either presentation is chosen.
         isShowingLoading = false
@@ -1775,6 +1848,7 @@ final class FloatingIndicatorController: NSObject {
         if showMeetingFeedback(message, loading: true) { return }
         guard state == .idle, !isMeetingRecording, notchIndicator.quillAnswer == nil else { return }
         guard presentsWindows else { isShowingLoading = true; return }
+        dismissCopiedCard()
         if isDragging {
             deferredLoadingMessage = message
             return
@@ -2025,6 +2099,8 @@ final class FloatingIndicatorController: NSObject {
     /// a fresh panel rather than racing the fade.
     func close(animated: Bool = false) {
         recordingUsesFloatingFallback = false
+        // Shutdown and settings changes close at once; an idle dissolve keeps the card.
+        if !animated { dismissCopiedCard() }
         feedbackCapturePanel?.close(); feedbackCapturePanel = nil; feedbackCaptureIsPresented = false
         let pendingQuestion = question
         question = nil

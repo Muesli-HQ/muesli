@@ -1,0 +1,138 @@
+import AppKit
+import ApplicationServices
+import Foundation
+import Testing
+@testable import MuesliNativeApp
+
+@Suite("Paste target probe and Copied card")
+struct PasteTargetProbeTests {
+    @Test("Text roles paste") func textRoles() {
+        #expect(PasteTargetProbe.classify(role: "AXTextArea", subrole: nil, selectedRangeSettable: true, focusError: nil) == .text)
+        #expect(PasteTargetProbe.classify(role: "AXTextField", subrole: "AXSecureTextField", selectedRangeSettable: false, focusError: nil) == .text)
+        #expect(PasteTargetProbe.classify(role: "AXGroup", subrole: nil, selectedRangeSettable: true, focusError: nil) == .text)
+    }
+
+    @Test("Controls and empty focus are not text") func notText() {
+        for role in ["AXButton", "AXCheckBox", "AXList", "AXOutline", "AXTable", "AXSlider", "AXPopUpButton", "AXImage"] {
+            #expect(PasteTargetProbe.classify(role: role, subrole: nil, selectedRangeSettable: false, focusError: nil) == .notText)
+        }
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .noValue) == .notText)
+    }
+
+    @Test("Ambiguous targets keep today's paste") func unknown() {
+        for role in ["AXGroup", "AXWindow", "AXWebArea", "AXScrollArea"] {
+            #expect(PasteTargetProbe.classify(role: role, subrole: nil, selectedRangeSettable: false, focusError: nil) == .unknown)
+        }
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: .cannotComplete) == .unknown)
+    }
+
+    @Test("Preview is the first line, cut at 48 characters") func preview() {
+        #expect(CopiedCardModel.preview("Short") == "Short")
+        #expect(CopiedCardModel.preview("Line one\nLine two") == "Line one")
+        #expect(CopiedCardModel.preview(String(repeating: "a", count: 60)) == String(repeating: "a", count: 47) + "…")
+    }
+
+    /// Review focus: terminals and canvases (Ghostty, iTerm, Figma) expose
+    /// custom or generic roles. Anything not known to refuse text still pastes.
+    @Test("Terminal, canvas and secure targets still paste")
+    func terminalsCanvasesAndPasswordsPaste() {
+        for role in ["AXGroup", "AXUnknown", "AXLayoutArea", "AXWebArea", "AXScrollArea"] {
+            #expect(PasteTargetProbe.classify(role: role, subrole: nil, selectedRangeSettable: false, focusError: nil) != .notText)
+        }
+        #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: nil) == .unknown)
+        for error: AXError in [.apiDisabled, .attributeUnsupported, .notImplemented, .failure] {
+            #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: error) == .unknown)
+        }
+        #expect(PasteTargetProbe.classify(role: "AXTextField", subrole: "AXSecureTextField", selectedRangeSettable: false, focusError: nil) == .text)
+        #expect(PasteTargetProbe.classify(role: "AXTextField", subrole: "AXSearchField", selectedRangeSettable: false, focusError: nil) == .text)
+    }
+
+    @Test("Ages read as just now, minutes, hours, then a date")
+    func ages() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(CopiedCardModel.age(of: now.addingTimeInterval(-20), now: now) == "Just now")
+        #expect(CopiedCardModel.age(of: now.addingTimeInterval(-12 * 60), now: now) == "12m ago")
+        #expect(CopiedCardModel.age(of: now.addingTimeInterval(-3 * 3600 - 50), now: now) == "3h ago")
+        let old = CopiedCardModel.age(of: now.addingTimeInterval(-3 * 86_400), now: now)
+        #expect(!old.isEmpty && !old.hasSuffix("ago") && old != "Just now")
+        let stored = ISO8601DateFormatter().string(from: now.addingTimeInterval(-5 * 60))
+        #expect(CopiedCardModel.age(timestamp: stored, now: now) == "5m ago")
+        #expect(CopiedCardModel.age(timestamp: "not a date", now: now).isEmpty)
+    }
+
+    @MainActor
+    private func makePasteboard() throws -> NSPasteboard {
+        let board: NSPasteboard? = NSPasteboard(name: .init("muesli-copied-card-\(UUID())"))
+        return try #require(board, "These tests require a macOS login session with a working pasteboard.")
+    }
+
+    @Test("Recent rows copy their full text and history hides when it is off")
+    @MainActor
+    func recentRowsCopy() throws {
+        let board = try makePasteboard()
+        defer { board.releaseGlobally() }
+        var scheduled: [(TimeInterval, DispatchWorkItem)] = []
+        let card = IndicatorCardPanel(pasteboard: board, presentsWindows: false,
+            schedule: { scheduled.append(($0, $1)) })
+        let anchor = NSRect(x: 600, y: 40, width: 64, height: 22)
+        card.showCopied(text: "Newest words", recent: [("Newest words", "Just now"), ("Draft a reply to the thread", "12m ago")], anchor: anchor)
+        #expect(card.isPresented)
+        #expect(card.model.showsHistory)
+        #expect(card.model.preview == "Newest words")
+        #expect(scheduled.map(\.0) == [IndicatorCardPanel.copiedDuration])
+        card.model.toggleRecent()
+        #expect(card.model.menuOpen)
+        card.model.copyRecent(at: 1)
+        #expect(board.string(forType: .string) == "Draft a reply to the thread")
+        #expect(card.model.copiedRow == 1)
+
+        card.showCopied(text: "Private words", recent: [], anchor: anchor)
+        #expect(!card.model.showsHistory)
+        #expect(!card.model.menuOpen && card.model.copiedRow == nil)
+        #expect(scheduled.first?.1.isCancelled == true, "A replaced card cancels its old dismissal")
+        card.dismiss()
+        #expect(!card.isPresented)
+    }
+
+    @Test("Hover pauses the dismissal and leaving resumes it")
+    @MainActor
+    func hoverPausesDismissal() throws {
+        let board = try makePasteboard()
+        defer { board.releaseGlobally() }
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        var scheduled: [(TimeInterval, DispatchWorkItem)] = []
+        let card = IndicatorCardPanel(pasteboard: board, presentsWindows: false,
+            now: { now }, schedule: { scheduled.append(($0, $1)) })
+        var dismissals = 0
+        card.onDismiss = { dismissals += 1 }
+        card.showCopied(text: "Words", recent: [], anchor: NSRect(x: 0, y: 0, width: 64, height: 22))
+        now = now.addingTimeInterval(2)
+        card.setHovered(true)
+        #expect(scheduled.last?.1.isCancelled == true)
+        now = now.addingTimeInterval(30)
+        card.setHovered(false)
+        let resumed = try #require(scheduled.last)
+        #expect(abs(resumed.0 - (IndicatorCardPanel.copiedDuration - 2)) < 0.01)
+        resumed.1.perform()
+        #expect(!card.isPresented)
+        #expect(dismissals == 1)
+    }
+
+    @Test("The card opens toward the middle of the screen and centres the chip on the pill")
+    func placement() {
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let bottom = NSRect(x: 688, y: 40, width: 64, height: 22)
+        let top = NSRect(x: 688, y: 840, width: 64, height: 22)
+        #expect(IndicatorCardPanel.opensAbove(anchor: bottom, in: screen))
+        #expect(!IndicatorCardPanel.opensAbove(anchor: top, in: screen))
+        let size = NSSize(width: 250, height: 60)
+        let above = IndicatorCardPanel.frame(size: size, anchor: bottom, opensAbove: true, in: screen)
+        #expect(above.midX == bottom.midX)
+        #expect(above.minY == bottom.midY - IndicatorCardPanel.chipSize.height / 2)
+        let below = IndicatorCardPanel.frame(size: size, anchor: top, opensAbove: false, in: screen)
+        #expect(below.maxY == top.midY + IndicatorCardPanel.chipSize.height / 2)
+        let edge = IndicatorCardPanel.frame(size: size, anchor: NSRect(x: 0, y: 40, width: 64, height: 22),
+                                            opensAbove: true, in: screen)
+        #expect(edge.minX >= screen.minX)
+    }
+}

@@ -279,6 +279,17 @@ enum PasteController {
         }
     }
 
+    /// Leave text on the clipboard for the user to paste, with no restore. A later
+    /// paste then snapshots this copy as the user's clipboard, and a restore still
+    /// pending from an earlier paste sees the newer generation and skips.
+    @MainActor
+    @discardableResult
+    static func copyToClipboard(_ text: String, pasteboard: NSPasteboard = .general) -> Bool {
+        guard !text.isEmpty else { return false }
+        let generation = pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string) && pasteboard.changeCount == generation
+    }
+
     /// Type text directly via CGEvent keyboard simulation without touching the clipboard.
     /// Common ASCII is posted as physical keydown+keyup events. Other text falls
     /// back to Unicode CGEvents so non-ASCII dictation still works.
