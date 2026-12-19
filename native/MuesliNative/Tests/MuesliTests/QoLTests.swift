@@ -499,6 +499,12 @@ struct IndicatorFrameSizeTests {
         }
     }
 
+    @Test("hands-free width changes ease, and snap under Reduce Motion")
+    func handsFreeWidthSnapsUnderReduceMotion() {
+        #expect(FloatingIndicatorController.handsFreeWidthDuration(reduceMotion: false) == 0.14)
+        #expect(FloatingIndicatorController.handsFreeWidthDuration(reduceMotion: true) == 0)
+    }
+
     @Test("shimmer dots hold still under Reduce Motion")
     func shimmerHoldsStillUnderReduceMotion() {
         let a = IndicatorWaveformDynamics.shimmerDot(index: 3, count: 9, elapsed: 0.2, reduceMotion: true)

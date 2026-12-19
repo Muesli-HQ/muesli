@@ -1039,6 +1039,12 @@ final class FloatingIndicatorController: NSObject {
         plainDictation && handsFree && widthChanges ? handsFreeResizeDuration : 0
     }
 
+    /// How long a hands-free pill takes to grow into or out of its controls:
+    /// an ease, or a snap under Reduce Motion. The controls still fade.
+    nonisolated static func handsFreeWidthDuration(reduceMotion: Bool) -> TimeInterval {
+        reduceMotion ? 0 : handsFreeResizeDuration
+    }
+
     /// Ordinary dictation, as opposed to Quill, Computer Use or meeting work
     /// (including dictation over a meeting). Only it uses the solid pill.
     private var isPlainDictation: Bool { instructionMode == nil && !isMeetingRecording }
@@ -1362,7 +1368,8 @@ final class FloatingIndicatorController: NSObject {
             wasHovered: previousHover,
             isHovered: isHovered
         )
-        let resizeDuration = resizesHandsFree ? Self.handsFreeResizeDuration : duration
+        let resizeDuration = resizesHandsFree
+            ? Self.handsFreeWidthDuration(reduceMotion: Self.reducesMotion) : duration
         if growsHandsFree { iconLabel.alphaValue = 0 }
 
         NSAnimationContext.runAnimationGroup { context in
@@ -2329,14 +2336,17 @@ final class FloatingIndicatorController: NSObject {
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         stop.opacity = 0
         stop.add(fade, forKey: "retire")
-        if dx != 0, slideDuration > 0 {
-            let slide = CABasicAnimation(keyPath: "position.x")
-            slide.fromValue = stop.position.x
-            slide.toValue = stop.position.x + dx
-            slide.duration = slideDuration
-            slide.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        if dx != 0 {
+            // A snapped edge (Reduce Motion) moves the fading control at once.
+            if slideDuration > 0 {
+                let slide = CABasicAnimation(keyPath: "position.x")
+                slide.fromValue = stop.position.x
+                slide.toValue = stop.position.x + dx
+                slide.duration = slideDuration
+                slide.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                stop.add(slide, forKey: "slide")
+            }
             stop.position.x += dx
-            stop.add(slide, forKey: "slide")
         }
         CATransaction.commit()
     }
@@ -3413,8 +3423,8 @@ final class FloatingIndicatorController: NSObject {
             return 0
         }
         if newState == .transcribing, compactTranscribing {
-            // Only the controls dissolve; a hands-free pill then eases to the
-            // hold width over `handsFreeResizeDuration`.
+            // Only the controls dissolve. A hands-free pill eases to the hold
+            // width at the same time, over `handsFreeWidthDuration`.
             return Self.controlFadeDuration
         }
         if oldState == .preparing, newState == .recording {
