@@ -304,6 +304,7 @@ case "${shard}" in
       MeetingSpeakerAttributionStoreTests
       MeetingSpeakerIntegrationTests
       MeetingDetectorTests
+      InlineGridCallTests
       MeetingParticipantStoreTests
       MeetingProcessingStageTests
       MeetingRecordingWriterTests
