@@ -2351,8 +2351,19 @@ final class FloatingIndicatorController: NSObject {
         CATransaction.commit()
     }
 
+    #if DEBUG
+    /// Tests force Reduce Motion on or off instead of reading the system setting.
+    static var testingReducesMotion: Bool?
+
+    /// Draw one waveform frame now, as the 30 Hz timer would.
+    func tickWaveformForTesting() { drawWaveformFrame() }
+    #endif
+
     private static var reducesMotion: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        #if DEBUG
+        if let testingReducesMotion { return testingReducesMotion }
+        #endif
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
     /// Tear down only the floating renderer. The notch shares the audio source.
@@ -2451,7 +2462,9 @@ final class FloatingIndicatorController: NSObject {
         amplitudeTimer = timer
     }
 
-    @objc private func waveformTimerFired(_ timer: Timer) {
+    @objc private func waveformTimerFired(_ timer: Timer) { drawWaveformFrame() }
+
+    private func drawWaveformFrame() {
         guard let contentView else { return }
         let elapsed = CGFloat(Date().timeIntervalSince(waveformAnimationStartedAt))
         let levelAmplitude: CGFloat
@@ -2482,12 +2495,12 @@ final class FloatingIndicatorController: NSObject {
                 level = (levelAmplitude * m, 0.85)
             case .waiting, .processing:
                 // Synthetic bars ease toward their target so a mode change
-                // (live speech -> processing) settles instead of jumping.
-                let target = IndicatorWaveformDynamics.syntheticBar(
+                // (live speech -> processing) settles instead of jumping;
+                // Reduce Motion draws the target itself.
+                level = IndicatorWaveformDynamics.syntheticBarStep(
                     waveformAnimationMode == .waiting ? .waiting : .processing,
-                    index: i, count: barLayers.count, elapsed: elapsed, reduceMotion: reduceMotion)
-                level = (IndicatorWaveformDynamics.approach(barLevels[i].amplitude, target.amplitude),
-                         IndicatorWaveformDynamics.approach(barLevels[i].opacity, target.opacity))
+                    index: i, count: barLayers.count, elapsed: elapsed, reduceMotion: reduceMotion,
+                    current: barLevels[i])
             }
             barLevels[i] = level
             bar.opacity = Float(level.opacity)

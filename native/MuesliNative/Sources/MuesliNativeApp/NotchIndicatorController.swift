@@ -1525,13 +1525,11 @@ final class NotchWaveformView: NSView {
     /// The pill's dots: blue while the microphone hears speech, a white breath
     /// while it opens, a white shimmer while the text is produced.
     private func drawVoiceDots() {
-        // The notch ticks at 10 Hz under Reduce Motion; ease as far per tick as
-        // three of the pill's 30 Hz frames so live levels do not lag.
-        let pillRate = IndicatorWaveformDynamics.approachRate
-        let rate = reduceMotion ? 1 - pow(1 - pillRate, 3) : pillRate
+        // Reduce Motion (10 Hz here) draws every target directly: the shared
+        // step stops easing and the dots' room for a control snaps.
         var inset = trailingInset
         if !reduceMotion, let shown = shownInset {
-            let next = IndicatorWaveformDynamics.approach(shown, trailingInset, rate: rate)
+            let next = IndicatorWaveformDynamics.approach(shown, trailingInset)
             if abs(next - trailingInset) > 0.25 { inset = next }
         }
         shownInset = inset
@@ -1552,7 +1550,7 @@ final class NotchWaveformView: NSView {
             guard index < count else { continue }
             let step = IndicatorWaveformDynamics.voiceDotStep(
                 mode: mode, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
-                current: (dot.frame.height, CGFloat(dot.opacity)), rate: rate)
+                current: (dot.frame.height, CGFloat(dot.opacity)))
             dot.backgroundColor = step.voiced ? voice : white
             dot.opacity = Float(step.opacity)
             dot.frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: step.height, bounds: area)
@@ -1578,11 +1576,9 @@ final class NotchWaveformView: NSView {
             guard index < count else { continue }
             let amplitude: CGFloat
             if let activity {
-                let target = IndicatorWaveformDynamics.syntheticBar(
-                    activity, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-                let level = (
-                    amplitude: IndicatorWaveformDynamics.approach(syntheticLevels[index].amplitude, target.amplitude),
-                    opacity: IndicatorWaveformDynamics.approach(syntheticLevels[index].opacity, target.opacity))
+                let level = IndicatorWaveformDynamics.syntheticBarStep(
+                    activity, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
+                    current: syntheticLevels[index])
                 syntheticLevels[index] = level
                 amplitude = level.amplitude
                 bar.opacity = Float(level.opacity)

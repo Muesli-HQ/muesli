@@ -1649,6 +1649,41 @@ struct NotchIndicatorTests {
         #expect(held.allSatisfy { abs($0.opacity - held[0].opacity) < 0.001 })
     }
 
+    @Test("Under Reduce Motion the notch's dots and bars land on their targets on the first tick")
+    @MainActor
+    func notchHonorsReduceMotion() {
+        typealias D = IndicatorWaveformDynamics
+        func shown(_ view: NotchWaveformView) -> [CALayer] { (view.layer?.sublayers ?? []).filter { !$0.isHidden } }
+
+        // Voice dots: loud live dots, then processing holds the still shimmer at once.
+        let dots = NotchWaveformView(frame: CGRect(x: 0, y: 0, width: 66, height: 20))
+        dots.configure(power: { 0 }, scrolling: false, reduceMotion: true, accent: .systemRed, voiceDots: true)
+        for _ in 0..<5 { dots.tick() }
+        #expect(shown(dots).contains { $0.frame.height > 5 })
+        dots.configure(power: { 0 }, scrolling: false, reduceMotion: true, accent: .systemRed,
+                       activity: .processing, voiceDots: true)
+        dots.tick()
+        #expect(shown(dots).count == NotchWaveformView.voiceDotCount)
+        for (index, dot) in shown(dots).enumerated() {
+            let shimmer = D.shimmerDot(index: index, count: NotchWaveformView.voiceDotCount, elapsed: 0, reduceMotion: true)
+            #expect(abs(dot.frame.height - shimmer.height) < 1e-6, "dot \(index) height \(dot.frame.height)")
+            #expect(abs(CGFloat(dot.opacity) - shimmer.opacity) < 1e-4, "dot \(index) opacity \(dot.opacity)")
+        }
+
+        // Synthetic bars: waiting bars stand at their held height and opacity at once.
+        let bars = NotchWaveformView(frame: CGRect(x: 0, y: 0, width: 58, height: 20))
+        bars.configure(power: { -160 }, scrolling: false, reduceMotion: true, accent: .systemRed, activity: .waiting)
+        bars.tick()
+        let drawn = shown(bars)
+        #expect(drawn.count == 7)
+        for (index, bar) in drawn.enumerated() {
+            let target = D.syntheticBar(.waiting, index: index, count: 7, elapsed: 0, reduceMotion: true)
+            let frame = D.standingBarFrame(index: index, count: 7, amplitude: target.amplitude, bounds: bars.bounds)
+            #expect(abs(bar.frame.height - frame.height) < 1e-6, "bar \(index) height \(bar.frame.height)")
+            #expect(abs(CGFloat(bar.opacity) - target.opacity) < 1e-4, "bar \(index) opacity \(bar.opacity)")
+        }
+    }
+
     @Test("Narrow notch containers draw fewer dots instead of clipping them",
           arguments: [CGFloat(9), 21, 32.5, 48])
     @MainActor

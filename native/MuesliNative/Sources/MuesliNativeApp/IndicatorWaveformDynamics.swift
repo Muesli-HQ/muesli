@@ -67,6 +67,17 @@ enum IndicatorWaveformDynamics {
         }
     }
 
+    /// One frame of a synthetic bar on either surface, eased from `current`
+    /// toward its target. Reduce Motion draws the held target itself, so a
+    /// bar never grows into place.
+    static func syntheticBarStep(_ activity: SyntheticActivity, index: Int, count: Int, elapsed: CGFloat,
+                                 reduceMotion: Bool,
+                                 current: (amplitude: CGFloat, opacity: CGFloat)) -> (amplitude: CGFloat, opacity: CGFloat) {
+        let target = syntheticBar(activity, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+        guard !reduceMotion else { return target }
+        return (approach(current.amplitude, target.amplitude), approach(current.opacity, target.opacity))
+    }
+
     // MARK: Voice dots
 
     static let dotCount = 9
@@ -179,9 +190,13 @@ enum IndicatorWaveformDynamics {
 
     /// One frame of a voice dot on either surface, eased from `current` toward
     /// its mode's target so no handoff (waiting to speech to processing) jumps.
+    /// Reduce Motion draws the target itself instead of easing toward it.
     static func voiceDotStep(mode: VoiceDotMode, index: Int, count: Int, elapsed: CGFloat, reduceMotion: Bool,
                              current: (height: CGFloat, opacity: CGFloat),
                              rate: CGFloat = approachRate) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
+        func ease(_ current: CGFloat, _ target: CGFloat) -> CGFloat {
+            reduceMotion ? target : approach(current, target, rate: rate)
+        }
         let silent = voiceDot(amplitude: 0)
         switch mode {
         case .waiting:
@@ -190,15 +205,13 @@ enum IndicatorWaveformDynamics {
             let breath = syntheticBar(.waiting, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
             let target = reduceMotion ? silent.opacity
                 : min(waitingOpacity.upperBound, max(waitingOpacity.lowerBound, breath.opacity))
-            return (silent.height, approach(current.opacity, target, rate: rate), false)
+            return (silent.height, ease(current.opacity, target), false)
         case .live(let level):
             let live = voiceDot(amplitude: level * standingWeight(index: index, count: count))
-            return (approach(current.height, live.height, rate: rate),
-                    approach(current.opacity, live.opacity, rate: rate), live.voiced)
+            return (ease(current.height, live.height), ease(current.opacity, live.opacity), live.voiced)
         case .processing:
             let target = shimmerDot(index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-            return (approach(current.height, target.height, rate: rate),
-                    approach(current.opacity, target.opacity, rate: rate), false)
+            return (ease(current.height, target.height), ease(current.opacity, target.opacity), false)
         }
     }
 
