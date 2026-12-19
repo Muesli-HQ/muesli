@@ -581,6 +581,37 @@ struct DictationAudioSessionManagerTests {
         })
     }
 
+    @Test("a quick restart keeps media paused when the previous take's restore finishes late")
+    func quickRestartKeepsMediaPaused() {
+        let harness = Harness(routeKind: .speakerLike)
+        harness.ducking.completeRestoreImmediately = false
+        let first = harness.manager.beginRecording(mode: "toggle", duckingEnabled: true, mediaPauseEnabled: true,
+                                                   deferDuckingForStartCue: true)
+        harness.wait()
+        harness.manager.releaseDeferredDucking(sessionID: first, after: 0)
+        harness.wait()
+        harness.manager.stop() // Its restore waits for the output sample rate to settle.
+        harness.wait()
+
+        let second = harness.manager.beginRecording(mode: "toggle", duckingEnabled: true, mediaPauseEnabled: true,
+                                                    deferDuckingForStartCue: true)
+        harness.wait()
+        #expect(harness.media.beginCalls.count == 2)
+        harness.ducking.finishPendingRestore() // The first take's restore ends before the second take mutes.
+        harness.wait()
+        #expect(harness.media.restoreCalls == 0, "Media stays paused for the new recording")
+        #expect(harness.events.contains { if case .audioRestored(let restored) = $0 { return restored == first }; return false })
+
+        harness.manager.releaseDeferredDucking(sessionID: second, after: 0)
+        harness.wait()
+        harness.manager.stop()
+        harness.wait()
+        harness.ducking.finishPendingRestore()
+        harness.wait()
+        #expect(harness.media.restoreCalls == 1, "The new take resumes the media it owns")
+        #expect(harness.events.contains { if case .audioRestored(let restored) = $0 { return restored == second }; return false })
+    }
+
     @Test("stop without active session does not emit stale stopped event")
     func stopWithoutActiveSessionDoesNotEmitStoppedEvent() {
         let harness = Harness(routeKind: .speakerLike)
