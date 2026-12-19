@@ -758,6 +758,86 @@ struct FloatingMeetingTranscriptTests {
 
 @Suite("Floating indicator pointer interaction", .serialized)
 struct FloatingIndicatorPointerInteractionTests {
+    /// Poll every 10 ms until `condition` holds or a generous deadline passes,
+    /// so a loaded main actor that delays AppKit animation steps cannot flake.
+    @MainActor
+    @discardableResult
+    static func waitUntil(timeout: Duration = .seconds(5), _ condition: () throws -> Bool) async throws -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while try !condition() {
+            guard clock.now < deadline else { return false }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return true
+    }
+
+    @MainActor
+    @Test("a hands-free start from Shortcuts or the voice-note button shows cancel and finish and finishes on click",
+          arguments: ["shortcuts", "voice-note"])
+    func nonHotkeyToggleStartShowsControls(origin: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.hasCompletedOnboarding = true
+        config.soundEnabled = false
+        config.enableScreenContext = false
+        config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
+        config.indicatorAnchor = .bottomLeading
+        configStore.save(config)
+        let route = FakeDictationRoute(routeKind: .headphoneLike, preferredInputDeviceID: nil)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
+            dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
+        // The recorder is synthetic: host permissions must not open real sheets.
+        controller.testingPermissionSnapshot = .init(microphone: true, accessibility: false,
+            inputMonitoring: false, systemAudio: false, screenRecording: false)
+        controller.testingIndicator.presentsWindows = false
+        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        await controller.transcriptionCoordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            .init(text: "Synthetic note.", segments: [])
+        })
+        let recorder = FakeDictationRecorder()
+        recorder.stopURL = try WavWriter.writeTemporaryWAV(samples: Array(repeating: 0.25, count: 16_000))
+        defer { if let url = recorder.stopURL { try? FileManager.default.removeItem(at: url) } }
+        recorder.onStart = { [weak recorder] in recorder?.onFirstCapturedAudioBuffer?(Date(timeIntervalSinceNow: -1)) }
+        let manager = DictationAudioSessionManager(recorder: recorder, duckingController: FakeDuckingManager(),
+            routingController: route, queue: DispatchQueue(label: "toggle.manager"),
+            eventQueue: DispatchQueue(label: "toggle.events"))
+        let monitor = HotkeyMonitorTests.ManualHotkeyScheduler().makeMonitor()
+        controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+        controller.testingInstallDictationIndicatorActions()
+        let indicator = controller.testingIndicator
+
+        if origin == "shortcuts" {
+            #expect(controller.startDictationForShortcuts())
+        } else {
+            controller.toggleVoiceNoteRecording()
+        }
+        try #require(try await Self.waitUntil { controller.appState.dictationState == .recording })
+        #expect(!monitor.isToggleRecording, "The hotkey never saw this start")
+        #expect(indicator.isToggleDictation, "Pill and notch both draw hands-free cancel and finish")
+        // The finish control answers its click and ends the take.
+        indicator.handleClick(atX: 89)
+        #expect(try await Self.waitUntil { recorder.stopCalls == 1 })
+        #expect(!indicator.isToggleDictation)
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+
+        // A later held take never inherits hands-free controls, even from a
+        // flag another path left behind.
+        indicator.isToggleDictation = true
+        controller.testingDictationAction("start")
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .recording })
+        #expect(!indicator.isToggleDictation)
+        controller.testingDictationAction("stop")
+        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+    }
+
     @MainActor
     @Test("connecting pill cancels pending startup instead of acting like an active recording")
     func connectingPillCancels() throws {
