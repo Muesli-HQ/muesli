@@ -182,21 +182,34 @@ struct FloatingIndicatorVisibilityTests {
 @Suite("Indicator frame sizes")
 struct IndicatorFrameSizeTests {
 
-    @Test("recording pill is 76x22 normally and widens after cursor insertion stops")
+    @Test("hold pill is 64x22 with no controls and widens after cursor insertion stops")
     @MainActor
-    func recordingPillSize() {
-        let ordinary = FloatingIndicatorController.recordingPillSize(
-            insertionStopTitle: nil,
-            cursorInsertionStopped: false
-        )
-        #expect(ordinary == NSSize(width: 76, height: 22))
+    func holdPillHasNoControls() {
+        let hold = FloatingIndicatorController.recordingPillSize(
+            handsFree: false, insertionStopTitle: nil, cursorInsertionStopped: false)
+        #expect(hold == NSSize(width: 64, height: 22))
 
         let stopped = FloatingIndicatorController.recordingPillSize(
+            handsFree: false,
             insertionStopTitle: BufferedDictationInsertionStopReason.cursorOwnershipLost.title,
             cursorInsertionStopped: true
         )
         #expect(stopped.height == 22)
-        #expect(stopped.width > ordinary.width)
+        #expect(stopped.width > hold.width)
+    }
+
+    @Test("hands-free pill is 100x22 with room for cancel and finish")
+    @MainActor
+    func handsFreePillHasRoomForCancelAndFinish() {
+        let handsFree = FloatingIndicatorController.recordingPillSize(
+            handsFree: true, insertionStopTitle: nil, cursorInsertionStopped: false)
+        #expect(handsFree == NSSize(width: 100, height: 22))
+        // An insertion stop keeps today's size in either mode.
+        let title = BufferedDictationInsertionStopReason.transcriptionFailed.title
+        #expect(FloatingIndicatorController.recordingPillSize(
+            handsFree: true, insertionStopTitle: title, cursorInsertionStopped: true)
+            == FloatingIndicatorController.recordingPillSize(
+            handsFree: false, insertionStopTitle: title, cursorInsertionStopped: true))
     }
 
     @Test("default indicator center is right-middle of the screen")
@@ -381,15 +394,14 @@ struct IndicatorFrameSizeTests {
     @Test("only ordinary dictation keeps the recording pill while transcribing")
     func compactTranscribingEligibility() {
         let title = FloatingIndicatorController.defaultTranscribingTitle
-        func compact(from previous: DictationState, wasCompact: Bool = false, expired: Bool = false,
+        func compact(from previous: DictationState, wasCompact: Bool = false,
                      title: String = title, plain: Bool = true) -> Bool {
             FloatingIndicatorController.usesCompactTranscribing(
-                previousState: previous, wasCompact: wasCompact, expired: expired,
+                previousState: previous, wasCompact: wasCompact,
                 title: title, isPlainDictation: plain)
         }
         #expect(compact(from: .recording))
         #expect(compact(from: .transcribing, wasCompact: true), "Redundant refreshes keep the compact pill")
-        #expect(!compact(from: .recording, expired: true), "Slow work keeps its label once shown")
         #expect(!compact(from: .recording, title: "Parsing command"), "Custom statuses stay labeled")
         #expect(!compact(from: .recording, plain: false), "Instructions, questions and meetings stay labeled")
         #expect(!compact(from: .idle), "Background work that never recorded stays labeled")
@@ -723,7 +735,7 @@ struct FloatingIndicatorPointerInteractionTests {
         store.save(config)
         let indicator = FloatingIndicatorController(configStore: store)
         defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
-        let pill = NSSize(width: 76, height: 22)
+        let pill = NSSize(width: 64, height: 22)
         indicator.microphoneStartupPending = startupPending
         indicator.setDictationState(.preparing, config: config)
         #expect(!indicator.showsMicrophoneStartupLabel, "A fast startup never shows text")
@@ -749,8 +761,8 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
-    @Test("slow startup and slow transcription still explain themselves")
-    func slowWorkEarnsLabels() async throws {
+    @Test("plain dictation never relabels; instructions and meeting overlap keep their labels")
+    func plainDictationNeverRelabels() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = makeTestConfigStore(supportDirectory: directory)
         var config = AppConfig()
@@ -759,27 +771,105 @@ struct FloatingIndicatorPointerInteractionTests {
         store.save(config)
         let indicator = FloatingIndicatorController(configStore: store)
         defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        let pill = NSSize(width: 64, height: 22)
+        // A slow microphone keeps the waiting dots rather than a Connecting label.
+        indicator.microphoneStartupPending = true
+        indicator.setDictationState(.preparing, config: config)
+        try await Task.sleep(for: .seconds(1))
+        #expect(!indicator.showsMicrophoneStartupLabel)
+        #expect(indicator.currentFrame?.size == pill)
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.recording, config: config)
+        indicator.setDictationState(.transcribing, config: config)
+        try await Task.sleep(for: .seconds(5))
+        #expect(indicator.compactTranscribing, "Slow transcription keeps the quiet pill")
+        #expect(indicator.currentFrame?.size == pill)
+        // A custom status still shows its label.
+        indicator.setTranscribingTitle("Parsing command", config: config)
+        #expect(!indicator.compactTranscribing)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(try #require(indicator.currentFrame).width > pill.width)
+        // Quill, Computer Use and dictation over a meeting keep their labelled pill.
+        for mode in [FloatingIndicatorController.InstructionMode.quill, .computerUse] {
+            indicator.setDictationState(.idle, config: config)
+            indicator.instructionMode = mode
+            indicator.setDictationState(.recording, config: config)
+            indicator.setDictationState(.transcribing, config: config)
+            #expect(!indicator.compactTranscribing)
+        }
+        indicator.setDictationState(.idle, config: config)
+        indicator.setMeetingRecording(true, config: config)
+        indicator.setDictationState(.recording, config: config)
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(!indicator.compactTranscribing)
+        indicator.setDictationState(.idle, config: config)
+        indicator.setMeetingRecording(false, config: config)
+        // Their slow microphone startup still explains itself.
+        indicator.instructionMode = .computerUse
         indicator.microphoneStartupPending = true
         indicator.setDictationState(.preparing, config: config)
         try await Task.sleep(for: .seconds(FloatingIndicatorController.microphoneStartupLabelDelay + 0.25))
         #expect(indicator.showsMicrophoneStartupLabel)
-        #expect(indicator.currentFrame?.width == 116)
         indicator.microphoneStartupPending = false
+        indicator.setDictationState(.idle, config: config)
+    }
+
+    @MainActor
+    @Test("hold shows only the dots; hands-free adds cancel and a finish check")
+    func dictationControlsMatchMode() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        var cancels = 0, stops = 0
+        indicator.onCancelDictation = { cancels += 1 }
+        indicator.onStopToggleDictation = { stops += 1 }
+        func pill() throws -> HoverIndicatorView {
+            try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        }
+        func showsCancel(_ pill: HoverIndicatorView) -> Bool {
+            pill.subviews.contains { ($0 as? NSTextField)?.stringValue == "\u{2715}" && !$0.isHidden && $0.alphaValue > 0 }
+        }
+        func finish(_ pill: HoverIndicatorView) -> CALayer? {
+            pill.layer?.sublayers?.first { $0.frame.size == CGSize(width: 14, height: 14)
+                && $0.cornerRadius == 7 && !$0.isHidden && $0.opacity > 0 }
+        }
         indicator.setDictationState(.recording, config: config)
-        #expect(!indicator.showsMicrophoneStartupLabel)
+        let hold = try pill()
+        #expect(hold.bounds.size == NSSize(width: 64, height: 22))
+        #expect(hold.layer?.sublayers?.filter { $0.frame.width == 2.5 }.count == 9)
+        #expect(hold.layer?.sublayers?.contains { $0.frame == hold.bounds && $0.backgroundColor?.alpha == 1 } == true,
+                "A solid surface")
+        #expect(abs((hold.layer?.borderColor?.alpha ?? 0) - 0.14) < 0.001)
+        #expect(!showsCancel(hold))
+        #expect(hold.layer?.sublayers?.contains { $0.frame.size == CGSize(width: 6, height: 6) } == false)
+        #expect(finish(hold) == nil)
+        indicator.setDictationState(.idle, config: config)
+
+        indicator.isToggleDictation = true
+        indicator.setDictationState(.recording, config: config)
+        let handsFree = try pill()
+        #expect(handsFree.bounds.size == NSSize(width: 100, height: 22))
+        #expect(showsCancel(handsFree))
+        let check = try #require(finish(handsFree))
+        #expect(check.frame.maxX == 96, "4 pt from the right edge")
+        indicator.handleClick(atX: check.frame.midX)
+        #expect(stops == 1)
+        indicator.handleClick(atX: 10)
+        #expect(cancels == 1)
+        // On stop the controls retire and the pill eases back to the hold width.
         indicator.setDictationState(.transcribing, config: config)
         #expect(indicator.compactTranscribing)
-        try await Task.sleep(for: .seconds(FloatingIndicatorController.compactTranscribingLabelDelay + 0.4))
-        #expect(!indicator.compactTranscribing)
-        #expect(try #require(indicator.currentFrame).width > 76)
-        // A custom status always shows its label, even straight from recording.
-        indicator.setDictationState(.idle, config: config)
-        indicator.setDictationState(.recording, config: config)
-        indicator.setDictationState(.transcribing, config: config)
-        indicator.setTranscribingTitle("Parsing command", config: config)
-        #expect(!indicator.compactTranscribing)
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(try #require(indicator.currentFrame).width > 76)
+        #expect(finish(handsFree) == nil)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(indicator.currentFrame?.size == NSSize(width: 64, height: 22))
+        #expect(!showsCancel(handsFree))
+        indicator.isToggleDictation = false
     }
 
     @MainActor
@@ -942,7 +1032,8 @@ struct FloatingIndicatorPointerInteractionTests {
             center = hoverCenter
             indicator.showWarning("Microphone unavailable", duration: 60)
         default:
-            size = FloatingIndicatorController.recordingPillSize(insertionStopTitle: nil, cursorInsertionStopped: false)
+            size = FloatingIndicatorController.recordingPillSize(
+                handsFree: false, insertionStopTitle: nil, cursorInsertionStopped: false)
             center = FloatingIndicatorController.anchorCenter(.bottomLeading, in: screen, size: size)
             indicator.setState(.recording, config: config)
         }
