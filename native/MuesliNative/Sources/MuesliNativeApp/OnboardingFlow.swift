@@ -142,9 +142,7 @@ enum OnboardingFlow {
         from previousUseCase: OnboardingUseCase
     ) -> OnboardingUseCase {
         OnboardingUseCase.from(
-            capabilities: previousUseCase.capabilities
-                .subtracting([.voiceNotes])
-                .union([.dictation])
+            capabilities: previousUseCase.capabilities.union([.dictation])
         )
     }
 

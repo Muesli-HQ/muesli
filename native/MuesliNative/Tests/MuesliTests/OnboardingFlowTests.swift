@@ -326,17 +326,24 @@ struct OnboardingFlowTests {
         let voiceNotesAndTimeTurner = OnboardingUseCase.from(capabilities: [.voiceNotes, .timeTurner])
         let voiceNotesMeetingsTimeTurner = OnboardingUseCase.from(capabilities: [.voiceNotes, .meetings, .timeTurner])
         let upgradeCases: [(OnboardingUseCase, OnboardingUseCase)] = [
-            (.voiceNotes, .dictation),
-            (.voiceNotesAndMeetings, .dictationAndMeetings),
-            (voiceNotesAndTimeTurner, OnboardingUseCase.from(capabilities: [.dictation, .timeTurner])),
-            (voiceNotesMeetingsTimeTurner, OnboardingUseCase.from(capabilities: [.dictation, .meetings, .timeTurner])),
+            (.voiceNotes, .voiceNotesAndDictation),
+            (.voiceNotesAndMeetings, OnboardingUseCase.from(capabilities: [.voiceNotes, .dictation, .meetings])),
+            (voiceNotesAndTimeTurner, OnboardingUseCase.from(capabilities: [.voiceNotes, .dictation, .timeTurner])),
+            (voiceNotesMeetingsTimeTurner, OnboardingUseCase.from(capabilities: [.voiceNotes, .dictation, .meetings, .timeTurner])),
         ]
         for (source, expected) in upgradeCases {
             #expect(OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
                 previousUseCase: source,
                 permissions: granted
             ))
-            #expect(OnboardingFlow.reclassifiedDictationUseCase(from: source) == expected)
+            let upgraded = OnboardingFlow.reclassifiedDictationUseCase(from: source)
+            #expect(upgraded == expected)
+            #expect(expected.includesVoiceNotes)
+            #expect(expected.includesDictation)
+            #expect(!OnboardingFlow.shouldReclassifyVoiceNotesAsDictation(
+                previousUseCase: expected,
+                permissions: granted
+            ))
         }
 
         let unchangedCases: [OnboardingUseCase] = [
@@ -388,8 +395,10 @@ struct OnboardingFlowTests {
         let controller = MuesliController(
             runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: store,
-            configStore: configStore
+            configStore: configStore,
+            hotkeyMonitor: HotkeyMonitor(registerEvents: { {} })
         )
+        defer { controller.stopHotkeyMonitor() }
 
         controller.reclassifyVoiceNotesAsDictationIfReady(
             microphoneGranted: true,
@@ -399,13 +408,15 @@ struct OnboardingFlowTests {
         #expect(controller.config.resolvedOnboardingUseCase == .voiceNotesAndMeetings)
         #expect(configStore.load().resolvedOnboardingUseCase == .voiceNotesAndMeetings)
 
+        let expectedUpgraded = OnboardingUseCase.from(capabilities: [.voiceNotes, .dictation, .meetings])
         controller.reclassifyVoiceNotesAsDictationIfReady(
             microphoneGranted: true,
             accessibilityGranted: true,
             inputMonitoringGranted: true
         )
-        #expect(controller.config.resolvedOnboardingUseCase == .dictationAndMeetings)
-        #expect(configStore.load().resolvedOnboardingUseCase == .dictationAndMeetings)
+        #expect(expectedUpgraded.includesVoiceNotes && expectedUpgraded.includesDictation && expectedUpgraded.includesMeetings)
+        #expect(controller.config.resolvedOnboardingUseCase == expectedUpgraded)
+        #expect(configStore.load().resolvedOnboardingUseCase == expectedUpgraded)
 
         let incompleteDirectory = directory.appendingPathComponent("incomplete")
         try FileManager.default.createDirectory(at: incompleteDirectory, withIntermediateDirectories: true)
@@ -421,8 +432,10 @@ struct OnboardingFlowTests {
         let incompleteController = MuesliController(
             runtime: RuntimePaths(repoRoot: incompleteDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
             dictationStore: incompleteStore,
-            configStore: incompleteConfigStore
+            configStore: incompleteConfigStore,
+            hotkeyMonitor: HotkeyMonitor(registerEvents: { {} })
         )
+        defer { incompleteController.stopHotkeyMonitor() }
         incompleteController.reclassifyVoiceNotesAsDictationIfReady(
             microphoneGranted: true,
             accessibilityGranted: true,
