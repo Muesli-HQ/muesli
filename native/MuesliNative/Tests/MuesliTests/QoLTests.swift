@@ -667,13 +667,17 @@ struct IndicatorFrameSizeTests {
     @MainActor
     func cardCachesInkAndSizesTargets() {
         let model = IndicatorCardModel()
-        let first = model.ink(0.92)
-        #expect(model.ink(0.92) === first, "Drawing reuses the derived colour")
-        #expect(model.ink(0.92, minimumContrast: 3) !== first)
+        _ = model.ink(0.92)
+        _ = model.ink(0.92)
+        _ = model.ink(0.92, minimumContrast: 3)
+        #expect(model.inkDerivations == 2, "Drawing reuses each derived colour")
+        model.surface = .muesliHex(0x1e1e2e)
+        _ = model.ink(0.92)
+        #expect(model.inkDerivations == 2, "The same surface keeps the cache")
         model.surface = .muesliHex(0xf59e0b)
-        let amber = model.ink(0.92)
-        #expect(amber !== first, "A new surface derives again")
-        #expect(model.ink(0.92) === amber)
+        _ = model.ink(0.92)
+        _ = model.ink(0.92)
+        #expect(model.inkDerivations == 3, "A new surface derives again, once")
 
         typealias P = IndicatorCardPanel
         #expect(P.targetSize == 28)
@@ -1614,14 +1618,14 @@ struct FloatingIndicatorPointerInteractionTests {
                 .first { $0.stringValue == "Didn't catch that" && !$0.isHidden && $0.alphaValue > 0 }
         }
         func settled() -> Bool {
-            indicator.currentFrame?.size == NSSize(width: 118, height: 22) && words() != nil
+            indicator.currentFrame?.size == FloatingIndicatorController.nothingHeardSize && words() != nil
                 && pill.layer?.sublayers?.contains { $0.frame.width == 2.5 } == false
         }
         let clock = ContinuousClock()
         var deadline = clock.now.advanced(by: .seconds(3))
         while !settled(), clock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
-        #expect(settled(), "The dots give way to the words and the pill widens to 118")
-        #expect(words()?.font?.pointSize == 11)
+        #expect(settled(), "The dots give way to the words and the pill widens to 128")
+        #expect(words()?.font?.pointSize == 12)
         #expect(pill.layer?.sublayers?.contains { $0.frame == pill.bounds && $0.backgroundColor?.alpha == 1 } == true,
                 "The same solid surface")
         // After 1.5 s the pill leaves as any finished dictation does.

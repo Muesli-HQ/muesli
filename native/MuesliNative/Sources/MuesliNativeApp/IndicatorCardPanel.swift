@@ -85,6 +85,10 @@ final class IndicatorCardModel {
         let minimumContrast: CGFloat
     }
     @ObservationIgnored private var inkCache: [InkKey: NSColor] = [:]
+    #if DEBUG
+    /// How often ink was derived, so tests can see the cache at work.
+    @ObservationIgnored private(set) var inkDerivations = 0
+    #endif
 
     /// The foreground at `opacity`, raised only where it would read under
     /// `minimumContrast` on this surface: 4.5:1 for text, 3:1 for icons.
@@ -92,6 +96,9 @@ final class IndicatorCardModel {
     func ink(_ opacity: CGFloat = 1, minimumContrast: CGFloat = 4.5) -> NSColor {
         let key = InkKey(opacity: opacity, minimumContrast: minimumContrast)
         if let cached = inkCache[key] { return cached }
+        #if DEBUG
+        inkDerivations += 1
+        #endif
         let foreground = palette.foreground
         let color = foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
             opacity, foreground: foreground, surface: surface, minimumContrast: minimumContrast))
