@@ -297,6 +297,148 @@ struct DictationAudioSessionManagerTests {
         })
     }
 
+    // MARK: - Start cue before muting
+
+    @Test("a pending start cue holds the mute until the cue has played")
+    func startCueHoldsMuteUntilPlayed() throws {
+        let harness = Harness(routeKind: .speakerLike)
+        let id = harness.manager.beginRecording(mode: "hold-start", duckingEnabled: true, mediaPauseEnabled: false,
+                                                deferDuckingForStartCue: true)
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty && harness.ducking.ensureCalls == 0, "Nothing is muted while the cue is pending")
+        #expect(harness.duckTimers.delays == [DictationAudioSessionManager.startCueDuckingDeadline])
+
+        harness.manager.releaseDeferredDucking(sessionID: id, after: 0.3)
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty, "The cue is still sounding")
+        try #require(harness.duckTimers.delays == [DictationAudioSessionManager.startCueDuckingDeadline, 0.3])
+
+        harness.duckTimers.fire(0) // The deadline does not cut a cue that has played.
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty)
+
+        harness.duckTimers.fire(1) // The cue has finished.
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [true])
+        #expect(harness.ducking.ensureCalls == 1)
+
+        harness.manager.releaseDeferredDucking(sessionID: id, after: 0) // A repeated signal changes nothing.
+        harness.duckTimers.fire(1)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [true])
+        #expect(harness.ducking.ensureCalls == 1)
+    }
+
+    @Test("the mute begins at the deadline when the start cue never plays")
+    func startCueDeadlineMutes() throws {
+        let harness = Harness(routeKind: .speakerLike)
+        harness.manager.beginRecording(mode: "toggle", duckingEnabled: true, mediaPauseEnabled: false,
+                                       deferDuckingForStartCue: true)
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty)
+        try #require(harness.duckTimers.count == 1)
+        harness.duckTimers.fire(0)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [true])
+        #expect(harness.ducking.ensureCalls == 1)
+    }
+
+    @Test("a skipped start cue mutes at once")
+    func skippedStartCueMutesAtOnce() {
+        let harness = Harness(routeKind: .speakerLike)
+        let id = harness.manager.beginRecording(mode: "toggle", duckingEnabled: true, mediaPauseEnabled: false,
+                                                deferDuckingForStartCue: true)
+        harness.wait()
+        harness.manager.releaseDeferredDucking(sessionID: id, after: 0)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [true])
+        #expect(harness.ducking.ensureCalls == 1)
+    }
+
+    @Test("without a start cue, or on a route that is never ducked, ducking begins as before",
+          arguments: [(AudioOutputRouteKind.speakerLike, false), (.headphoneLike, true)])
+    func duckingWithoutStartCue(route: AudioOutputRouteKind, cue: Bool) {
+        let harness = Harness(routeKind: route)
+        harness.manager.beginRecording(mode: "toggle", duckingEnabled: true, mediaPauseEnabled: false,
+                                       deferDuckingForStartCue: cue)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [route == .speakerLike])
+        #expect(harness.ducking.ensureCalls == 1)
+        #expect(harness.duckTimers.count == 0)
+    }
+
+    @Test("ending before the deferred mute never mutes and still restores",
+          arguments: ["stop", "cancel", "stop-awaiting-cue", "failure"])
+    func endBeforeDeferredMute(ending: String) throws {
+        let harness = Harness(routeKind: .speakerLike)
+        if ending == "failure" { harness.recorder.startError = NSError(domain: "synthetic", code: 1) }
+        let id = harness.manager.beginRecording(mode: "hold-start", duckingEnabled: true, mediaPauseEnabled: true,
+                                                deferDuckingForStartCue: true)
+        harness.wait()
+        if ending == "stop" || ending == "cancel" {
+            harness.manager.releaseDeferredDucking(sessionID: id, after: 0.3)
+            harness.wait()
+        }
+        if ending.hasPrefix("stop") { harness.manager.stop() }
+        if ending == "cancel" { harness.manager.cancel(reason: "user-cancel") }
+        harness.wait()
+        harness.manager.releaseDeferredDucking(sessionID: id, after: 0) // A late cue signal.
+        harness.wait()
+        for index in 0..<harness.duckTimers.count { harness.duckTimers.fire(index) }
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty && harness.ducking.ensureCalls == 0, "The device is never muted")
+        #expect(harness.ducking.restoreCalls == 1)
+        #expect(harness.media.restoreCalls == 1)
+        if ending.hasPrefix("stop") {
+            #expect(harness.events.contains { if case .audioRestored(let restored) = $0 { return restored == id }; return false })
+        }
+    }
+
+    @Test("a route change or repeated start while the cue is pending does not mute early")
+    func reDuckWaitsForStartCue() throws {
+        let harness = Harness(routeKind: .speakerLike)
+        harness.manager.beginRecording(mode: "hold-start", duckingEnabled: true, mediaPauseEnabled: false,
+                                       deferDuckingForStartCue: true)
+        harness.wait()
+        harness.route.routeKind = .unknown
+        harness.manager.refreshRoute(intent: .idlePrewarm(.routeChange), canWarmUp: false)
+        harness.manager.beginRecording(mode: "toggle", duckingEnabled: true, mediaPauseEnabled: false)
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty && harness.ducking.ensureCalls == 0)
+        try #require(harness.duckTimers.count == 1)
+        harness.duckTimers.fire(0)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [true])
+        #expect(harness.ducking.ensureCalls == 1)
+    }
+
+    @Test("Nemotron's external session mutes only after its start cue", arguments: [false, true])
+    func externalSessionStartCue(endsEarly: Bool) throws {
+        let harness = Harness(routeKind: .speakerLike)
+        harness.manager.beginExternalSession(source: "nemotron-toggle", duckingEnabled: true, mediaPauseEnabled: false,
+                                             duckingDelay: 0.3)
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty && harness.ducking.ensureCalls == 0)
+        try #require(harness.duckTimers.delays == [0.3])
+        if endsEarly {
+            harness.manager.endExternalSession(reason: "nemotron-stop")
+            harness.wait()
+        }
+        harness.duckTimers.fire(0)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == (endsEarly ? [] : [true]))
+        #expect(harness.ducking.restoreCalls == (endsEarly ? 1 : 0))
+    }
+
+    @Test("the start cue delays the mute by its own length, at most 0.3 s")
+    func startCueDuckingDelay() {
+        #expect(DictationAudioSessionManager.duckingDelay(forStartCueDuration: 0.12) == 0.12)
+        #expect(DictationAudioSessionManager.duckingDelay(forStartCueDuration: 0.564) == 0.3)
+        for unknown: TimeInterval? in [nil, 0, -1, .nan, .infinity] {
+            #expect(DictationAudioSessionManager.duckingDelay(forStartCueDuration: unknown) == 0.3)
+        }
+    }
+
     @Test("external session refreshes preferred input instead of using stale route cache")
     func externalSessionRefreshesPreferredInput() {
         let harness = Harness(routeKind: .headphoneLike, preferredInputDeviceID: 82)
@@ -836,10 +978,23 @@ struct DictationAudioSessionManagerTests {
     }
 }
 
+/// Records the start-cue ducking timers so tests choose when each one fires.
+private final class DuckTimers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scheduled: [(delay: TimeInterval, work: @Sendable () -> Void)] = []
+    var count: Int { lock.withLock { scheduled.count } }
+    var delays: [TimeInterval] { lock.withLock { scheduled.map(\.delay) } }
+    func schedule(_ delay: TimeInterval, _ work: @escaping @Sendable () -> Void) {
+        lock.withLock { scheduled.append((delay, work)) }
+    }
+    func fire(_ index: Int) { lock.withLock { scheduled[index].work }() }
+}
+
 private final class Harness {
     let observer = FakeDictationInputObserver()
     let recorder = FakeDictationRecorder()
     let deadlines = StartupTestScheduler()
+    let duckTimers = DuckTimers()
     let startupReports = StartupTestReports()
     let ducking = FakeDuckingManager()
     let media = FakeMediaPlaybackManager()
@@ -857,7 +1012,8 @@ private final class Harness {
             eventQueue: eventQueue,
             inputObserver: observer,
             startupScheduler: deadlines.schedule,
-            startupTelemetry: startupReports.record
+            startupTelemetry: startupReports.record,
+            startCueDuckingScheduler: duckTimers.schedule
         )
         manager.onEvent = { [weak self] event in
             self?.events.append(event)

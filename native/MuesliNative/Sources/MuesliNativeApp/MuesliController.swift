@@ -15077,6 +15077,11 @@ public final class MuesliController: NSObject {
             && shouldPlayLifecycleSounds(enabled: config.soundEnabled)
     }
 
+    /// Whether a dictation plays its start cue; muting system audio waits for it.
+    private var playsDictationStartCue: Bool {
+        shouldPlayDictationLifecycleSounds && !isDictationTestMode
+    }
+
     private var shouldPlayQuilLifecycleSounds: Bool {
         shouldPlayLifecycleSounds(enabled: config.quilSoundEnabled)
     }
@@ -15222,7 +15227,7 @@ public final class MuesliController: NSObject {
             guard dictationCaptureSessionID == sessionID,
                   dictationAudioSessionManager.currentSessionID == sessionID,
                   !dictationAudioSessionManager.isRetiringStartup else { break }
-            handleDictationStreamActive(capturedAt: capturedAt)
+            handleDictationStreamActive(sessionID: sessionID, capturedAt: capturedAt)
         case .speechDetected(let sessionID, let capturedAt):
             guard dictationCaptureSessionID == sessionID,
                   dictationAudioSessionManager.currentSessionID == sessionID,
@@ -15383,7 +15388,7 @@ public final class MuesliController: NSObject {
         }
     }
 
-    private func handleDictationStreamActive(capturedAt: Date) {
+    private func handleDictationStreamActive(sessionID: UUID, capturedAt: Date) {
         markDictationLatency("ui_stream_active_handling_begin")
         markDictationLatency("ui_stream_active_received", at: capturedAt)
         if dictationStartedAt == nil {
@@ -15392,7 +15397,13 @@ public final class MuesliController: NSObject {
         capturedDictationContext = nil
         activateDictationRecordingIndicator()
         markDictationLatency("sound_start_requested:stream-active")
-        SoundController.playDictationStart(enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode)
+        let playsStartCue = playsDictationStartCue
+        SoundController.playDictationStart(enabled: playsStartCue)
+        // System audio is muted only once the cue has been heard.
+        dictationAudioSessionManager.releaseDeferredDucking(
+            sessionID: sessionID,
+            after: playsStartCue ? SoundController.dictationStartCueDuckingDelay : 0
+        )
         markDictationLatency("ui_stream_active")
         prepareCleanupForDictation()
         logDictationPowerSample(label: "ui_power_sample_350ms", delay: 0.35)
@@ -15925,7 +15936,8 @@ public final class MuesliController: NSObject {
             mode: "hold-start",
             duckingEnabled: config.muteSystemAudioDuringDictation && !isMeetingRecording(),
             mediaPauseEnabled: config.pauseMediaDuringDictation && !isMeetingRecording(),
-            captureInterval: exclusion.map { exclusion in { exclusion.session.endMicrophoneExclusion(exclusion.token) } }
+            captureInterval: exclusion.map { exclusion in { exclusion.session.endMicrophoneExclusion(exclusion.token) } },
+            deferDuckingForStartCue: playsDictationStartCue
         )
         dictationCaptureSessionID = sessionID
         activeDictationAudioSessionID = sessionID
@@ -16145,12 +16157,14 @@ public final class MuesliController: NSObject {
                 dictationCaptureSessionID = sessionID
                 if let exclusion { meetingDictationExclusions[sessionID] = exclusion }
                 markDictationLatency("sound_start_requested:nemotron-toggle")
-                SoundController.playDictationStart(enabled: shouldPlayDictationLifecycleSounds && !isDictationTestMode)
+                let playsStartCue = playsDictationStartCue
+                SoundController.playDictationStart(enabled: playsStartCue)
                 activeDictationAudioSessionID = nil
                 dictationAudioSessionManager.beginExternalSession(
                     source: "nemotron-toggle",
                     duckingEnabled: config.muteSystemAudioDuringDictation && !isMeetingRecording(),
-                    mediaPauseEnabled: config.pauseMediaDuringDictation && !isMeetingRecording()
+                    mediaPauseEnabled: config.pauseMediaDuringDictation && !isMeetingRecording(),
+                    duckingDelay: playsStartCue ? SoundController.dictationStartCueDuckingDelay : nil
                 )
                 meetingMonitor.refreshState()
                 fputs("[muesli-native] Nemotron streaming toggle mode active\n", stderr)
@@ -16169,7 +16183,8 @@ public final class MuesliController: NSObject {
             mode: "toggle",
             duckingEnabled: config.muteSystemAudioDuringDictation && !isMeetingRecording(),
             mediaPauseEnabled: config.pauseMediaDuringDictation && !isMeetingRecording(),
-            captureInterval: exclusion.map { exclusion in { exclusion.session.endMicrophoneExclusion(exclusion.token) } }
+            captureInterval: exclusion.map { exclusion in { exclusion.session.endMicrophoneExclusion(exclusion.token) } },
+            deferDuckingForStartCue: playsDictationStartCue
         )
         dictationCaptureSessionID = sessionID
         activeDictationAudioSessionID = sessionID
