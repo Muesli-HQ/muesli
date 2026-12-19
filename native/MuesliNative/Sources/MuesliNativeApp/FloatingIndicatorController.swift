@@ -370,10 +370,13 @@ final class FloatingIndicatorController: NSObject {
     private(set) var compactTranscribing = false
     private(set) var showsMicrophoneStartupLabel = false
     private var microphoneStartupLabelWork: DispatchWorkItem?
+    /// When the preparing pill appeared; the Connecting delay counts from here.
+    private var preparingShownAt: Date?
     private var barLevels: [(amplitude: CGFloat, opacity: CGFloat)] = []
     /// Plain dictation draws voice dots; other work keeps the five bars.
     private var drawsVoiceDots = false
-    /// Mark colours readable on the solid accent surface, refreshed with each layout.
+    /// Mark colours readable on the solid accent surface, refreshed from the
+    /// colour cache with each layout.
     private var markPalette = IndicatorWaveformDynamics.palette(
         surface: .muesliHex(IndicatorWaveformDynamics.darkForegroundRGB))
     private var cancelMarkOpacity: CGFloat = 0.45
@@ -1359,6 +1362,13 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
+    /// What remains of the Connecting delay at `now`, counted from the
+    /// preparing pill's first appearance rather than from when the startup
+    /// became pending. Zero once the deadline has passed.
+    static func microphoneStartupLabelRemainingDelay(shownAt: Date, now: Date) -> TimeInterval {
+        max(0, microphoneStartupLabelDelay - max(0, now.timeIntervalSince(shownAt)))
+    }
+
     private func updateMicrophoneStartupLabel(for state: DictationState) {
         guard state == .preparing, microphoneStartupPending, !isPlainDictation else {
             microphoneStartupLabelWork?.cancel()
@@ -1367,6 +1377,13 @@ final class FloatingIndicatorController: NSObject {
             return
         }
         guard !showsMicrophoneStartupLabel, microphoneStartupLabelWork == nil else { return }
+        // Preparation can show the waiting pill before the startup is pending:
+        // wait only what remains of the delay, and none once it has passed.
+        let remaining = Self.microphoneStartupLabelRemainingDelay(shownAt: preparingShownAt ?? Date(), now: Date())
+        guard remaining > 0 else {
+            showsMicrophoneStartupLabel = true
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.microphoneStartupLabelWork = nil
@@ -1376,7 +1393,7 @@ final class FloatingIndicatorController: NSObject {
             self.setState(.preparing, config: config)
         }
         microphoneStartupLabelWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.microphoneStartupLabelDelay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
     }
 
     /// Dissolve a panel the controller has already released. A `shrinking`
@@ -1493,6 +1510,11 @@ final class FloatingIndicatorController: NSObject {
             exitComputerUseCursorMode(restoreFrame: false)
         }
         self.state = state
+        if state != .preparing {
+            preparingShownAt = nil
+        } else if previousState != .preparing || preparingShownAt == nil {
+            preparingShownAt = Date()
+        }
         if state != .idle {
             // Activity takes ownership of presentation from background loading.
             // Late progress/completion must not replace it or reset it to idle.
@@ -1594,9 +1616,10 @@ final class FloatingIndicatorController: NSObject {
         }
         guard let panel, let contentView, let iconLabel, let textLabel else { return }
         pillShowsPlainDictation = state != .idle && isPlainDictation
-        let surface = Self.solidSurface(hex: config.recordingColorHex)
-        markPalette = IndicatorWaveformDynamics.palette(surface: surface)
-        cancelMarkOpacity = IndicatorWaveformDynamics.cancelMarkOpacity(foreground: markPalette.foreground, surface: surface)
+        // Derived once per saved colour and cached; the timer reads `markPalette`.
+        let colors = RecordingIndicatorColors.forHex(config.recordingColorHex)
+        markPalette = (colors.foreground, colors.voice)
+        cancelMarkOpacity = colors.cancelMarkOpacity
 
         // The bars persist from preparing through compact transcribing; only
         // their motion changes. Every other exit from those states retires them.
@@ -2357,6 +2380,7 @@ final class FloatingIndicatorController: NSObject {
         }
         microphoneStartupLabelWork?.cancel()
         microphoneStartupLabelWork = nil
+        preparingShownAt = nil
         powerProvider = nil
         hoverExitWorkItem?.cancel()
         hoverExitWorkItem = nil
@@ -2661,8 +2685,19 @@ final class FloatingIndicatorController: NSObject {
         CATransaction.commit()
     }
 
+    #if DEBUG
+    /// Tests force Reduce Motion on or off instead of reading the system setting.
+    static var testingReducesMotion: Bool?
+
+    /// Draw one waveform frame now, as the 30 Hz timer would.
+    func tickWaveformForTesting() { drawWaveformFrame() }
+    #endif
+
     private static var reducesMotion: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        #if DEBUG
+        if let testingReducesMotion { return testingReducesMotion }
+        #endif
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
     /// Tear down only the floating renderer. The notch shares the audio source.
@@ -2761,7 +2796,9 @@ final class FloatingIndicatorController: NSObject {
         amplitudeTimer = timer
     }
 
-    @objc private func waveformTimerFired(_ timer: Timer) {
+    @objc private func waveformTimerFired(_ timer: Timer) { drawWaveformFrame() }
+
+    private func drawWaveformFrame() {
         guard let contentView else { return }
         let elapsed = CGFloat(Date().timeIntervalSince(waveformAnimationStartedAt))
         let levelAmplitude: CGFloat
@@ -2792,12 +2829,12 @@ final class FloatingIndicatorController: NSObject {
                 level = (levelAmplitude * m, 0.85)
             case .waiting, .processing:
                 // Synthetic bars ease toward their target so a mode change
-                // (live speech -> processing) settles instead of jumping.
-                let target = IndicatorWaveformDynamics.syntheticBar(
+                // (live speech -> processing) settles instead of jumping;
+                // Reduce Motion draws the target itself.
+                level = IndicatorWaveformDynamics.syntheticBarStep(
                     waveformAnimationMode == .waiting ? .waiting : .processing,
-                    index: i, count: barLayers.count, elapsed: elapsed, reduceMotion: reduceMotion)
-                level = (IndicatorWaveformDynamics.approach(barLevels[i].amplitude, target.amplitude),
-                         IndicatorWaveformDynamics.approach(barLevels[i].opacity, target.opacity))
+                    index: i, count: barLayers.count, elapsed: elapsed, reduceMotion: reduceMotion,
+                    current: barLevels[i])
             }
             barLevels[i] = level
             bar.opacity = Float(level.opacity)

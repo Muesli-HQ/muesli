@@ -528,8 +528,10 @@ struct IndicatorFrameSizeTests {
             #expect(still.height == 2.5 && abs(still.opacity - 0.35) < 1e-9)
         }
         let eased = D.voiceDotStep(mode: .waiting, index: 2, count: 9, elapsed: 0,
-                                   reduceMotion: true, current: start)
-        #expect(eased.opacity == D.approach(0.9, 0.35))
+                                   reduceMotion: false, current: start)
+        #expect(eased.height == 2.5)
+        let breath = D.syntheticBar(.waiting, index: 2, count: 9, elapsed: 0, reduceMotion: false).opacity
+        #expect(eased.opacity == D.approach(0.9, min(0.5, max(0.2, breath))))
 
         let target = D.voiceDot(amplitude: 0.8 * D.standingWeight(index: 1, count: 9))
         let live = D.voiceDotStep(mode: .live(0.8), index: 1, count: 9, elapsed: 0,
@@ -546,6 +548,43 @@ struct IndicatorFrameSizeTests {
         #expect(processing.height == D.approach(8, shimmer.height))
         #expect(processing.opacity == D.approach(0.9, shimmer.opacity))
         #expect(!processing.voiced)
+    }
+
+    @Test("Reduce Motion puts every voice dot on its target in one step, in every mode")
+    func voiceDotStepLandsUnderReduceMotion() {
+        typealias D = IndicatorWaveformDynamics
+        let start: (height: CGFloat, opacity: CGFloat) = (8, 0.9)
+        for index in 0..<9 {
+            let waiting = D.voiceDotStep(mode: .waiting, index: index, count: 9, elapsed: 0.3,
+                                         reduceMotion: true, current: start)
+            #expect(waiting.height == 2.5 && waiting.opacity == 0.35 && !waiting.voiced)
+            for level: CGFloat in [0, 0.5, 1] {
+                let target = D.voiceDot(amplitude: level * D.standingWeight(index: index, count: 9))
+                let live = D.voiceDotStep(mode: .live(level), index: index, count: 9, elapsed: 0.3,
+                                          reduceMotion: true, current: start)
+                #expect(live == target, "live \(level), dot \(index)")
+            }
+            let shimmer = D.shimmerDot(index: index, count: 9, elapsed: 0.3, reduceMotion: true)
+            let processing = D.voiceDotStep(mode: .processing, index: index, count: 9, elapsed: 0.3,
+                                            reduceMotion: true, current: start)
+            #expect(processing.height == shimmer.height && processing.opacity == shimmer.opacity)
+        }
+    }
+
+    @Test("synthetic bars ease toward their target, and stand on it under Reduce Motion",
+          arguments: [IndicatorWaveformDynamics.SyntheticActivity.waiting, .processing])
+    func syntheticBarStepHonorsReduceMotion(activity: IndicatorWaveformDynamics.SyntheticActivity) {
+        typealias D = IndicatorWaveformDynamics
+        let start: (amplitude: CGFloat, opacity: CGFloat) = (0.9, 0.1)
+        for index in 0..<5 {
+            let held = D.syntheticBar(activity, index: index, count: 5, elapsed: 0.3, reduceMotion: true)
+            #expect(D.syntheticBarStep(activity, index: index, count: 5, elapsed: 0.3,
+                                       reduceMotion: true, current: start) == held)
+            let moving = D.syntheticBar(activity, index: index, count: 5, elapsed: 0.3, reduceMotion: false)
+            let eased = D.syntheticBarStep(activity, index: index, count: 5, elapsed: 0.3,
+                                           reduceMotion: false, current: start)
+            #expect(eased == (D.approach(0.9, moving.amplitude), D.approach(0.1, moving.opacity)))
+        }
     }
 
     @Test("dotsThatFit counts whole 2.5 pt dots with 2.5 pt gaps")
@@ -962,6 +1001,10 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(!indicator.isToggleDictation)
         controller.testingDictationAction("stop")
         #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+
+        // Latency lines land in this test's folder, never the real app's.
+        let latencyLog = directory.appendingPathComponent("dictation-latency.log")
+        #expect(try await Self.waitUntil { FileManager.default.fileExists(atPath: latencyLog.path) })
     }
 
     /// Review finding: the arm path skipped the permission check its prepare path
@@ -1154,6 +1197,80 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
+    @Test("under Reduce Motion the pill's dots and bars land on their targets on the first frame")
+    func pillHonorsReduceMotion() throws {
+        typealias D = IndicatorWaveformDynamics
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        // Synchronous on purpose: no other test can run while the override is set.
+        FloatingIndicatorController.testingReducesMotion = true
+        defer {
+            FloatingIndicatorController.testingReducesMotion = nil
+            indicator.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        func pill() throws -> HoverIndicatorView {
+            try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        }
+
+        // Voice dots: loud speech, then processing holds the still shimmer at once.
+        indicator.setDictationState(.preparing, config: config)
+        indicator.setDictationState(.recording, config: config)
+        indicator.powerProvider = { 0 }
+        for _ in 0..<5 { indicator.tickWaveformForTesting() }
+        let dots = { try pill().layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? [] }
+        #expect(try dots().contains { $0.frame.height > 5 })
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(indicator.compactTranscribing)
+        indicator.tickWaveformForTesting()
+        #expect(try dots().count == D.dotCount)
+        for (index, dot) in try dots().enumerated() {
+            let shimmer = D.shimmerDot(index: index, count: D.dotCount, elapsed: 0, reduceMotion: true)
+            #expect(abs(dot.frame.height - shimmer.height) < 1e-6, "dot \(index) height \(dot.frame.height)")
+            #expect(abs(CGFloat(dot.opacity) - shimmer.opacity) < 1e-4, "dot \(index) opacity \(dot.opacity)")
+        }
+        indicator.setDictationState(.idle, config: config)
+
+        // Synthetic bars (Computer Use keeps them): waiting bars stand still at once.
+        indicator.instructionMode = .computerUse
+        indicator.setPreparingWaveformWaiting(config: config)
+        indicator.tickWaveformForTesting()
+        let bars = try pill().layer?.sublayers?.filter { $0.cornerRadius == 1.5 && $0.frame.width == 3 } ?? []
+        #expect(bars.count == 5)
+        for (index, bar) in bars.enumerated() {
+            let target = D.syntheticBar(.waiting, index: index, count: 5, elapsed: 0, reduceMotion: true)
+            #expect(abs(bar.frame.height - (3 + 11 * target.amplitude)) < 1e-6, "bar \(index) height \(bar.frame.height)")
+            #expect(abs(CGFloat(bar.opacity) - target.opacity) < 1e-4, "bar \(index) opacity \(bar.opacity)")
+        }
+    }
+
+    @MainActor
+    @Test("the pill reuses its cached colours on every state change")
+    func pillReusesCachedColors() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        config.recordingColorHex = "a1b2c4" // A colour no other test uses.
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        for _ in 0..<2 {
+            for state in [DictationState.preparing, .recording, .transcribing, .idle] {
+                indicator.setDictationState(state, config: config)
+            }
+        }
+        #expect(RecordingIndicatorColors.derivations["a1b2c4"] == 1)
+    }
+
+    @MainActor
     @Test("only a finished plain dictation shrinks as it fades")
     func onlyPlainDictationShrinksOnExit() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1273,6 +1390,59 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.setDictationState(.preparing, config: config)
         try await Task.sleep(for: .seconds(FloatingIndicatorController.microphoneStartupLabelDelay + 0.25))
         #expect(indicator.showsMicrophoneStartupLabel)
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.idle, config: config)
+    }
+
+    @MainActor
+    @Test("the Connecting delay counts from the preparing pill's appearance")
+    func startupLabelRemainingDelay() {
+        let shown = Date(timeIntervalSinceReferenceDate: 1000)
+        let delay = FloatingIndicatorController.microphoneStartupLabelDelay
+        func remaining(after seconds: TimeInterval) -> TimeInterval {
+            FloatingIndicatorController.microphoneStartupLabelRemainingDelay(
+                shownAt: shown, now: shown.addingTimeInterval(seconds))
+        }
+        #expect(remaining(after: 0) == delay)
+        #expect(abs(remaining(after: 0.45) - (delay - 0.45)) < 1e-9)
+        #expect(remaining(after: delay) == 0)
+        #expect(remaining(after: 5) == 0, "Already past: no further wait")
+        #expect(remaining(after: -1) == delay, "A clock step back never lengthens the wait")
+    }
+
+    @MainActor
+    @Test("a startup that becomes pending after the deadline shows Connecting at once")
+    func lateStartupShowsLabelAtOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        // Preparation shows the waiting pill before the microphone starts opening.
+        indicator.instructionMode = .computerUse
+        indicator.setPreparingWaveformWaiting(config: config)
+        #expect(indicator.currentFrame != nil)
+        #expect(!indicator.showsMicrophoneStartupLabel)
+        try await Task.sleep(for: .seconds(FloatingIndicatorController.microphoneStartupLabelDelay + 0.1))
+        #expect(!indicator.showsMicrophoneStartupLabel, "Nothing is pending yet")
+        indicator.microphoneStartupPending = true
+        indicator.setPreparingWaveformWaiting(config: config)
+        #expect(indicator.showsMicrophoneStartupLabel, "The pill has waited 0.6 s already")
+        indicator.microphoneStartupPending = false
+        indicator.setDictationState(.idle, config: config)
+
+        // Pending early still waits out the 0.6 s from the pill's appearance.
+        indicator.instructionMode = .computerUse
+        let appeared = ContinuousClock.now
+        indicator.setPreparingWaveformWaiting(config: config)
+        indicator.microphoneStartupPending = true
+        indicator.setPreparingWaveformWaiting(config: config)
+        #expect(!indicator.showsMicrophoneStartupLabel)
+        try #require(try await Self.waitUntil { indicator.showsMicrophoneStartupLabel })
+        #expect(ContinuousClock.now - appeared >= .seconds(FloatingIndicatorController.microphoneStartupLabelDelay))
         indicator.microphoneStartupPending = false
         indicator.setDictationState(.idle, config: config)
     }

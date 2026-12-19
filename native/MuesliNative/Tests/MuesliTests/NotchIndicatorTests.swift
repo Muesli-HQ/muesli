@@ -1732,6 +1732,41 @@ struct NotchIndicatorTests {
         #expect(held.allSatisfy { abs($0.opacity - held[0].opacity) < 0.001 })
     }
 
+    @Test("Under Reduce Motion the notch's dots and bars land on their targets on the first tick")
+    @MainActor
+    func notchHonorsReduceMotion() {
+        typealias D = IndicatorWaveformDynamics
+        func shown(_ view: NotchWaveformView) -> [CALayer] { (view.layer?.sublayers ?? []).filter { !$0.isHidden } }
+
+        // Voice dots: loud live dots, then processing holds the still shimmer at once.
+        let dots = NotchWaveformView(frame: CGRect(x: 0, y: 0, width: 66, height: 20))
+        dots.configure(power: { 0 }, scrolling: false, reduceMotion: true, accent: .systemRed, voiceDots: true)
+        for _ in 0..<5 { dots.tick() }
+        #expect(shown(dots).contains { $0.frame.height > 5 })
+        dots.configure(power: { 0 }, scrolling: false, reduceMotion: true, accent: .systemRed,
+                       activity: .processing, voiceDots: true)
+        dots.tick()
+        #expect(shown(dots).count == NotchWaveformView.voiceDotCount)
+        for (index, dot) in shown(dots).enumerated() {
+            let shimmer = D.shimmerDot(index: index, count: NotchWaveformView.voiceDotCount, elapsed: 0, reduceMotion: true)
+            #expect(abs(dot.frame.height - shimmer.height) < 1e-6, "dot \(index) height \(dot.frame.height)")
+            #expect(abs(CGFloat(dot.opacity) - shimmer.opacity) < 1e-4, "dot \(index) opacity \(dot.opacity)")
+        }
+
+        // Synthetic bars: waiting bars stand at their held height and opacity at once.
+        let bars = NotchWaveformView(frame: CGRect(x: 0, y: 0, width: 58, height: 20))
+        bars.configure(power: { -160 }, scrolling: false, reduceMotion: true, accent: .systemRed, activity: .waiting)
+        bars.tick()
+        let drawn = shown(bars)
+        #expect(drawn.count == 7)
+        for (index, bar) in drawn.enumerated() {
+            let target = D.syntheticBar(.waiting, index: index, count: 7, elapsed: 0, reduceMotion: true)
+            let frame = D.standingBarFrame(index: index, count: 7, amplitude: target.amplitude, bounds: bars.bounds)
+            #expect(abs(bar.frame.height - frame.height) < 1e-6, "bar \(index) height \(bar.frame.height)")
+            #expect(abs(CGFloat(bar.opacity) - target.opacity) < 1e-4, "bar \(index) opacity \(bar.opacity)")
+        }
+    }
+
     @Test("Narrow notch containers draw fewer dots instead of clipping them",
           arguments: [CGFloat(9), 21, 32.5, 48])
     @MainActor
@@ -1797,5 +1832,111 @@ struct NotchIndicatorTests {
         #expect(handsFree(cancelSlot) > 0)
         #expect(handsFree(markSlot) == 0)
         #expect(handsFree(finishSlot) > 20)
+    }
+
+    /// Clicks every point of a row across both wings of a plain dictation notch
+    /// and records which control answers: "H" Home, "C" cancel, "F" finish.
+    @MainActor
+    private func plainNotchClickRows(handsFree: Bool, wing: CGFloat = 78,
+                                     clicksLeftWing: Bool = true) async throws -> (rows: [[Character]], width: Int) {
+        let screen = try #require(NSScreen.main)
+        var recordingPanel: NSPanel?
+        let notch = NotchIndicatorController(resolveGeometry: { screen in
+            NotchIndicatorGeometry(cutout: CGRect(x: screen.frame.midX - 92, y: screen.frame.maxY - 32,
+                                                  width: 185, height: 32), wingWidth: wing)
+        }, isPanelOnScreen: { panel in recordingPanel = panel; return true })
+        notch.powerProvider = { -160 }
+        defer { notch.hide() }
+        var answered: Character?
+        notch.onOpenHome = { answered = "H" }
+        notch.onCancel = { answered = "C" }
+        notch.onStopRecording = { answered = "F" }
+        #expect(notch.show(on: screen, title: "Listening", detail: "", recording: true, paused: false,
+            meeting: false, handsFree: handsFree, active: true, icon: NSImage(), accent: .systemBlue,
+            plainDictation: true))
+        for _ in 0..<100 where recordingPanel == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let panel = try #require(recordingPanel)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let width = Int(panel.frame.width), height = panel.frame.height
+        var rows: [[Character]] = []
+        // Top edge, middle and bottom edge of the 32 pt notch.
+        for y in [height - 0.5, height / 2, 0.5] {
+            var row: [Character] = []
+            for x in 0..<width {
+                answered = nil
+                // A crowded left wing is a menu: clicking it would start menu tracking.
+                if (clicksLeftWing && x < Int(wing) + 2) || x >= width - Int(wing) - 2 {
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        panel.sendEvent(try #require(NSEvent.mouseEvent(
+                            with: type, location: NSPoint(x: CGFloat(x) + 0.5, y: y), modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                            context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)))
+                    }
+                }
+                row.append(answered ?? ".")
+            }
+            rows.append(row)
+        }
+        return (rows, width)
+    }
+
+    @Test("Plain notch targets: 28 pt controls, no overlap, the mark and finish check stay put",
+          arguments: [(CGFloat(185), CGFloat(78), CGFloat(32)), (185, 78, 37), (185, 78, 28), (0, 110, 28)])
+    func plainNotchTargetGeometry(cutoutWidth: CGFloat, wing: CGFloat, height: CGFloat) {
+        let geometry = NotchIndicatorGeometry(cutout: CGRect(x: 400, y: 900, width: cutoutWidth, height: height),
+                                              wingWidth: wing)
+        let wingWidth = geometry.leftWingWidth
+        let mark = CGRect(x: wingWidth / 2 - 8, y: 0, width: 16, height: height)
+        let held = NotchIndicatorView.plainTargets(in: geometry, showsCancel: false)
+        #expect(held.home == CGRect(x: 7, y: 0, width: wingWidth - 14, height: height), "Held Home is unchanged")
+        let handsFree = NotchIndicatorView.plainTargets(in: geometry, showsCancel: true)
+        for target in [handsFree.cancel, handsFree.finish] {
+            #expect(target.width >= 28 && target.height >= 28 && target.height >= height)
+            #expect(target.minX >= 0 && target.maxX <= wingWidth)
+        }
+        #expect(!handsFree.home.intersects(handsFree.cancel))
+        #expect(handsFree.home.minX == handsFree.cancel.maxX, "No dead gap between cancel and Home")
+        #expect(handsFree.home.width >= 28)
+        for home in [held.home, handsFree.home] {
+            #expect(home.contains(mark.insetBy(dx: 0, dy: 0.5)), "The mark sits inside Home's target")
+        }
+        // The finish check keeps its centre 16 pt from the outer edge; cancel now mirrors it.
+        #expect(handsFree.finish.midX == geometry.rightWingWidth - 16)
+        #expect(handsFree.cancel.midX == 16)
+    }
+
+    @Test("Hands-free cancel and finish answer in their own 28 pt targets, apart from Home")
+    @MainActor
+    func plainNotchControlTargets() async throws {
+        func columns(_ rows: [[Character]], _ control: Character) -> [Set<Int>] {
+            rows.map { row in Set(row.indices.filter { row[$0] == control }) }
+        }
+        func isRun(_ set: Set<Int>) -> Bool { set.isEmpty || set.max()! - set.min()! + 1 == set.count }
+
+        let handsFree = try await plainNotchClickRows(handsFree: true)
+        let cancel = columns(handsFree.rows, "C"), finish = columns(handsFree.rows, "F")
+        let home = columns(handsFree.rows, "H")
+        for row in 0..<3 {
+            #expect(cancel[row].count >= 28 && isRun(cancel[row]), "row \(row): cancel answers \(cancel[row].sorted())")
+            #expect(finish[row].count >= 28 && isRun(finish[row]), "row \(row): finish answers \(finish[row].sorted())")
+            #expect(home[row].count >= 28 && isRun(home[row]), "row \(row): Home answers \(home[row].sorted())")
+            #expect((cancel[row].max() ?? 0) < 78 && (finish[row].min() ?? .max) >= handsFree.width - 78)
+        }
+        // Every row agrees, so neither control sits on top of Home's target.
+        #expect(Set(cancel).count == 1 && Set(finish).count == 1 && Set(home).count == 1)
+        #expect(cancel[0].isDisjoint(with: home[0]))
+
+        // A crowded notch gives finish the whole right wing it has to itself.
+        let crowded = try await plainNotchClickRows(handsFree: true, wing: 60, clicksLeftWing: false)
+        for row in crowded.rows {
+            #expect(Set(row.indices.filter { row[$0] == "F" }) == Set((crowded.width - 60)..<crowded.width))
+        }
+
+        // Held dictation keeps Home where it was and draws no controls.
+        let held = try await plainNotchClickRows(handsFree: false)
+        for row in held.rows {
+            #expect(!row.contains("C") && !row.contains("F"))
+            #expect(Set(row.indices.filter { row[$0] == "H" }) == Set(7..<71))
+        }
     }
 }
