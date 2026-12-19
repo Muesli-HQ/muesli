@@ -76,19 +76,30 @@ jobs:
 
       - name: Classify changed files
         id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if ! FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"); then
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$PR_BASE_SHA" ] || [ -z "$PR_HEAD_SHA" ] || ! FILES=$(git diff --name-only "$PR_BASE_SHA" "$PR_HEAD_SHA"); then
               FILES=""
             fi
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            if [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            if [ -z "$MERGE_GROUP_BASE_SHA" ] || [ "$MERGE_GROUP_BASE_SHA" = "$ZERO_SHA" ] || [ -z "$MERGE_GROUP_HEAD_SHA" ] || [ "$MERGE_GROUP_HEAD_SHA" = "$ZERO_SHA" ] || ! FILES=$(git diff --name-only "$MERGE_GROUP_BASE_SHA" "$MERGE_GROUP_HEAD_SHA"); then
               FILES=""
-            elif ! FILES=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}"); then
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$PUSH_BEFORE_SHA" ] || [ "$PUSH_BEFORE_SHA" = "$ZERO_SHA" ] || [ -z "$PUSH_HEAD_SHA" ] || ! FILES=$(git diff --name-only "$PUSH_BEFORE_SHA" "$PUSH_HEAD_SHA"); then
               FILES=""
             fi
           else
-            # Manual dispatch and merge_group run the complete pipeline.
+            # Manual dispatch is an explicit request for the complete pipeline.
             # Empty input makes the classifier fail closed to all checks.
             FILES=""
           fi

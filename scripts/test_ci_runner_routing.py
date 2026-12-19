@@ -2,8 +2,13 @@
 """Exercise the actual runs-on expressions without installing CI dependencies."""
 import ast
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -265,6 +270,135 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertIn('TEST_SHARDS_REQUIRED:', gate)
         self.assertIn('needs.changes.outputs.release_check == \'true\'', gate)
         self.assertIn('needs.test_shards.result', gate)
+
+    def test_merge_group_classifies_base_to_head_and_fails_closed(self):
+        changes_job = self.job('changes')
+        step_match = re.search(
+            r'      - name: Classify changed files\n'
+            r'        id: classify\n'
+            r'        env:\n((?:          .+\n)+)'
+            r'        run: \|\n((?:(?:          .*)?\n)+)',
+            changes_job,
+        )
+        self.assertIsNotNone(step_match, 'Classify changed files step should bind env vars and run script')
+        env_block, run_block = step_match[1], step_match[2]
+        self.assertIn('MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}', env_block)
+        self.assertIn('MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}', env_block)
+        script = textwrap.dedent(run_block)
+        self.assertIn('./scripts/classify_changed_files.sh', script)
+
+        def parse_if(job_name):
+            job = self.job(job_name)
+            multiline = re.search(r'^    if: >-\n((?:      .+\n)+)', job, re.M)
+            if multiline:
+                return ' '.join(multiline[1].split())
+            return re.search(r'^    if: (.+)$', job, re.M)[1]
+
+        build_if = parse_if('build_release')
+        test_if = parse_if('test_shards')
+        update_if = parse_if('update-flow')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            scripts_dir = repo / 'scripts'
+            scripts_dir.mkdir()
+            shutil.copy2(ROOT / 'scripts/classify_changed_files.sh', scripts_dir / 'classify_changed_files.sh')
+
+            def git(*args):
+                return subprocess.run(
+                    ['git', *args],
+                    cwd=repo,
+                    check=True,
+                    text=True,
+                    capture_output=True,
+                ).stdout.strip()
+
+            git('init', '-q')
+            git('config', 'user.name', 'Test')
+            git('config', 'user.email', 'test@example.com')
+
+            def commit(rel_path, content, message):
+                target = repo / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                git('add', rel_path)
+                git('commit', '-q', '-m', message)
+                return git('rev-parse', 'HEAD')
+
+            base_sha = commit('README.md', 'base\n', 'base')
+            docs_sha = commit('README.md', 'docs update\n', 'docs only')
+            mixed_sha = commit('native/MuesliNative/Sources/App.swift', 'struct App {}\n', 'code change')
+            git('checkout', '-q', base_sha)
+            metadata_sha = commit('docs/appcast.xml', '<rss/>\n', 'metadata only')
+
+            def run_classify(event_name, **extra_env):
+                output_file = repo / 'github_output.txt'
+                output_file.write_text('')
+                env = {
+                    **os.environ,
+                    'GITHUB_OUTPUT': str(output_file),
+                    'EVENT_NAME': event_name,
+                    'PR_BASE_SHA': '',
+                    'PR_HEAD_SHA': '',
+                    'MERGE_GROUP_BASE_SHA': '',
+                    'MERGE_GROUP_HEAD_SHA': '',
+                    'PUSH_BEFORE_SHA': '',
+                    'PUSH_HEAD_SHA': '',
+                    **extra_env,
+                }
+                subprocess.run(['bash', '-e', '-c', script], cwd=repo, env=env, check=True, text=True, capture_output=True)
+                return dict(line.split('=', 1) for line in output_file.read_text().splitlines() if '=' in line)
+
+            def evaluate_jobs(outputs):
+                ctx = {'needs': {'changes': {'outputs': {
+                    'self_host': 'false',
+                    'release_check': 'true',
+                    'warm_blacksmith_cache': 'false',
+                    **outputs,
+                }}}}
+                return (
+                    bool(evaluate(build_if, ctx)),
+                    bool(evaluate(test_if, ctx)),
+                    bool(evaluate(update_if, ctx)),
+                )
+
+            docs_out = run_classify('merge_group', MERGE_GROUP_BASE_SHA=base_sha, MERGE_GROUP_HEAD_SHA=docs_sha)
+            self.assertEqual(docs_out['docs_only'], 'true')
+            self.assertEqual(docs_out['native_or_packaging'], 'false')
+            self.assertEqual(docs_out['full_ci'], 'false')
+            self.assertEqual(evaluate_jobs(docs_out), (False, False, False))
+
+            metadata_out = run_classify('merge_group', MERGE_GROUP_BASE_SHA=base_sha, MERGE_GROUP_HEAD_SHA=metadata_sha)
+            self.assertEqual(metadata_out['native_or_packaging'], 'false')
+            self.assertEqual(metadata_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(metadata_out), (False, False, True))
+
+            mixed_out = run_classify('merge_group', MERGE_GROUP_BASE_SHA=base_sha, MERGE_GROUP_HEAD_SHA=mixed_sha)
+            self.assertEqual(mixed_out['native_or_packaging'], 'true')
+            self.assertEqual(mixed_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(mixed_out), (True, True, True))
+
+            zero_sha = '0' * 40
+            fail_closed_cases = [
+                ('missing base_sha', {'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('zero base_sha', {'MERGE_GROUP_BASE_SHA': zero_sha, 'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('missing head_sha', {'MERGE_GROUP_BASE_SHA': base_sha}),
+                ('zero head_sha', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': zero_sha}),
+                ('invalid sha', {'MERGE_GROUP_BASE_SHA': 'deadbeef' * 5, 'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('empty diff', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': base_sha}),
+            ]
+            for label, extra in fail_closed_cases:
+                with self.subTest(case=label):
+                    out = run_classify('merge_group', **extra)
+                    self.assertEqual(out['unknown'], 'true')
+                    self.assertEqual(out['native_or_packaging'], 'true')
+                    self.assertEqual(out['full_ci'], 'true')
+                    self.assertEqual(evaluate_jobs(out), (True, True, True))
+
+            dispatch_out = run_classify('workflow_dispatch')
+            self.assertEqual(dispatch_out['unknown'], 'true')
+            self.assertEqual(dispatch_out['native_or_packaging'], 'true')
+            self.assertEqual(evaluate_jobs(dispatch_out), (True, True, True))
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)

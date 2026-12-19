@@ -32,14 +32,20 @@ from 4) and eliminates duplicate dependency compilation across separate runners.
 
 Hosted `build_release` runs automatically on:
 - `push` to `main` (clean build + updates the main release cache),
-- `merge_group` batches (GitHub Merge Queue pre-merge validation),
+- `merge_group` batches (GitHub Merge Queue pre-merge validation, whenever the
+  batch includes native, packaging, CI-config, or unclassified changes;
+  `merge_group` diffs `base_sha..head_sha` and fails closed to full CI if the
+  diff cannot be computed),
 - `workflow_dispatch` (including Blacksmith cache warm-up), and
 - ready-for-review PRs explicitly opted in with the `ci:release-check` label.
 
-Ordinary hosted PRs skip `build_release` to avoid adding 35+ minutes of cold
-release compilation to every PR iteration; `ci-gate` still fails closed when
-`build_release` or `test (native)` is required. Self-hosted `self-host` M5 PRs
-continue to run release compilation on every ready PR via `pr-macos.yml`.
+Docs-only and metadata-only `merge_group` batches skip `build_release` and
+`test (native)` while still running `classifier-tests`, `update-flow` (when
+`full_ci` applies), and `ci-gate`. Ordinary hosted PRs skip `build_release` to
+avoid adding 35+ minutes of cold release compilation to every PR iteration;
+`ci-gate` still fails closed when `build_release` or `test (native)` is
+required. Self-hosted `self-host` M5 PRs continue to run release compilation on
+every ready PR via `pr-macos.yml`.
 
 ## Accelerate a selected PR
 
