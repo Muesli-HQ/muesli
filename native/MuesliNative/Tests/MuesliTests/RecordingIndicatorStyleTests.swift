@@ -154,6 +154,31 @@ struct RecordingIndicatorStyleTests {
         #expect(notch.count(in: rightWing, near: voice) >= 20, "No voiced dots in the notch's right wing")
     }
 
+    @MainActor
+    @Test("Indicator colours are derived once per saved colour; previews reuse them")
+    func indicatorColorsAreCached() throws {
+        typealias D = IndicatorWaveformDynamics
+        for hex in ["1e1e2e", "f59e0b", "10b981", "336699"] {
+            let colors = RecordingIndicatorColors.forHex(hex)
+            let surface = FloatingIndicatorController.solidSurface(hex: hex)
+            let marks = D.palette(surface: surface)
+            #expect(colors.surface == surface, "\(hex)")
+            #expect(colors.foreground == marks.foreground && colors.voice == marks.voice, "\(hex)")
+            #expect(colors.cancelMarkOpacity == D.cancelMarkOpacity(foreground: marks.foreground, surface: surface))
+            #expect(colors.notchAccent == RecordingIndicatorPalette.accent(hex: hex), "\(hex)")
+        }
+        // A colour no other test uses: every preview, rendered twice, shares one derivation.
+        let hex = "a1b2c3"
+        for _ in 0..<2 {
+            for style in RecordingIndicatorStyle.allCases {
+                let renderer = ImageRenderer(content: RecordingIndicatorPreview(style: style, recordingColorHex: hex)
+                    .frame(width: 240, height: 200))
+                _ = try #require(renderer.cgImage)
+            }
+        }
+        #expect(RecordingIndicatorColors.derivations[hex] == 1)
+    }
+
     @Test("Legacy style and position combinations preserve their selection")
     func legacyMapping() {
         var config = AppConfig()

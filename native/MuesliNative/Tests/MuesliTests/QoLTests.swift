@@ -1121,6 +1121,26 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
+    @Test("the pill reuses its cached colours on every state change")
+    func pillReusesCachedColors() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        config.recordingColorHex = "a1b2c4" // A colour no other test uses.
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        for _ in 0..<2 {
+            for state in [DictationState.preparing, .recording, .transcribing, .idle] {
+                indicator.setDictationState(state, config: config)
+            }
+        }
+        #expect(RecordingIndicatorColors.derivations["a1b2c4"] == 1)
+    }
+
+    @MainActor
     @Test("only a finished plain dictation shrinks as it fades")
     func onlyPlainDictationShrinksOnExit() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -375,7 +375,8 @@ final class FloatingIndicatorController: NSObject {
     private var barLevels: [(amplitude: CGFloat, opacity: CGFloat)] = []
     /// Plain dictation draws voice dots; other work keeps the five bars.
     private var drawsVoiceDots = false
-    /// Mark colours readable on the solid accent surface, refreshed with each layout.
+    /// Mark colours readable on the solid accent surface, refreshed from the
+    /// colour cache with each layout.
     private var markPalette = IndicatorWaveformDynamics.palette(
         surface: .muesliHex(IndicatorWaveformDynamics.darkForegroundRGB))
     private var cancelMarkOpacity: CGFloat = 0.45
@@ -1318,9 +1319,10 @@ final class FloatingIndicatorController: NSObject {
         }
         guard let panel, let contentView, let iconLabel, let textLabel else { return }
         pillShowsPlainDictation = state != .idle && isPlainDictation
-        let surface = Self.solidSurface(hex: config.recordingColorHex)
-        markPalette = IndicatorWaveformDynamics.palette(surface: surface)
-        cancelMarkOpacity = IndicatorWaveformDynamics.cancelMarkOpacity(foreground: markPalette.foreground, surface: surface)
+        // Derived once per saved colour and cached; the timer reads `markPalette`.
+        let colors = RecordingIndicatorColors.forHex(config.recordingColorHex)
+        markPalette = (colors.foreground, colors.voice)
+        cancelMarkOpacity = colors.cancelMarkOpacity
 
         // The bars persist from preparing through compact transcribing; only
         // their motion changes. Every other exit from those states retires them.

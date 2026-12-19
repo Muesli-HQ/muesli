@@ -89,8 +89,15 @@ struct RecordingIndicatorStylePicker: View {
 /// the same renderer and helpers the floating pill and notch draw with.
 struct RecordingIndicatorPreview: View {
     let style: RecordingIndicatorStyle
-    /// `AppConfig.recordingColorHex`, which the real pill fills with.
-    var recordingColorHex = "1e1e2e"
+    /// Colours for `AppConfig.recordingColorHex`, which the real pill fills
+    /// with: looked up once per preview from the shared cache, never derived
+    /// while SwiftUI renders.
+    private let colors: RecordingIndicatorColors
+
+    init(style: RecordingIndicatorStyle, recordingColorHex: String = "1e1e2e") {
+        self.style = style
+        colors = .forHex(recordingColorHex)
+    }
 
     /// The floating pill is drawn at 1.5x so it reads at card size.
     private static let pillScale: CGFloat = 1.5
@@ -102,8 +109,6 @@ struct RecordingIndicatorPreview: View {
         let drop = max(0, (speakingSample.count - count) / 2)
         return Array(speakingSample.dropFirst(drop).prefix(count))
     }
-
-    private var surface: NSColor { FloatingIndicatorController.solidSurface(hex: recordingColorHex) }
 
     var body: some View {
         GeometryReader { geometry in
@@ -147,17 +152,16 @@ struct RecordingIndicatorPreview: View {
     private func solidPill<Content: View>(_ size: NSSize, @ViewBuilder content: () -> Content) -> some View {
         content()
             .frame(width: size.width * Self.pillScale, height: size.height * Self.pillScale)
-            .background(Color(nsColor: surface), in: Capsule())
+            .background(Color(nsColor: colors.surface), in: Capsule())
             .overlay { Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1) }
             .shadow(color: .black.opacity(0.22), radius: 5, y: 3)
     }
 
     /// Hold dictation: no controls, just the voice dots.
     private var holdPill: some View {
-        let marks = IndicatorWaveformDynamics.palette(surface: surface)
-        return solidPill(FloatingIndicatorController.recordingPillSize(
+        solidPill(FloatingIndicatorController.recordingPillSize(
             handsFree: false, insertionStopTitle: nil, cursorInsertionStopped: false)) {
-            voiceDots(count: IndicatorWaveformDynamics.dotCount, ink: marks.foreground, voice: marks.voice,
+            voiceDots(count: IndicatorWaveformDynamics.dotCount, ink: colors.foreground, voice: colors.voice,
                       scale: Self.pillScale)
         }
     }
@@ -165,8 +169,7 @@ struct RecordingIndicatorPreview: View {
     /// The Classic idle pill: 44 x 28 with the mark centred at 14 pt, in the
     /// same readable ink as the dots.
     private var idlePill: some View {
-        let ink = IndicatorWaveformDynamics.palette(surface: surface).foreground
-        return solidPill(NSSize(width: 44, height: 28)) { logo(size: 14 * Self.pillScale, ink: ink) }
+        solidPill(NSSize(width: 44, height: 28)) { logo(size: 14 * Self.pillScale, ink: colors.foreground) }
     }
 
     private func sample(active: Bool) -> some View {
@@ -209,7 +212,7 @@ struct RecordingIndicatorPreview: View {
                 // The real notch's edge light once it settles.
                 UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
                     .strokeBorder(NotchIndicatorView.edgeLight(
-                        accent: RecordingIndicatorPalette.accent(hex: recordingColorHex),
+                        accent: colors.notchAccent,
                         intensity: NotchIndicatorView.settledEdgeIntensity), lineWidth: 0.75)
             }
         }
