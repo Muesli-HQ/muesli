@@ -1083,6 +1083,51 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
+    @Test("a quick tap of a combination hotkey shows the hold hint on a fresh launch, only when a hold could record",
+          arguments: [true, false])
+    func combinationTapAdmitsHoldHint(microphone: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.hasCompletedOnboarding = true
+        config.soundEnabled = false
+        config.enableScreenContext = false
+        config.indicatorAnchor = .bottomLeading
+        config.dictationHotkey.combinationModifiers = NSEvent.ModifierFlags([.control, .option]).rawValue
+        config.dictationHotkey.combinationKeyCode = 49
+        configStore.save(config)
+        let route = FakeDictationRoute(routeKind: .headphoneLike, preferredInputDeviceID: nil)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
+            dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
+        controller.testingPermissionSnapshot = .init(microphone: microphone, accessibility: true,
+            inputMonitoring: true, systemAudio: false, screenRecording: false)
+        let manager = DictationAudioSessionManager(recorder: FakeDictationRecorder(), duckingController: FakeDuckingManager(),
+            routingController: route, queue: DispatchQueue(label: "chord.manager"),
+            eventQueue: DispatchQueue(label: "chord.events"))
+        let scheduler = HotkeyMonitorTests.ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.combinationActivation = .pushToTalk
+        monitor.combinationModifiers = [.control, .option]
+        monitor.combinationKeyCode = 49
+        controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+        let indicator = controller.testingIndicator
+        defer { indicator.close() }
+
+        // Released before its prepare timer, so nothing armed or prepared it.
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 49, flags: [.control, .option])
+        scheduler.advance(by: 0.05)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option])
+        let shown = try await Self.waitUntil(timeout: .seconds(1)) { indicator.isShowingHoldHint }
+        #expect(shown == microphone, "The hint shows only when a held press could record")
+    }
+
+    @MainActor
     @Test("connecting pill cancels pending startup instead of acting like an active recording")
     func connectingPillCancels() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

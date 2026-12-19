@@ -16106,9 +16106,27 @@ public final class MuesliController: NSObject {
     /// The dictation key was tapped, not held: say how to hold it. The press's
     /// cancel follows synchronously, so the hint waits for the idle indicator.
     private func handleShortTap() {
-        guard dictationPressAdmitted, !isDictationTestMode else { return }
+        // A bare key admits its press when it arms. A combination never arms
+        // and is usually released before it prepares, so its tap is checked
+        // now, quietly, instead of trusting an earlier press's admission.
+        let admitted = config.dictationHotkey.isCombination ? dictationPressCouldRecord : dictationPressAdmitted
         dictationPressAdmitted = false
+        guard admitted, !isDictationTestMode else { return }
         DispatchQueue.main.async { [weak self] in self?.showHoldHintIfIdle() }
+    }
+
+    /// Whether a dictation press could record right now: the checks of
+    /// `handlePrepare`, without their notices, cancellations or audio.
+    private var dictationPressCouldRecord: Bool {
+        interactiveAudioSessionOwnership.canStart(.dictation)
+            && pendingDictationStopSessionID == nil
+            && !isClearingDictationHistory
+            && DictationStartAdmissionPolicy.allowsStart(
+                dictationState: dictationState, isMeetingAudioProcessing: isMeetingAudioProcessing)
+            && FeaturePermission.missingForRecording(currentOnboardingPermissionSnapshot(),
+                pastesText: defaultDictationOutputMode == .paste, isDictationTest: isDictationTestMode) == nil
+            && !dictationAudioSessionManager.isRetiringStartup
+            && !isStartingMeetingRecording
     }
 
     /// A plain dictation finished without words. Call before the idle update.

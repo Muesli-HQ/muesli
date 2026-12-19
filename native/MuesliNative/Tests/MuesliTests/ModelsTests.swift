@@ -3766,6 +3766,13 @@ struct HotkeyMonitorTests {
             release()
             scheduler.advance(by: 1)
         }
+        // Another modifier joins the chord before recording starts.
+        for hold in [0.05, 0.2] {
+            press()
+            scheduler.advance(by: hold)
+            monitor.handleCombinationForTests(type: .flagsChanged, keyCode: 56, flags: [.control, .option, .shift])
+            scheduler.advance(by: 1)
+        }
         // A hold that records.
         press()
         scheduler.advance(by: 0.3)

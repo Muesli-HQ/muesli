@@ -513,6 +513,11 @@ final class HotkeyMonitor {
 
         if type == .flagsChanged, combinationKeyDown,
            HotkeyConfig.supportedCombinationModifiers(from: flags) != targetMods {
+            // Another modifier joining the chord interrupts it: not a clean
+            // tap. Releasing one of the chord's modifiers still ends the press.
+            if !HotkeyConfig.supportedCombinationModifiers(from: flags).isSubset(of: targetMods) {
+                combinationTapCandidate = false
+            }
             if combinationActivation == .pushToTalk {
                 finishCombinationPushToTalk(cancelled: false)
             } else {
