@@ -1045,17 +1045,19 @@ struct FloatingIndicatorPointerInteractionTests {
         let scale: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0.94
         // Let each pill finish fading in so its exit dissolves rather than cuts.
         indicator.setDictationState(.recording, config: config)
-        try await Task.sleep(for: .milliseconds(250))
         let dictation = try pill()
+        try #require(try await Self.waitUntil { dictation.window?.alphaValue == 1 })
         indicator.setDictationState(.idle, config: config)
+        #expect(dictation.window?.isVisible == true, "The finished pill dissolves rather than cuts")
         #expect(dictation.layer?.transform.m11 == scale)
         #expect(dictation.layer?.transform.m22 == scale)
 
         indicator.setMeetingRecording(true, config: config)
-        try await Task.sleep(for: .milliseconds(250))
         let meeting = try pill()
+        try #require(try await Self.waitUntil { meeting.window?.alphaValue == 1 })
         indicator.setMeetingRecording(false, config: config)
-        #expect(meeting.window != nil)
+        // It dissolves too, so an identity transform means it did not shrink.
+        #expect(meeting.window?.isVisible == true)
         #expect(CATransform3DIsIdentity(try #require(meeting.layer?.transform)))
     }
 
@@ -1174,6 +1176,11 @@ struct FloatingIndicatorPointerInteractionTests {
             pill.layer?.sublayers?.first { $0.frame.size == CGSize(width: 14, height: 14)
                 && $0.cornerRadius == 7 && !$0.isHidden && $0.opacity > 0 }
         }
+        /// No AppKit or Core Animation step is still in flight on the cancel glyph.
+        func cancelAtRest(_ pill: HoverIndicatorView) -> Bool {
+            pill.subviews.filter { ($0 as? NSTextField)?.stringValue == "\u{2715}" }
+                .allSatisfy { $0.layer?.animationKeys()?.isEmpty ?? true }
+        }
         indicator.setDictationState(.recording, config: config)
         let hold = try pill()
         #expect(hold.bounds.size == NSSize(width: 64, height: 22))
@@ -1197,17 +1204,19 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(stops == 1)
         indicator.handleClick(atX: 10)
         #expect(cancels == 1)
+        // Let the pill finish appearing, so the stop's fades start from rest
+        // rather than racing the appearance on a loaded main actor.
+        try #require(try await Self.waitUntil {
+            handsFree.window?.alphaValue == 1 && showsCancel(handsFree) && cancelAtRest(handsFree)
+        })
         // On stop the controls retire and the pill eases back to the hold width.
         indicator.setDictationState(.transcribing, config: config)
         #expect(indicator.compactTranscribing)
         #expect(finish(handsFree) == nil)
-        // A loaded main actor can delay AppKit's animation steps; wait for the end state.
         let collapsed = NSSize(width: 64, height: 22)
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(3))
-        while indicator.currentFrame?.size != collapsed || showsCancel(handsFree), clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        #expect(try await Self.waitUntil {
+            indicator.currentFrame?.size == collapsed && !showsCancel(handsFree) && cancelAtRest(handsFree)
+        })
         #expect(indicator.currentFrame?.size == collapsed)
         #expect(!showsCancel(handsFree))
         indicator.isToggleDictation = false
