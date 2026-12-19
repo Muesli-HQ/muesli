@@ -2646,10 +2646,12 @@ public final class MuesliController: NSObject {
         normalizeMeetingTranscriptionSelectionForAvailability()
     }
 
+    /// Returns false when config.json could not be saved. Queued settings saves report true.
+    @discardableResult
     func updateConfig(
         iCloudDisableCompletionStatus: String? = nil,
         _ mutate: (inout AppConfig) -> Void
-    ) {
+    ) -> Bool {
         let previousFeedbackCaptureEnabled = config.enableFeedbackCapture
         let previousFeedbackCaptureHotkey = config.feedbackCaptureHotkey
         let wasICloudSyncEnabled = config.iCloudSyncEnabled
@@ -2753,10 +2755,12 @@ public final class MuesliController: NSObject {
                 }
             }
         }
+        let saved: Bool
         if SettingsMutationContext.active != nil {
             configStore.enqueueSettingsSave(config)
+            saved = true
         } else {
-            configStore.save(config)
+            saved = configStore.save(config)
         }
         if previousConfig.customWords != config.customWords
             || previousConfig.customMeetingTemplates != config.customMeetingTemplates {
@@ -2775,6 +2779,7 @@ public final class MuesliController: NSObject {
             dictationAudioRoutingController.selectedMeetingInputDeviceUID = config.meetingInputDeviceUID
             applyMeetingInputDevice(dictationAudioRoutingController.preferredInputDeviceIDForMeeting())
         }
+        return saved
     }
 
     private func reconcileChangedTranscriptionModels(previous: AppConfig) {
@@ -5829,7 +5834,23 @@ public final class MuesliController: NSObject {
         )
     }
 
-    func addCustomWord(_ word: CustomWord) {
+    /// Explains the clash when another entry already uses this word or shortcut
+    /// trigger, matched the way sync matches duplicates. `ignoring` is the entry being edited.
+    func duplicateEntryMessage(for entry: CustomWord, ignoring id: UUID? = nil) -> String? {
+        let key = SettingsSyncContract.vocabularyMergeKey(kind: entry.kind, word: entry.word)
+        guard config.customWords.contains(where: {
+            $0.id != id && SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key
+        }) else { return nil }
+        let name = entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entry.kind == .shortcut
+            ? "You already have a shortcut for \u{201C}\(name)\u{201D}."
+            : "\u{201C}\(name)\u{201D} is already in your words. Edit it to add another spelling."
+    }
+
+    /// Returns a message instead of adding when the entry would be a duplicate.
+    @discardableResult
+    func addCustomWord(_ word: CustomWord) -> String? {
+        if let message = duplicateEntryMessage(for: word) { return message }
         updateConfig { $0.customWords.append(word) }
         // Verify the persisted value; updateConfig reports save failures internally.
         let path = configStore.configPath()
@@ -5841,6 +5862,7 @@ public final class MuesliController: NSObject {
             ProductAnalytics.emitter.emit(.init(feature: .workflow, kind: .completed, outcome: .success,
                 fields: [.feature: .dictionary]), token: token)
         }
+        return nil
     }
 
     func addDictionarySuggestion(_ suggestion: DictionarySuggestion) {
@@ -6024,6 +6046,10 @@ public final class MuesliController: NSObject {
         guard entry.id == original.id, let index = config.customWords.firstIndex(of: original) else {
             return "This entry changed while it was open. Reopen it to edit the latest version."
         }
+        // Only a changed word or kind can create a duplicate; edits to anything else are fine.
+        let renamed = SettingsSyncContract.vocabularyMergeKey(kind: entry.kind, word: entry.word)
+            != SettingsSyncContract.vocabularyMergeKey(kind: original.kind, word: original.word)
+        if renamed, let message = duplicateEntryMessage(for: entry, ignoring: original.id) { return message }
         updateConfig { $0.customWords[index] = entry }
         return nil
     }
@@ -6038,6 +6064,7 @@ public final class MuesliController: NSObject {
         }
         config = next
         publishConfig()
+        recordSettingsSyncChanges()
     }
 
     func moveShortcutToWords(id: UUID) {
@@ -17811,7 +17838,7 @@ extension MuesliController {
             let words = try dictationStore.settingsItemsNeedingProjection(type: .vocabulary)
             let templates = try dictationStore.settingsItemsNeedingProjection(type: .template)
             guard !words.isEmpty || !templates.isEmpty else { return }
-            updateConfig { config in
+            let saved = updateConfig { config in
                 config.customWords = SettingsSyncProjection.applying(words, to: config.customWords)
                 config.customMeetingTemplates = SettingsSyncProjection.applying(templates, to: config.customMeetingTemplates)
                 // The default template is per device; fall back like a local delete would.
@@ -17820,6 +17847,9 @@ extension MuesliController {
                     config.defaultMeetingTemplateID = MeetingTemplates.autoID
                 }
             }
+            // If config.json did not save, keep these pending. Otherwise the next launch
+            // would read the old file as a local edit and undo the other device's change.
+            guard saved else { return }
             try dictationStore.markSettingsItemsProjected(words + templates)
             // Settle any difference between the synced payload and this app's
             // normalized form now, rather than on the next unrelated edit.

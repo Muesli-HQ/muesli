@@ -81,14 +81,19 @@ When a client writes a payload, it starts from the last payload it received and 
    - The kind is read from the record that was *sent*, never from the server's (possibly partial) reply.
 4. **Duplicate words merge the same way on both devices.**
    - Two live vocabulary items are the same entry when they share `kind` and the normalised `word` (trimmed, lowercased, inner whitespace collapsed).
-   - The item with the lexicographically smaller record name survives and takes the content of whichever item was updated more recently.
-   - The other item becomes a tombstone.
+   - The whole group is resolved in one step, so the result never depends on the order rows are read:
+     - The item with the lexicographically smaller record name survives.
+     - It takes the content of the item with the newest original `updatedAt`. On a tie, the smaller record name wins.
+     - A word (`kind = vocabulary`) also keeps every alias from every copy, newest first, dropping case-insensitive repeats and the word itself. A shortcut keeps only the newest copy's expansion and aliases.
+   - The other items become tombstones.
    - This merges the default `muesli` entry each app seeds, and any words both apps already had when sync was first turned on.
+   - Neither app adds a second entry with the same key on one device. The iPhone has no edit screen, so a new "heard as" for an existing word is added to that word instead.
 5. **One-time catch-up after upgrading.**
    - Older apps ignore `MuesliSettingsItem` records, but their fetch position still moves past them.
    - After its first successful fetch, a settings-aware build reads the zone once from the beginning, asking only for the settings fields. Text records come back as small stubs and are skipped, so notes and transcripts are not downloaded again. The CKSyncEngine position is left alone.
    - A fresh install, or an engine starting with no saved state, skips this: its first full fetch already includes every settings item.
    - Marker: `cksyncengine.settingsItems.replay.v1`, stored next to the engine state and set only after the catch-up succeeds.
+   - If any record fails to load, the marker stays unset and the catch-up runs again on the next sync. The sync itself does not fail.
 6. **Privacy.**
    - Words, shortcuts, template names and prompts never go into logs, telemetry or diagnostics.
    - Only counts by item type are recorded.

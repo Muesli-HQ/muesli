@@ -1999,7 +1999,11 @@ extension AppConfig {
         if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
             customWords.remove(at: index)
         }
-        customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
+        // Keep one shortcut per trigger, matched the way sync matches duplicates.
+        let key = SettingsSyncContract.vocabularyMergeKey(kind: .shortcut, word: suggestion.trigger)
+        if !customWords.contains(where: { SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key }) {
+            customWords.append(CustomWord(word: suggestion.trigger, replacement: suggestion.expansion, kind: .shortcut))
+        }
         pruneShortcutUpgradeSuggestions()
     }
 }

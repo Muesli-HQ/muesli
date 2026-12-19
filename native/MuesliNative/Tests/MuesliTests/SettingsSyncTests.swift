@@ -208,6 +208,52 @@ struct SettingsSyncTests {
         #expect(Set(try store.settingsItemsNeedingSync().map(\.recordName)).contains(loserName))
     }
 
+    private func duplicate(_ recordName: String, _ word: CustomWord, at offset: TimeInterval) -> SettingsSyncDuplicateResolver.Candidate {
+        .init(recordName: recordName,
+              payload: SettingsSyncContract.payload(known: SettingsSyncContract.vocabularyFields(word), base: nil),
+              updatedAt: t0 + offset)
+    }
+
+    @Test func threeCopiesOfAWordKeepTheNewestContentAndEveryHeardAsInAnyOrder() throws {
+        let oldest = CustomWord(word: "Thiruvallikeni", aliases: ["Tirwalikeni"])
+        let middle = CustomWord(word: "thiruvallikeni", aliases: ["thiruvallu kenya"])
+        let newest = CustomWord(word: "Thiruvallikeni", matchingThreshold: 0.9, aliases: ["Trollic Kenny", "TIRWALIKENI"])
+        let group = [duplicate("vocabulary-a", oldest, at: 1), duplicate("vocabulary-b", middle, at: 2), duplicate("vocabulary-c", newest, at: 3)]
+
+        let results = [group, group.reversed(), [group[1], group[0], group[2]]].map { SettingsSyncDuplicateResolver.resolve($0) }
+        #expect(Set(results.map { $0?.survivorPayload }).count == 1, "read order must not matter")
+        let resolution = try #require(results[0])
+        #expect(resolution.survivorRecordName == "vocabulary-a")
+        #expect(Set(resolution.tombstonedRecordNames) == ["vocabulary-b", "vocabulary-c"])
+        let merged = try #require(SettingsSyncContract.customWord(fromPayload: resolution.survivorPayload))
+        #expect(merged.id == oldest.id)
+        #expect(abs(merged.matchingThreshold - 0.9) < 0.001)
+        #expect(merged.aliases == ["Trollic Kenny", "TIRWALIKENI", "thiruvallu kenya"])
+    }
+
+    @Test func duplicateShortcutsKeepOnlyTheNewestExpansion() throws {
+        let older = CustomWord(word: "my email", replacement: "a@example.org", aliases: ["mail me"], kind: .shortcut)
+        let newer = CustomWord(word: "My Email", replacement: "b@example.org", kind: .shortcut)
+        let resolution = try #require(SettingsSyncDuplicateResolver.resolve(
+            [duplicate("vocabulary-a", older, at: 1), duplicate("vocabulary-b", newer, at: 2)]
+        ))
+        let merged = try #require(SettingsSyncContract.customWord(fromPayload: resolution.survivorPayload))
+        #expect(merged.replacement == "b@example.org")
+        #expect(merged.aliases.isEmpty)
+        #expect(resolution.tombstonedRecordNames == ["vocabulary-b"])
+    }
+
+    @Test func rebuildingTheSyncZoneUploadsSettingsAgain() throws {
+        let store = try makeStore()
+        try store.reconcileLocalSettingsItems(type: .vocabulary, items: [localWord(CustomWord(word: "Kubernetes"))], now: t0)
+        let item = try #require(try store.settingsItemsNeedingSync().first)
+        #expect(try store.markSettingsItemSynced(recordName: item.recordName, changeTag: "a", systemFields: nil, recordUpdatedAt: t0))
+        #expect(try store.hasSettingsItemsNeedingSync() == false)
+
+        try store.resetTextRecordCloudMetadataForZoneRecreation()
+        #expect(try store.settingsItemsNeedingSync().map(\.recordName) == [item.recordName])
+    }
+
     @Test func projectionAppliesRemoteChangesAndKeepsLocalImportSource() throws {
         let existing = CustomWord(word: "Kubernetes", importSource: "wispr")
         let removed = CustomWord(word: "gone")

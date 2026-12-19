@@ -44,6 +44,31 @@ struct DictionaryFileOperationsTests {
         #expect(!panel.isVisible)
     }
 
+    @Test func addingOrRenamingIntoADuplicateIsRefused() throws {
+        let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[]}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(controller.addCustomWord(CustomWord(word: "Muesli", aliases: ["musely"])) == nil)
+        #expect(controller.addCustomWord(CustomWord(word: "my email", replacement: "person@example.org", kind: .shortcut)) == nil)
+        let count = controller.config.customWords.count
+
+        // Matched like sync matches duplicates: same kind, case and spacing ignored.
+        #expect(controller.addCustomWord(CustomWord(word: " muesli ")) != nil)
+        #expect(controller.addCustomWord(CustomWord(word: "My  Email", replacement: "other@example.org", kind: .shortcut)) != nil)
+        #expect(controller.config.customWords.count == count)
+        // A word and a shortcut may share text.
+        #expect(controller.addCustomWord(CustomWord(word: "Muesli", replacement: "muesli.app", kind: .shortcut)) == nil)
+
+        // Editing an entry is fine; renaming it onto another entry is not.
+        let other = CustomWord(word: "Granola")
+        #expect(controller.addCustomWord(other) == nil)
+        var renamed = other
+        renamed.word = "MUESLI"
+        #expect(controller.updateCustomWord(renamed, replacing: other) != nil)
+        var aliased = other
+        aliased.aliases = ["granoler"]
+        #expect(controller.updateCustomWord(aliased, replacing: other) == nil)
+    }
+
     @Test func preferredWordBlocksNewPendingAndStaleAliasSuggestions() throws {
         let (controller, root) = try fixture(legacyJSON: #"{"custom_words":[],"enable_dictionary_correction_prompts":true}"#)
         defer { try? FileManager.default.removeItem(at: root) }

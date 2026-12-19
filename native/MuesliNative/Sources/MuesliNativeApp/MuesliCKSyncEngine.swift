@@ -166,6 +166,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
     private var sentSettingsUpdatedAt: [CKRecord.ID: Date] = [:]
     private var settingsCatchUpDone = false
     private var uploaded = ICloudSyncKindCounts()
+    private var uploadedSettings = 0
     private var downloaded = ICloudSyncKindCounts()
     private var bridgeRefreshTask: Task<Void, Never>?
     private var bridgeRefreshForceRequested = false
@@ -234,6 +235,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         forceBridgeDeviceRefresh: Bool
     ) async throws -> ICloudSyncResult {
         uploaded = ICloudSyncKindCounts()
+        uploadedSettings = 0
         downloaded = ICloudSyncKindCounts()
 
         try await MuesliCKSyncOperation.run(
@@ -246,7 +248,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                 let syncEngine = try self.makeEngineIfNeeded()
                 return try self.registerNextDirtyBatch(state: syncEngine.state)
             },
-            uploadedCount: { self.uploaded.total },
+            uploadedCount: { self.uploaded.total + self.uploadedSettings },
             send: {
                 try await self.runWithZoneRecovery { syncEngine in
                     // Re-registering is a no-op in steady state and restores the
@@ -832,6 +834,8 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                 }
                 state.remove(pendingRecordZoneChanges: [.saveRecord(savedRecord.recordID)])
                 conflictBaseRecords[savedRecord.recordID] = nil
+                // Counts as progress, so a send with only settings keeps draining past one batch.
+                uploadedSettings += 1
                 continue
             }
             guard let syncRecord = MuesliICloudSyncEngine.syncTextRecord(from: savedRecord) else { continue }
@@ -903,6 +907,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         ]
         var token: CKServerChangeToken?
         var settingsRecords: [CKRecord] = []
+        var someRecordsFailed = false
         while true {
             try Task.checkCancellation()
             let page = try await database.recordZoneChanges(
@@ -911,16 +916,24 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                 desiredKeys: desiredKeys
             )
             for result in page.modificationResultsByID.values {
-                guard case .success(let modification) = result,
-                      modification.record.recordType == SettingsSyncContract.recordType else { continue }
-                settingsRecords.append(modification.record)
+                switch result {
+                case .success(let modification):
+                    guard modification.record.recordType == SettingsSyncContract.recordType else { continue }
+                    settingsRecords.append(modification.record)
+                case .failure:
+                    someRecordsFailed = true
+                }
             }
             token = page.changeToken
             guard page.moreComing else { break }
         }
         _ = try handleFetchedSettingsRecords(settingsRecords, state: syncEngine.state)
-        try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
-        settingsCatchUpDone = true
+        // The normal fetch cursor is already past these records, so a record that
+        // failed to load is only reachable here. Stay unfinished and retry next sync.
+        if !someRecordsFailed {
+            try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+            settingsCatchUpDone = true
+        }
     }
 
     func handleFetchedSettingsRecords(

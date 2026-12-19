@@ -229,31 +229,45 @@ public enum SettingsSyncDuplicateResolver {
         public var survivorPayload: Data
         /// True when the survivor's content changed and must be uploaded.
         public var survivorChanged: Bool
-        public var tombstonedRecordName: String
+        public var tombstonedRecordNames: [String]
     }
 
-    /// Returns nil when the two candidates are the same record.
-    public static func resolve(_ a: Candidate, _ b: Candidate) -> Resolution? {
-        guard a.recordName != b.recordName else { return nil }
-        let survivor = a.recordName < b.recordName ? a : b
-        let loser = survivor == a ? b : a
-        let newer = loser.updatedAt > survivor.updatedAt ? loser : survivor
-        // Keep the survivor's id inside its payload; only content moves across.
-        let payload: Data
-        if newer.recordName == survivor.recordName {
-            payload = survivor.payload
-        } else {
-            var object = SettingsSyncContract.payloadObject(newer.payload) ?? [:]
-            if let survivorID = SettingsSyncContract.payloadObject(survivor.payload)?["id"] {
-                object["id"] = survivorID
-            }
-            payload = SettingsSyncContract.canonicalJSON(object)
+    /// Resolves a whole group of duplicates in one step, so the result never
+    /// depends on the order rows were read in. Returns nil for fewer than two records.
+    public static func resolve(_ group: [Candidate]) -> Resolution? {
+        var seenRecords = Set<String>()
+        let candidates = group.filter { seenRecords.insert($0.recordName).inserted }
+        guard candidates.count > 1,
+              let survivor = candidates.min(by: { $0.recordName < $1.recordName }) else { return nil }
+        // Newest edit first. Equal times prefer the smaller record name, so the survivor.
+        let byRecency = candidates.sorted {
+            $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.recordName < $1.recordName
         }
+        let survivorObject = SettingsSyncContract.payloadObject(survivor.payload) ?? [:]
+        var object = SettingsSyncContract.payloadObject(byRecency[0].payload) ?? [:]
+        // Keep the survivor's id inside its payload; only content moves across.
+        if let survivorID = survivorObject["id"] {
+            object["id"] = survivorID
+        }
+        // A word keeps every "heard as" spelling any copy had, newest first.
+        if object["kind"] as? String == CustomWord.Kind.vocabulary.rawValue {
+            var seenAliases: Set<String> = [(object["word"] as? String ?? "").lowercased()]
+            var aliases: [String] = []
+            for candidate in byRecency {
+                let candidateAliases = SettingsSyncContract.payloadObject(candidate.payload)?["aliases"] as? [String] ?? []
+                for alias in candidateAliases where seenAliases.insert(alias.lowercased()).inserted {
+                    aliases.append(alias)
+                }
+            }
+            object["aliases"] = aliases
+        }
+        let unchanged = (object as NSDictionary).isEqual(to: survivorObject)
+        let payload = unchanged ? survivor.payload : SettingsSyncContract.canonicalJSON(object)
         return Resolution(
             survivorRecordName: survivor.recordName,
             survivorPayload: payload,
-            survivorChanged: payload != survivor.payload,
-            tombstonedRecordName: loser.recordName
+            survivorChanged: !unchanged,
+            tombstonedRecordNames: candidates.map(\.recordName).filter { $0 != survivor.recordName }
         )
     }
 }
