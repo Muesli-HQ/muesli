@@ -985,6 +985,25 @@ struct PostProcessorOptionTests {
         #expect(PostProcessorOption.finetunedV4.label == "muesli Cleanup Lite")
     }
 
+    @Test("muesli cleanup cards say they are English only")
+    func muesliCleanupCardsSayEnglishOnly() {
+        let descriptions = PostProcessorOption.all.filter { $0.cleanupSlot != nil }.map(\.description)
+            + [BackendOption.gemma4LiteRT(.muesliCleanupV2).description]
+        for description in descriptions {
+            #expect(description.contains("Languages: English"), "No English-only note: \(description)")
+        }
+    }
+
+    @Test("cleanup intro points other languages to Gemma 4 only when it is listed")
+    func cleanupIntroGemmaPointer() {
+        let listed = PostProcessorOption.cleanupSectionIntro(listsGeneralGemma: true)
+        let unlisted = PostProcessorOption.cleanupSectionIntro(listsGeneralGemma: false)
+        #expect(listed.contains("English"))
+        #expect(unlisted.contains("English"))
+        #expect(listed.contains("Gemma 4 E2B"))
+        #expect(!unlisted.contains("Gemma"))
+    }
+
     @Test("resolveDownloaded prefers selected downloaded option")
     func resolveDownloadedPrefersSelected() {
         let downloadedIDs: Set<String> = [

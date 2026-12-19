@@ -996,10 +996,11 @@ struct ModelsView: View {
 
     private var postProcessorSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+            let gemma = Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }
             VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
                 SettingsSectionHeading(title: "Cleanup")
 
-                Text("Optional pass after transcription that removes filler words, follows spoken corrections, formats lists, and fixes obvious dictation errors.")
+                Text(PostProcessorOption.cleanupSectionIntro(listsGeneralGemma: gemma.contains { !$0.isCleanupOnly }))
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textSecondary)
                     .padding(.leading, 2)
@@ -1010,7 +1011,6 @@ struct ModelsView: View {
 
             let updates = appState.modelLibrary.cleanupModelUpdates
             let managed = PostProcessorOption.all.filter { $0.cleanupSlot != nil }
-            let gemma = Gemma4LiteRTModel.allCases.filter { BackendOption.gemma4LiteRT($0).isCompatible() }
             VStack(spacing: MuesliTheme.spacing12) {
                 let ordered = managed.filter { updates[$0.id] != nil } + managed.filter { updates[$0.id] == nil }
                 ForEach(ordered) { option in postProcModelCard(option) }
