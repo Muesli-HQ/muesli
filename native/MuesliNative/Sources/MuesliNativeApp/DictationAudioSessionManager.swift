@@ -139,6 +139,11 @@ final class DictationAudioSessionManager: @unchecked Sendable {
     /// A mute that waits for the dictation start cue, so the cue is heard.
     private var deferredDucking: (generation: Int, sessionID: UUID?, cueReleased: Bool)?
     private var deferredDuckingGeneration = 0
+    /// Advances when a take takes over system audio, so an older take's late
+    /// restore cannot resume media the newer take has paused. The lock also
+    /// orders that pause against a late resume from the ducking queue.
+    private var audioControlsGeneration = 0
+    private let audioOwnershipLock = NSLock()
     private var externalSessionActive = false
     private var routeRefreshGeneration = 0
     private var activeRecorderRunID: UUID?
@@ -683,11 +688,27 @@ final class DictationAudioSessionManager: @unchecked Sendable {
 
     private func beginSessionAudioControls(duckingEnabled: Bool, mediaPauseEnabled: Bool,
                                            deferral: DuckingDeferral? = nil) {
-        mediaPlaybackController.beginDictationMediaPause(
-            enabled: mediaPauseEnabled,
-            routeKind: routeSnapshot.routeKind
-        )
+        // Take ownership before pausing media, even when the mute waits for
+        // the start cue: a pending restore of an older take is now stale.
+        audioOwnershipLock.withLock {
+            audioControlsGeneration += 1
+            mediaPlaybackController.beginDictationMediaPause(
+                enabled: mediaPauseEnabled,
+                routeKind: routeSnapshot.routeKind
+            )
+        }
         beginDuckingIfNeeded(duckingEnabled: duckingEnabled, deferral: deferral)
+    }
+
+    /// Resumes media after a ducking restore, unless a newer take has since
+    /// paused it: that take resumes it when it ends.
+    private func restoreMediaPause(ifOwnedBy generation: Int) {
+        let owned = audioOwnershipLock.withLock {
+            guard audioControlsGeneration == generation else { return false }
+            mediaPlaybackController.restoreDictationMediaPause()
+            return true
+        }
+        if !owned { emitLatency("media_restore_skipped:newer_take") }
     }
 
     private func beginDuckingIfNeeded(duckingEnabled: Bool, deferral: DuckingDeferral?) {
@@ -750,9 +771,10 @@ final class DictationAudioSessionManager: @unchecked Sendable {
         if !shouldWaitForDuckingRestore {
             mediaPlaybackController.restoreDictationMediaPause()
         }
+        let generation = audioOwnershipLock.withLock { audioControlsGeneration }
         duckingController.restoreDictationDucking { [self] in
             if shouldWaitForDuckingRestore {
-                self.mediaPlaybackController.restoreDictationMediaPause()
+                self.restoreMediaPause(ifOwnedBy: generation)
             }
             completion?()
         }
