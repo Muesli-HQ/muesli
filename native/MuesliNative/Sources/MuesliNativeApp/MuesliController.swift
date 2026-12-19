@@ -618,9 +618,9 @@ public final class MuesliController: NSObject {
         startupOwner: .quill,
         startupTelemetry: DictationStartupTelemetry.send
     )
-    private let dictationLatencyLogWriter = DictationLatencyLogWriter(
-        url: AppIdentity.supportDirectoryURL.appendingPathComponent("dictation-latency.log")
-    )
+    /// Writes into the config store's support folder: the app's own folder in
+    /// production, and a test's temporary folder when a test supplies its store.
+    private let dictationLatencyLogWriter: DictationLatencyLogWriter
     private lazy var diagnosticIncidentReporter = DiagnosticIncidentReporter(
         appState: appState,
         automaticPromptEnabled: { [weak self] in
@@ -1251,6 +1251,9 @@ public final class MuesliController: NSObject {
         self.makeFeedbackCapture = makeFeedbackCapture
         self.feedbackMenuRefresh = feedbackMenuRefresh
         self.configStore = configStore
+        self.dictationLatencyLogWriter = DictationLatencyLogWriter(
+            url: configStore.supportDirectory().appendingPathComponent("dictation-latency.log")
+        )
         self.modelOSVersion = modelOSVersion
         self.downloadedBackendOptions = {
             BackendOption.compatibleOptions(downloadedBackendOptions(), currentOSVersion: modelOSVersion)

@@ -924,6 +924,10 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(!indicator.isToggleDictation)
         controller.testingDictationAction("stop")
         #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+
+        // Latency lines land in this test's folder, never the real app's.
+        let latencyLog = directory.appendingPathComponent("dictation-latency.log")
+        #expect(try await Self.waitUntil { FileManager.default.fileExists(atPath: latencyLog.path) })
     }
 
     @MainActor
