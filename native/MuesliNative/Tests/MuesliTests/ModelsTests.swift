@@ -3706,6 +3706,81 @@ struct HotkeyMonitorTests {
         }
     }
 
+    @Test("a clean quick tap of a hold-to-talk combination reports once, before its cancel")
+    @MainActor
+    func combinationShortTapReports() {
+        let scheduler = ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.combinationActivation = .pushToTalk
+        monitor.combinationModifiers = [.control, .option]
+        monitor.combinationKeyCode = 49 // Space
+        var events: [String] = []
+        monitor.onPrepare = { events.append("prepare") }
+        monitor.onStart = { events.append("start") }
+        monitor.onStop = { events.append("stop") }
+        monitor.onCancel = { events.append("cancel") }
+        monitor.onShortTap = { events.append("shortTap") }
+        func press() { monitor.handleCombinationForTests(type: .keyDown, keyCode: 49, flags: [.control, .option]) }
+        func release() { monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option]) }
+
+        // Released before and after preparation.
+        for hold in [0.1, 0.2] {
+            press()
+            scheduler.advance(by: hold)
+            release()
+            scheduler.advance(by: 1)
+        }
+        #expect(events == ["shortTap", "prepare", "shortTap", "cancel"])
+
+        // Letting go of a modifier first still ends the tap.
+        events.removeAll()
+        press()
+        scheduler.advance(by: 0.1)
+        monitor.handleCombinationForTests(type: .flagsChanged, keyCode: 59, flags: .option)
+        scheduler.advance(by: 1)
+        #expect(events == ["shortTap"])
+    }
+
+    @Test("a combination tap with other input, a hold, or the press that ends hands-free never reports a short tap")
+    @MainActor
+    func combinationShortTapStaysQuiet() {
+        let scheduler = ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.combinationActivation = .pushToTalk
+        monitor.combinationModifiers = [.control, .option]
+        monitor.combinationKeyCode = 49
+        var events: [String] = []
+        monitor.onStart = { events.append("start") }
+        monitor.onStop = { events.append("stop") }
+        monitor.onToggleStart = { events.append("toggleStart") }
+        monitor.onToggleStop = { events.append("toggleStop") }
+        monitor.onShortTap = { events.append("shortTap") }
+        func press() { monitor.handleCombinationForTests(type: .keyDown, keyCode: 49, flags: [.control, .option]) }
+        func release() { monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option]) }
+
+        // Another key, click or scroll during the tap.
+        for interruption in HotkeyMonitor.shortTapInterruptions {
+            press()
+            scheduler.countInput(interruption)
+            scheduler.advance(by: 0.1)
+            release()
+            scheduler.advance(by: 1)
+        }
+        // A hold that records.
+        press()
+        scheduler.advance(by: 0.3)
+        release()
+        scheduler.advance(by: 1)
+        // A hands-free session stopped by a quick press of the combination.
+        monitor.startToggleMode()
+        press()
+        scheduler.advance(by: 0.05)
+        release()
+        scheduler.advance(by: 1)
+        #expect(!events.contains("shortTap"))
+        #expect(events.contains("start") && events.contains("stop") && events.contains("toggleStart"))
+    }
+
     @Test("a hold that starts recording never reports a short tap", arguments: [true, false])
     @MainActor
     func holdDoesNotReportShortTap(doubleTap: Bool) {

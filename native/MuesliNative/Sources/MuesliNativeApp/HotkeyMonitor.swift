@@ -119,7 +119,7 @@ final class HotkeyMonitor {
     /// from the press until the report. Fires once, usually just before that
     /// press's `onCancel`. A press that had prepared while double-tap is on has
     /// already cancelled at release, so it reports after `onCancel`, once the
-    /// double-tap window passes.
+    /// double-tap window passes. A hold-to-talk combination reports at release.
     var onShortTap: (() -> Void)?
     var targetKeyCode: UInt16 = 55
     var doubleTapEnabled: Bool = true
@@ -172,6 +172,9 @@ final class HotkeyMonitor {
     private var lastTapWasShort = false
     /// System-wide input counts when the target key went down.
     private var tapInputCounts: [UInt32] = []
+    /// A hold-to-talk combination press that can still end as a quick tap: it
+    /// was a fresh press, not the press that stops a hands-free session.
+    private var combinationTapCandidate = false
     private var toggleActive = false
     private var sessionGeneration: UInt64 = 0
 
@@ -407,6 +410,7 @@ final class HotkeyMonitor {
         toggleActive = false
         combinationKeyDown = false
         combinationTriggered = false
+        combinationTapCandidate = false
         lastTapWasShort = false
         lastTapUpTime = nil
     }
@@ -584,6 +588,8 @@ final class HotkeyMonitor {
 
     private func beginCombinationPushToTalk() {
         guard !combinationKeyDown else { return }
+        combinationTapCandidate = !toggleActive
+        tapInputCounts = inputEventCounts()
         combinationKeyDown = true
         targetKeyDown = true
         otherKeyPressed = false
@@ -600,6 +606,8 @@ final class HotkeyMonitor {
     private func finishCombinationPushToTalk(cancelled: Bool) {
         let wasActive = active
         let wasPrepared = prepared
+        let wasTapCandidate = combinationTapCandidate
+        combinationTapCandidate = false
         combinationKeyDown = false
         targetKeyDown = false
         prepared = false
@@ -609,8 +617,11 @@ final class HotkeyMonitor {
             if wasActive || wasPrepared { onCancel?() }
         } else if wasActive {
             onStop?()
-        } else if wasPrepared {
-            onCancel?()
+        } else {
+            // Released before recording started: a quick tap, reported like the
+            // bare key's, just before the press's cancel.
+            if wasTapCandidate, tapStayedClean { onShortTap?() }
+            if wasPrepared { onCancel?() }
         }
     }
 
