@@ -107,6 +107,53 @@ struct RecordingIndicatorStyleTests {
         try png.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("muesli-indicator-settings-preview.png"))
     }
 
+    @MainActor
+    @Test("Appearance previews draw the new dictation pill and notch")
+    func appearancePreviewsMatchIndicator() throws {
+        let voice = IndicatorWaveformDynamics.voiceColorRGB
+        // Rows: "At rest" sits above y = 100 pt, "Recording" below it.
+        let atRest = CGRect(x: 0, y: 0, width: 240, height: 100)
+        let recording = CGRect(x: 0, y: 100, width: 240, height: 100)
+
+        // Classic and Minimal record with the solid hold pill: default surface,
+        // grey silent dots and blue voiced dots, no translucent accent capsule.
+        let classic = try PreviewShot(style: .classic, hex: "1e1e2e", name: "classic.png")
+        let minimal = try PreviewShot(style: .minimal, hex: "1e1e2e", name: "minimal.png")
+        for (shot, name) in [(classic, "Classic"), (minimal, "Minimal")] {
+            #expect(shot.count(in: recording, near: voice) >= 40, "\(name): no voiced dots in the recording pill")
+            #expect(shot.count(in: recording, near: 0x1e1e2e) >= 2000, "\(name): recording pill is not the solid surface")
+        }
+        #expect(classic.count(in: atRest, near: 0x1e1e2e) >= 2000, "Classic at rest is not the solid surface")
+        let restingMark = try #require(classic.markArea(onSurface: 0x1e1e2e, in: atRest), "No Classic idle pill")
+        #expect(classic.count(in: restingMark, nearer: 0xffffff, than: 0x1e1e2e) >= 40,
+                "Classic at rest should keep a white mark")
+
+        // A light accent keeps the solid surface and draws dark ink, not blue.
+        let amber = try PreviewShot(style: .classic, hex: "f59e0b", name: "classic-amber.png")
+        #expect(amber.count(in: recording, near: 0xf59e0b) >= 2000, "Amber recording pill is not opaque amber")
+        #expect(amber.count(in: recording, near: voice) == 0, "Amber pill should not draw unreadable blue dots")
+        #expect(amber.count(in: recording, near: IndicatorWaveformDynamics.darkForegroundRGB) >= 40,
+                "Amber pill should draw voiced dots in dark ink")
+        #expect(amber.count(in: atRest, near: 0xf59e0b) >= 2000, "Amber at rest is not the solid surface")
+        let amberMark = try #require(amber.markArea(onSurface: 0xf59e0b, in: atRest), "No amber idle pill")
+        #expect(amber.count(in: amberMark, nearer: IndicatorWaveformDynamics.darkForegroundRGB, than: 0xf59e0b) >= 40,
+                "Amber at rest should draw its mark in dark ink")
+        #expect(amber.count(in: amberMark, nearer: 0xffffff, than: 0xf59e0b) == 0,
+                "Amber at rest should not draw a white mark")
+
+        // The notch: mark alone on the left (no "Listening"), voice dots on the right.
+        let notch = try PreviewShot(style: .notch, hex: "1e1e2e", name: "notch.png")
+        let rows = try #require(notch.blackRows(atX: 120, in: recording), "No recording notch found")
+        // Stay above the rounded bottom corners so only wing content is measured.
+        let body = CGRect(x: 7, y: rows.lowerBound, width: 226, height: max(0, rows.upperBound - rows.lowerBound - 10))
+        let leftWing = CGRect(x: body.minX, y: body.minY, width: 76, height: body.height)
+        let rightWing = CGRect(x: body.maxX - 76, y: body.minY, width: 76, height: body.height)
+        let leftContent = try #require(notch.brightExtent(in: leftWing), "Notch left wing is empty")
+        #expect(leftContent.upperBound - leftContent.lowerBound <= 20,
+                "Notch left wing shows more than the mark: \(leftContent)")
+        #expect(notch.count(in: rightWing, near: voice) >= 20, "No voiced dots in the notch's right wing")
+    }
+
     @Test("Legacy style and position combinations preserve their selection")
     func legacyMapping() {
         var config = AppConfig()
@@ -140,5 +187,134 @@ struct RecordingIndicatorStyleTests {
         config.selectRecordingIndicatorStyle(.classic)
         #expect(config.indicatorAnchor == .topCenter)
         #expect(config.recordingIndicatorStyle == .classic)
+    }
+}
+
+/// One Appearance preview card rendered at 2x, read back in sRGB, and saved
+/// to `~/Library/Caches/muesli-spm/preview-shots/` so a person can look at it.
+@MainActor
+private struct PreviewShot {
+    static let scale = 2
+    let width: Int
+    let height: Int
+    private let bytes: [UInt8]
+
+    init(style: RecordingIndicatorStyle, hex: String, name: String) throws {
+        let content = RecordingIndicatorPreview(style: style, recordingColorHex: hex)
+            .frame(width: 240, height: 200)
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = CGFloat(Self.scale)
+        let image = try #require(renderer.cgImage)
+        let w = image.width, h = image.height
+        // Draw into a known sRGB buffer so colour checks do not depend on the renderer's space.
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: w, height: h,
+                                          bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        #expect(drawn)
+        width = w
+        height = h
+        bytes = pixels
+
+        let folder = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/muesli-spm/preview-shots", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let png = try #require(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        try png.write(to: folder.appendingPathComponent(name))
+    }
+
+    private func rgb(_ x: Int, _ y: Int) -> (r: Int, g: Int, b: Int) {
+        let i = (y * width + x) * 4
+        return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+    }
+
+    /// Pixel bounds of a rect given in preview points (top-left origin).
+    private func pixels(_ rect: CGRect) -> (xs: Range<Int>, ys: Range<Int>) {
+        let s = CGFloat(Self.scale)
+        let x0 = max(0, Int(rect.minX * s)), x1 = min(width, Int(rect.maxX * s))
+        let y0 = max(0, Int(rect.minY * s)), y1 = min(height, Int(rect.maxY * s))
+        return (x0..<max(x0, x1), y0..<max(y0, y1))
+    }
+
+    /// Pixels in `rect` within a few levels of an opaque `hex` colour.
+    func count(in rect: CGRect, near hex: Int, tolerance: Int = 6) -> Int {
+        let target = ((hex >> 16) & 255, (hex >> 8) & 255, hex & 255)
+        let area = pixels(rect)
+        var total = 0
+        for y in area.ys {
+            for x in area.xs {
+                let p = rgb(x, y)
+                if abs(p.r - target.0) <= tolerance, abs(p.g - target.1) <= tolerance,
+                   abs(p.b - target.2) <= tolerance { total += 1 }
+            }
+        }
+        return total
+    }
+
+    /// Pixels in `rect` closer to `ink` than to `surface`: a mark drawn in
+    /// `ink`, its antialiased edges included.
+    func count(in rect: CGRect, nearer ink: Int, than surface: Int) -> Int {
+        func distance(_ p: (r: Int, g: Int, b: Int), _ hex: Int) -> Int {
+            let r = p.r - ((hex >> 16) & 255), g = p.g - ((hex >> 8) & 255), b = p.b - (hex & 255)
+            return r * r + g * g + b * b
+        }
+        let area = pixels(rect)
+        var total = 0
+        for y in area.ys {
+            for x in area.xs where distance(rgb(x, y), ink) < distance(rgb(x, y), surface) { total += 1 }
+        }
+        return total
+    }
+
+    /// The central 20 pt square of the pill filled with `surface` inside `rect`,
+    /// where its mark sits.
+    func markArea(onSurface surface: Int, in rect: CGRect) -> CGRect? {
+        let target = ((surface >> 16) & 255, (surface >> 8) & 255, surface & 255)
+        let area = pixels(rect)
+        var minX = Int.max, maxX = Int.min, minY = Int.max, maxY = Int.min
+        for y in area.ys {
+            for x in area.xs {
+                let p = rgb(x, y)
+                guard abs(p.r - target.0) <= 6, abs(p.g - target.1) <= 6, abs(p.b - target.2) <= 6 else { continue }
+                minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        guard minX <= maxX else { return nil }
+        let s = CGFloat(Self.scale)
+        let mid = CGPoint(x: CGFloat(minX + maxX + 1) / (2 * s), y: CGFloat(minY + maxY + 1) / (2 * s))
+        return CGRect(x: mid.x - 10, y: mid.y - 10, width: 20, height: 20)
+    }
+
+    /// The contiguous run of near-black rows at column `x`, in points, inside `rect`.
+    func blackRows(atX x: CGFloat, in rect: CGRect) -> ClosedRange<CGFloat>? {
+        let column = Int(x * CGFloat(Self.scale))
+        let area = pixels(rect)
+        let rows = area.ys.filter { y in
+            let p = rgb(column, y)
+            return p.r < 12 && p.g < 12 && p.b < 12
+        }
+        guard let first = rows.first, let last = rows.last else { return nil }
+        return CGFloat(first) / CGFloat(Self.scale)...CGFloat(last + 1) / CGFloat(Self.scale)
+    }
+
+    /// Horizontal span, in points, of bright (mark or text) pixels inside `rect`.
+    func brightExtent(in rect: CGRect) -> ClosedRange<CGFloat>? {
+        let area = pixels(rect)
+        var minX: Int?, maxX: Int?
+        for y in area.ys {
+            for x in area.xs {
+                let p = rgb(x, y)
+                guard p.r + p.g + p.b > 3 * 128 else { continue }
+                minX = min(minX ?? x, x)
+                maxX = max(maxX ?? x, x)
+            }
+        }
+        guard let minX, let maxX else { return nil }
+        return CGFloat(minX) / CGFloat(Self.scale)...CGFloat(maxX + 1) / CGFloat(Self.scale)
     }
 }

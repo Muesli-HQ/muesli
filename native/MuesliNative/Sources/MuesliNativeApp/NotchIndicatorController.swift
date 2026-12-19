@@ -1008,6 +1008,15 @@ struct NotchIndicatorView: View {
     private static let recordingMark = MenuBarIconRenderer.make()
     /// Room the finish check takes beside the dots: its 20 pt target and a 4 pt gap.
     private static let finishSlotWidth: CGFloat = 24
+    /// Where the edge light rests after an activation's brief flare.
+    nonisolated static let settledEdgeIntensity = 0.18
+
+    /// The accent-tinted light along the notch's edge.
+    static func edgeLight(accent: NSColor, intensity: Double) -> LinearGradient {
+        LinearGradient(colors: [Color(nsColor: accent).opacity(intensity), .white.opacity(0.07),
+                                Color(nsColor: accent).opacity(intensity * 0.6)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
 
     /// Plain dictation's controls: none while the key is held (Esc still
     /// cancels), cancel and finish hands-free. Meetings keep pause and stop.
@@ -1058,7 +1067,7 @@ struct NotchIndicatorView: View {
     private var showsWaveform: Bool {
         (recording && !paused) || (active && waveformActivity != nil && outcome == nil && !isStatus)
     }
-    @State private var edgeIntensity = 0.18
+    @State private var edgeIntensity = Self.settledEdgeIntensity
 
     private var silhouette: UnevenRoundedRectangle {
         UnevenRoundedRectangle(bottomLeadingRadius: 12, bottomTrailingRadius: 12)
@@ -1249,12 +1258,8 @@ struct NotchIndicatorView: View {
         .frame(width: geometry.frame().width, height: geometry.frame().height)
         .background(outcome.map { Color(nsColor: $0.color) } ?? .black)
         .overlay {
-            silhouette.strokeBorder(
-                LinearGradient(colors: [Color(nsColor: accent).opacity(edgeIntensity), .white.opacity(0.07),
-                                        Color(nsColor: accent).opacity(edgeIntensity * 0.6)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                lineWidth: 0.75
-            ).allowsHitTesting(false)
+            silhouette.strokeBorder(Self.edgeLight(accent: accent, intensity: edgeIntensity), lineWidth: 0.75)
+                .allowsHitTesting(false)
         }
         // Clip after lighting so neither the waveform glow nor the edge spills
         // below the menu bar. The AppKit panel itself has no shadow.
@@ -1267,7 +1272,7 @@ struct NotchIndicatorView: View {
             edgeIntensity = reduceMotion ? 0.25 : 0.7
             guard !reduceMotion else { return }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-            withAnimation(.easeOut(duration: 1.2)) { edgeIntensity = 0.18 }
+            withAnimation(.easeOut(duration: 1.2)) { edgeIntensity = Self.settledEdgeIntensity }
         }
         .preferredColorScheme(.dark)
         .ignoresSafeArea()
@@ -1392,7 +1397,7 @@ final class NotchWaveformView: NSView {
     private var syntheticLevels = Array(repeating: (amplitude: CGFloat(0), opacity: CGFloat(1)), count: 15)
     /// Plain dictation draws the pill's voice dots, fewer than the pill's 9
     /// because the wing is narrow, with the same size, gap, colours and threshold.
-    private static let voiceDotCount = 7
+    static let voiceDotCount = 7
     private var voiceDots = false
     /// The pill's level scale, so both surfaces call the same sound speech.
     private var voiceLevel: CGFloat = 0

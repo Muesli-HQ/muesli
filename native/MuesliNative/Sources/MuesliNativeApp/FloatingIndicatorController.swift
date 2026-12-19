@@ -1297,7 +1297,7 @@ final class FloatingIndicatorController: NSObject {
         }
         guard let panel, let contentView, let iconLabel, let textLabel else { return }
         pillShowsPlainDictation = state != .idle && isPlainDictation
-        let surface = NSColor.colorWith(hexString: config.recordingColorHex, alpha: 1)
+        let surface = Self.solidSurface(hex: config.recordingColorHex)
         markPalette = IndicatorWaveformDynamics.palette(surface: surface)
         cancelMarkOpacity = IndicatorWaveformDynamics.cancelMarkOpacity(foreground: markPalette.foreground, surface: surface)
 
@@ -3588,6 +3588,10 @@ final class FloatingIndicatorController: NSObject {
 
     /// The five-bar pill kept by meetings, Quill and Computer Use.
     static let waveformPillSize = NSSize(width: 76, height: 22)
+
+    /// The solid surface of plain dictation and the Classic idle pill: the
+    /// recording colour, fully opaque. The Appearance previews draw it too.
+    static func solidSurface(hex: String) -> NSColor { .colorWith(hexString: hex, alpha: 1) }
 
     private static func transcribingPillSize(title: String, screenWidth: CGFloat) -> NSSize {
         let font = AppFonts.font(size: 11, weight: .regular)
