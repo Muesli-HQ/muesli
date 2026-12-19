@@ -2961,13 +2961,16 @@ struct HotkeyMonitorTests {
         try escape()
         #expect(offered == 1)
         try escape([.command])
+        try escape([.function])
         try escape(isRepeat: true)
-        #expect(offered == 1, "Only a bare, fresh Escape")
+        #expect(offered == 1, "Only a bare, fresh Escape: no ⌘, no Fn, no repeat")
+        try escape([.capsLock])
+        #expect(offered == 2, "Caps Lock is incidental")
         // While the hotkey holds a press, Escape is the hotkey's own cancel.
         monitor.handleFlagsChanged(keyCode: 61, flags: .option)
         scheduler.advance(by: 0.3)
         try escape()
-        #expect(offered == 1)
+        #expect(offered == 2)
         #expect(cancels == 1)
     }
 
