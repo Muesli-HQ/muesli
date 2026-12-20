@@ -2913,7 +2913,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             settingsSection("Recording indicator") {
                 RecordingIndicatorStylePicker(selection: appState.config.recordingIndicatorStyle,
-                    accent: Color(nsColor: RecordingIndicatorPalette.accent(hex: appState.config.recordingColorHex))) { style in
+                    recordingColorHex: appState.config.recordingColorHex) { style in
                     controller.setSettingFromUI("indicator_style", value: style.rawValue)
                 }
                 .disabled(controller.feedbackCaptureOwnsMicrophone)

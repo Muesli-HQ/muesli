@@ -112,6 +112,10 @@ final class HotkeyMonitor {
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    /// A bare Escape while this monitor holds no press or session of its own,
+    /// so its owner can cancel work the hotkey no longer holds. It is heard only
+    /// while the monitor runs, that is, while the dictation hotkey is enabled.
+    var onEscapeWithoutSession: (() -> Void)?
     var onToggleStart: (() -> Void)?
     var onToggleStop: (() -> Void)?
     var targetKeyCode: UInt16 = 55
@@ -427,6 +431,11 @@ final class HotkeyMonitor {
         // events. They must not look like a second physical key and cancel an
         // Fn/hold hotkey that is currently preparing or recording.
         guard !MuesliSyntheticKeyboardEvent.isMarked(event) else { return false }
+        // Fn counts as held here, unlike in hotkey combinations; Caps Lock does not.
+        if event.type == .keyDown, event.keyCode == 53, !event.isARepeat, !hasPendingOrActiveSession,
+           event.modifierFlags.intersection([.command, .control, .option, .shift, .function]).isEmpty {
+            onEscapeWithoutSession?()
+        }
         if isCombinationMode {
             return handleCombination(event)
         }

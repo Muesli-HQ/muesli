@@ -625,9 +625,9 @@ public final class MuesliController: NSObject {
         startupOwner: .quill,
         startupTelemetry: DictationStartupTelemetry.send
     )
-    private let dictationLatencyLogWriter = DictationLatencyLogWriter(
-        url: AppIdentity.supportDirectoryURL.appendingPathComponent("dictation-latency.log")
-    )
+    /// Writes into the config store's support folder: the app's own folder in
+    /// production, and a test's temporary folder when a test supplies its store.
+    private let dictationLatencyLogWriter: DictationLatencyLogWriter
     private lazy var diagnosticIncidentReporter = DiagnosticIncidentReporter(
         appState: appState,
         automaticPromptEnabled: { [weak self] in
@@ -1053,6 +1053,9 @@ public final class MuesliController: NSObject {
     private var dictationLatencyTraceID: UUID?
     private var dictationLatencyTraceStartedAt: Date?
     private var currentDictationOutputMode: DictationOutputMode = .paste
+    /// The current dictation began through `handleToggleStart` (hotkey double-tap,
+    /// Shortcuts or the voice-note button), so both indicators draw cancel and finish.
+    private var dictationStartedHandsFree = false
     private var pendingDictationStopStartedAt: Date?
     // Retained through finalization: currentSessionID detaches on stop, but a
     // delayed failure from an older capture must still be rejected afterward.
@@ -1255,6 +1258,9 @@ public final class MuesliController: NSObject {
         self.makeFeedbackCapture = makeFeedbackCapture
         self.feedbackMenuRefresh = feedbackMenuRefresh
         self.configStore = configStore
+        self.dictationLatencyLogWriter = DictationLatencyLogWriter(
+            url: configStore.supportDirectory().appendingPathComponent("dictation-latency.log")
+        )
         self.modelOSVersion = modelOSVersion
         self.downloadedBackendOptions = {
             BackendOption.compatibleOptions(downloadedBackendOptions(), currentOSVersion: modelOSVersion)
@@ -1436,6 +1442,7 @@ public final class MuesliController: NSObject {
         hotkeyMonitor.onStart = { [weak self] in self?.handleStart() }
         hotkeyMonitor.onStop = { [weak self] in self?.handleStop() }
         hotkeyMonitor.onCancel = { [weak self] in self?.handleCancel() }
+        hotkeyMonitor.onEscapeWithoutSession = { [weak self] in self?.handleEscapeWithoutHotkeySession() }
         hotkeyMonitor.onToggleStart = { [weak self] in
             // A refused start must not leave the next press acting as a stop.
             guard let self, !self.handleToggleStart() else { return }
@@ -1526,36 +1533,7 @@ public final class MuesliController: NSObject {
         }
         indicator.onCancelComputerUse = { [weak self] in self?.handleComputerUseCancel() }
         indicator.onReviewComputerUse = { [weak self] in self?.openHistoryWindow(tab: .dictations) }
-        indicator.onStopToggleDictation = { [weak self] in
-            guard let self else { return }
-            if self.hotkeyMonitor.isToggleRecording {
-                self.hotkeyMonitor.stopToggleMode()
-            } else if self.computerUseHotkeyMonitor.isToggleRecording {
-                self.computerUseHotkeyMonitor.stopToggleMode()
-            } else if self.quilHotkeyMonitor.isToggleRecording {
-                self.quilHotkeyMonitor.stopToggleMode()
-            } else if self.computerUseCommandStartedAt != nil {
-                self.handleComputerUseStop()
-            } else if self.quilStartedAt != nil {
-                self.handleQuilStop()
-            } else {
-                self.handleStop()
-            }
-        }
-        indicator.onCancelDictation = { [weak self] in
-            guard let self else { return }
-            if self.interactiveAudioSessionOwnership.computerUseIsActive {
-                self.computerUseHotkeyMonitor.cancelCurrentSession()
-                self.handleComputerUseCancel()
-            } else if self.interactiveAudioSessionOwnership.quilIsActive {
-                self.quilHotkeyMonitor.cancelCurrentSession()
-                self.handleQuilCancel()
-            } else {
-                self.hotkeyMonitor.cancelCurrentSession()
-                self.handleCancel()
-            }
-            self.indicator.isToggleDictation = false
-        }
+        installDictationIndicatorActions()
         indicator.onPositionSaved = { [weak self] center in
             self?.updateConfig {
                 $0.indicatorAnchor = .custom
@@ -15194,6 +15172,7 @@ public final class MuesliController: NSObject {
         dictationCorrectionMonitor.cancel()
         currentDictationOutputMode = mode ?? defaultDictationOutputMode
         appState.isVoiceNoteRecording = currentDictationOutputMode == .voiceNote
+        dictationStartedHandsFree = activation == .toggle
     }
 
     private func resetDictationOutputMode() {
@@ -15597,6 +15576,57 @@ public final class MuesliController: NSObject {
         }
     }
 
+    /// Escape cancels a plain dictation the hotkey does not hold while its
+    /// microphone is still starting or its words are still being processed:
+    /// the indicator shows no cancel control at those moments, and a take from
+    /// Shortcuts or the voice-note button has no hotkey session to cancel.
+    /// Escape reaches this through the dictation hotkey's monitor, so it needs
+    /// the dictation hotkey enabled; with it off, those takes end only by their
+    /// own stop.
+    private func handleEscapeWithoutHotkeySession() {
+        guard dictationState == .preparing || dictationState == .transcribing,
+              !interactiveAudioSessionOwnership.computerUseIsActive,
+              !interactiveAudioSessionOwnership.quilIsActive else { return }
+        fputs("[muesli-native] escape → cancel dictation (\(dictationState))\n", stderr)
+        indicator.onCancelDictation?()
+    }
+
+    /// The pill's and notch's cancel and finish actions for every activity.
+    private func installDictationIndicatorActions() {
+        indicator.onStopToggleDictation = { [weak self] in
+            guard let self else { return }
+            if self.hotkeyMonitor.isToggleRecording {
+                self.hotkeyMonitor.stopToggleMode()
+            } else if self.computerUseHotkeyMonitor.isToggleRecording {
+                self.computerUseHotkeyMonitor.stopToggleMode()
+            } else if self.quilHotkeyMonitor.isToggleRecording {
+                self.quilHotkeyMonitor.stopToggleMode()
+            } else if self.computerUseCommandStartedAt != nil {
+                self.handleComputerUseStop()
+            } else if self.quilStartedAt != nil {
+                self.handleQuilStop()
+            } else {
+                // Shortcuts, the voice-note button and meeting-overlap Finish:
+                // retire hands-free as the hotkey's own stop does.
+                self.handleToggleStop()
+            }
+        }
+        indicator.onCancelDictation = { [weak self] in
+            guard let self else { return }
+            if self.interactiveAudioSessionOwnership.computerUseIsActive {
+                self.computerUseHotkeyMonitor.cancelCurrentSession()
+                self.handleComputerUseCancel()
+            } else if self.interactiveAudioSessionOwnership.quilIsActive {
+                self.quilHotkeyMonitor.cancelCurrentSession()
+                self.handleQuilCancel()
+            } else {
+                self.hotkeyMonitor.cancelCurrentSession()
+                self.handleCancel()
+            }
+            self.indicator.isToggleDictation = false
+        }
+    }
+
     private func activateDictationPreparingIndicator() {
         indicator.microphoneStartupPending = true
         setState(.preparing)
@@ -15606,14 +15636,13 @@ public final class MuesliController: NSObject {
     }
 
     private func activateDictationRecordingIndicator() {
-        if hotkeyMonitor.isToggleRecording {
-            setState(.recording)
-            indicator.setToggleDictation(true, config: config)
-            indicator.setRecordingWaveformLevel(config: config)
-        } else {
-            setState(.recording)
-            indicator.setRecordingWaveformLevel(config: config)
-        }
+        // Publish hands-free before the single recording render, so neither
+        // surface draws hold-style controls for one pass and then redraws.
+        // Every toggle start is hands-free, whether or not the hotkey saw it;
+        // a held take clears any flag an earlier path left behind.
+        indicator.isToggleDictation = dictationStartedHandsFree || hotkeyMonitor.isToggleRecording
+        setState(.recording)
+        indicator.setRecordingWaveformLevel(config: config)
         indicator.powerProvider = { [weak self] in
             self?.dictationAudioSessionManager.currentPower() ?? -160
         }
@@ -15990,12 +16019,15 @@ public final class MuesliController: NSObject {
         hotkey.onStart = { [weak self] in self?.handleStart() }
         hotkey.onStop = { [weak self] in self?.handleStop() }
         hotkey.onCancel = { [weak self] in self?.handleCancel() }
+        hotkey.onEscapeWithoutSession = { [weak self] in self?.handleEscapeWithoutHotkeySession() }
         dictationAudioSessionManager = manager
         testingInstallMeetingCapture(meeting)
         manager.onEvent = { [weak self] event in
             Task { @MainActor in self?.handleDictationAudioSessionEvent(event) }
         }
     }
+
+    func testingInstallDictationIndicatorActions() { installDictationIndicatorActions() }
 
     func testingInstallMeetingCapture(_ meeting: MeetingSession?) {
         meetingCapture = meeting.map { (1, $0, nil) }
@@ -16346,6 +16378,9 @@ public final class MuesliController: NSObject {
         pendingDictationStopSessionID = nil
         pendingDictationStopStartedAt = nil
         pendingReleaseSoundSessionID = nil
+        // A cancelled hands-free take must not leave its controls to the next
+        // held press, which would prepare at the hands-free width.
+        indicator.isToggleDictation = false
         setState(.idle)
         resumeMeetingDetectionAfterDictation()
         meetingMonitor.refreshState()
@@ -16585,6 +16620,9 @@ public final class MuesliController: NSObject {
         pendingDictationStopStartedAt = nil
         pendingReleaseSoundSessionID = nil
         resetDictationOutputMode()
+        // Every branch above ends the take, so none may leave hands-free sizing
+        // to the next held press.
+        indicator.isToggleDictation = false
         setState(.idle)
         if activeMeetingID != nil || isStartingMeetingRecording || isMeetingRecording() {
             meetingMonitor.suppressWhileActive()
