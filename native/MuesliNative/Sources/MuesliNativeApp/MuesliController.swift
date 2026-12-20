@@ -16653,15 +16653,15 @@ public final class MuesliController: NSObject {
             self.indicator.showCopiedCard(text: copied, recent: self.copiedCardRecentDictations(privacy: privacy))
         }
 
-        // Only confirmed text targets receive Cmd+V; unconfirmed or non-text
-        // targets keep the words on the clipboard and show the Copied card.
+        // Confirmed non-text targets skip Cmd+V and leave words on the clipboard.
+        // Ambiguous (.unknown) targets still dispatch Cmd+V while retaining the
+        // dictation on the clipboard and showing the Copied card.
         let pasteTarget = probePasteTarget()
-        if pasteTarget != .text {
+        if pasteTarget == .notText {
             let copied = DictationAppFormattingRule.apply(text, bundleID: targetProvider()?.bundleIdentifier,
                                                           rules: formattingRules)
             if PasteController.copyToClipboard(copied, pasteboard: pasteboard) {
-                let reason = pasteTarget == .notText ? "no_text_target" : "unknown_target"
-                fputs("[muesli-native] dictation_delivery=copied reason=\(reason)\n", stderr)
+                fputs("[muesli-native] dictation_delivery=copied reason=no_text_target\n", stderr)
                 releaseStandardDictationState()
                 markDictationLatency("user_visible_completion", trace: latencyTrace)
                 // No app received the words, so History keeps the original transcript.
@@ -16695,13 +16695,17 @@ public final class MuesliController: NSObject {
             shortcut: config.pasteShortcut,
             targetApplicationProvider: targetProvider,
             // A refused paste keeps the staged words for a manual Cmd+V.
-            retainStagedTextOnFailure: true, simulatePasteAction: simulatePaste,
+            retainStagedTextOnFailure: true,
+            retainStagedTextAfterDispatch: pasteTarget == .unknown,
+            simulatePasteAction: simulatePaste,
             onPasteFinished: { [weak self] app in
                 guard let self else { return }
                 completionTargetApp = didDispatchPaste ? self.dictationTargetApp(from: app) : nil
                 self.releaseStandardDictationState()
                 if didDispatchPaste {
-                    if !recoveredAfterFailure { self.indicator.showDictationCompletion() }
+                    if !recoveredAfterFailure && !(pasteTarget == .unknown && didRetainText) {
+                        self.indicator.showDictationCompletion()
+                    }
                     if self.config.enableDictionaryCorrectionPrompts && ContentPrivacy.shared.permits(privacy) {
                         #if DEBUG
                         if let hooks { hooks.monitorCorrections(preparedText) }
@@ -16729,7 +16733,11 @@ public final class MuesliController: NSObject {
                 let warning: String?
                 if !didPersist {
                     if didDispatchPaste {
-                        warning = "Dictation was pasted, but could not be saved to History."
+                        if pasteTarget == .unknown && didRetainText {
+                            warning = Self.copiedButNotSavedWarning
+                        } else {
+                            warning = "Dictation was pasted, but could not be saved to History."
+                        }
                     } else if didRetainText {
                         fputs("[muesli-native] dictation_delivery=copied reason=paste_failed\n", stderr)
                         warning = Self.copiedButNotSavedWarning
@@ -16747,6 +16755,10 @@ public final class MuesliController: NSObject {
                             ? "Dictation wasn't pasted. Find it in History."
                             : "Dictation wasn't pasted. Privacy mode kept it out of History."
                     }
+                } else if pasteTarget == .unknown && didRetainText && !recoveredAfterFailure {
+                    warning = nil
+                    fputs("[muesli-native] dictation_delivery=copied reason=unknown_target\n", stderr)
+                    showCopiedCard(preparedText)
                 } else {
                     warning = recoveredAfterFailure ? "Streaming stopped early. Partial dictation recovered." : nil
                 }

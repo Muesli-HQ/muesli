@@ -41,6 +41,12 @@ enum PasteTargetProbe {
         "org.tabby",
         "com.raphaelamorim.rio",
     ]
+    /// Spreadsheet apps expose selected cells as AXTable.
+    static let spreadsheetBundleIDs: Set<String> = [
+        "com.apple.iWork.Numbers",
+        "com.microsoft.Excel",
+        "org.libreoffice.script",
+    ]
 
     private static let textRoles: Set<String> = [
         kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String,
@@ -80,6 +86,7 @@ enum PasteTargetProbe {
         if let role, controlRoles.contains(role) { return .notText }
         if isFinderDesktop(bundleID: frontmostBundleID, focusedWindow: focusedWindow) { return .notText }
         if isTerminalWindow(bundleID: frontmostBundleID, focusedWindow: focusedWindow) { return .text }
+        if isSpreadsheetTable(role: role, bundleID: frontmostBundleID, focusedWindow: focusedWindow) { return .text }
         return .unknown
     }
 
@@ -96,6 +103,29 @@ enum PasteTargetProbe {
 
     nonisolated static func isTerminalWindow(bundleID: String?, focusedWindow: Bool?) -> Bool {
         isTerminalApp(bundleID) && focusedWindow == true
+    }
+
+    nonisolated static func isSpreadsheetApp(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return spreadsheetBundleIDs.contains(bundleID)
+    }
+
+    nonisolated static func isSpreadsheetTable(role: String?, bundleID: String?, focusedWindow: Bool?) -> Bool {
+        role == (kAXTableRole as String) && isSpreadsheetApp(bundleID) && focusedWindow == true
+    }
+
+    /// Resolves focus when Muesli is frontmost: a key window owns focus directly;
+    /// when Muesli has no key window (e.g. a launcher panel holds keyboard focus),
+    /// prefer external system-wide focus.
+    nonisolated static func resolveOwnAppFocus(
+        hasKeyWindow: Bool,
+        ownResponderKind: PasteTargetKind,
+        externalSystemWide: PasteTargetKind?
+    ) -> PasteTargetKind {
+        if hasKeyWindow { return ownResponderKind }
+        if externalSystemWide == .text { return .text }
+        if externalSystemWide == .notText { return .notText }
+        return .unknown
     }
 
     /// Classify Muesli's own focused responder directly on MainActor without AX IPC.
@@ -144,8 +174,28 @@ enum PasteTargetProbe {
             return (.unknown, nil, "none")
         }
         if application.processIdentifier == ownPid {
-            let ownKind = classifyOwnAppFirstResponder(NSApp.keyWindow?.firstResponder)
-            return (ownKind, nil, "muesli")
+            if let keyWindow = NSApp.keyWindow {
+                return (classifyOwnAppFirstResponder(keyWindow.firstResponder), nil, "muesli")
+            }
+            guard AXIsProcessTrusted() else {
+                return (.notText, nil, "muesli")
+            }
+            let deadline = Date().addingTimeInterval(axBudget)
+            if let (result, focused) = readSystemWideFocus(deadline: deadline) {
+                if result == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+                    let element = focused as! AXUIElement
+                    var pid: pid_t = 0
+                    if AXUIElementGetPid(element, &pid) == .success, pid != ownPid {
+                        let external = describe(element, deadline: deadline, bundleID: nil, focusedWindow: { nil })
+                        let resolved = resolveOwnAppFocus(hasKeyWindow: false, ownResponderKind: .notText,
+                                                          externalSystemWide: external.kind)
+                        return (resolved, external.role, "other_app")
+                    }
+                } else if result == .noValue {
+                    return (.notText, nil, "muesli")
+                }
+            }
+            return (.unknown, nil, "muesli")
         }
         guard AXIsProcessTrusted() else {
             return (.unknown, nil, "none")
@@ -263,8 +313,9 @@ enum PasteTargetProbe {
         let rangeSettable = setTimeout(element, deadline: deadline)
             && AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success
             && settable.boolValue
-        // Finder's desktop and terminal windows depend on whether a window is focused.
-        let window = (bundleID == finderBundleID || isTerminalApp(bundleID)) ? focusedWindow() : nil
+        // Finder's desktop, terminal windows and spreadsheet tables depend on whether a window is focused.
+        let window = (bundleID == finderBundleID || isTerminalApp(bundleID) || isSpreadsheetApp(bundleID))
+            ? focusedWindow() : nil
         // A read lost to the budget only removes evidence, so it can never turn a
         // field into `.notText` unless its role or Finder's desktop already says so.
         return (classify(role: role, subrole: subrole, selectedRangeSettable: rangeSettable, focusError: nil,

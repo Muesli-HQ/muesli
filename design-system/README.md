@@ -183,11 +183,13 @@ border and mark colours; `IndicatorCardModel` derives its ink once per surface,
 never while drawing. Cards never take keyboard focus, and a new dictation
 dismisses them at once.
 
-- **Copied.** When focus is not confirmed to be a text target (non-text
-  controls such as buttons, lists or outlines; Finder's desktop; unconfirmed or
-  non-editable surfaces), or a paste is refused, the words stay on the clipboard
-  while text fields, editable muesli inputs and focused terminal windows paste
-  directly. A 112×28pt
+- **Copied.** Confirmed text targets (text fields, editable muesli inputs,
+  focused terminal windows and spreadsheet cells) paste and restore the
+  clipboard. Confirmed non-text targets (controls such as buttons, lists or
+  outlines; Finder's desktop; non-editable muesli views) skip the paste, keep
+  the words on the clipboard and show the card. Ambiguous targets still dispatch
+  paste while retaining the dictation on the clipboard and showing the card. A
+  refused paste shows the card too. A 112×28pt
   chip shows a check in the voice colour and “Copied” at 12pt, plus a
   recent-dictations button when History has entries (84pt wide without). A
   28pt-high bubble above previews the text at 12pt, at most 260pt wide, with a

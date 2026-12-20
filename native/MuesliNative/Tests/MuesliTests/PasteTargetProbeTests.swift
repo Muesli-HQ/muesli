@@ -249,4 +249,33 @@ struct PasteTargetProbeTests {
                                               frontmostBundleID: bundleID) == .notText)
         }
     }
+
+    @Test("Selected spreadsheet tables paste in focused Numbers, Excel and LibreOffice windows")
+    func spreadsheetTableIsText() {
+        for bundleID in ["com.apple.iWork.Numbers", "com.microsoft.Excel", "org.libreoffice.script"] {
+            #expect(PasteTargetProbe.classify(role: "AXTable", subrole: nil, selectedRangeSettable: false,
+                                              focusError: nil, focusedWindow: true,
+                                              frontmostBundleID: bundleID) == .text)
+            #expect(PasteTargetProbe.classify(role: "AXTable", subrole: nil, selectedRangeSettable: false,
+                                              focusError: nil, focusedWindow: false,
+                                              frontmostBundleID: bundleID) == .unknown)
+        }
+        #expect(PasteTargetProbe.classify(role: "AXTable", subrole: nil, selectedRangeSettable: false,
+                                          focusError: nil, focusedWindow: true,
+                                          frontmostBundleID: "com.example.other") == .unknown)
+    }
+
+    @Test("Launcher keyboard focus overrides Muesli when Muesli has no key window")
+    func ownAppLauncherFocusCheck() {
+        #expect(PasteTargetProbe.resolveOwnAppFocus(hasKeyWindow: false, ownResponderKind: .notText,
+                                                    externalSystemWide: .text) == .text)
+        #expect(PasteTargetProbe.resolveOwnAppFocus(hasKeyWindow: true, ownResponderKind: .text,
+                                                    externalSystemWide: .notText) == .text)
+        #expect(PasteTargetProbe.resolveOwnAppFocus(hasKeyWindow: true, ownResponderKind: .notText,
+                                                    externalSystemWide: .text) == .notText)
+        #expect(PasteTargetProbe.resolveOwnAppFocus(hasKeyWindow: false, ownResponderKind: .notText,
+                                                    externalSystemWide: .notText) == .notText)
+        #expect(PasteTargetProbe.resolveOwnAppFocus(hasKeyWindow: false, ownResponderKind: .notText,
+                                                    externalSystemWide: nil) == .unknown)
+    }
 }

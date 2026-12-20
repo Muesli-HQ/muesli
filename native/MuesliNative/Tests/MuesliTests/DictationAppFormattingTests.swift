@@ -590,17 +590,17 @@ struct DictationAppFormattingTests {
         #expect(record.targetAppBundleID == nil)
     }
 
-    @Test("An unconfirmed paste target keeps the dictation on the clipboard and shows the Copied card")
+    @Test("An unconfirmed paste target still pastes while retaining text and showing the Copied card")
     @MainActor
-    func unknownTargetCopiesWithCard() async throws {
+    func unknownTargetPastesAndShowsCopiedCard() async throws {
         let (directory, _, _, controller, board) = try streamingFixture()
         defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
-        var pastes = 0
+        var delivered: [String] = []
         var cards: [String] = []
         var warnings: [String] = []
         controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
             typeText: { _ in Issue.record("Unexpected live typing") },
-            dispatchPaste: { _ in pastes += 1; return true },
+            dispatchPaste: { _ in delivered.append(board.string(forType: .string) ?? ""); return true },
             warning: { warnings.append($0) })
         controller.dictationOutputTestHooks?.pasteTarget = { .unknown }
         controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
@@ -608,8 +608,8 @@ struct DictationAppFormattingTests {
             controller.dictationOutputTestHooks?.settled = { continuation.resume() }
             controller.finishStandardFormattingForTesting("Terminal words.")
         }
-        #expect(pastes == 0)
-        #expect(board.string(forType: .string) == "Terminal words.")
+        #expect(delivered == ["Terminal words. "])
+        #expect(board.string(forType: .string) == "Terminal words. ")
         #expect(cards == ["Terminal words."])
         #expect(warnings.isEmpty)
     }

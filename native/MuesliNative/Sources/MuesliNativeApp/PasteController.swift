@@ -152,6 +152,7 @@ enum PasteController {
         shouldDispatchPaste: @escaping @MainActor () -> Bool = { true },
         dispatchStrategy: DispatchStrategy = .keyboardShortcut,
         retainStagedTextOnFailure: Bool = false,
+        retainStagedTextAfterDispatch: Bool = false,
         targetPasteAction: @escaping @MainActor (NSRunningApplication) -> Bool? = {
             PasteController.performTargetPasteCommand(in: $0)
         },
@@ -263,6 +264,13 @@ enum PasteController {
                 onPasteDispatched()
             } else {
                 settleFailedDispatch()
+                return
+            }
+
+            if retainStagedTextAfterDispatch {
+                onLifecycleEvent(transaction.settle(retainingText: true))
+                onPasteFinished(targetApplication)
+                onClipboardSettled()
                 return
             }
 
