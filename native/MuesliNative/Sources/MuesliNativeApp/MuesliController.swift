@@ -16399,6 +16399,9 @@ public final class MuesliController: NSObject {
             return dictationBackendReadiness.allowsDictation
         case .openAI:
             return !resolvedOpenAIAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .gemini:
+            return !resolvedGeminiAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !GeminiTranscriptionClient.normalizeModel(config.geminiDictationModel).isEmpty
         case .openRouter:
             let hasKey = appState.isOpenRouterAuthenticated
                 || !config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
