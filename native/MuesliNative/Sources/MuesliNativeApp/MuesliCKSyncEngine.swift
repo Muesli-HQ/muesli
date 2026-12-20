@@ -279,7 +279,15 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                         scope: .zoneIDs([MuesliICloudSyncEngine.Schema.syncZoneID])
                     )
                     try await syncEngine.fetchChanges(options)
-                    try await self.catchUpSettingsItemsIfNeeded()
+                    // Notes and transcripts are already saved. A failed settings
+                    // catch-up leaves its marker unset and retries next sync.
+                    do {
+                        try await self.catchUpSettingsItemsIfNeeded()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        fputs("[muesli-native] Settings catch-up failed: \(String(describing: type(of: error)))\n", stderr)
+                    }
                 }
             }
         )
@@ -786,7 +794,6 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         _ cloudRecords: [CKRecord],
         state: any MuesliCKSyncPendingState
     ) throws {
-        try handleFetchedSettingsRecords(cloudRecords, state: state)
         let records = cloudRecords
             .filter {
                 $0.recordID.zoneID == MuesliICloudSyncEngine.Schema.syncZoneID
@@ -811,6 +818,15 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                     zoneID: MuesliICloudSyncEngine.Schema.syncZoneID
                 )),
             ])
+        }
+        // Notes and transcripts never wait on settings. If settings cannot be saved,
+        // the fetch cursor still moves past them, so read them again next sync.
+        do {
+            try handleFetchedSettingsRecords(cloudRecords, state: state)
+        } catch {
+            fputs("[muesli-native] Settings fetch failed: \(String(describing: type(of: error)))\n", stderr)
+            settingsCatchUpDone = false
+            try? store.clearCloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey)
         }
     }
 
