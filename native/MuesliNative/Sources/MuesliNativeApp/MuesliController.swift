@@ -1478,16 +1478,23 @@ public final class MuesliController: NSObject {
         // shortcut, the menu bar, the indicator, or the signal-loss warning.
         meetingRecordingHotkeyMonitor.escapeCancelsToggleSession = false
 
-        reconcilePendingPushToTalkEnableIfReady()
-
         let canRunMainApp = config.hasCompletedOnboarding
         meetingFeatureMonitorsAllowed = canRunMainApp
 
         // Defer permission-triggering monitors until after onboarding
+        let pushToTalkPermissionSnapshot = currentOnboardingPermissionSnapshot()
+        if canRunMainApp {
+            reclassifyVoiceNotesAsDictationIfReady(
+                microphoneGranted: pushToTalkPermissionSnapshot.microphone,
+                accessibilityGranted: pushToTalkPermissionSnapshot.accessibility,
+                inputMonitoringGranted: pushToTalkPermissionSnapshot.inputMonitoring
+            )
+        }
+        reconcilePendingPushToTalkEnableIfReady(permissions: pushToTalkPermissionSnapshot)
+
         let pushToTalkPermissionProfile = PushToTalkEnablementPolicy.PermissionProfile.resolved(
             for: config.resolvedOnboardingUseCase
         )
-        let pushToTalkPermissionSnapshot = currentOnboardingPermissionSnapshot()
         if PushToTalkEnablementPolicy.shouldStartDictationHotkeyMonitor(
             hasCompletedOnboarding: config.hasCompletedOnboarding,
             hasRequiredPermissions: pushToTalkPermissionProfile.hasRequiredPermissions(
@@ -6980,7 +6987,12 @@ public final class MuesliController: NSObject {
             "accessibility_granted": AXIsProcessTrusted() ? "true" : "false",
             "input_monitoring_granted": CGPreflightListenEventAccess() ? "true" : "false",
         ])
-        let completionTab = OnboardingFlow.completionTab(for: onboardingUseCase)
+        reclassifyVoiceNotesAsDictationIfReady(
+            microphoneGranted: pushToTalkPermissionSnapshot.microphone,
+            accessibilityGranted: pushToTalkPermissionSnapshot.accessibility,
+            inputMonitoringGranted: pushToTalkPermissionSnapshot.inputMonitoring
+        )
+        let completionTab = OnboardingFlow.completionTab(for: config.resolvedOnboardingUseCase)
         openHistoryWindow(tab: completionTab)
         evaluateGranolaImportReminderIfNeeded()
     }
@@ -7018,6 +7030,7 @@ public final class MuesliController: NSObject {
         accessibilityGranted: Bool,
         inputMonitoringGranted: Bool
     ) {
+        guard config.hasCompletedOnboarding else { return }
         let previousUseCase = config.resolvedOnboardingUseCase
         let permissions = OnboardingPermissionSnapshot(
             microphone: microphoneGranted,
@@ -7031,11 +7044,7 @@ public final class MuesliController: NSObject {
             permissions: permissions
         ) else { return }
 
-        let updatedUseCase = OnboardingUseCase.from(
-            capabilities: previousUseCase.capabilities
-                .subtracting([.voiceNotes])
-                .union([.dictation])
-        )
+        let updatedUseCase = OnboardingFlow.reclassifiedDictationUseCase(from: previousUseCase)
         updateConfig { $0.onboardingUseCase = updatedUseCase.rawValue }
         startDictationHotkeyMonitorIfNeeded(permissions: permissions)
         syncDictationRecorderWarmup(intent: .idlePrewarm(.permissionsReady))
