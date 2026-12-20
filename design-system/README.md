@@ -189,9 +189,9 @@ dismisses them at once.
   chip shows a check in the voice colour and “Copied” at 12pt, plus a
   recent-dictations button when History has entries (84pt wide without). A
   28pt-high bubble above previews the text at 12pt, at most 260pt wide, with a
-  dismiss ✕. The button opens a 260pt menu: an 11pt uppercase heading, then
-  32pt rows at 13pt with 11pt ages; a row copies its dictation again. The card
-  stays 6s, pauses while hovered, and fades over 0.16s.
+  dismiss ✕ that closes the whole card. The button opens a 260pt menu: an 11pt
+  uppercase heading, then 32pt rows at 13pt with 11pt ages; a row copies its
+  dictation again. The card stays 5s, pauses while hovered, and fades over 0.16s.
 - **Hold hint.** A clean quick tap of the dictation key (a bare key or a
   hold-to-talk combination, released before recording starts, with no other
   key, click or scroll in between) shows a 272×72pt card: a 20pt key badge,

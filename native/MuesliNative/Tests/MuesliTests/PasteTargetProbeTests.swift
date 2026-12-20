@@ -144,6 +144,7 @@ struct PasteTargetProbeTests {
         let card = IndicatorCardPanel(pasteboard: board, presentsWindows: false,
             schedule: { scheduled.append(($0, $1)) })
         let anchor = NSRect(x: 600, y: 40, width: 64, height: 22)
+        #expect(IndicatorCardPanel.copiedDuration == 5)
         card.showCopied(text: "Newest words", recent: [("Newest words", "Just now"), ("Draft a reply to the thread", "12m ago")], anchor: anchor)
         #expect(card.isPresented)
         #expect(card.model.showsHistory)
@@ -159,8 +160,11 @@ struct PasteTargetProbeTests {
         #expect(!card.model.showsHistory)
         #expect(!card.model.menuOpen && card.model.copiedRow == nil)
         #expect(scheduled.first?.1.isCancelled == true, "A replaced card cancels its old dismissal")
-        card.dismiss()
+        var dismissals = 0
+        card.onDismiss = { dismissals += 1 }
+        card.model.onClose()
         #expect(!card.isPresented)
+        #expect(dismissals == 1)
     }
 
     @Test("Hover pauses the dismissal and leaving resumes it")

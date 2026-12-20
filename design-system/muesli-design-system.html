@@ -824,7 +824,7 @@
   <h3>Dictation feedback cards</h3>
   <table>
     <tr><th>State</th><th>Current implementation</th></tr>
-    <tr><td>Copied</td><td>Shown when focus is on no text field (a button, list or outline; an app with no focused window and no value; Finder's desktop) or a paste is refused; the words stay on the clipboard. 112×28pt chip on the solid surface: check in the voice colour, “Copied” at 12pt, and a recent-dictations button when History has entries (84pt wide without). A 28pt-high preview bubble above at 12pt, at most 260pt wide, with a dismiss ✕. Stays 6s, pauses while hovered, fades over 0.16s.</td></tr>
+    <tr><td>Copied</td><td>Shown when focus is on no text field (a button, list or outline; an app with no focused window and no value; Finder's desktop) or a paste is refused; the words stay on the clipboard. 112×28pt chip on the solid surface: check in the voice colour, “Copied” at 12pt, and a recent-dictations button when History has entries (84pt wide without). A 28pt-high preview bubble above at 12pt, at most 260pt wide, with a dismiss ✕ that closes the whole card. Stays 5s, pauses while hovered, fades over 0.16s.</td></tr>
     <tr><td>Recent dictations menu</td><td>260pt wide: 11pt uppercase heading, 32pt rows at 13pt with 11pt ages; a row copies its dictation again.</td></tr>
     <tr><td>Hold hint</td><td>A clean quick tap of the dictation key (bare key or hold-to-talk combination, no other key, click or scroll in between). 272×72pt card: 20pt key badge, “Hold &lt;key&gt; while you speak” at 13pt semibold, “Let go when you're done and your words get typed.” at 12pt. 3s, at most once a minute.</td></tr>
     <tr><td>Didn't catch that</td><td>A dictation without words widens the plain pill to 128×22pt with the message at 12pt for 1.5s; a 0.36s shake, none under Reduce Motion.</td></tr>
@@ -1061,7 +1061,7 @@
     <tr><th>Context</th><th>Duration</th><th>Easing</th></tr>
     <tr><td>Hover state changes (buttons, cards)</td><td>0.15s</td><td>easeInOut</td></tr>
     <tr><td>Indicator state transitions</td><td>0 / 0.16 / 0.18s</td><td>Preparing is immediate; other transitions use easeInEaseOut</td></tr>
-    <tr><td>Plain dictation pill</td><td>0.09s in, 0.12s controls, 0.14s hands-free resize, 0.16s out</td><td>Fade in easeOut; finished pill fades easeIn while shrinking to 94%. Reduce Motion snaps the resize and drops the shrink</td></tr>
+    <tr><td>Plain dictation pill</td><td>0.09s in, 0.12s controls, 0.16s out</td><td>Fade in easeOut; finished pill fades easeIn while shrinking to 94%. Reduce Motion drops the shrink and snaps the hands-free dot offset</td></tr>
     <tr><td>Onboarding page navigation</td><td>0.20s</td><td>easeInOut</td></tr>
     <tr><td>Permission grant animation</td><td>0.25s</td><td>easeInOut</td></tr>
     <tr><td>Standing waveform / voice dot update</td><td>30Hz</td><td>Audio smoothing, waiting phase or processing sweep, eased 35% per frame; drawn at target under Reduce Motion; see section 05</td></tr>

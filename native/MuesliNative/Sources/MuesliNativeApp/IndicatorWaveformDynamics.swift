@@ -312,7 +312,9 @@ enum IndicatorWaveformDynamics {
             return (ease(current.height, live.height), ease(current.opacity, live.opacity), live.voiced)
         case .processing:
             let target = shimmerDot(index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
-            return (ease(current.height, target.height), ease(current.opacity, target.opacity), false)
+            let targetOpacity = silentOpacity > defaultSilentDotOpacity
+                ? max(target.opacity, silentOpacity) : target.opacity
+            return (ease(current.height, target.height), ease(current.opacity, targetOpacity), false)
         }
     }
 

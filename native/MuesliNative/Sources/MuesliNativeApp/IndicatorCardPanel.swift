@@ -64,7 +64,6 @@ final class IndicatorCardModel {
     private(set) var recent: [CopiedCardModel.Row] = []
     private(set) var menuOpen = false
     private(set) var copiedRow: Int?
-    private(set) var previewClosed = false
     var opensAbove = true
     /// The card's fill. Its mark colours are derived here, once per change,
     /// so drawing never computes contrast.
@@ -120,7 +119,6 @@ final class IndicatorCardModel {
         self.recent = recent
         menuOpen = false
         copiedRow = nil
-        previewClosed = false
     }
 
     /// Shared with the notch, which shows the same hint as a status.
@@ -138,7 +136,6 @@ final class IndicatorCardModel {
         recent = []
         menuOpen = false
         copiedRow = nil
-        previewClosed = false
     }
 
     func reset() {
@@ -161,11 +158,6 @@ final class IndicatorCardModel {
         copiedRow = index
     }
 
-    func closePreview() {
-        previewClosed = true
-        onLayoutChange()
-    }
-
     var layout: Layout {
         switch kind {
         case nil:
@@ -178,7 +170,7 @@ final class IndicatorCardModel {
             let above: Above?
             if menuOpen {
                 above = .menu(height: IndicatorCardPanel.menuHeight(rows: recent.count))
-            } else if previewClosed || preview.isEmpty {
+            } else if preview.isEmpty {
                 above = nil
             } else {
                 above = .bubble(width: IndicatorCardPanel.bubbleWidth(for: preview))
@@ -202,8 +194,8 @@ final class IndicatorCardModel {
 /// becomes key, so the user's app keeps keyboard focus.
 @MainActor
 final class IndicatorCardPanel {
-    static let copiedDuration: TimeInterval = 6
-    static let holdHintDuration: TimeInterval = 3
+    nonisolated static let copiedDuration: TimeInterval = 5
+    nonisolated static let holdHintDuration: TimeInterval = 3
     /// Every action on the card has a 28 pt hit region; menu rows are 32 pt.
     static let targetSize: CGFloat = 28
     static let chipSize = NSSize(width: 112, height: 28)
@@ -263,14 +255,16 @@ final class IndicatorCardPanel {
         model.onHover = { [weak self] in self?.setHovered($0) }
     }
 
-    func showCopied(text: String, recent: [(text: String, age: String)], anchor: NSRect) {
+    func showCopied(text: String, recent: [(text: String, age: String)], anchor: NSRect,
+                    duration: TimeInterval = IndicatorCardPanel.copiedDuration) {
         model.presentCopied(text: text, recent: recent.map { CopiedCardModel.Row(text: $0.text, age: $0.age) })
-        present(anchor: anchor, duration: Self.copiedDuration)
+        present(anchor: anchor, duration: duration)
     }
 
-    func showHoldHint(keyLabel: String, anchor: NSRect) {
+    func showHoldHint(keyLabel: String, anchor: NSRect,
+                      duration: TimeInterval = IndicatorCardPanel.holdHintDuration) {
         model.presentHoldHint(keyLabel: keyLabel)
-        present(anchor: anchor, duration: Self.holdHintDuration)
+        present(anchor: anchor, duration: duration)
     }
 
     func dismiss() {
@@ -512,7 +506,7 @@ struct IndicatorCardView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                closeButton(label: "Dismiss preview", action: model.closePreview)
+                closeButton(label: "Dismiss", action: model.onClose)
             }
             .padding(.leading, 12)
             .frame(width: width, height: IndicatorCardPanel.bubbleHeight)

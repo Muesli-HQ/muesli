@@ -563,6 +563,15 @@ struct IndicatorFrameSizeTests {
         #expect(processing.height == D.approach(8, shimmer.height))
         #expect(processing.opacity == D.approach(0.9, shimmer.opacity))
         #expect(!processing.voiced)
+
+        let dimShimmer = D.shimmerDot(index: 0, count: 7, elapsed: 0.2, reduceMotion: true)
+        let highFloor = max(dimShimmer.opacity, 0.72)
+        let raisedProcessing = D.voiceDotStep(mode: .processing, index: 0, count: 7, elapsed: 0.2,
+                                              reduceMotion: true, current: start, silentOpacity: 0.72)
+        #expect(raisedProcessing.opacity == highFloor)
+        let defaultProcessing = D.voiceDotStep(mode: .processing, index: 0, count: 7, elapsed: 0.2,
+                                               reduceMotion: true, current: start)
+        #expect(defaultProcessing.opacity == dimShimmer.opacity)
     }
 
     @Test("Reduce Motion puts every voice dot on its target in one step, in every mode")

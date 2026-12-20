@@ -503,10 +503,20 @@ final class FloatingIndicatorController: NSObject {
         case .warning: showWarning(message, duration: duration ?? 0)
         case .success: showSuccess(message, duration: duration ?? 0)
         case .copied:
-            let content = preservedCopied ?? (text: message, recent: [])
-            presentFloatingCopiedCard(text: content.text, recent: content.recent)
+            if let remaining = duration, remaining <= 0 {
+                if state == .idle { setState(.idle, config: feedbackConfiguration()) }
+            } else {
+                let content = preservedCopied ?? (text: message, recent: [])
+                presentFloatingCopiedCard(text: content.text, recent: content.recent,
+                                          duration: duration ?? IndicatorCardPanel.copiedDuration)
+            }
         case .hint:
-            showHoldHint(keyLabel: preservedHintKey ?? feedbackConfiguration().dictationHotkey.displayLabel)
+            if let remaining = duration, remaining <= 0 {
+                if state == .idle { setState(.idle, config: feedbackConfiguration()) }
+            } else {
+                showHoldHint(keyLabel: preservedHintKey ?? feedbackConfiguration().dictationHotkey.displayLabel,
+                             duration: duration ?? IndicatorCardPanel.holdHintDuration)
+            }
         case .nothingHeard:
             // Too brief to move: the message ends and the dictation leaves as usual.
             if nothingHeardWork != nil {
@@ -799,7 +809,8 @@ final class FloatingIndicatorController: NSObject {
         presentFloatingCopiedCard(text: text, recent: recent)
     }
 
-    private func presentFloatingCopiedCard(text: String, recent: [(text: String, age: String)]) {
+    private func presentFloatingCopiedCard(text: String, recent: [(text: String, age: String)],
+                                           duration: TimeInterval = IndicatorCardPanel.copiedDuration) {
         guard presentsWindows else { return }
         let config = feedbackConfiguration()
         let pillFrame = panel?.isVisible == true ? indicatorScreenFrame : nil
@@ -814,14 +825,14 @@ final class FloatingIndicatorController: NSObject {
         copiedCardOwnsPill = true
         card.model.surface = RecordingIndicatorColors.forHex(config.recordingColorHex).surface
         card.onDismiss = { [weak self] in self?.copiedCardDidDismiss() }
-        card.showCopied(text: text, recent: recent, anchor: anchor)
+        card.showCopied(text: text, recent: recent, anchor: anchor, duration: duration)
     }
 
     private func copiedCardDidDismiss() {
         copiedCardOwnsPill = false
         copiedCardContent = nil
         guard state == .idle, presentsWindows else { return }
-        setState(.idle, config: configStore.loadForReading())
+        setState(.idle, config: feedbackConfiguration())
     }
 
     /// Retire the card without restoring the idle pill; the caller presents next.
@@ -869,11 +880,11 @@ final class FloatingIndicatorController: NSObject {
 
     /// A quick tap of the dictation key: how to hold it. The notch shows the same
     /// event as a status when it owns presentation; otherwise a card beside the pill.
-    func showHoldHint(keyLabel: String) {
+    func showHoldHint(keyLabel: String, duration: TimeInterval = IndicatorCardPanel.holdHintDuration) {
         guard presentsWindows else { return }
         holdHintKeyLabel = keyLabel
         if showNotchStatus(.hint, message: IndicatorCardModel.holdHintTitle(keyLabel: keyLabel),
-                           duration: IndicatorCardPanel.holdHintDuration) {
+                           duration: duration) {
             holdHintPanel?.dismiss()
             return
         }
@@ -883,7 +894,7 @@ final class FloatingIndicatorController: NSObject {
         let card = holdHintPanel ?? IndicatorCardPanel()
         holdHintPanel = card
         card.model.surface = RecordingIndicatorColors.forHex(config.recordingColorHex).surface
-        card.showHoldHint(keyLabel: keyLabel, anchor: anchor)
+        card.showHoldHint(keyLabel: keyLabel, anchor: anchor, duration: duration)
     }
 
     /// A new dictation retires the quick-tap hint and "Didn't catch that" at once.
@@ -919,7 +930,7 @@ final class FloatingIndicatorController: NSObject {
         nothingHeardWork = nil
         stopNothingHeardShake()
         guard state == .idle else { return }
-        setState(.idle, config: configStore.loadForReading())
+        setState(.idle, config: feedbackConfiguration())
     }
 
     /// Stop the message early. `releasingPill` dissolves the pill for a new activity.
