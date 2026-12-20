@@ -27,6 +27,20 @@ enum PasteTargetProbe {
     /// The whole probe, every AX request included, must finish inside this budget.
     static let axBudget: TimeInterval = 0.05
     static let finderBundleID = "com.apple.finder"
+    /// Terminal emulators expose generic container roles or no focused element
+    /// for their active shell surface; paste whenever one of their windows has focus.
+    static let terminalBundleIDs: Set<String> = [
+        "com.apple.Terminal",
+        "com.mitchellh.ghostty",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.raphaelamorim.rio",
+    ]
 
     private static let textRoles: Set<String> = [
         kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String,
@@ -54,6 +68,10 @@ enum PasteTargetProbe {
                                      focusError: AXError?, focusedWindow: Bool? = nil,
                                      frontmostBundleID: String? = nil) -> PasteTargetKind {
         if let focusError, focusError != .success {
+            if focusError == .noValue && focusedWindow == true
+                && isTerminalWindow(bundleID: frontmostBundleID, focusedWindow: focusedWindow) {
+                return .text
+            }
             return focusError == .noValue && focusedWindow == false ? .notText : .unknown
         }
         if let role, textRoles.contains(role) { return .text }
@@ -61,6 +79,7 @@ enum PasteTargetProbe {
         if selectedRangeSettable { return .text }
         if let role, controlRoles.contains(role) { return .notText }
         if isFinderDesktop(bundleID: frontmostBundleID, focusedWindow: focusedWindow) { return .notText }
+        if isTerminalWindow(bundleID: frontmostBundleID, focusedWindow: focusedWindow) { return .text }
         return .unknown
     }
 
@@ -68,6 +87,24 @@ enum PasteTargetProbe {
     /// a canvas. Only Finder with no focused window is known to be the desktop.
     nonisolated static func isFinderDesktop(bundleID: String?, focusedWindow: Bool?) -> Bool {
         bundleID == finderBundleID && focusedWindow == false
+    }
+
+    nonisolated static func isTerminalApp(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return terminalBundleIDs.contains(bundleID)
+    }
+
+    nonisolated static func isTerminalWindow(bundleID: String?, focusedWindow: Bool?) -> Bool {
+        isTerminalApp(bundleID) && focusedWindow == true
+    }
+
+    /// Classify Muesli's own focused responder directly on MainActor without AX IPC.
+    @MainActor
+    static func classifyOwnAppFirstResponder(_ responder: NSResponder?) -> PasteTargetKind {
+        if let textView = responder as? NSTextView, textView.isEditable {
+            return .text
+        }
+        return .notText
     }
 
     /// Combines the frontmost app's focus with the system-wide keyboard focus.
@@ -97,14 +134,20 @@ enum PasteTargetProbe {
     }
 
     /// AX requests to our own process would wait on the main thread they are
-    /// made from, so Muesli's windows keep today's paste. Every request shares
-    /// one `axBudget` deadline; a request lost to it only removes evidence.
+    /// made from, so inspect Muesli's own key window first responder directly.
+    /// Every external request shares one `axBudget` deadline; a request lost to
+    /// it only removes evidence.
     @MainActor
     private static func readFocus() -> (PasteTargetKind, String?, String) {
         let ownPid = ProcessInfo.processInfo.processIdentifier
-        guard AXIsProcessTrusted(),
-              let application = NSWorkspace.shared.frontmostApplication,
-              application.processIdentifier != ownPid else {
+        guard let application = NSWorkspace.shared.frontmostApplication else {
+            return (.unknown, nil, "none")
+        }
+        if application.processIdentifier == ownPid {
+            let ownKind = classifyOwnAppFirstResponder(NSApp.keyWindow?.firstResponder)
+            return (ownKind, nil, "muesli")
+        }
+        guard AXIsProcessTrusted() else {
             return (.unknown, nil, "none")
         }
         let deadline = Date().addingTimeInterval(axBudget)
@@ -127,12 +170,15 @@ enum PasteTargetProbe {
             let (result, focused) = systemFocus
             if result != .success {
                 systemWide = (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: result,
-                                       focusedWindow: result == .noValue ? focusedWindow() : nil), nil)
+                                       focusedWindow: result == .noValue ? focusedWindow() : nil,
+                                       frontmostBundleID: application.bundleIdentifier), nil)
             } else if let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
                 let element = focused as! AXUIElement
                 var pid: pid_t = 0
                 if AXUIElementGetPid(element, &pid) == .success {
-                    if pid == ownPid { return (.unknown, nil, "muesli") }
+                    if pid == ownPid {
+                        return (classifyOwnAppFirstResponder(NSApp.keyWindow?.firstResponder), nil, "muesli")
+                    }
                     systemWidePid = pid
                     systemWide = describe(element, deadline: deadline,
                                           bundleID: pid == frontmostPid ? application.bundleIdentifier : nil,
@@ -189,7 +235,8 @@ enum PasteTargetProbe {
         let focusResult = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused)
         guard focusResult == .success else {
             return (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: focusResult,
-                             focusedWindow: focusResult == .noValue ? focusedWindow() : nil), nil)
+                             focusedWindow: focusResult == .noValue ? focusedWindow() : nil,
+                             frontmostBundleID: bundleID), nil)
         }
         guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return (.unknown, nil) }
         return describe(focused as! AXUIElement, deadline: deadline, bundleID: bundleID, focusedWindow: focusedWindow)
@@ -216,8 +263,8 @@ enum PasteTargetProbe {
         let rangeSettable = setTimeout(element, deadline: deadline)
             && AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success
             && settable.boolValue
-        // Only Finder's answer can change with its window, so only Finder pays for the read.
-        let window = bundleID == finderBundleID ? focusedWindow() : nil
+        // Finder's desktop and terminal windows depend on whether a window is focused.
+        let window = (bundleID == finderBundleID || isTerminalApp(bundleID)) ? focusedWindow() : nil
         // A read lost to the budget only removes evidence, so it can never turn a
         // field into `.notText` unless its role or Finder's desktop already says so.
         return (classify(role: role, subrole: subrole, selectedRangeSettable: rangeSettable, focusError: nil,

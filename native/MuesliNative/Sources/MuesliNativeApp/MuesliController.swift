@@ -16653,13 +16653,15 @@ public final class MuesliController: NSObject {
             self.indicator.showCopiedCard(text: copied, recent: self.copiedCardRecentDictations(privacy: privacy))
         }
 
-        // Nothing to type into: Cmd+V would land nowhere and the restore would
-        // take the words back. Leave them on the clipboard instead. Doubt pastes.
-        if probePasteTarget() == .notText {
+        // Only confirmed text targets receive Cmd+V; unconfirmed or non-text
+        // targets keep the words on the clipboard and show the Copied card.
+        let pasteTarget = probePasteTarget()
+        if pasteTarget != .text {
             let copied = DictationAppFormattingRule.apply(text, bundleID: targetProvider()?.bundleIdentifier,
                                                           rules: formattingRules)
             if PasteController.copyToClipboard(copied, pasteboard: pasteboard) {
-                fputs("[muesli-native] dictation_delivery=copied reason=no_text_target\n", stderr)
+                let reason = pasteTarget == .notText ? "no_text_target" : "unknown_target"
+                fputs("[muesli-native] dictation_delivery=copied reason=\(reason)\n", stderr)
                 releaseStandardDictationState()
                 markDictationLatency("user_visible_completion", trace: latencyTrace)
                 // No app received the words, so History keeps the original transcript.

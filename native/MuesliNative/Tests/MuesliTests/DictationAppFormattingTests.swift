@@ -590,19 +590,17 @@ struct DictationAppFormattingTests {
         #expect(record.targetAppBundleID == nil)
     }
 
-    /// Review focus: terminals and canvases whose focused element is not a
-    /// standard text role still receive the paste, then the clipboard returns.
-    @Test("An ambiguous paste target pastes and restores the clipboard as before")
+    @Test("An unconfirmed paste target keeps the dictation on the clipboard and shows the Copied card")
     @MainActor
-    func unknownTargetPastesAsToday() async throws {
+    func unknownTargetCopiesWithCard() async throws {
         let (directory, _, _, controller, board) = try streamingFixture()
         defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
-        var delivered: [String] = []
+        var pastes = 0
         var cards: [String] = []
         var warnings: [String] = []
         controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
             typeText: { _ in Issue.record("Unexpected live typing") },
-            dispatchPaste: { _ in delivered.append(board.string(forType: .string) ?? ""); return true },
+            dispatchPaste: { _ in pastes += 1; return true },
             warning: { warnings.append($0) })
         controller.dictationOutputTestHooks?.pasteTarget = { .unknown }
         controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
@@ -610,10 +608,10 @@ struct DictationAppFormattingTests {
             controller.dictationOutputTestHooks?.settled = { continuation.resume() }
             controller.finishStandardFormattingForTesting("Terminal words.")
         }
-        #expect(delivered == ["Terminal words. "])
-        #expect(cards.isEmpty)
+        #expect(pastes == 0)
+        #expect(board.string(forType: .string) == "Terminal words.")
+        #expect(cards == ["Terminal words."])
         #expect(warnings.isEmpty)
-        #expect(board.string(forType: .string) == "original clipboard")
     }
 
     @Test("Buffered stop retains the spoken unlock and an unruled recipient's original text")

@@ -217,4 +217,36 @@ struct PasteTargetProbeTests {
         #expect(PasteTargetProbe.validateFrontmostStability(kind: .text, initialPid: 100, currentPid: 200) == .text)
         #expect(PasteTargetProbe.validateFrontmostStability(kind: .unknown, initialPid: 100, currentPid: 200) == .unknown)
     }
+
+    @Test("Muesli's own editable text views paste; non-text responders do not")
+    @MainActor
+    func ownAppFirstResponderClassification() {
+        let editable = NSTextView()
+        editable.isEditable = true
+        let readOnly = NSTextView()
+        readOnly.isEditable = false
+
+        #expect(PasteTargetProbe.classifyOwnAppFirstResponder(editable) == .text)
+        #expect(PasteTargetProbe.classifyOwnAppFirstResponder(readOnly) == .notText)
+        #expect(PasteTargetProbe.classifyOwnAppFirstResponder(NSView()) == .notText)
+        #expect(PasteTargetProbe.classifyOwnAppFirstResponder(nil) == .notText)
+    }
+
+    @Test("Focused terminal windows paste unless a non-text control has focus")
+    func terminalWithFocusedWindowIsText() {
+        for bundleID in ["com.mitchellh.ghostty", "com.googlecode.iterm2"] {
+            #expect(PasteTargetProbe.classify(role: "AXGroup", subrole: nil, selectedRangeSettable: false,
+                                              focusError: nil, focusedWindow: true,
+                                              frontmostBundleID: bundleID) == .text)
+            #expect(PasteTargetProbe.classify(role: nil, subrole: nil, selectedRangeSettable: false,
+                                              focusError: .noValue, focusedWindow: true,
+                                              frontmostBundleID: bundleID) == .text)
+            #expect(PasteTargetProbe.classify(role: "AXGroup", subrole: nil, selectedRangeSettable: false,
+                                              focusError: nil, focusedWindow: false,
+                                              frontmostBundleID: bundleID) != .text)
+            #expect(PasteTargetProbe.classify(role: "AXButton", subrole: nil, selectedRangeSettable: false,
+                                              focusError: nil, focusedWindow: true,
+                                              frontmostBundleID: bundleID) == .notText)
+        }
+    }
 }
