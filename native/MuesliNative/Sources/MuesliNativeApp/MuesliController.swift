@@ -521,8 +521,8 @@ public final class MuesliController: NSObject {
     private static let pendingScreenContextRequestedAtKey = "settings.pendingScreenContextRequestedAt"
     private static let screenContextGrantIntentTimeout: TimeInterval = 15 * 60
     private let runtime: RuntimePaths
-    private let configStore: ConfigStore
-    private let dictationStore: DictationStore
+    let configStore: ConfigStore
+    let dictationStore: DictationStore
     private let downloadedBackendOptions: @Sendable () -> [BackendOption]
     private let modelOSVersion: OperatingSystemVersion
     func resetChatForPrivacyTransition() {
@@ -631,7 +631,7 @@ public final class MuesliController: NSObject {
         }
     )
     private let dictationLatencyTimestampFormatter = ISO8601DateFormatter()
-    private let indicator: FloatingIndicatorController
+    let indicator: FloatingIndicatorController
     private let calendarMonitor = CalendarMonitor()
     private let calendarEventQuery = CalendarEventQuery()
     private var currentCalendarRefreshID: UUID?
@@ -645,13 +645,13 @@ public final class MuesliController: NSObject {
     private var granolaImportReminderTask: Task<Void, Never>?
     private var granolaImportReminderWakeObserver: NSObjectProtocol?
 
-    private let chatGPTAuth: ChatGPTAuthManager
-    private var authCredentialError: String?
-    private let openRouterAuth: OpenRouterAuthManager
-    private let openRouterModelCatalogClient: OpenRouterModelCatalogClient
+    let chatGPTAuth: ChatGPTAuthManager
+    var authCredentialError: String?
+    let openRouterAuth: OpenRouterAuthManager
+    let openRouterModelCatalogClient: OpenRouterModelCatalogClient
     private var calendarCheckTimer: Timer?
     private var calendarMonitoringStarted = false
-    private var meetingStartingNowTimers = [String: Timer]()
+    var meetingStartingNowTimers = [String: Timer]()
     private var notifiedUpcomingEventIDs = Set<String>()
     private var autoRecordedCalendarEventIDs = Set<String>()
     private var meetingFeatureMonitorsAllowed = false
@@ -670,14 +670,14 @@ public final class MuesliController: NSObject {
         screenRoot: configStore.supportDirectory().appendingPathComponent("visual-memory"))
     private var searchTask: Task<Void, Never>?
     private var onboardingModelPreparationTask: Task<Void, Never>?
-    private var openRouterSummaryCatalogTask: Task<Void, Never>?
-    private var openRouterTranscriptionCatalogTask: Task<Void, Never>?
-    private var openRouterTranscriptionCatalogGeneration = 0
-    private var importingMaraudersAudioClip = false
-    private var maraudersClipRevision: UInt64 = 0
-    private var maraudersMapCountdown: MaraudersMapCountdownController?
+    var openRouterSummaryCatalogTask: Task<Void, Never>?
+    var openRouterTranscriptionCatalogTask: Task<Void, Never>?
+    var openRouterTranscriptionCatalogGeneration = 0
+    var importingMaraudersAudioClip = false
+    var maraudersClipRevision: UInt64 = 0
+    var maraudersMapCountdown: MaraudersMapCountdownController?
 
-    private var statusBarController: StatusBarController?
+    var statusBarController: StatusBarController?
     private var historyWindowController: RecentHistoryWindowController?
     private var preferencesWindowController: PreferencesWindowController?
     private var onboardingWindowController: OnboardingWindowController?
@@ -699,8 +699,8 @@ public final class MuesliController: NSObject {
         }
         return guide
     }()
-    private let featureTourStore = FeatureTourStore()
-    private var isFeatureTourPresentationQueued = false
+    let featureTourStore = FeatureTourStore()
+    var isFeatureTourPresentationQueued = false
     var updater: SPUUpdater?
     var sparkleUpdateDelegate: SparkleUpdateDelegate?
     private var busyStatusGeneration = 0
@@ -1164,8 +1164,8 @@ public final class MuesliController: NSObject {
     private var meetingProcessingStages: [UUID: MeetingProcessingStage] = [:]
     private var pendingMeetingCompletionNotification: PendingMeetingCompletionNotification?
     private var pendingVidshotNotifications: [(id: String, partial: Bool)] = []
-    private var contributionMilestonePromptDismissedThisLaunch = false
-    private var contributionMilestonePromptSeenIDsThisLaunch: Set<String> = []
+    var contributionMilestonePromptDismissedThisLaunch = false
+    var contributionMilestonePromptSeenIDsThisLaunch: Set<String> = []
     // Operation identity rejects a cancelled start's late UI work, including
     // when the same persisted meeting is resumed. It is not a capture phase.
     private var meetingStartAttempt: (id: Int64, owner: ObjectIdentifier, task: Task<Void, Never>)?
@@ -2047,220 +2047,6 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func openInsights(section: InsightsSection) {
-        if appState.selectedTab == .timeline || appState.selectedTab == .dictations {
-            appState.insightsReturnTab = appState.selectedTab
-        }
-        appState.insightsInitialSection = section
-        appState.selectedTab = .insights
-    }
-
-    func showModels(category: ModelsCategory) {
-        if appState.isSearchActive {
-            clearSearch()
-        }
-        appState.selectedModelsCategory = category
-        appState.selectedTab = .models
-    }
-
-    @objc func showWhatsNew() {
-        let tour = latestFeatureTour()
-        guard beginFeatureTour(tour, source: "manual") else { return }
-        featureTourStore.markOffered(tour)
-    }
-
-    private func latestFeatureTour() -> FeatureTour {
-        FeatureTourCatalog.forVersion(AppIdentity.marketingVersion)
-    }
-
-    @discardableResult
-    private func offerFeatureTour(_ tour: FeatureTour) -> Bool {
-        guard !tour.steps.isEmpty,
-              !isFeatureTourPresentationQueued,
-              appState.pendingFeatureTourInvitation == nil,
-              appState.activeFeatureTour == nil,
-              ensureOnboardingBeforeDashboard() else { return false }
-
-        isFeatureTourPresentationQueued = true
-        presentHistoryWindow(whenReady: { [weak self] in
-            guard let self else { return }
-            self.isFeatureTourPresentationQueued = false
-            guard self.appState.pendingFeatureTourInvitation == nil,
-                  self.appState.activeFeatureTour == nil else { return }
-
-            self.appState.pendingFeatureTourInvitation = tour
-            MuesliTelemetry.signal("feature_walkthrough.invitation_shown", parameters: [
-                "version": tour.version,
-                "step_count": "\(tour.steps.count)",
-            ])
-        })
-        // The normal startup preload task continues while this invitation and
-        // the walkthrough are on screen, so no second backend load is started.
-        return true
-    }
-
-    func acceptFeatureTourInvitation() {
-        guard let tour = appState.pendingFeatureTourInvitation else { return }
-        appState.pendingFeatureTourInvitation = nil
-        MuesliTelemetry.signal("feature_walkthrough.decision", parameters: [
-            "version": tour.version,
-            "decision": "accepted",
-            "step_count": "\(tour.steps.count)",
-        ])
-        beginFeatureTour(tour, source: "automatic")
-    }
-
-    func skipFeatureTourInvitation() {
-        guard let tour = appState.pendingFeatureTourInvitation else { return }
-        appState.pendingFeatureTourInvitation = nil
-        MuesliTelemetry.signal("feature_walkthrough.decision", parameters: [
-            "version": tour.version,
-            "decision": "skipped",
-            "step_count": "\(tour.steps.count)",
-        ])
-    }
-
-    @discardableResult
-    private func beginFeatureTour(_ tour: FeatureTour, source: String) -> Bool {
-        guard !tour.steps.isEmpty,
-              !isFeatureTourPresentationQueued,
-              ensureOnboardingBeforeDashboard() else { return false }
-
-        appState.pendingFeatureTourInvitation = nil
-        isFeatureTourPresentationQueued = true
-        presentHistoryWindow(whenReady: { [weak self] in
-            guard let self else { return }
-            self.isFeatureTourPresentationQueued = false
-            self.appState.activeFeatureTour = tour
-            self.appState.featureTourStepIndex = 0
-            self.navigateToFeatureTourStep(tour.steps[0])
-            MuesliTelemetry.signal("feature_walkthrough.started", parameters: [
-                "version": tour.version,
-                "source": source,
-                "step_count": "\(tour.steps.count)",
-            ])
-        })
-        return true
-    }
-
-    func showPreviousFeatureTourStep() {
-        guard let tour = appState.activeFeatureTour else { return }
-        let index = max(0, appState.featureTourStepIndex - 1)
-        showFeatureTourStep(index, in: tour)
-    }
-
-    func showNextFeatureTourStep() {
-        guard let tour = appState.activeFeatureTour else { return }
-        let nextIndex = appState.featureTourStepIndex + 1
-        guard tour.steps.indices.contains(nextIndex) else {
-            completeFeatureTour()
-            return
-        }
-        showFeatureTourStep(nextIndex, in: tour)
-    }
-
-    func dismissFeatureTour() {
-        if let tour = appState.activeFeatureTour,
-           tour.steps.indices.contains(appState.featureTourStepIndex) {
-        }
-        appState.activeFeatureTour = nil
-        appState.featureTourStepIndex = 0
-    }
-
-    private func completeFeatureTour() {
-        if let tour = appState.activeFeatureTour {
-            MuesliTelemetry.signal("feature_walkthrough.completed", parameters: [
-                "version": tour.version,
-                "step_count": "\(tour.steps.count)",
-            ])
-        }
-        appState.activeFeatureTour = nil
-        appState.featureTourStepIndex = 0
-        appState.selectedTab = .timeline
-    }
-
-    private func showFeatureTourStep(_ index: Int, in tour: FeatureTour) {
-        guard tour.steps.indices.contains(index) else { return }
-        appState.featureTourStepIndex = index
-        navigateToFeatureTourStep(tour.steps[index])
-    }
-
-    private func navigateToFeatureTourStep(_ step: FeatureTourStep) {
-        appState.globalSearchPresented = false
-        if appState.isSearchActive {
-            clearSearch()
-        }
-        guard let target = step.target else { return }
-        switch target.navigationRoute {
-        case let .settings(pane):
-            appState.selectedSettingsPane = pane
-            appState.selectedTab = .settings
-        case let .tab(tab):
-            if tab == .timeline {
-                showTimelineHome()
-            } else {
-                appState.selectedTab = tab
-            }
-        case let .models(category):
-            showModels(category: category)
-        case .timelineApplications:
-            guard (try? dictationStore.timelineTargetApplications().isEmpty) == false else {
-                completeFeatureTour()
-                return
-            }
-            appState.selectedTab = .timeline
-        case .meetingsBrowser:
-            appState.selectedTab = .meetings
-            appState.meetingsNavigationState = .browser
-            appState.selectedMeetingID = nil
-            appState.selectedMeetingRecord = nil
-        case .meetingRetranscription:
-            if let meeting = (try? dictationStore.recentMeetings(limit: 100))?.first(where: {
-                $0.savedRecordingPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                    && ($0.status == .completed || $0.status == .failed)
-            }) {
-                showMeetingDocument(id: meeting.id)
-            } else {
-                appState.selectedTab = .meetings
-                appState.meetingsNavigationState = .browser
-                appState.selectedMeetingID = nil
-                appState.selectedMeetingRecord = nil
-            }
-        case .meetingPeople:
-            guard let meetingID = (try? dictationStore.recentMeetings(limit: 1))?.first?.id else {
-                completeFeatureTour()
-                return
-            }
-            showMeetingDocument(id: meetingID)
-        }
-    }
-
-    func closeInsights() {
-        appState.selectedTab = appState.insightsReturnTab
-    }
-
-    func insightsSnapshot(range: InsightsRange) async throws -> InsightsSnapshot {
-        let databaseURL = dictationStore.resolvedDatabaseURL
-        return try await Task.detached(priority: .utility) {
-            try Task.checkCancellation()
-            return try DictationStore(databaseURL: databaseURL).insightsSnapshot(range: range)
-        }.value
-    }
-
-    func insightsWordsBeforeCodeSwitch(range: InsightsRange, now: Date) async throws -> Double? {
-        let databaseURL = dictationStore.resolvedDatabaseURL
-        let worker = Task.detached(priority: .utility) {
-            try Task.checkCancellation()
-            return try DictationStore(databaseURL: databaseURL)
-                .insightsWordsBeforeCodeSwitch(range: range, now: now)
-        }
-        return try await withTaskCancellationHandler {
-            try await worker.value
-        } onCancel: {
-            worker.cancel()
-        }
-    }
-
     func truncate(_ text: String, limit: Int) -> String {
         let compact = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard compact.count > limit else { return compact }
@@ -2328,6 +2114,11 @@ public final class MuesliController: NSObject {
         let currentScreenContextEnabled = config.enableScreenContext
         syncScreenContextConsentState(enabled: currentScreenContextEnabled)
         if pathChanged { refreshSettingsModelAvailability() }
+    }
+
+    func persistConfigMutation(_ mutate: (inout AppConfig) -> Void) {
+        mutate(&config)
+        configStore.save(config)
     }
 
     func currentScreenContextConsentState() -> ScreenContextConsentState {
@@ -2901,165 +2692,6 @@ public final class MuesliController: NSObject {
     private func isCurrentLiveMeetingTranscriptSession(ownerID: Int64, generation: UUID) -> Bool {
         appState.liveMeetingTranscriptOwnerID == ownerID
             && liveMeetingTranscriptGeneration == generation
-    }
-
-    private func refreshContributionMilestonePrompt(totalWords: Int, totalMeetings: Int) {
-        let resolvedNextWordMilestone = ContributionMilestonePolicy.resolvedNextMilestone(
-            storedNextMilestone: config.contributionPromptNextWordCount,
-            total: totalWords,
-            intervalKind: .dictationWords,
-            githubStarClicked: config.contributionGitHubStarClicked,
-            buyMeCoffeeClicked: config.contributionBuyMeCoffeeClicked,
-            tweetClicked: config.contributionTweetClicked,
-            linkedInClicked: config.contributionLinkedInClicked
-        )
-        let resolvedNextMeetingMilestone = ContributionMilestonePolicy.resolvedNextMilestone(
-            storedNextMilestone: config.contributionPromptNextMeetingCount,
-            total: totalMeetings,
-            intervalKind: .meetings,
-            githubStarClicked: config.contributionGitHubStarClicked,
-            buyMeCoffeeClicked: config.contributionBuyMeCoffeeClicked
-        )
-
-        if config.contributionPromptNextWordCount != resolvedNextWordMilestone ||
-            config.contributionPromptNextMeetingCount != resolvedNextMeetingMilestone {
-            config.contributionPromptNextWordCount = resolvedNextWordMilestone
-            config.contributionPromptNextMeetingCount = resolvedNextMeetingMilestone
-            configStore.save(config)
-        }
-
-        publishConfig()
-        appState.contributionMilestonePrompt = ContributionMilestonePolicy.prompt(
-            kind: .dictationWords,
-            total: totalWords,
-            nextMilestone: resolvedNextWordMilestone,
-            githubStarClicked: config.contributionGitHubStarClicked,
-            buyMeCoffeeClicked: config.contributionBuyMeCoffeeClicked,
-            tweetClicked: config.contributionTweetClicked,
-            linkedInClicked: config.contributionLinkedInClicked,
-            dismissedThisLaunch: contributionMilestonePromptDismissedThisLaunch
-        ) ?? ContributionMilestonePolicy.prompt(
-            kind: .meetings,
-            total: totalMeetings,
-            nextMilestone: resolvedNextMeetingMilestone,
-            githubStarClicked: config.contributionGitHubStarClicked,
-            buyMeCoffeeClicked: config.contributionBuyMeCoffeeClicked,
-            dismissedThisLaunch: contributionMilestonePromptDismissedThisLaunch
-        )
-    }
-
-    func recordContributionMilestonePromptSeen() {
-        guard let prompt = appState.contributionMilestonePrompt,
-              contributionMilestonePromptSeenIDsThisLaunch.insert(prompt.id).inserted else { return }
-        MuesliTelemetry.signal("contribution_prompt_seen", parameters: [
-            "kind": prompt.kind.rawValue,
-            "count": "\(prompt.count)",
-            "github_star_clicked": "\(config.contributionGitHubStarClicked)",
-            "buy_me_coffee_clicked": "\(config.contributionBuyMeCoffeeClicked)",
-            "tweet_clicked": "\(config.contributionTweetClicked)",
-            "linkedin_clicked": "\(config.contributionLinkedInClicked)",
-        ])
-    }
-
-    func dismissContributionMilestonePrompt() {
-        guard let prompt = appState.contributionMilestonePrompt else { return }
-        contributionMilestonePromptDismissedThisLaunch = true
-        appState.contributionMilestonePrompt = nil
-        let nextMilestone = ContributionMilestonePolicy.nextMilestone(
-            after: prompt.kind == .dictationWords ? appState.dictationStats.totalWords : appState.meetingStats.totalMeetings,
-            kind: prompt.kind
-        )
-        switch prompt.kind {
-        case .dictationWords:
-            config.contributionPromptNextWordCount = nextMilestone
-        case .meetings:
-            config.contributionPromptNextMeetingCount = nextMilestone
-        }
-        configStore.save(config)
-        publishConfig()
-    }
-
-    func openContributionMilestoneAction(_ action: ContributionMilestoneAction) {
-        guard let prompt = appState.contributionMilestonePrompt else { return }
-        if action == .tweetAboutMuesli || action == .postOnLinkedIn {
-            openContributionSocialAction(action, wordCount: prompt.count)
-        } else if let supportURL = action.supportURL {
-            NSWorkspace.shared.open(supportURL)
-        }
-        // CTA clicks intentionally dismiss for this launch; any remaining CTA can reappear next launch.
-        contributionMilestonePromptDismissedThisLaunch = true
-        MuesliTelemetry.signal("contribution_prompt_action_clicked", parameters: [
-            "action": action.rawValue,
-            "kind": prompt.kind.rawValue,
-            "count": "\(prompt.count)",
-        ])
-
-        updateConfig { config in
-            switch action {
-            case .githubStar:
-                config.contributionGitHubStarClicked = true
-            case .buyMeCoffee:
-                config.contributionBuyMeCoffeeClicked = true
-            case .tweetAboutMuesli:
-                config.contributionTweetClicked = true
-            case .postOnLinkedIn:
-                config.contributionLinkedInClicked = true
-            }
-            if config.contributionGitHubStarClicked && config.contributionBuyMeCoffeeClicked {
-                config.contributionPromptNextMeetingCount = nil
-            }
-            if config.contributionGitHubStarClicked && config.contributionBuyMeCoffeeClicked &&
-                config.contributionTweetClicked && config.contributionLinkedInClicked {
-                config.contributionPromptNextWordCount = nil
-            }
-        }
-        refreshContributionMilestonePrompt(
-            totalWords: appState.dictationStats.totalWords,
-            totalMeetings: appState.meetingStats.totalMeetings
-        )
-    }
-
-    func openContributionSidebarShare(_ action: ContributionMilestoneAction) {
-        guard let wordCount = ContributionSocialShare.completedWordMilestone(
-            totalWords: appState.dictationStats.totalWords
-        ) else { return }
-        openContributionSocialAction(action, wordCount: wordCount)
-        updateConfig { config in
-            switch action {
-            case .tweetAboutMuesli:
-                config.contributionTweetClicked = true
-            case .postOnLinkedIn:
-                config.contributionLinkedInClicked = true
-            case .githubStar, .buyMeCoffee:
-                break
-            }
-            if config.contributionGitHubStarClicked && config.contributionBuyMeCoffeeClicked &&
-                config.contributionTweetClicked && config.contributionLinkedInClicked {
-                config.contributionPromptNextWordCount = nil
-            }
-        }
-        refreshContributionMilestonePrompt(
-            totalWords: appState.dictationStats.totalWords,
-            totalMeetings: appState.meetingStats.totalMeetings
-        )
-        MuesliTelemetry.signal("contribution_sidebar_share_clicked", parameters: [
-            "action": action.rawValue,
-            "count": "\(wordCount)",
-        ])
-    }
-
-    private func openContributionSocialAction(_ action: ContributionMilestoneAction, wordCount: Int) {
-        switch action {
-        case .tweetAboutMuesli:
-            NSWorkspace.shared.open(ContributionSocialShare.tweetURL(wordCount: wordCount))
-        case .postOnLinkedIn:
-            let message = ContributionSocialShare.message(wordCount: wordCount)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(message, forType: .string)
-            NSWorkspace.shared.open(ContributionSocialShare.linkedInURL(wordCount: wordCount))
-        case .githubStar, .buyMeCoffee:
-            assertionFailure("Support contribution actions should open through supportURL.")
-        }
     }
 
     func performICloudSync() {
@@ -4368,7 +4000,7 @@ public final class MuesliController: NSObject {
         prepareSelectedLocalDictationBackend()
     }
 
-    private func prepareSelectedLocalDictationBackend() {
+    func prepareSelectedLocalDictationBackend() {
         let preparation = beginDictationBackendPreparation()
         let option = selectedBackend
         let task = Task { [weak self] in
@@ -5034,217 +4666,6 @@ public final class MuesliController: NSObject {
         }
     }
 
-    /// Returns nil on success, or an error message on failure.
-    func signInWithChatGPT(selectMeetingSummaryBackend shouldSelectMeetingSummaryBackend: Bool = true) async -> String? {
-        do {
-            try await chatGPTAuth.signIn()
-            authCredentialError = nil
-            if shouldSelectMeetingSummaryBackend {
-                selectMeetingSummaryBackend(.chatGPT)
-            }
-            syncAppState()
-            preloadExperimentalTranscriptionFeatures()
-            return nil
-        } catch {
-            fputs("[muesli-native] ChatGPT sign-in failed: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
-            return error.localizedDescription
-        }
-    }
-
-    func refreshChatGPTAuthenticationStatus() {
-        chatGPTAuth.refreshCredentialStatus()
-        appState.isChatGPTAuthenticated = chatGPTAuth.isAuthenticated
-    }
-
-    func signOutChatGPT() {
-        do { try chatGPTAuth.signOut() } catch {
-            authCredentialError = CredentialVaultError.unavailable.localizedDescription
-            publishConfig()
-            return
-        }
-        authCredentialError = nil
-        if selectedMeetingSummaryBackend == .chatGPT {
-            selectMeetingSummaryBackend(.openAI)
-        }
-        syncAppState()
-    }
-
-    /// Returns nil on success, or an error message on failure.
-    func signInWithOpenRouter(
-        selectMeetingSummaryBackend shouldSelectMeetingSummaryBackend: Bool = true
-    ) async -> String? {
-        do {
-            try await openRouterAuth.signIn()
-            if shouldSelectMeetingSummaryBackend {
-                selectMeetingSummaryBackend(.openRouter)
-            }
-            syncAppState()
-            return nil
-        } catch {
-            fputs("[muesli-native] OpenRouter sign-in failed: \(error.localizedDescription)\n", stderr)
-            return error.localizedDescription
-        }
-    }
-
-    /// Stores a legacy/manual OpenRouter key in the same protected credential
-    /// file used by the browser sign-in flow.
-    func storeManualOpenRouterAPIKey(
-        _ apiKey: String,
-        selectMeetingSummaryBackend shouldSelectMeetingSummaryBackend: Bool = true
-    ) -> String? {
-        do {
-            try openRouterAuth.storeManualAPIKey(apiKey)
-            if shouldSelectMeetingSummaryBackend {
-                selectMeetingSummaryBackend(.openRouter)
-            }
-            syncAppState()
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
-
-    func signOutOpenRouter() -> String? {
-        do {
-            try openRouterAuth.signOut()
-        } catch {
-            syncAppState()
-            return error.localizedDescription
-        }
-
-        guard !openRouterAuth.isAuthenticated else {
-            syncAppState()
-            return nil
-        }
-
-        clearOpenRouterTranscriptionCatalog()
-
-        if selectedMeetingSummaryBackend == .openRouter {
-            // Match ChatGPT sign-out: move summaries to the existing API-key fallback.
-            selectMeetingSummaryBackend(.openAI)
-        }
-        if selectedPostProcessorBackend == .hosted(.openRouter) {
-            // Reuse the cleanup selector so local-model availability and the
-            // enabled state are normalized exactly as for a manual switch.
-            selectPostProcessorBackend(.local)
-        }
-        if TranscriptCleanupBackendOption.resolved(config.quilBackend) == .hosted(.openRouter) {
-            let fallback = Gemma4LiteRTModel.allCases.first {
-                !$0.isCleanupOnly && Gemma4LiteRTModelStore.isAvailableLocally(model: $0)
-            }
-            updateConfig { QuillAssistantModelPolicy.applyDisconnectedProviderFallback(to: &$0, availableModel: fallback) }
-            if fallback == nil {
-                statusBarController?.setStatus("Quill disabled — download a local Quill model or choose another provider")
-                indicator.showWarning("Quill disabled — choose or download a model", duration: 4, preferNotch: true)
-            }
-        }
-        if selectedDictationProvider == .openRouter {
-            // The active dictation already captured its provider, model, and
-            // credential when recording began. Preserve that session just like
-            // any other mid-dictation provider change; disconnect applies to
-            // subsequent dictations only.
-            //
-            // Keep the selected OpenRouter model for a future reconnect, but
-            // never leave future dictation pointed at an unauthenticated provider.
-            updateConfig { $0.dictationProvider = DictationProvider.local.rawValue }
-            prepareSelectedLocalDictationBackend()
-        }
-        syncAppState()
-        return nil
-    }
-
-    func manageOpenRouterKey() {
-        guard let url = openRouterAuth.manageKeyURL else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    func loadOpenRouterModels(_ scope: OpenRouterModelCatalogScope, force: Bool = false) {
-        switch scope {
-        case .text:
-            guard force || (
-                appState.openRouterSummaryModels.isEmpty
-                    && appState.openRouterSummaryCatalogState == .idle
-            ) else { return }
-            guard openRouterSummaryCatalogTask == nil else { return }
-            appState.openRouterSummaryCatalogState = .loading
-            openRouterSummaryCatalogTask = Task { [weak self] in
-                guard let self else { return }
-                defer { self.openRouterSummaryCatalogTask = nil }
-                do {
-                    let models = try await self.openRouterModelCatalogClient.load(.text)
-                    self.appState.openRouterSummaryModels = models
-                    self.appState.openRouterSummaryCatalogState = models.isEmpty
-                        ? .failed("No free text models found")
-                        : .loaded
-                } catch is CancellationError {
-                    self.appState.openRouterSummaryCatalogState = .idle
-                } catch {
-                    self.appState.openRouterSummaryCatalogState = .failed("Could not load")
-                }
-            }
-        case .transcription:
-            guard hostedDictationModelVisibility.shows(.openRouter) else {
-                clearOpenRouterTranscriptionCatalog()
-                return
-            }
-            guard force || (
-                appState.openRouterTranscriptionModels.isEmpty
-                    && appState.openRouterTranscriptionCatalogState == .idle
-            ) else { return }
-            guard openRouterTranscriptionCatalogTask == nil else { return }
-            openRouterTranscriptionCatalogGeneration &+= 1
-            let catalogGeneration = openRouterTranscriptionCatalogGeneration
-            appState.openRouterTranscriptionCatalogState = .loading
-            openRouterTranscriptionCatalogTask = Task { [weak self] in
-                guard let self else { return }
-                defer {
-                    if self.openRouterTranscriptionCatalogGeneration == catalogGeneration {
-                        self.openRouterTranscriptionCatalogTask = nil
-                    }
-                }
-                do {
-                    let models = try await self.openRouterModelCatalogClient.load(.transcription)
-                    guard self.openRouterTranscriptionCatalogGeneration == catalogGeneration,
-                          self.hostedDictationModelVisibility.shows(.openRouter) else { return }
-                    self.appState.openRouterTranscriptionModels = models
-                    self.appState.openRouterTranscriptionCatalogState = models.isEmpty
-                        ? .failed("No transcription models found")
-                        : .loaded
-                } catch is CancellationError {
-                    guard self.openRouterTranscriptionCatalogGeneration == catalogGeneration else { return }
-                    self.appState.openRouterTranscriptionCatalogState = .idle
-                } catch {
-                    guard self.openRouterTranscriptionCatalogGeneration == catalogGeneration else { return }
-                    self.appState.openRouterTranscriptionCatalogState = .failed("Could not load")
-                }
-                guard self.openRouterTranscriptionCatalogGeneration == catalogGeneration else { return }
-                self.statusBarController?.refresh()
-            }
-        }
-    }
-
-    /// Settings requests share in-flight loads with the native pickers.
-    func prepareOpenRouterSettingsChoices(for id: String?) async {
-        switch id {
-        case "summary_openrouter_model" where appState.openRouterSummaryModels.isEmpty:
-            loadOpenRouterModels(.text, force: true)
-            await openRouterSummaryCatalogTask?.value
-        case "openrouter_dictation_model" where appState.openRouterTranscriptionModels.isEmpty:
-            loadOpenRouterModels(.transcription, force: true)
-            await openRouterTranscriptionCatalogTask?.value
-        default:
-            break
-        }
-    }
-
-    private func clearOpenRouterTranscriptionCatalog() {
-        openRouterTranscriptionCatalogGeneration &+= 1
-        openRouterTranscriptionCatalogTask?.cancel()
-        openRouterTranscriptionCatalogTask = nil
-        appState.openRouterTranscriptionModels = []
-        appState.openRouterTranscriptionCatalogState = .idle
-    }
-
     /// Refresh the EventKit-available calendars list without making the main
     /// actor wait for EventKit's synchronous calendar-store enumeration.
     func refreshAvailableEventKitCalendars() async {
@@ -5766,7 +5187,7 @@ public final class MuesliController: NSObject {
     }
 
     /// Show a "Meeting starting now" notification — independent of Marauder's Map.
-    private func showMeetingStartingNowNotification(
+    func showMeetingStartingNowNotification(
         title: String,
         calendarOccurrence: CalendarOccurrenceReference?,
         meetingURL: URL?,
@@ -7025,7 +6446,7 @@ public final class MuesliController: NSObject {
         presentHistoryWindow()
     }
 
-    private func presentHistoryWindow(whenReady readyAction: (() -> Void)? = nil) {
+    func presentHistoryWindow(whenReady readyAction: (() -> Void)? = nil) {
         DispatchQueue.main.async { [weak self] in
             self?.historyWindowController?.show(whenReady: readyAction)
         }
@@ -7036,7 +6457,7 @@ public final class MuesliController: NSObject {
         presentHistoryWindow(tab: tab)
     }
 
-    private func presentHistoryWindow(
+    func presentHistoryWindow(
         tab: DashboardTab,
         presentation: DashboardWindowPresentation = .restored
     ) {
@@ -7357,7 +6778,7 @@ public final class MuesliController: NSObject {
         return false
     }
 
-    private func ensureOnboardingBeforeDashboard() -> Bool {
+    func ensureOnboardingBeforeDashboard() -> Bool {
         guard config.hasCompletedOnboarding else {
             showOnboarding(resumeFrom: OnboardingProgress.load())
             return false
@@ -17473,122 +16894,6 @@ public final class MuesliController: NSObject {
             return "muesli could not access the microphone. Check Microphone permission and try again."
         }
         return "Dictation could not start. Try again in a moment."
-    }
-
-    // MARK: - Marauder's Map
-
-    private func checkMaraudersMapActivation(_ text: String) {
-        guard !config.maraudersMapUnlocked else { return }
-        guard MaraudersMapDetector.containsActivationPhrase(text) else { return }
-
-        fputs("[muesli-native] Marauder's Map unlocked!\n", stderr)
-        updateConfig { $0.maraudersMapUnlocked = true }
-        #if DEBUG
-        if dictationOutputTestHooks != nil { return }
-        #endif
-        SoundController.playMaraudersMapUnlock()
-        indicator.showWarning("Mischief Managed", icon: "\u{26A1}", duration: 3.0)
-        startMaraudersMapMonitoring()
-    }
-
-    private func startMaraudersMapMonitoring() {
-        guard config.maraudersMapUnlocked else { return }
-
-        let countdown = MaraudersMapCountdownController()
-        self.maraudersMapCountdown = countdown
-
-        countdown.startMonitoring(
-            eventProvider: { [weak self] in
-                guard let self else { return nil }
-                let now = Date()
-                let hidden = self.appState.hiddenCalendarEventIDs
-                guard let event = (self.appState.upcomingCalendarEvents
-                    .filter {
-                        ScheduledMeetingNotificationPolicy.isJoinableMeeting($0, hiddenEventIDs: hidden)
-                            && $0.startDate > now
-                    }
-                    .min(by: { $0.startDate < $1.startDate })) else { return nil }
-                return (id: event.id, title: event.title, startDate: event.startDate)
-            },
-            audioClipID: config.maraudersMapAudioClip,
-            customAudioPath: config.maraudersMapCustomAudioPath,
-            onStatusBarUpdate: { [weak self] text in
-                self?.statusBarController?.setCountdownOverride(text)
-            },
-            onCountdownFinished: { [weak self] info in
-                guard let self, !self.isMeetingRecording() else { return }
-                // Cancel any scheduled "starting now" timer for this event.
-                // Match by event ID prefix so deleted/cancelled events (no longer
-                // in upcomingCalendarEvents) still get their timers cancelled.
-                let prefix = "\(info.id)|"
-                let matchingTimerKeys = self.meetingStartingNowTimers.keys.filter { $0.hasPrefix(prefix) }
-                for key in matchingTimerKeys {
-                    guard let timer = self.meetingStartingNowTimers[key] else { continue }
-                    timer.invalidate()
-                    self.meetingStartingNowTimers.removeValue(forKey: key)
-                }
-                guard let event = ScheduledMeetingNotificationPolicy.startingNowCandidate(
-                    from: self.appState.upcomingCalendarEvents,
-                    eventID: info.id,
-                    startDate: info.startDate,
-                    hiddenEventIDs: self.appState.hiddenCalendarEventIDs
-                ) else { return }
-                // Reuse the same notification method as the timer path
-                self.showMeetingStartingNowNotification(
-                    title: event.title,
-                    calendarOccurrence: event.resolvedCalendarOccurrence,
-                    meetingURL: event.meetingURL,
-                    endDate: event.endDate
-                )
-            }
-        )
-    }
-
-    @discardableResult
-    func importMaraudersAudioClip(_ url: URL) async throws -> String {
-        guard config.maraudersMapUnlocked else {
-            throw MuesliSettings.Failure.rejected("Unlock the meeting countdown before choosing audio.")
-        }
-        guard !importingMaraudersAudioClip else {
-            throw MuesliSettings.Failure.rejected("A countdown audio import is already in progress.")
-        }
-        importingMaraudersAudioClip = true
-        defer { importingMaraudersAudioClip = false }
-        let revision = maraudersClipRevision
-        let path = try await SoundController.importCustomClip(from: url, supportDir: configStore.supportDirectory(),
-                                                             currentPath: config.maraudersMapCustomAudioPath)
-        try await withSettingsMutation {
-            guard !isShuttingDown, config.maraudersMapUnlocked, revision == maraudersClipRevision else {
-                throw MuesliSettings.Failure.rejected("The countdown selection changed during import.")
-            }
-            updateConfig {
-                $0.maraudersMapAudioClip = SoundController.customClipID
-                $0.maraudersMapCustomAudioPath = path
-            }
-            updateMaraudersMapAudioClip()
-            let saved = try await savedCLIConfig()
-            guard saved.maraudersMapAudioClip == SoundController.customClipID, saved.maraudersMapCustomAudioPath == path,
-                  config.maraudersMapAudioClip == SoundController.customClipID, config.maraudersMapCustomAudioPath == path else {
-                throw MuesliSettings.Failure.rejected("Could not verify the saved audio clip.")
-            }
-        }
-        return path
-    }
-
-    func updateMaraudersMapAudioClip() {
-        maraudersClipRevision &+= 1
-        maraudersMapCountdown?.updateAudioClip(config.maraudersMapAudioClip, customPath: config.maraudersMapCustomAudioPath)
-    }
-
-    func resetMaraudersMap() {
-        maraudersClipRevision &+= 1
-        maraudersMapCountdown?.stopMonitoring()
-        maraudersMapCountdown = nil
-        updateConfig {
-            $0.maraudersMapUnlocked = false
-            $0.maraudersMapAudioClip = "bbc_world_news"
-            $0.maraudersMapCustomAudioPath = nil
-        }
     }
 
     private func handleUpcomingMeeting(_ event: UpcomingMeetingEvent) {

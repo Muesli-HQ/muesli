@@ -338,3 +338,9 @@ Packaged apps disable MLX TF32 process-wide to preserve the encoder's evaluated
 FP32 behavior. Bodhan uses FP16 activations and has regression coverage, but this
 is not evidence of unchanged throughput on every GPU; retain cross-backend
 performance validation as a release gate.
+
+## MuesliController Modularization
+
+- Do not add new feature domains directly to `native/MuesliNative/Sources/MuesliNativeApp/MuesliController.swift`.
+- Place new controller domain logic in a dedicated coordinator type or a `MuesliController+<Domain>.swift` extension file (following `MuesliController+DictationFormatting.swift` and the domain extensions), keeping only minimal stored state and wiring in `MuesliController.swift`.
+- When refactoring existing domains out of `MuesliController.swift`, extract one cold domain at a time with no behavior changes and check `git merge-tree` against active open PRs touching `MuesliController.swift` to avoid merge churn.
