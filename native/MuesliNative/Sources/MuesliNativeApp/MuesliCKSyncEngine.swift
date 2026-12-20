@@ -794,6 +794,29 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         _ cloudRecords: [CKRecord],
         state: any MuesliCKSyncPendingState
     ) throws {
+        // Notes and transcripts go first, and neither half blocks the other: the fetch
+        // cursor moves past both whatever happens here.
+        var textError: (any Error)?
+        do {
+            try applyFetchedTextRecords(cloudRecords, state: state)
+        } catch {
+            textError = error
+        }
+        // If settings cannot be saved, read them again next sync.
+        do {
+            try handleFetchedSettingsRecords(cloudRecords, state: state)
+        } catch {
+            fputs("[muesli-native] Settings fetch failed: \(String(describing: type(of: error)))\n", stderr)
+            settingsCatchUpDone = false
+            try? store.clearCloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey)
+        }
+        if let textError { throw textError }
+    }
+
+    private func applyFetchedTextRecords(
+        _ cloudRecords: [CKRecord],
+        state: any MuesliCKSyncPendingState
+    ) throws {
         let records = cloudRecords
             .filter {
                 $0.recordID.zoneID == MuesliICloudSyncEngine.Schema.syncZoneID
@@ -818,15 +841,6 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                     zoneID: MuesliICloudSyncEngine.Schema.syncZoneID
                 )),
             ])
-        }
-        // Notes and transcripts never wait on settings. If settings cannot be saved,
-        // the fetch cursor still moves past them, so read them again next sync.
-        do {
-            try handleFetchedSettingsRecords(cloudRecords, state: state)
-        } catch {
-            fputs("[muesli-native] Settings fetch failed: \(String(describing: type(of: error)))\n", stderr)
-            settingsCatchUpDone = false
-            try? store.clearCloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey)
         }
     }
 
