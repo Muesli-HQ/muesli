@@ -204,4 +204,13 @@ struct PasteTargetProbeTests {
                                             opensAbove: true, in: screen)
         #expect(edge.minX >= screen.minX)
     }
+
+    @Test("Changing frontmost app during the probe downgrades notText to unknown")
+    func frontmostStabilityCheck() {
+        #expect(PasteTargetProbe.validateFrontmostStability(kind: .notText, initialPid: 100, currentPid: 100) == .notText)
+        #expect(PasteTargetProbe.validateFrontmostStability(kind: .notText, initialPid: 100, currentPid: 200) == .unknown)
+        #expect(PasteTargetProbe.validateFrontmostStability(kind: .notText, initialPid: 100, currentPid: nil) == .unknown)
+        #expect(PasteTargetProbe.validateFrontmostStability(kind: .text, initialPid: 100, currentPid: 200) == .text)
+        #expect(PasteTargetProbe.validateFrontmostStability(kind: .unknown, initialPid: 100, currentPid: 200) == .unknown)
+    }
 }

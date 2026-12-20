@@ -83,6 +83,12 @@ enum PasteTargetProbe {
         return .unknown
     }
 
+    /// Downgrades `.notText` to `.unknown` if the frontmost app changed while the probe ran.
+    nonisolated static func validateFrontmostStability(kind: PasteTargetKind, initialPid: pid_t, currentPid: pid_t?) -> PasteTargetKind {
+        guard kind == .notText else { return kind }
+        return currentPid == initialPid ? .notText : .unknown
+    }
+
     @MainActor
     static func probeFrontmost() -> PasteTargetKind {
         let (kind, role, focus) = readFocus()
@@ -149,7 +155,15 @@ enum PasteTargetProbe {
                                              deadline: deadline, focusedWindow: focusedWindow)
         }
         let samePid = systemWidePid.map { $0 == frontmostPid } ?? true
-        let kind = combine(frontmost: frontmost.kind, systemWide: systemWide?.kind, samePid: samePid)
+        let rawKind = combine(frontmost: frontmost.kind, systemWide: systemWide?.kind, samePid: samePid)
+        let kind = validateFrontmostStability(
+            kind: rawKind,
+            initialPid: frontmostPid,
+            currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
+        if rawKind == .notText, kind == .unknown {
+            return (.unknown, nil, "focus_changed")
+        }
         let onDesktop = kind == .notText
             && isFinderDesktop(bundleID: application.bundleIdentifier, focusedWindow: windowAnswer ?? nil)
         let focus = onDesktop ? "desktop" : systemWide == nil ? "unread" : (samePid ? "frontmost" : "other_app")

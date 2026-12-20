@@ -764,9 +764,9 @@ struct IndicatorFrameSizeTests {
     @Test("the hold hint shows at most once a minute")
     func holdHintThrottles() {
         var throttle = HoldHintThrottle()
-        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
-        let shown = [0, 30, 61, 100].map { throttle.shouldShow(now: t0.addingTimeInterval($0)) }
-        #expect(shown == [true, false, true, false])
+        let t0 = ContinuousClock.now
+        let shown = [0, 30, 59, 60, 100].map { throttle.shouldShow(now: t0.advanced(by: .seconds($0))) }
+        #expect(shown == [true, false, false, true, false])
     }
 
     @Test("Didn't catch that widens the plain pill to 128 and keeps still under Reduce Motion")
@@ -844,6 +844,14 @@ struct IndicatorFrameSizeTests {
         #expect(P.instructionFontSize == 13 && P.messageFontSize == 12)
         #expect(P.rowFontSize == 13 && P.metadataFontSize == 11)
         #expect(P.menuHeight(rows: 3) == P.menuPadding * 2 + P.menuHeaderHeight + 3 * 32)
+        // Only a successful clipboard write marks a recent row as Copied.
+        model.presentCopied(text: "current", recent: [.init(text: "first", age: "1m ago")])
+        model.copyText = { _ in false }
+        model.copyRecent(at: 0)
+        #expect(model.copiedRow == nil)
+        model.copyText = { _ in true }
+        model.copyRecent(at: 0)
+        #expect(model.copiedRow == 0)
     }
 
     @Test("the hold hint names the configured key and badges its symbol")
@@ -1256,6 +1264,7 @@ struct FloatingIndicatorPointerInteractionTests {
         config.hasCompletedOnboarding = true
         config.soundEnabled = false
         config.enableScreenContext = false
+        config.enablePostProcessor = false
         config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
         config.indicatorAnchor = .bottomLeading
         configStore.save(config)
@@ -1996,6 +2005,8 @@ struct FloatingIndicatorPointerInteractionTests {
             return [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
         }
         for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
+                           ("ef4444", NSColor.black),
+                           ("8b5cf6", NSColor.black),
                            ("1e1e2e", NSColor.white)] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let store = makeTestConfigStore(supportDirectory: directory)
@@ -2035,11 +2046,11 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(indicator.isShowingNothingHeard)
         indicator.setDictationState(.preparing, config: config)
         #expect(!indicator.isShowingNothingHeard)
-        #expect(indicator.currentFrame?.size == NSSize(width: 64, height: 22), "A fresh pill for the new press")
+        #expect(indicator.currentFrame?.size == NSSize(width: 76, height: 22), "A fresh pill for the new press")
         // The retired message's timer must not end the new dictation.
         try await Task.sleep(for: .milliseconds(1700))
         #expect(indicator.state == .preparing)
-        #expect(indicator.currentFrame?.size == NSSize(width: 64, height: 22))
+        #expect(indicator.currentFrame?.size == NSSize(width: 76, height: 22))
     }
 
     @MainActor
@@ -2090,6 +2101,51 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.setDictationState(.idle, config: config)
         indicator.showCopiedCard(text: "Copied words", recent: [])
         #expect(!indicator.canShowHoldHint, "The Copied card keeps its place")
+    }
+
+    @MainActor
+    @Test("notch Copied and hold-hint statuses survive idle refreshes and release payload on end")
+    func notchStatusSurvivesIdleRefreshAndReleasesPayload() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .notch
+        config.showFloatingIndicator = false
+        store.save(config)
+        let notch = NotchIndicatorController(resolveGeometry: { s in
+            NotchIndicatorGeometry(cutout: CGRect(x: s.frame.midX - 90, y: s.frame.maxY - 32, width: 180, height: 32), wingWidth: 110)
+        })
+        let indicator = FloatingIndicatorController(configStore: store, notchIndicator: notch)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.setDictationState(.idle, config: config)
+
+        indicator.showCopiedCard(text: "Private words", recent: [(text: "Prev", age: "1m ago")])
+        #expect(notch.status == .copied)
+        #expect(indicator.hasCopiedCardContentForTesting)
+        let copiedDeadline = try #require(notch.statusDismissAt)
+        indicator.ensureVisible(config: config)
+        indicator.setState(.idle, config: config)
+        #expect(notch.status == .copied)
+        #expect(notch.statusDismissAt == copiedDeadline)
+        #expect(indicator.hasCopiedCardContentForTesting)
+        notch.hide()
+        #expect(!indicator.hasCopiedCardContentForTesting)
+
+        indicator.showCopiedCard(text: "Replaced words", recent: [])
+        #expect(indicator.hasCopiedCardContentForTesting)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(!indicator.hasCopiedCardContentForTesting)
+        indicator.setDictationState(.idle, config: config)
+
+        indicator.showHoldHint(keyLabel: "Right ⌥")
+        #expect(notch.status == .hint)
+        let hintDeadline = try #require(notch.statusDismissAt)
+        indicator.ensureVisible(config: config)
+        indicator.setState(.idle, config: config)
+        #expect(notch.status == .hint)
+        #expect(notch.statusDismissAt == hintDeadline)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(notch.status != .hint)
     }
 
     @MainActor

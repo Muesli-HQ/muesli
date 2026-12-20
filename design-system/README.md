@@ -151,8 +151,8 @@ keeps one shape from key press to dismissal, on both surfaces:
   on Red and Purple). Speech stays #89B4FA only when the mark is white and blue
   reaches 3:1 on the surface; otherwise voiced dots use the mark colour. The
   quiet cancel mark (45%) and silent dots (35%) strengthen until they reach
-  3:1; Classic idle hotkey cue (78%) and hover prompt (75%) strengthen until
-  they reach 4.5:1.
+  3:1; Classic idle hotkey cue (78%), hover prompt (75%) and plain-pill message
+  text (92%) strengthen until they reach 4.5:1.
 - **Controls.** Holding shows dots only. The held pill ignores clicks, and Esc
   cancels. Hands-free adds cancel (✕, 10pt frame 6pt from the left) and finish
   (a 14pt disc with a check in the recording colour, 4pt from the right). The

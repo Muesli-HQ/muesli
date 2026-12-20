@@ -1955,6 +1955,8 @@ struct NotchIndicatorTests {
         let readsWhileRecording = powerReads
         #expect(readsWhileRecording > 0)
 
+        var ended: [NotchStatus] = []
+        notch.onStatusEnded = { ended.append($0) }
         #expect(notch.show(on: screen, title: "muesli", detail: "", recording: false,
             paused: false, meeting: false, handsFree: false, active: false, icon: NSImage(),
             accent: .systemBlue, plainDictation: true))
@@ -1967,5 +1969,10 @@ struct NotchIndicatorTests {
         notch.hide()
         #expect(!notch.plainDictation)
         #expect(!notch.freezesPlainWaveform)
+
+        // Status end callback fires on hide().
+        #expect(notch.showStatus(on: screen, kind: .copied, message: "hello", duration: 6))
+        notch.hide()
+        #expect(ended == [.copied])
     }
 }

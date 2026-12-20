@@ -228,6 +228,8 @@ final class NotchIndicatorController {
     /// Keeps the last rendered dots frozen (without sampling mic levels)
     /// while a finished plain dictation fades out.
     private(set) var freezesPlainWaveform = false
+    /// Fired when a `NotchStatus` ends (hidden, expired, or replaced).
+    var onStatusEnded: ((NotchStatus) -> Void)?
     private var activationID = 0
     private var completionID = 0
     private var dismissActivity: DispatchWorkItem?
@@ -464,6 +466,7 @@ final class NotchIndicatorController {
         onQuillDismiss = nil
         onQuillFollowUp = nil
         requiresReview = false
+        let previousStatus = self.status
         let wasPlain = self.plainDictation && (self.visibility.active || self.freezesPlainWaveform)
         self.status = status
         statusDismissAt = nil
@@ -532,6 +535,9 @@ final class NotchIndicatorController {
             }
         }
         refreshMenuBarClearance(on: screen)
+        if let previousStatus, status != previousStatus {
+            onStatusEnded?(previousStatus)
+        }
         logPresentation("show")
         scheduleDismissal()
         return true
@@ -606,6 +612,7 @@ final class NotchIndicatorController {
     /// so a new activity builds a fresh one instead of racing the fade.
     func hide(reason: String = #function, fadingOut: Bool = false) {
         cancelRecordingPanelCheck()
+        let endedStatus = status
         waveformActivity = nil
         plainDictation = false
         freezesPlainWaveform = false
@@ -644,11 +651,13 @@ final class NotchIndicatorController {
                 retiring.contentView = nil
                 retiring.close()
             }
+            if let endedStatus { onStatusEnded?(endedStatus) }
             return
         }
         panel?.orderOut(nil)
         // Releasing the hosted view cancels waveform/activation tasks while hidden.
         panel?.contentView = nil
+        if let endedStatus { onStatusEnded?(endedStatus) }
     }
 
     /// Geometry-only update: retain the result, disclosure state, callbacks and

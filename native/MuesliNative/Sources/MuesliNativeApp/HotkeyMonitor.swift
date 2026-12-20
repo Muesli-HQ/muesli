@@ -176,6 +176,8 @@ final class HotkeyMonitor {
     private var lastTapWasShort = false
     /// System-wide input counts when the target key went down.
     private var tapInputCounts: [UInt32] = []
+    /// Another modifier pressed after the target key went up during a tap report wait.
+    private var interruptedByModifier = false
     /// A hold-to-talk combination press that can still end as a quick tap: it
     /// was a fresh press, not the press that stops a hands-free session.
     private var combinationTapCandidate = false
@@ -604,6 +606,7 @@ final class HotkeyMonitor {
         guard !combinationKeyDown else { return }
         combinationTapCandidate = !toggleActive
         tapInputCounts = inputEventCounts()
+        interruptedByModifier = false
         combinationKeyDown = true
         targetKeyDown = true
         otherKeyPressed = false
@@ -802,6 +805,7 @@ final class HotkeyMonitor {
                     otherKeyPressed = false
                     prepared = false
                     tapInputCounts = inputEventCounts()
+                    interruptedByModifier = false
 
                     // If in toggle mode, stop it on next key press
                     if toggleActive {
@@ -907,6 +911,11 @@ final class HotkeyMonitor {
             } else if wasArmed {
                 onCancel?()
             }
+        } else if !targetKeyDown && !toggleActive && isModifierDown(keyCode: keyCode, flags: flags) {
+            // Another modifier went down after the tap released: not a clean tap.
+            interruptedByModifier = true
+            shortTapWorkItem?.cancel()
+            shortTapWorkItem = nil
         }
     }
 
@@ -1021,8 +1030,8 @@ final class HotkeyMonitor {
         shortTapInterruptions.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
     }
 
-    /// No key, click or scroll anywhere since the target key went down.
-    private var tapStayedClean: Bool { inputEventCounts() == tapInputCounts }
+    /// No key, click, scroll or follow-up modifier anywhere since the target key went down.
+    private var tapStayedClean: Bool { !interruptedByModifier && inputEventCounts() == tapInputCounts }
 
     /// A prepared tap has already cancelled; report it once no double-tap follows.
     private func scheduleShortTapReport() {

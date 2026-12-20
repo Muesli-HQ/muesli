@@ -106,7 +106,7 @@ final class IndicatorCardModel {
         return color
     }
 
-    @ObservationIgnored var copyText: (String) -> Void = { _ in }
+    @ObservationIgnored var copyText: (String) -> Bool = { _ in true }
     @ObservationIgnored var onLayoutChange: () -> Void = {}
     @ObservationIgnored var onClose: () -> Void = {}
     @ObservationIgnored var onHover: (Bool) -> Void = { _ in }
@@ -157,7 +157,7 @@ final class IndicatorCardModel {
 
     func copyRecent(at index: Int) {
         guard recent.indices.contains(index) else { return }
-        copyText(recent[index].text)
+        guard copyText(recent[index].text) else { return }
         copiedRow = index
     }
 
@@ -255,8 +255,8 @@ final class IndicatorCardPanel {
         self.now = now
         self.schedule = schedule
         model.copyText = { [weak self] text in
-            guard let self else { return }
-            _ = PasteController.copyToClipboard(text, pasteboard: self.pasteboard)
+            guard let self else { return false }
+            return PasteController.copyToClipboard(text, pasteboard: self.pasteboard)
         }
         model.onLayoutChange = { [weak self] in self?.applyLayout() }
         model.onClose = { [weak self] in self?.dismiss() }
@@ -393,7 +393,7 @@ final class IndicatorCardPanel {
         panel.isReleasedWhenClosed = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.isMovable = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         let hosting = IndicatorCardHostingView(rootView: IndicatorCardView(model: model))
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting

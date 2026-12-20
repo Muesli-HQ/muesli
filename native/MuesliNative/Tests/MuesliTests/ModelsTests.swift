@@ -3948,6 +3948,24 @@ struct HotkeyMonitorTests {
         }
     }
 
+    @Test("another modifier pressed after a quick tap withdraws its delayed report")
+    @MainActor
+    func modifierBeforeDelayedReportWithdrawsIt() {
+        for release in [0.1, 0.2] {
+            let scheduler = ManualHotkeyScheduler()
+            let (monitor, events) = makeShortTapMonitor(scheduler)
+            monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+            scheduler.advance(by: release)
+            monitor.handleFlagsChanged(keyCode: 61, flags: [])
+            #expect(!events().contains("shortTap"))
+            // Left Shift pressed right after Right Option released.
+            monitor.handleFlagsChanged(keyCode: 56, flags: .shift)
+            scheduler.advance(by: 1)
+            #expect(!events().contains("shortTap"))
+            #expect(events().filter { $0 == "cancel" }.count == 1)
+        }
+    }
+
     @Test("low trigger threshold starts quickly when double-tap is disabled")
     @MainActor
     func lowTriggerThresholdStartsQuicklyWhenDoubleTapDisabled() {

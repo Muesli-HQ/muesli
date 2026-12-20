@@ -16158,18 +16158,20 @@ public final class MuesliController: NSObject {
     }
 
     /// `ensureDictationBackendReady`'s verdict on the speech backend for a plain
-    /// dictation, without its notices or model preparation: a hosted provider
-    /// needs its credentials, a local backend must have finished warming up.
+    /// dictation, using only in-memory readiness so the hotkey callback never
+    /// touches the Keychain or disk.
     private var dictationBackendCouldStart: Bool {
         guard !isDictationTestMode else { return true }
-        guard HostedDictationActivationPolicy.blockingMessage(
-            provider: selectedDictationProvider,
-            openAIAPIKey: resolvedOpenAIAPIKey(),
-            openRouterAPIKey: openRouterAuth.resolvedAPIKey(legacyAPIKey: config.openRouterAPIKey),
-            openRouterModel: config.openRouterDictationModel,
-            requiresTranscript: true
-        ) == nil else { return false }
-        return selectedDictationProvider.isHosted || dictationBackendReadiness.allowsDictation
+        switch selectedDictationProvider {
+        case .local:
+            return dictationBackendReadiness.allowsDictation
+        case .openAI:
+            return !resolvedOpenAIAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .openRouter:
+            let hasKey = appState.isOpenRouterAuthenticated
+                || !config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasKey && !OpenRouterTranscriptionClient.normalizedModel(config.openRouterDictationModel).isEmpty
+        }
     }
 
     /// A plain dictation finished without words. Call before the idle update.
@@ -16180,7 +16182,7 @@ public final class MuesliController: NSObject {
 
     private func showHoldHintIfIdle() {
         guard dictationState == .idle, !isInteractiveAudioActivityInProgress, !isMeetingRecording(),
-              indicator.canShowHoldHint, holdHintThrottle.shouldShow(now: Date()) else { return }
+              indicator.canShowHoldHint, holdHintThrottle.shouldShow() else { return }
         fputs("[muesli-native] dictation_hint=short_tap\n", stderr)
         indicator.showHoldHint(keyLabel: config.dictationHotkey.displayLabel)
     }

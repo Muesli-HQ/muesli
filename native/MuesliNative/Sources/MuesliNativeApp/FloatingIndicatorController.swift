@@ -393,6 +393,7 @@ final class FloatingIndicatorController: NSObject {
     private var silentDotOpacity: CGFloat = IndicatorWaveformDynamics.defaultSilentDotOpacity
     private var idleHotkeyCueOpacity: CGFloat = 0.78
     private var idleHoverPromptOpacity: CGFloat = 0.75
+    private var messageTextOpacity: CGFloat = 0.92
     private enum PointerClickTarget: Equatable {
         case none, cancelPreparing, cancelComputerUse, cancelDictation, stopToggleDictation
     }
@@ -445,6 +446,14 @@ final class FloatingIndicatorController: NSObject {
             guard let self, self.state == .recording, self.isToggleDictation || self.hasDictationOverlap else { return }
             self.onStopToggleDictation?()
         }
+        notchIndicator.onStatusEnded = { [weak self] ended in
+            guard let self else { return }
+            switch ended {
+            case .copied: self.copiedCardContent = nil
+            case .hint: self.holdHintKeyLabel = nil
+            default: break
+            }
+        }
         notchIndicator.onRecordingPanelUnavailable = { [weak self] in
             guard let self, self.state == .recording, let config = self.lastLoadedConfig else { return }
             self.recordingUsesFloatingFallback = true
@@ -482,6 +491,9 @@ final class FloatingIndicatorController: NSObject {
         if notchIndicator.refreshOutcomePlacement(on: NSScreen.main) { return true }
         guard let kind = notchIndicator.status, let message = notchIndicator.statusMessage else { return false }
         let duration = notchIndicator.statusDismissAt.map { max(0, $0.timeIntervalSinceNow) }
+        // Capture payloads before hide() fires onStatusEnded and clears them.
+        let preservedCopied = copiedCardContent
+        let preservedHintKey = holdHintKeyLabel
         notchIndicator.hide()
         switch kind {
         case .loading:
@@ -491,10 +503,10 @@ final class FloatingIndicatorController: NSObject {
         case .warning: showWarning(message, duration: duration ?? 0)
         case .success: showSuccess(message, duration: duration ?? 0)
         case .copied:
-            let content = copiedCardContent ?? (text: message, recent: [])
+            let content = preservedCopied ?? (text: message, recent: [])
             presentFloatingCopiedCard(text: content.text, recent: content.recent)
         case .hint:
-            showHoldHint(keyLabel: holdHintKeyLabel ?? feedbackConfiguration().dictationHotkey.displayLabel)
+            showHoldHint(keyLabel: preservedHintKey ?? feedbackConfiguration().dictationHotkey.displayLabel)
         case .nothingHeard:
             // Too brief to move: the message ends and the dictation leaves as usual.
             if nothingHeardWork != nil {
@@ -678,6 +690,9 @@ final class FloatingIndicatorController: NSObject {
     private var copiedCardOwnsPill = false
     private var copiedCardContent: (text: String, recent: [(text: String, age: String)])?
     var isShowingCopiedCard: Bool { copiedCardPanel?.isPresented == true }
+    #if DEBUG
+    var hasCopiedCardContentForTesting: Bool { copiedCardContent != nil }
+    #endif
     /// The hold-to-talk hint after a quick tap: a card beside the pill's place.
     private var holdHintPanel: IndicatorCardPanel?
     private var holdHintKeyLabel: String?
@@ -792,6 +807,7 @@ final class FloatingIndicatorController: NSObject {
         hoverExitWorkItem?.cancel()
         isHovered = false
         notchIndicator.hide()
+        copiedCardContent = (text: text, recent: recent)
         panel?.orderOut(nil)
         let card = copiedCardPanel ?? IndicatorCardPanel()
         copiedCardPanel = card
@@ -811,8 +827,8 @@ final class FloatingIndicatorController: NSObject {
     /// Retire the card without restoring the idle pill; the caller presents next.
     private func dismissCopiedCard() {
         copiedCardOwnsPill = false
-        guard let card = copiedCardPanel, card.isPresented else { return }
         copiedCardContent = nil
+        guard let card = copiedCardPanel, card.isPresented else { return }
         card.onDismiss = nil
         card.dismiss()
     }
@@ -943,8 +959,7 @@ final class FloatingIndicatorController: NSObject {
         Self.configureTextLabel(textLabel, forTranscript: false)
         textLabel.alignment = .center
         textLabel.font = AppFonts.font(size: Self.nothingHeardFontSize, weight: .regular)
-        textLabel.textColor = foreground.withAlphaComponent(IndicatorWaveformDynamics.readableOpacity(
-            0.92, foreground: foreground, surface: surface, minimumContrast: 4.5))
+        textLabel.textColor = foreground.withAlphaComponent(colors.messageTextOpacity)
         textLabel.stringValue = Self.nothingHeardTitle
         textLabel.toolTip = nil
         textLabel.setAccessibilityLabel(Self.nothingHeardTitle)
@@ -1508,8 +1523,17 @@ final class FloatingIndicatorController: NSObject {
             // The finished pill keeps "Didn't catch that" until it has been read.
             self.state = .idle
             compactTranscribing = false
+            compactTranscribingHandsFree = false
+            lastRecordingWasHandsFree = false
             insertionStopReason = nil
             updateMicrophoneStartupLabel(for: .idle)
+            lastLoadedConfig = config
+            return
+        } else if config.indicatorAnchor == .notch,
+                  notchIndicator.isVisible,
+                  notchIndicator.status == .copied || notchIndicator.status == .hint,
+                  !isMeetingRecording {
+            self.state = .idle
             lastLoadedConfig = config
             return
         }
@@ -1669,6 +1693,7 @@ final class FloatingIndicatorController: NSObject {
         silentDotOpacity = colors.silentDotOpacity
         idleHotkeyCueOpacity = colors.idleHotkeyCueOpacity
         idleHoverPromptOpacity = colors.idleHoverPromptOpacity
+        messageTextOpacity = colors.messageTextOpacity
 
         // The bars persist from preparing through compact transcribing; only
         // their motion changes. Every other exit from those states retires them.
