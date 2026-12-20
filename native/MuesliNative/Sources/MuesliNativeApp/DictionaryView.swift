@@ -630,8 +630,9 @@ struct DictionaryEntryEditor: View {
                 saveError = error
                 return
             }
-        } else {
-            controller.addCustomWord(entry)
+        } else if let error = controller.addCustomWord(entry) {
+            saveError = error
+            return
         }
         dismiss()
     }

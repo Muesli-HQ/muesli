@@ -1476,9 +1476,10 @@ struct MeetingSummaryBackendTests {
 
     @Test("all options listed")
     func allOptions() {
-        #expect(MeetingSummaryBackendOption.all.count == 9)
+        #expect(MeetingSummaryBackendOption.all.count == 10)
         #expect(MeetingSummaryBackendOption.all.contains(.openAI))
         #expect(MeetingSummaryBackendOption.all.contains(.anthropic))
+        #expect(MeetingSummaryBackendOption.all.contains(.gemini))
         #expect(MeetingSummaryBackendOption.all.contains(.claudeCode))
         #expect(MeetingSummaryBackendOption.all.contains(.openRouter))
         #expect(MeetingSummaryBackendOption.all.contains(.chatGPT))
@@ -1491,6 +1492,7 @@ struct MeetingSummaryBackendTests {
     func backendStrings() {
         #expect(MeetingSummaryBackendOption.openAI.backend == "openai")
         #expect(MeetingSummaryBackendOption.anthropic.backend == "anthropic")
+        #expect(MeetingSummaryBackendOption.gemini.backend == "gemini")
         #expect(MeetingSummaryBackendOption.claudeCode.backend == "claude_code")
         #expect(MeetingSummaryBackendOption.openRouter.backend == "openrouter")
         #expect(MeetingSummaryBackendOption.ollama.backend == "ollama")
@@ -1502,6 +1504,7 @@ struct MeetingSummaryBackendTests {
     func resolvedValues() {
         #expect(MeetingSummaryBackendOption.resolved("chatgpt") == .chatGPT)
         #expect(MeetingSummaryBackendOption.resolved("anthropic") == .anthropic)
+        #expect(MeetingSummaryBackendOption.resolved("gemini") == .gemini)
         #expect(MeetingSummaryBackendOption.resolved("claude_code") == .claudeCode)
         #expect(MeetingSummaryBackendOption.resolved("openrouter") == .openRouter)
         #expect(MeetingSummaryBackendOption.resolved("ollama") == .ollama)
@@ -5386,6 +5389,7 @@ struct OpenAIDictationProviderTests {
     func providerResolution() {
         #expect(DictationProvider.resolved("local") == .local)
         #expect(DictationProvider.resolved("openAI") == .openAI)
+        #expect(DictationProvider.resolved("gemini") == .gemini)
         #expect(DictationProvider.resolved("openRouter") == .openRouter)
         #expect(DictationProvider.resolved(nil) == .local)
         #expect(DictationProvider.resolved("bogus") == .local)
