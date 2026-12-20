@@ -94,6 +94,14 @@ public enum GeminiAPIRequest {
         return try extractText(from: json)
     }
 
+    public static let blockedFinishReasons: Set<String> = [
+        "SAFETY",
+        "RECITATION",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+    ]
+
     public static func extractText(from json: [String: Any]) throws -> String? {
         if let interactionText = try extractInteractionText(from: json) {
             return interactionText
@@ -103,6 +111,12 @@ public enum GeminiAPIRequest {
             let finishReason = (first["finishReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if finishReason == "MAX_TOKENS" || finishReason == "CONTINUATION" {
                 throw MeetingSummaryOutputPolicy.OutputError.outputLimitReached
+            }
+            if let finishReason, blockedFinishReasons.contains(finishReason) {
+                throw MeetingSummaryOutputPolicy.OutputError.provider(
+                    type: finishReason,
+                    message: "Gemini stopped generation (\(finishReason))."
+                )
             }
             if let content = first["content"] as? [String: Any],
                let parts = content["parts"] as? [[String: Any]] {
@@ -127,13 +141,6 @@ public enum GeminiAPIRequest {
                 if !audioTranscriptionParts.isEmpty {
                     return audioTranscriptionParts.joined(separator: " ")
                 }
-            }
-            if let finishReason,
-               ["SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"].contains(finishReason) {
-                throw MeetingSummaryOutputPolicy.OutputError.provider(
-                    type: finishReason,
-                    message: "Gemini stopped generation (\(finishReason))."
-                )
             }
             return nil
         }

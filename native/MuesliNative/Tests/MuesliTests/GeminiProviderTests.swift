@@ -147,6 +147,31 @@ struct GeminiProviderTests {
             _ = try GeminiAPIRequest.extractText(from: blockedPayload)
         }
 
+        for reason in GeminiAPIRequest.blockedFinishReasons {
+            let blockedCandidateWithText = Data("""
+            {
+              "candidates": [
+                {
+                  "finishReason": "\(reason)",
+                  "content": {
+                    "parts": [
+                      { "text": "Partial blocked output that must not be returned" }
+                    ]
+                  }
+                }
+              ]
+            }
+            """.utf8)
+            do {
+                _ = try GeminiAPIRequest.extractText(from: blockedCandidateWithText)
+                Issue.record("Expected blocked finishReason \(reason) to throw even when parts contain text")
+            } catch MeetingSummaryOutputPolicy.OutputError.provider(let type, _) {
+                #expect(type == reason)
+            } catch {
+                Issue.record("Expected OutputError.provider for \(reason), got \(error)")
+            }
+        }
+
         let audioTranscriptionPayload = Data("""
         {
           "candidates": [
@@ -686,5 +711,83 @@ struct GeminiProviderTests {
             claudeCodeAuthStatus: nil,
             hasResolvedEnvironmentKey: true
         ))
+    }
+
+    @Test("OpenAI file transcription chunks audio cleanly and cancels on failure")
+    func openAIFileTranscriptionChunkingAndCancellation() async throws {
+        let samples: [Float] = (0..<100).map { Float($0) / 100.0 }
+        var referenceEncoder = OpenAIRealtimePCMEncoder()
+        let expectedPCM = referenceEncoder.encode(samples)
+
+        let appended = OSAllocatedUnfairLock(initialState: Data())
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+
+        let text = try await OpenAITranscriptionClient.transcribeSamples(
+            samples,
+            chunkSize: 30,
+            start: { started.withLock { $0 = true } },
+            append: { chunk in appended.withLock { $0.append(chunk) } },
+            finish: { "  Hello hosted CLI  " },
+            cancel: { cancelled.withLock { $0 = true } }
+        )
+
+        #expect(started.withLock { $0 })
+        #expect(!cancelled.withLock { $0 })
+        #expect(appended.withLock { $0 } == expectedPCM)
+        #expect(text == "Hello hosted CLI")
+
+        let errorCancelled = OSAllocatedUnfairLock(initialState: false)
+        await #expect(throws: OpenAITranscriptionError.self) {
+            _ = try await OpenAITranscriptionClient.transcribeSamples(
+                samples,
+                chunkSize: 30,
+                start: {},
+                append: { _ in throw OpenAITranscriptionError.server(message: "bad chunk") },
+                finish: { "unused" },
+                cancel: { errorCancelled.withLock { $0 = true } }
+            )
+        }
+        #expect(errorCancelled.withLock { $0 })
+
+        await #expect(throws: OpenAITranscriptionError.self) {
+            _ = try await OpenAITranscriptionClient.transcribeSamples(
+                [],
+                start: {},
+                append: { _ in },
+                finish: { "unused" },
+                cancel: {}
+            )
+        }
+    }
+
+    @Test("HostedFileTranscriber validates missing keys and models before network access")
+    func hostedFileTranscriberValidation() async throws {
+        let unusedURL = URL(fileURLWithPath: "/tmp/nonexistent-hosted-audio.wav")
+        for provider in [HostedFileTranscriptionProvider.gemini, .openAI, .openRouter] {
+            do {
+                _ = try await HostedFileTranscriber.transcribe(
+                    wavURL: unusedURL,
+                    provider: provider,
+                    apiKey: "   ",
+                    model: "gemini-transcribe-1"
+                )
+                Issue.record("Expected missingAPIKey for \(provider)")
+            } catch let error as HostedFileTranscriptionError {
+                #expect(error == .missingAPIKey(provider))
+            }
+        }
+
+        do {
+            _ = try await HostedFileTranscriber.transcribe(
+                wavURL: unusedURL,
+                provider: .openRouter,
+                apiKey: "sk-or-test",
+                model: "   "
+            )
+            Issue.record("Expected missingModel for OpenRouter")
+        } catch let error as HostedFileTranscriptionError {
+            #expect(error == .missingModel(.openRouter))
+        }
     }
 }

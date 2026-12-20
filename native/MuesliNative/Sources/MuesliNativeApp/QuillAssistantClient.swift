@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 
 /// Reuses credentials and wire adapters, with an ephemeral Quill-specific config snapshot.
 /// No meeting settings or provider selections are mutated.
@@ -66,8 +67,12 @@ enum QuillAssistantClient {
             guard let candidates = json["candidates"] as? [[String: Any]], let first = candidates.first,
                   let content = first["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else { throw QuillAssistantError.invalidResponse }
-            let finishReason = first["finishReason"] as? String
-            guard finishReason != "MAX_TOKENS", finishReason != "CONTINUATION" else { throw QuillAssistantError.invalidResponse }
+            let finishReason = (first["finishReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard finishReason != "MAX_TOKENS",
+                  finishReason != "CONTINUATION",
+                  finishReason.map({ !GeminiAPIRequest.blockedFinishReasons.contains($0) }) ?? true else {
+                throw QuillAssistantError.invalidResponse
+            }
             let calls = parts.compactMap { $0["functionCall"] as? [String: Any] }
             if calls.isEmpty {
                 let text = parts.compactMap { part -> String? in
