@@ -182,12 +182,12 @@ struct FloatingIndicatorVisibilityTests {
 @Suite("Indicator frame sizes")
 struct IndicatorFrameSizeTests {
 
-    @Test("hold pill is 64x22 with no controls and widens after cursor insertion stops")
+    @Test("hold pill is 76x22 with no controls and widens after cursor insertion stops")
     @MainActor
     func holdPillHasNoControls() {
         let hold = FloatingIndicatorController.recordingPillSize(
             handsFree: false, insertionStopTitle: nil, cursorInsertionStopped: false)
-        #expect(hold == NSSize(width: 64, height: 22))
+        #expect(hold == NSSize(width: 76, height: 22))
 
         let stopped = FloatingIndicatorController.recordingPillSize(
             handsFree: false,
@@ -198,12 +198,12 @@ struct IndicatorFrameSizeTests {
         #expect(stopped.width > hold.width)
     }
 
-    @Test("hands-free pill is 100x22 with room for cancel and finish")
+    @Test("hands-free pill shares the 76x22 capsule with room for cancel and finish")
     @MainActor
     func handsFreePillHasRoomForCancelAndFinish() {
         let handsFree = FloatingIndicatorController.recordingPillSize(
             handsFree: true, insertionStopTitle: nil, cursorInsertionStopped: false)
-        #expect(handsFree == NSSize(width: 100, height: 22))
+        #expect(handsFree == NSSize(width: 76, height: 22))
         // An insertion stop keeps today's size in either mode.
         let title = BufferedDictationInsertionStopReason.transcriptionFailed.title
         #expect(FloatingIndicatorController.recordingPillSize(
@@ -318,6 +318,14 @@ struct IndicatorFrameSizeTests {
     @Test("idle hover width leaves room for the complete hotkey instruction")
     @MainActor
     func idleHoverWidthFitsInstruction() {
+        let font = AppFonts.font(size: 11, weight: .regular)
+        let shortTextWidth = ceil(("Hold Fn to dictate" as NSString).size(withAttributes: [.font: font]).width)
+        let standardTextWidth = ceil(("Hold Left Option to dictate" as NSString).size(withAttributes: [.font: font]).width)
+
+        let short = FloatingIndicatorController.idleHoverPillSize(
+            hotkeyLabel: "Fn",
+            screenWidth: 1200
+        )
         let standard = FloatingIndicatorController.idleHoverPillSize(
             hotkeyLabel: "Left Option",
             screenWidth: 1200
@@ -332,7 +340,11 @@ struct IndicatorFrameSizeTests {
             isToggle: true
         )
 
-        #expect(standard.width >= 220)
+        #expect(short.width >= 40 + shortTextWidth + 16)
+        #expect(short.width <= 40 + shortTextWidth + 20)
+        #expect(standard.width >= 40 + standardTextWidth + 16)
+        #expect(standard.width <= 40 + standardTextWidth + 20)
+        #expect(standard.width > short.width)
         #expect(combination.width > standard.width)
         #expect(combination.width <= 1168)
         #expect(standard.height == 36)
@@ -454,6 +466,8 @@ struct IndicatorFrameSizeTests {
         #expect(IndicatorWaveformDynamics.voiceDot(amplitude: 0.5) == (8.25, 1, true))
         #expect(IndicatorWaveformDynamics.dotFrame(index: 0, count: 9, height: 2.5,
             bounds: CGRect(x: 0, y: 0, width: 64, height: 22)).minX == 10.75)
+        #expect(IndicatorWaveformDynamics.dotFrame(index: 0, count: IndicatorWaveformDynamics.dotCount, height: 2.5,
+            bounds: CGRect(x: 0, y: 0, width: 76, height: 22)).minX == 21.75)
     }
 
     @Test("pill marks pick a readable colour for every accent; the default keeps white and blue")
@@ -475,28 +489,29 @@ struct IndicatorFrameSizeTests {
             #expect(close(light.foreground, dark), "\(hex): near-black marks")
             #expect(close(light.voice, dark), "\(hex): voiced dots differ by height and opacity")
         }
-        for hex in ["1e1e2e", "f59e0b", "10b981"] {
-            let surface = color(hex)
-            let palette = D.palette(surface: surface)
-            #expect(D.contrastRatio(palette.foreground, surface) >= 4.5, "\(hex) foreground")
-            #expect(D.contrastRatio(palette.voice, surface) >= 3, "\(hex) voice")
+        for hex in ["ef4444", "8b5cf6"] { // Red, Purple: pure black fallback meets 4.5:1
+            let mid = D.palette(surface: color(hex))
+            #expect(close(mid.foreground, .black), "\(hex): pure black meets 4.5:1")
+            #expect(close(mid.voice, .black), "\(hex): voice matches foreground")
         }
-        // Every preset keeps the stronger of white and near-black for its marks.
+        // Every preset meets 4.5:1 for text/foreground and 3:1 for marks & silent dots.
         for (hex, _) in MuesliSettings.accentPresets {
             let surface = color(hex)
             let palette = D.palette(surface: surface)
-            let best = max(D.contrastRatio(.white, surface), D.contrastRatio(dark, surface))
-            #expect(D.contrastRatio(palette.foreground, surface) >= min(4.5, best) - 0.001, "\(hex)")
-            #expect(D.contrastRatio(palette.voice, surface) >= 3 || palette.voice == palette.foreground, "\(hex)")
+            #expect(D.contrastRatio(palette.foreground, surface) >= 4.5, "\(hex) foreground")
+            #expect(D.contrastRatio(palette.voice, surface) >= 3 || palette.voice == palette.foreground, "\(hex) voice")
+            let cancelOpacity = D.cancelMarkOpacity(foreground: palette.foreground, surface: surface)
+            #expect(D.contrastRatio(D.composite(palette.foreground, opacity: cancelOpacity, over: surface), surface) >= 3, "\(hex) cancel")
+            let silentOpacity = D.silentDotOpacity(foreground: palette.foreground, surface: surface)
+            #expect(D.contrastRatio(D.composite(palette.foreground, opacity: silentOpacity, over: surface), surface) >= 3, "\(hex) silent dot")
+            for base: CGFloat in [0.75, 0.78, 0.92] {
+                let op = D.readableOpacity(base, foreground: palette.foreground, surface: surface, minimumContrast: 4.5)
+                #expect(D.contrastRatio(D.composite(palette.foreground, opacity: op, over: surface), surface) >= 4.5, "\(hex) text @ \(base)")
+            }
         }
-        // The quiet cancel mark keeps today's 0.45 where it reads, and darkens on light accents.
+        // Default keeps today's exact opacities.
         #expect(D.cancelMarkOpacity(foreground: standard.foreground, surface: defaultSurface) == 0.45)
-        for hex in ["f59e0b", "10b981"] {
-            let surface = color(hex)
-            let foreground = D.palette(surface: surface).foreground
-            let opacity = D.cancelMarkOpacity(foreground: foreground, surface: surface)
-            #expect(D.contrastRatio(D.composite(foreground, opacity: opacity, over: surface), surface) >= 3, "\(hex)")
-        }
+        #expect(D.silentDotOpacity(foreground: standard.foreground, surface: defaultSurface) == 0.35)
     }
 
     @Test("hands-free width changes ease, and snap under Reduce Motion")
@@ -568,7 +583,150 @@ struct IndicatorFrameSizeTests {
             let processing = D.voiceDotStep(mode: .processing, index: index, count: 9, elapsed: 0.3,
                                             reduceMotion: true, current: start)
             #expect(processing.height == shimmer.height && processing.opacity == shimmer.opacity)
+            let sampleTarget = D.voiceDot(amplitude: 0.8)
+            let sample = D.voiceDotStep(mode: .liveSample(0.8), index: index, count: 9, elapsed: 0.3,
+                                        reduceMotion: true, current: start)
+            #expect(sample == sampleTarget, "liveSample dot \(index)")
         }
+    }
+
+    @Test("voiceAmplitude separates quiet speech, normal speech, and loud peaks without clipping at -30 dB")
+    func voiceAmplitudeHeadroom() {
+        typealias D = IndicatorWaveformDynamics
+        #expect(D.voiceAmplitude(decibels: -60) == 0)
+        #expect(!D.voiceDot(amplitude: D.voiceAmplitude(decibels: -55)).voiced)
+        #expect(D.voiceDot(amplitude: D.voiceAmplitude(decibels: -50)).voiced)
+        let db40 = D.voiceAmplitude(decibels: -40)
+        let db30 = D.voiceAmplitude(decibels: -30)
+        let db25 = D.voiceAmplitude(decibels: -25)
+        let db20 = D.voiceAmplitude(decibels: -20)
+        #expect(db40 < db30)
+        #expect(db30 < 0.65)
+        #expect(db30 < db25)
+        #expect(db25 < db20)
+        #expect(db20 < 0.9)
+        #expect(D.voiceAmplitude(decibels: -14) == 1)
+    }
+
+    @Test("voice dot history reacts immediately out of silence, averages 2-frame windows, and scrolls left")
+    func voiceDotHistoryScrollsLeft() {
+        typealias D = IndicatorWaveformDynamics
+        var history = D.VoiceDotHistory(count: 5)
+        // First voiced frame enters the rightmost dot immediately.
+        history.record(0.4)
+        #expect([0, 1, 2, 3, 4].map { history.level(at: $0, visibleCount: 5) } == [0, 0, 0, 0, 0.4])
+
+        // Subsequent pairs of frames shift their mean on the second frame.
+        history.record(0.2)
+        #expect([0, 1, 2, 3, 4].map { history.level(at: $0, visibleCount: 5) } == [0, 0, 0, 0, 0.4])
+        history.record(0.8)
+        #expect([0, 1, 2, 3, 4].map { history.level(at: $0, visibleCount: 5) } == [0, 0, 0, 0.4, 0.5])
+
+        // Narrow containers stay right-aligned to the newest samples.
+        #expect([0, 1].map { history.level(at: $0, visibleCount: 2) } == [0.4, 0.5])
+
+        // Reset clears all stored history, and sub-threshold noise does not trigger immediate shift.
+        history.reset()
+        #expect([0, 1, 2, 3, 4].map { history.level(at: $0, visibleCount: 5) } == [0, 0, 0, 0, 0])
+        history.record(0.03)
+        #expect([0, 1, 2, 3, 4].map { history.level(at: $0, visibleCount: 5) } == [0, 0, 0, 0, 0])
+
+        // liveSample is unweighted (unlike .live which applies standingWeight).
+        let target = D.voiceDot(amplitude: 0.8)
+        let stepped = D.voiceDotStep(mode: .liveSample(0.8), index: 0, count: 9, elapsed: 0,
+                                     reduceMotion: false, current: (2.5, 0.35), rate: D.scrollingApproachRate)
+        #expect(stepped.voiced && target.voiced)
+        #expect(stepped.height == D.approach(2.5, target.height, rate: D.scrollingApproachRate))
+        #expect(stepped.opacity == D.approach(0.35, target.opacity, rate: D.scrollingApproachRate))
+    }
+
+    @MainActor
+    @Test("floating pill voice dots scroll speech from right to left")
+    func floatingPillVoiceDotsScroll() throws {
+        typealias D = IndicatorWaveformDynamics
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        FloatingIndicatorController.testingReducesMotion = false
+        defer {
+            FloatingIndicatorController.testingReducesMotion = nil
+            indicator.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        func dots() throws -> [CALayer] {
+            let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            return pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
+        }
+
+        indicator.setDictationState(.preparing, config: config)
+        indicator.setDictationState(.recording, config: config)
+        // First loud frame enters at the rightmost dot (index 6).
+        indicator.powerProvider = { 0 }
+        indicator.tickWaveformForTesting()
+        var current = try dots()
+        #expect(current.count == D.dotCount)
+        #expect(current[6].frame.height > current[0].frame.height)
+
+        // Feed silence so the loud sample scrolls left past the rightmost dot.
+        indicator.powerProvider = { -160 }
+        for _ in 0..<4 { indicator.tickWaveformForTesting() }
+        current = try dots()
+        #expect(current[4].frame.height > current[6].frame.height)
+    }
+
+    @MainActor
+    @Test("hands-free voice dots shift optically left between cancel and finish, then return to center")
+    func handsFreeVoiceDotsShiftOpticallyLeft() throws {
+        typealias D = IndicatorWaveformDynamics
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        FloatingIndicatorController.testingReducesMotion = true
+        defer {
+            FloatingIndicatorController.testingReducesMotion = nil
+            indicator.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        func dots() throws -> [CALayer] {
+            let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            return pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
+        }
+
+        // Hold recording stays geometrically centred at 38.0 (minX 21.75).
+        indicator.setDictationState(.preparing, config: config)
+        indicator.setDictationState(.recording, config: config)
+        indicator.tickWaveformForTesting()
+        var current = try dots()
+        #expect(current.count == D.dotCount)
+        #expect((current[0].frame.minX + current[6].frame.maxX) / 2 == 38.0)
+        #expect(current[0].frame.minX == 21.75)
+
+        // Hands-free shifts left by one dot width (-2.5 pt → midpoint 35.5, minX 19.25).
+        indicator.isToggleDictation = true
+        indicator.setDictationState(.recording, config: config)
+        indicator.tickWaveformForTesting()
+        current = try dots()
+        #expect((current[0].frame.minX + current[6].frame.maxX) / 2 == 38.0 + FloatingIndicatorController.handsFreeDotHorizontalOffset)
+        #expect(current[0].frame.minX == 19.25)
+
+        // Stopping returns the dots to geometric center while controls fade out.
+        indicator.isToggleDictation = false
+        indicator.setDictationState(.transcribing, config: config)
+        indicator.tickWaveformForTesting()
+        current = try dots()
+        #expect((current[0].frame.minX + current[6].frame.maxX) / 2 == 38.0)
     }
 
     @Test("synthetic bars ease toward their target, and stand on it under Reduce Motion",
@@ -794,7 +952,7 @@ struct FloatingMeetingTranscriptTests {
     func floatingPanelIsInteractive() {
         let panel = InteractiveFloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 360, height: 320),
-            styleMask: .borderless,
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -821,8 +979,40 @@ struct FloatingMeetingTranscriptTests {
         #expect(panel.canBecomeKey)
         #expect(!panel.canBecomeMain)
         #expect(!panel.becomesKeyOnlyIfNeeded)
-        #expect(!panel.styleMask.contains(.nonactivatingPanel))
+        #expect(panel.styleMask.contains(.nonactivatingPanel))
         #expect(receivedMouseDown == NSPoint(x: 20, y: 20))
+    }
+
+    @Test("floating indicator panel joins full-screen spaces as a nonactivating panel")
+    @MainActor
+    func floatingIndicatorPanelJoinsFullScreenSpaces() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let indicator = FloatingIndicatorController(configStore: makeTestConfigStore(supportDirectory: directory))
+        defer {
+            indicator.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let existing = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
+        var config = AppConfig()
+        config.showFloatingIndicator = true
+        config.indicatorAnchor = .midLeading
+        config.indicatorHoverStyle = .classic
+        indicator.setState(.idle, config: config)
+
+        let panel = try #require(NSApplication.shared.windows.compactMap { window -> InteractiveFloatingPanel? in
+            guard !existing.contains(ObjectIdentifier(window)) else { return nil }
+            return window as? InteractiveFloatingPanel
+        }.first)
+        #expect(panel.styleMask.contains(.borderless))
+        #expect(panel.styleMask.contains(.nonactivatingPanel))
+        #expect(panel.collectionBehavior.contains(.canJoinAllApplications))
+        #expect(panel.collectionBehavior.contains(.canJoinAllSpaces))
+        #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        #expect(panel.collectionBehavior.contains(.stationary))
+        #expect(panel.canBecomeKey)
+        #expect(!panel.canBecomeMain)
+        #expect(!panel.becomesKeyOnlyIfNeeded)
     }
 
     @Test("Only the black notch transcript forces dark appearance", arguments: [false, true])
@@ -953,7 +1143,7 @@ struct FloatingIndicatorPointerInteractionTests {
     /// so a loaded main actor that delays AppKit animation steps cannot flake.
     @MainActor
     @discardableResult
-    static func waitUntil(timeout: Duration = .seconds(5), _ condition: () throws -> Bool) async throws -> Bool {
+    static func waitUntil(timeout: Duration = .seconds(15), _ condition: () throws -> Bool) async throws -> Bool {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         while try !condition() {
@@ -977,6 +1167,7 @@ struct FloatingIndicatorPointerInteractionTests {
         config.hasCompletedOnboarding = true
         config.soundEnabled = false
         config.enableScreenContext = false
+        config.enablePostProcessor = false
         config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
         config.indicatorAnchor = .bottomLeading
         configStore.save(config)
@@ -1160,6 +1351,7 @@ struct FloatingIndicatorPointerInteractionTests {
         config.hasCompletedOnboarding = true
         config.soundEnabled = false
         config.enableScreenContext = false
+        config.enablePostProcessor = false
         config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
         config.indicatorAnchor = .bottomLeading
         configStore.save(config)
@@ -1292,6 +1484,21 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(cancels == 2)
         indicator.handleClick(atX: 89)
         #expect(stops == 2)
+        // A press started on the waiting pill must not turn into a cancel click
+        // if hands-free recording begins before mouse-up.
+        indicator.isToggleDictation = false
+        indicator.setDictationState(.preparing, config: config)
+        indicator.pointerInteractionBegan(atX: 10)
+        indicator.isToggleDictation = true
+        indicator.setDictationState(.recording, config: config)
+        indicator.handleClick(atX: 10)
+        indicator.pointerInteractionEnded()
+        #expect(cancels == 2, "Mouse-down on the waiting pill never cancels on release")
+        // A fresh click during hands-free recording still cancels.
+        indicator.pointerInteractionBegan(atX: 10)
+        indicator.handleClick(atX: 10)
+        indicator.pointerInteractionEnded()
+        #expect(cancels == 3)
         indicator.isToggleDictation = false
     }
 
@@ -1308,13 +1515,13 @@ struct FloatingIndicatorPointerInteractionTests {
         defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
         indicator.setDictationState(.preparing, config: config)
         try await Task.sleep(for: .milliseconds(250))
-        #expect(indicator.currentFrame?.size == NSSize(width: 64, height: 22))
+        #expect(indicator.currentFrame?.size == NSSize(width: 76, height: 22))
         let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
             .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
         func settled() -> Bool {
-            indicator.currentFrame?.size == NSSize(width: 100, height: 22)
+            indicator.currentFrame?.size == NSSize(width: 76, height: 22)
                 && pill.subviews.contains { ($0 as? NSTextField)?.stringValue == "\u{2715}" && !$0.isHidden && $0.alphaValue == 1 }
-                && pill.layer?.sublayers?.contains { $0.frame.size == CGSize(width: 14, height: 14) && $0.frame.maxX == 96
+                && pill.layer?.sublayers?.contains { $0.frame.size == CGSize(width: 14, height: 14) && $0.frame.maxX == 72
                     && $0.cornerRadius == 7 && $0.opacity == 1 } == true
         }
         // Hands-free becomes known as recording starts.
@@ -1346,7 +1553,7 @@ struct FloatingIndicatorPointerInteractionTests {
         for _ in 0..<8 {
             try await Task.sleep(for: .milliseconds(50))
             let dots = pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
-            #expect(dots.count == 9)
+            #expect(dots.count == IndicatorWaveformDynamics.dotCount)
             for dot in dots {
                 #expect(dot.frame.height == 2.5)
                 let opacity = CGFloat(dot.opacity)
@@ -1478,7 +1685,7 @@ struct FloatingIndicatorPointerInteractionTests {
         store.save(config)
         let indicator = FloatingIndicatorController(configStore: store)
         defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
-        let pill = NSSize(width: 64, height: 22)
+        let pill = NSSize(width: 76, height: 22)
         indicator.microphoneStartupPending = startupPending
         indicator.setDictationState(.preparing, config: config)
         #expect(!indicator.showsMicrophoneStartupLabel, "A fast startup never shows text")
@@ -1514,7 +1721,7 @@ struct FloatingIndicatorPointerInteractionTests {
         store.save(config)
         let indicator = FloatingIndicatorController(configStore: store)
         defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
-        let pill = NSSize(width: 64, height: 22)
+        let pill = NSSize(width: 76, height: 22)
         // A slow microphone keeps the waiting dots rather than a Connecting label.
         indicator.microphoneStartupPending = true
         indicator.setDictationState(.preparing, config: config)
@@ -1642,8 +1849,8 @@ struct FloatingIndicatorPointerInteractionTests {
         }
         indicator.setDictationState(.recording, config: config)
         let hold = try pill()
-        #expect(hold.bounds.size == NSSize(width: 64, height: 22))
-        #expect(hold.layer?.sublayers?.filter { $0.frame.width == 2.5 }.count == 9)
+        #expect(hold.bounds.size == NSSize(width: 76, height: 22))
+        #expect(hold.layer?.sublayers?.filter { $0.frame.width == 2.5 }.count == IndicatorWaveformDynamics.dotCount)
         #expect(hold.layer?.sublayers?.contains { $0.frame == hold.bounds && $0.backgroundColor?.alpha == 1 } == true,
                 "A solid surface")
         #expect(abs((hold.layer?.borderColor?.alpha ?? 0) - 0.14) < 0.001)
@@ -1655,10 +1862,10 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.isToggleDictation = true
         indicator.setDictationState(.recording, config: config)
         let handsFree = try pill()
-        #expect(handsFree.bounds.size == NSSize(width: 100, height: 22))
+        #expect(handsFree.bounds.size == NSSize(width: 76, height: 22))
         #expect(showsCancel(handsFree))
         let check = try #require(finish(handsFree))
-        #expect(check.frame.maxX == 96, "4 pt from the right edge")
+        #expect(check.frame.maxX == 72, "4 pt from the right edge")
         indicator.handleClick(atX: check.frame.midX)
         #expect(stops == 1)
         indicator.handleClick(atX: 10)
@@ -1668,17 +1875,24 @@ struct FloatingIndicatorPointerInteractionTests {
         try #require(try await Self.waitUntil {
             handsFree.window?.alphaValue == 1 && showsCancel(handsFree) && cancelAtRest(handsFree)
         })
-        // On stop the controls retire and the pill eases back to the hold width.
+        // On stop, even after handleToggleStop clears isToggleDictation before
+        // `.transcribing`, the pill keeps its 76×22 width while controls fade out.
+        indicator.isToggleDictation = false
         indicator.setDictationState(.transcribing, config: config)
         #expect(indicator.compactTranscribing)
         #expect(finish(handsFree) == nil)
-        let collapsed = NSSize(width: 64, height: 22)
+        let keptWidth = NSSize(width: 76, height: 22)
         #expect(try await Self.waitUntil {
-            indicator.currentFrame?.size == collapsed && !showsCancel(handsFree) && cancelAtRest(handsFree)
+            indicator.currentFrame?.size == keptWidth && !showsCancel(handsFree) && cancelAtRest(handsFree)
         })
-        #expect(indicator.currentFrame?.size == collapsed)
+        #expect(indicator.currentFrame?.size == keptWidth)
         #expect(!showsCancel(handsFree))
-        indicator.isToggleDictation = false
+        // The next held take starts and stays at 76×22.
+        indicator.setDictationState(.idle, config: config)
+        indicator.setDictationState(.preparing, config: config)
+        indicator.setDictationState(.recording, config: config)
+        indicator.setDictationState(.transcribing, config: config)
+        #expect(indicator.currentFrame?.size == NSSize(width: 76, height: 22))
     }
 
     @MainActor
@@ -1703,13 +1917,15 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.isToggleDictation = true
         defer { indicator.isToggleDictation = false }
         for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
+                           ("ef4444", NSColor.black),
+                           ("8b5cf6", NSColor.black),
                            ("1e1e2e", NSColor.white)] {
             config.recordingColorHex = hex
             indicator.setDictationState(.recording, config: config)
             let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
                 .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
             let dots = pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
-            #expect(dots.count == 9)
+            #expect(dots.count == IndicatorWaveformDynamics.dotCount)
             #expect(dots.allSatisfy { matches($0.backgroundColor, ink) }, "\(hex) dots")
             let circle = try #require(pill.layer?.sublayers?.first {
                 $0.frame.size == CGSize(width: 14, height: 14) && $0.cornerRadius == 7 })

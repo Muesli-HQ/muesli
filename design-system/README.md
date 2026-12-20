@@ -118,29 +118,46 @@ Plain dictation (not Quill, Computer Use, meetings or dictation over a meeting)
 keeps one shape from key press to dismissal, on both surfaces:
 
 - **Surface.** The floating pill is the saved recording colour, fully opaque,
-  with a 1pt white 14% border. The Classic idle pill (44×28pt) uses the same
-  solid surface. Other work keeps the glass and tint. Derive the pill's colours
-  once per saved colour (`RecordingIndicatorColors`), never while drawing.
-- **Size.** Hold dictation is 64×22pt and hands-free 100×22pt. The pill eases
-  between the two in 0.14s, or snaps under Reduce Motion. An insertion stop
-  widens to its notice. Meetings, Quill and Computer Use keep the 76×22pt
-  five-bar pill.
-- **Dots.** Nine 2.5pt dots, 2.5pt apart. Silence is a 2.5pt dot at 35%.
-  Speech raises a dot to 2.5 + 11.5 × level pt (14pt at most) in #89B4FA.
-  While the microphone opens, the dots keep their silent height and fade
-  between 20% and 50%. While text is produced, a soft highlight sweeps across
-  the dots and back every 1.1s. Each frame moves 35% of the way to its target;
-  under Reduce Motion every dot is drawn at its target, and the sweep holds at
-  a fixed middle highlight.
-- **Light accents.** When white text on the recording colour falls below 4.5:1
-  and dark text reads better, marks and voiced dots use #1E1E2E. Speech stays
-  blue only where it reaches 3:1 on the surface, and otherwise uses the mark
-  colour. The quiet cancel mark starts at 45% and strengthens until it reaches
-  3:1.
+  with a 1pt white 14% border, inside a nonactivating panel
+  (`[.borderless, .nonactivatingPanel]`, joining all spaces and applications) so
+  it stays visible over full-screen spaces even when a muesli window is open.
+  The Classic idle pill (44×28pt) uses the same solid surface; its hover state
+  fits the icon and prompt tightly with symmetric padding (36pt high, no fixed
+  minimum width floor). Other work keeps the glass and tint. Derive the pill's
+  colours once per saved colour (`RecordingIndicatorColors`), never while drawing.
+- **Size.** Plain dictation uses one standardized 76×22pt capsule across
+  preparing, hold, hands-free and compact processing — matching the 76×22pt
+  five-bar pill used by meetings, Quill and Computer Use — with zero width
+  change as controls fade in or out in place. An insertion stop widens to its
+  notice.
+- **Dots.** Seven 2.5pt dots, 2.5pt apart (matching the notch). Silence is a
+  2.5pt dot starting at 35% opacity (strengthened to at least 3:1 on colored
+  accents). Speech uses a perceptual `-58dB` to `-14dB` gamma-1.5 curve
+  (`voiceAmplitude`), raising a dot to 2.5 + 11.5 × level pt (14pt at most) in
+  #89B4FA. Live samples feed a 2-frame averaged right-to-left scrolling ring
+  buffer (reacting on frame 1 out of silence), easing 45% toward their target
+  per 30Hz frame. During hands-free recording, the seven dots shift left by
+  2.5pt to sit optically centred between the thin cancel glyph and filled finish
+  disc, gliding back to centre when controls retire. While the microphone opens,
+  the dots keep their silent height and fade between 20% and 50% (floored to
+  stay readable on colored accents). While text is produced, a soft highlight
+  sweeps across the dots and back every 1.1s. Waiting and processing move 35% of
+  the way to their target per frame; under Reduce Motion live dots fall back to
+  the standing envelope, every dot is drawn directly at its target, the sweep
+  holds at a fixed middle highlight, and the hands-free offset snaps.
+- **Accent contrast.** White marks are used when white reaches 4.5:1 on the
+  recording colour (Default, Blue), #1E1E2E when it reaches 4.5:1 (Amber, Green,
+  Pink), and otherwise pure black or white — whichever contrasts more (pure black
+  on Red and Purple). Speech stays #89B4FA only when the mark is white and blue
+  reaches 3:1 on the surface; otherwise voiced dots use the mark colour. The
+  quiet cancel mark (45%) and silent dots (35%) strengthen until they reach
+  3:1; Classic idle hotkey cue (78%) and hover prompt (75%) strengthen until
+  they reach 4.5:1.
 - **Controls.** Holding shows dots only. The held pill ignores clicks, and Esc
-  cancels. Hands-free adds cancel (✕) at the left and finish (a 14pt disc with
-  a check in the recording colour) at the right. The left 30pt cancels and
-  the rest of the pill finishes. Controls fade in and out over 0.12s.
+  cancels. Hands-free adds cancel (✕, 10pt frame 6pt from the left) and finish
+  (a 14pt disc with a check in the recording colour, 4pt from the right). The
+  left 30pt cancels and the rest of the pill finishes. Controls fade in and out
+  in place over 0.12s without resizing the pill.
 - **Timing.** The pill fades in over 0.09s. When finished, it fades over 0.16s
   and shrinks to 94%; it does not shrink under Reduce Motion. Plain dictation
   keeps its waiting dots however long the microphone takes. Quill, Computer
@@ -148,14 +165,15 @@ keeps one shape from key press to dismissal, on both surfaces:
   and at once if startup becomes pending later than that.
 
 In the notch, plain dictation shows the muesli mark (opens Home) in the left
-wing and seven voice dots in the right wing. The dots behave like the pill's,
-in white and blue. Hands-free adds cancel at the left wing's outer edge and
-finish at the right wing's outer edge. Each has its own full-height target,
-28pt wide and 2pt in from the edge; Home's target starts where cancel's ends,
-and the dots end where finish's target starts. A crowded wing keeps cancel in
-its menu, and finish fills the right wing. The edge light uses the recording
-colour, or the default accent blue while the recording colour is the default
-`1e1e2e`.
+wing and seven voice dots in the right wing. The dots share the pill's
+scrolling `-58dB` to `-14dB` history (standing under Reduce Motion), in white
+and blue, and freeze their last frame while fading out. Hands-free adds cancel
+at the left wing's outer edge and finish at the right wing's outer edge. Each
+has its own full-height target, 28pt wide and 2pt in from the edge; Home's
+target starts where cancel's ends, and the dots end where finish's target
+starts. A crowded wing keeps cancel in its menu, and finish fills the right
+wing. The edge light uses the recording colour, or the default accent blue while
+the recording colour is the default `1e1e2e`.
 
 ### Dictation feedback
 

@@ -980,7 +980,7 @@ struct NotchIndicatorTests {
             let indicator = FloatingIndicatorController(
                 configStore: ConfigStore(supportDirectory: directory), notchIndicator: notch,
                 makePanel: { frame in
-                    let panel = InteractiveFloatingPanel(contentRect: frame, styleMask: .borderless,
+                    let panel = InteractiveFloatingPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
                     fallback = panel
                     return panel
@@ -1938,5 +1938,34 @@ struct NotchIndicatorTests {
             #expect(!row.contains("C") && !row.contains("F"))
             #expect(Set(row.indices.filter { row[$0] == "H" }) == Set(7..<71))
         }
+    }
+
+    @Test("Finished plain dictation keeps frozen dots until hide completes without sampling power")
+    @MainActor
+    func plainNotchFreezesDotsOnExit() async throws {
+        let screen = try #require(NSScreen.main)
+        var powerReads = 0
+        let notch = makeNotch()
+        notch.powerProvider = { powerReads += 1; return -30 }
+        defer { notch.hide() }
+        #expect(notch.show(on: screen, title: "Listening", detail: "", recording: true,
+            paused: false, meeting: false, handsFree: false, active: true, icon: NSImage(),
+            accent: .systemBlue, plainDictation: true))
+        try await Task.sleep(for: .milliseconds(80))
+        let readsWhileRecording = powerReads
+        #expect(readsWhileRecording > 0)
+
+        #expect(notch.show(on: screen, title: "muesli", detail: "", recording: false,
+            paused: false, meeting: false, handsFree: false, active: false, icon: NSImage(),
+            accent: .systemBlue, plainDictation: true))
+        #expect(notch.plainDictation)
+        #expect(notch.freezesPlainWaveform)
+        let readsAtExit = powerReads
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(powerReads == readsAtExit, "Frozen exit dots must stop polling microphone power")
+
+        notch.hide()
+        #expect(!notch.plainDictation)
+        #expect(!notch.freezesPlainWaveform)
     }
 }
