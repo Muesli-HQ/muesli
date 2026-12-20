@@ -151,8 +151,8 @@ keeps one shape from key press to dismissal, on both surfaces:
   on Red and Purple). Speech stays #89B4FA only when the mark is white and blue
   reaches 3:1 on the surface; otherwise voiced dots use the mark colour. The
   quiet cancel mark (45%) and silent dots (35%) strengthen until they reach
-  3:1; Classic idle hotkey cue (78%) and hover prompt (75%) strengthen until
-  they reach 4.5:1.
+  3:1; Classic idle hotkey cue (78%), hover prompt (75%) and plain-pill message
+  text (92%) strengthen until they reach 4.5:1.
 - **Controls.** Holding shows dots only. The held pill ignores clicks, and Esc
   cancels. Hands-free adds cancel (✕, 10pt frame 6pt from the left) and finish
   (a 14pt disc with a check in the recording colour, 4pt from the right). The
@@ -174,6 +174,40 @@ target starts where cancel's ends, and the dots end where finish's target
 starts. A crowded wing keeps cancel in its menu, and finish fills the right
 wing. The edge light uses the recording colour, or the default accent blue while
 the recording colour is the default `1e1e2e`.
+
+### Dictation feedback
+
+When a plain dictation cannot land, or a press of the key does nothing, a small
+card beside the pill says so. Cards use the pill's solid surface, 1pt white 14%
+border and mark colours; `IndicatorCardModel` derives its ink once per surface,
+never while drawing. Cards never take keyboard focus, and a new dictation
+dismisses them at once.
+
+- **Copied.** Confirmed text targets (text fields, editable muesli inputs,
+  focused terminal windows and spreadsheet cells) paste and restore the
+  clipboard. Confirmed non-text targets (controls such as buttons, lists or
+  outlines; Finder's desktop; non-editable muesli views) skip the paste, keep
+  the words on the clipboard and show the card. Ambiguous targets still dispatch
+  paste while retaining the dictation on the clipboard and showing the card. A
+  refused paste shows the card too. A 112×28pt
+  chip shows a check in the voice colour and “Copied” at 12pt, plus a
+  recent-dictations button when History has entries (84pt wide without). A
+  28pt-high bubble above previews the text at 12pt, at most 260pt wide, with a
+  dismiss ✕ that closes the whole card. The button opens a 260pt menu: an 11pt
+  uppercase heading, then 32pt rows at 13pt with 11pt ages; a row copies its
+  dictation again. The card stays 5s, pauses while hovered, and fades over 0.16s.
+- **Hold hint.** A clean quick tap of the dictation key (a bare key or a
+  hold-to-talk combination, released before recording starts, with no other
+  key, click or scroll in between) shows a 272×72pt card: a 20pt key badge,
+  “Hold <key> while you speak” at 13pt semibold and “Let go when you're done
+  and your words get typed.” at 12pt. It shows for 3s, at most once a minute.
+- **Didn't catch that.** A dictation with no words widens the plain pill to
+  128×22pt with “Didn't catch that” at 12pt for 1.5s, with a 0.36s shake that
+  Reduce Motion removes.
+- **Targets.** Every card action has a 28pt hit region; menu rows are 32pt.
+- **Notch.** The same messages appear as notch statuses titled “Copied”, “Tip”
+  and “Dictation”, without the recent-dictations menu. Copied shows a check
+  instead of a spinner; the tip and “Didn't catch that” show none.
 
 ### Recording interactions
 

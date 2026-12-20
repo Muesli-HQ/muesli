@@ -3165,6 +3165,14 @@ struct HotkeyMonitorTests {
         private var now: TimeInterval = 0
         private var nextOrder = 0
         private var scheduled: [ScheduledItem] = []
+        /// The system-wide key, click and scroll counts the monitor reads, in
+        /// `HotkeyMonitor.shortTapInterruptions` order. Tests bump them.
+        var inputEventCounts = [UInt32](repeating: 0, count: HotkeyMonitor.shortTapInterruptions.count)
+
+        func countInput(_ type: CGEventType) {
+            guard let index = HotkeyMonitor.shortTapInterruptions.firstIndex(of: type) else { return }
+            inputEventCounts[index] &+= 1
+        }
 
         func schedule(after delay: TimeInterval, item: DispatchWorkItem) {
             scheduled.append(ScheduledItem(deadline: now + delay, order: nextOrder, item: item))
@@ -3199,7 +3207,8 @@ struct HotkeyMonitorTests {
                 startDelay: startDelay,
                 doubleTapWindow: doubleTapWindow,
                 scheduleAfter: { self.schedule(after: $0, item: $1) },
-                now: currentDate
+                now: currentDate,
+                inputEventCounts: { self.inputEventCounts }
             )
         }
     }
@@ -3687,6 +3696,277 @@ struct HotkeyMonitorTests {
 
         scheduler.advance(by: 0.08)
         #expect(cancelCount == 1)
+    }
+
+    /// The dictation monitor's wiring: arm on press, Right Option by default.
+    @MainActor
+    private func makeShortTapMonitor(_ scheduler: ManualHotkeyScheduler,
+                                     doubleTap: Bool = true) -> (HotkeyMonitor, () -> [String]) {
+        let monitor = scheduler.makeMonitor()
+        monitor.configure(keyCode: 61)
+        monitor.doubleTapEnabled = doubleTap
+        var events: [String] = []
+        monitor.onArm = { events.append("arm") }
+        monitor.onPrepare = { events.append("prepare") }
+        monitor.onStart = { events.append("start") }
+        monitor.onStop = { events.append("stop") }
+        monitor.onCancel = { events.append("cancel") }
+        monitor.onToggleStart = { events.append("toggleStart") }
+        monitor.onToggleStop = { events.append("toggleStop") }
+        monitor.onShortTap = { events.append("shortTap") }
+        return (monitor, { events })
+    }
+
+    @Test("a clean quick tap reports once, after the double-tap window or at once without it",
+          arguments: [0.1, 0.2], [true, false])
+    @MainActor
+    func shortTapReportsOnce(release: Double, doubleTap: Bool) {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler, doubleTap: doubleTap)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: release)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        if doubleTap {
+            #expect(!events().contains("shortTap"), "A second tap could still follow")
+        }
+        scheduler.advance(by: 0.35)
+        scheduler.advance(by: 1)
+        #expect(events().filter { $0 == "shortTap" }.count == 1)
+        #expect(!events().contains("start"))
+        #expect(events().filter { $0 == "cancel" }.count == 1)
+        // A tap released after preparation has already cancelled; otherwise the
+        // report comes just before the press's cancel.
+        if !(doubleTap && release > 0.18) {
+            #expect(Array(events().suffix(2)) == ["shortTap", "cancel"])
+        }
+    }
+
+    @Test("a clean quick tap of a hold-to-talk combination reports once, before its cancel")
+    @MainActor
+    func combinationShortTapReports() {
+        let scheduler = ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.combinationActivation = .pushToTalk
+        monitor.combinationModifiers = [.control, .option]
+        monitor.combinationKeyCode = 49 // Space
+        var events: [String] = []
+        monitor.onPrepare = { events.append("prepare") }
+        monitor.onStart = { events.append("start") }
+        monitor.onStop = { events.append("stop") }
+        monitor.onCancel = { events.append("cancel") }
+        monitor.onShortTap = { events.append("shortTap") }
+        func press() { monitor.handleCombinationForTests(type: .keyDown, keyCode: 49, flags: [.control, .option]) }
+        func release() { monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option]) }
+
+        // Released before and after preparation.
+        for hold in [0.1, 0.2] {
+            press()
+            scheduler.advance(by: hold)
+            release()
+            scheduler.advance(by: 1)
+        }
+        #expect(events == ["shortTap", "prepare", "shortTap", "cancel"])
+
+        // Letting go of a modifier first still ends the tap.
+        events.removeAll()
+        press()
+        scheduler.advance(by: 0.1)
+        monitor.handleCombinationForTests(type: .flagsChanged, keyCode: 59, flags: .option)
+        scheduler.advance(by: 1)
+        #expect(events == ["shortTap"])
+    }
+
+    @Test("a combination tap with other input, a hold, or the press that ends hands-free never reports a short tap")
+    @MainActor
+    func combinationShortTapStaysQuiet() {
+        let scheduler = ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.combinationActivation = .pushToTalk
+        monitor.combinationModifiers = [.control, .option]
+        monitor.combinationKeyCode = 49
+        var events: [String] = []
+        monitor.onStart = { events.append("start") }
+        monitor.onStop = { events.append("stop") }
+        monitor.onToggleStart = { events.append("toggleStart") }
+        monitor.onToggleStop = { events.append("toggleStop") }
+        monitor.onShortTap = { events.append("shortTap") }
+        func press() { monitor.handleCombinationForTests(type: .keyDown, keyCode: 49, flags: [.control, .option]) }
+        func release() { monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option]) }
+
+        // Another key, click or scroll during the tap.
+        for interruption in HotkeyMonitor.shortTapInterruptions {
+            press()
+            scheduler.countInput(interruption)
+            scheduler.advance(by: 0.1)
+            release()
+            scheduler.advance(by: 1)
+        }
+        // Another modifier joins the chord before recording starts.
+        for hold in [0.05, 0.2] {
+            press()
+            scheduler.advance(by: hold)
+            monitor.handleCombinationForTests(type: .flagsChanged, keyCode: 56, flags: [.control, .option, .shift])
+            scheduler.advance(by: 1)
+        }
+        // A hold that records.
+        press()
+        scheduler.advance(by: 0.3)
+        release()
+        scheduler.advance(by: 1)
+        // A hands-free session stopped by a quick press of the combination.
+        monitor.startToggleMode()
+        press()
+        scheduler.advance(by: 0.05)
+        release()
+        scheduler.advance(by: 1)
+        #expect(!events.contains("shortTap"))
+        #expect(events.contains("start") && events.contains("stop") && events.contains("toggleStart"))
+    }
+
+    @Test("a hold that starts recording never reports a short tap", arguments: [true, false])
+    @MainActor
+    func holdDoesNotReportShortTap(doubleTap: Bool) {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler, doubleTap: doubleTap)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: 0.3)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        #expect(events().contains("start") && events().contains("stop"))
+        #expect(!events().contains("shortTap"))
+    }
+
+    @Test("a double-tap and the tap that ends it never report a short tap")
+    @MainActor
+    func doubleTapDoesNotReportShortTap() {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: 0.05)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 0.1)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        #expect(monitor.isToggleRecording)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        #expect(events() == ["arm", "toggleStart", "toggleStop"])
+    }
+
+    @Test("an Option shortcut, such as typing a special character, never reports a short tap")
+    @MainActor
+    func optionShortcutDoesNotReportShortTap() {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler)
+        // ⌥ held while typing a letter, as for ø.
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: 0.05)
+        monitor.handleKeyDown(keyCode: 31)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        // ⌥ with a second modifier, as for ⇧⌥ shortcuts.
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        monitor.handleFlagsChanged(keyCode: 56, flags: [.option, .shift])
+        monitor.handleFlagsChanged(keyCode: 56, flags: .option)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        #expect(events().contains("cancel"))
+        #expect(!events().contains("shortTap"))
+    }
+
+    @Test("Escape right after a quick tap withdraws its report", arguments: [0.05, 0.2])
+    @MainActor
+    func escapeWithdrawsShortTap(release: Double) {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: release)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        monitor.handleKeyDown(keyCode: 53)
+        scheduler.advance(by: 1)
+        #expect(events().filter { $0 == "cancel" }.count == 1)
+        #expect(!events().contains("shortTap"))
+    }
+
+    /// Review finding: the monitor never sees clicks or scrolls, and misses keys
+    /// where its event tap is blind, so a tap with any of them in between was
+    /// reported. The system's own counts withdraw the report.
+    @Test("a click, scroll or unseen key during a quick tap withdraws its report",
+          arguments: [0.1, 0.2], ["keyDown", "leftMouseDown", "rightMouseDown", "otherMouseDown", "scrollWheel"])
+    @MainActor
+    func interruptedTapDoesNotReport(release: Double, input: String) {
+        let types: [String: CGEventType] = [
+            "keyDown": .keyDown, "leftMouseDown": .leftMouseDown, "rightMouseDown": .rightMouseDown,
+            "otherMouseDown": .otherMouseDown, "scrollWheel": .scrollWheel,
+        ]
+        for doubleTap in [true, false] {
+            let scheduler = ManualHotkeyScheduler()
+            let (monitor, events) = makeShortTapMonitor(scheduler, doubleTap: doubleTap)
+            monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+            scheduler.advance(by: release / 2)
+            // Counted by the system; the monitor's own handlers never hear of it.
+            scheduler.countInput(types[input]!)
+            scheduler.advance(by: release / 2)
+            monitor.handleFlagsChanged(keyCode: 61, flags: [])
+            scheduler.advance(by: 1)
+            #expect(!events().contains("shortTap"), "\(input), double-tap \(doubleTap)")
+            #expect(events().filter { $0 == "cancel" }.count == 1)
+        }
+    }
+
+    @Test("a clean tap still reports when input came before the press or after the report",
+          arguments: [0.1, 0.2], [true, false])
+    @MainActor
+    func cleanTapReportsDespiteInputAround(release: Double, doubleTap: Bool) {
+        let scheduler = ManualHotkeyScheduler()
+        let (monitor, events) = makeShortTapMonitor(scheduler, doubleTap: doubleTap)
+        scheduler.countInput(.keyDown)
+        scheduler.countInput(.leftMouseDown)
+        monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+        scheduler.advance(by: release)
+        monitor.handleFlagsChanged(keyCode: 61, flags: [])
+        scheduler.advance(by: 1)
+        #expect(events().filter { $0 == "shortTap" }.count == 1)
+        scheduler.countInput(.scrollWheel)
+        scheduler.advance(by: 1)
+        #expect(events().filter { $0 == "shortTap" }.count == 1)
+    }
+
+    @Test("a click after a quick tap, before its delayed report, withdraws the report")
+    @MainActor
+    func clickBeforeDelayedReportWithdrawsIt() {
+        for release in [0.1, 0.2] {
+            let scheduler = ManualHotkeyScheduler()
+            let (monitor, events) = makeShortTapMonitor(scheduler)
+            monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+            scheduler.advance(by: release)
+            monitor.handleFlagsChanged(keyCode: 61, flags: [])
+            #expect(!events().contains("shortTap"), "The report waits out the double-tap window")
+            scheduler.countInput(.leftMouseDown)
+            scheduler.advance(by: 1)
+            #expect(!events().contains("shortTap"))
+            #expect(events().filter { $0 == "cancel" }.count == 1)
+        }
+    }
+
+    @Test("another modifier pressed after a quick tap withdraws its delayed report")
+    @MainActor
+    func modifierBeforeDelayedReportWithdrawsIt() {
+        for release in [0.1, 0.2] {
+            let scheduler = ManualHotkeyScheduler()
+            let (monitor, events) = makeShortTapMonitor(scheduler)
+            monitor.handleFlagsChanged(keyCode: 61, flags: .option)
+            scheduler.advance(by: release)
+            monitor.handleFlagsChanged(keyCode: 61, flags: [])
+            #expect(!events().contains("shortTap"))
+            // Left Shift pressed right after Right Option released.
+            monitor.handleFlagsChanged(keyCode: 56, flags: .shift)
+            scheduler.advance(by: 1)
+            #expect(!events().contains("shortTap"))
+            #expect(events().filter { $0 == "cancel" }.count == 1)
+        }
     }
 
     @Test("low trigger threshold starts quickly when double-tap is disabled")

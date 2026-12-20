@@ -154,12 +154,14 @@ struct DictationAppFormattingTests {
         var deliveries = 0
         var monitored: [String] = []
         var warnings: [String] = []
+        var cards: [String] = []
         controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: {
             if outcome == "ownership" { board.clearContents(); board.setString("new copy", forType: .string) }
             return .current
         }, typeText: { _ in Issue.record("Buffered text must not type live") },
             dispatchPaste: { _ in deliveries += 1; return outcome != "dispatch" },
-            monitorCorrections: { monitored.append($0) }, warning: { warnings.append($0) })
+            monitorCorrections: { monitored.append($0) }, warning: { warnings.append($0) },
+            copiedCard: { cards.append($0) })
         let id = controller.startStreamingFormattingForTesting(bundleID: "start.app")
         controller.receiveStreamingFormattingForTesting("Partial words.", sessionID: id)
         await withCheckedContinuation { continuation in
@@ -172,20 +174,33 @@ struct DictationAppFormattingTests {
         }
         let records = try database.recentDictations()
         #expect(records.count == 1)
+        let formatted = NSRunningApplication.current.bundleIdentifier == nil ? "Partial words." : "partial words"
         if outcome == "success" {
-            let expected = NSRunningApplication.current.bundleIdentifier == nil ? "Partial words." : "partial words"
-            #expect(records.first?.rawText == expected)
-            #expect(monitored == [expected])
+            #expect(records.first?.rawText == formatted)
+            #expect(monitored == [formatted])
             #expect(warnings == ["Streaming stopped early. Partial dictation recovered."])
+            #expect(cards.isEmpty)
         } else {
             #expect(records.first?.rawText == "Partial words.")
             #expect(records.first?.targetAppBundleID == nil)
             #expect(monitored.isEmpty)
-            #expect(warnings == ["Dictation wasn't pasted. Find it in History."])
+            if outcome == "ownership" {
+                // A newer copy owns the clipboard: the words are only in History.
+                #expect(warnings == ["Dictation wasn't pasted. Find it in History."])
+                #expect(cards.isEmpty)
+            } else {
+                #expect(warnings.isEmpty)
+                #expect(cards == [formatted])
+            }
         }
         #expect(deliveries == (outcome == "ownership" ? 0 : 1))
         #expect(controller.appState.pendingDiagnosticIncident == nil)
-        #expect(board.string(forType: .string) == (outcome == "ownership" ? "new copy" : "original clipboard"))
+        let clipboard = switch outcome {
+        case "ownership": "new copy"
+        case "dispatch": formatted + " "
+        default: "original clipboard"
+        }
+        #expect(board.string(forType: .string) == clipboard)
     }
 
     @Test("Empty streaming recovery owns the save and only alerts its originating session", arguments: [false, true])
@@ -401,11 +416,12 @@ struct DictationAppFormattingTests {
         let (directory, database, _, controller, board) = try streamingFixture()
         defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
         var warnings: [String] = []
+        var cards: [String] = []
         var pastes = 0
         controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
             typeText: { _ in Issue.record("Unexpected live typing") },
             dispatchPaste: { _ in pastes += 1; return delivered },
-            warning: { warnings.append($0) })
+            warning: { warnings.append($0) }, copiedCard: { cards.append($0) })
         controller.dictationOutputTestHooks?.monitorCorrections = { _ in Issue.record("Private content entered correction monitoring") }
         let privacy = ContentPrivacy(enabled: true).capture()
         await ContentPrivacy.$session.withValue(privacy) {
@@ -416,8 +432,10 @@ struct DictationAppFormattingTests {
         }
         #expect(pastes == 1)
         #expect(try database.recentDictations().isEmpty)
-        #expect(warnings == (delivered ? [] : ["Dictation wasn't pasted. Privacy mode kept it out of History."]))
-        #expect(board.string(forType: .string) == "original clipboard")
+        // A refused private paste stays on the clipboard; the card hides history.
+        #expect(warnings.isEmpty)
+        #expect(cards == (delivered ? [] : ["Synthetic private dictation."]))
+        #expect(board.string(forType: .string) == (delivered ? "original clipboard" : "Synthetic private dictation. "))
     }
 
     @Test("History recovery messages reflect actual persistence for every paste completion path",
@@ -445,12 +463,13 @@ struct DictationAppFormattingTests {
                 nil, nil, nil) == SQLITE_OK)
         }
         var warnings: [String] = []
+        var cards: [String] = []
         var pasteAttempts = 0
         var settlements = 0
         controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
             typeText: { _ in Issue.record("Buffered text must not type live") },
             dispatchPaste: { _ in pasteAttempts += 1; return didPaste },
-            warning: { warnings.append($0) })
+            warning: { warnings.append($0) }, copiedCard: { cards.append($0) })
         await withCheckedContinuation { continuation in
             controller.dictationOutputTestHooks?.settled = { settlements += 1; continuation.resume() }
             if path == "standard" {
@@ -463,14 +482,17 @@ struct DictationAppFormattingTests {
             }
         }
         if !didPersist {
+            // A refused paste keeps the words on the clipboard: they were copied, not lost.
             #expect(warnings == [didPaste
                 ? "Dictation was pasted, but could not be saved to History."
-                : "Dictation wasn't pasted and could not be saved to History."])
+                : "Dictation was copied, but could not be saved to History."])
         } else if !didPaste {
-            #expect(warnings == ["Dictation wasn't pasted. Find it in History."])
+            // The words stayed on the clipboard: the card replaces "Find it in History".
+            #expect(warnings.isEmpty)
         } else {
             #expect(warnings == (path == "recovered" ? ["Streaming stopped early. Partial dictation recovered."] : []))
         }
+        #expect(cards == (didPersist && !didPaste ? ["History fixture."] : []))
         if !outcome.hasPrefix("openFailure/") {
             let records = try database.recentDictations()
             #expect(records.count == (didPersist ? 1 : 0))
@@ -478,7 +500,118 @@ struct DictationAppFormattingTests {
         }
         #expect(pasteAttempts == 1)
         #expect(settlements == 1)
-        #expect(board.string(forType: .string) == "original clipboard")
+        #expect(board.string(forType: .string) == (didPaste ? "original clipboard" : "History fixture. "))
+    }
+
+    @Test("No text box copies the words instead of pasting into nothing")
+    @MainActor
+    func noTextBoxCopiesInsteadOfPasting() async throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        var pastes = 0
+        var cards: [String] = []
+        var warnings: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { _ in Issue.record("Unexpected live typing") },
+            dispatchPaste: { _ in pastes += 1; return true },
+            monitorCorrections: { _ in Issue.record("Copied text was never delivered to a field") },
+            warning: { warnings.append($0) })
+        controller.dictationOutputTestHooks?.pasteTarget = { .notText }
+        controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Copied without a text box.")
+        }
+        #expect(pastes == 0)
+        #expect(board.string(forType: .string) == "Copied without a text box.")
+        #expect(cards == ["Copied without a text box."])
+        #expect(warnings.isEmpty)
+        let record = try #require(database.recentDictations().first)
+        #expect(record.rawText == "Copied without a text box.")
+        #expect(record.targetAppBundleID == nil)
+        // Nothing restores the old clipboard after the usual paste window.
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(board.string(forType: .string) == "Copied without a text box.")
+    }
+
+    /// Review finding: with nowhere to paste and History failing, the words sat on
+    /// the clipboard while the warning said they were not pasted.
+    @Test("No text box and a failed History save says the words were copied")
+    @MainActor
+    func noTextBoxWithHistoryFailureSaysCopied() async throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        // This is a disposable synthetic database: a directory at its path fails every open.
+        try FileManager.default.removeItem(at: database.resolvedDatabaseURL)
+        try FileManager.default.createDirectory(at: database.resolvedDatabaseURL, withIntermediateDirectories: false)
+        var cards: [String] = []
+        var warnings: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { _ in Issue.record("Unexpected live typing") },
+            dispatchPaste: { _ in Issue.record("Nothing to paste into"); return true },
+            warning: { warnings.append($0) })
+        controller.dictationOutputTestHooks?.pasteTarget = { .notText }
+        controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Copied, not saved.")
+        }
+        #expect(board.string(forType: .string) == "Copied, not saved.")
+        #expect(warnings == ["Dictation was copied, but could not be saved to History."])
+        #expect(cards.isEmpty, "The card's recent list would hide the History failure")
+    }
+
+    @Test("A blocked paste keeps the words on the clipboard and shows the Copied card")
+    @MainActor
+    func blockedPasteKeepsTextOnClipboard() async throws {
+        let (directory, database, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        var pastes = 0
+        var cards: [String] = []
+        var warnings: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { _ in Issue.record("Unexpected live typing") },
+            dispatchPaste: { _ in pastes += 1; return false },
+            warning: { warnings.append($0) })
+        controller.dictationOutputTestHooks?.pasteTarget = { .text }
+        controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Blocked paste.")
+        }
+        #expect(pastes == 1)
+        // The staged paste, sentence space included, stays for a manual Cmd+V.
+        #expect(board.string(forType: .string) == "Blocked paste. ")
+        #expect(cards == ["Blocked paste."])
+        #expect(!warnings.contains("Dictation wasn't pasted. Find it in History."))
+        #expect(warnings.isEmpty)
+        let record = try #require(database.recentDictations().first)
+        #expect(record.rawText == "Blocked paste.")
+        #expect(record.targetAppBundleID == nil)
+    }
+
+    @Test("An unconfirmed paste target still pastes while retaining text and showing the Copied card")
+    @MainActor
+    func unknownTargetPastesAndShowsCopiedCard() async throws {
+        let (directory, _, _, controller, board) = try streamingFixture()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+        var delivered: [String] = []
+        var cards: [String] = []
+        var warnings: [String] = []
+        controller.dictationOutputTestHooks = .init(pasteboard: board, targetApplication: { nil },
+            typeText: { _ in Issue.record("Unexpected live typing") },
+            dispatchPaste: { _ in delivered.append(board.string(forType: .string) ?? ""); return true },
+            warning: { warnings.append($0) })
+        controller.dictationOutputTestHooks?.pasteTarget = { .unknown }
+        controller.dictationOutputTestHooks?.copiedCard = { cards.append($0) }
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Terminal words.")
+        }
+        #expect(delivered == ["Terminal words. "])
+        #expect(board.string(forType: .string) == "Terminal words. ")
+        #expect(cards == ["Terminal words."])
+        #expect(warnings.isEmpty)
     }
 
     @Test("Buffered stop retains the spoken unlock and an unruled recipient's original text")

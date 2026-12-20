@@ -563,6 +563,15 @@ struct IndicatorFrameSizeTests {
         #expect(processing.height == D.approach(8, shimmer.height))
         #expect(processing.opacity == D.approach(0.9, shimmer.opacity))
         #expect(!processing.voiced)
+
+        let dimShimmer = D.shimmerDot(index: 0, count: 7, elapsed: 0.2, reduceMotion: true)
+        let highFloor = max(dimShimmer.opacity, 0.72)
+        let raisedProcessing = D.voiceDotStep(mode: .processing, index: 0, count: 7, elapsed: 0.2,
+                                              reduceMotion: true, current: start, silentOpacity: 0.72)
+        #expect(raisedProcessing.opacity == highFloor)
+        let defaultProcessing = D.voiceDotStep(mode: .processing, index: 0, count: 7, elapsed: 0.2,
+                                               reduceMotion: true, current: start)
+        #expect(defaultProcessing.opacity == dimShimmer.opacity)
     }
 
     @Test("Reduce Motion puts every voice dot on its target in one step, in every mode")
@@ -759,6 +768,117 @@ struct IndicatorFrameSizeTests {
         #expect(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.1, reduceMotion: true) == 0)
         #expect(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.36, reduceMotion: false) == 0)
         #expect(abs(IndicatorWaveformDynamics.shakeOffset(elapsed: 0.06, reduceMotion: false)) > 1)
+    }
+
+    @Test("the hold hint shows at most once a minute")
+    func holdHintThrottles() {
+        var throttle = HoldHintThrottle()
+        let t0 = ContinuousClock.now
+        let shown = [0, 30, 59, 60, 100].map { throttle.shouldShow(now: t0.advanced(by: .seconds($0))) }
+        #expect(shown == [true, false, false, true, false])
+    }
+
+    @Test("Didn't catch that widens the plain pill to 128 and keeps still under Reduce Motion")
+    func nothingHeardGeometry() {
+        typealias F = FloatingIndicatorController
+        #expect(F.nothingHeardTitle == "Didn't catch that")
+        #expect(F.nothingHeardSize == NSSize(width: 128, height: 22))
+        #expect(F.nothingHeardFontSize == 12)
+        #expect(F.nothingHeardDuration == 1.5)
+        #expect(F.nothingHeardResizeDuration(reduceMotion: false) == 0.14)
+        #expect(F.nothingHeardResizeDuration(reduceMotion: true) == 0)
+        #expect(F.nothingHeardShakeOffsets(reduceMotion: true).isEmpty)
+        let shake = F.nothingHeardShakeOffsets(reduceMotion: false)
+        #expect(shake.count > 2)
+        #expect(shake.first == 0 && shake.last == 0)
+        #expect(shake.contains { abs($0) > 1 })
+    }
+
+    @Test("cards and the hint keep their text readable on every accent; the default keeps white and blue")
+    @MainActor
+    func cardInkStaysReadable() {
+        func rgb(_ color: NSColor) -> [CGFloat] {
+            guard let srgb = color.usingColorSpace(.sRGB) else { return [] }
+            return [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
+        }
+        func close(_ a: NSColor, _ b: NSColor) -> Bool {
+            rgb(a).count == 3 && zip(rgb(a), rgb(b)).allSatisfy { abs($0 - $1) < 0.002 }
+        }
+        let model = IndicatorCardModel()
+        // The default surface keeps every opacity the card was drawn with.
+        for opacity: CGFloat in [0.5, 0.62, 0.92, 1] {
+            #expect(close(model.ink(opacity), .white))
+            #expect(abs(model.ink(opacity).alphaComponent - opacity) < 0.001)
+        }
+        for opacity: CGFloat in [0.7, 0.85] {
+            #expect(abs(model.ink(opacity, minimumContrast: 3).alphaComponent - opacity) < 0.001)
+        }
+        #expect(close(model.palette.voice, IndicatorWaveformDynamics.voiceColor))
+        let dark = NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)
+        for hex in [0xf59e0b, 0x10b981] {
+            model.surface = .muesliHex(hex)
+            #expect(close(model.palette.foreground, dark), "\(String(hex, radix: 16)) text")
+            #expect(close(model.palette.voice, dark), "\(String(hex, radix: 16)) check")
+            for opacity: CGFloat in [0.5, 0.62, 0.92] {
+                let ink = model.ink(opacity)
+                #expect(close(ink, dark))
+                let shown = IndicatorWaveformDynamics.composite(ink.withAlphaComponent(1),
+                                                                opacity: ink.alphaComponent, over: model.surface)
+                #expect(IndicatorWaveformDynamics.contrastRatio(shown, model.surface) >= 4.5,
+                        "\(String(hex, radix: 16)) at \(opacity)")
+            }
+        }
+    }
+
+    @Test("the card derives its ink once per surface, and its targets and text follow the design rules")
+    @MainActor
+    func cardCachesInkAndSizesTargets() {
+        let model = IndicatorCardModel()
+        _ = model.ink(0.92)
+        _ = model.ink(0.92)
+        _ = model.ink(0.92, minimumContrast: 3)
+        #expect(model.inkDerivations == 2, "Drawing reuses each derived colour")
+        model.surface = .muesliHex(0x1e1e2e)
+        _ = model.ink(0.92)
+        #expect(model.inkDerivations == 2, "The same surface keeps the cache")
+        model.surface = .muesliHex(0xf59e0b)
+        _ = model.ink(0.92)
+        _ = model.ink(0.92)
+        #expect(model.inkDerivations == 3, "A new surface derives again, once")
+
+        typealias P = IndicatorCardPanel
+        #expect(P.targetSize == 28)
+        #expect(P.chipSize.height >= P.targetSize && P.bubbleHeight >= P.targetSize)
+        #expect(P.menuRowHeight == 32)
+        #expect(P.instructionFontSize == 13 && P.messageFontSize == 12)
+        #expect(P.rowFontSize == 13 && P.metadataFontSize == 11)
+        #expect(P.menuHeight(rows: 3) == P.menuPadding * 2 + P.menuHeaderHeight + 3 * 32)
+        // Only a successful clipboard write marks a recent row as Copied.
+        model.presentCopied(text: "current", recent: [.init(text: "first", age: "1m ago")])
+        model.copyText = { _ in false }
+        model.copyRecent(at: 0)
+        #expect(model.copiedRow == nil)
+        model.copyText = { _ in true }
+        model.copyRecent(at: 0)
+        #expect(model.copiedRow == 0)
+    }
+
+    @Test("the hold hint names the configured key and badges its symbol")
+    @MainActor
+    func holdHintCopy() {
+        let model = IndicatorCardModel()
+        let label = AppConfig().dictationHotkey.displayLabel
+        model.presentHoldHint(keyLabel: label)
+        #expect(model.kind == .holdHint(badge: "⌥", title: "Hold \(label) while you speak",
+                                        detail: "Let go when you're done and your words get typed."))
+        for (keyLabel, badge) in [("⌥ Option", "⌥"), ("Left ⌘", "⌘"), ("fn", "fn"), ("Space", "S")] {
+            model.presentHoldHint(keyLabel: keyLabel)
+            if case .holdHint(let shown, _, _) = model.kind {
+                #expect(shown == badge, "\(keyLabel)")
+            } else {
+                Issue.record("No hint for \(keyLabel)")
+            }
+        }
     }
 
     @Test("CUA transcript pill wraps and grows vertically instead of truncating")
@@ -1135,6 +1255,104 @@ struct FloatingIndicatorPointerInteractionTests {
         // Latency lines land in this test's folder, never the real app's.
         let latencyLog = directory.appendingPathComponent("dictation-latency.log")
         #expect(try await Self.waitUntil { FileManager.default.fileExists(atPath: latencyLog.path) })
+    }
+
+    /// Review finding: the arm path skipped the permission check its prepare path
+    /// makes, so a refused press drew the connecting pill and counted as admitted
+    /// for the hold hint.
+    @MainActor
+    @Test("a press without microphone access arms nothing and draws no pill")
+    func pressWithoutMicrophoneArmsNothing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.hasCompletedOnboarding = true
+        config.soundEnabled = false
+        config.enableScreenContext = false
+        config.enablePostProcessor = false
+        config.onboardingUseCase = OnboardingUseCase.voiceNotes.rawValue
+        config.indicatorAnchor = .bottomLeading
+        configStore.save(config)
+        let route = FakeDictationRoute(routeKind: .headphoneLike, preferredInputDeviceID: nil)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
+            dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
+        controller.testingIndicator.presentsWindows = false
+        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        let recorder = FakeDictationRecorder()
+        let manager = DictationAudioSessionManager(recorder: recorder, duckingController: FakeDuckingManager(),
+            routingController: route, queue: DispatchQueue(label: "arm.manager"),
+            eventQueue: DispatchQueue(label: "arm.events"))
+        let scheduler = HotkeyMonitorTests.ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+
+        for microphone in [false, true] {
+            controller.testingPermissionSnapshot = .init(microphone: microphone, accessibility: false,
+                inputMonitoring: false, systemAudio: false, screenRecording: false)
+            monitor.handleFlagsChanged(keyCode: 55, flags: .command)
+            #expect(controller.appState.dictationState == (microphone ? .preparing : .idle),
+                    "microphone \(microphone)")
+            #expect(manager.hasActiveSession == microphone)
+            monitor.handleFlagsChanged(keyCode: 55, flags: [])
+            scheduler.advance(by: 1)
+            #expect(try await Self.waitUntil {
+                controller.appState.dictationState == .idle && !manager.hasActiveSession
+            })
+        }
+    }
+
+    @MainActor
+    @Test("a quick tap of a combination hotkey shows the hold hint on a fresh launch, only when a hold could record",
+          arguments: ["ready", "no microphone", "model warming up"])
+    func combinationTapAdmitsHoldHint(condition: String) async throws {
+        let microphone = condition != "no microphone"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.hasCompletedOnboarding = true
+        config.soundEnabled = false
+        config.enableScreenContext = false
+        config.indicatorAnchor = .bottomLeading
+        config.dictationHotkey.combinationModifiers = NSEvent.ModifierFlags([.control, .option]).rawValue
+        config.dictationHotkey.combinationKeyCode = 49
+        configStore.save(config)
+        let route = FakeDictationRoute(routeKind: .headphoneLike, preferredInputDeviceID: nil)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
+            dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
+        controller.testingPermissionSnapshot = .init(microphone: microphone, accessibility: true,
+            inputMonitoring: true, systemAudio: false, screenRecording: false)
+        let manager = DictationAudioSessionManager(recorder: FakeDictationRecorder(), duckingController: FakeDuckingManager(),
+            routingController: route, queue: DispatchQueue(label: "chord.manager"),
+            eventQueue: DispatchQueue(label: "chord.events"))
+        let scheduler = HotkeyMonitorTests.ManualHotkeyScheduler()
+        let monitor = scheduler.makeMonitor()
+        monitor.combinationActivation = .pushToTalk
+        monitor.combinationModifiers = [.control, .option]
+        monitor.combinationKeyCode = 49
+        controller.testingInstallDictationCapture(manager, meeting: nil, hotkey: monitor)
+        // A fresh controller's local model is still warming up.
+        if condition != "model warming up" { controller.testingDictationAction("backend-ready") }
+        let indicator = controller.testingIndicator
+        defer { indicator.close() }
+
+        // Released before its prepare timer, so nothing armed or prepared it.
+        monitor.handleCombinationForTests(type: .keyDown, keyCode: 49, flags: [.control, .option])
+        scheduler.advance(by: 0.05)
+        monitor.handleCombinationForTests(type: .keyUp, keyCode: 49, flags: [.control, .option])
+        let shown = try await Self.waitUntil(timeout: .seconds(1)) { indicator.isShowingHoldHint }
+        #expect(shown == (condition == "ready"), "The hint shows only when a held press could record")
     }
 
     @MainActor
@@ -1742,6 +1960,201 @@ struct FloatingIndicatorPointerInteractionTests {
             let mark = try #require(idlePill.subviews.compactMap { $0 as? NSImageView }.first { !$0.isHidden })
             #expect(matches(mark.contentTintColor?.cgColor, ink), "\(hex) idle mark")
         }
+    }
+
+    @MainActor
+    @Test("a dictation that heard nothing says so in the pill, then leaves",
+          arguments: [DictationState.recording, .transcribing])
+    func nothingHeardSaysSo(endingIn finalState: DictationState) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.setDictationState(.recording, config: config)
+        if finalState == .transcribing { indicator.setDictationState(.transcribing, config: config) }
+        try await Task.sleep(for: .milliseconds(150))
+        let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+            .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+        indicator.showNothingHeard()
+        #expect(indicator.isShowingNothingHeard)
+        // The controller's idle update follows at once; the words stay.
+        indicator.setDictationState(.idle, config: config)
+        #expect(indicator.isShowingNothingHeard)
+        func words() -> NSTextField? {
+            pill.subviews.compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == "Didn't catch that" && !$0.isHidden && $0.alphaValue > 0 }
+        }
+        func settled() -> Bool {
+            indicator.currentFrame?.size == FloatingIndicatorController.nothingHeardSize && words() != nil
+                && pill.layer?.sublayers?.contains { $0.frame.width == 2.5 } == false
+        }
+        let clock = ContinuousClock()
+        var deadline = clock.now.advanced(by: .seconds(3))
+        while !settled(), clock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
+        #expect(settled(), "The dots give way to the words and the pill widens to 128")
+        #expect(words()?.font?.pointSize == 12)
+        #expect(pill.layer?.sublayers?.contains { $0.frame == pill.bounds && $0.backgroundColor?.alpha == 1 } == true,
+                "The same solid surface")
+        // After 1.5 s the pill leaves as any finished dictation does.
+        deadline = clock.now.advanced(by: .seconds(4))
+        while indicator.isShowingNothingHeard, clock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(!indicator.isShowingNothingHeard)
+        #expect(indicator.currentFrame == nil)
+    }
+
+    @MainActor
+    @Test("Didn't catch that reads in near-black on a light accent and in white by default")
+    func nothingHeardWordsStayReadable() throws {
+        func rgb(_ color: NSColor?) -> [CGFloat] {
+            guard let srgb = color?.usingColorSpace(.sRGB) else { return [] }
+            return [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
+        }
+        for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
+                           ("ef4444", NSColor.black),
+                           ("8b5cf6", NSColor.black),
+                           ("1e1e2e", NSColor.white)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let store = makeTestConfigStore(supportDirectory: directory)
+            var config = AppConfig()
+            config.indicatorAnchor = .bottomLeading
+            config.showFloatingIndicator = false
+            config.recordingColorHex = hex
+            store.save(config)
+            let indicator = FloatingIndicatorController(configStore: store)
+            defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+            indicator.setDictationState(.recording, config: config)
+            let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
+                .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            #expect(indicator.showNothingHeard())
+            let words = try #require(pill.subviews.compactMap { $0 as? NSTextField }
+                .first { $0.stringValue == FloatingIndicatorController.nothingHeardTitle })
+            #expect(zip(rgb(words.textColor), rgb(ink)).allSatisfy { abs($0 - $1) < 0.002 }
+                    && rgb(words.textColor).count == 3, "\(hex) words")
+            indicator.setDictationState(.idle, config: config)
+        }
+    }
+
+    @MainActor
+    @Test("a new dictation retires Didn't catch that at once")
+    func newDictationRetiresNothingHeard() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.setDictationState(.recording, config: config)
+        indicator.showNothingHeard()
+        indicator.setDictationState(.idle, config: config)
+        #expect(indicator.isShowingNothingHeard)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(!indicator.isShowingNothingHeard)
+        #expect(indicator.currentFrame?.size == NSSize(width: 76, height: 22), "A fresh pill for the new press")
+        // The retired message's timer must not end the new dictation.
+        try await Task.sleep(for: .milliseconds(1700))
+        #expect(indicator.state == .preparing)
+        #expect(indicator.currentFrame?.size == NSSize(width: 76, height: 22))
+    }
+
+    @MainActor
+    @Test("Didn't catch that is for plain dictation only")
+    func nothingHeardIsPlainOnly() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.showNothingHeard()
+        #expect(!indicator.isShowingNothingHeard, "Nothing to explain while idle")
+        indicator.instructionMode = .quill
+        indicator.setDictationState(.recording, config: config)
+        indicator.showNothingHeard()
+        #expect(!indicator.isShowingNothingHeard)
+        indicator.setDictationState(.idle, config: config)
+        indicator.setMeetingRecording(true, config: config)
+        indicator.setDictationState(.recording, config: config)
+        indicator.showNothingHeard()
+        #expect(!indicator.isShowingNothingHeard)
+        indicator.setDictationState(.idle, config: config)
+        indicator.setMeetingRecording(false, config: config)
+    }
+
+    @MainActor
+    @Test("the hold hint appears only when the pill is free and yields to a new dictation")
+    func holdHintYieldsToDictation() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .bottomLeading
+        config.showFloatingIndicator = false
+        store.save(config)
+        let indicator = FloatingIndicatorController(configStore: store)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        #expect(indicator.canShowHoldHint)
+        indicator.showHoldHint(keyLabel: "Right ⌥")
+        #expect(indicator.isShowingHoldHint)
+        #expect(indicator.currentFrame == nil, "A quick tap leaves no pill")
+        #expect(!indicator.canShowHoldHint, "One hint at a time")
+        indicator.setDictationState(.preparing, config: config)
+        #expect(!indicator.isShowingHoldHint)
+        #expect(!indicator.canShowHoldHint)
+        indicator.setDictationState(.idle, config: config)
+        indicator.showCopiedCard(text: "Copied words", recent: [])
+        #expect(!indicator.canShowHoldHint, "The Copied card keeps its place")
+    }
+
+    @MainActor
+    @Test("notch Copied and hold-hint statuses survive idle refreshes and release payload on end")
+    func notchStatusSurvivesIdleRefreshAndReleasesPayload() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.indicatorAnchor = .notch
+        config.showFloatingIndicator = false
+        store.save(config)
+        let notch = NotchIndicatorController(resolveGeometry: { s in
+            NotchIndicatorGeometry(cutout: CGRect(x: s.frame.midX - 90, y: s.frame.maxY - 32, width: 180, height: 32), wingWidth: 110)
+        })
+        let indicator = FloatingIndicatorController(configStore: store, notchIndicator: notch)
+        defer { indicator.close(); try? FileManager.default.removeItem(at: directory) }
+        indicator.setDictationState(.idle, config: config)
+
+        indicator.showCopiedCard(text: "Private words", recent: [(text: "Prev", age: "1m ago")])
+        #expect(notch.status == .copied)
+        #expect(indicator.hasCopiedCardContentForTesting)
+        let copiedDeadline = try #require(notch.statusDismissAt)
+        indicator.ensureVisible(config: config)
+        indicator.setState(.idle, config: config)
+        #expect(notch.status == .copied)
+        #expect(notch.statusDismissAt == copiedDeadline)
+        #expect(indicator.hasCopiedCardContentForTesting)
+        notch.hide()
+        #expect(!indicator.hasCopiedCardContentForTesting)
+
+        indicator.showCopiedCard(text: "Replaced words", recent: [])
+        #expect(indicator.hasCopiedCardContentForTesting)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(!indicator.hasCopiedCardContentForTesting)
+        indicator.setDictationState(.idle, config: config)
+
+        indicator.showHoldHint(keyLabel: "Right ⌥")
+        #expect(notch.status == .hint)
+        let hintDeadline = try #require(notch.statusDismissAt)
+        indicator.ensureVisible(config: config)
+        indicator.setState(.idle, config: config)
+        #expect(notch.status == .hint)
+        #expect(notch.statusDismissAt == hintDeadline)
+        indicator.setDictationState(.preparing, config: config)
+        #expect(notch.status != .hint)
     }
 
     @MainActor

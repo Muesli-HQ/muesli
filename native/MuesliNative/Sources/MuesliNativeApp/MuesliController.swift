@@ -35,8 +35,12 @@ struct DictationOutputTestHooks {
     var targetApplication: () -> NSRunningApplication? = { .current }
     var typeText: (String) -> Void = { _ in }
     var dispatchPaste: (PasteShortcut) -> Bool = { _ in true }
+    /// Stands in for the focused-element probe; the default pastes as today.
+    var pasteTarget: () -> PasteTargetKind = { .text }
     var monitorCorrections: (String) -> Void = { _ in }
     var warning: (String) -> Void = { _ in }
+    /// Receives the text a Copied card would show.
+    var copiedCard: (String) -> Void = { _ in }
     var presentedAlert: ((String) -> Void)?
     var temporaryVoiceNote: ((String) -> Void)?
     var settled: () -> Void = {}
@@ -1064,6 +1068,10 @@ public final class MuesliController: NSObject {
     private var pendingDictationStopSessionID: UUID?
     private var pendingReleaseSoundSessionID: UUID?
     private var pendingPreparingIndicatorWorkItem: DispatchWorkItem?
+    /// Whether the current dictation key press passed its start checks. A press
+    /// refused for another reason (permissions, a meeting) earns no hold hint.
+    private var dictationPressAdmitted = false
+    private var holdHintThrottle = HoldHintThrottle()
     private var activeComputerUseAudioSessionID: UUID?
     private var computerUseCommandStartedAt: Date?
     private var pendingComputerUseStopStartedAt: Date?
@@ -1442,6 +1450,7 @@ public final class MuesliController: NSObject {
         hotkeyMonitor.onStart = { [weak self] in self?.handleStart() }
         hotkeyMonitor.onStop = { [weak self] in self?.handleStop() }
         hotkeyMonitor.onCancel = { [weak self] in self?.handleCancel() }
+        hotkeyMonitor.onShortTap = { [weak self] in self?.handleShortTap() }
         hotkeyMonitor.onEscapeWithoutSession = { [weak self] in self?.handleEscapeWithoutHotkeySession() }
         hotkeyMonitor.onToggleStart = { [weak self] in
             // A refused start must not leave the next press acting as a stop.
@@ -12824,6 +12833,9 @@ public final class MuesliController: NSObject {
         }
         pendingPreparingIndicatorWorkItem?.cancel()
         pendingPreparingIndicatorWorkItem = nil
+        // A new dictation retires a quick-tap hint or "Didn't catch that" at once,
+        // even while its own pill waits out the preparing delay.
+        if state != .idle { indicator.retireDictationFeedback() }
         dictationState = state
         appState.dictationState = state
         let status: String
@@ -15107,6 +15119,7 @@ public final class MuesliController: NSObject {
     }
 
     private func handlePrepare() {
+        dictationPressAdmitted = false
         if shouldRejectDictationForComputerUseActivity() { return }
         guard canBeginDictationInteraction,
               FeaturePermission.missingForRecording(currentOnboardingPermissionSnapshot(),
@@ -15114,6 +15127,7 @@ public final class MuesliController: NSObject {
                   isDictationTest: isDictationTestMode) == nil else { return }
         guard ensureDictationBackendReady() else { return }
         if blockDictationForMeetingActivityIfNeeded() { return }
+        dictationPressAdmitted = true
         fputs("[muesli-native] prepare\n", stderr)
         if dictationLatencyTraceID == nil {
             beginDictationLatencyTrace(reason: "prepare")
@@ -15133,10 +15147,16 @@ public final class MuesliController: NSObject {
     }
 
     private func handleArm() {
+        dictationPressAdmitted = false
         if shouldRejectDictationForComputerUseActivity() { return }
-        guard canBeginDictationInteraction else { return }
+        // The same checks as `handlePrepare`: a press that cannot record arms nothing.
+        guard canBeginDictationInteraction,
+              FeaturePermission.missingForRecording(currentOnboardingPermissionSnapshot(),
+                  pastesText: defaultDictationOutputMode == .paste,
+                  isDictationTest: isDictationTestMode) == nil else { return }
         guard ensureDictationBackendReady() else { return }
         if blockDictationForMeetingActivityIfNeeded() { return }
+        dictationPressAdmitted = true
         if dictationLatencyTraceID == nil {
             beginDictationLatencyTrace(reason: "hotkey")
         }
@@ -16019,6 +16039,7 @@ public final class MuesliController: NSObject {
         hotkey.onStart = { [weak self] in self?.handleStart() }
         hotkey.onStop = { [weak self] in self?.handleStop() }
         hotkey.onCancel = { [weak self] in self?.handleCancel() }
+        hotkey.onShortTap = { [weak self] in self?.handleShortTap() }
         hotkey.onEscapeWithoutSession = { [weak self] in self?.handleEscapeWithoutHotkeySession() }
         dictationAudioSessionManager = manager
         testingInstallMeetingCapture(meeting)
@@ -16044,6 +16065,7 @@ public final class MuesliController: NSObject {
         case "models-ready":
             _ = dictationBackendPreparation.begin(isHosted: true)
             _ = ensureNativeModelsReady()
+        case "backend-ready": _ = dictationBackendPreparation.begin(isHosted: true)
         case "meeting-restart": cancelDictationAudioSessionForMeetingRecordingIfNeeded()
         case "prepare": handlePrepare()
         case "arm": handleArm()
@@ -16338,6 +16360,66 @@ public final class MuesliController: NSObject {
         meetingMonitor.refreshState()
         finishDictationLatencyTrace("nemotron_runtime_failed")
         syncDictationRecorderWarmup(intent: .idlePrewarm(.backendRecovery))
+    }
+
+    /// The dictation key was tapped, not held: say how to hold it. The press's
+    /// cancel follows synchronously, so the hint waits for the idle indicator.
+    private func handleShortTap() {
+        // A bare key admits its press when it arms. A combination never arms
+        // and is usually released before it prepares, so its tap is checked
+        // now, quietly, instead of trusting an earlier press's admission.
+        let admitted = config.dictationHotkey.isCombination ? dictationPressCouldRecord : dictationPressAdmitted
+        dictationPressAdmitted = false
+        guard admitted, !isDictationTestMode else { return }
+        DispatchQueue.main.async { [weak self] in self?.showHoldHintIfIdle() }
+    }
+
+    /// Whether a dictation press could record right now: the checks of
+    /// `handlePrepare`, without their notices, cancellations or audio.
+    private var dictationPressCouldRecord: Bool {
+        interactiveAudioSessionOwnership.canStart(.dictation)
+            && pendingDictationStopSessionID == nil
+            && !isClearingDictationHistory
+            && DictationStartAdmissionPolicy.allowsStart(
+                dictationState: dictationState, isMeetingAudioProcessing: isMeetingAudioProcessing)
+            && FeaturePermission.missingForRecording(currentOnboardingPermissionSnapshot(),
+                pastesText: defaultDictationOutputMode == .paste, isDictationTest: isDictationTestMode) == nil
+            && !dictationAudioSessionManager.isRetiringStartup
+            && !isStartingMeetingRecording
+            && dictationBackendCouldStart
+    }
+
+    /// `ensureDictationBackendReady`'s verdict on the speech backend for a plain
+    /// dictation, using only in-memory readiness so the hotkey callback never
+    /// touches the Keychain or disk.
+    private var dictationBackendCouldStart: Bool {
+        guard !isDictationTestMode else { return true }
+        switch selectedDictationProvider {
+        case .local:
+            return dictationBackendReadiness.allowsDictation
+        case .openAI:
+            return !resolvedOpenAIAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .gemini:
+            return !resolvedGeminiAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !GeminiTranscriptionClient.normalizeModel(config.geminiDictationModel).isEmpty
+        case .openRouter:
+            let hasKey = appState.isOpenRouterAuthenticated
+                || !config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasKey && !OpenRouterTranscriptionClient.normalizedModel(config.openRouterDictationModel).isEmpty
+        }
+    }
+
+    /// A plain dictation finished without words. Call before the idle update.
+    private func showNothingHeard() {
+        guard indicator.showNothingHeard() else { return }
+        fputs("[muesli-native] dictation_hint=nothing_heard\n", stderr)
+    }
+
+    private func showHoldHintIfIdle() {
+        guard dictationState == .idle, !isInteractiveAudioActivityInProgress, !isMeetingRecording(),
+              indicator.canShowHoldHint, holdHintThrottle.shouldShow() else { return }
+        fputs("[muesli-native] dictation_hint=short_tap\n", stderr)
+        indicator.showHoldHint(keyLabel: config.dictationHotkey.displayLabel)
     }
 
     private func handleCancel() {
@@ -16686,6 +16768,9 @@ public final class MuesliController: NSObject {
 
         if cleaned.isEmpty {
             if let recording { recoverEmptyStreamingRecording(recording, startedAt: startedAt, duration: duration) }
+            // As on the standard path: no words, nothing typed live and no
+            // recording kept, so say so instead of vanishing.
+            else if !hadStreamingInsertion, !isDictationTestMode { showNothingHeard() }
             dictationAnalytics?.finish(.discarded, fields: [.saved: .no, .delivery: .none])
             dictationAnalytics = nil
         } else {
@@ -16751,6 +16836,8 @@ public final class MuesliController: NSObject {
     /// One completion path for standard and buffered streaming dictation. Failed
     /// dispatches save the original transcript without claiming an app received it.
     /// Recovery messages reflect the insert result; only dispatched text starts correction monitoring.
+    /// With no text target, or when Paste is refused, the words stay on the clipboard and
+    /// the Copied card replaces the "wasn't pasted" notice.
     private func completeDictationPaste(
         text: String,
         duration: TimeInterval,
@@ -16773,6 +16860,8 @@ public final class MuesliController: NSObject {
         var pasteboard = NSPasteboard.general
         var targetProvider: @MainActor () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
         var simulatePaste: (@MainActor (PasteShortcut) -> Bool)?
+        var probePasteTarget: @MainActor () -> PasteTargetKind = { PasteTargetProbe.probeFrontmost() }
+        var didRetainText = false
         #if DEBUG
         // Snapshot the hooks just like the session preferences; late completion
         // must not accidentally use another test session's callbacks.
@@ -16781,20 +16870,77 @@ public final class MuesliController: NSObject {
             pasteboard = hooks.pasteboard
             targetProvider = hooks.targetApplication
             simulatePaste = hooks.dispatchPaste
+            probePasteTarget = hooks.pasteTarget
         }
         #endif
+        let showWarning: @MainActor (String) -> Void = { [weak self] warning in
+            #if DEBUG
+            if let hooks { hooks.warning(warning); return }
+            #endif
+            self?.indicator.showWarning(warning, icon: "!", duration: 4)
+        }
+        // Words left on the clipboard are never only in History: say so with the card.
+        let showCopiedCard: @MainActor (String) -> Void = { [weak self] copied in
+            #if DEBUG
+            if let hooks { hooks.copiedCard(copied); return }
+            #endif
+            guard let self else { return }
+            self.indicator.showCopiedCard(text: copied, recent: self.copiedCardRecentDictations(privacy: privacy))
+        }
+
+        // Confirmed non-text targets skip Cmd+V and leave words on the clipboard.
+        // Ambiguous (.unknown) targets still dispatch Cmd+V while retaining the
+        // dictation on the clipboard and showing the Copied card.
+        let pasteTarget = probePasteTarget()
+        if pasteTarget == .notText {
+            let copied = DictationAppFormattingRule.apply(text, bundleID: targetProvider()?.bundleIdentifier,
+                                                          rules: formattingRules)
+            if PasteController.copyToClipboard(copied, pasteboard: pasteboard) {
+                fputs("[muesli-native] dictation_delivery=copied reason=no_text_target\n", stderr)
+                releaseStandardDictationState()
+                markDictationLatency("user_visible_completion", trace: latencyTrace)
+                // No app received the words, so History keeps the original transcript.
+                let didPersist = finishStandardDictationBookkeeping(
+                    text: text, duration: duration, appContext: appContext, startedAt: startedAt,
+                    outputMode: .paste, targetApp: nil, backend: backend,
+                    bodhanMeasurement: bodhanMeasurement, transcriptionModel: transcriptionModel,
+                    finishAnalytics: false, privacySession: privacy, recording: recording)
+                // The schema has no "copied" delivery; record it as an undelivered paste.
+                analytics?.finish(.partial,
+                    fields: [.delivery: .failed, .saved: didPersist && ContentPrivacy.shared.permits(privacy) ? .yes : .no],
+                    model: .catalog(provider: transcriptionModel.backend, model: transcriptionModel.model))
+                if didPersist {
+                    showCopiedCard(copied)
+                } else {
+                    // The words are on the clipboard; only History missed them.
+                    showWarning(Self.copiedButNotSavedWarning)
+                }
+                finishDictationLatencyTrace("bookkeeping_completed", trace: latencyTrace)
+                #if DEBUG
+                hooks?.settled()
+                #endif
+                return
+            }
+        }
+
         PasteController.paste(text: text, appendDictationSentenceSpace: true,
             prepareTextForTarget: { text, app in
                 DictationAppFormattingRule.apply(text, bundleID: app?.bundleIdentifier, rules: formattingRules)
             }, onTextPrepared: { preparedText = $0 }, pasteboard: pasteboard,
             shortcut: config.pasteShortcut,
-            targetApplicationProvider: targetProvider, simulatePasteAction: simulatePaste,
+            targetApplicationProvider: targetProvider,
+            // A refused paste keeps the staged words for a manual Cmd+V.
+            retainStagedTextOnFailure: true,
+            retainStagedTextAfterDispatch: pasteTarget == .unknown,
+            simulatePasteAction: simulatePaste,
             onPasteFinished: { [weak self] app in
                 guard let self else { return }
                 completionTargetApp = didDispatchPaste ? self.dictationTargetApp(from: app) : nil
                 self.releaseStandardDictationState()
                 if didDispatchPaste {
-                    if !recoveredAfterFailure { self.indicator.showDictationCompletion() }
+                    if !recoveredAfterFailure && !(pasteTarget == .unknown && didRetainText) {
+                        self.indicator.showDictationCompletion()
+                    }
                     if self.config.enableDictionaryCorrectionPrompts && ContentPrivacy.shared.permits(privacy) {
                         #if DEBUG
                         if let hooks { hooks.monitorCorrections(preparedText) }
@@ -16821,32 +16967,58 @@ public final class MuesliController: NSObject {
                     model: .catalog(provider: transcriptionModel.backend, model: transcriptionModel.model))
                 let warning: String?
                 if !didPersist {
-                    warning = didDispatchPaste
-                        ? "Dictation was pasted, but could not be saved to History."
-                        : "Dictation wasn't pasted and could not be saved to History."
+                    if didDispatchPaste {
+                        if pasteTarget == .unknown && didRetainText {
+                            warning = Self.copiedButNotSavedWarning
+                        } else {
+                            warning = "Dictation was pasted, but could not be saved to History."
+                        }
+                    } else if didRetainText {
+                        fputs("[muesli-native] dictation_delivery=copied reason=paste_failed\n", stderr)
+                        warning = Self.copiedButNotSavedWarning
+                    } else {
+                        warning = "Dictation wasn't pasted and could not be saved to History."
+                    }
                 } else if !didDispatchPaste {
-                    warning = ContentPrivacy.shared.permits(privacy)
-                        ? "Dictation wasn't pasted. Find it in History."
-                        : "Dictation wasn't pasted. Privacy mode kept it out of History."
+                    if didRetainText {
+                        warning = nil
+                        fputs("[muesli-native] dictation_delivery=copied reason=paste_failed\n", stderr)
+                        showCopiedCard(preparedText)
+                    } else {
+                        // A newer clipboard owner or a failed write: the words are only in History.
+                        warning = ContentPrivacy.shared.permits(privacy)
+                            ? "Dictation wasn't pasted. Find it in History."
+                            : "Dictation wasn't pasted. Privacy mode kept it out of History."
+                    }
+                } else if pasteTarget == .unknown && didRetainText && !recoveredAfterFailure {
+                    warning = nil
+                    fputs("[muesli-native] dictation_delivery=copied reason=unknown_target\n", stderr)
+                    showCopiedCard(preparedText)
                 } else {
                     warning = recoveredAfterFailure ? "Streaming stopped early. Partial dictation recovered." : nil
                 }
-                if let warning {
-                    #if DEBUG
-                    if let hooks { hooks.warning(warning) }
-                    else { self.indicator.showWarning(warning, icon: "!", duration: 4) }
-                    #else
-                    self.indicator.showWarning(warning, icon: "!", duration: 4)
-                    #endif
-                }
+                if let warning { showWarning(warning) }
                 self.finishDictationLatencyTrace("bookkeeping_completed", trace: latencyTrace)
                 #if DEBUG
                 hooks?.settled()
                 #endif
             }, onLifecycleEvent: { [weak self] event in
                 if event == .pasteDispatched { didDispatchPaste = true }
+                if event == .clipboardRetainedForManualPaste { didRetainText = true }
                 self?.markDictationLatency("paste_\(event.rawValue)", trace: latencyTrace)
             })
+    }
+
+    /// The words stayed on the clipboard, but History could not keep them.
+    static let copiedButNotSavedWarning = "Dictation was copied, but could not be saved to History."
+
+    /// The last three History rows for the Copied card, or none while privacy keeps History off.
+    private func copiedCardRecentDictations(privacy: ContentPrivacy.Session?) -> [(text: String, age: String)] {
+        guard ContentPrivacy.shared.permits(privacy) else { return [] }
+        let now = Date()
+        return recentDictations().prefix(3).map {
+            (text: $0.rawText, age: CopiedCardModel.age(timestamp: $0.timestamp, now: now))
+        }
     }
 
     private func startDictationCorrectionMonitoring(text: String, appContext: String,
@@ -16969,6 +17141,8 @@ public final class MuesliController: NSObject {
             try? FileManager.default.removeItem(at: wavURL)
             if isDictationTestMode {
                 dictationTestCallback?("")
+            } else {
+                showNothingHeard()
             }
             clearCapturedDictationSessionContext()
             resetDictationOutputMode()
@@ -17171,6 +17345,8 @@ public final class MuesliController: NSObject {
                         // Empty final recognition is not permission to erase a
                         // previously visible hypothesis or the user's selection.
                         liveContext?.target.cancel()
+                        // Provisional text keeps today's warning; otherwise say nothing was heard.
+                        if liveContext?.target.hasAttemptedWrite != true { self.showNothingHeard() }
                         self.clearCapturedDictationSessionContext()
                         self.resetDictationOutputMode()
                         self.setState(.idle)

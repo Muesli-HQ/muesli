@@ -695,7 +695,7 @@
     <tr><td>Preparing / waiting</td><td>Plain dictation: nine silent dots whose opacity breathes between 20% and 50%, never speech-like. Other work: five procedural standing bars. Neither is microphone amplitude.</td></tr>
     <tr><td>Recording dictation</td><td>Nine voice dots driven by smoothed microphone amplitude, blue where speech is heard. Holding shows dots only; hands-free adds a left cancel ✕ and a right finish check disc. Other work keeps five standing bars, a left cancel area and a right stop square.</td></tr>
     <tr><td>Recording meeting, floating</td><td>Standing bars with explicit xmark discard and stop.fill buttons. The waveform body is draggable; clicking it does not stop a meeting.</td></tr>
-    <tr><td>Transcribing</td><td>Plain dictation keeps its hold-sized pill and dots while a soft highlight sweeps across them. Other work: wand.and.sparkles with the current title; repeating wiggle on macOS 15+. Quill instruction progress uses its feather and spinner.</td></tr>
+    <tr><td>Transcribing</td><td>Plain dictation keeps the take's recording width (64×22pt held, 100×22pt hands-free) and dots while a soft highlight sweeps across them. Other work: wand.and.sparkles with the current title; repeating wiggle on macOS 15+. Quill instruction progress uses its feather and spinner.</td></tr>
     <tr><td>Notch recording</td><td>Plain dictation: the muesli mark on the left, seven voice dots on the right; hands-free adds cancel and finish at the outer edges. Other work: seven standing bars; hands-free mode uses a 15-sample scrolling waveform. Reduce Motion uses standing bars and a slower update cadence.</td></tr>
     <tr><td>Notch meeting controls</td><td>xmark discard in the left wing; pause.fill / play.fill and stop.fill in the right wing. Paused content shows pause.fill.</td></tr>
     <tr><td>Notch processing / outcome</td><td>Plain dictation keeps its dots and runs the processing sweep. Otherwise a mini progress indicator while active; circle.fill for success or exclamationmark.triangle.fill for failure.</td></tr>
@@ -775,7 +775,7 @@
     <tr><td>Tint</td><td>Glass only. Minimal idle 1e1e2e at 44% / 72% on hover; preparing and transcribing 62%; recording uses the configured recording color at 85%.</td></tr>
     <tr><td>Window alpha</td><td>Glass idle 0.90; solid, hovered idle and active states 1.0.</td></tr>
     <tr><td>Border</td><td>1pt white: 14% on the solid surface. Glass: 22% idle, 14% hovered idle, 16% preparing/recording/transcribing.</td></tr>
-    <tr><td>Marks on the solid surface</td><td>White marks and #89B4FA speech when white reaches 4.5:1 (Default, Blue), #1E1E2E when it reaches 4.5:1 (Amber, Green, Pink), and pure black or white otherwise (pure black on Red and Purple). Speech stays blue only when the mark is white and blue reaches 3:1. Cancel (45%) and silent dots (35%) strengthen to 3:1; Classic idle hotkey cue (78%) and hover prompt (75%) strengthen to 4.5:1. Derived once per saved color, never while drawing.</td></tr>
+    <tr><td>Marks on the solid surface</td><td>White marks and #89B4FA speech when white reaches 4.5:1 (Default, Blue), #1E1E2E when it reaches 4.5:1 (Amber, Green, Pink), and pure black or white otherwise (pure black on Red and Purple). Speech stays blue only when the mark is white and blue reaches 3:1. Cancel (45%) and silent dots (35%) strengthen to 3:1; Classic idle hotkey cue (78%), hover prompt (75%) and plain-pill message text (92%) strengthen to 4.5:1. Derived once per saved color, never while drawing.</td></tr>
   </table>
   <div class="component-preview">
     <div class="dictation-pills">
@@ -821,6 +821,17 @@
   <h3>Transitions and controls</h3>
   <p class="pattern-note">Preparing and preparing-to-recording transitions are immediate; plain dictation stays 76×22pt and its controls fade in and out in place over 0.12s. Idle hover uses 0.24s in / 0.20s out. Other idle transitions use 0.18s; other active transitions use 0.16s. The pill fades in over 0.09s. A finished plain pill fades over 0.16s while shrinking to 94% (no shrink under Reduce Motion). Meeting actions use explicit buttons: discard and stop in the floating capsule; discard, pause/resume, and stop in the notch.</p>
   <p class="pattern-note">Sources: <code>FloatingIndicatorController.swift</code>, <code>IndicatorWaveformDynamics.swift</code>, <code>NotchIndicatorController.swift</code>, <code>RecordingIndicatorStylePicker.swift</code>. The separate <code>MWaveformIcon.swift</code> retains 5/7/9/11/13-bar static presets for native UI contexts; these are not the approved logo files.</p>
+  <h3>Dictation feedback cards</h3>
+  <table>
+    <tr><th>State</th><th>Current implementation</th></tr>
+    <tr><td>Copied</td><td>Confirmed text targets (text fields, editable muesli inputs, focused terminal windows, spreadsheet cells) paste and restore the clipboard. Confirmed non-text targets (controls, Finder's desktop, non-editable muesli views) skip the paste and keep the words on the clipboard. Ambiguous targets still dispatch paste while keeping the dictation on the clipboard and showing the card. A refused paste shows it too. 112×28pt chip on the solid surface: check in the voice colour, “Copied” at 12pt, and a recent-dictations button when History has entries (84pt wide without). A 28pt-high preview bubble above at 12pt, at most 260pt wide, with a dismiss ✕ that closes the whole card. Stays 5s, pauses while hovered, fades over 0.16s.</td></tr>
+    <tr><td>Recent dictations menu</td><td>260pt wide: 11pt uppercase heading, 32pt rows at 13pt with 11pt ages; a row copies its dictation again.</td></tr>
+    <tr><td>Hold hint</td><td>A clean quick tap of the dictation key (bare key or hold-to-talk combination, no other key, click or scroll in between). 272×72pt card: 20pt key badge, “Hold &lt;key&gt; while you speak” at 13pt semibold, “Let go when you're done and your words get typed.” at 12pt. 3s, at most once a minute.</td></tr>
+    <tr><td>Didn't catch that</td><td>A dictation without words widens the plain pill to 128×22pt with the message at 12pt for 1.5s; a 0.36s shake, none under Reduce Motion.</td></tr>
+    <tr><td>Targets and colour</td><td>Every card action has a 28pt hit region; menu rows are 32pt. Cards use the pill's surface, border and mark colours, derived once per surface. They never take keyboard focus; a new dictation dismisses them.</td></tr>
+    <tr><td>Notch</td><td>The same messages as statuses titled “Copied”, “Tip” and “Dictation”, without the menu. Copied shows a check instead of a spinner; the tip and “Didn't catch that” show none.</td></tr>
+  </table>
+  <p class="pattern-note">Sources: <code>IndicatorCardPanel.swift</code>, <code>PasteTargetProbe.swift</code>, <code>HoldHintThrottle.swift</code>, <code>HotkeyMonitor.swift</code>.</p>
 </section>
 
 <!-- 6. COMPONENTS -->
@@ -1050,7 +1061,7 @@
     <tr><th>Context</th><th>Duration</th><th>Easing</th></tr>
     <tr><td>Hover state changes (buttons, cards)</td><td>0.15s</td><td>easeInOut</td></tr>
     <tr><td>Indicator state transitions</td><td>0 / 0.16 / 0.18s</td><td>Preparing is immediate; other transitions use easeInEaseOut</td></tr>
-    <tr><td>Plain dictation pill</td><td>0.09s in, 0.12s controls, 0.14s hands-free resize, 0.16s out</td><td>Fade in easeOut; finished pill fades easeIn while shrinking to 94%. Reduce Motion snaps the resize and drops the shrink</td></tr>
+    <tr><td>Plain dictation pill</td><td>0.09s in, 0.12s controls, 0.16s out</td><td>Fade in easeOut; finished pill fades easeIn while shrinking to 94%. Reduce Motion drops the shrink and snaps the hands-free dot offset</td></tr>
     <tr><td>Onboarding page navigation</td><td>0.20s</td><td>easeInOut</td></tr>
     <tr><td>Permission grant animation</td><td>0.25s</td><td>easeInOut</td></tr>
     <tr><td>Standing waveform / voice dot update</td><td>30Hz</td><td>Audio smoothing, waiting phase or processing sweep, eased 35% per frame; drawn at target under Reduce Motion; see section 05</td></tr>

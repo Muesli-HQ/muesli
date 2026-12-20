@@ -34,6 +34,8 @@ struct RecordingIndicatorColors {
     let idleHotkeyCueOpacity: CGFloat
     /// Classic idle hover prompt opacity on `surface` (at least 4.5:1).
     let idleHoverPromptOpacity: CGFloat
+    /// Plain-pill message text ("Didn't catch that") opacity on `surface` (at least 4.5:1).
+    let messageTextOpacity: CGFloat
     /// The notch's accent, for its edge light.
     let notchAccent: NSColor
 
@@ -61,6 +63,7 @@ struct RecordingIndicatorColors {
             silentDotOpacity: IndicatorWaveformDynamics.silentDotOpacity(foreground: marks.foreground, surface: surface),
             idleHotkeyCueOpacity: IndicatorWaveformDynamics.readableOpacity(0.78, foreground: marks.foreground, surface: surface, minimumContrast: 4.5),
             idleHoverPromptOpacity: IndicatorWaveformDynamics.readableOpacity(0.75, foreground: marks.foreground, surface: surface, minimumContrast: 4.5),
+            messageTextOpacity: IndicatorWaveformDynamics.readableOpacity(0.92, foreground: marks.foreground, surface: surface, minimumContrast: 4.5),
             notchAccent: RecordingIndicatorPalette.accent(hex: hex))
         cache[hex] = colors
         return colors
