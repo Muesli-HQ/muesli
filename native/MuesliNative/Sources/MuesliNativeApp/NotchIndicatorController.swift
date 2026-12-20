@@ -220,6 +220,9 @@ final class NotchIndicatorController {
     /// the floating pill draws its plain look. A finished session keeps it
     /// while it dissolves.
     private(set) var plainDictation = false
+    /// Keeps the last rendered dots frozen (without sampling mic levels)
+    /// while a finished plain dictation fades out.
+    private(set) var freezesPlainWaveform = false
     private var activationID = 0
     private var completionID = 0
     private var dismissActivity: DispatchWorkItem?
@@ -456,6 +459,7 @@ final class NotchIndicatorController {
         onQuillDismiss = nil
         onQuillFollowUp = nil
         requiresReview = false
+        let wasPlain = self.plainDictation && (self.visibility.active || self.freezesPlainWaveform)
         self.status = status
         statusDismissAt = nil
         outcome = status == .warning ? .needsInput : (status == .success ? .success : nil)
@@ -495,6 +499,12 @@ final class NotchIndicatorController {
         if active {
             // Statuses and insertion stops keep their labelled presentation.
             self.plainDictation = plainDictation && status == nil && self.insertionStopReason == nil
+            self.freezesPlainWaveform = false
+        } else if wasPlain && status == nil && self.outcome == nil {
+            self.plainDictation = true
+            self.freezesPlainWaveform = true
+        } else if status != nil || self.outcome != nil {
+            self.freezesPlainWaveform = false
         }
         self.paused = paused
         if !meeting || !recording {
@@ -593,6 +603,7 @@ final class NotchIndicatorController {
         cancelRecordingPanelCheck()
         waveformActivity = nil
         plainDictation = false
+        freezesPlainWaveform = false
         clearanceTask?.cancel()
         closeMeetingTranscript(renderImmediately: false)
         transcriptDismissed = false
@@ -761,7 +772,8 @@ final class NotchIndicatorController {
             onToggleInstruction: { [weak self] in self?.toggleInstructionExpansion() },
             power: { [weak self] in self?.powerProvider?() ?? -160 },
             onHover: { [weak self] in self?.setMeetingTranscriptHovered($0) },
-            waveformActivity: waveformActivity, plainDictation: plainDictation)
+            waveformActivity: waveformActivity, plainDictation: plainDictation,
+            frozenPlainDots: freezesPlainWaveform)
         if let hosting = panel.contentView as? NSHostingView<NotchIndicatorView> {
             hosting.rootView = view
         } else {
@@ -1083,6 +1095,8 @@ struct NotchIndicatorView: View {
     var waveformActivity: IndicatorWaveformDynamics.SyntheticActivity? = nil
     /// Mark and voice dots without state words, like the floating pill.
     var plainDictation = false
+    /// Keep the last dot frame frozen during dismissal fade-out.
+    var frozenPlainDots = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1092,9 +1106,10 @@ struct NotchIndicatorView: View {
     }
 
     /// Live bars while recording; synthetic bars while preparing or processing,
-    /// so the waveform persists from press to dismissal like the floating pill.
+    /// and frozen final dots while a finished plain dictation fades out.
     private var showsWaveform: Bool {
-        (recording && !paused) || (active && waveformActivity != nil && outcome == nil && !isStatus)
+        ((recording && !paused) || (active && waveformActivity != nil) || (plainDictation && frozenPlainDots))
+            && outcome == nil && !isStatus
     }
     @State private var edgeIntensity = Self.settledEdgeIntensity
 
@@ -1138,7 +1153,8 @@ struct NotchIndicatorView: View {
                             .resizable().scaledToFit().frame(width: 16, height: 16)
                         if showsWaveform && geometry.leftWingWidth >= 38 {
                             NotchWaveform(power: power, scrolling: handsFree, reduceMotion: reduceMotion, accent: accent,
-                                          activity: recording ? nil : waveformActivity, voiceDots: plainDictation)
+                                          activity: recording ? nil : waveformActivity, voiceDots: plainDictation,
+                                          frozen: !active && frozenPlainDots)
                                 .frame(width: min(48, geometry.leftWingWidth - 29), height: 18)
                         }
                     }
@@ -1369,7 +1385,8 @@ struct NotchIndicatorView: View {
                     // The dots end where finish's target begins.
                     NotchWaveform(power: power, scrolling: false, reduceMotion: reduceMotion, accent: accent,
                                   activity: recording ? nil : waveformActivity, voiceDots: true,
-                                  trailingInset: showsFinish ? geometry.rightWingWidth - dotsPadding - finish.minX : 0)
+                                  trailingInset: showsFinish ? geometry.rightWingWidth - dotsPadding - finish.minX : 0,
+                                  frozen: !active && frozenPlainDots)
                         .frame(height: min(20, geometry.cutout.height - 8))
                 } else if active {
                     ProgressView().controlSize(.mini).tint(Color(nsColor: accent))
@@ -1420,11 +1437,13 @@ struct NotchWaveform: NSViewRepresentable {
     var voiceDots = false
     /// Trailing room the dots leave clear for a control.
     var trailingInset: CGFloat = 0
+    /// Freeze the last drawn dot frame without continuing to sample power.
+    var frozen = false
 
     func makeNSView(context: Context) -> NotchWaveformView { NotchWaveformView() }
     func updateNSView(_ view: NotchWaveformView, context: Context) {
         view.configure(power: power, scrolling: scrolling, reduceMotion: reduceMotion, accent: accent,
-                       activity: activity, voiceDots: voiceDots, trailingInset: trailingInset)
+                       activity: activity, voiceDots: voiceDots, trailingInset: trailingInset, frozen: frozen)
     }
     static func dismantleNSView(_ view: NotchWaveformView, coordinator: ()) { view.stop() }
 }
@@ -1448,8 +1467,10 @@ final class NotchWaveformView: NSView {
     private var voiceDots = false
     /// The pill's level scale, so both surfaces call the same sound speech.
     private var voiceLevel: CGFloat = 0
+    private var voiceHistory = IndicatorWaveformDynamics.VoiceDotHistory(count: NotchWaveformView.voiceDotCount)
     private var trailingInset: CGFloat = 0
     private var shownInset: CGFloat?
+    private(set) var isFrozen = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1470,8 +1491,13 @@ final class NotchWaveformView: NSView {
 
     func configure(power: @escaping () -> Float, scrolling: Bool, reduceMotion: Bool, accent: NSColor,
                    activity: IndicatorWaveformDynamics.SyntheticActivity? = nil,
-                   voiceDots: Bool = false, trailingInset: CGFloat = 0) {
+                   voiceDots: Bool = false, trailingInset: CGFloat = 0, frozen: Bool = false) {
         self.power = power
+        self.isFrozen = frozen
+        if frozen {
+            stop()
+            return
+        }
         if self.voiceDots != voiceDots {
             self.voiceDots = voiceDots
             if voiceDots { resetToSilentDots() }
@@ -1483,6 +1509,9 @@ final class NotchWaveformView: NSView {
                 for (index, bar) in bars.enumerated() {
                     syntheticLevels[index] = (max(0, (bar.frame.height - 3) / 11), CGFloat(bar.opacity))
                 }
+            }
+            if activity == nil && voiceDots {
+                voiceHistory.reset()
             }
             self.activity = activity
             activityStartedAt = Date()
@@ -1514,11 +1543,12 @@ final class NotchWaveformView: NSView {
 
     override func layout() {
         super.layout()
+        guard !isFrozen else { return }
         drawBars()
     }
 
     private func startIfNeeded() {
-        guard window != nil, timer == nil else { return }
+        guard window != nil, timer == nil, !isFrozen else { return }
         tick()
         let timer = Timer(timeInterval: reduceMotion ? 0.1 : 1.0 / 30.0,
                           target: self, selector: #selector(timerFired(_:)),
@@ -1537,8 +1567,11 @@ final class NotchWaveformView: NSView {
     func tick() {
         let decibels = power()
         if voiceDots {
-            voiceLevel = IndicatorWaveformDynamics.smooth(
-                IndicatorWaveformDynamics.amplitude(decibels: decibels), previous: voiceLevel)
+            let raw = IndicatorWaveformDynamics.voiceAmplitude(decibels: decibels)
+            voiceLevel = IndicatorWaveformDynamics.smooth(raw, previous: voiceLevel)
+            if activity == nil && !reduceMotion {
+                voiceHistory.record(raw)
+            }
             drawBars()
             return
         }
@@ -1566,6 +1599,7 @@ final class NotchWaveformView: NSView {
         }
         CATransaction.commit()
         voiceLevel = 0
+        voiceHistory.reset()
         shownInset = nil
     }
 
@@ -1583,11 +1617,6 @@ final class NotchWaveformView: NSView {
         let count = min(Self.voiceDotCount, IndicatorWaveformDynamics.dotsThatFit(width: bounds.width - trailingInset))
         let area = CGRect(x: bounds.minX, y: bounds.minY, width: max(0, bounds.width - inset), height: bounds.height)
         let elapsed = CGFloat(Date().timeIntervalSince(activityStartedAt))
-        let mode: IndicatorWaveformDynamics.VoiceDotMode = switch activity {
-        case .waiting: .waiting
-        case .processing: .processing
-        case nil: .live(voiceLevel)
-        }
         let white = NSColor.white.cgColor
         let voice = IndicatorWaveformDynamics.voiceColor.cgColor
         CATransaction.begin()
@@ -1595,9 +1624,27 @@ final class NotchWaveformView: NSView {
         for (index, dot) in bars.enumerated() {
             dot.isHidden = index >= count
             guard index < count else { continue }
+            let mode: IndicatorWaveformDynamics.VoiceDotMode
+            let stepRate: CGFloat
+            switch activity {
+            case .waiting:
+                mode = .waiting
+                stepRate = IndicatorWaveformDynamics.approachRate
+            case .processing:
+                mode = .processing
+                stepRate = IndicatorWaveformDynamics.approachRate
+            case nil:
+                if reduceMotion {
+                    mode = .live(voiceLevel)
+                    stepRate = IndicatorWaveformDynamics.approachRate
+                } else {
+                    mode = .liveSample(voiceHistory.level(at: index, visibleCount: count))
+                    stepRate = IndicatorWaveformDynamics.scrollingApproachRate
+                }
+            }
             let step = IndicatorWaveformDynamics.voiceDotStep(
                 mode: mode, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
-                current: (dot.frame.height, CGFloat(dot.opacity)))
+                current: (dot.frame.height, CGFloat(dot.opacity)), rate: stepRate)
             dot.backgroundColor = step.voiced ? voice : white
             dot.opacity = Float(step.opacity)
             dot.frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: step.height, bounds: area)

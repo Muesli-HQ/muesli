@@ -133,13 +133,15 @@ struct RecordingIndicatorPreview: View {
     }
 
     /// Voice dots from the shared dot math, for a frozen speaking sample.
-    private func voiceDots(count: Int, ink: NSColor, voice: NSColor, scale: CGFloat = 1) -> some View {
+    private func voiceDots(count: Int, ink: NSColor, voice: NSColor,
+                           silentOpacity: CGFloat = IndicatorWaveformDynamics.defaultSilentDotOpacity,
+                           scale: CGFloat = 1) -> some View {
         let levels = Self.speakingLevels(count: count)
         return Canvas { context, size in
             let bounds = CGRect(x: 0, y: 0, width: size.width / scale, height: size.height / scale)
             context.scaleBy(x: scale, y: scale)
             for (index, level) in levels.enumerated() {
-                let dot = IndicatorWaveformDynamics.voiceDot(amplitude: level)
+                let dot = IndicatorWaveformDynamics.voiceDot(amplitude: level, silentOpacity: silentOpacity)
                 let frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: dot.height, bounds: bounds)
                 context.fill(Capsule().path(in: frame),
                              with: .color(Color(nsColor: dot.voiced ? voice : ink).opacity(dot.opacity)))
@@ -162,7 +164,7 @@ struct RecordingIndicatorPreview: View {
         solidPill(FloatingIndicatorController.recordingPillSize(
             handsFree: false, insertionStopTitle: nil, cursorInsertionStopped: false)) {
             voiceDots(count: IndicatorWaveformDynamics.dotCount, ink: colors.foreground, voice: colors.voice,
-                      scale: Self.pillScale)
+                      silentOpacity: colors.silentDotOpacity, scale: Self.pillScale)
         }
     }
 

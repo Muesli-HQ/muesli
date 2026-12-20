@@ -26,8 +26,14 @@ struct RecordingIndicatorColors {
     let foreground: NSColor
     /// Voiced dots on `surface`.
     let voice: NSColor
-    /// The quiet cancel mark's opacity on `surface`.
+    /// The quiet cancel mark's opacity on `surface` (at least 3:1).
     let cancelMarkOpacity: CGFloat
+    /// Silent dots' opacity on `surface` (at least 3:1).
+    let silentDotOpacity: CGFloat
+    /// Classic idle hotkey cue opacity on `surface` (at least 4.5:1).
+    let idleHotkeyCueOpacity: CGFloat
+    /// Classic idle hover prompt opacity on `surface` (at least 4.5:1).
+    let idleHoverPromptOpacity: CGFloat
     /// The notch's accent, for its edge light.
     let notchAccent: NSColor
 
@@ -48,8 +54,13 @@ struct RecordingIndicatorColors {
         let surface = FloatingIndicatorController.solidSurface(hex: hex)
         let marks = IndicatorWaveformDynamics.palette(surface: surface)
         let colors = RecordingIndicatorColors(
-            surface: surface, foreground: marks.foreground, voice: marks.voice,
+            surface: surface,
+            foreground: marks.foreground,
+            voice: marks.voice,
             cancelMarkOpacity: IndicatorWaveformDynamics.cancelMarkOpacity(foreground: marks.foreground, surface: surface),
+            silentDotOpacity: IndicatorWaveformDynamics.silentDotOpacity(foreground: marks.foreground, surface: surface),
+            idleHotkeyCueOpacity: IndicatorWaveformDynamics.readableOpacity(0.78, foreground: marks.foreground, surface: surface, minimumContrast: 4.5),
+            idleHoverPromptOpacity: IndicatorWaveformDynamics.readableOpacity(0.75, foreground: marks.foreground, surface: surface, minimumContrast: 4.5),
             notchAccent: RecordingIndicatorPalette.accent(hex: hex))
         cache[hex] = colors
         return colors

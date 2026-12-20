@@ -22,6 +22,16 @@ enum IndicatorWaveformDynamics {
         return max(0, min(1, CGFloat(decibels + 68) / 38))
     }
 
+    /// Perceptual speech curve for voice dots (-58 dB floor, -14 dB ceiling,
+    /// gamma 1.5) so ambient noise stays silent, -50 dB quiet speech registers,
+    /// and conversational speech (-45...-20 dB) spans the pill's height without
+    /// clipping flat at -30 dB.
+    static func voiceAmplitude(decibels: Float) -> CGFloat {
+        guard decibels.isFinite, decibels > -58 else { return 0 }
+        let normalized = min(1, CGFloat(decibels + 58) / 44)
+        return pow(normalized, 1.5)
+    }
+
     static func smooth(_ amplitude: CGFloat, previous: CGFloat) -> CGFloat {
         0.48 * amplitude + 0.52 * previous
     }
@@ -80,7 +90,7 @@ enum IndicatorWaveformDynamics {
 
     // MARK: Voice dots
 
-    static let dotCount = 9
+    static let dotCount = 7
     /// Blue shown on dots while the microphone hears speech.
     static let voiceColorRGB = 0x89b4fa
     static var voiceColor: NSColor { .muesliHex(voiceColorRGB) }
@@ -93,19 +103,45 @@ enum IndicatorWaveformDynamics {
     /// stay readable on a solid pill `surface`. The default dark surface keeps
     /// white marks and blue speech; a light accent such as amber gets near-black
     /// ink, and its voiced dots differ from silent ones by height and opacity.
+    /// If neither white nor near-black reaches 4.5:1 (e.g. Red, Purple), pure
+    /// black or white is chosen — whichever has stronger contrast.
     static func palette(surface: NSColor) -> (foreground: NSColor, voice: NSColor) {
         let dark = NSColor.muesliHex(darkForegroundRGB)
-        let white = contrastRatio(.white, surface)
-        guard white >= 4.5 || white > contrastRatio(dark, surface) else { return (dark, dark) }
-        let voice = voiceColor
-        return (.white, contrastRatio(voice, surface) >= 3 ? voice : .white)
+        let whiteContrast = contrastRatio(.white, surface)
+        if whiteContrast >= 4.5 {
+            let voice = voiceColor
+            return (.white, contrastRatio(voice, surface) >= 3 ? voice : .white)
+        }
+        if contrastRatio(dark, surface) >= 4.5 {
+            return (dark, dark)
+        }
+        let blackContrast = contrastRatio(.black, surface)
+        let foreground: NSColor = whiteContrast >= blackContrast ? .white : .black
+        let voice = foreground == .white && contrastRatio(voiceColor, surface) >= 3 ? voiceColor : foreground
+        return (foreground, voice)
     }
 
     /// The quiet cancel mark keeps today's 0.45 wherever that reads at 3:1, and
     /// strengthens just enough to reach it where it would not.
     static func cancelMarkOpacity(foreground: NSColor, surface: NSColor) -> CGFloat {
-        var opacity: CGFloat = 0.45
-        while opacity < 1, contrastRatio(composite(foreground, opacity: opacity, over: surface), surface) < 3 {
+        readableOpacity(0.45, foreground: foreground, surface: surface, minimumContrast: 3)
+    }
+
+    /// Silent dots keep 0.35 wherever that reads at 3:1 (the default pill), and
+    /// strengthen just enough to reach 3:1 on colored presets.
+    static let defaultSilentDotOpacity: CGFloat = 0.35
+
+    static func silentDotOpacity(foreground: NSColor, surface: NSColor) -> CGFloat {
+        readableOpacity(defaultSilentDotOpacity, foreground: foreground, surface: surface, minimumContrast: 3)
+    }
+
+    /// `opacity`, raised in 0.05 steps only where `foreground` would fall under
+    /// `minimumContrast` on `surface`, and never past 1. Text wants 4.5:1, marks 3:1.
+    static func readableOpacity(_ opacity: CGFloat, foreground: NSColor, surface: NSColor,
+                                minimumContrast: CGFloat) -> CGFloat {
+        var opacity = opacity
+        while opacity < 1,
+              contrastRatio(composite(foreground, opacity: opacity, over: surface), surface) < minimumContrast {
             opacity = min(1, opacity + 0.05)
         }
         return opacity
@@ -145,9 +181,10 @@ enum IndicatorWaveformDynamics {
     private static let waitingOpacity: ClosedRange<CGFloat> = 0.2...0.5
 
     /// Height, opacity and whether the dot is tinted for a live level (0...1).
-    static func voiceDot(amplitude: CGFloat) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
+    static func voiceDot(amplitude: CGFloat,
+                         silentOpacity: CGFloat = defaultSilentDotOpacity) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
         let level = max(0, min(1, amplitude))
-        guard level > voiceThreshold else { return (dotWidth, 0.35, false) }
+        guard level > voiceThreshold else { return (dotWidth, silentOpacity, false) }
         return (dotWidth + (dotMaxHeight - dotWidth) * level, 1, true)
     }
 
@@ -182,10 +219,66 @@ enum IndicatorWaveformDynamics {
     enum VoiceDotMode: Equatable {
         /// The microphone is opening: a silent dot breathes its opacity.
         case waiting
-        /// A live, already smoothed level (0...1).
+        /// A live, already smoothed level (0...1), weighted symmetrically by position.
         case live(CGFloat)
+        /// A single live history sample (0...1) drawn directly at this dot's slot.
+        case liveSample(CGFloat)
         /// Speech is being turned into text: a white shimmer.
         case processing
+    }
+
+    /// Fixed-size ring buffer feeding scrolling voice dots from live audio history.
+    /// Shifts the mean of each `framesPerShift` ticks so short syllables stay smooth
+    /// without upward peak bias, while reacting immediately out of silence.
+    struct VoiceDotHistory: Equatable {
+        static let framesPerShift = 2
+
+        private var samples: [CGFloat]
+        private var writeIndex = 0
+        private var pendingSum: CGFloat = 0
+        private var pendingFrames = 0
+
+        init(count: Int) {
+            self.samples = Array(repeating: 0, count: max(1, count))
+        }
+
+        mutating func reset(count: Int? = nil) {
+            samples = Array(repeating: 0, count: max(1, count ?? samples.count))
+            writeIndex = 0
+            pendingSum = 0
+            pendingFrames = 0
+        }
+
+        mutating func record(_ amplitude: CGFloat) {
+            let clamped = max(0, min(1, amplitude))
+            pendingSum += clamped
+            pendingFrames += 1
+            if pendingFrames == 1, clamped > IndicatorWaveformDynamics.voiceThreshold, samples.allSatisfy({ $0 == 0 }) {
+                shift(in: clamped)
+                pendingSum = 0
+                pendingFrames = 0
+                return
+            }
+            if pendingFrames >= Self.framesPerShift {
+                shift(in: pendingSum / CGFloat(pendingFrames))
+                pendingSum = 0
+                pendingFrames = 0
+            }
+        }
+
+        func level(at index: Int, visibleCount: Int) -> CGFloat {
+            guard visibleCount > 0, index >= 0, index < visibleCount, !samples.isEmpty else { return 0 }
+            let clampedVisible = min(visibleCount, samples.count)
+            let offset = samples.count - clampedVisible
+            let slot = (writeIndex + offset + min(index, clampedVisible - 1)) % samples.count
+            return samples[slot]
+        }
+
+        private mutating func shift(in value: CGFloat) {
+            guard !samples.isEmpty else { return }
+            samples[writeIndex] = value
+            writeIndex = (writeIndex + 1) % samples.count
+        }
     }
 
     /// One frame of a voice dot on either surface, eased from `current` toward
@@ -193,21 +286,29 @@ enum IndicatorWaveformDynamics {
     /// Reduce Motion draws the target itself instead of easing toward it.
     static func voiceDotStep(mode: VoiceDotMode, index: Int, count: Int, elapsed: CGFloat, reduceMotion: Bool,
                              current: (height: CGFloat, opacity: CGFloat),
-                             rate: CGFloat = approachRate) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
+                             rate: CGFloat = approachRate,
+                             silentOpacity: CGFloat = defaultSilentDotOpacity) -> (height: CGFloat, opacity: CGFloat, voiced: Bool) {
         func ease(_ current: CGFloat, _ target: CGFloat) -> CGFloat {
             reduceMotion ? target : approach(current, target, rate: rate)
         }
-        let silent = voiceDot(amplitude: 0)
+        let silent = voiceDot(amplitude: 0, silentOpacity: silentOpacity)
         switch mode {
         case .waiting:
             // A waiting dot must not look like speech: it keeps the silent
             // height and only breathes its opacity, held still under Reduce Motion.
             let breath = syntheticBar(.waiting, index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
+            let lower = silentOpacity > defaultSilentDotOpacity
+                ? max(waitingOpacity.lowerBound, silentOpacity - 0.15) : waitingOpacity.lowerBound
+            let upper = max(waitingOpacity.upperBound, silentOpacity)
             let target = reduceMotion ? silent.opacity
-                : min(waitingOpacity.upperBound, max(waitingOpacity.lowerBound, breath.opacity))
+                : min(upper, max(lower, breath.opacity))
             return (silent.height, ease(current.opacity, target), false)
         case .live(let level):
-            let live = voiceDot(amplitude: level * standingWeight(index: index, count: count))
+            let live = voiceDot(amplitude: level * standingWeight(index: index, count: count),
+                                silentOpacity: silentOpacity)
+            return (ease(current.height, live.height), ease(current.opacity, live.opacity), live.voiced)
+        case .liveSample(let sample):
+            let live = voiceDot(amplitude: sample, silentOpacity: silentOpacity)
             return (ease(current.height, live.height), ease(current.opacity, live.opacity), live.voiced)
         case .processing:
             let target = shimmerDot(index: index, count: count, elapsed: elapsed, reduceMotion: reduceMotion)
@@ -224,6 +325,9 @@ enum IndicatorWaveformDynamics {
 
     /// Share of the remaining distance eased per 30 Hz frame.
     static let approachRate: CGFloat = 0.35
+
+    /// Slightly faster ease for scrolling dots so 2-tick syllable peaks read cleanly.
+    static let scrollingApproachRate: CGFloat = 0.45
 
     /// Ease toward a target each frame so mode changes never jump.
     static func approach(_ current: CGFloat, _ target: CGFloat, rate: CGFloat = approachRate) -> CGFloat {
