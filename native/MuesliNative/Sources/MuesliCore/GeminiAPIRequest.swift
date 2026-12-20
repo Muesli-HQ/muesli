@@ -101,7 +101,7 @@ public enum GeminiAPIRequest {
 
         if let candidates = json["candidates"] as? [[String: Any]], let first = candidates.first {
             let finishReason = (first["finishReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if finishReason == "MAX_TOKENS" {
+            if finishReason == "MAX_TOKENS" || finishReason == "CONTINUATION" {
                 throw MeetingSummaryOutputPolicy.OutputError.outputLimitReached
             }
             if let content = first["content"] as? [String: Any],

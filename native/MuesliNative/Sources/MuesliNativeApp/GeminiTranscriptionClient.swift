@@ -281,7 +281,7 @@ struct GeminiTranscriptionClient: Sendable {
                     message: GeminiAPIRequest.errorMessage(from: data)
                 )
             }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let file = json["file"] as? [String: Any],
                   let name = file["name"] as? String, !name.isEmpty,
                   let uri = file["uri"] as? String, !uri.isEmpty else {

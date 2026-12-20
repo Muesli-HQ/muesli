@@ -67,7 +67,7 @@ enum QuillAssistantClient {
                   let content = first["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else { throw QuillAssistantError.invalidResponse }
             let finishReason = first["finishReason"] as? String
-            guard finishReason != "MAX_TOKENS" else { throw QuillAssistantError.invalidResponse }
+            guard finishReason != "MAX_TOKENS", finishReason != "CONTINUATION" else { throw QuillAssistantError.invalidResponse }
             let calls = parts.compactMap { $0["functionCall"] as? [String: Any] }
             if calls.isEmpty {
                 let text = parts.compactMap { part -> String? in

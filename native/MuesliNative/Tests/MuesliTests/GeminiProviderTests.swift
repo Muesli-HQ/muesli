@@ -119,6 +119,25 @@ struct GeminiProviderTests {
             _ = try GeminiAPIRequest.extractText(from: truncatedPayload)
         }
 
+        let continuationPayload = Data("""
+        {
+          "candidates": [
+            {
+              "finishReason": "CONTINUATION",
+              "content": { "parts": [{ "text": "Partial long decode..." }] }
+            }
+          ]
+        }
+        """.utf8)
+        do {
+            _ = try GeminiAPIRequest.extractText(from: continuationPayload)
+            Issue.record("Expected outputLimitReached for CONTINUATION finishReason")
+        } catch MeetingSummaryOutputPolicy.OutputError.outputLimitReached {
+            // Expected output-limit failure.
+        } catch {
+            Issue.record("Expected outputLimitReached, got \(error)")
+        }
+
         let blockedPayload = Data("""
         {
           "promptFeedback": { "blockReason": "SAFETY" }
@@ -590,6 +609,7 @@ struct GeminiProviderTests {
     func cancelledLargeAudioUploadDeletesFile() async throws {
         let deletedURLs = OSAllocatedUnfairLock(initialState: [String]())
         let deleteScheduled = AsyncStream<String>.makeStream()
+        let taskReady = AsyncStream<Void>.makeStream()
         let taskHolder = OSAllocatedUnfairLock<Task<GeminiTranscriptionResult, Error>?>(initialState: nil)
 
         let client = GeminiTranscriptionClient { request in
@@ -600,6 +620,8 @@ struct GeminiProviderTests {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (Data(), response)
             }
+            var readyIterator = taskReady.stream.makeAsyncIterator()
+            _ = await readyIterator.next()
             // Cancel the outer transcription task right as the upload returns.
             taskHolder.withLock { $0 }?.cancel()
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -617,6 +639,8 @@ struct GeminiProviderTests {
             )
         }
         taskHolder.withLock { $0 = task }
+        taskReady.continuation.yield(())
+        taskReady.continuation.finish()
 
         await #expect(throws: CancellationError.self) {
             _ = try await task.value
