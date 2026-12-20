@@ -174,6 +174,11 @@ struct SettingsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var openAIDictationAPIKey: String = ""
     @State private var openAITestState: OpenAIConnectionTestState = .idle
+    @State private var geminiTestState: OpenAIConnectionTestState = .idle
+    @State private var geminiTestTask: Task<Void, Never>?
+    @State private var geminiTestRequestID = UUID()
+    @State private var isShowingDictationFallback = false
+    @State private var isShowingSummaryFallback = false
     @State private var stacksSettingsControls = false
     @State private var isHighlightingMeetingContext = false
     @State private var meetingContextHighlightTask: Task<Void, Never>?
@@ -470,6 +475,7 @@ struct SettingsView: View {
                 isPreviewingClip = false
                 audioInputDeviceRefreshTask?.cancel()
                 audioInputDeviceRefreshTask = nil
+                resetGeminiTestState()
                 clearMeetingContextHighlight()
                 stopPermissionMonitoring()
             }
@@ -1020,54 +1026,75 @@ struct SettingsView: View {
             if appState.dictationProvider == .openAI {
                 openAIDictationSettingsRows
                 Divider().background(MuesliTheme.surfaceBorder)
+            } else if appState.dictationProvider == .gemini {
+                geminiDictationSettingsRows
+                Divider().background(MuesliTheme.surfaceBorder)
             } else if appState.dictationProvider == .openRouter {
                 openRouterDictationSettingsRows
                 Divider().background(MuesliTheme.surfaceBorder)
             }
-            settingsRow(
-                appState.dictationProvider.isHosted ? "Fallback model" : "Dictation model",
-                description: dictationModelDescription,
-                controlWidth: meetingControlWidth
-            ) {
-                if displayedDictationBackend != nil {
-                    settingsControl(appState.dictationProvider.isHosted ? "dictation_fallback_model" : "dictation_model")
-                } else {
-                    Text("No compatible model installed")
-                        .font(MuesliTheme.callout())
+            if appState.dictationProvider.isHosted {
+                DisclosureGroup(isExpanded: $isShowingDictationFallback) {
+                    VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+                        localDictationModelRows
+                    }
+                    .padding(.top, MuesliTheme.spacing8)
+                } label: {
+                    Text("Fallback")
+                        .font(MuesliTheme.captionMedium())
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
+            } else {
+                localDictationModelRows
             }
-            if appState.dictationProvider == .local,
-               displayedDictationBackend?.supportsBufferedLiveTranscription == true {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow(
-                    "Watch text appear during hands-free mode",
-                    description: "Preview as you speak; apply enabled cleanup when you stop.",
-                    newFeature: .liveDictation
-                ) {
-                    settingsControl("buffered_live_dictation")
-                }
-                .id(FeatureTourTarget.liveDictation.rawValue)
-                .featureTourTarget(.liveDictation)
+        }
+    }
+
+    @ViewBuilder
+    private var localDictationModelRows: some View {
+        settingsRow(
+            appState.dictationProvider.isHosted ? "Fallback model" : "Dictation model",
+            description: dictationModelDescription,
+            controlWidth: meetingControlWidth
+        ) {
+            if displayedDictationBackend != nil {
+                settingsControl(appState.dictationProvider.isHosted ? "dictation_fallback_model" : "dictation_model")
+            } else {
+                Text("No compatible model installed")
+                    .font(MuesliTheme.callout())
+                    .foregroundStyle(MuesliTheme.textSecondary)
             }
-            if displayedDictationBackend?.backend == BackendOption.cohereTranscribe.backend {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Cohere language", controlWidth: meetingControlWidth) {
-                    cohereLanguageMenu
-                }
+        }
+        if appState.dictationProvider == .local,
+           displayedDictationBackend?.supportsBufferedLiveTranscription == true {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsCompactRow(
+                "Watch text appear during hands-free mode",
+                description: "Preview as you speak; apply enabled cleanup when you stop.",
+                newFeature: .liveDictation
+            ) {
+                settingsControl("buffered_live_dictation")
             }
-            if displayedDictationBackend?.backend == BackendOption.bodhanFlex.backend {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Bodhan language", controlWidth: meetingControlWidth) {
-                    indicLanguageMenu(model: displayedDictationBackend?.model ?? "")
-                }
-                bodhanOutputMenu(model: displayedDictationBackend?.model ?? "")
+            .id(FeatureTourTarget.liveDictation.rawValue)
+            .featureTourTarget(.liveDictation)
+        }
+        if displayedDictationBackend?.backend == BackendOption.cohereTranscribe.backend {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Cohere language", controlWidth: meetingControlWidth) {
+                cohereLanguageMenu
             }
-            if displayedDictationBackend?.supportsWhisperLanguageSelection == true {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Whisper language", controlWidth: meetingControlWidth) {
-                    whisperLanguageMenu(model: displayedDictationBackend?.model ?? appState.config.sttModel)
-                }
+        }
+        if displayedDictationBackend?.backend == BackendOption.bodhanFlex.backend {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Bodhan language", controlWidth: meetingControlWidth) {
+                indicLanguageMenu(model: displayedDictationBackend?.model ?? "")
+            }
+            bodhanOutputMenu(model: displayedDictationBackend?.model ?? "")
+        }
+        if displayedDictationBackend?.supportsWhisperLanguageSelection == true {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Whisper language", controlWidth: meetingControlWidth) {
+                whisperLanguageMenu(model: displayedDictationBackend?.model ?? appState.config.sttModel)
             }
         }
     }
@@ -1117,6 +1144,43 @@ struct SettingsView: View {
 
     private var openAIDictationModelPresets: [SummaryModelPreset] {
         OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }
+    }
+
+    @ViewBuilder
+    private var geminiDictationSettingsRows: some View {
+        settingsRow("API Key", description: "Use a Gemini API key from Google AI Studio.", controlWidth: meetingControlWidth) {
+            PastableSecureField(
+                text: appState.config.geminiAPIKey,
+                placeholder: "AIza... or AQ...",
+                commitsOnEndEditing: true,
+                onChange: { val in
+                    resetGeminiTestState()
+                    controller.setGeminiDictationAPIKey(val)
+                }
+            )
+            .frame(height: 22)
+        }
+        Divider().background(MuesliTheme.surfaceBorder)
+        settingsRow("Model", controlWidth: meetingControlWidth) {
+            settingsControl("gemini_dictation_model")
+        }
+        Divider().background(MuesliTheme.surfaceBorder)
+        settingsRow("Custom model ID", description: "For Gemini transcription models not in the list.", controlWidth: meetingControlWidth) {
+            settingsModelTextField(
+                currentModel: appState.config.geminiDictationModel,
+                placeholder: GeminiTranscriptionClient.defaultModel
+            ) { controller.selectGeminiDictationModel($0) }
+        }
+        if controller.hostedDictationModelVisibility.shows(.gemini) {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Connection", controlWidth: meetingControlWidth) {
+                geminiTestControl
+            }
+            if case .failed(let message) = geminiTestState {
+                SettingsNote(message, tone: .error)
+                    .padding(.bottom, MuesliTheme.spacing4)
+            }
+        }
     }
 
     @ViewBuilder
@@ -1193,6 +1257,83 @@ struct SettingsView: View {
                 await MainActor.run { openAITestState = .success }
             } catch {
                 await MainActor.run { openAITestState = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var geminiTestControl: some View {
+        switch geminiTestState {
+        case .idle:
+            HStack {
+                Spacer()
+                compactActionButton("Test connection") {
+                    testGeminiConnection()
+                }
+            }
+        case .testing:
+            HStack(spacing: 8) {
+                Spacer()
+                ProgressView()
+                    .controlSize(.small)
+                Text("Testing…")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+            }
+        case .success:
+            HStack(spacing: 6) {
+                Spacer()
+                Circle()
+                    .fill(MuesliTheme.success)
+                    .frame(width: 6, height: 6)
+                Text("Connected")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.successText)
+                compactActionButton("Test again") {
+                    testGeminiConnection()
+                }
+            }
+        case .failed:
+            HStack(spacing: 6) {
+                Spacer()
+                Text("Failed")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.destructiveText)
+                compactActionButton("Retry") {
+                    testGeminiConnection()
+                }
+            }
+        }
+    }
+
+    private func resetGeminiTestState() {
+        geminiTestTask?.cancel()
+        geminiTestTask = nil
+        geminiTestRequestID = UUID()
+        geminiTestState = .idle
+    }
+
+    private func testGeminiConnection() {
+        geminiTestTask?.cancel()
+        let requestID = UUID()
+        geminiTestRequestID = requestID
+        geminiTestState = .testing
+        geminiTestTask = Task {
+            do {
+                try await controller.testGeminiConnection()
+                await MainActor.run {
+                    guard geminiTestRequestID == requestID, !Task.isCancelled else { return }
+                    geminiTestTask = nil
+                    geminiTestState = .success
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    guard geminiTestRequestID == requestID, !Task.isCancelled else { return }
+                    geminiTestTask = nil
+                    geminiTestState = .failed(error.localizedDescription)
+                }
             }
         }
     }
@@ -1420,6 +1561,19 @@ struct SettingsView: View {
                     onChange: { value in controller.updateConfig { $0.anthropicWorkspaceID = value } }
                 ).frame(height: 22)
             }
+        } else if backend == .hosted(.gemini) {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("API Key", controlWidth: meetingControlWidth) {
+                PastableSecureField(
+                    text: appState.config.geminiAPIKey,
+                    placeholder: "AIza... or AQ...",
+                    commitsOnEndEditing: true,
+                    onChange: { value in
+                        resetGeminiTestState()
+                        controller.updateConfig { $0.geminiAPIKey = value }
+                    }
+                ).frame(height: 22)
+            }
         } else if backend == .hosted(.openRouter) {
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow("Account", controlWidth: meetingControlWidth) {
@@ -1563,6 +1717,32 @@ struct SettingsView: View {
                 .frame(height: 22)
             }
             keyStatusRow(key: MeetingSummaryClient.resolvedAnthropicAPIKey(config: appState.config))
+        case .some(.gemini):
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("API Key", controlWidth: meetingControlWidth) {
+                PastableSecureField(
+                    text: appState.config.geminiAPIKey,
+                    placeholder: "AIza... or AQ...",
+                    commitsOnEndEditing: true,
+                    onChange: { val in
+                        resetGeminiTestState()
+                        controller.updateConfig { $0.geminiAPIKey = val }
+                    }
+                )
+                .frame(height: 22)
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Cleanup model", controlWidth: meetingControlWidth) {
+                settingsControl("cleanup_gemini_model")
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Custom model ID", controlWidth: meetingControlWidth) {
+                settingsModelTextField(
+                    currentModel: appState.config.postProcessorGeminiModel,
+                    placeholder: "Optional model ID"
+                ) { controller.updatePostProcessorModel($0, for: backend) }
+            }
+            keyStatusRow(key: MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config))
         case .some(.openRouter):
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow("Account", controlWidth: meetingControlWidth) {
@@ -1764,6 +1944,41 @@ struct SettingsView: View {
                     .frame(height: 22)
                 }
                 keyStatusRow(key: MeetingSummaryClient.resolvedAnthropicAPIKey(config: appState.config))
+            } else if appState.selectedMeetingSummaryBackend == .gemini {
+                settingsRow("API Key", description: "Use a Gemini API key from Google AI Studio.", controlWidth: meetingControlWidth) {
+                    PastableSecureField(
+                        text: appState.config.geminiAPIKey,
+                        placeholder: "AIza... or AQ...",
+                        commitsOnEndEditing: true,
+                        onChange: { val in
+                            resetGeminiTestState()
+                            controller.updateConfig { $0.geminiAPIKey = val }
+                        }
+                    )
+                    .frame(height: 22)
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("Model", controlWidth: meetingControlWidth) {
+                    settingsControl("summary_gemini_model")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("Custom model ID", description: "For Gemini API models not in the list.", controlWidth: meetingControlWidth) {
+                    settingsModelTextField(
+                        currentModel: appState.config.geminiModel,
+                        placeholder: "Optional model ID"
+                    ) { val in controller.updateConfig { $0.geminiModel = val } }
+                }
+                if !MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config).isEmpty {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Connection", controlWidth: meetingControlWidth) {
+                        geminiTestControl
+                    }
+                    if case .failed(let message) = geminiTestState {
+                        SettingsNote(message, tone: .error)
+                            .padding(.bottom, MuesliTheme.spacing4)
+                    }
+                }
+                keyStatusRow(key: MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config))
             } else if appState.selectedMeetingSummaryBackend == .gemmaMLX {
                 settingsRow("Model", description: "Runs entirely on this Mac. Uses downloaded Gemma 4 models and supports meeting and document text.", controlWidth: meetingControlWidth) {
                     settingsControl("summary_gemma_model")
@@ -1851,6 +2066,21 @@ struct SettingsView: View {
                         placeholder: "provider/model"
                     ) { val in controller.updateConfig { $0.openRouterModel = val } }
                 }
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            DisclosureGroup(isExpanded: $isShowingSummaryFallback) {
+                settingsRow(
+                    "Fallback backend",
+                    description: "Used automatically if \(appState.selectedMeetingSummaryBackend.label) fails to generate notes.",
+                    controlWidth: meetingControlWidth
+                ) {
+                    settingsControl("summary_fallback_backend")
+                }
+                .padding(.top, MuesliTheme.spacing8)
+            } label: {
+                Text("Fallback")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.textSecondary)
             }
             if ![MeetingSummaryBackendOption.chatGPT, .claudeCode].contains(appState.selectedMeetingSummaryBackend) {
                 Divider().background(MuesliTheme.surfaceBorder)

@@ -172,6 +172,16 @@ struct QuillAssistantTests {
         #expect(throws: (any Error).self) { try QuillAssistantClient.decode(truncated, request: request(), anthropic: false, ollama: false) }
         let ollama = Data(#"{"done":true,"done_reason":"stop","message":{"content":"Answer"}}"#.utf8)
         #expect(try QuillAssistantClient.decode(ollama, request: request(), anthropic: false, ollama: true) == .reply("Answer"))
+        let gemini = Data(#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Answer"}]}}]}"#.utf8)
+        #expect(try QuillAssistantClient.decode(gemini, request: request(), anthropic: false, ollama: false, gemini: true) == .reply("Answer"))
+        for reason in ["MAX_TOKENS", "CONTINUATION", "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"] {
+            let blockedGemini = Data("""
+            {"candidates":[{"finishReason":"\(reason)","content":{"parts":[{"text":"Partial"}]}}]}
+            """.utf8)
+            #expect(throws: QuillAssistantError.self) {
+                try QuillAssistantClient.decode(blockedGemini, request: request(), anthropic: false, ollama: false, gemini: true)
+            }
+        }
     }
     @Test("Large Quill edits pass native HTTP and streamed response parsing", arguments: ["a", "🌍", "\""])
     func largeEditsThroughNativeTransport(character: String) async throws {

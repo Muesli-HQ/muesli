@@ -98,6 +98,9 @@ extension MuesliController {
             return model
         })
         text("anthropic_model_id", "Anthropic custom summary model", \.anthropicModel)
+        text("gemini_model_id", "Gemini custom summary model", \.geminiModel)
+        text("gemini_dictation_model_id", "Gemini custom dictation model", \.geminiDictationModel,
+             normalize: GeminiTranscriptionClient.normalizeModel, apply: selectGeminiDictationModel)
         text("claude_code_model_id", "Claude Code custom summary model", \.claudeCodeModel)
         text("ollama_model_id", "Ollama summary model", \.ollamaModel)
         text("lm_studio_model_id", "LM Studio summary model", \.lmStudioModel)
@@ -109,6 +112,7 @@ extension MuesliController {
             text(id, name + " custom cleanup model", key, apply: { self.updatePostProcessorModel($0, for: backend) })
         }
         cleanup("cleanup_anthropic_model_id", "Anthropic", \.postProcessorAnthropicModel, .hosted(.anthropic))
+        cleanup("cleanup_gemini_model_id", "Gemini", \.postProcessorGeminiModel, .hosted(.gemini))
         cleanup("cleanup_openrouter_model_id", "OpenRouter", \.postProcessorOpenRouterModel, .hosted(.openRouter))
         cleanup("cleanup_ollama_model_id", "Ollama", \.postProcessorOllamaModel, .hosted(.ollama))
         cleanup("cleanup_lm_studio_model_id", "LM Studio", \.postProcessorLMStudioModel, .hosted(.lmStudio))

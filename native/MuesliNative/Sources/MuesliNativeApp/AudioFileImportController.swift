@@ -127,6 +127,7 @@ enum AudioFileImportController {
         let formattedNotes: String
         let durationSeconds: Double
         let wordCount: Int
+        var summaryFailureMessage: String? = nil
     }
 
     struct ImportContext {
@@ -255,6 +256,7 @@ enum AudioFileImportController {
         progress("Generating summary...")
         let templateSnapshot = context.templateSnapshot
         let formattedNotes: String
+        var summaryFailureMessage: String? = nil
         do {
             formattedNotes = try await MeetingSummaryClient.summarize(
                 transcript: finalTranscript,
@@ -266,6 +268,7 @@ enum AudioFileImportController {
             )
         } catch {
             fputs("[import] summary generation failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
+            summaryFailureMessage = MeetingSummaryClient.notificationFailureMessage(for: error)
             formattedNotes = MeetingSummaryClient.summaryFailureNotes(
                 transcript: finalTranscript,
                 meetingTitle: generatedTitle,
@@ -305,7 +308,8 @@ enum AudioFileImportController {
             rawTranscript: finalTranscript,
             formattedNotes: formattedNotes,
             durationSeconds: duration,
-            wordCount: wordCount
+            wordCount: wordCount,
+            summaryFailureMessage: summaryFailureMessage
         )
     }
 

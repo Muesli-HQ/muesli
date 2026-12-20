@@ -140,6 +140,7 @@ struct MeetingSessionResult {
     var systemAudioCaptureStatus: AnalyticsValue? = nil
     var speakerAttributions: [MeetingSpeakerAttribution] = []
     var discoveredParticipants: [SpeakerRosterCandidate] = []
+    var summaryFailureMessage: String? = nil
 }
 
 extension MeetingSessionResult {
@@ -160,7 +161,9 @@ extension MeetingSessionResult {
         replaceSummaryConsentGeneration: Bool = false,
         unattributedRawTranscript newUnattributedRawTranscript: String? = nil,
         speakerAttributions newSpeakerAttributions: [MeetingSpeakerAttribution]? = nil,
-        discoveredParticipants newDiscoveredParticipants: [SpeakerRosterCandidate]? = nil
+        discoveredParticipants newDiscoveredParticipants: [SpeakerRosterCandidate]? = nil,
+        summaryFailureMessage newSummaryFailureMessage: String? = nil,
+        replaceSummaryFailureMessage: Bool = false
     ) -> MeetingSessionResult {
         let resolvedStart = newStartTime ?? startTime
         let resolvedDuration = newDurationSeconds ?? durationSeconds
@@ -173,6 +176,9 @@ extension MeetingSessionResult {
         let resolvedSummaryConsentGeneration: UInt64? = replaceSummaryConsentGeneration
             ? newSummaryConsentGeneration
             : (newSummaryConsentGeneration ?? summaryScreenContextConsentGeneration)
+        let resolvedSummaryFailureMessage: String? = replaceSummaryFailureMessage
+            ? newSummaryFailureMessage
+            : (newSummaryFailureMessage ?? summaryFailureMessage)
         return MeetingSessionResult(
             title: title,
             originalTitle: originalTitle,
@@ -193,7 +199,8 @@ extension MeetingSessionResult {
             unattributedRawTranscript: newUnattributedRawTranscript ?? unattributedRawTranscript,
             systemAudioCaptureStatus: systemAudioCaptureStatus,
             speakerAttributions: newSpeakerAttributions ?? speakerAttributions,
-            discoveredParticipants: newDiscoveredParticipants ?? discoveredParticipants
+            discoveredParticipants: newDiscoveredParticipants ?? discoveredParticipants,
+            summaryFailureMessage: resolvedSummaryFailureMessage
         )
     }
 }
@@ -1558,6 +1565,7 @@ final class MeetingSession {
         let manualNotes = await manualNotesProvider?()
         let preAttributionTranscript = rawTranscript
         let formattedNotes: String
+        var summaryFailureMessage: String? = nil
         var speakerAttributionResult = MeetingSpeakerAttributionResult.empty
         var summaryUsedScreenContext = false
         var summaryConsentGeneration: UInt64? = nil
@@ -1622,6 +1630,7 @@ final class MeetingSession {
             }
         } catch {
             fputs("[meeting] summary generation failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
+            summaryFailureMessage = MeetingSummaryClient.notificationFailureMessage(for: error)
             formattedNotes = MeetingSummaryClient.summaryFailureNotes(
                 transcript: rawTranscript,
                 meetingTitle: generatedTitle,
@@ -1698,7 +1707,8 @@ final class MeetingSession {
             unattributedRawTranscript: preAttributionTranscript,
             systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus,
             speakerAttributions: speakerAttributionResult.attributions,
-            discoveredParticipants: speakerAttributionResult.discoveredParticipants
+            discoveredParticipants: speakerAttributionResult.discoveredParticipants,
+            summaryFailureMessage: summaryFailureMessage
         )
     }
 

@@ -226,6 +226,9 @@ extension MuesliController {
         presets("cleanup_anthropic_model", "Anthropic cleanup model", SummaryModelPreset.anthropicModels, \.postProcessorAnthropicModel) {
             self.updatePostProcessorModel($0, for: .hosted(.anthropic))
         }
+        presets("cleanup_gemini_model", "Gemini cleanup model", SummaryModelPreset.geminiModels, \.postProcessorGeminiModel) {
+            self.updatePostProcessorModel($0, for: .hosted(.gemini))
+        }
         presets("cleanup_openrouter_model", "OpenRouter cleanup model", SummaryModelPreset.openRouterModels, \.postProcessorOpenRouterModel) {
             self.updatePostProcessorModel($0, for: .hosted(.openRouter))
         }
@@ -711,6 +714,8 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        presets("gemini_dictation_model", "Gemini dictation model", GeminiTranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.geminiDictationModel,
+                apply: selectGeminiDictationModel)
         var pairs = [Choice(id: "en-en", label: "English transcription")]
         for language in CanaryLanguage.allCases where language != .english {
             let code = language.rawValue
@@ -875,6 +880,36 @@ extension MuesliController {
             }) { value in
             if let option = MeetingSummaryBackendOption.all.first(where: { $0.backend == value }) { self.selectMeetingSummaryBackend(option) }
         }
+        let configuredFallbackSummary = MeetingSummaryBackendOption.resolvedFallback(
+            config.meetingSummaryFallbackBackend,
+            excluding: appState.selectedMeetingSummaryBackend
+        )
+        let fallbackSummaryChoices = [Choice(id: "", label: "None")]
+            + MeetingSummaryBackendOption.selectable(
+                config: config,
+                selected: configuredFallbackSummary ?? appState.selectedMeetingSummaryBackend,
+                claudeCodeAvailable: availability?.claudeCodeAvailable
+            ).map { Choice(id: $0.backend, label: $0.label) }
+        add("summary_fallback_backend", "Fallback meeting summary backend", fallbackSummaryChoices,
+            read: {
+                let primary = MeetingSummaryBackendOption.resolved($0.meetingSummaryBackend)
+                return MeetingSummaryBackendOption.resolvedFallback($0.meetingSummaryFallbackBackend, excluding: primary)?.backend ?? ""
+            },
+            unavailable: { value in
+                guard !value.isEmpty else { return nil }
+                if value == self.config.meetingSummaryBackend {
+                    return "Already selected as the primary meeting summary backend."
+                }
+                if value == MeetingSummaryBackendOption.gemmaMLX.backend {
+                    if #available(macOS 15, *) { return nil }
+                    return "On-device Gemma chat requires macOS 15 or later."
+                }
+                return nil
+            }) { value in
+            self.updateConfig {
+                $0.meetingSummaryFallbackBackend = value == $0.meetingSummaryBackend ? "" : value
+            }
+        }
         add("summary_gemma_model", "On-device Gemma chat and summary model",
             Gemma4LiteRTModel.generalPurpose.map { Choice(id: $0.nativeChatModelID, label: $0.label) },
             read: { $0.gemmaChatModel }, unavailable: { value in
@@ -885,6 +920,7 @@ extension MuesliController {
         presets("summary_chatgpt_model", "ChatGPT meeting summary model", SummaryModelPreset.chatGPTModels, \.chatGPTModel)
         presets("summary_openai_model", "OpenAI meeting summary model", SummaryModelPreset.openAIModels, \.openAIModel)
         presets("summary_anthropic_model", "Anthropic meeting summary model", SummaryModelPreset.anthropicModels, \.anthropicModel)
+        presets("summary_gemini_model", "Gemini meeting summary model", SummaryModelPreset.geminiModels, \.geminiModel)
         let configuredClaudeModel = config.claudeCodeModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let claudeModels = SummaryModelPreset.claudeCodeModels
         let claudeChoices = [Choice(id: "", label: "Follow Claude Code settings")]

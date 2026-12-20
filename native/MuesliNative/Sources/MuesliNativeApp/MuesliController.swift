@@ -280,6 +280,13 @@ enum MuesliBridgeCompanionDiscoveryPolicy {
 struct PendingMeetingCompletionNotification {
     let meetingID: Int64
     let title: String
+    let summaryError: String?
+
+    init(meetingID: Int64, title: String, summaryError: String? = nil) {
+        self.meetingID = meetingID
+        self.title = title
+        self.summaryError = summaryError
+    }
 }
 
 private struct CalendarParticipantReconciliationSnapshot: Sendable {
@@ -4134,6 +4141,11 @@ public final class MuesliController: NSObject {
         openHistoryWindow(tab: .settings)
     }
 
+    func showMeetingSummarySettings() {
+        appState.selectedSettingsPane = .meetings
+        openHistoryWindow(tab: .settings)
+    }
+
     func restorePermissionRestartDestination(_ destination: PermissionRestartDestination) {
         switch destination {
         case .permissions:
@@ -4428,6 +4440,28 @@ public final class MuesliController: NSObject {
         updateConfig { $0.openRouterDictationModel = normalizedModel }
     }
 
+    // MARK: - Gemini Dictation Configuration
+
+    func setGeminiDictationAPIKey(_ apiKey: String) {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateConfig { $0.geminiAPIKey = trimmed }
+    }
+
+    func selectGeminiDictationModel(_ model: String) {
+        updateConfig { $0.geminiDictationModel = GeminiTranscriptionClient.normalizeModel(model) }
+    }
+
+    func testGeminiConnection() async throws {
+        try await GeminiTranscriptionClient.testConnection(configuration: GeminiDictationConfiguration(
+            apiKey: resolvedGeminiAPIKey(),
+            model: config.geminiDictationModel
+        ))
+    }
+
+    private func resolvedGeminiAPIKey() -> String {
+        MeetingSummaryClient.resolvedGeminiAPIKey(config: config)
+    }
+
     func testOpenAIConnection() async throws {
         try await OpenAITranscriptionClient.testConnection(configuration: OpenAIDictationConfiguration(
             apiKey: resolvedOpenAIAPIKey(),
@@ -4446,6 +4480,7 @@ public final class MuesliController: NSObject {
     var hostedDictationModelVisibility: HostedDictationModelVisibility {
         HostedDictationModelVisibility.resolve(
             openAIAPIKey: resolvedOpenAIAPIKey(),
+            geminiAPIKey: resolvedGeminiAPIKey(),
             openRouterAPIKey: openRouterAuth.resolvedAPIKey(
                 legacyAPIKey: config.openRouterAPIKey
             )
@@ -4915,6 +4950,8 @@ public final class MuesliController: NSObject {
                 config.postProcessorOpenAIModel = model
             case .some(.anthropic):
                 config.postProcessorAnthropicModel = model
+            case .some(.gemini):
+                config.postProcessorGeminiModel = model
             case .some(.openRouter):
                 config.postProcessorOpenRouterModel = model
             case .some(.ollama):
@@ -4982,6 +5019,9 @@ public final class MuesliController: NSObject {
     func selectMeetingSummaryBackend(_ option: MeetingSummaryBackendOption) {
         updateConfig {
             $0.meetingSummaryBackend = option.backend
+            if $0.meetingSummaryFallbackBackend == option.backend {
+                $0.meetingSummaryFallbackBackend = ""
+            }
         }
     }
 
@@ -7002,6 +7042,8 @@ public final class MuesliController: NSObject {
                     config.openAIAPIKey = apiKey
                 } else if summaryBackend == .anthropic {
                     config.anthropicAPIKey = apiKey
+                } else if summaryBackend == .gemini {
+                    config.geminiAPIKey = apiKey
                 } else if summaryBackend == .openRouter,
                           shouldRetainLegacyOpenRouterKey {
                     // ConfigStore retries the migration and preserves this
@@ -7661,6 +7703,19 @@ public final class MuesliController: NSObject {
         statusBarController?.refresh()
     }
 
+    @objc func selectGeminiDictationModelFromMenu(_ sender: NSMenuItem) {
+        guard let model = sender.representedObject as? String else { return }
+        let normalizedModel = GeminiTranscriptionClient.normalizeModel(model)
+        guard selectedDictationProvider != .gemini
+            || config.geminiDictationModel != normalizedModel else { return }
+        guard canChangePrimaryDictationModel() else { return }
+        updateConfig {
+            GeminiDictationModelSelection.applyStatusMenuSelection(normalizedModel, to: &$0)
+        }
+        _ = beginDictationBackendPreparation()
+        statusBarController?.refresh()
+    }
+
     @objc func selectOpenRouterDictationModelFromMenu(_ sender: NSMenuItem) {
         guard let model = sender.representedObject as? String else { return }
         let normalizedModel = OpenRouterTranscriptionClient.normalizedModel(model)
@@ -7691,10 +7746,14 @@ public final class MuesliController: NSObject {
         switch provider {
         case .gemmaMLX:
             guard #available(macOS 15, *) else { return false }
-            return Gemma4LiteRTModel.generalPurpose.contains { appState.settingsModelAvailability.gemmaIDs.contains($0.repoID) }
+            let configured = Gemma4LiteRTModel.generalPurpose.first {
+                $0.nativeChatModelID == summaryConfig.gemmaChatModel
+            }
+            return configured.map { appState.settingsModelAvailability.gemmaIDs.contains($0.repoID) } == true
         case .chatGPT: return appState.isChatGPTAuthenticated
         case .openAI: return !MeetingSummaryClient.resolvedOpenAIAPIKey(config: summaryConfig).isEmpty
         case .anthropic: return !MeetingSummaryClient.resolvedAnthropicAPIKey(config: summaryConfig).isEmpty
+        case .gemini: return !MeetingSummaryClient.resolvedGeminiAPIKey(config: summaryConfig).isEmpty
         case .openRouter:
             return !openRouterAuth.resolvedAPIKey(legacyAPIKey: summaryConfig.openRouterAPIKey).isEmpty
         case .ollama: return true
@@ -7703,6 +7762,58 @@ public final class MuesliController: NSObject {
         case .customLLM: return MeetingSummaryClient.customLLMHasRequiredSettings(config: summaryConfig)
         default: return false
         }
+    }
+
+    /// View-safe readiness check using cached `settingsModelAvailability` (no disk/executable probes).
+    func isSummaryProviderReadyForUI(_ provider: MeetingSummaryBackendOption, config summaryConfig: AppConfig? = nil) -> Bool {
+        let summaryConfig = summaryConfig ?? config
+        if provider == .claudeCode {
+            return appState.settingsModelAvailability.claudeCodeAvailable
+        }
+        return canUseSummaryProvider(provider, config: summaryConfig)
+    }
+
+    func canUseConfiguredSummaryProviderOrFallback(config summaryConfig: AppConfig? = nil) -> Bool {
+        let summaryConfig = summaryConfig ?? config
+        let primary = MeetingSummaryBackendOption.resolved(summaryConfig.meetingSummaryBackend)
+        if isSummaryProviderReadyForUI(primary, config: summaryConfig) {
+            return true
+        }
+        guard let fallback = MeetingSummaryBackendOption.resolvedFallback(
+            summaryConfig.meetingSummaryFallbackBackend,
+            excluding: primary
+        ) else {
+            return false
+        }
+        return isSummaryProviderReadyForUI(fallback, config: summaryConfig)
+    }
+
+    /// Returns ready summary backends for inline failure recovery, prioritizing the configured
+    /// fallback backend first, then configured cloud/local-model providers, then local servers,
+    /// and finally the primary backend (if ready).
+    func readySummaryProviders(config summaryConfig: AppConfig? = nil) -> [MeetingSummaryBackendOption] {
+        let summaryConfig = summaryConfig ?? config
+        let primary = MeetingSummaryBackendOption.resolved(summaryConfig.meetingSummaryBackend)
+        let fallback = MeetingSummaryBackendOption.resolvedFallback(
+            summaryConfig.meetingSummaryFallbackBackend,
+            excluding: primary
+        )
+        let preferredOrder: [MeetingSummaryBackendOption] = [
+            .chatGPT, .gemini, .openAI, .anthropic, .openRouter, .gemmaMLX, .claudeCode, .lmStudio, .customLLM, .ollama,
+        ]
+        var ordered: [MeetingSummaryBackendOption] = []
+        if let fallback, isSummaryProviderReadyForUI(fallback, config: summaryConfig) {
+            ordered.append(fallback)
+        }
+        for option in preferredOrder where option != primary && option != fallback {
+            if isSummaryProviderReadyForUI(option, config: summaryConfig) {
+                ordered.append(option)
+            }
+        }
+        if isSummaryProviderReadyForUI(primary, config: summaryConfig) {
+            ordered.append(primary)
+        }
+        return ordered
     }
 
     func resummarize(meeting: MeetingRecord, summaryConfig: AppConfig? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
@@ -7757,8 +7868,22 @@ public final class MuesliController: NSObject {
             : Self.manualNotesForResummary(meeting)
         let summaryConfig = summaryConfig ?? config
         let provider = MeetingSummaryBackendOption.resolved(summaryConfig.meetingSummaryBackend)
-        guard canUseSummaryProvider(provider, config: summaryConfig) else {
-            completion(.failure(MeetingSummaryError.notConfigured(backend: provider.label)))
+        let fallbackProvider = MeetingSummaryBackendOption.resolvedFallback(
+            summaryConfig.meetingSummaryFallbackBackend,
+            excluding: provider
+        )
+        let hasUsableProvider = canUseSummaryProvider(provider, config: summaryConfig)
+            || (fallbackProvider.map { canUseSummaryProvider($0, config: summaryConfig) } ?? false)
+        guard hasUsableProvider else {
+            let error = MeetingSummaryError.notConfigured(backend: provider.label)
+            if !isShuttingDown {
+                enqueueOrShowMeetingCompletionNotification(
+                    meetingID: meeting.id,
+                    title: meeting.title,
+                    summaryError: MeetingSummaryClient.notificationFailureMessage(for: error)
+                )
+            }
+            completion(.failure(error))
             return
         }
         let openRouterKey = openRouterAuth.resolvedAPIKey(legacyAPIKey: summaryConfig.openRouterAPIKey)
@@ -7927,7 +8052,28 @@ public final class MuesliController: NSObject {
             scheduleICloudSyncAfterLocalChange()
             syncAppState()
             historyWindowController?.reload()
-        }, completion: completion)
+        }, completion: { [weak self] result in
+            guard let self else {
+                completion(result)
+                return
+            }
+            switch result {
+            case .success:
+                if self.pendingMeetingCompletionNotification?.meetingID == meeting.id,
+                   self.pendingMeetingCompletionNotification?.summaryError != nil {
+                    self.pendingMeetingCompletionNotification = nil
+                }
+            case .failure(let error):
+                if !MeetingSummaryClient.isCancellationError(error), !self.isShuttingDown {
+                    self.enqueueOrShowMeetingCompletionNotification(
+                        meetingID: meeting.id,
+                        title: meeting.title,
+                        summaryError: MeetingSummaryClient.notificationFailureMessage(for: error)
+                    )
+                }
+            }
+            completion(result)
+        })
     }
 
     /// Protect the whole generation-and-save operation, including the gap before the task starts.
@@ -8084,6 +8230,7 @@ public final class MuesliController: NSObject {
                 let participantNames = await self.summaryParticipantNames(meetingID: meeting.id)
                 let formattedNotes: String
                 var summaryFailureWarning: String?
+                var summaryFailureNotification: String?
                 self.appState.meetingRetranscriptions[meeting.id]?.phase = .summarizing
                 self.appState.meetingRetranscriptions[meeting.id]?.message = "Re-summarizing…"
                 self.setMeetingProcessingStage(.summarizingNotes, processingID: processingID)
@@ -8108,6 +8255,7 @@ public final class MuesliController: NSObject {
                         error: error,
                         manualNotes: Self.manualNotesForResummary(meeting)
                     )
+                    summaryFailureNotification = MeetingSummaryClient.notificationFailureMessage(for: error)
                     summaryFailureWarning = "Summary could not be regenerated. The new transcript was saved separately from any retained note edits. \(error.localizedDescription)"
                 }
 
@@ -8142,7 +8290,11 @@ public final class MuesliController: NSObject {
                 self.appState.meetingRetranscriptions[meeting.id]?.phase = .completed
                 self.appState.meetingRetranscriptions[meeting.id]?.message = "Re-transcription complete"
                 self.appState.meetingRetranscriptions[meeting.id]?.preview = ""
-                self.enqueueOrShowMeetingCompletionNotification(meetingID: meeting.id, title: meeting.title)
+                self.enqueueOrShowMeetingCompletionNotification(
+                    meetingID: meeting.id,
+                    title: meeting.title,
+                    summaryError: summaryFailureNotification
+                )
                 completion(.success(()))
             } catch {
                 fputs("[muesli-native] failed to re-transcribe meeting \(meeting.id): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
@@ -9719,6 +9871,7 @@ public final class MuesliController: NSObject {
         beginMeetingActivity(reason: "Importing audio files for transcription")
 
         var preloadedModelKey: AudioFileImportController.PreloadKey?
+        var lastImportSummaryFailure: PendingMeetingCompletionNotification?
         let batch = await AudioFileImportBatch.run(files) { item in
             guard !self.isShuttingDown else { throw CancellationError() }
             // Late progress from a finished file must not overwrite the next one.
@@ -9737,6 +9890,13 @@ public final class MuesliController: NSObject {
                             self?.updateImportProgressStatus(status, item: item)
                         }
                     }
+                )
+            }
+            if let summaryError = result.summaryFailureMessage {
+                lastImportSummaryFailure = PendingMeetingCompletionNotification(
+                    meetingID: result.meetingID,
+                    title: result.title,
+                    summaryError: summaryError
                 )
             }
             await self.refreshAfterAudioImport(item)
@@ -9760,6 +9920,13 @@ public final class MuesliController: NSObject {
             presentErrorAlert(
                 title: batch.meetingIDs.isEmpty ? "Import Failed" : "Some Files Couldn’t Be Imported",
                 message: message
+            )
+        }
+        if let summaryFailure = lastImportSummaryFailure {
+            enqueueOrShowMeetingCompletionNotification(
+                meetingID: summaryFailure.meetingID,
+                title: summaryFailure.title,
+                summaryError: summaryFailure.summaryError
             )
         }
     }
@@ -11365,7 +11532,11 @@ public final class MuesliController: NSObject {
                 }
 
                 if let completedMeetingID {
-                    self.enqueueOrShowMeetingCompletionNotification(meetingID: completedMeetingID, title: meetingTitle)
+                    self.enqueueOrShowMeetingCompletionNotification(
+                        meetingID: completedMeetingID,
+                        title: meetingTitle,
+                        summaryError: meetingResult?.summaryFailureMessage
+                    )
                 }
                 self.updateMeetingNotificationVisibility()
             }
@@ -11818,6 +11989,7 @@ public final class MuesliController: NSObject {
             new: result.unattributedRawTranscript ?? result.rawTranscript
         )
         let regeneratedNotes: String
+        var resumeSummaryFailureMessage: String? = nil
         var resumeSummaryUsedScreenContext = false
         var resumeSummaryConsentGeneration: UInt64? = nil
         do {
@@ -11862,6 +12034,7 @@ public final class MuesliController: NSObject {
             }
         } catch {
             fputs("[muesli-native] resume summary regeneration failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
+            resumeSummaryFailureMessage = MeetingSummaryClient.notificationFailureMessage(for: error)
             regeneratedNotes = MeetingSummaryClient.summaryFailureNotes(
                 transcript: unattributedCombined,
                 meetingTitle: result.title,
@@ -11896,7 +12069,9 @@ public final class MuesliController: NSObject {
             replaceSummaryConsentGeneration: true,
             unattributedRawTranscript: unattributedCombined,
             speakerAttributions: postSummaryAttributionAllowed ? effectiveAttributions : [],
-            discoveredParticipants: postSummaryAttributionAllowed ? effectiveDiscovered : []
+            discoveredParticipants: postSummaryAttributionAllowed ? effectiveDiscovered : [],
+            summaryFailureMessage: resumeSummaryFailureMessage,
+            replaceSummaryFailureMessage: true
         )
     }
 
@@ -13052,8 +13227,16 @@ public final class MuesliController: NSObject {
                 }, onClose: { [weak self] in self?.showPendingMeetingCompletionNotificationIfPossible() })
     }
 
-    private func enqueueOrShowMeetingCompletionNotification(meetingID: Int64, title: String) {
-        let notification = PendingMeetingCompletionNotification(meetingID: meetingID, title: title)
+    private func enqueueOrShowMeetingCompletionNotification(
+        meetingID: Int64,
+        title: String,
+        summaryError: String? = nil
+    ) {
+        let notification = PendingMeetingCompletionNotification(
+            meetingID: meetingID,
+            title: title,
+            summaryError: summaryError
+        )
         guard canShowMeetingCompletionNotification else {
             pendingMeetingCompletionNotification = notification
             return
@@ -14878,15 +15061,21 @@ public final class MuesliController: NSObject {
         if let message = HostedDictationActivationPolicy.blockingMessage(
             provider: selectedDictationProvider,
             openAIAPIKey: resolvedOpenAIAPIKey(),
+            geminiAPIKey: resolvedGeminiAPIKey(),
+            geminiModel: config.geminiDictationModel,
             openRouterAPIKey: openRouterAuth.resolvedAPIKey(legacyAPIKey: config.openRouterAPIKey),
             openRouterModel: config.openRouterDictationModel,
             requiresTranscript: !(forQuill && quillUsesDirectAudio)
         ) {
+            let warning: String
+            switch selectedDictationProvider {
+            case .openRouter: warning = "OpenRouter not ready"
+            case .gemini: warning = "Gemini not configured"
+            default: warning = "OpenAI not configured"
+            }
             return blockHostedDictationStart(
                 status: message,
-                warning: selectedDictationProvider == .openRouter
-                    ? "OpenRouter not ready"
-                    : "OpenAI not configured",
+                warning: warning,
                 forQuill: forQuill
             )
         }
@@ -15570,6 +15759,11 @@ public final class MuesliController: NSObject {
             return OpenAIHostedDictationSession(configuration: OpenAIDictationConfiguration(
                 apiKey: resolvedOpenAIAPIKey(),
                 model: config.openaiDictationModel
+            ))
+        case .gemini:
+            return GeminiHostedDictationSession(configuration: GeminiDictationConfiguration(
+                apiKey: resolvedGeminiAPIKey(),
+                model: config.geminiDictationModel
             ))
         case .openRouter:
             return OpenRouterHostedDictationSession(configuration: OpenRouterDictationConfiguration(
