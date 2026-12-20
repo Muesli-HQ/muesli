@@ -277,9 +277,13 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
             if !input.images.isEmpty {
                 parts.append(contentsOf: input.images.map(\.geminiContent))
             }
-            let maxOutput = input.allowSummaryImageEndpoints
-                ? MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens)
-                : max(input.maxOutputTokens, GeminiAPISettings.minimumThinkingMaxOutputTokens)
+            let maxOutput: Int?
+            if input.allowSummaryImageEndpoints {
+                maxOutput = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens)
+            } else {
+                let desired = max(input.maxOutputTokens, GeminiAPISettings.minimumThinkingMaxOutputTokens)
+                maxOutput = input.outputTokenLimit.map { min(desired, max(1, $0)) } ?? desired
+            }
             let geminiRequest = try GeminiAPIRequest.makeGenerateContent(
                 model: model,
                 apiKey: credential,

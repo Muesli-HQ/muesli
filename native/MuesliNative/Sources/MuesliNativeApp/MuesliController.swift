@@ -4934,6 +4934,8 @@ public final class MuesliController: NSObject {
                 config.postProcessorOpenAIModel = model
             case .some(.anthropic):
                 config.postProcessorAnthropicModel = model
+            case .some(.gemini):
+                config.postProcessorGeminiModel = model
             case .some(.openRouter):
                 config.postProcessorOpenRouterModel = model
             case .some(.ollama):
@@ -7706,7 +7708,10 @@ public final class MuesliController: NSObject {
         switch provider {
         case .gemmaMLX:
             guard #available(macOS 15, *) else { return false }
-            return Gemma4LiteRTModel.generalPurpose.contains { appState.settingsModelAvailability.gemmaIDs.contains($0.repoID) }
+            let configured = Gemma4LiteRTModel.generalPurpose.first {
+                $0.nativeChatModelID == summaryConfig.gemmaChatModel
+            }
+            return configured.map { appState.settingsModelAvailability.gemmaIDs.contains($0.repoID) } == true
         case .chatGPT: return appState.isChatGPTAuthenticated
         case .openAI: return !MeetingSummaryClient.resolvedOpenAIAPIKey(config: summaryConfig).isEmpty
         case .anthropic: return !MeetingSummaryClient.resolvedAnthropicAPIKey(config: summaryConfig).isEmpty
@@ -7728,6 +7733,21 @@ public final class MuesliController: NSObject {
             return appState.settingsModelAvailability.claudeCodeAvailable
         }
         return canUseSummaryProvider(provider, config: summaryConfig)
+    }
+
+    func canUseConfiguredSummaryProviderOrFallback(config summaryConfig: AppConfig? = nil) -> Bool {
+        let summaryConfig = summaryConfig ?? config
+        let primary = MeetingSummaryBackendOption.resolved(summaryConfig.meetingSummaryBackend)
+        if isSummaryProviderReadyForUI(primary, config: summaryConfig) {
+            return true
+        }
+        guard let fallback = MeetingSummaryBackendOption.resolvedFallback(
+            summaryConfig.meetingSummaryFallbackBackend,
+            excluding: primary
+        ) else {
+            return false
+        }
+        return isSummaryProviderReadyForUI(fallback, config: summaryConfig)
     }
 
     /// Returns ready summary backends for inline failure recovery, prioritizing the configured
@@ -7995,14 +8015,24 @@ public final class MuesliController: NSObject {
             syncAppState()
             historyWindowController?.reload()
         }, completion: { [weak self] result in
-            if case .failure(let error) = result,
-               !(error is CancellationError),
-               let self, !self.isShuttingDown {
-                self.enqueueOrShowMeetingCompletionNotification(
-                    meetingID: meeting.id,
-                    title: meeting.title,
-                    summaryError: MeetingSummaryClient.notificationFailureMessage(for: error)
-                )
+            guard let self else {
+                completion(result)
+                return
+            }
+            switch result {
+            case .success:
+                if self.pendingMeetingCompletionNotification?.meetingID == meeting.id,
+                   self.pendingMeetingCompletionNotification?.summaryError != nil {
+                    self.pendingMeetingCompletionNotification = nil
+                }
+            case .failure(let error):
+                if !MeetingSummaryClient.isCancellationError(error), !self.isShuttingDown {
+                    self.enqueueOrShowMeetingCompletionNotification(
+                        meetingID: meeting.id,
+                        title: meeting.title,
+                        summaryError: MeetingSummaryClient.notificationFailureMessage(for: error)
+                    )
+                }
             }
             completion(result)
         })
@@ -9853,7 +9883,8 @@ public final class MuesliController: NSObject {
                 title: batch.meetingIDs.isEmpty ? "Import Failed" : "Some Files Couldn’t Be Imported",
                 message: message
             )
-        } else if let summaryFailure = lastImportSummaryFailure {
+        }
+        if let summaryFailure = lastImportSummaryFailure {
             enqueueOrShowMeetingCompletionNotification(
                 meetingID: summaryFailure.meetingID,
                 title: summaryFailure.title,

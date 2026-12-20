@@ -1,5 +1,6 @@
 import Foundation
 import MuesliCore
+import os
 import Testing
 @testable import MuesliNativeApp
 
@@ -166,6 +167,39 @@ struct GeminiProviderTests {
         #expect(throws: MeetingSummaryOutputPolicy.OutputError.self) {
             _ = try GeminiAPIRequest.extractText(from: failedInteractionPayload)
         }
+
+        let incompleteTokenLimitPayload = Data("""
+        {
+          "id": "interactions/inc123",
+          "status": "incomplete",
+          "incomplete_details": { "reason": "max_tokens" },
+          "steps": [
+            { "id": "step_001", "type": "model_output", "content": [{ "type": "text", "text": "Partial" }] }
+          ]
+        }
+        """.utf8)
+        do {
+            _ = try GeminiAPIRequest.extractText(from: incompleteTokenLimitPayload)
+            Issue.record("Expected outputLimitReached for incomplete max_tokens interaction")
+        } catch MeetingSummaryOutputPolicy.OutputError.outputLimitReached {
+            // Expected output-limit failure.
+        } catch {
+            Issue.record("Expected outputLimitReached, got \(error)")
+        }
+
+        let incompleteOtherPayload = Data("""
+        {
+          "id": "interactions/inc456",
+          "status": "incomplete",
+          "incomplete_details": { "reason": "content_filter" },
+          "steps": [
+            { "id": "step_001", "type": "model_output", "content": [{ "type": "text", "text": "Partial" }] }
+          ]
+        }
+        """.utf8)
+        #expect(throws: MeetingSummaryOutputPolicy.OutputError.self) {
+            _ = try GeminiAPIRequest.extractText(from: incompleteOtherPayload)
+        }
     }
 
     @Test("dedicated transcription model uses v1beta Interactions API with inline WAV and Files API URIs")
@@ -326,8 +360,8 @@ struct GeminiProviderTests {
             template: template,
             visualContext: nil,
             previousMeetingNotes: nil,
-            timeout: 60
-        ) { request in
+            timeout: 60,
+            send: { request in
             #expect(request.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent")
             #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "AIzaSummaryKey")
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -345,7 +379,8 @@ struct GeminiProviderTests {
             }
             """
             return (Data(payload.utf8), response)
-        }
+            }
+        )
 
         #expect(notes == "## Decisions\n- Ship Gemini support in 0.8.8.")
     }
@@ -376,6 +411,25 @@ struct GeminiProviderTests {
         )
         let generationConfig = try #require(body["generationConfig"] as? [String: Any])
         #expect(generationConfig["maxOutputTokens"] as? Int == GeminiAPISettings.minimumThinkingMaxOutputTokens)
+
+        let cappedRequest = try MeetingTextGenerationClient.makeRequest(
+            MeetingTextGenerationRequest(
+                system: "Answer from meeting notes.",
+                user: "Keep it brief.",
+                config: config,
+                maxOutputTokens: 1500,
+                outputTokenLimit: 4_096
+            ),
+            credential: "AIzaChatKey"
+        )
+        let cappedBody = try #require(
+            cappedRequest.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        )
+        let cappedGenConfig = try #require(cappedBody["generationConfig"] as? [String: Any])
+        #expect(cappedGenConfig["maxOutputTokens"] as? Int == 4_096)
+
+        let chatBudget = MeetingChatContextBudget(config: config)
+        #expect(chatBudget.maximumOutputTokens == 32_768)
         let contents = try #require(body["contents"] as? [[String: Any]])
         let parts = try #require(contents.first?["parts"] as? [[String: Any]])
         #expect(parts.count == 2)
@@ -400,6 +454,18 @@ struct GeminiProviderTests {
         #expect(decoded.openAI == "sk-legacy")
         #expect(decoded.anthropic == "sk-ant-legacy")
         #expect(decoded.gemini == "")
+
+        let malformedGeminiJSON = Data("""
+        {
+          "openAI": "sk-kept",
+          "anthropic": "sk-ant-kept",
+          "gemini": 42
+        }
+        """.utf8)
+        let decodedMalformed = try JSONDecoder().decode(ConfigCredentials.self, from: malformedGeminiJSON)
+        #expect(decodedMalformed.openAI == "sk-kept")
+        #expect(decodedMalformed.anthropic == "sk-ant-kept")
+        #expect(decodedMalformed.gemini == "")
 
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("gemini-config-store-\(UUID().uuidString)", isDirectory: true)
@@ -477,7 +543,7 @@ struct GeminiProviderTests {
         #expect(attemptedBackends == ["custom_llm", "gemini"])
         #expect(notes == "## Summary\n- Recovered with Gemini")
 
-        // Cancellation must never invoke fallback.
+        // Cancellation (including wrapped URLError.cancelled) must never invoke fallback.
         var cancellationAttempts = 0
         await #expect(throws: CancellationError.self) {
             _ = try await MeetingSummaryClient.runWithFallback(config: config, log: { _ in }) { _ in
@@ -486,6 +552,16 @@ struct GeminiProviderTests {
             }
         }
         #expect(cancellationAttempts == 1)
+
+        var wrappedCancellationAttempts = 0
+        await #expect(throws: MeetingSummaryError.self) {
+            _ = try await MeetingSummaryClient.runWithFallback(config: config, log: { _ in }) { _ in
+                wrappedCancellationAttempts += 1
+                throw MeetingSummaryError.requestFailed(backend: "Gemini", underlying: URLError(.cancelled))
+            }
+        }
+        #expect(wrappedCancellationAttempts == 1)
+        #expect(MeetingSummaryClient.isCancellationError(MeetingSummaryError.requestFailed(backend: "Gemini", underlying: URLError(.cancelled))))
 
         // Title generation also falls back when primary backend returns nil.
         var titleAttempts: [String] = []
@@ -508,5 +584,83 @@ struct GeminiProviderTests {
         )
         #expect(MeetingSummaryClient.isSummaryFailureNotes(failureNotes))
         #expect(!MeetingSummaryClient.isSummaryFailureNotes("## Key Takeaways\n- Shipped"))
+    }
+
+    @Test("Cancelled large-audio upload schedules Gemini Files API DELETE cleanup")
+    func cancelledLargeAudioUploadDeletesFile() async throws {
+        let deletedURLs = OSAllocatedUnfairLock(initialState: [String]())
+        let deleteScheduled = AsyncStream<String>.makeStream()
+        let taskHolder = OSAllocatedUnfairLock<Task<GeminiTranscriptionResult, Error>?>(initialState: nil)
+
+        let client = GeminiTranscriptionClient { request in
+            if request.httpMethod == "DELETE" {
+                let url = request.url?.absoluteString ?? ""
+                deletedURLs.withLock { $0.append(url) }
+                deleteScheduled.continuation.yield(url)
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), response)
+            }
+            // Cancel the outer transcription task right as the upload returns.
+            taskHolder.withLock { $0 }?.cancel()
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let payload = """
+            { "file": { "name": "files/large-upload-42", "uri": "https://generativelanguage.googleapis.com/v1beta/files/large-upload-42" } }
+            """
+            return (Data(payload.utf8), response)
+        }
+
+        let largeAudio = Data(count: GeminiTranscriptionClient.inlineAudioLimitBytes + 64)
+        let task = Task {
+            try await client.transcribe(
+                audioData: largeAudio,
+                configuration: .init(apiKey: "AQTestKey", model: "gemini-transcribe-1")
+            )
+        }
+        taskHolder.withLock { $0 = task }
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+
+        var iterator = deleteScheduled.stream.makeAsyncIterator()
+        let deletedURL = await iterator.next()
+        #expect(deletedURL == "https://generativelanguage.googleapis.com/v1beta/files/large-upload-42")
+        #expect(deletedURLs.withLock { $0 } == ["https://generativelanguage.googleapis.com/v1beta/files/large-upload-42"])
+    }
+
+    @Test("MuesliController persists Gemini cleanup model selection and Onboarding accepts resolved env keys")
+    @MainActor
+    func controllerGeminiCleanupModelAndOnboardingEnvKey() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gemini-controller-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ConfigStore(supportDirectory: dir, vault: TestCredentialVault())
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: dir, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: dir.appendingPathComponent("test.db")),
+            configStore: store
+        )
+        controller.updatePostProcessorModel("gemini-4-neon", for: .hosted(.gemini))
+        #expect(controller.config.postProcessorGeminiModel == "gemini-4-neon")
+        #expect(store.load().postProcessorGeminiModel == "gemini-4-neon")
+
+        #expect(!OnboardingFlow.canContinueMeetingSummary(
+            backend: .gemini,
+            apiKey: "",
+            isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false,
+            claudeCodeAuthStatus: nil,
+            hasResolvedEnvironmentKey: false
+        ))
+        #expect(OnboardingFlow.canContinueMeetingSummary(
+            backend: .gemini,
+            apiKey: "",
+            isChatGPTAuthenticated: false,
+            isOpenRouterAuthenticated: false,
+            claudeCodeAuthStatus: nil,
+            hasResolvedEnvironmentKey: true
+        ))
     }
 }

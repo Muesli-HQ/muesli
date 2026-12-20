@@ -1336,11 +1336,11 @@ struct CLISummaryConfig: Decodable {
         openAIAPIKey = try container.decodeIfPresent(String.self, forKey: .openAIAPIKey) ?? openAIAPIKey
         anthropicAPIKey = try container.decodeIfPresent(String.self, forKey: .anthropicAPIKey) ?? anthropicAPIKey
         anthropicWorkspaceID = try container.decodeIfPresent(String.self, forKey: .anthropicWorkspaceID) ?? anthropicWorkspaceID
-        geminiAPIKey = try container.decodeIfPresent(String.self, forKey: .geminiAPIKey) ?? geminiAPIKey
+        geminiAPIKey = (try? container.decodeIfPresent(String.self, forKey: .geminiAPIKey)) ?? geminiAPIKey
         openRouterAPIKey = try container.decodeIfPresent(String.self, forKey: .openRouterAPIKey) ?? openRouterAPIKey
         openAIModel = try container.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
         anthropicModel = try container.decodeIfPresent(String.self, forKey: .anthropicModel) ?? anthropicModel
-        geminiModel = try container.decodeIfPresent(String.self, forKey: .geminiModel) ?? geminiModel
+        geminiModel = (try? container.decodeIfPresent(String.self, forKey: .geminiModel)) ?? geminiModel
         openRouterModel = try container.decodeIfPresent(String.self, forKey: .openRouterModel) ?? openRouterModel
         ollamaURL = try container.decodeIfPresent(String.self, forKey: .ollamaURL) ?? ollamaURL
         ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
@@ -1604,8 +1604,8 @@ enum CLISummaryClient {
         )
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            let detail = GeminiAPIRequest.errorMessage(from: data) ?? String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw CLISummaryError.backendFailed("Gemini summary failed (HTTP \(http.statusCode)): \(detail)")
+            let reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw CLISummaryError.backendFailed("Gemini summary failed (HTTP \(http.statusCode): \(reason)).")
         }
         guard let text = try GeminiAPIRequest.extractText(from: data), !text.isEmpty else {
             throw CLISummaryError.emptyResponse("Gemini returned an empty summary response.")

@@ -69,14 +69,15 @@ enum OnboardingFlow {
         apiKey: String,
         isChatGPTAuthenticated: Bool,
         isOpenRouterAuthenticated: Bool,
-        claudeCodeAuthStatus: ClaudeCodeAuthenticationStatus?
+        claudeCodeAuthStatus: ClaudeCodeAuthenticationStatus?,
+        hasResolvedEnvironmentKey: Bool = false
     ) -> Bool {
         let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         switch backend {
         case .chatGPT:
             return isChatGPTAuthenticated
         case .openAI, .anthropic, .gemini:
-            return hasKey
+            return hasKey || hasResolvedEnvironmentKey
         case .openRouter:
             return isOpenRouterAuthenticated || hasKey
         case .claudeCode:

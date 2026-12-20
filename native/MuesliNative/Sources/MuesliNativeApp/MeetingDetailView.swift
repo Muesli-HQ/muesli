@@ -367,16 +367,7 @@ struct MeetingDetailView: View {
                 )
             }
 
-            if !showsManualNotesEditor(for: meeting),
-               documentMode == .notes,
-               meeting.status != .recording,
-               meeting.status != .processing,
-               !isEditingNotes,
-               MeetingSummaryClient.isSummaryFailureNotes(meeting.formattedNotes) {
-                summaryFailureRecoveryBanner(for: meeting)
-            } else if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
-                transcriptCTA
-            }
+            summaryHeaderBanner(for: meeting)
         }
         .frame(maxWidth: 980, alignment: .leading)
         .padding(.horizontal, MuesliTheme.pageInset)
@@ -479,6 +470,8 @@ struct MeetingDetailView: View {
                     }
                 )
             }
+
+            summaryHeaderBanner(for: meeting)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 20)
@@ -1485,13 +1478,21 @@ struct MeetingDetailView: View {
             .disabled(meeting.status == .processing || isSummarizing)
 
             Menu {
-                if controller.canUseSummaryProvider(appState.selectedMeetingSummaryBackend) {
-                    Button("Use Settings (\(appState.selectedMeetingSummaryBackend.label))") {
+                if controller.canUseConfiguredSummaryProviderOrFallback() {
+                    let primary = appState.selectedMeetingSummaryBackend
+                    let fallback = MeetingSummaryBackendOption.resolvedFallback(
+                        appState.config.meetingSummaryFallbackBackend,
+                        excluding: primary
+                    )
+                    let label = controller.isSummaryProviderReadyForUI(primary)
+                        ? "Use Settings (\(primary.label))"
+                        : "Use Fallback (\(fallback?.label ?? primary.label))"
+                    Button(label) {
                         beginSummary(for: meeting)
                     }
                 } else {
                     Button("Configure \(appState.selectedMeetingSummaryBackend.label) in Settings…") {
-                        controller.openHistoryWindow(tab: .settings)
+                        controller.showMeetingSummarySettings()
                     }
                 }
                 Divider()
@@ -1879,6 +1880,20 @@ struct MeetingDetailView: View {
     }
 
     @ViewBuilder
+    private func summaryHeaderBanner(for meeting: MeetingRecord) -> some View {
+        if !showsManualNotesEditor(for: meeting),
+           documentMode == .notes,
+           meeting.status != .recording,
+           meeting.status != .processing,
+           !isEditingNotes,
+           MeetingSummaryClient.isSummaryFailureNotes(meeting.formattedNotes) {
+            summaryFailureRecoveryBanner(for: meeting)
+        } else if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
+            transcriptCTA
+        }
+    }
+
+    @ViewBuilder
     private func summaryFailureRecoveryBanner(for meeting: MeetingRecord) -> some View {
         let readyProviders = controller.readySummaryProviders()
         let selectedProvider: MeetingSummaryBackendOption? = {
@@ -1963,30 +1978,30 @@ struct MeetingDetailView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .foregroundStyle(MuesliTheme.onAccent)
-                    .background(MuesliTheme.accent)
-                    .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.muesli(.primary, shape: .rounded(MuesliTheme.cornerSmall)))
                 .disabled(isSummarizing)
-                Button("Settings") {
+                Button {
                     controller.showMeetingSummarySettings()
+                } label: {
+                    Text("Settings")
+                        .font(MuesliTheme.captionMedium())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
                 }
-                .font(MuesliTheme.captionMedium())
-                .foregroundStyle(MuesliTheme.textSecondary)
-                .buttonStyle(.plain)
+                .buttonStyle(.muesli(.quiet, shape: .rounded(MuesliTheme.cornerSmall)))
                 .disabled(isSummarizing)
             } else {
-                Button("Open Settings") {
+                Button {
                     controller.showMeetingSummarySettings()
+                } label: {
+                    Text("Open Settings")
+                        .font(MuesliTheme.captionMedium())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                 }
-                .font(MuesliTheme.captionMedium())
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .foregroundStyle(MuesliTheme.onAccent)
-                .background(MuesliTheme.accent)
-                .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
-                .buttonStyle(.plain)
+                .buttonStyle(.muesli(.primary, shape: .rounded(MuesliTheme.cornerSmall)))
             }
         }
         ViewThatFits(in: .horizontal) {
@@ -2010,23 +2025,10 @@ struct MeetingDetailView: View {
     }
 
     private func resummarizeWithRecoveryBackend(_ meeting: MeetingRecord, backend: MeetingSummaryBackendOption) {
-        guard !isSummarizing else { return }
         var overrideConfig = appState.config
         overrideConfig.meetingSummaryBackend = backend.backend
         overrideConfig.meetingSummaryFallbackBackend = ""
-        isSummarizing = true
-        let meetingID = meeting.id
-        controller.resummarize(meeting: meeting, summaryConfig: overrideConfig) { result in
-            isSummarizing = false
-            switch result {
-            case .success:
-                if let refreshed = controller.meeting(id: meetingID) {
-                    syncLocalState(with: refreshed)
-                }
-            case .failure(let error):
-                summaryErrorMessage = error.localizedDescription
-            }
-        }
+        beginSummary(for: meeting, summaryConfig: overrideConfig)
     }
 
     private var transcriptCTA: some View {
@@ -2117,7 +2119,7 @@ struct MeetingDetailView: View {
     }
 
     private var hasApiKey: Bool {
-        controller.canUseSummaryProvider(appState.selectedMeetingSummaryBackend)
+        controller.canUseConfiguredSummaryProviderOrFallback()
     }
 
     private var primarySummaryActionLabel: String {

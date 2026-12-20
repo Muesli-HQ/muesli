@@ -557,6 +557,15 @@ enum MeetingSummaryClient {
         return result
     }
 
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        if case MeetingSummaryError.requestFailed(_, let underlying) = error {
+            return isCancellationError(underlying)
+        }
+        return false
+    }
+
     static func runWithFallback(
         config: AppConfig,
         log: (String) -> Void = { fputs($0 + "\n", stderr) },
@@ -565,8 +574,7 @@ enum MeetingSummaryClient {
         do {
             return try await execute(config)
         } catch {
-            if error is CancellationError { throw error }
-            if let urlError = error as? URLError, urlError.code == .cancelled { throw error }
+            if Task.isCancelled || isCancellationError(error) { throw error }
             let primary = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend)
             guard let fallback = MeetingSummaryBackendOption.resolvedFallback(
                 config.meetingSummaryFallbackBackend,
@@ -581,13 +589,9 @@ enum MeetingSummaryClient {
             do {
                 return try await execute(fallbackConfig)
             } catch let fallbackError {
-                if fallbackError is CancellationError { throw fallbackError }
-                if let urlError = fallbackError as? URLError, urlError.code == .cancelled { throw fallbackError }
-                // If fallback is unconfigured but primary had a concrete runtime failure, surface the primary error.
+                if Task.isCancelled || isCancellationError(fallbackError) { throw fallbackError }
+                // If fallback is unconfigured, surface the primary failure.
                 if case MeetingSummaryError.notConfigured = fallbackError {
-                    if case MeetingSummaryError.notConfigured = error {
-                        throw error
-                    }
                     throw error
                 }
                 throw fallbackError
@@ -1899,6 +1903,9 @@ enum MeetingSummaryClient {
             case .emptyResponse: return MeetingSummaryError.emptyResponse(backend: backend)
             case .missingConnection, .invalidEndpoint: return MeetingSummaryError.notConfigured(backend: backend)
             }
+        }
+        if isCancellationError(error) {
+            return error
         }
         if error is MeetingSummaryError {
             return error

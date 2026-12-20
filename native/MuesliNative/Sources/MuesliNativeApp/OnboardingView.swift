@@ -393,12 +393,25 @@ struct OnboardingView: View {
                 }
             }
         case 5:
+            let hasResolvedEnvironmentKey: Bool = {
+                var previewConfig = appState.config
+                previewConfig.openAIAPIKey = ""
+                previewConfig.anthropicAPIKey = ""
+                previewConfig.geminiAPIKey = ""
+                switch summaryBackend {
+                case .openAI: return !MeetingSummaryClient.resolvedOpenAIAPIKey(config: previewConfig).isEmpty
+                case .anthropic: return !MeetingSummaryClient.resolvedAnthropicAPIKey(config: previewConfig).isEmpty
+                case .gemini: return !MeetingSummaryClient.resolvedGeminiAPIKey(config: previewConfig).isEmpty
+                default: return false
+                }
+            }()
             let canContinueSummary = OnboardingFlow.canContinueMeetingSummary(
                 backend: summaryBackend,
                 apiKey: apiKey,
                 isChatGPTAuthenticated: appState.isChatGPTAuthenticated || chatGPTSignInDone,
                 isOpenRouterAuthenticated: appState.isOpenRouterAuthenticated || openRouterSignInDone,
-                claudeCodeAuthStatus: claudeCodeAuthStatus
+                claudeCodeAuthStatus: claudeCodeAuthStatus,
+                hasResolvedEnvironmentKey: hasResolvedEnvironmentKey
             )
             HStack(spacing: MuesliTheme.spacing12) {
                 skipButton {

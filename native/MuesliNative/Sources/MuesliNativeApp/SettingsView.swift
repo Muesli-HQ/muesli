@@ -175,6 +175,8 @@ struct SettingsView: View {
     @State private var openAIDictationAPIKey: String = ""
     @State private var openAITestState: OpenAIConnectionTestState = .idle
     @State private var geminiTestState: OpenAIConnectionTestState = .idle
+    @State private var geminiTestTask: Task<Void, Never>?
+    @State private var geminiTestRequestID = UUID()
     @State private var isShowingDictationFallback = false
     @State private var isShowingSummaryFallback = false
     @State private var stacksSettingsControls = false
@@ -473,6 +475,7 @@ struct SettingsView: View {
                 isPreviewingClip = false
                 audioInputDeviceRefreshTask?.cancel()
                 audioInputDeviceRefreshTask = nil
+                resetGeminiTestState()
                 clearMeetingContextHighlight()
                 stopPermissionMonitoring()
             }
@@ -1151,7 +1154,7 @@ struct SettingsView: View {
                 placeholder: "AIza... or AQ...",
                 commitsOnEndEditing: true,
                 onChange: { val in
-                    geminiTestState = .idle
+                    resetGeminiTestState()
                     controller.setGeminiDictationAPIKey(val)
                 }
             )
@@ -1303,14 +1306,34 @@ struct SettingsView: View {
         }
     }
 
+    private func resetGeminiTestState() {
+        geminiTestTask?.cancel()
+        geminiTestTask = nil
+        geminiTestRequestID = UUID()
+        geminiTestState = .idle
+    }
+
     private func testGeminiConnection() {
+        geminiTestTask?.cancel()
+        let requestID = UUID()
+        geminiTestRequestID = requestID
         geminiTestState = .testing
-        Task {
+        geminiTestTask = Task {
             do {
                 try await controller.testGeminiConnection()
-                await MainActor.run { geminiTestState = .success }
+                await MainActor.run {
+                    guard geminiTestRequestID == requestID, !Task.isCancelled else { return }
+                    geminiTestTask = nil
+                    geminiTestState = .success
+                }
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run { geminiTestState = .failed(error.localizedDescription) }
+                await MainActor.run {
+                    guard geminiTestRequestID == requestID, !Task.isCancelled else { return }
+                    geminiTestTask = nil
+                    geminiTestState = .failed(error.localizedDescription)
+                }
             }
         }
     }
@@ -1546,7 +1569,7 @@ struct SettingsView: View {
                     placeholder: "AIza... or AQ...",
                     commitsOnEndEditing: true,
                     onChange: { value in
-                        geminiTestState = .idle
+                        resetGeminiTestState()
                         controller.updateConfig { $0.geminiAPIKey = value }
                     }
                 ).frame(height: 22)
@@ -1702,7 +1725,7 @@ struct SettingsView: View {
                     placeholder: "AIza... or AQ...",
                     commitsOnEndEditing: true,
                     onChange: { val in
-                        geminiTestState = .idle
+                        resetGeminiTestState()
                         controller.updateConfig { $0.geminiAPIKey = val }
                     }
                 )
@@ -1928,7 +1951,7 @@ struct SettingsView: View {
                         placeholder: "AIza... or AQ...",
                         commitsOnEndEditing: true,
                         onChange: { val in
-                            geminiTestState = .idle
+                            resetGeminiTestState()
                             controller.updateConfig { $0.geminiAPIKey = val }
                         }
                     )

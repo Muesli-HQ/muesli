@@ -270,11 +270,12 @@ struct GeminiTranscriptionClient: Sendable {
 
         do {
             let (data, response) = try await loadData(request)
-            try Task.checkCancellation()
             guard let httpResponse = response as? HTTPURLResponse else {
+                try Task.checkCancellation()
                 throw GeminiTranscriptionError.network(underlying: URLError(.badServerResponse))
             }
             guard (200..<300).contains(httpResponse.statusCode) else {
+                try Task.checkCancellation()
                 throw GeminiTranscriptionError.server(
                     statusCode: httpResponse.statusCode,
                     message: GeminiAPIRequest.errorMessage(from: data)
@@ -284,10 +285,19 @@ struct GeminiTranscriptionClient: Sendable {
                   let file = json["file"] as? [String: Any],
                   let name = file["name"] as? String, !name.isEmpty,
                   let uri = file["uri"] as? String, !uri.isEmpty else {
+                try Task.checkCancellation()
                 throw GeminiTranscriptionError.server(
                     statusCode: httpResponse.statusCode,
                     message: "Gemini Files API returned an invalid upload response."
                 )
+            }
+            if Task.isCancelled {
+                let load = self.loadData
+                Task.detached(priority: .utility) {
+                    guard let deleteRequest = Self.deleteUploadedFileRequest(fileName: name, apiKey: apiKey) else { return }
+                    _ = try? await load(deleteRequest)
+                }
+                throw CancellationError()
             }
             return UploadedFile(name: name, uri: uri)
         } catch is CancellationError {

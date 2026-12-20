@@ -150,17 +150,32 @@ public enum GeminiAPIRequest {
     }
 
     private static func extractInteractionText(from json: [String: Any]) throws -> String? {
-        if let status = (json["status"] as? String)?.lowercased(),
-           ["failed", "cancelled"].contains(status) {
-            let message: String
-            if let error = json["error"] as? [String: Any],
-               let detail = (error["message"] as? String) ?? (error["code"] as? String),
-               !detail.isEmpty {
-                message = detail
-            } else {
-                message = "Gemini interaction \(status)."
+        if let status = (json["status"] as? String)?.lowercased() {
+            if status == "incomplete" {
+                let reason = ((json["incomplete_details"] as? [String: Any])?["reason"] as? String)
+                    ?? (json["incomplete_reason"] as? String)
+                    ?? ((json["error"] as? [String: Any])?["code"] as? String)
+                    ?? ""
+                let normalizedReason = reason.lowercased()
+                if normalizedReason.contains("max_token") || normalizedReason.contains("length") || normalizedReason.contains("token") {
+                    throw MeetingSummaryOutputPolicy.OutputError.outputLimitReached
+                }
+                let message = reason.isEmpty
+                    ? "Gemini returned an incomplete response."
+                    : "Gemini returned an incomplete response (\(reason))."
+                throw MeetingSummaryOutputPolicy.OutputError.provider(type: status, message: message)
             }
-            throw MeetingSummaryOutputPolicy.OutputError.provider(type: status, message: message)
+            if ["failed", "cancelled"].contains(status) {
+                let message: String
+                if let error = json["error"] as? [String: Any],
+                   let detail = (error["message"] as? String) ?? (error["code"] as? String),
+                   !detail.isEmpty {
+                    message = detail
+                } else {
+                    message = "Gemini interaction \(status)."
+                }
+                throw MeetingSummaryOutputPolicy.OutputError.provider(type: status, message: message)
+            }
         }
 
         if let steps = json["steps"] as? [[String: Any]] {

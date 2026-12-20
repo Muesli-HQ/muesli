@@ -24,7 +24,7 @@ public struct ConfigCredentials: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         openAI = try c.decodeIfPresent(String.self, forKey: .openAI) ?? ""
         anthropic = try c.decodeIfPresent(String.self, forKey: .anthropic) ?? ""
-        gemini = try c.decodeIfPresent(String.self, forKey: .gemini) ?? ""
+        gemini = (try? c.decodeIfPresent(String.self, forKey: .gemini)) ?? ""
         custom = try c.decodeIfPresent(String.self, forKey: .custom) ?? ""
         customCommand = try c.decodeIfPresent(String.self, forKey: .customCommand) ?? ""
         customHeaders = try c.decodeIfPresent([CustomLLMRequestHeader].self, forKey: .customHeaders) ?? []
