@@ -1280,9 +1280,11 @@ struct CLISummaryConfig: Decodable {
     var openAIAPIKey = ""
     var anthropicAPIKey = ""
     var anthropicWorkspaceID = ""
+    var geminiAPIKey = ""
     var openRouterAPIKey = ""
     var openAIModel = ""
     var anthropicModel = ""
+    var geminiModel = ""
     var openRouterModel = ""
     var ollamaURL = "http://localhost:11434"
     var ollamaModel = "qwen3.5"
@@ -1303,9 +1305,11 @@ struct CLISummaryConfig: Decodable {
         case openAIAPIKey = "openai_api_key"
         case anthropicAPIKey = "anthropic_api_key"
         case anthropicWorkspaceID = "anthropic_workspace_id"
+        case geminiAPIKey = "gemini_api_key"
         case openRouterAPIKey = "openrouter_api_key"
         case openAIModel = "openai_model"
         case anthropicModel = "anthropic_model"
+        case geminiModel = "gemini_model"
         case openRouterModel = "openrouter_model"
         case ollamaURL = "ollama_url"
         case ollamaModel = "ollama_model"
@@ -1332,9 +1336,11 @@ struct CLISummaryConfig: Decodable {
         openAIAPIKey = try container.decodeIfPresent(String.self, forKey: .openAIAPIKey) ?? openAIAPIKey
         anthropicAPIKey = try container.decodeIfPresent(String.self, forKey: .anthropicAPIKey) ?? anthropicAPIKey
         anthropicWorkspaceID = try container.decodeIfPresent(String.self, forKey: .anthropicWorkspaceID) ?? anthropicWorkspaceID
+        geminiAPIKey = try container.decodeIfPresent(String.self, forKey: .geminiAPIKey) ?? geminiAPIKey
         openRouterAPIKey = try container.decodeIfPresent(String.self, forKey: .openRouterAPIKey) ?? openRouterAPIKey
         openAIModel = try container.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
         anthropicModel = try container.decodeIfPresent(String.self, forKey: .anthropicModel) ?? anthropicModel
+        geminiModel = try container.decodeIfPresent(String.self, forKey: .geminiModel) ?? geminiModel
         openRouterModel = try container.decodeIfPresent(String.self, forKey: .openRouterModel) ?? openRouterModel
         ollamaURL = try container.decodeIfPresent(String.self, forKey: .ollamaURL) ?? ollamaURL
         ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
@@ -1355,7 +1361,7 @@ struct CLISummaryConfig: Decodable {
         let vault = vault ?? KeychainCredentialVault(supportDirectory: supportDirectory)
         if let data = try? vault.read(ConfigCredentials.account),
            let secrets = try? JSONDecoder().decode(ConfigCredentials.self, from: data) {
-            config.openAIAPIKey = secrets.openAI; config.anthropicAPIKey = secrets.anthropic
+            config.openAIAPIKey = secrets.openAI; config.anthropicAPIKey = secrets.anthropic; config.geminiAPIKey = secrets.gemini
             config.customLLMAPIKey = secrets.custom; config.customLLMHeaders = secrets.customHeaders
         }
         if config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1452,6 +1458,21 @@ enum CLISummaryClient {
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens,
                 backend: "Anthropic",
                 workspaceID: workspaceID
+            )
+        case "gemini":
+            let key = GeminiAPISettings.resolvedAPIKey(
+                environmentValue: ProcessInfo.processInfo.environment["GEMINI_API_KEY"],
+                savedValue: config.geminiAPIKey
+            )
+            guard !key.isEmpty else {
+                throw CLISummaryError.unavailable("Gemini summary settings are missing an API key.")
+            }
+            return try await geminiSummary(
+                apiKey: key,
+                model: GeminiAPISettings.normalizedModel(config.geminiModel),
+                transcript: transcript,
+                title: title,
+                maxOutputTokens: config.meetingSummaryMaxOutputTokens
             )
         case "openrouter":
             let key = ProcessInfo.processInfo.environment["OPENROUTER_API_KEY"] ?? config.openRouterAPIKey
@@ -1564,6 +1585,32 @@ enum CLISummaryClient {
 
     private static func userPrompt(transcript: String, title: String) -> String {
         "Meeting title: \(title)\n\nRaw transcript:\n\(transcript)"
+    }
+
+    private static func geminiSummary(
+        apiKey: String,
+        model: String,
+        transcript: String,
+        title: String,
+        maxOutputTokens: Int?
+    ) async throws -> String {
+        let request = try GeminiAPIRequest.makeGenerateContent(
+            model: model,
+            apiKey: apiKey,
+            systemInstruction: systemPrompt(),
+            contents: [["role": "user", "parts": [["text": userPrompt(transcript: transcript, title: title)]]]],
+            maxOutputTokens: maxOutputTokens,
+            timeout: 120
+        )
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let detail = GeminiAPIRequest.errorMessage(from: data) ?? String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw CLISummaryError.backendFailed("Gemini summary failed (HTTP \(http.statusCode)): \(detail)")
+        }
+        guard let text = try GeminiAPIRequest.extractText(from: data), !text.isEmpty else {
+            throw CLISummaryError.emptyResponse("Gemini returned an empty summary response.")
+        }
+        return text
     }
 
     private static func responsesSummary(backend: String, url: URL, apiKey: String, model: String, reasoningEffort: ReasoningEffort?, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {

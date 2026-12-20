@@ -32,9 +32,17 @@ enum QuillAssistantClient {
         guard let data = wire.httpBody,
               var body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QuillAssistantError.invalidResponse }
         let anthropic = provider == .anthropic || (provider == .customLLM && config.customLLMFormat == CustomLLMFormat.anthropic.rawValue)
+        let gemini = provider == .gemini
         if anthropic {
             body["tools"] = request.tools.map { ["name": $0["name"]!, "description": $0["description"]!, "input_schema": $0["parameters"]!] }
             body["tool_choice"] = ["type": "auto", "disable_parallel_tool_use": true] as [String: Any]
+        } else if gemini {
+            body["tools"] = [[
+                "functionDeclarations": request.tools.map { tool in
+                    tool.filter { ["name", "description", "parameters"].contains($0.key) }
+                },
+            ]]
+            body["toolConfig"] = ["functionCallingConfig": ["mode": "AUTO"]]
         } else {
             body["tools"] = request.tools.map { ["type": "function", "function": $0.filter { ["name", "description", "parameters"].contains($0.key) }] as [String: Any] }
             if provider != .ollama { body["parallel_tool_calls"] = false; body["tool_choice"] = "auto" }
@@ -45,15 +53,34 @@ enum QuillAssistantClient {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw TranscriptCleanupError.backendFailed("Quill's provider rejected the tool request. Check the selected model's tool support and connection.")
         }
-        return try decode(responseData, request: request, anthropic: anthropic, ollama: provider == .ollama)
+        return try decode(responseData, request: request, anthropic: anthropic, ollama: provider == .ollama, gemini: gemini)
     }
 
     static func encodeText(_ text: String) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: ["text": text]), as: UTF8.self)
     }
-    static func decode(_ data: Data, request: QuillAssistantRequest, anthropic: Bool, ollama: Bool) throws -> QuillAssistantAction {
+    static func decode(_ data: Data, request: QuillAssistantRequest, anthropic: Bool, ollama: Bool, gemini: Bool = false) throws -> QuillAssistantAction {
         guard data.count <= 2_097_152,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QuillAssistantError.invalidResponse }
+        if gemini {
+            guard let candidates = json["candidates"] as? [[String: Any]], let first = candidates.first,
+                  let content = first["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]] else { throw QuillAssistantError.invalidResponse }
+            let finishReason = first["finishReason"] as? String
+            guard finishReason != "MAX_TOKENS" else { throw QuillAssistantError.invalidResponse }
+            let calls = parts.compactMap { $0["functionCall"] as? [String: Any] }
+            if calls.isEmpty {
+                let text = parts.compactMap { part -> String? in
+                    guard (part["thought"] as? Bool) != true else { return nil }
+                    return part["text"] as? String
+                }.joined(separator: "\n")
+                return try request.decode(name: "reply", arguments: encodeText(text))
+            }
+            guard calls.count == 1,
+                  let name = calls[0]["name"] as? String else { throw QuillAssistantError.invalidResponse }
+            let args = calls[0]["args"] as? [String: Any] ?? [:]
+            return try request.decode(name: name, arguments: String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self))
+        }
         if anthropic {
             guard ["end_turn", "tool_use"].contains(json["stop_reason"] as? String ?? ""),
                   let content = json["content"] as? [[String: Any]] else { throw QuillAssistantError.invalidResponse }

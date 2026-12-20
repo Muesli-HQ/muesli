@@ -119,6 +119,7 @@ struct MeetingDetailView: View {
     @State private var transcriptSaveTask: DispatchWorkItem?
     @State private var manualNotesSaveStatusTask: DispatchWorkItem?
     @State private var summaryErrorMessage: String?
+    @State private var recoverySummaryBackend: MeetingSummaryBackendOption?
     @State private var retranscriptionErrorMessage: String?
     @State private var pendingRetranscriptionBackend: BackendOption?
     @State private var showDeleteConfirmation = false
@@ -366,7 +367,14 @@ struct MeetingDetailView: View {
                 )
             }
 
-            if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
+            if !showsManualNotesEditor(for: meeting),
+               documentMode == .notes,
+               meeting.status != .recording,
+               meeting.status != .processing,
+               !isEditingNotes,
+               MeetingSummaryClient.isSummaryFailureNotes(meeting.formattedNotes) {
+                summaryFailureRecoveryBanner(for: meeting)
+            } else if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
                 transcriptCTA
             }
         }
@@ -1870,6 +1878,157 @@ struct MeetingDetailView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
+    @ViewBuilder
+    private func summaryFailureRecoveryBanner(for meeting: MeetingRecord) -> some View {
+        let readyProviders = controller.readySummaryProviders()
+        let selectedProvider: MeetingSummaryBackendOption? = {
+            if let recoverySummaryBackend, readyProviders.contains(recoverySummaryBackend) {
+                return recoverySummaryBackend
+            }
+            return readyProviders.first
+        }()
+        let titleAndCopy = HStack(alignment: .top, spacing: MuesliTheme.spacing8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MuesliTheme.recording)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Summary couldn't be generated")
+                    .font(MuesliTheme.callout().weight(.semibold))
+                    .foregroundStyle(MuesliTheme.textPrimary)
+                Text(selectedProvider != nil
+                     ? "Pick a ready backend to generate notes now, or update your primary backend in Settings."
+                     : "Configure a summary backend in Settings to generate meeting notes.")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        let controls = HStack(spacing: MuesliTheme.spacing8) {
+            if let activeProvider = selectedProvider {
+                if readyProviders.count > 1 {
+                    Menu {
+                        ForEach(readyProviders, id: \.backend) { provider in
+                            Button {
+                                recoverySummaryBackend = provider
+                            } label: {
+                                HStack {
+                                    Text(provider.label)
+                                    if provider == activeProvider {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(activeProvider.label)
+                                .font(MuesliTheme.captionMedium())
+                                .foregroundStyle(MuesliTheme.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(MuesliTheme.textTertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(MuesliTheme.backgroundRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                                .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(isSummarizing)
+                    .accessibilityLabel("Choose backend to generate notes")
+                }
+                Button {
+                    resummarizeWithRecoveryBackend(meeting, backend: activeProvider)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSummarizing {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(isSummarizing
+                             ? "Generating…"
+                             : (readyProviders.count > 1 ? "Generate notes" : "Generate with \(activeProvider.label)"))
+                            .font(MuesliTheme.captionMedium())
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(MuesliTheme.onAccent)
+                    .background(MuesliTheme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                }
+                .buttonStyle(.plain)
+                .disabled(isSummarizing)
+                Button("Settings") {
+                    controller.showMeetingSummarySettings()
+                }
+                .font(MuesliTheme.captionMedium())
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .buttonStyle(.plain)
+                .disabled(isSummarizing)
+            } else {
+                Button("Open Settings") {
+                    controller.showMeetingSummarySettings()
+                }
+                .font(MuesliTheme.captionMedium())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .foregroundStyle(MuesliTheme.onAccent)
+                .background(MuesliTheme.accent)
+                .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                .buttonStyle(.plain)
+            }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                titleAndCopy
+                Spacer(minLength: MuesliTheme.spacing8)
+                controls
+            }
+            VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                titleAndCopy
+                controls
+            }
+        }
+        .padding(MuesliTheme.spacing12)
+        .background(MuesliTheme.surfacePrimary)
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+        .overlay(
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                .strokeBorder(MuesliTheme.recording.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func resummarizeWithRecoveryBackend(_ meeting: MeetingRecord, backend: MeetingSummaryBackendOption) {
+        guard !isSummarizing else { return }
+        var overrideConfig = appState.config
+        overrideConfig.meetingSummaryBackend = backend.backend
+        overrideConfig.meetingSummaryFallbackBackend = ""
+        isSummarizing = true
+        let meetingID = meeting.id
+        controller.resummarize(meeting: meeting, summaryConfig: overrideConfig) { result in
+            isSummarizing = false
+            switch result {
+            case .success:
+                if let refreshed = controller.meeting(id: meetingID) {
+                    syncLocalState(with: refreshed)
+                }
+            case .failure(let error):
+                summaryErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private var transcriptCTA: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             if hasApiKey {
@@ -2289,6 +2448,7 @@ struct MeetingDetailView: View {
             transcriptResummaryPromptMeetingID = nil
             transcriptEditOriginalTranscript = nil
             transcriptEditHadStructuredNotes = false
+            recoverySummaryBackend = nil
         } else {
             syncManualNotesState(with: meeting)
         }

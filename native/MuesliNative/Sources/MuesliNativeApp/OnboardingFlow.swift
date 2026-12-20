@@ -75,7 +75,7 @@ enum OnboardingFlow {
         switch backend {
         case .chatGPT:
             return isChatGPTAuthenticated
-        case .openAI, .anthropic:
+        case .openAI, .anthropic, .gemini:
             return hasKey
         case .openRouter:
             return isOpenRouterAuthenticated || hasKey

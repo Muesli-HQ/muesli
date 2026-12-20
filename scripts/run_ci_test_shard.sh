@@ -235,6 +235,7 @@ case "${shard}" in
       MuesliProASRPerformanceTests
       OpenAIDictationProviderTests
       OpenRouterTranscriptionClientTests
+      GeminiProviderTests
       SummaryModelPresetTests
       HotkeyMonitorTests
       PushToTalkEnablementPolicyTests

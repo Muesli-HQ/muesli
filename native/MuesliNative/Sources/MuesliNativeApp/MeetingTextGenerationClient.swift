@@ -198,6 +198,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         case .openAI: text = MeetingSummaryClient.extractOpenAIText(from: json)
         case .ollama: text = (json["message"] as? [String: Any])?["content"] as? String
         case .anthropic: text = MeetingSummaryClient.extractAnthropicText(from: json)
+        case .gemini: text = try GeminiAPIRequest.extractText(from: json)
         case .customLLM where request.config.customLLMFormat == CustomLLMFormat.anthropic.rawValue:
             text = MeetingSummaryClient.extractAnthropicText(from: json)
         default: text = MeetingSummaryClient.extractOpenRouterText(from: json)
@@ -217,6 +218,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         switch provider {
         case .chatGPT, .openAI: return OpenAIAPISettings.defaultTextModel
         case .anthropic: return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
+        case .gemini: return GeminiAPISettings.defaultTextModel
         case .claudeCode: return "CLI default"
         case .openRouter: return "openrouter/free"
         case .ollama: return "qwen3.5"
@@ -227,6 +229,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         switch MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend) {
         case .openAI: return MeetingSummaryClient.resolvedOpenAIAPIKey(config: config)
         case .anthropic: return MeetingSummaryClient.resolvedAnthropicAPIKey(config: config)
+        case .gemini: return MeetingSummaryClient.resolvedGeminiAPIKey(config: config)
         case .openRouter: return OpenRouterCredentialResolver.resolvedAPIKey(legacyAPIKey: config.openRouterAPIKey)
         case .customLLM: return config.customLLMAPIKey
         default: return ""
@@ -268,6 +271,25 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
             url = URL(string: "https://api.anthropic.com/v1/messages")!
             anthropic = true
             body = ["model": model, "system": input.system, "messages": [["role": "user", "content": input.user]], "max_tokens": input.maxOutputTokens]
+        case .gemini:
+            guard !credential.isEmpty else { throw MeetingTextGenerationError.missingConnection }
+            var parts: [[String: Any]] = [["text": input.user]]
+            if !input.images.isEmpty {
+                parts.append(contentsOf: input.images.map(\.geminiContent))
+            }
+            let maxOutput = input.allowSummaryImageEndpoints
+                ? MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens)
+                : max(input.maxOutputTokens, GeminiAPISettings.minimumThinkingMaxOutputTokens)
+            let geminiRequest = try GeminiAPIRequest.makeGenerateContent(
+                model: model,
+                apiKey: credential,
+                systemInstruction: input.system,
+                contents: [["role": "user", "parts": parts]],
+                maxOutputTokens: maxOutput,
+                timeout: 120
+            )
+            guard (geminiRequest.httpBody?.count ?? 0) <= ChatFileReader.maximumRequestBytes else { throw ChatFileError.tooLarge }
+            return geminiRequest
         case .ollama:
             guard let base = URL(string: config.ollamaURL.isEmpty ? "http://localhost:11434" : config.ollamaURL), ["http", "https"].contains(base.scheme ?? "") else { throw MeetingTextGenerationError.invalidEndpoint }
             url = base.appendingPathComponent("api/chat")

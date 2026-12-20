@@ -1258,6 +1258,14 @@ struct SummaryModelPreset {
         SummaryModelPreset(id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5", contextWindowTokens: 200000),
     ]
 
+    static let geminiModels: [SummaryModelPreset] = [
+        SummaryModelPreset(id: GeminiAPISettings.defaultTextModel, label: "Gemini Helium (default)", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-neon", label: "Gemini 4 Neon", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-carbon", label: "Gemini 4 Carbon", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", contextWindowTokens: 1_048_576),
+    ]
+
     static let claudeCodeModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "sonnet", label: "Claude Sonnet"),
         SummaryModelPreset(id: "opus", label: "Claude Opus"),
@@ -1442,6 +1450,7 @@ extension MeetingSummaryBackendOption {
         case .chatGPT: return \.chatGPTModel
         case .openAI: return \.openAIModel
         case .anthropic: return \.anthropicModel
+        case .gemini: return \.geminiModel
         case .openRouter: return \.openRouterModel
         case .ollama: return \.ollamaModel
         case .lmStudio: return \.lmStudioModel
@@ -1459,12 +1468,23 @@ extension MeetingSummaryBackendOption {
         return snapshot
     }
 
+    static func resolvedFallback(_ rawValue: String?, excluding primary: Self) -> Self? {
+        let normalized = (rawValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty,
+              let option = all.first(where: { $0.backend == normalized }),
+              option != primary else {
+            return nil
+        }
+        return option
+    }
+
     func summaryModels(config: AppConfig, openRouterModels: [SummaryModelPreset]) -> [SummaryModelPreset] {
         let presets: [SummaryModelPreset]
         switch self {
         case .chatGPT: presets = SummaryModelPreset.chatGPTModels
         case .openAI: presets = SummaryModelPreset.openAIModels
         case .anthropic: presets = SummaryModelPreset.anthropicModels
+        case .gemini: presets = SummaryModelPreset.geminiModels
         case .gemmaMLX: presets = Gemma4LiteRTModel.generalPurpose.map { SummaryModelPreset(id: $0.nativeChatModelID, label: $0.label, contextWindowTokens: 131_072) }
         case .claudeCode: presets = SummaryModelPreset.claudeCodeModels
         case .openRouter:
@@ -1489,6 +1509,11 @@ struct MeetingSummaryBackendOption: Equatable {
     static let anthropic = MeetingSummaryBackendOption(
         backend: "anthropic",
         label: "Anthropic"
+    )
+
+    static let gemini = MeetingSummaryBackendOption(
+        backend: "gemini",
+        label: "Gemini"
     )
 
     static let openRouter = MeetingSummaryBackendOption(
@@ -1523,7 +1548,7 @@ struct MeetingSummaryBackendOption: Equatable {
 
     static let gemmaMLX = MeetingSummaryBackendOption(backend: "gemma_mlx", label: "Gemma 4 (on-device)")
 
-    static let all: [MeetingSummaryBackendOption] = [.gemmaMLX, .chatGPT, .openAI, .anthropic, .claudeCode, .openRouter, .ollama, .lmStudio, .customLLM]
+    static let all: [MeetingSummaryBackendOption] = [.gemmaMLX, .chatGPT, .openAI, .anthropic, .gemini, .claudeCode, .openRouter, .ollama, .lmStudio, .customLLM]
 
     static func selectable(config: AppConfig, selected: MeetingSummaryBackendOption? = nil, claudeCodeAvailable: Bool? = nil) -> [MeetingSummaryBackendOption] {
         guard !(claudeCodeAvailable ?? (ClaudeCodeSummarizer.executableURL(configuredPath: config.claudeCodeExecutablePath) != nil)),
@@ -2468,6 +2493,7 @@ struct AppConfig: Codable, Equatable {
     var sttModel: String = BackendOption.parakeetUnified.model
     var dictationProvider: String = DictationProvider.defaultProvider.rawValue
     var openaiDictationModel: String = OpenAITranscriptionClient.defaultModel
+    var geminiDictationModel: String = GeminiTranscriptionClient.defaultModel
     var openRouterDictationModel: String = ""
     var dictationInputDeviceUID: String? = nil
     var meetingInputDeviceUID: String? = nil
@@ -2483,6 +2509,7 @@ struct AppConfig: Codable, Equatable {
     var meetingTranscriptionBackend: String = BackendOption.whisper.backend
     var meetingTranscriptionModel: String = BackendOption.whisper.model
     var meetingSummaryBackend: String = MeetingSummaryBackendOption.chatGPT.backend
+    var meetingSummaryFallbackBackend: String = ""
     var defaultMeetingTemplateID: String = MeetingTemplates.autoID
     var whisperModel: String = BackendOption.whisper.model
     var idleTimeout: Double = 120
@@ -2544,9 +2571,11 @@ struct AppConfig: Codable, Equatable {
     var openAIAPIKey: String = ""
     var anthropicAPIKey: String = ""
     var anthropicWorkspaceID: String = ""
+    var geminiAPIKey: String = ""
     var openRouterAPIKey: String = ""
     var openAIModel: String = ""
     var anthropicModel: String = ""
+    var geminiModel: String = ""
     var openRouterModel: String = ""
     var chatGPTModel: String = ""
     var gemmaChatModel: String = Gemma4LiteRTModel.e2b.nativeChatModelID
@@ -2616,6 +2645,7 @@ struct AppConfig: Codable, Equatable {
     var postProcessorChatGPTModel: String = ""
     var postProcessorOpenAIModel: String = ""
     var postProcessorAnthropicModel: String = ""
+    var postProcessorGeminiModel: String = ""
     var transcriptCleanupReasoningEffort: ReasoningEffort?
     var postProcessorOpenRouterModel: String = ""
     var postProcessorOllamaModel: String = ""
@@ -2703,6 +2733,7 @@ struct AppConfig: Codable, Equatable {
         case sttModel = "stt_model"
         case dictationProvider = "dictation_provider"
         case openaiDictationModel = "openai_dictation_model"
+        case geminiDictationModel = "gemini_dictation_model"
         case openRouterDictationModel = "openrouter_dictation_model"
         case dictationInputDeviceUID = "dictation_input_device_uid"
         case meetingInputDeviceUID = "meeting_input_device_uid"
@@ -2719,6 +2750,7 @@ struct AppConfig: Codable, Equatable {
         case meetingTranscriptionBackend = "meeting_transcription_backend"
         case meetingTranscriptionModel = "meeting_transcription_model"
         case meetingSummaryBackend = "meeting_summary_backend"
+        case meetingSummaryFallbackBackend = "meeting_summary_fallback_backend"
         case defaultMeetingTemplateID = "default_meeting_template_id"
         case whisperModel = "whisper_model"
         case idleTimeout = "idle_timeout"
@@ -2758,9 +2790,11 @@ struct AppConfig: Codable, Equatable {
         case openAIAPIKey = "openai_api_key"
         case anthropicAPIKey = "anthropic_api_key"
         case anthropicWorkspaceID = "anthropic_workspace_id"
+        case geminiAPIKey = "gemini_api_key"
         case openRouterAPIKey = "openrouter_api_key"
         case openAIModel = "openai_model"
         case anthropicModel = "anthropic_model"
+        case geminiModel = "gemini_model"
         case openRouterModel = "openrouter_model"
         case chatGPTModel = "chatgpt_model"
         case gemmaChatModel = "gemma_chat_model"
@@ -2822,6 +2856,7 @@ struct AppConfig: Codable, Equatable {
         case postProcessorChatGPTModel = "post_processor_chatgpt_model"
         case postProcessorOpenAIModel = "post_processor_openai_model"
         case postProcessorAnthropicModel = "post_processor_anthropic_model"
+        case postProcessorGeminiModel = "post_processor_gemini_model"
         case transcriptCleanupReasoningEffort = "transcript_cleanup_reasoning_effort"
         case postProcessorOpenRouterModel = "post_processor_openrouter_model"
         case postProcessorOllamaModel = "post_processor_ollama_model"
@@ -2940,6 +2975,7 @@ struct AppConfig: Codable, Equatable {
         }
         dictationProvider = DictationProvider.resolved(try? c.decode(String.self, forKey: .dictationProvider)).rawValue
         openaiDictationModel = (try? c.decode(String.self, forKey: .openaiDictationModel)) ?? defaults.openaiDictationModel
+        geminiDictationModel = (try? c.decode(String.self, forKey: .geminiDictationModel)) ?? defaults.geminiDictationModel
         openRouterDictationModel = (try? c.decode(String.self, forKey: .openRouterDictationModel))
             ?? defaults.openRouterDictationModel
         dictationInputDeviceUID = try? c.decode(String.self, forKey: .dictationInputDeviceUID)
@@ -2964,6 +3000,7 @@ struct AppConfig: Codable, Equatable {
             meetingTranscriptionBackend = migrated.backend; meetingTranscriptionModel = migrated.model
         }
         meetingSummaryBackend = (try? c.decode(String.self, forKey: .meetingSummaryBackend)) ?? defaults.meetingSummaryBackend
+        meetingSummaryFallbackBackend = (try? c.decode(String.self, forKey: .meetingSummaryFallbackBackend)) ?? defaults.meetingSummaryFallbackBackend
         defaultMeetingTemplateID = (try? c.decode(String.self, forKey: .defaultMeetingTemplateID)) ?? defaults.defaultMeetingTemplateID
         whisperModel = (try? c.decode(String.self, forKey: .whisperModel)) ?? defaults.whisperModel
         idleTimeout = (try? c.decode(Double.self, forKey: .idleTimeout)) ?? defaults.idleTimeout
@@ -3051,11 +3088,13 @@ struct AppConfig: Codable, Equatable {
         openAIAPIKey = (try? c.decode(String.self, forKey: .openAIAPIKey)) ?? defaults.openAIAPIKey
         anthropicAPIKey = (try? c.decode(String.self, forKey: .anthropicAPIKey)) ?? defaults.anthropicAPIKey
         anthropicWorkspaceID = (try? c.decode(String.self, forKey: .anthropicWorkspaceID)) ?? defaults.anthropicWorkspaceID
+        geminiAPIKey = (try? c.decode(String.self, forKey: .geminiAPIKey)) ?? defaults.geminiAPIKey
         openRouterAPIKey = (try? c.decode(String.self, forKey: .openRouterAPIKey)) ?? defaults.openRouterAPIKey
         openAIModel = SummaryModelPreset.migratedFromGPT55(
             (try? c.decode(String.self, forKey: .openAIModel)) ?? defaults.openAIModel
         )
         anthropicModel = (try? c.decode(String.self, forKey: .anthropicModel)) ?? defaults.anthropicModel
+        geminiModel = (try? c.decode(String.self, forKey: .geminiModel)) ?? defaults.geminiModel
         openRouterModel = (try? c.decode(String.self, forKey: .openRouterModel)) ?? defaults.openRouterModel
         chatGPTModel = SummaryModelPreset.supportedChatGPTModel(
             SummaryModelPreset.migratedFromGPT55(
@@ -3176,6 +3215,7 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(String.self, forKey: .postProcessorOpenAIModel)) ?? defaults.postProcessorOpenAIModel
         )
         postProcessorAnthropicModel = (try? c.decode(String.self, forKey: .postProcessorAnthropicModel)) ?? defaults.postProcessorAnthropicModel
+        postProcessorGeminiModel = (try? c.decode(String.self, forKey: .postProcessorGeminiModel)) ?? defaults.postProcessorGeminiModel
         transcriptCleanupReasoningEffort = try? c.decode(
             ReasoningEffort.self,
             forKey: .transcriptCleanupReasoningEffort
