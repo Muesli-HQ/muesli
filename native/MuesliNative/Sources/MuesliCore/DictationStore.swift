@@ -234,6 +234,23 @@ public final class DictationStore {
             updated_at REAL NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS settings_sync_items (
+            record_name TEXT PRIMARY KEY,
+            item_type TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            payload BLOB,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            deleted_at REAL,
+            sync_dirty INTEGER NOT NULL DEFAULT 1,
+            needs_projection INTEGER NOT NULL DEFAULT 0,
+            cloud_change_tag TEXT,
+            cloud_system_fields BLOB,
+            last_synced_at REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_settings_sync_items_dirty
+            ON settings_sync_items(sync_dirty, updated_at);
+
         CREATE TABLE IF NOT EXISTS local_migrations (
             identifier TEXT PRIMARY KEY,
             completed_at REAL NOT NULL
@@ -6309,6 +6326,7 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
             return true
         } catch {
@@ -6422,6 +6440,7 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
             return true
         } catch {
@@ -6495,6 +6514,7 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
             return true
         } catch {
@@ -6937,6 +6957,8 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            // Words, shortcuts and templates lived in the deleted zone too.
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
         } catch {
             _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
@@ -8143,5 +8165,379 @@ extension DictationStore {
         try exec("COMMIT", db: db)
         committed = true
         return GranolaImportReport(imported: imported, skipped: skipped)
+    }
+}
+
+// MARK: - iCloud settings sync (dictionary, shortcuts, meeting templates)
+
+/// A local settings item as the app currently holds it, before reconciliation.
+public struct LocalSettingsItem {
+    public var itemID: String
+    public var fields: [String: Any]
+
+    public init(itemID: String, fields: [String: Any]) {
+        self.itemID = itemID
+        self.fields = fields
+    }
+}
+
+extension DictationStore {
+    static let requeueSettingsSyncItemsSQL = """
+    UPDATE settings_sync_items
+    SET cloud_change_tag = NULL,
+        cloud_system_fields = NULL,
+        last_synced_at = NULL,
+        sync_dirty = 1
+    """
+
+    private static let settingsItemColumns = """
+    record_name, item_type, item_id, payload, created_at, updated_at, deleted_at,
+    cloud_change_tag, cloud_system_fields
+    """
+
+    private func makeSettingsItem(_ statement: OpaquePointer?) -> SyncSettingsItem? {
+        guard let type = SyncSettingsItemType(rawValue: stringColumn(statement, index: 1)) else { return nil }
+        let isDeleted = sqlite3_column_type(statement, 6) != SQLITE_NULL
+        return SyncSettingsItem(
+            itemType: type,
+            itemID: stringColumn(statement, index: 2),
+            payload: optionalDataColumn(statement, index: 3),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5)),
+            isDeleted: isDeleted,
+            cloudChangeTag: sqlite3_column_type(statement, 7) == SQLITE_NULL ? nil : stringColumn(statement, index: 7),
+            cloudSystemFields: optionalDataColumn(statement, index: 8)
+        )
+    }
+
+    private func settingsItems(where clause: String, db: OpaquePointer?, bind: (OpaquePointer?) -> Void = { _ in }) throws -> [SyncSettingsItem] {
+        let sql = "SELECT \(Self.settingsItemColumns) FROM settings_sync_items WHERE \(clause)"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bind(statement)
+        var items: [SyncSettingsItem] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let item = makeSettingsItem(statement) { items.append(item) }
+        }
+        return items
+    }
+
+    /// Records local additions, edits and removals of one item type. Rows waiting
+    /// to be projected into the app's settings are skipped: they carry a newer
+    /// remote change that the app has not applied yet, so their absence or older
+    /// content locally is not a user edit. Returns the number of rows marked dirty.
+    @discardableResult
+    public func reconcileLocalSettingsItems(
+        type: SyncSettingsItemType,
+        items: [LocalSettingsItem],
+        now: Date = Date()
+    ) throws -> Int {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            struct Row { var payload: Data?; var isDeleted: Bool; var needsProjection: Bool }
+            var rows: [String: Row] = [:]
+            let selectSQL = """
+            SELECT record_name, payload, deleted_at, needs_projection
+            FROM settings_sync_items WHERE item_type = ?
+            """
+            var select: OpaquePointer?
+            guard sqlite3_prepare_v2(db, selectSQL, -1, &select, nil) == SQLITE_OK else { throw lastError(db) }
+            sqlite3_bind_text(select, 1, (type.rawValue as NSString).utf8String, -1, nil)
+            while sqlite3_step(select) == SQLITE_ROW {
+                rows[stringColumn(select, index: 0)] = Row(
+                    payload: optionalDataColumn(select, index: 1),
+                    isDeleted: sqlite3_column_type(select, 2) != SQLITE_NULL,
+                    needsProjection: sqlite3_column_int(select, 3) != 0
+                )
+            }
+            sqlite3_finalize(select)
+
+            let upsertSQL = """
+            INSERT INTO settings_sync_items (
+                record_name, item_type, item_id, payload, created_at, updated_at,
+                deleted_at, sync_dirty, needs_projection
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, 0)
+            ON CONFLICT(record_name) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL,
+                sync_dirty = 1
+            """
+            let tombstoneSQL = """
+            UPDATE settings_sync_items
+            SET payload = NULL, updated_at = ?, deleted_at = ?, sync_dirty = 1
+            WHERE record_name = ?
+            """
+            var changed = 0
+            var seen = Set<String>()
+            for item in items {
+                let recordName = SettingsSyncContract.recordName(itemType: type, itemID: item.itemID)
+                guard seen.insert(recordName).inserted else { continue }
+                let existing = rows[recordName]
+                if existing?.needsProjection == true { continue }
+                let payload = SettingsSyncContract.payload(known: item.fields, base: existing?.payload)
+                if let existing, !existing.isDeleted, existing.payload == payload { continue }
+
+                var upsert: OpaquePointer?
+                guard sqlite3_prepare_v2(db, upsertSQL, -1, &upsert, nil) == SQLITE_OK else { throw lastError(db) }
+                defer { sqlite3_finalize(upsert) }
+                sqlite3_bind_text(upsert, 1, (recordName as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(upsert, 2, (type.rawValue as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(upsert, 3, (item.itemID as NSString).utf8String, -1, nil)
+                bindOptionalBlob(payload, at: 4, statement: upsert)
+                sqlite3_bind_double(upsert, 5, now.timeIntervalSince1970)
+                sqlite3_bind_double(upsert, 6, now.timeIntervalSince1970)
+                guard try GlobalSearchIndex.stepSourceWrite(upsert) == SQLITE_DONE else { throw lastError(db) }
+                changed += 1
+            }
+
+            for (recordName, row) in rows where !row.isDeleted && !row.needsProjection && !seen.contains(recordName) {
+                var tombstone: OpaquePointer?
+                guard sqlite3_prepare_v2(db, tombstoneSQL, -1, &tombstone, nil) == SQLITE_OK else { throw lastError(db) }
+                defer { sqlite3_finalize(tombstone) }
+                sqlite3_bind_double(tombstone, 1, now.timeIntervalSince1970)
+                sqlite3_bind_double(tombstone, 2, now.timeIntervalSince1970)
+                sqlite3_bind_text(tombstone, 3, (recordName as NSString).utf8String, -1, nil)
+                guard try GlobalSearchIndex.stepSourceWrite(tombstone) == SQLITE_DONE else { throw lastError(db) }
+                changed += 1
+            }
+            try exec("COMMIT", db: db)
+            return changed
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    public func settingsItemsNeedingSync(limit: Int = 200) throws -> [SyncSettingsItem] {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        return try settingsItems(where: "sync_dirty = 1 ORDER BY updated_at ASC LIMIT ?", db: db) {
+            sqlite3_bind_int($0, 1, Int32(max(limit, 1)))
+        }
+    }
+
+    public func hasSettingsItemsNeedingSync() throws -> Bool {
+        try !settingsItemsNeedingSync(limit: 1).isEmpty
+    }
+
+    public func settingsItemsForSync(recordNames: [String]) throws -> [String: SyncSettingsItem] {
+        guard !recordNames.isEmpty else { return [:] }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var result: [String: SyncSettingsItem] = [:]
+        // Stay well under SQLite's bound-parameter limit.
+        for chunk in stride(from: 0, to: recordNames.count, by: 500).map({ Array(recordNames[$0..<min($0 + 500, recordNames.count)]) }) {
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let items = try settingsItems(where: "record_name IN (\(placeholders))", db: db) { statement in
+                for (index, name) in chunk.enumerated() {
+                    sqlite3_bind_text(statement, Int32(index + 1), (name as NSString).utf8String, -1, nil)
+                }
+            }
+            for item in items { result[item.recordName] = item }
+        }
+        return result
+    }
+
+    public func settingsItemForSync(recordName: String) throws -> SyncSettingsItem? {
+        try settingsItemsForSync(recordNames: [recordName])[recordName]
+    }
+
+    /// Applies fetched items with per-item last-writer-wins (contract rule 1), then
+    /// merges duplicate vocabulary entries the fetch introduced (rule 4).
+    /// Returns the record names whose content was applied.
+    @discardableResult
+    public func upsertSyncedSettingsItems(_ remoteItems: [SyncSettingsItem], now: Date = Date()) throws -> Set<String> {
+        guard !remoteItems.isEmpty else { return [] }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            var applied = Set<String>()
+            for remote in remoteItems {
+                let local = try settingsItems(where: "record_name = ?", db: db) {
+                    sqlite3_bind_text($0, 1, (remote.recordName as NSString).utf8String, -1, nil)
+                }.first
+                if let local {
+                    let localDirty = try settingsItemIsDirty(recordName: remote.recordName, db: db)
+                    let wins = remote.updatedAt > local.updatedAt
+                        || (remote.updatedAt == local.updatedAt && !localDirty)
+                    guard wins else { continue }
+                }
+                try writeSettingsItem(remote, dirty: false, syncedAt: now, db: db)
+                applied.insert(remote.recordName)
+            }
+            if applied.contains(where: { $0.hasPrefix(SyncSettingsItemType.vocabulary.rawValue + "-") }) {
+                try mergeDuplicateVocabulary(involving: applied, now: now, db: db)
+            }
+            try exec("COMMIT", db: db)
+            return applied
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    private func settingsItemIsDirty(recordName: String, db: OpaquePointer?) throws -> Bool {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT sync_dirty FROM settings_sync_items WHERE record_name = ?", -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (recordName as NSString).utf8String, -1, nil)
+        return sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement, 0) != 0
+    }
+
+    private func writeSettingsItem(_ item: SyncSettingsItem, dirty: Bool, syncedAt: Date?, db: OpaquePointer?) throws {
+        let sql = """
+        INSERT INTO settings_sync_items (
+            record_name, item_type, item_id, payload, created_at, updated_at, deleted_at,
+            sync_dirty, needs_projection, cloud_change_tag, cloud_system_fields, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT(record_name) DO UPDATE SET
+            payload = excluded.payload,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            sync_dirty = excluded.sync_dirty,
+            needs_projection = 1,
+            cloud_change_tag = COALESCE(excluded.cloud_change_tag, settings_sync_items.cloud_change_tag),
+            cloud_system_fields = COALESCE(excluded.cloud_system_fields, settings_sync_items.cloud_system_fields),
+            last_synced_at = COALESCE(excluded.last_synced_at, settings_sync_items.last_synced_at)
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (item.recordName as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 2, (item.itemType.rawValue as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 3, (item.itemID as NSString).utf8String, -1, nil)
+        bindOptionalBlob(item.isDeleted ? nil : item.payload, at: 4, statement: statement)
+        sqlite3_bind_double(statement, 5, item.createdAt.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 6, item.updatedAt.timeIntervalSince1970)
+        bindOptionalDouble(item.isDeleted ? item.updatedAt.timeIntervalSince1970 : nil, at: 7, statement: statement)
+        sqlite3_bind_int(statement, 8, dirty ? 1 : 0)
+        bindOptionalText(item.cloudChangeTag, at: 9, statement: statement)
+        bindOptionalBlob(item.cloudSystemFields, at: 10, statement: statement)
+        bindOptionalDouble(syncedAt?.timeIntervalSince1970, at: 11, statement: statement)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+    }
+
+    private func mergeDuplicateVocabulary(involving applied: Set<String>, now: Date, db: OpaquePointer?) throws {
+        let live = try settingsItems(where: "item_type = 'vocabulary' AND deleted_at IS NULL", db: db)
+        var groups: [String: [SyncSettingsItem]] = [:]
+        for item in live {
+            guard let payload = item.payload,
+                  let key = SettingsSyncContract.vocabularyMergeKey(payload: payload) else { continue }
+            groups[key, default: []].append(item)
+        }
+        for group in groups.values where group.count > 1 && group.contains(where: { applied.contains($0.recordName) }) {
+            let candidates = group.compactMap { item in
+                item.payload.map { SettingsSyncDuplicateResolver.Candidate(recordName: item.recordName, payload: $0, updatedAt: item.updatedAt) }
+            }
+            guard let resolution = SettingsSyncDuplicateResolver.resolve(candidates) else { continue }
+            for var item in group {
+                if item.recordName == resolution.survivorRecordName {
+                    guard resolution.survivorChanged else { continue }
+                    item.payload = resolution.survivorPayload
+                } else if resolution.tombstonedRecordNames.contains(item.recordName) {
+                    item.isDeleted = true
+                    item.payload = nil
+                } else {
+                    continue
+                }
+                item.updatedAt = now
+                try writeSettingsItem(item, dirty: true, syncedAt: nil, db: db)
+            }
+        }
+    }
+
+    /// Clears the outbox flag only when the row has not changed since the upload.
+    @discardableResult
+    public func markSettingsItemSynced(
+        recordName: String,
+        changeTag: String?,
+        systemFields: Data?,
+        recordUpdatedAt: Date,
+        syncedAt: Date = Date()
+    ) throws -> Bool {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        let sql = """
+        UPDATE settings_sync_items
+        SET cloud_change_tag = ?, cloud_system_fields = ?, last_synced_at = ?, sync_dirty = 0
+        WHERE record_name = ? AND updated_at <= ?
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bindOptionalText(changeTag, at: 1, statement: statement)
+        bindOptionalBlob(systemFields, at: 2, statement: statement)
+        sqlite3_bind_double(statement, 3, syncedAt.timeIntervalSince1970)
+        sqlite3_bind_text(statement, 4, (recordName as NSString).utf8String, -1, nil)
+        sqlite3_bind_double(statement, 5, recordUpdatedAt.timeIntervalSince1970)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+        return sqlite3_changes(db) > 0
+    }
+
+    /// Refreshes CloudKit version metadata without touching content or the outbox flag.
+    public func updateSettingsItemCloudMetadata(recordName: String, changeTag: String?, systemFields: Data?) throws {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        let sql = "UPDATE settings_sync_items SET cloud_change_tag = ?, cloud_system_fields = ? WHERE record_name = ?"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bindOptionalText(changeTag, at: 1, statement: statement)
+        bindOptionalBlob(systemFields, at: 2, statement: statement)
+        sqlite3_bind_text(statement, 3, (recordName as NSString).utf8String, -1, nil)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+    }
+
+    /// Items whose newest state came from another device and still has to be
+    /// applied to the app's settings.
+    public func settingsItemsNeedingProjection(type: SyncSettingsItemType) throws -> [SyncSettingsItem] {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        return try settingsItems(where: "item_type = ? AND needs_projection = 1 ORDER BY created_at ASC", db: db) {
+            sqlite3_bind_text($0, 1, (type.rawValue as NSString).utf8String, -1, nil)
+        }
+    }
+
+    /// Marks items as applied, unless a newer remote change arrived meanwhile.
+    public func markSettingsItemsProjected(_ items: [SyncSettingsItem]) throws {
+        guard !items.isEmpty else { return }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            let sql = "UPDATE settings_sync_items SET needs_projection = 0 WHERE record_name = ? AND updated_at = ?"
+            for item in items {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+                defer { sqlite3_finalize(statement) }
+                sqlite3_bind_text(statement, 1, (item.recordName as NSString).utf8String, -1, nil)
+                sqlite3_bind_double(statement, 2, item.updatedAt.timeIntervalSince1970)
+                guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+            }
+            try exec("COMMIT", db: db)
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Content-free counts for diagnostics.
+    public func settingsSyncCounts() throws -> (live: Int, dirty: Int) {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        let sql = "SELECT COALESCE(SUM(deleted_at IS NULL), 0), COALESCE(SUM(sync_dirty), 0) FROM settings_sync_items"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return (0, 0) }
+        return (Int(sqlite3_column_int(statement, 0)), Int(sqlite3_column_int(statement, 1)))
     }
 }

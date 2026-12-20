@@ -1380,6 +1380,10 @@ public final class MuesliController: NSObject {
             dictationStore.onLocalDictationWords = { id, words in
                 DictationWordAnalytics.shared.record(id: id, words: words)
             }
+            // Apply items another device synced before a crash or quit, then record
+            // any dictionary or template changes made outside a running app.
+            applySyncedSettingsItems()
+            recordSettingsSyncChanges()
         } catch {
             fputs("[muesli-native] startup error: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
         }
@@ -2649,10 +2653,12 @@ public final class MuesliController: NSObject {
         normalizeMeetingTranscriptionSelectionForAvailability()
     }
 
+    /// Returns false when config.json could not be saved. Queued settings saves report true.
+    @discardableResult
     func updateConfig(
         iCloudDisableCompletionStatus: String? = nil,
         _ mutate: (inout AppConfig) -> Void
-    ) {
+    ) -> Bool {
         let previousFeedbackCaptureEnabled = config.enableFeedbackCapture
         let previousFeedbackCaptureHotkey = config.feedbackCaptureHotkey
         let wasICloudSyncEnabled = config.iCloudSyncEnabled
@@ -2756,10 +2762,16 @@ public final class MuesliController: NSObject {
                 }
             }
         }
+        let saved: Bool
         if SettingsMutationContext.active != nil {
             configStore.enqueueSettingsSave(config)
+            saved = true
         } else {
-            configStore.save(config)
+            saved = configStore.save(config)
+        }
+        if previousConfig.customWords != config.customWords
+            || previousConfig.customMeetingTemplates != config.customMeetingTemplates {
+            recordSettingsSyncChanges()
         }
         selectedMeetingSummaryBackend = MeetingSummaryBackendOption.all.first(where: {
             $0.backend == config.meetingSummaryBackend
@@ -2774,6 +2786,7 @@ public final class MuesliController: NSObject {
             dictationAudioRoutingController.selectedMeetingInputDeviceUID = config.meetingInputDeviceUID
             applyMeetingInputDevice(dictationAudioRoutingController.preferredInputDeviceIDForMeeting())
         }
+        return saved
     }
 
     private func reconcileChangedTranscriptionModels(previous: AppConfig) {
@@ -3436,7 +3449,7 @@ public final class MuesliController: NSObject {
         }
     }
 
-    private func scheduleICloudSyncAfterLocalChange() {
+    func scheduleICloudSyncAfterLocalChange() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
                 self?.scheduleICloudSyncAfterLocalChange()
@@ -3729,6 +3742,9 @@ public final class MuesliController: NSObject {
                 guard let self, self.ckSyncEngineLifecycleID == lifecycleID else { return }
                 self.refreshMobileHistoryEvidence()
                 self.recoverICloudSyncFromSuccessfulEngineActivity()
+            },
+            settingsItemsDidChange: { [weak self] in
+                self?.applySyncedSettingsItems()
             }
         )
         ckSyncEngine = created
@@ -5825,7 +5841,23 @@ public final class MuesliController: NSObject {
         )
     }
 
-    func addCustomWord(_ word: CustomWord) {
+    /// Explains the clash when another entry already uses this word or shortcut
+    /// trigger, matched the way sync matches duplicates. `ignoring` is the entry being edited.
+    func duplicateEntryMessage(for entry: CustomWord, ignoring id: UUID? = nil) -> String? {
+        let key = SettingsSyncContract.vocabularyMergeKey(kind: entry.kind, word: entry.word)
+        guard config.customWords.contains(where: {
+            $0.id != id && SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key
+        }) else { return nil }
+        let name = entry.word.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entry.kind == .shortcut
+            ? "You already have a shortcut for \u{201C}\(name)\u{201D}."
+            : "\u{201C}\(name)\u{201D} is already in your words. Edit it to add another spelling."
+    }
+
+    /// Returns a message instead of adding when the entry would be a duplicate.
+    @discardableResult
+    func addCustomWord(_ word: CustomWord) -> String? {
+        if let message = duplicateEntryMessage(for: word) { return message }
         updateConfig { $0.customWords.append(word) }
         // Verify the persisted value; updateConfig reports save failures internally.
         let path = configStore.configPath()
@@ -5837,6 +5869,7 @@ public final class MuesliController: NSObject {
             ProductAnalytics.emitter.emit(.init(feature: .workflow, kind: .completed, outcome: .success,
                 fields: [.feature: .dictionary]), token: token)
         }
+        return nil
     }
 
     func addDictionarySuggestion(_ suggestion: DictionarySuggestion) {
@@ -6020,6 +6053,10 @@ public final class MuesliController: NSObject {
         guard entry.id == original.id, let index = config.customWords.firstIndex(of: original) else {
             return "This entry changed while it was open. Reopen it to edit the latest version."
         }
+        // Only a changed word or kind can create a duplicate; edits to anything else are fine.
+        let renamed = SettingsSyncContract.vocabularyMergeKey(kind: entry.kind, word: entry.word)
+            != SettingsSyncContract.vocabularyMergeKey(kind: original.kind, word: original.word)
+        if renamed, let message = duplicateEntryMessage(for: entry, ignoring: original.id) { return message }
         updateConfig { $0.customWords[index] = entry }
         return nil
     }
@@ -6034,6 +6071,7 @@ public final class MuesliController: NSObject {
         }
         config = next
         publishConfig()
+        recordSettingsSyncChanges()
     }
 
     func moveShortcutToWords(id: UUID) {
@@ -17768,6 +17806,65 @@ final class BufferedDictationCaptureAudio: @unchecked Sendable {
             samples.removeAll()
             self.consume = consume
             return true
+        }
+    }
+}
+
+// MARK: - iCloud settings sync (dictionary, shortcuts, meeting templates)
+
+extension MuesliController {
+    /// Records dictionary and template edits in the sync outbox. Every writer goes
+    /// through `updateConfig`, so this sees edits from settings, imports, voice
+    /// commands and suggestions alike.
+    func recordSettingsSyncChanges() {
+        do {
+            let words = try dictationStore.reconcileLocalSettingsItems(
+                type: .vocabulary,
+                items: config.customWords.map {
+                    LocalSettingsItem(
+                        itemID: SettingsSyncContract.vocabularyItemID($0.id),
+                        fields: SettingsSyncContract.vocabularyFields($0)
+                    )
+                }
+            )
+            let templates = try dictationStore.reconcileLocalSettingsItems(
+                type: .template,
+                items: config.customMeetingTemplates.map {
+                    LocalSettingsItem(itemID: $0.id, fields: SettingsSyncContract.templateFields($0))
+                }
+            )
+            if words + templates > 0 {
+                scheduleICloudSyncAfterLocalChange()
+            }
+        } catch {
+            fputs("[muesli-native] settings sync outbox update failed: \(String(describing: type(of: error)))\n", stderr)
+        }
+    }
+
+    /// Applies dictionary and template changes that arrived from another device.
+    func applySyncedSettingsItems() {
+        do {
+            let words = try dictationStore.settingsItemsNeedingProjection(type: .vocabulary)
+            let templates = try dictationStore.settingsItemsNeedingProjection(type: .template)
+            guard !words.isEmpty || !templates.isEmpty else { return }
+            let saved = updateConfig { config in
+                config.customWords = SettingsSyncProjection.applying(words, to: config.customWords)
+                config.customMeetingTemplates = SettingsSyncProjection.applying(templates, to: config.customMeetingTemplates)
+                // The default template is per device; fall back like a local delete would.
+                let removedTemplateIDs = Set(templates.filter(\.isDeleted).map(\.itemID))
+                if removedTemplateIDs.contains(config.defaultMeetingTemplateID) {
+                    config.defaultMeetingTemplateID = MeetingTemplates.autoID
+                }
+            }
+            // If config.json did not save, keep these pending. Otherwise the next launch
+            // would read the old file as a local edit and undo the other device's change.
+            guard saved else { return }
+            try dictationStore.markSettingsItemsProjected(words + templates)
+            // Settle any difference between the synced payload and this app's
+            // normalized form now, rather than on the next unrelated edit.
+            recordSettingsSyncChanges()
+        } catch {
+            fputs("[muesli-native] settings sync apply failed: \(String(describing: type(of: error)))\n", stderr)
         }
     }
 }
