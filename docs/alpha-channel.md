@@ -58,7 +58,10 @@ Before another release, sync feed metadata from main. The publisher fetches
 both feeds again after verifying the hosted DMG. A newer or equal alpha blocks
 publication. If an earlier alpha landed during preparation, the candidate
 preserves that entry. CI checks that a metadata PR prepends one release and
-preserves existing items. Publish one alpha at a time through the metadata merge.
+preserves existing items. For each new entry, including the first, CI checks
+the download size and signature format and compares its version with the stable
+feed and the latest public stable GitHub release. Publish one alpha at a time
+through the metadata merge.
 
 Each prerelease includes a versioned XML snapshot alongside its DMG. If the
 script stops after publication, recover the pending metadata from a clean

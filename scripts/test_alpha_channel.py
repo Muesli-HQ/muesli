@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Release-channel regression checks: no builds, credentials, or publication."""
+import base64
 import os
 from pathlib import Path
 import plistlib
@@ -13,6 +14,7 @@ from xml.etree import ElementTree as ET
 from verify_alpha_bundle import verify, FEED, EDKEY
 
 ROOT = Path(__file__).resolve().parents[1]
+SIGNATURE = base64.b64encode(bytes(64)).decode("ascii")
 
 
 class AlphaChannelTests(unittest.TestCase):
@@ -86,7 +88,7 @@ class AlphaChannelTests(unittest.TestCase):
                     '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>'
                     f'<sparkle:version>{version.replace("-alpha.", "a")}</sparkle:version>'
                     f'<sparkle:shortVersionString>{version}</sparkle:shortVersionString>'
-                    '<enclosure url="https://example.test/unpublished.dmg"/>'
+                    f'<enclosure length="12" sparkle:edSignature="{SIGNATURE}" url="https://example.test/unpublished.dmg"/>'
                     '</item></channel></rss>')
                 validate(alpha, stable, version)
                 merge_appcast_item(alpha, generated, version.replace("-alpha.", "a"), alpha)
@@ -95,6 +97,38 @@ class AlphaChannelTests(unittest.TestCase):
             for version in ["0.8.7-alpha.2", "0.8.7-alpha.10", "0.8.6-alpha.11", "0.8.7"]:
                 with self.subTest(version=version), self.assertRaises(ValueError):
                     validate(alpha, stable, version)
+
+    def test_initial_and_appended_items_require_fresh_signed_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stable = root / "stable.xml"
+            stable.write_text('<rss xmlns:s="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                              '<channel><item><s:version>0.8.8</s:version></item></channel></rss>')
+            empty = root / "empty.xml"
+            template = ('<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                        f'<channel><link>{FEED}</link>{{}}</channel></rss>')
+            empty.write_text(template.format(""))
+            validate_transition(None, empty, stable)
+            validate_transition(empty, empty, stable)
+            candidate = root / "candidate.xml"
+            item = ('<item><sparkle:version>0.8.9a1</sparkle:version>'
+                    '<sparkle:shortVersionString>0.8.9-alpha.1</sparkle:shortVersionString>'
+                    '<enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/'
+                    'v0.8.9-alpha.1/Muesli-0.8.9-alpha.1.dmg" '
+                    f'length="12" sparkle:edSignature="{SIGNATURE}"/></item>')
+            for previous in (None, empty):
+                candidate.write_text(template.format(item))
+                validate_transition(previous, candidate, stable, "v0.8.8")
+                for tag in ("v0.8.9", "v0.9.0", ""):
+                    with self.subTest(previous=previous, tag=tag), self.assertRaises(ValueError):
+                        validate_transition(previous, candidate, stable, tag)
+                for broken in (item.replace('length="12"', ''), item.replace('length="12"', 'length="0"'),
+                               item.replace(f'sparkle:edSignature="{SIGNATURE}"', ''),
+                               item.replace(SIGNATURE, "AAAA"), item.replace(SIGNATURE, "?"),
+                               item.replace("0.8.9", "0.8.8")):
+                    candidate.write_text(template.format(broken))
+                    with self.subTest(previous=previous, broken=broken), self.assertRaises(ValueError):
+                        validate_transition(previous, candidate, stable, "v0.8.7")
 
     def test_recover_feed_uses_verified_item_and_fresh_history(self):
         # Exercise the actual release script without macOS tooling, network or signing.
@@ -119,7 +153,8 @@ class AlphaChannelTests(unittest.TestCase):
                 version = f"0.8.9-alpha.{iteration}"
                 item = (f"<item><sparkle:version>0.8.9a{iteration}</sparkle:version>"
                         f"<sparkle:shortVersionString>{version}</sparkle:shortVersionString>"
-                        f'<enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/'
+                        f'<enclosure length="12" sparkle:edSignature="{SIGNATURE}" '
+                        f'url="https://github.com/Muesli-HQ/muesli/releases/download/'
                         f'v{version}/Muesli-{version}.dmg"/></item>\n')
                 return empty.replace(INSERTION_MARKER, INSERTION_MARKER + item)
 
