@@ -119,6 +119,7 @@ struct MeetingDetailView: View {
     @State private var transcriptSaveTask: DispatchWorkItem?
     @State private var manualNotesSaveStatusTask: DispatchWorkItem?
     @State private var summaryErrorMessage: String?
+    @State private var recoverySummaryBackend: MeetingSummaryBackendOption?
     @State private var retranscriptionErrorMessage: String?
     @State private var pendingRetranscriptionBackend: BackendOption?
     @State private var showDeleteConfirmation = false
@@ -129,6 +130,11 @@ struct MeetingDetailView: View {
     @State private var showNewFolderPrompt = false
     @State private var newFolderName = ""
     @State private var threadContext: MeetingThreadContext?
+    @AppStorage("meetings.dismissedSpeakerContextPrompt") private var dismissedSpeakerContextPrompt = false
+    @State private var speakerContextMetadataMeetingID: Int64?
+    @State private var speakerContextParticipantCount: Int = 0
+    @State private var speakerContextAttributions: [MeetingSpeakerAttribution] = []
+    @State private var speakerContextReloadGeneration: Int = 0
 
     init(
         meeting: MeetingRecord?,
@@ -203,6 +209,23 @@ struct MeetingDetailView: View {
                 }
                 .onChange(of: appState.config.customMeetingTemplates) { _, _ in
                     syncPendingTemplateSelectionIfNeeded(for: meeting)
+                }
+                .task(id: "\(meeting.id)-\(meeting.status.rawValue)-\(appState.config.enableScreenContext)-\(dismissedSpeakerContextPrompt)") {
+                    await reloadSpeakerContextPromptMetadata(for: meeting)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .meetingParticipantsDidChange)) { notification in
+                    if let changedID = notification.object as? Int64, changedID != meeting.id {
+                        return
+                    }
+                    Task { await reloadSpeakerContextPromptMetadata(for: meeting) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakerAttributionsDidChange)) { notification in
+                    let changedID = (notification.userInfo?["meetingID"] as? Int64)
+                        ?? (notification.object as? Int64)
+                    if let changedID, changedID != meeting.id {
+                        return
+                    }
+                    Task { await reloadSpeakerContextPromptMetadata(for: meeting) }
                 }
             } else {
                 VStack(spacing: MuesliTheme.spacing12) {
@@ -333,9 +356,18 @@ struct MeetingDetailView: View {
 
             activeMeetingAudioWarningBanner(for: meeting)
 
-            if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
-                transcriptCTA
+            if showsMeetingContextSpeakerPrompt(for: meeting) {
+                MeetingContextSpeakerPromptBanner(
+                    onEnableMeetingContext: {
+                        controller.showMeetingContextSettings()
+                    },
+                    onDismiss: {
+                        dismissedSpeakerContextPrompt = true
+                    }
+                )
             }
+
+            summaryHeaderBanner(for: meeting)
         }
         .frame(maxWidth: 980, alignment: .leading)
         .padding(.horizontal, MuesliTheme.pageInset)
@@ -393,7 +425,9 @@ struct MeetingDetailView: View {
                 .layoutPriority(1)
 
                 if showsManualNotesEditor(for: meeting), meeting.status != .completed {
-                    recordingRecoveryHeaderAction(for: meeting)
+                    if meeting.status != .processing {
+                        recordingRecoveryHeaderAction(for: meeting)
+                    }
                     compactRecordingControls(for: meeting)
                 } else {
                     compactHeaderActions(for: meeting, appliedTemplate: appliedTemplate)
@@ -425,12 +459,69 @@ struct MeetingDetailView: View {
             threadBreadcrumb
 
             activeMeetingAudioWarningBanner(for: meeting)
+
+            if showsMeetingContextSpeakerPrompt(for: meeting) {
+                MeetingContextSpeakerPromptBanner(
+                    onEnableMeetingContext: {
+                        controller.showMeetingContextSettings()
+                    },
+                    onDismiss: {
+                        dismissedSpeakerContextPrompt = true
+                    }
+                )
+            }
+
+            summaryHeaderBanner(for: meeting)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("meeting.header.compact")
+    }
+
+    private func shouldCheckSpeakerContextPrompt(for meeting: MeetingRecord) -> Bool {
+        meeting.status == .completed
+            && !appState.config.enableScreenContext
+            && !dismissedSpeakerContextPrompt
+    }
+
+    private func showsMeetingContextSpeakerPrompt(for meeting: MeetingRecord) -> Bool {
+        guard shouldCheckSpeakerContextPrompt(for: meeting),
+              speakerContextMetadataMeetingID == meeting.id else {
+            return false
+        }
+        return MeetingSpeakerPresentation.shouldPromptEnableMeetingContext(
+            meetingStatus: meeting.status,
+            isScreenContextEnabled: appState.config.enableScreenContext,
+            isDismissed: dismissedSpeakerContextPrompt,
+            rawTranscript: meeting.rawTranscript,
+            participantCount: speakerContextParticipantCount,
+            attributions: speakerContextAttributions
+        )
+    }
+
+    @MainActor
+    private func reloadSpeakerContextPromptMetadata(for meeting: MeetingRecord) async {
+        speakerContextReloadGeneration &+= 1
+        let generation = speakerContextReloadGeneration
+        guard shouldCheckSpeakerContextPrompt(for: meeting) else {
+            speakerContextMetadataMeetingID = nil
+            return
+        }
+        let targetID = meeting.id
+        do {
+            let loadedParticipants = try await controller.meetingParticipants(meetingID: targetID)
+            let loadedAttributions = try await controller.meetingSpeakerAttributions(meetingID: targetID)
+            guard !Task.isCancelled, speakerContextReloadGeneration == generation else { return }
+            speakerContextParticipantCount = loadedParticipants.count
+            speakerContextAttributions = loadedAttributions
+            speakerContextMetadataMeetingID = targetID
+        } catch {
+            if speakerContextReloadGeneration == generation {
+                speakerContextMetadataMeetingID = nil
+            }
+        }
     }
 
     @ViewBuilder
@@ -772,7 +863,15 @@ struct MeetingDetailView: View {
                         .allowsHitTesting(documentMode == .notes)
                         .accessibilityHidden(documentMode != .notes)
 
-                    MeetingTranscriptView(transcript: meeting.rawTranscript, highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil })
+                    MeetingTranscriptView(
+                        meetingID: meeting.id,
+                        transcript: meeting.rawTranscript,
+                        controller: controller,
+                        highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil },
+                        onTranscriptUpdated: { updatedTranscript in
+                            editableTranscript = updatedTranscript
+                        }
+                    )
                         .opacity(documentMode == .transcript ? 1 : 0)
                         .allowsHitTesting(documentMode == .transcript)
                         .accessibilityHidden(documentMode != .transcript)
@@ -967,6 +1066,7 @@ struct MeetingDetailView: View {
     @ViewBuilder
     private func recordingRecoveryHeaderAction(for meeting: MeetingRecord) -> some View {
         retranscribeAction(for: meeting, accessibilityIdentifier: "meeting.retranscription.header.models")
+            .fixedSize(horizontal: true, vertical: false)
             .featureTourTarget(.meetingRetranscription)
     }
 
@@ -1219,7 +1319,9 @@ struct MeetingDetailView: View {
             Text(label)
                 .font(MuesliTheme.font(size: 12, weight: .semibold))
                 .foregroundStyle(MuesliTheme.textSecondary)
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, MuesliTheme.spacing8)
         .padding(.vertical, 6)
         .background(MuesliTheme.surfacePrimary)
@@ -1228,6 +1330,7 @@ struct MeetingDetailView: View {
             Capsule()
                 .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
         )
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
@@ -1375,13 +1478,21 @@ struct MeetingDetailView: View {
             .disabled(meeting.status == .processing || isSummarizing)
 
             Menu {
-                if controller.canUseSummaryProvider(appState.selectedMeetingSummaryBackend) {
-                    Button("Use Settings (\(appState.selectedMeetingSummaryBackend.label))") {
+                if controller.canUseConfiguredSummaryProviderOrFallback() {
+                    let primary = appState.selectedMeetingSummaryBackend
+                    let fallback = MeetingSummaryBackendOption.resolvedFallback(
+                        appState.config.meetingSummaryFallbackBackend,
+                        excluding: primary
+                    )
+                    let label = controller.isSummaryProviderReadyForUI(primary)
+                        ? "Use Settings (\(primary.label))"
+                        : "Use Fallback (\(fallback?.label ?? primary.label))"
+                    Button(label) {
                         beginSummary(for: meeting)
                     }
                 } else {
                     Button("Configure \(appState.selectedMeetingSummaryBackend.label) in Settings…") {
-                        controller.openHistoryWindow(tab: .settings)
+                        controller.showMeetingSummarySettings()
                     }
                 }
                 Divider()
@@ -1768,6 +1879,158 @@ struct MeetingDetailView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
+    @ViewBuilder
+    private func summaryHeaderBanner(for meeting: MeetingRecord) -> some View {
+        if !showsManualNotesEditor(for: meeting),
+           documentMode == .notes,
+           meeting.status != .recording,
+           meeting.status != .processing,
+           !isEditingNotes,
+           MeetingSummaryClient.isSummaryFailureNotes(meeting.formattedNotes) {
+            summaryFailureRecoveryBanner(for: meeting)
+        } else if !showsManualNotesEditor(for: meeting), isRawTranscript(meeting), documentMode == .notes {
+            transcriptCTA
+        }
+    }
+
+    @ViewBuilder
+    private func summaryFailureRecoveryBanner(for meeting: MeetingRecord) -> some View {
+        let readyProviders = controller.readySummaryProviders()
+        let selectedProvider: MeetingSummaryBackendOption? = {
+            if let recoverySummaryBackend, readyProviders.contains(recoverySummaryBackend) {
+                return recoverySummaryBackend
+            }
+            return readyProviders.first
+        }()
+        let titleAndCopy = HStack(alignment: .top, spacing: MuesliTheme.spacing8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MuesliTheme.recording)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Summary couldn't be generated")
+                    .font(MuesliTheme.callout().weight(.semibold))
+                    .foregroundStyle(MuesliTheme.textPrimary)
+                Text(selectedProvider != nil
+                     ? "Pick a ready backend to generate notes now, or update your primary backend in Settings."
+                     : "Configure a summary backend in Settings to generate meeting notes.")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        let controls = HStack(spacing: MuesliTheme.spacing8) {
+            if let activeProvider = selectedProvider {
+                if readyProviders.count > 1 {
+                    Menu {
+                        ForEach(readyProviders, id: \.backend) { provider in
+                            Button {
+                                recoverySummaryBackend = provider
+                            } label: {
+                                HStack {
+                                    Text(provider.label)
+                                    if provider == activeProvider {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(activeProvider.label)
+                                .font(MuesliTheme.captionMedium())
+                                .foregroundStyle(MuesliTheme.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(MuesliTheme.textTertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(MuesliTheme.backgroundRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                                .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(isSummarizing)
+                    .accessibilityLabel("Choose backend to generate notes")
+                }
+                Button {
+                    resummarizeWithRecoveryBackend(meeting, backend: activeProvider)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSummarizing {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(isSummarizing
+                             ? "Generating…"
+                             : (readyProviders.count > 1 ? "Generate notes" : "Generate with \(activeProvider.label)"))
+                            .font(MuesliTheme.captionMedium())
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.muesli(.primary, shape: .rounded(MuesliTheme.cornerSmall)))
+                .disabled(isSummarizing)
+                Button {
+                    controller.showMeetingSummarySettings()
+                } label: {
+                    Text("Settings")
+                        .font(MuesliTheme.captionMedium())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.muesli(.quiet, shape: .rounded(MuesliTheme.cornerSmall)))
+                .disabled(isSummarizing)
+            } else {
+                Button {
+                    controller.showMeetingSummarySettings()
+                } label: {
+                    Text("Open Settings")
+                        .font(MuesliTheme.captionMedium())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.muesli(.primary, shape: .rounded(MuesliTheme.cornerSmall)))
+            }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                titleAndCopy
+                Spacer(minLength: MuesliTheme.spacing8)
+                controls
+            }
+            VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                titleAndCopy
+                controls
+            }
+        }
+        .padding(MuesliTheme.spacing12)
+        .background(MuesliTheme.surfacePrimary)
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+        .overlay(
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                .strokeBorder(MuesliTheme.recording.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func resummarizeWithRecoveryBackend(_ meeting: MeetingRecord, backend: MeetingSummaryBackendOption) {
+        var overrideConfig = appState.config
+        overrideConfig.meetingSummaryBackend = backend.backend
+        overrideConfig.meetingSummaryFallbackBackend = ""
+        beginSummary(for: meeting, summaryConfig: overrideConfig)
+    }
+
     private var transcriptCTA: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             if hasApiKey {
@@ -1798,10 +2061,13 @@ struct MeetingDetailView: View {
 
     @ViewBuilder
     private func activeMeetingAudioWarningBanner(for meeting: MeetingRecord) -> some View {
-        if meeting.status == .recording,
-           let warning = appState.activeMeetingAudioWarning,
+        let isCompletedNotice = meeting.status != .recording
+        let candidateWarning = isCompletedNotice
+            ? appState.completedMeetingAudioWarning
+            : appState.activeMeetingAudioWarning
+        if let warning = candidateWarning,
            warning.meetingID == meeting.id {
-            HStack(alignment: .top, spacing: MuesliTheme.spacing8) {
+            HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.orange)
@@ -1809,6 +2075,38 @@ struct MeetingDetailView: View {
                     .font(MuesliTheme.callout())
                     .foregroundStyle(MuesliTheme.textPrimary)
                 Spacer(minLength: MuesliTheme.spacing8)
+                if let action = warning.action {
+                    switch action {
+                    case .reconnectSystemAudio:
+                        Button(appState.isReconnectingMeetingSystemAudio ? "Reconnecting…" : "Reconnect audio") {
+                            controller.reconnectActiveMeetingSystemAudio(meetingID: meeting.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isMeetingRecordingPaused || appState.isReconnectingMeetingSystemAudio)
+                    case .openSystemAudioSettings:
+                        Button("Open Settings") {
+                            CoreAudioSystemRecorder.openSystemAudioSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                if isCompletedNotice || warning.isDismissible {
+                    Button {
+                        if isCompletedNotice {
+                            controller.dismissCompletedMeetingAudioWarning(meetingID: meeting.id)
+                        } else {
+                            controller.dismissActiveMeetingAudioWarning(meetingID: meeting.id)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss warning")
+                }
             }
             .padding(MuesliTheme.spacing12)
             .background(Color.orange.opacity(0.12))
@@ -1821,7 +2119,7 @@ struct MeetingDetailView: View {
     }
 
     private var hasApiKey: Bool {
-        controller.canUseSummaryProvider(appState.selectedMeetingSummaryBackend)
+        controller.canUseConfiguredSummaryProviderOrFallback()
     }
 
     private var primarySummaryActionLabel: String {
@@ -2152,6 +2450,7 @@ struct MeetingDetailView: View {
             transcriptResummaryPromptMeetingID = nil
             transcriptEditOriginalTranscript = nil
             transcriptEditHadStructuredNotes = false
+            recoverySummaryBackend = nil
         } else {
             syncManualNotesState(with: meeting)
         }
@@ -2371,7 +2670,16 @@ struct TranscriptChatMessage: Identifiable, Equatable {
         speaker?.localizedCaseInsensitiveCompare("You") == .orderedSame
     }
 
-    static func messages(from transcript: String, startingAt firstID: Int = 0) -> [TranscriptChatMessage] {
+    static func messages(
+        from transcript: String,
+        startingAt firstID: Int = 0,
+        knownSpeakerLabels: Set<String> = []
+    ) -> [TranscriptChatMessage] {
+        let normalizedKnownLabels = Set(
+            knownSpeakerLabels
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
         let normalized = transcript.replacingOccurrences(of: "\r\n", with: "\n")
         let rawLines = normalized
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -2379,69 +2687,75 @@ struct TranscriptChatMessage: Identifiable, Equatable {
 
         var messages: [TranscriptChatMessage] = []
         for rawLine in rawLines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            let parsed = parseLine(line, id: firstID + messages.count)
+            let trimmedLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            let parsed = parseLine(
+                rawLine,
+                trimmedLine: trimmedLine,
+                id: firstID + messages.count,
+                knownSpeakerLabels: normalizedKnownLabels
+            )
             messages.append(parsed)
         }
 
         return messages
     }
 
-    private static func parseLine(_ line: String, id: Int) -> TranscriptChatMessage {
-        if line.hasPrefix("["),
-           let timestampEnd = line.firstIndex(of: "]") {
-            let timestamp = String(line[line.index(after: line.startIndex)..<timestampEnd])
-            let remainderStart = line.index(after: timestampEnd)
-            let remainder = line[remainderStart...]
+    private static func parseLine(
+        _ rawLine: String,
+        trimmedLine: String,
+        id: Int,
+        knownSpeakerLabels: Set<String>
+    ) -> TranscriptChatMessage {
+        if let parsed = SpeakerTranscriptRewriter.parseSpeakerLinePrefix(
+            rawLine,
+            knownSpeakerLabels: knownSpeakerLabels
+        ) {
+            let fallbackText = String(rawLine.dropFirst(parsed.prefix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let speakerText = splitSpeakerAndText(remainder)
             return TranscriptChatMessage(
                 id: id,
-                timestamp: timestamp.isEmpty ? nil : timestamp,
-                speaker: speakerText.speaker,
-                text: speakerText.text
+                timestamp: parsed.timestamp,
+                speaker: parsed.label,
+                text: parsed.body.isEmpty ? fallbackText : parsed.body
             )
         }
 
-        let speakerText = splitSpeakerAndText(line)
+        if rawLine.hasPrefix("["),
+           let timestampEnd = rawLine.firstIndex(of: "]") {
+            let timestamp = String(rawLine[rawLine.index(after: rawLine.startIndex)..<timestampEnd])
+            let remainderStart = rawLine.index(after: timestampEnd)
+            let remainder = rawLine[remainderStart...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return TranscriptChatMessage(
+                id: id,
+                timestamp: timestamp.isEmpty ? nil : timestamp,
+                speaker: nil,
+                text: remainder.isEmpty ? trimmedLine : remainder
+            )
+        }
+
         return TranscriptChatMessage(
             id: id,
             timestamp: nil,
-            speaker: speakerText.speaker,
-            text: speakerText.text
+            speaker: nil,
+            text: trimmedLine
         )
     }
 
-    private static func splitSpeakerAndText(_ text: String) -> (speaker: String?, text: String) {
-        guard let separator = text.firstIndex(of: ":") else {
-            return (nil, text)
-        }
-
-        let candidate = text[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isLikelySpeakerLabel(candidate) else {
-            return (nil, text)
-        }
-
-        let bodyStart = text.index(after: separator)
-        let body = text[bodyStart...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return (candidate, body.isEmpty ? text : body)
+    static func isBuiltInSpeakerLabel(_ candidate: String) -> Bool {
+        SpeakerTranscriptRewriter.isBuiltInSpeakerLabel(candidate)
     }
 
-    private static func isLikelySpeakerLabel(_ label: String) -> Bool {
-        guard !label.isEmpty, label.count <= 32 else { return false }
-        if label.localizedCaseInsensitiveCompare("You") == .orderedSame { return true }
-        if label.localizedCaseInsensitiveCompare("Others") == .orderedSame { return true }
-        if label.localizedCaseInsensitiveCompare("Multiple speakers") == .orderedSame { return true }
-        if label.localizedCaseInsensitiveCompare("Unknown speaker") == .orderedSame { return true }
-        if label.range(of: #"^Speaker\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-            return true
-        }
-        // In-room speakers from microphone diarization; unnumbered when not attributable.
-        if label.range(of: #"^Local speaker(\s+\d+)?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
-            return true
-        }
-        return false
+    static func isLikelySpeakerLabel(_ candidate: String) -> Bool {
+        isLikelySpeakerLabel(candidate, allowLowercaseNonBuiltIn: true)
+    }
+
+    private static func isLikelySpeakerLabel(_ candidate: String, allowLowercaseNonBuiltIn: Bool) -> Bool {
+        SpeakerTranscriptRewriter.isLikelySpeakerLabel(
+            candidate,
+            allowLowercaseNonBuiltIn: allowLowercaseNonBuiltIn
+        )
     }
 }
 
@@ -2514,14 +2828,272 @@ private struct RelatedMeetingsSection: View {
     }
 }
 
-private struct MeetingTranscriptView: View {
-    let transcript: String
-    var highlightedRange: NSRange? = nil
-    @State private var messages: [TranscriptChatMessage]
+enum MeetingSpeakerPresentation {
+    static func shouldPromptEnableMeetingContext(
+        meetingStatus: MeetingStatus,
+        isScreenContextEnabled: Bool,
+        isDismissed: Bool = false,
+        rawTranscript: String,
+        participantCount: Int,
+        attributions: [MeetingSpeakerAttribution]
+    ) -> Bool {
+        guard meetingStatus == .completed,
+              !isScreenContextEnabled,
+              !isDismissed,
+              participantCount == 0 else {
+            return false
+        }
+        let hasNamedAttribution = attributions.contains {
+            !SpeakerRenameContext.isGenericSpeakerLabel($0.displayName)
+        }
+        guard !hasNamedAttribution else { return false }
 
-    init(transcript: String, highlightedRange: NSRange? = nil) {
+        let knownLabels = Set(attributions.map(\.displayName))
+        let remoteLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
+            from: rawTranscript,
+            knownSpeakerLabels: knownLabels
+        ).filter { label in
+            let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !lower.isEmpty && lower != "you" && lower != "me"
+        }
+        guard !remoteLabels.isEmpty else { return false }
+        let hasNamedRemoteTurn = remoteLabels.contains { !SpeakerRenameContext.isGenericSpeakerLabel($0) }
+        return !hasNamedRemoteTurn
+    }
+
+    static func provenanceLabel(for source: SpeakerAttributionSource) -> String {
+        switch source {
+        case .llmSummarizer:
+            return "Identified from call & notes"
+        case .ocrActiveSpeaker:
+            return "Matched from call screen"
+        case .oneOnOneRoster:
+            return "1-on-1 attendee"
+        case .manual:
+            return "Renamed"
+        }
+    }
+
+    static func matchingAttribution(
+        for speakerLabel: String,
+        in attributions: [MeetingSpeakerAttribution],
+        existingLabels: [String] = []
+    ) -> MeetingSpeakerAttribution? {
+        let trimmed = speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let exact = attributions.first(where: {
+            $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        }) {
+            return exact
+        }
+        let existingExactSet = Set(existingLabels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        return attributions.first { attr in
+            let display = attr.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard display.localizedCaseInsensitiveCompare(trimmed) == .orderedSame else { return false }
+            // Never claim a folded match whose exact display label still owns a distinct turn in this transcript.
+            return !existingExactSet.contains(display)
+        }
+    }
+
+    static func deterministicFallbackLabel(
+        for attribution: MeetingSpeakerAttribution?,
+        allAttributions: [MeetingSpeakerAttribution],
+        existingLabels: [String] = []
+    ) -> String? {
+        guard let attribution, attribution.source != .manual else { return nil }
+        let currentFolded = attribution.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let occupiedLabels = Set(
+            existingLabels
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && $0 != currentFolded }
+        )
+        let isAvailable: (String) -> Bool = { candidate in
+            !occupiedLabels.contains(candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+
+        let key = attribution.speakerKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.range(of: #"^Speaker\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil,
+           isAvailable(key) {
+            return key
+        }
+        let trailingNumber: (String) -> Int? = { raw in
+            guard let range = raw.range(of: #"\d+$"#, options: .regularExpression) else { return nil }
+            return Int(raw[range])
+        }
+        let allNumbers = allAttributions.compactMap { trailingNumber($0.speakerKey) }
+        let isZeroBased = allNumbers.contains(0)
+        if let number = trailingNumber(key) {
+            let ordinal = isZeroBased ? (number + 1) : max(1, number)
+            let candidate = "Speaker \(ordinal)"
+            if isAvailable(candidate) {
+                return candidate
+            }
+        }
+        let sortedKeys = Array(Set(allAttributions.map(\.speakerKey))).sorted()
+        if let index = sortedKeys.firstIndex(of: attribution.speakerKey) {
+            let candidate = "Speaker \(index + 1)"
+            if isAvailable(candidate) {
+                return candidate
+            }
+        }
+        for ordinal in 1...999 {
+            let candidate = "Speaker \(ordinal)"
+            if isAvailable(candidate) {
+                return candidate
+            }
+        }
+        return "Speaker 1"
+    }
+
+    static func renameContext(
+        for speakerLabel: String,
+        attributions: [MeetingSpeakerAttribution],
+        suggestions: [SpeakerRenameSuggestion],
+        existingLabels: [String] = [],
+        rawTranscript: String = "",
+        knownSpeakerLabels: Set<String> = [],
+        requiresUntimestampedRecognition explicitRequiresUntimestamped: Bool? = nil
+    ) -> (context: SpeakerRenameContext, attribution: MeetingSpeakerAttribution?) {
+        let attribution = matchingAttribution(
+            for: speakerLabel,
+            in: attributions,
+            existingLabels: existingLabels
+        )
+        let provenance = attribution.map { provenanceLabel(for: $0.source) }
+        let canReject = attribution != nil && attribution?.source != .manual
+        let fallback = canReject
+            ? deterministicFallbackLabel(
+                for: attribution,
+                allAttributions: attributions,
+                existingLabels: existingLabels
+            )
+            : nil
+        let filteredSuggestions = suggestions.filter { suggestion in
+            let folded = suggestion.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !folded.isEmpty && folded != "you" && folded != "me"
+        }
+        let currentFolded = SpeakerRenameContext.foldedSpeakerLabel(speakerLabel)
+        var otherSpeakerLabels = Set<String>()
+        for label in existingLabels {
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, SpeakerRenameContext.foldedSpeakerLabel(trimmed) != currentFolded else { continue }
+            otherSpeakerLabels.insert(trimmed)
+        }
+        for attr in attributions {
+            let trimmed = attr.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, SpeakerRenameContext.foldedSpeakerLabel(trimmed) != currentFolded else { continue }
+            otherSpeakerLabels.insert(trimmed)
+        }
+        let requiresUntimestampedRecognition: Bool
+        if let explicitRequiresUntimestamped {
+            requiresUntimestampedRecognition = explicitRequiresUntimestamped
+        } else {
+            let effectiveKnownLabels = knownSpeakerLabels.isEmpty
+                ? Set(attributions.map(\.displayName)).union([speakerLabel])
+                : knownSpeakerLabels.union([speakerLabel])
+            requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+                for: speakerLabel,
+                in: rawTranscript,
+                knownSpeakerLabels: effectiveKnownLabels
+            )
+        }
+        let context = SpeakerRenameContext(
+            currentLabel: speakerLabel,
+            provenanceLabel: provenance,
+            fallbackLabel: fallback,
+            canReject: canReject,
+            suggestedParticipants: filteredSuggestions,
+            otherSpeakerLabels: otherSpeakerLabels,
+            requiresUntimestampedRecognition: requiresUntimestampedRecognition
+        )
+        return (context, attribution)
+    }
+}
+
+private struct MeetingContextSpeakerPromptBanner: View {
+    let onEnableMeetingContext: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
+            Image(systemName: "person.wave.2")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(MuesliTheme.textSecondary)
+
+            HStack(spacing: 4) {
+                Button(action: onEnableMeetingContext) {
+                    Text("Enable Meeting Context")
+                        .font(MuesliTheme.font(size: 12, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.accentText)
+                        .underline()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Enable Meeting Context in Settings")
+
+                Text("to identify speakers in future meetings.")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: MuesliTheme.spacing8)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textTertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss speaker identification tip")
+        }
+        .padding(.horizontal, MuesliTheme.spacing12)
+        .padding(.vertical, 8)
+        .background(MuesliTheme.surfacePrimary)
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+        .overlay(
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("meeting.speakerContextPrompt")
+    }
+}
+
+private struct MeetingTranscriptView: View {
+    let meetingID: Int64
+    let transcript: String
+    let controller: MuesliController
+    var highlightedRange: NSRange? = nil
+    var onTranscriptUpdated: ((String) -> Void)? = nil
+
+    @State private var displayedTranscript: String
+    @State private var messages: [TranscriptChatMessage]
+    @State private var attributions: [MeetingSpeakerAttribution] = []
+    @State private var suggestedParticipants: [SpeakerRenameSuggestion] = []
+    @State private var loadToken = UUID()
+    @State private var mutationToken = UUID()
+    @State private var isMutatingSpeaker = false
+    @State private var speakerMutationError: String?
+
+    init(
+        meetingID: Int64,
+        transcript: String,
+        controller: MuesliController,
+        highlightedRange: NSRange? = nil,
+        onTranscriptUpdated: ((String) -> Void)? = nil
+    ) {
+        self.meetingID = meetingID
         self.transcript = transcript
+        self.controller = controller
         self.highlightedRange = highlightedRange
+        self.onTranscriptUpdated = onTranscriptUpdated
+        _displayedTranscript = State(initialValue: transcript)
         _messages = State(initialValue: TranscriptChatMessage.messages(from: transcript))
     }
 
@@ -2536,10 +3108,89 @@ private struct MeetingTranscriptView: View {
                         .frame(maxWidth: MuesliTheme.readingWidth, alignment: .leading)
                         .padding(MuesliTheme.spacing24)
                 } else {
+                    if let speakerMutationError {
+                        HStack(spacing: MuesliTheme.spacing8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MuesliTheme.destructiveText)
+                            Text(speakerMutationError)
+                                .font(MuesliTheme.caption())
+                                .foregroundStyle(MuesliTheme.destructiveText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            Button {
+                                self.speakerMutationError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(MuesliTheme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss speaker error")
+                        }
+                        .padding(.horizontal, MuesliTheme.spacing12)
+                        .padding(.vertical, 8)
+                        .background(MuesliTheme.surfacePrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                                .strokeBorder(MuesliTheme.destructiveText.opacity(0.4), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    let knownLabels = Set(attributions.map(\.displayName))
+                    let existingLabels = messages.compactMap(\.speaker)
+                        + SpeakerTranscriptRewriter.extractSpeakerLabels(
+                            from: displayedTranscript,
+                            knownSpeakerLabels: knownLabels
+                        )
+                    let untimestampedLabels = SpeakerTranscriptRewriter.untimestampedSpeakerLabels(
+                        in: displayedTranscript,
+                        knownSpeakerLabels: knownLabels
+                    )
                     ForEach(messages) { message in
-                        TranscriptChatBubble(message: message)
-                            .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
-                            .id(message.id)
+                        let speakerDescriptor = message.speaker.flatMap { speaker -> (context: SpeakerRenameContext, attribution: MeetingSpeakerAttribution?)? in
+                            guard !message.isUser else { return nil }
+                            return MeetingSpeakerPresentation.renameContext(
+                                for: speaker,
+                                attributions: attributions,
+                                suggestions: suggestedParticipants,
+                                existingLabels: existingLabels,
+                                knownSpeakerLabels: knownLabels,
+                                requiresUntimestampedRecognition: untimestampedLabels.contains(speaker)
+                            )
+                        }
+                        TranscriptChatBubble(
+                            message: message,
+                            renameContext: speakerDescriptor?.context,
+                            isRenameDisabled: isMutatingSpeaker,
+                            onRenameSpeaker: speakerDescriptor.map { descriptor in
+                                { newName, personID, addToPeople in
+                                    renameSpeaker(
+                                        currentLabel: descriptor.context.currentLabel,
+                                        newName: newName,
+                                        speakerKey: descriptor.attribution?.speakerKey,
+                                        personID: personID,
+                                        addToPeople: addToPeople
+                                    )
+                                }
+                            },
+                            onRejectSpeaker: speakerDescriptor.flatMap { descriptor in
+                                guard descriptor.context.canRevertToFallback,
+                                      let fallbackLabel = descriptor.context.trimmedFallbackLabel else {
+                                    return nil
+                                }
+                                return {
+                                    rejectSpeaker(
+                                        currentLabel: descriptor.context.currentLabel,
+                                        fallbackLabel: fallbackLabel,
+                                        speakerKey: descriptor.attribution?.speakerKey
+                                    )
+                                }
+                            }
+                        )
+                        .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
+                        .id(message.id)
                     }
                 }
             }
@@ -2551,18 +3202,168 @@ private struct MeetingTranscriptView: View {
         .onAppear { if let id = highlightedMessageID { proxy.scrollTo(id, anchor: .center) } }
         .onChange(of: highlightedRange) { _, _ in if let id = highlightedMessageID { proxy.scrollTo(id, anchor: .center) } }
         .onChange(of: transcript) { _, newTranscript in
-            messages = TranscriptChatMessage.messages(from: newTranscript)
+            displayedTranscript = newTranscript
+            messages = TranscriptChatMessage.messages(
+                from: newTranscript,
+                knownSpeakerLabels: Set(attributions.map(\.displayName))
+            )
+        }
+        .task(id: meetingID) {
+            attributions = []
+            suggestedParticipants = []
+            isMutatingSpeaker = false
+            speakerMutationError = nil
+            await reloadSpeakerMetadata()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .meetingParticipantsDidChange)) { notification in
+            if let changedMeetingID = notification.object as? Int64, changedMeetingID != meetingID {
+                return
+            }
+            Task { await reloadSpeakerMetadata() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .meetingSpeakerAttributionsDidChange)) { notification in
+            let changedMeetingID = (notification.userInfo?["meetingID"] as? Int64)
+                ?? (notification.object as? Int64)
+            if let changedMeetingID, changedMeetingID != meetingID {
+                return
+            }
+            Task { await reloadSpeakerMetadata() }
+        }
+        .onDisappear {
+            loadToken = UUID()
+            mutationToken = UUID()
+            isMutatingSpeaker = false
+            speakerMutationError = nil
         }
         }
     }
+
     private var highlightedMessageID: Int? {
         guard let range = highlightedRange else { return nil }
-        return MeetingChatDocumentTarget.transcriptMessageID(in: transcript, range: range)
+        return MeetingChatDocumentTarget.transcriptMessageID(in: displayedTranscript, range: range)
+    }
+
+    private func reloadSpeakerMetadata() async {
+        let token = UUID()
+        let targetMeetingID = meetingID
+        loadToken = token
+
+        async let loadedAttributions = (try? controller.meetingSpeakerAttributions(meetingID: targetMeetingID)) ?? []
+        async let loadedSuggestions = (try? controller.speakerRenameSuggestions(meetingID: targetMeetingID)) ?? []
+        let (resolvedAttributions, resolvedSuggestions) = await (loadedAttributions, loadedSuggestions)
+
+        guard loadToken == token, meetingID == targetMeetingID, !Task.isCancelled else { return }
+        attributions = resolvedAttributions
+        suggestedParticipants = resolvedSuggestions
+        messages = TranscriptChatMessage.messages(
+            from: displayedTranscript,
+            knownSpeakerLabels: Set(resolvedAttributions.map(\.displayName))
+        )
+    }
+
+    private func renameSpeaker(
+        currentLabel: String,
+        newName: String,
+        speakerKey: String?,
+        personID: String?,
+        addToPeople: Bool = false
+    ) {
+        guard !isMutatingSpeaker else { return }
+        isMutatingSpeaker = true
+        speakerMutationError = nil
+        let token = UUID()
+        let targetMeetingID = meetingID
+        mutationToken = token
+        Task {
+            defer {
+                if mutationToken == token {
+                    isMutatingSpeaker = false
+                }
+            }
+            do {
+                let updated = try await controller.renameMeetingSpeaker(
+                    meetingID: targetMeetingID,
+                    currentLabel: currentLabel,
+                    newLabel: newName,
+                    speakerKey: speakerKey,
+                    personID: personID,
+                    addToPeople: addToPeople
+                )
+                guard mutationToken == token, meetingID == targetMeetingID, !Task.isCancelled else { return }
+                displayedTranscript = updated.transcript
+                attributions = updated.attributions
+                messages = TranscriptChatMessage.messages(
+                    from: updated.transcript,
+                    knownSpeakerLabels: Set(updated.attributions.map(\.displayName))
+                )
+                onTranscriptUpdated?(updated.transcript)
+                await reloadSpeakerMetadata()
+            } catch {
+                if mutationToken == token, meetingID == targetMeetingID {
+                    speakerMutationError = error.localizedDescription
+                }
+                fputs("[meeting-detail] failed to rename speaker on meeting \(targetMeetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+            }
+        }
+    }
+
+    private func rejectSpeaker(
+        currentLabel: String,
+        fallbackLabel: String,
+        speakerKey: String?
+    ) {
+        guard !isMutatingSpeaker else { return }
+        isMutatingSpeaker = true
+        speakerMutationError = nil
+        let token = UUID()
+        let targetMeetingID = meetingID
+        mutationToken = token
+        Task {
+            defer {
+                if mutationToken == token {
+                    isMutatingSpeaker = false
+                }
+            }
+            do {
+                let updated = try await controller.rejectMeetingSpeakerAttribution(
+                    meetingID: targetMeetingID,
+                    currentLabel: currentLabel,
+                    fallbackLabel: fallbackLabel,
+                    speakerKey: speakerKey
+                )
+                guard mutationToken == token, meetingID == targetMeetingID, !Task.isCancelled else { return }
+                displayedTranscript = updated.transcript
+                attributions = updated.attributions
+                messages = TranscriptChatMessage.messages(
+                    from: updated.transcript,
+                    knownSpeakerLabels: Set(updated.attributions.map(\.displayName))
+                )
+                onTranscriptUpdated?(updated.transcript)
+                await reloadSpeakerMetadata()
+            } catch {
+                if mutationToken == token, meetingID == targetMeetingID {
+                    speakerMutationError = error.localizedDescription
+                }
+                fputs("[meeting-detail] failed to reject speaker attribution on meeting \(targetMeetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+            }
+        }
     }
 }
 
 struct TranscriptChatBubble: View {
     let message: TranscriptChatMessage
+    var renameContext: SpeakerRenameContext? = nil
+    var isRenameDisabled: Bool = false
+    var onRenameSpeaker: ((String, String?, Bool) -> Void)? = nil
+    var onRejectSpeaker: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHoveringSpeaker = false
+    @State private var showRenamePopover = false
+
+    private var canRenameSpeaker: Bool {
+        !message.isUser && message.speaker != nil && renameContext != nil && onRenameSpeaker != nil
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: MuesliTheme.spacing8) {
@@ -2571,12 +3372,7 @@ struct TranscriptChatBubble: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                if let metadata = metadata {
-                    Text(metadata)
-                        .font(MuesliTheme.font(size: 10, weight: .medium))
-                        .foregroundStyle(MuesliTheme.textTertiary)
-                        .textSelection(.enabled)
-                }
+                headerMetadata
                 Text(message.text)
                     .font(MuesliTheme.reading())
                     .foregroundStyle(MuesliTheme.textPrimary)
@@ -2590,6 +3386,7 @@ struct TranscriptChatBubble: View {
             .overlay(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
                     .strokeBorder(message.isUser ? MuesliTheme.accent.opacity(0.25) : MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
             )
             .frame(maxWidth: 680, alignment: message.isUser ? .trailing : .leading)
 
@@ -2598,6 +3395,74 @@ struct TranscriptChatBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
+    }
+
+    @ViewBuilder
+    private var headerMetadata: some View {
+        if canRenameSpeaker, let speaker = message.speaker, let context = renameContext, let onRenameSpeaker {
+            HStack(alignment: .center, spacing: 6) {
+                Button {
+                    guard !isRenameDisabled else { return }
+                    showRenamePopover = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(speaker)
+                            .font(MuesliTheme.font(size: 11, weight: .semibold))
+                            .foregroundStyle(isHoveringSpeaker || showRenamePopover ? MuesliTheme.accentText : MuesliTheme.textSecondary)
+                        Image(systemName: "pencil")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(MuesliTheme.accentText)
+                            .opacity(!isRenameDisabled && (isHoveringSpeaker || showRenamePopover) ? 1 : 0)
+                    }
+                    .padding(.horizontal, !isRenameDisabled && (isHoveringSpeaker || showRenamePopover) ? 6 : 0)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(!isRenameDisabled && (isHoveringSpeaker || showRenamePopover) ? MuesliTheme.surfaceSelected.opacity(0.75) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isRenameDisabled)
+                .onChange(of: isRenameDisabled) { _, disabled in
+                    if disabled {
+                        showRenamePopover = false
+                    }
+                }
+                .onHover { hovering in
+                    if reduceMotion {
+                        isHoveringSpeaker = hovering
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            isHoveringSpeaker = hovering
+                        }
+                    }
+                }
+                .help("Rename speaker \(speaker)")
+                .accessibilityLabel("Rename speaker \(speaker)")
+                .accessibilityHint("Opens a popover to rename or revert this speaker")
+                .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
+                    SpeakerRenamePopover(
+                        context: context,
+                        onRename: onRenameSpeaker,
+                        onReject: onRejectSpeaker,
+                        onDismiss: { showRenamePopover = false }
+                    )
+                }
+
+                if let timestamp = message.timestamp {
+                    Text(timestamp)
+                        .font(MuesliTheme.metadata())
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                        .textSelection(.enabled)
+                }
+            }
+        } else if let metadata = metadata {
+            Text(metadata)
+                .font(MuesliTheme.metadata())
+                .foregroundStyle(MuesliTheme.textTertiary)
+                .textSelection(.enabled)
+        }
     }
 
     private var metadata: String? {

@@ -11,10 +11,10 @@ enum AnalyticsOutcome: String, Sendable { case success, cancelled, failed, block
 enum AnalyticsField: String, Sendable {
     case stage, mode, source, delivery, saved, action, scope, cleanup, route, results, opened
     case during_meeting, people_viewed
-    case shown, accepted, dismissed, feature, attempt_kind
+    case shown, accepted, dismissed, feature, attempt_kind, system_audio_status
 }
 enum AnalyticsValue: String, Sendable {
-    case buffered, native_stream, parakeet, whisper, bodhan
+    case buffered, native_stream, parakeet, whisper, bodhan, cohere
     case capture, transcription, generation, delivery, storage, setup, permission, download, load
     case hold, toggle, rewrite, question, settings, desktop, manual, live, imported, postprocess
     case yes, no, unknown, success, failed, blocked, cancelled, partial, discarded
@@ -22,6 +22,7 @@ enum AnalyticsValue: String, Sendable {
     case zero, one, two_to_five, six_to_twenty, over_twenty
     case dictionary, formatting, bridge, sync, recap, time_turner
     case microphone, accessibility, input_monitoring, welcome, use_case, models, complete, discovery, link, reconnect, reset
+    case active, silent, no_callbacks, format_error
 }
 struct AnalyticsModel: Sendable, Equatable {
     let provider: String

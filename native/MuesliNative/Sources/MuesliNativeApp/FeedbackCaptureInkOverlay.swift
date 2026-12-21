@@ -1,6 +1,16 @@
 import AppKit
 import MuesliCore
 
+extension FeedbackCaptureStroke {
+    /// Capture-clock opacity shared by the live overlay and the saved movie.
+    func inkOpacity(at time: Int64) -> CGFloat {
+        guard time >= t0 else { return 0 }
+        if pin != nil { return time >= t1 && time - t1 < 350 ? 1 : 0 }
+        let age = max(0, time - t1)
+        return age <= 650 ? 1 : CGFloat(max(0, 1300 - age)) / 650
+    }
+}
+
 @MainActor
 final class FeedbackCaptureInkOverlay {
     private var panels: [NSPanel] = []
@@ -31,13 +41,9 @@ final class FeedbackCaptureInkOverlay {
     func update(strokes: [FeedbackCaptureStroke], live: FeedbackCaptureStroke?, t: Int64) -> Bool {
         var visible: [(FeedbackCaptureStroke, CGFloat)] = []
         for stroke in strokes.reversed() {
-            let age = max(0, t - stroke.t1)
-            guard age < 1300 else { break }
-            if stroke.pin != nil {
-                if age < 350 { visible.append((stroke, 1)) }
-            } else {
-                visible.append((stroke, age <= 650 ? 1 : CGFloat(1300 - age) / 650))
-            }
+            guard t - stroke.t1 < 1300 else { break }
+            let opacity = stroke.inkOpacity(at: t)
+            if opacity > 0 { visible.append((stroke, opacity)) }
         }
         visible.reverse()
         if let live { visible.append((live, 1)) }

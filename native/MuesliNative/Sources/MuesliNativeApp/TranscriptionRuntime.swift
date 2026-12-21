@@ -134,6 +134,13 @@ enum ModelLibraryFileDownloader {
         progress: ((Double, String?) -> Void)?,
         progressSnapshot: ModelDownloadProgressHandler?
     ) async throws {
+        if let entry = MuesliProASRModel(rawValue: model) {
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
+            }
+            return
+        }
         if let entry = FluidCatalogModel(rawValue: model) {
             for plan in entry.plans {
                 try Task.checkCancellation()
@@ -177,6 +184,7 @@ enum ModelLibraryFileDownloader {
             }
         case "cohere":
             _ = try await CohereTranscribeModelStore.resolvedDirectory(
+                for: CohereTranscribeModel.resolved(model),
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
@@ -228,7 +236,7 @@ actor TranscriptionCoordinator {
     private static let defaultDiarizerLoadOperationTimeout: Duration = .seconds(300)
 
     static let explicitlyRoutedBackendIdentifiers: Set<String> = [
-        "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
+        "muesli-pro-asr", "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
     ]
 
     nonisolated let inferenceGate = InferenceGate()
@@ -256,13 +264,32 @@ actor TranscriptionCoordinator {
         parakeetLanguage: ParakeetLanguage,
         bodhanLanguage: BodhanLanguage = .defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
+        cohereLanguage: CohereTranscribeLanguage = .defaultLanguage,
         onUpdate: @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void,
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
     ) throws -> BufferedTranscriptionSession {
         guard backend.supportsBufferedLiveTranscription else {
             throw NSError(domain: "MuesliBufferedTranscription", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported Parakeet, WhisperKit, or Bodhan model."])
+                userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported Parakeet, WhisperKit, Bodhan, or Cohere model."])
+        }
+        if backend.backend == "cohere" {
+            let model = CohereTranscribeModel.resolved(backend.model)
+            return BufferedTranscriptionSession(configuration: .cohere, decode: { samples in
+                try await self.transcribeBufferedCohere(
+                    samples: samples,
+                    model: model,
+                    language: cohereLanguage,
+                    requiresWordTimings: true
+                )
+            }, decodeWithoutTimings: { samples in
+                try await self.transcribeBufferedCohere(
+                    samples: samples,
+                    model: model,
+                    language: cohereLanguage,
+                    requiresWordTimings: false
+                ).text
+            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "bodhan" {
             let metadata = BodhanPreviewMetadata()
@@ -320,6 +347,7 @@ actor TranscriptionCoordinator {
             session = try makeBufferedTranscriptionSession(backend: backend,
                 whisperLanguage: config.resolvedWhisperLanguage, parakeetLanguage: config.resolvedParakeetLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage, bodhanOutputMode: config.resolvedBodhanOutputMode,
+                cohereLanguage: config.resolvedCohereLanguage,
                 onUpdate: onUpdate, onFailure: onFailure)
         } else if backend.backend != "gemma4-litert" {
             // File-oriented local recognizers use the same bounded, coalescing
@@ -391,6 +419,25 @@ actor TranscriptionCoordinator {
         }
     }
 
+    private func transcribeBufferedCohere(
+        samples: [Float],
+        model: CohereTranscribeModel,
+        language: CohereTranscribeLanguage,
+        requiresWordTimings: Bool
+    ) async throws -> BufferedTranscriptionWindow {
+        guard #available(macOS 15, *) else {
+            throw NSError(domain: "CohereTranscribe", code: 32,
+                          userInfo: [NSLocalizedDescriptionKey: "Cohere Transcribe 2 requires macOS 15 or later."])
+        }
+        return try await cohereTranscriber.transcribePreview(
+            samples: samples,
+            model: model,
+            language: language,
+            requiresWordTimings: requiresWordTimings,
+            convertChineseOutput: false
+        )
+    }
+
     private func transcribeBufferedBodhan(samples: [Float], modelID: String,
                                          language: BodhanLanguage, outputMode: BodhanOutputMode,
                                          onLanguageSample: @Sendable (BodhanLanguageSample) -> Void) async throws -> String {
@@ -426,10 +473,17 @@ actor TranscriptionCoordinator {
     private let diarizerLoadOperationTimeout: Duration
     private let diarizerDiagnostics: DiarizerPreloadDiagnostics
     private let modelUseGates = [
-        "whisper": InferenceGate(), "fluidaudio": InferenceGate(), "parakeet-unified": InferenceGate(),
+        "muesli-pro-asr": InferenceGate(), "whisper": InferenceGate(), "fluidaudio": InferenceGate(), "parakeet-unified": InferenceGate(),
         "qwen": InferenceGate(), "sensevoice": InferenceGate(), "bodhan": InferenceGate(),
         "cohere": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
     ]
+    private var muesliProASRLoaded = false
+    func unloadMuesliProASR() async {
+        _ = try? await withModelReservation(for: MuesliProASRModel.backendID) {
+            await MuesliProASR.unload()
+            self.muesliProASRLoaded = false
+        }
+    }
     private var fluidCatalogRuntime: FluidCatalogRuntime?
     func releaseFluidCatalogModel() async {
         _ = try? await withModelReservation(for: "fluid-catalog") { self.fluidCatalogRuntime = nil }
@@ -883,8 +937,8 @@ actor TranscriptionCoordinator {
         if FileManager.default.fileExists(atPath: logURL.path) {
             if let fh = try? FileHandle(forWritingTo: logURL) {
                 defer { try? fh.close() }
-                fh.seekToEndOfFile()
-                fh.write(data)
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: data)
             }
         } else {
             try? data.write(to: logURL, options: .atomic)
@@ -992,6 +1046,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil
     ) async {
@@ -1002,6 +1057,7 @@ actor TranscriptionCoordinator {
                 includeMeetingHelpers: includeMeetingHelpers,
                 meetingHelperTrigger: meetingHelperTrigger,
                 appleSpeechLanguage: appleSpeechLanguage,
+                preserveActiveDictationModels: preserveActiveDictationModels,
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
@@ -1016,6 +1072,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil,
         permitHeld: Bool = false
@@ -1024,6 +1081,13 @@ actor TranscriptionCoordinator {
             [.onboarding, .modelLibrary].contains(meetingHelperTrigger) ? .model_setup : nil,
             fields: [.stage: .setup], model: .catalog(provider: backend.backend, model: backend.model)) {
 
+        if meetingHelperTrigger == .modelLibrary, backend.backend == "gemma4-litert" {
+            // Downloading from a model card must not replace the engine serving the selected model.
+            try Task.checkCancellation()
+            try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
+            try Task.checkCancellation()
+            return
+        }
         if backend.backend == "medasr" { try MedASRLicense.shared.requireAcceptance() }
         if backend.backend == "medasr", meetingHelperTrigger == .modelLibrary {
             try await libraryModelPreparation.run {
@@ -1077,6 +1141,9 @@ actor TranscriptionCoordinator {
             try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
             try Task.checkCancellation()
         }
+        if !preserveActiveDictationModels {
+            await releaseOtherExclusiveASRModels(before: backend)
+        }
         let prepare = {
             try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage,
                 progress: progress, progressSnapshot: progressSnapshot, warmup: !ManagedASRModelDownloader.localOnly)
@@ -1109,6 +1176,15 @@ actor TranscriptionCoordinator {
     }
     #endif
 
+    private func releaseOtherExclusiveASRModels(before backend: BackendOption) async {
+        if muesliProASRLoaded && !backend.isMuesliProASR {
+            await unloadMuesliProASR()
+        }
+        if fluidCatalogRuntime != nil && backend.isMuesliProASR {
+            await releaseFluidCatalogModel()
+        }
+    }
+
     private func prepareASR(backend: BackendOption, appleSpeechLanguage: String,
                             progress: ((Double, String?) -> Void)? = nil,
                             progressSnapshot: ModelDownloadProgressHandler? = nil,
@@ -1117,6 +1193,16 @@ actor TranscriptionCoordinator {
         #if DEBUG
         if let testingASRPreparation { try await testingASRPreparation(backend); return }
         #endif
+        if let entry = MuesliProASRModel(rawValue: backend.model) {
+            guard #available(macOS 15, *) else { throw CocoaError(.featureUnsupported) }
+            for plan in entry.plans() {
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
+            }
+            try await MuesliProASR.prepare(model: entry, warmup: warmup)
+            muesliProASRLoaded = true
+            return
+        }
         if let entry = FluidCatalogModel(rawValue: backend.model) {
             if fluidCatalogRuntime?.entry != entry {
                 fluidCatalogRuntime = nil
@@ -1191,7 +1277,12 @@ actor TranscriptionCoordinator {
             try await medASRTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
         case "cohere":
             if #available(macOS 15, *) {
-                try await cohereTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
+                try await cohereTranscriber.prepare(
+                    model: CohereTranscribeModel.resolved(backend.model),
+                    progress: progress,
+                    progressSnapshot: progressSnapshot,
+                    warmup: warmup
+                )
             } else {
                 throw NSError(domain: "MuesliTranscriptionRuntime", code: 4, userInfo: [
                     NSLocalizedDescriptionKey: "Cohere Transcribe requires macOS 15 or later.",
@@ -1457,6 +1548,7 @@ actor TranscriptionCoordinator {
         transcriptionBackend: BackendOption? = nil
     ) async {
         guard enabled, transcriptionBackend != FluidCatalogModel.speechPro.option,
+              !(transcriptionBackend?.isMuesliProASR ?? false),
               transcriptionBackend.map({ postProcessorBackend.isCompatible(with: $0) }) ?? true,
               #available(macOS 15, *) else { return }
         do {
@@ -1518,6 +1610,21 @@ actor TranscriptionCoordinator {
         return try await TranscriptCleanupDebugLogger.$requestID.withValue(timingRequestID ?? UUID().uuidString) {
             let totalStart = ProcessInfo.processInfo.systemUptime
             defer { TranscriptCleanupDebugLogger.timing("dictation_processing_total", since: totalStart) }
+            if let entry = MuesliProASRModel(rawValue: backend.model) {
+                let keyTerms = MuesliProASR.extractKeyTerms(from: customWords)
+                let text = try await withModelReservation(for: backend.backend) {
+                    self.muesliProASRLoaded = true
+                    return try await MuesliProASR.transcribe(
+                        url: url,
+                        model: entry,
+                        cleanup: true,
+                        appContext: appContext,
+                        keyTerms: keyTerms
+                    )
+                }
+                let result = SpeechTranscriptionResult(text: text, segments: [])
+                return removeArtifacts(applyCustomWords(result, customWords: customWords), preservingLayout: true)
+            }
             // Qwen3 post-processing is intentionally dictation-only. Meeting transcription should keep raw backend/Parakeet output.
             // Cohere decodes hallucinated text from silence — skip if VAD detects no speech
             if backend.backend == "cohere", let vadManager {
@@ -1641,7 +1748,9 @@ actor TranscriptionCoordinator {
             whisperLanguage: whisperLanguage,
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
-            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId
+            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
+            wordTiming: backend.backend == "cohere",
+            convertChineseOutput: false
         ))
     }
 
@@ -1671,7 +1780,7 @@ actor TranscriptionCoordinator {
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .postprocess],
             model: .catalog(provider: backend.backend, model: backend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
-        let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option, outputLanguage: outputLanguage, infer: { chunk in
+        let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend), outputLanguage: outputLanguage, infer: { chunk in
             try await self.transcribeMeetingChunk(
                 at: chunk,
                 backend: backend,
@@ -1725,7 +1834,9 @@ actor TranscriptionCoordinator {
             whisperLanguage: whisperLanguage,
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
-            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId
+            appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
+            wordTiming: backend.backend == "cohere",
+            convertChineseOutput: false
         ))
     }
 
@@ -1774,6 +1885,7 @@ actor TranscriptionCoordinator {
     }
 
     func shutdown() async {
+        await unloadMuesliProASR()
         await releaseFluidCatalogModel()
         _ = try? await withModelReservation(for: "fluidaudio") { await fluidTranscriber.shutdown() }
         _ = try? await withModelReservation(for: "parakeet-unified") { await parakeetUnifiedTranscriber.shutdown() }
@@ -1792,6 +1904,33 @@ actor TranscriptionCoordinator {
         }
         if #available(macOS 15, *), let postProcessor = _qwen3PostProcessor as? Qwen3PostProcessor {
             await postProcessor.shutdown()
+        }
+    }
+
+    /// Atomically swaps a verified dictation model update into place and unloads the
+    /// active runtime under its model-use reservation so no concurrent `prepare` or
+    /// transcription can observe a half-swapped directory.
+    func commitDictationModelUpdate(
+        _ release: DictationModelRelease,
+        staging: URL,
+        liveDirectory: URL
+    ) async throws {
+        try await withModelReservation(for: release.runtime.backendReservationKey) {
+            try Task.checkCancellation()
+            try await Task.detached(priority: .userInitiated) {
+                try DictationModelInstallation.commit(release, staging: staging, liveDirectory: liveDirectory)
+            }.value
+            switch release.runtime {
+            case .cohereMetal4:
+                if #available(macOS 15, *) {
+                    await cohereTranscriber.shutdown()
+                }
+            case .muesliProMetal4:
+                if #available(macOS 15, *) {
+                    await MuesliProASR.unload()
+                    muesliProASRLoaded = false
+                }
+            }
         }
     }
 
@@ -1955,10 +2094,10 @@ actor TranscriptionCoordinator {
             let cleanup: (text: String, rawOutput: String, processingTime: Double, didFallback: Bool)
             if GemmaNativeAudioPolicy.isEnabled(for: model) {
                 cleanup = try await nativeGemma(for: model).cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             } else {
                 cleanup = try await gemma4LiteRTTranscriber.cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             }
             let elapsedMs = cleanup.processingTime * 1000
             let trimmed = cleanup.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2118,6 +2257,7 @@ actor TranscriptionCoordinator {
         appleSpeechLanguage: String,
         nemotronPromptId: Int32? = nil,
         wordTiming: Bool = false,
+        convertChineseOutput: Bool = true,
         permitHeld: Bool = false
     ) async throws -> SpeechTranscriptionResult {
         let infer = {
@@ -2136,8 +2276,9 @@ actor TranscriptionCoordinator {
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 whisperLanguage: whisperLanguage, qwen3AsrLanguage: qwen3AsrLanguage,
                 parakeetLanguage: parakeetLanguage, appleSpeechLanguage: appleSpeechLanguage,
-                nemotronPromptId: nemotronPromptId, wordTiming: wordTiming)
+                nemotronPromptId: nemotronPromptId, wordTiming: wordTiming, convertChineseOutput: convertChineseOutput)
         }
+        await releaseOtherExclusiveASRModels(before: backend)
         return try await withModelReservation(for: backend.backend, infer)
     }
 
@@ -2153,7 +2294,8 @@ actor TranscriptionCoordinator {
         parakeetLanguage: ParakeetLanguage,
         appleSpeechLanguage: String,
         nemotronPromptId: Int32? = nil,
-        wordTiming: Bool = false
+        wordTiming: Bool = false,
+        convertChineseOutput: Bool = true
     ) async throws -> SpeechTranscriptionResult {
         if let entry = FluidCatalogModel(rawValue: backend.model) {
             guard #available(macOS 15, *), let runtime = fluidCatalogRuntime, runtime.entry == entry else { throw CocoaError(.featureUnsupported) }
@@ -2166,6 +2308,13 @@ actor TranscriptionCoordinator {
                 ? whisperLanguage
                 : WhisperKitLanguage.defaultLanguage
             return try await transcribeWithWhisperKit(url: url, language: language, expectedModel: backend.model, wordTiming: wordTiming)
+        case "muesli-pro-asr":
+            guard let entry = MuesliProASRModel(rawValue: backend.model) else {
+                throw CocoaError(.featureUnsupported)
+            }
+            muesliProASRLoaded = true
+            let text = try await MuesliProASR.transcribe(url: url, model: entry, cleanup: false)
+            return SpeechTranscriptionResult(text: text, segments: [])
         case "nemotron35":
             return try await transcribeWithNemotron35(url: url, promptId: nemotronPromptId)
         case "parakeet-unified":
@@ -2176,7 +2325,13 @@ actor TranscriptionCoordinator {
             let result = try await medASRTranscriber.transcribe(wavURL: url)
             return SpeechTranscriptionResult(text: result.text, segments: [])
         case "cohere":
-            return try await transcribeWithCohere(url: url, language: cohereLanguage)
+            return try await transcribeWithCohere(
+                url: url,
+                model: CohereTranscribeModel.resolved(backend.model),
+                language: cohereLanguage,
+                wordTiming: wordTiming,
+                convertChineseOutput: convertChineseOutput
+            )
         case "bodhan":
             return try await transcribeWithBodhan(url: url, modelID: backend.model, language: bodhanLanguage, outputMode: bodhanOutputMode)
         case "sensevoice":
@@ -2310,24 +2465,32 @@ actor TranscriptionCoordinator {
         }
     }
 
-    // MARK: - Cohere Transcribe (CoreML)
+    // MARK: - Cohere Transcribe 2 (Swift MLX)
 
     private func transcribeWithCohere(
         url: URL,
-        language: CohereTranscribeLanguage
+        model: CohereTranscribeModel,
+        language: CohereTranscribeLanguage,
+        wordTiming: Bool,
+        convertChineseOutput: Bool = true
     ) async throws -> SpeechTranscriptionResult {
         if #available(macOS 15, *) {
-            fputs("[muesli-native] transcribing with Cohere Transcribe: \(url.lastPathComponent)\n", stderr)
-            let result = try await cohereTranscriber.transcribe(wavURL: url, language: language)
-            fputs("[muesli-native] Cohere Transcribe result: \(result.text.count) characters (took \(String(format: "%.3f", result.processingTime))s)\n", stderr)
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return SpeechTranscriptionResult(
-                text: text,
-                segments: text.isEmpty ? [] : [SpeechSegment(start: 0, end: 0, text: text)]
+            let t0 = ProcessInfo.processInfo.systemUptime
+            fputs("[muesli-native] transcribing with \(model.option.label): \(url.lastPathComponent)\n", stderr)
+            let result = try await cohereTranscriber.transcribe(
+                wavURL: url,
+                model: model,
+                language: language,
+                mode: .clean,
+                wordTiming: wordTiming,
+                convertChineseOutput: convertChineseOutput
             )
+            let dt = ProcessInfo.processInfo.systemUptime - t0
+            fputs("[muesli-native] \(model.option.label) result: \(result.text.count) characters (took \(String(format: "%.3f", dt))s)\n", stderr)
+            return result
         } else {
             throw NSError(domain: "Muesli", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Cohere Transcribe requires macOS 15 or later.",
+                NSLocalizedDescriptionKey: "Cohere Transcribe 2 requires macOS 15 or later.",
             ])
         }
     }

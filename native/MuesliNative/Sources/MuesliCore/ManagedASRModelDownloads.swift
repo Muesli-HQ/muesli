@@ -773,6 +773,7 @@ private actor ManagedASRModelOperations {
         modelID: String,
         operation: @escaping @Sendable (ManagedASRModelCancellationToken) async throws -> URL
     ) async throws -> URL {
+        try Task.checkCancellation()
         guard deletionTokens[modelID] == nil else { throw CancellationError() }
         if let active = operations[modelID] {
             // An explicit model cancellation means the next user-initiated
@@ -806,7 +807,7 @@ private actor ManagedASRModelOperations {
     }
 
     func cancel(modelID: String) {
-        requestCancellation(modelID: modelID)?.task.cancel()
+        _ = requestCancellation(modelID: modelID)
     }
 
     func cancelAndWait(modelID: String) async {
@@ -831,6 +832,7 @@ private actor ManagedASRModelOperations {
         active.cancellationRequested = true
         operations[modelID] = active
         active.cancellation.cancel()
+        active.task.cancel()
         return active
     }
 

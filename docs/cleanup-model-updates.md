@@ -36,17 +36,23 @@ are internal and never shown to users.
    (`model.safetensors` for MLX Qwen slots). A model that needs a new runtime, tokenizer workaround or prompt needs an
    app release instead; gate it with `--minimum-app-version`.
 2. Evaluate it in asr-finetune and run it through the production MLX path
-   (`CleanupMLXEvaluationTests.qwenProductionMLXGolden`). For the current Lite and LFM candidates, run
-   `CleanupMLXEvaluationTests.liteRolloutParity` and `lfmRolloutParity` with `MUESLI_CLEANUP_ROLLOUT_ROOT` pointing to the
-   asr-finetune checkout and `MLX_ENABLE_TF32=0` as in packaged apps. The opt-in test checks the prompt bytes
-   and raw generations against the frozen native reference. To retain outputs for scoring, set
-   `MUESLI_CLEANUP_ROLLOUT_OUTPUT` for Lite or `MUESLI_LFM_ROLLOUT_OUTPUT` for LFM to a local JSON path.
+   with the matching `liteRolloutParity`, `proQwenRolloutParity`, or `lfmRolloutParity` test in
+   `CleanupMLXEvaluationTests`. Set `MUESLI_CLEANUP_ROLLOUT_ROOT` to the asr-finetune checkout and `MLX_ENABLE_TF32=0`
+   as in packaged apps. Each test checks prompt bytes and raw generations against the frozen native reference.
+   The older Qwen golden fixtures use `qwenProductionMLXGolden`.
+   On an M5, run `liteCleanupLongPromptRegression` for Lite and `proQwenRolloutCoveragePrompts` and
+   `proQwenRolloutEmberPrompts` for Pro Qwen to check the Metal prefill regression.
+   For Gemma, also set `MUESLI_GEMMA_MLX_MODEL_DIR` to the pinned Gemma cleanup snapshot and run
+   `gemmaCleanupLongPromptRegression` to exercise the same coverage and Ember prompts through the native cleanup engine.
+   To retain outputs for scoring, set `MUESLI_CLEANUP_ROLLOUT_OUTPUT` (Lite),
+   `MUESLI_PRO_QWEN_ROLLOUT_OUTPUT` (Pro Qwen), or `MUESLI_LFM_ROLLOUT_OUTPUT` (LFM) to a local JSON path.
 3. Add it to the catalog. Use a public model label for the version argument because older apps include it in installation errors. The sequence orders releases and the revision identifies the exact weights. Sizes and digests are read from the Hub:
 
    ```bash
    scripts/cleanup_model_catalog.py add qwen35-2b-cleanup-v12 "Pro Cleanup" 15 \
      Muesli-HQ/qwen35-2b-muesli-cleanup-v15-mlx-8bit <40-char-commit> \
-     --notes "One plain-language sentence for users; no version or dataset names."
+     --minimum-app-version 0.8.7 \
+     --notes "Formats spoken lists, email paragraphs, prices and numbers more consistently."
    scripts/cleanup_model_catalog.py check --remote
    ```
 
@@ -62,8 +68,8 @@ are internal and never shown to users.
 **Rolling back a bad release.** A published release cannot be revoked, and installed copies stay. Publish a new entry
 with a higher `sequence` that pins the previous good commit; installed users are offered it as an update.
 
-Slot ids are historical (`qwen35-2b-cleanup-v12` hosts v14); never rename them, or installed users lose their
-selection.
+Keep the historical slot ID (for example, `qwen35-2b-cleanup-v12`) across weight updates so users keep their selection.
+The Pro Qwen catalog entry requires app 0.8.7, the planned first release with bounded MLX prefill for long prompts.
 
 ## Testing locally
 

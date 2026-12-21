@@ -19,6 +19,18 @@ final class ModelLibraryState {
             installedCleanupReleases[id].map { release.sequence > $0.sequence } ?? false
         }
     }
+    /// Newest runnable release per dictation slot: bundled, then replaced by the signed catalog.
+    var latestDictationReleases: [String: DictationModelRelease] = DictationModelCatalog.bundledLatest
+    var installedDictationReleases: [String: DictationModelRelease] = [:]
+    var dictationCatalogCheckedAt: Date?
+    var dictationCatalogTask: Task<Void, Never>?
+
+    /// Installed dictation models with a newer build available, keyed by BackendOption.model.
+    var dictationModelUpdates: [String: DictationModelRelease] {
+        latestDictationReleases.filter { id, release in
+            installedDictationReleases[id].map { release.sequence > $0.sequence } ?? false
+        }
+    }
     var downloadingModels: Set<String> = []
     var downloadProgress: [String: Double] = [:]
     var downloadMessages: [String: String] = [:]
@@ -94,6 +106,9 @@ final class ModelLibraryState {
         }
         if installedCleanupReleases != snapshot.postProcessorReleases {
             installedCleanupReleases = snapshot.postProcessorReleases
+        }
+        if installedDictationReleases != snapshot.dictationReleases {
+            installedDictationReleases = snapshot.dictationReleases
         }
         let liveCaption = snapshot.liveCaptionIDs.contains(MeetingLiveCaptionBackend.parakeetRealtimeEOU.rawValue)
         if isLiveCaptionModelDownloaded != liveCaption { isLiveCaptionModelDownloaded = liveCaption }

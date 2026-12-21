@@ -26,7 +26,7 @@ extension BackendOption {
             return codes.map { .init(id: $0, name: Locale(identifier: "en").localizedString(forLanguageCode: $0) ?? $0) }
         }
         switch backend {
-        case "parakeet-unified", "medasr":
+        case "parakeet-unified", "medasr", "muesli-pro-asr":
             return [.init(id: "en", name: "English")]
         case "fluidaudio":
             if self == .parakeetEnglish { return [.init(id: "en", name: "English")] }
@@ -46,7 +46,9 @@ extension BackendOption {
         case "qwen":
             return Qwen3AsrLanguage.allCases.filter { $0 != .auto && $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
         case "cohere":
-            return CohereTranscribeLanguage.allCases.filter { $0 != .chineseTraditional }.map { .init(id: $0.rawValue, name: $0.label) }
+            return CohereTranscribeLanguage.allCases
+                .filter { $0 != .auto && $0 != .chineseTraditional }
+                .map { .init(id: $0.rawValue, name: $0.label) }
         case "bodhan":
             return BodhanLanguage.choices(for: model).filter { $0 != .automatic }.map { .init(id: $0.rawValue, name: $0.label) }
         case "gemma4-litert":
@@ -113,7 +115,7 @@ struct ModelLanguageSearchResult: Identifiable, Equatable {
 /// Immutable, in-memory index. Locale lookup and normalization happen at construction,
 /// never in the per-keystroke search or card rendering paths.
 struct ModelLanguageSearchIndex {
-    static let current = ModelLanguageSearchIndex(options: BackendOption.compatibleOptions())
+    static let current = ModelLanguageSearchIndex(options: BackendOption.discoverableOptions)
     private static let foldingLocale = Locale(identifier: "en_US_POSIX")
 
     private struct Language {

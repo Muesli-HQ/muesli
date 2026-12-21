@@ -40,6 +40,7 @@ extension MuesliController {
     func setPrivateMode(_ enabled: Bool) {
         guard ContentPrivacy.shared.isEnabled != enabled else { return }
         ContentPrivacy.shared.setEnabled(enabled)
+        TimeTurnerRecapModel.cancelBackgroundRuns(databaseURL: timeTurnerRecapDatabaseURL)
         UserDefaults.standard.set(enabled, forKey: ContentPrivacy.preferenceKey)
         resetChatForPrivacyTransition()
         appState.privateMode = enabled
@@ -53,7 +54,49 @@ extension MuesliController {
             choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
             read: { _ in self.appState.privateMode ? "on" : "off" },
             unavailable: { _ in nil },
-            apply: { self.setPrivateMode($0 == "on") })
+            apply: { self.setPrivateMode($0 == "on") },
+            readPersisted: { UserDefaults.standard.bool(forKey: ContentPrivacy.preferenceKey) ? "on" : "off" })
+    }
+
+    func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+        if let updater {
+            updater.automaticallyDownloadsUpdates = enabled
+            appState.automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
+        } else {
+            UserDefaults.standard.set(enabled, forKey: SparkleUpdatePreferences.automaticDownloadsKey)
+            appState.automaticallyDownloadsUpdates = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
+        }
+    }
+
+    func automaticUpdateDownloadsDefinition() -> MuesliSetting {
+        MuesliSetting(
+            id: "automatically_download_updates",
+            label: "Automatically download updates",
+            choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in
+                _ = self.appState.automaticallyDownloadsUpdates
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            },
+            unavailable: { _ in
+                if SparkleUpdatePreferences.isAutomaticDownloadsManaged() {
+                    return "Managed by your organization's configuration profile."
+                }
+                if let updater = self.updater, !updater.allowsAutomaticUpdates {
+                    return "Automatic update downloads are disabled for this build."
+                }
+                return nil
+            },
+            apply: { self.setAutomaticallyDownloadsUpdates($0 == "on") },
+            readPersisted: {
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            }
+        )
     }
 
     func setAnonymousAnalyticsDisabled(_ disabled: Bool) {
@@ -108,8 +151,8 @@ extension MuesliController {
                 switch Mode(rawValue: selection) {
                 case .toggle:
                     let candidate = capturedShortcut ?? self.config.dictationHotkey
-                    return candidate.isCombination ? nil : "Choose a modifier + key before enabling Press to toggle."
-                case .pushToTalk: return nil
+                    return candidate.isCombination ? nil : "Choose a combination or F13–F20 before enabling Press to toggle."
+                case .pushToTalk: return self.config.dictationHotkey.isStandaloneDictationKey ? ShortcutHotkeyPolicy.standaloneKeyModeMessage : nil
                 case nil: return "Unknown dictation recording mode."
                 }
             },
@@ -131,7 +174,7 @@ extension MuesliController {
     /// Voice applies to selected transcription models; manual model cards can
     /// also configure a shared preference before switching to another model.
     private func voiceTranscriptionModels() -> [(backend: String, model: String)] {
-        var models = [(config.sttBackend, config.sttModel)]
+        var models = selectedDictationProvider == .local ? [(config.sttBackend, config.sttModel)] : []
         // The saved meeting model is only a recovery fallback when live speech
         // produces the final transcript; it must not restrict active dictation.
         if !(config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript) {
@@ -183,6 +226,9 @@ extension MuesliController {
         presets("cleanup_anthropic_model", "Anthropic cleanup model", SummaryModelPreset.anthropicModels, \.postProcessorAnthropicModel) {
             self.updatePostProcessorModel($0, for: .hosted(.anthropic))
         }
+        presets("cleanup_gemini_model", "Gemini cleanup model", SummaryModelPreset.geminiModels, \.postProcessorGeminiModel) {
+            self.updatePostProcessorModel($0, for: .hosted(.gemini))
+        }
         presets("cleanup_openrouter_model", "OpenRouter cleanup model", SummaryModelPreset.openRouterModels, \.postProcessorOpenRouterModel) {
             self.updatePostProcessorModel($0, for: .hosted(.openRouter))
         }
@@ -196,9 +242,7 @@ extension MuesliController {
                 switch model {
                 case .gguf(let option): return (availability.map { $0.postProcessorIDs.contains(option.id) } ?? option.isDownloaded) && option.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible cleanup model first."
                 case .gemma4(let model):
-                    guard BackendOption.gemma4LiteRT(model).isCompatible() else {
-                        return "Gemma cleanup requires macOS 15 or later."
-                    }
+                    if let prerequisite = self.modelSetupPrerequisite(for: .gemma4LiteRT(model)) { return prerequisite.message }
                     return (availability.map { $0.gemmaIDs.contains(model.rawValue) } ?? Gemma4LiteRTModelStore.isAvailableLocally(model: model)) && TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: self.selectedBackend) ? nil : "Download a compatible Gemma cleanup model first."
                 }
             }) { value in
@@ -402,13 +446,27 @@ extension MuesliController {
 
         toggle("launch_at_login", "Launch at login", \.launchAtLogin, apply: setLaunchAtLogin)
         toggle("open_dashboard", "Open dashboard on launch", \.openDashboardOnLaunch)
+        settings.append(automaticUpdateDownloadsDefinition())
         settings.append(appearanceDefinition())
         toggle("sound", "Sound effects", \.soundEnabled)
         toggle("quill_sound", "Quill sounds", \.quilSoundEnabled)
-        toggle("pause_media", "Pause media during dictation", \.pauseMediaDuringDictation)
+        add("pause_media", "Pause media during dictation", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { $0.pauseMediaDuringDictation ? "on" : "off" },
+            requestPermission: self.showPermissionsSettings,
+            voiceUnavailable: { self.pauseMediaVoicePrerequisite(value: $0) }) { value in
+            self.updateConfig { $0.pauseMediaDuringDictation = value == "on" }
+        }
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)
+        toggle("fetch_invite_document_titles", "Fetch titles from document providers", \.fetchInviteDocumentTitles)
+        toggle("show_invite_documents", "Links from the invite", \.showInviteDocuments)
+        add("calendar_menu_label", "Meeting label", CalendarMenuLabelStyle.allCases.map {
+            Choice(id: $0.rawValue, label: $0.title)
+        }, read: { $0.calendarMenuLabelStyle.rawValue }) { value in
+            guard let style = CalendarMenuLabelStyle(rawValue: value) else { return }
+            self.updateConfig { $0.calendarMenuLabelStyle = style }
+        }
         toggle("show_floating_indicator", "Always show floating indicator", \.showFloatingIndicator) { enabled in
             self.updateConfig { $0.showFloatingIndicator = enabled }
             self.refreshIndicatorVisibility()
@@ -472,11 +530,27 @@ extension MuesliController {
                 }, shortcutAssignment: target))
         }
         settings.append(recordingModeDefinition(capturedShortcut: dictationToggleShortcut))
-        toggle("cua_shortcut", "Computer use shortcut enabled", \.enableComputerUseHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateComputerUseHotkeyEnabled($0)) }
-        toggle("meeting_shortcut", "Meeting recording shortcut enabled", \.enableMeetingRecordingHotkey, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateMeetingRecordingHotkeyEnabled($0)) }
+        func shortcutToggle(_ shortcut: OptionalShortcut, label: String, needsPermissions: Bool = true,
+                            apply: @escaping (Bool) -> ShortcutHotkeyUpdateResult) {
+            let requestAccess: (() -> Void)? = needsPermissions ? { self.requestSettingsPermissions() } : nil
+            func unavailable(_ enabled: Bool) -> String? {
+                if enabled && self.config[keyPath: shortcut.target.keyPath] == .unassigned { return shortcut.assignmentPrompt }
+                return needsPermissions ? shortcutPermission(enabled) : nil
+            }
+            toggle(shortcut.toggleID, label, shortcut.enabled, requestPermission: requestAccess,
+                   unavailable: unavailable, apply: { try checkShortcut(apply($0)) })
+            settings[settings.count - 1].shortcutCapturePreparation = { value in
+                value == "on" && self.config[keyPath: shortcut.target.keyPath] == .unassigned ? shortcut.target : nil
+            }
+        }
+        shortcutToggle(.computerUse, label: "Computer use shortcut enabled", apply: self.updateComputerUseHotkeyEnabled)
+        shortcutToggle(.meeting, label: "Meeting recording shortcut enabled", apply: self.updateMeetingRecordingHotkeyEnabled)
         toggle("push_to_talk", "Push to talk dictation", \.enablePushToTalk, requestPermission: self.requestPushToTalkSettingsPermissions, unavailable: { self.settingsShortcutPermission(enabled: $0, pushToTalk: true) }) { enabled in
-            if self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) == .needsPermissions {
+            switch self.updatePushToTalkEnabled(enabled, requestPermissions: enabled) {
+            case .shortcutConflict(let message): throw MuesliSettings.Failure.rejected(message)
+            case .needsPermissions:
                 throw MuesliSettings.Failure.rejected("Push to talk needs permission. Complete setup in Settings before using the shortcut.")
+            case .enabled, .alreadyEnabled, .disabled: break
             }
         }
         toggle("double_tap_dictation", "Double tap dictation", \.enableDoubleTapDictation)
@@ -552,11 +626,24 @@ extension MuesliController {
         // AutoType (experimental): its Settings section and input method exist only in builds that bundle it.
         // Builds without it refuse every AutoType change, so nothing (a model download included) runs there.
         let autoTypeMissing: String? = (availability?.autoTypeAvailable ?? AutoTypeSetup.isAvailable) ? nil : "AutoType isn't included in this build."
-        // On only once the AutoType input source is selected. Turning it on before the user has added
-        // the input source opens Keyboard settings with a guide, and says so instead of claiming "On".
+        // On only once the AutoType input source is selected. Turning it on before any model is
+        // downloaded takes the user to Models › AutoType (matching Cleanup and Quill); turning it
+        // on before the user has added the input source opens Keyboard settings with a guide.
         add("cotypist_enabled", "AutoType typeahead suggestions", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
             read: { _ in AutoTypeSetup.shared.state == .on ? "on" : "off" },
+            voiceUnavailable: { $0 == "on" && self.eligibleAutoTypeModels(availability: availability).isEmpty ? "Download an AutoType model from Models first." : nil },
             unavailable: { $0 == "on" ? autoTypeMissing : nil }) { value in
+            if value == "on" {
+                let selected = self.config.autoTypeModel
+                if !self.isAutoTypeModelAvailable(selected) {
+                    if let fallback = self.eligibleAutoTypeModels().first {
+                        self.updateConfig { $0.autoTypeModel = fallback }
+                    } else {
+                        self.showModels(category: .autoType)
+                        throw CancellationError()
+                    }
+                }
+            }
             AutoTypeSetup.shared.setOn(value == "on")
             if value == "on", AutoTypeSetup.shared.state == .addingInputSource {
                 throw MuesliSettings.Failure.rejected(
@@ -581,11 +668,10 @@ extension MuesliController {
             unavailable: { value in
                 if let autoTypeMissing { return autoTypeMissing }
                 guard let model = AutoTypeModel(rawValue: value) else { return "Unknown AutoType model." }
-                return AutoTypeSetup.shared.state(of: model) == .unavailable ? "\(model.label) isn't available to download yet." : nil
+                return self.isAutoTypeModelAvailable(model, availability: availability) ? nil : "Download \(model.label) from Models first."
             }) { value in
             guard let model = AutoTypeModel(rawValue: value) else { return }
             self.updateConfig { $0.autoTypeModel = model }
-            AutoTypeSetup.shared.download(model)
             AutoTypeService.shared.modelChanged()
         }
         menu("cotypist_length", "AutoType suggestion length", AutoTypeSuggestionLength.allCases,
@@ -609,7 +695,7 @@ extension MuesliController {
             read: { $0.dictationProvider }) { value in
             if let provider = DictationProvider(rawValue: value) { self.selectDictationProvider(provider) }
         }
-        let compatibleBackends = BackendOption.compatibleOptions()
+        let compatibleBackends = BackendOption.discoverableOptions
         let backends = compatibleBackends.filter(\.supportsDictation)
         func backendID(_ option: BackendOption) -> String { option.backend + ":" + option.model }
         add("dictation_model", "Dictation model", backends.map { .init(id: backendID($0), label: $0.label) },
@@ -617,10 +703,7 @@ extension MuesliController {
                 guard let option = backends.first(where: { backendID($0) == value }) else {
                     return "Unknown dictation model."
                 }
-                if let reason = option.incompatibilityReason() { return reason }
-                if option == .medASR, !self.medASRTerms.isAccepted {
-                    return "Review and accept MedASR's terms in Models first."
-                }
+                if let prerequisite = self.modelSetupPrerequisite(for: option) { return prerequisite.message }
                 guard (availability?.contains(option) ?? option.isDownloaded) else { return "Download this dictation model from Models first." }
                 if !TranscriptCleanupBackendOption.resolved(self.config.postProcessorBackend).isCompatible(with: option) {
                     return "This model conflicts with the selected cleanup backend. Change cleanup first."
@@ -631,6 +714,8 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        presets("gemini_dictation_model", "Gemini dictation model", GeminiTranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.geminiDictationModel,
+                apply: selectGeminiDictationModel)
         var pairs = [Choice(id: "en-en", label: "English transcription")]
         for language in CanaryLanguage.allCases where language != .english {
             let code = language.rawValue
@@ -696,19 +781,26 @@ extension MuesliController {
             ("meeting_microphone", "Meeting microphone", \AppConfig.meetingInputDeviceUID, selectMeetingInputDeviceUID)
         ] {
             let devices = cachedDictationInputDevices()
-            add(id, label, [Choice(id: "automatic", label: "Automatic")] + devices.map { .init(id: $0.uid, label: $0.name) },
-                read: { $0[keyPath: key] ?? "automatic" }, unavailable: { value in
+            let choices = [Choice(id: "automatic", label: "Automatic")] + devices.map { .init(id: $0.uid, label: $0.name) }
+            add(id, label, choices,
+                read: { cfg in
+                    guard let uid = cfg[keyPath: key], !uid.isEmpty,
+                          self.cachedDictationInputDevices().contains(where: { $0.uid == uid }) else {
+                        return "automatic"
+                    }
+                    return uid
+                }, unavailable: { value in
                     value == "automatic" || self.cachedDictationInputDevices().contains(where: { $0.uid == value }) ? nil : "This microphone is no longer available."
                 }) { setter($0 == "automatic" ? nil : $0) }
         }
 
         toggle("transcript_cleanup", "AI transcript cleanup", \.enablePostProcessor, apply: setPostProcessorEnabled)
-        toggle("feedback_capture", "Vidshot", \.enableFeedbackCapture) { try checkShortcut(self.updateFeedbackCaptureEnabled($0)) }
+        shortcutToggle(.vidshot, label: "Vidshot", needsPermissions: false, apply: self.updateFeedbackCaptureEnabled)
         add("feedback_capture_draw_modifier", "Draw modifier", FeedbackCaptureDrawModifier.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.feedbackCaptureDrawModifier.rawValue }) { value in
                 if let modifier = FeedbackCaptureDrawModifier(rawValue: value) { self.setFeedbackCaptureDrawModifier(modifier) }
             }
-        toggle("quill", "Quill rewrite selected text", \.enableQuilMode, requestPermission: self.requestSettingsPermissions, unavailable: shortcutPermission) { try checkShortcut(self.updateQuilModeEnabled($0)) }
+        shortcutToggle(.quil, label: "Quill rewrite selected text", apply: self.updateQuilModeEnabled)
         add("cleanup_source", "Cleanup source", TranscriptCleanupBackendOption.all.filter { !$0.isGemma4LiteRT }.map { .init(id: $0.backend, label: $0.label) },
             read: { TranscriptCleanupBackendOption.resolved($0.postProcessorBackend).isOnDevice ? TranscriptCleanupBackendOption.local.backend : $0.postProcessorBackend }) { value in
                 self.selectPostProcessorBackend(.resolved(value))
@@ -744,10 +836,7 @@ extension MuesliController {
         add("dictation_fallback_model", "Hosted dictation fallback model", backends.filter(\.supportsHostedDictationFallback).map { .init(id: backendID($0), label: $0.label) },
             read: { $0.sttBackend + ":" + $0.sttModel }, unavailable: { value in
                 guard let option = backends.first(where: { backendID($0) == value }) else { return "Unknown dictation model." }
-                if let reason = option.incompatibilityReason() { return reason }
-                if option == .medASR, !self.medASRTerms.isAccepted {
-                    return "Review and accept MedASR's terms in Models first."
-                }
+                if let prerequisite = self.modelSetupPrerequisite(for: option) { return prerequisite.message }
                 return (availability?.contains(option) ?? option.isDownloaded) ? nil : "Download this model first."
             }) { value in
             if let option = backends.first(where: { backendID($0) == value }) { self.selectBackend(option) }
@@ -791,6 +880,36 @@ extension MuesliController {
             }) { value in
             if let option = MeetingSummaryBackendOption.all.first(where: { $0.backend == value }) { self.selectMeetingSummaryBackend(option) }
         }
+        let configuredFallbackSummary = MeetingSummaryBackendOption.resolvedFallback(
+            config.meetingSummaryFallbackBackend,
+            excluding: appState.selectedMeetingSummaryBackend
+        )
+        let fallbackSummaryChoices = [Choice(id: "", label: "None")]
+            + MeetingSummaryBackendOption.selectable(
+                config: config,
+                selected: configuredFallbackSummary ?? appState.selectedMeetingSummaryBackend,
+                claudeCodeAvailable: availability?.claudeCodeAvailable
+            ).map { Choice(id: $0.backend, label: $0.label) }
+        add("summary_fallback_backend", "Fallback meeting summary backend", fallbackSummaryChoices,
+            read: {
+                let primary = MeetingSummaryBackendOption.resolved($0.meetingSummaryBackend)
+                return MeetingSummaryBackendOption.resolvedFallback($0.meetingSummaryFallbackBackend, excluding: primary)?.backend ?? ""
+            },
+            unavailable: { value in
+                guard !value.isEmpty else { return nil }
+                if value == self.config.meetingSummaryBackend {
+                    return "Already selected as the primary meeting summary backend."
+                }
+                if value == MeetingSummaryBackendOption.gemmaMLX.backend {
+                    if #available(macOS 15, *) { return nil }
+                    return "On-device Gemma chat requires macOS 15 or later."
+                }
+                return nil
+            }) { value in
+            self.updateConfig {
+                $0.meetingSummaryFallbackBackend = value == $0.meetingSummaryBackend ? "" : value
+            }
+        }
         add("summary_gemma_model", "On-device Gemma chat and summary model",
             Gemma4LiteRTModel.generalPurpose.map { Choice(id: $0.nativeChatModelID, label: $0.label) },
             read: { $0.gemmaChatModel }, unavailable: { value in
@@ -801,6 +920,7 @@ extension MuesliController {
         presets("summary_chatgpt_model", "ChatGPT meeting summary model", SummaryModelPreset.chatGPTModels, \.chatGPTModel)
         presets("summary_openai_model", "OpenAI meeting summary model", SummaryModelPreset.openAIModels, \.openAIModel)
         presets("summary_anthropic_model", "Anthropic meeting summary model", SummaryModelPreset.anthropicModels, \.anthropicModel)
+        presets("summary_gemini_model", "Gemini meeting summary model", SummaryModelPreset.geminiModels, \.geminiModel)
         let configuredClaudeModel = config.claudeCodeModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let claudeModels = SummaryModelPreset.claudeCodeModels
         let claudeChoices = [Choice(id: "", label: "Follow Claude Code settings")]

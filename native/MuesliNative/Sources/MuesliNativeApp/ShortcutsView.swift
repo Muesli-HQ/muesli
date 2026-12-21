@@ -3,11 +3,10 @@ import AppKit
 import MuesliCore
 
 struct ShortcutsView: View {
-    let appState: AppState
+    @Bindable var appState: AppState
     let controller: MuesliController
     @State private var permissionMonitoringClientID = UUID()
-    @State private var activationDelayResetRevision = 0
-    @State private var recorder = HotkeyShortcutRecorder()
+    @State var recorder = HotkeyShortcutRecorder()
     @State private var dictationShortcutMessage: String?
     @State private var computerUseShortcutMessage: String?
     @State private var quilShortcutMessage: String?
@@ -44,9 +43,9 @@ struct ShortcutsView: View {
 
                     computerUseShortcutSection
 
-                    quilShortcutSection
+                    quilShortcutSection.id(ShortcutAssignment.quil)
 
-                    feedbackCaptureShortcutSection
+                    feedbackCaptureShortcutSection.id(ShortcutAssignment.feedbackCapture)
 
                     meetingRecordingShortcutSection
 
@@ -59,7 +58,14 @@ struct ShortcutsView: View {
                 .padding(.bottom, MuesliTheme.spacing32)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onAppear { scrollToFeatureTourTarget(using: proxy) }
+            .onAppear {
+                scrollToFeatureTourTarget(using: proxy)
+                if let target = appState.requestedShortcutAssignment {
+                    appState.requestedShortcutAssignment = nil
+                    proxy.scrollTo(target, anchor: .center)
+                    if hotkey(for: target) == .unassigned { startRecording(target, enableAfterCapture: true) }
+                }
+            }
             .onChange(of: appState.activeFeatureTourTarget) { _, _ in
                 scrollToFeatureTourTarget(using: proxy)
             }
@@ -130,7 +136,7 @@ struct ShortcutsView: View {
                 onShortcutCapture: prepareRecordingModeShortcut
             )
             .frame(width: 200)
-            .help("Choose Press to toggle to record a modifier + key shortcut when needed.")
+            .help("Choose Press to toggle to record a modifier + key shortcut or a standalone F13-F20 key.")
         }
         .id(FeatureTourTarget.dictationRecordingMode.rawValue)
         .featureTourTarget(.dictationRecordingMode)
@@ -142,9 +148,15 @@ struct ShortcutsView: View {
         appState.config.enablePushToTalk
     }
 
+    private func shortcutSwitch(_ shortcut: OptionalShortcut) -> some View {
+        MuesliSettingControl(controller: controller, id: shortcut.toggleID, onShortcutCapture: { target, _ in
+            startRecording(target, enableAfterCapture: true)
+        })
+    }
+
     private func prepareRecordingModeShortcut(_ target: ShortcutAssignment, _ value: String) {
         guard target == .dictation, value == HotkeyMonitor.CombinationActivation.toggle.rawValue else { return }
-        startRecording(.dictation, activateToggle: true)
+        startRecording(.dictation, enableAfterCapture: true)
     }
 
     private var pushToTalkPermissionMessage: String {
@@ -186,19 +198,8 @@ struct ShortcutsView: View {
                 pushToTalkDisabledMessage
             }
 
-            if recordingTarget == .dictation, recorder.requiresCombination {
-                Text(recorder.rejectedChord
-                    ? "Toggle needs a modifier + another key. Try a different combination, or cancel."
-                    : "Press a modifier + another key to enable Toggle. Esc to cancel; your current setup stays unchanged.")
-                    .font(MuesliTheme.caption())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-            } else if recordingTarget == .dictation, recorder.rejectedChord {
-                shortcutMessage(ShortcutHotkeyPolicy.dictationShortcutMessage)
-            } else if recordingTarget == .dictation {
-                Text("Press a modifier for Hold to talk, or a modifier + key for Toggle. Esc to cancel.")
-                    .font(MuesliTheme.caption())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-            } else if let dictationShortcutMessage {
+            captureGuidance(for: .dictation)
+            if let dictationShortcutMessage {
                 shortcutMessage(dictationShortcutMessage)
             }
         }
@@ -223,7 +224,7 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "cua_shortcut")
+                shortcutSwitch(.computerUse)
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -242,6 +243,7 @@ struct ShortcutsView: View {
                 controller.updateConfig { $0.computerUseHotkeyTriggerThresholdMS = value }
             }
 
+            captureGuidance(for: .computerUse)
             if appState.config.enableComputerUseHotkey,
                ShortcutHotkeyPolicy.hotkeysConflict(appState.config.computerUseHotkey, appState.config.dictationHotkey) {
                 shortcutMessage(ShortcutHotkeyPolicy.conflictMessage(with: "Dictation", hotkey: appState.config.dictationHotkey))
@@ -270,7 +272,7 @@ struct ShortcutsView: View {
                         .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "feedback_capture")
+                shortcutSwitch(.vidshot)
                     .toggleStyle(.switch).tint(MuesliTheme.accent).labelsHidden()
             }
             Divider().background(MuesliTheme.surfaceBorder)
@@ -279,12 +281,8 @@ struct ShortcutsView: View {
                 compactChangeButton(for: .feedbackCapture)
                 Spacer()
             }
-            if recordingTarget == .feedbackCapture {
-                Text(recorder.rejectedChord
-                    ? "Choose a modifier and letter chord"
-                    : "Press a modifier and letter chord. Esc to cancel.")
-                    .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
-            } else if let feedbackCaptureShortcutMessage { shortcutMessage(feedbackCaptureShortcutMessage) }
+            captureGuidance(for: .feedbackCapture)
+            if let feedbackCaptureShortcutMessage { shortcutMessage(feedbackCaptureShortcutMessage) }
         }
         .padding(MuesliTheme.spacing16).background(MuesliTheme.backgroundRaised)
         .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
@@ -303,7 +301,7 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "meeting_shortcut")
+                shortcutSwitch(.meeting)
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -320,6 +318,7 @@ struct ShortcutsView: View {
                 controller.updateConfig { $0.meetingRecordingHotkeyTriggerThresholdMS = value }
             }
 
+            captureGuidance(for: .meetingRecording)
             if let meetingRecordingShortcutMessage {
                 shortcutMessage(meetingRecordingShortcutMessage)
             } else if appState.config.enableMeetingRecordingHotkey,
@@ -356,7 +355,7 @@ struct ShortcutsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
                 Spacer()
-                MuesliSettingControl(controller: controller, id: "quill")
+                shortcutSwitch(.quil)
                 .toggleStyle(.switch)
                 .tint(MuesliTheme.toggleAccent)
                 .labelsHidden()
@@ -372,6 +371,7 @@ struct ShortcutsView: View {
                 controller.updateConfig { $0.quilHotkeyTriggerThresholdMS = value }
             }
 
+            captureGuidance(for: .quil)
             if let quilShortcutMessage { shortcutMessage(quilShortcutMessage) }
         }
         .padding(MuesliTheme.spacing16)
@@ -448,7 +448,7 @@ struct ShortcutsView: View {
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)
 
-            ActivationDelayField(value: value, resetRevision: $activationDelayResetRevision, onCommit: onChange)
+            ActivationDelayField(value: value, resetRevision: $appState.shortcutResetRevision, onCommit: onChange)
             .textFieldStyle(.plain)
             .font(.system(size: 13, weight: .semibold, design: .monospaced))
             .foregroundStyle(MuesliTheme.textPrimary)
@@ -486,6 +486,18 @@ struct ShortcutsView: View {
             : "Dictation wasn’t enabled during setup."
     }
 
+    private func captureGuidance(for target: ShortcutTarget) -> some View {
+        let capturing = recordingTarget == target
+        let rejected = capturing && recorder.rejectedChord
+        let format = capturing && target == .dictation && recorder.requiresCombination
+            ? ShortcutHotkeyPolicy.toggleShortcutMessage : target.formatHint
+        return Text(rejected ? "Shortcut not accepted. \(format)"
+                    : capturing ? "\(format) Esc to cancel." : format)
+            .font(MuesliTheme.caption())
+            .foregroundStyle(rejected ? MuesliTheme.warningText : MuesliTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func shortcutMessage(_ message: String) -> some View {
         Text(message)
             .font(MuesliTheme.caption())
@@ -493,7 +505,8 @@ struct ShortcutsView: View {
     }
 
     private func compactChangeButton(for target: ShortcutTarget) -> some View {
-        Button {
+        let verb = hotkey(for: target) == .unassigned ? "Assign" : "Change"
+        return Button {
             if recordingTarget == target {
                 stopRecording()
             } else {
@@ -505,7 +518,7 @@ struct ShortcutsView: View {
                     ProgressView().controlSize(.small)
                 }
                 Text(pendingShortcut?.target == target ? "Saving…"
-                     : recordingTarget == target ? recordingPrompt(for: target) : "Change…")
+                     : recordingTarget == target ? "Cancel" : "\(verb)…")
                     .font(MuesliTheme.body())
                     .foregroundStyle(MuesliTheme.accentText)
             }
@@ -513,6 +526,7 @@ struct ShortcutsView: View {
             .frame(minHeight: 30)
         }
         .buttonStyle(.muesli(.quiet))
+        .accessibilityLabel(recordingTarget == target ? "Cancel recording" : "\(verb) \(target.label)")
         // The text keeps its column; the invisible padding extends the target into the gap.
         .padding(.leading, -MuesliTheme.spacing8)
         // A new capture cannot start until the previous assignment is saved, so commits
@@ -529,6 +543,8 @@ struct ShortcutsView: View {
             switch result {
             case .alreadyEnabled, .enabled, .disabled:
                 dictationShortcutMessage = nil
+            case .shortcutConflict(let message):
+                dictationShortcutMessage = message
             case .needsPermissions:
                 dictationShortcutMessage = pushToTalkPermissionMessage
             }
@@ -576,21 +592,6 @@ struct ShortcutsView: View {
         }
     }
 
-    private func recordingPrompt(for target: ShortcutTarget) -> String {
-        switch target {
-        case .meetingRecording:
-            return "Press a key or modifier..."
-        case .feedbackCapture:
-            return "Press a modifier and letter..."
-        case .quil:
-            return "Press one key or a two-key shortcut..."
-        case .dictation:
-            return recorder.requiresCombination ? "Cancel" : "Press shortcut…"
-        case .computerUse:
-            return "Press a modifier key..."
-        }
-    }
-
     private var doubleTapSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing16) {
             HStack(alignment: .top) {
@@ -620,7 +621,6 @@ struct ShortcutsView: View {
 
     private var resetButton: some View {
         Button {
-            activationDelayResetRevision += 1
             controller.resetShortcutDefaults()
             dictationShortcutMessage = nil
             computerUseShortcutMessage = nil
@@ -636,35 +636,20 @@ struct ShortcutsView: View {
         }
         .buttonStyle(.muesli(.quiet))
         .padding(.leading, -MuesliTheme.spacing8)
-        .disabled(
-            pendingShortcut != nil ||
-            appState.config.dictationHotkey == .default
-                && appState.config.dictationCombinationActivation == .pushToTalk
-                && appState.config.computerUseHotkey == .computerUseDefault
-                && !appState.config.enableComputerUseHotkey
-                && appState.config.quilHotkey == .quilDefault
-                && !appState.config.enableQuilMode
-                && appState.config.feedbackCaptureHotkey == .feedbackCaptureDefault
-                && !appState.config.enableFeedbackCapture
-                && appState.config.meetingRecordingHotkey == .meetingRecordingDefault
-                && !appState.config.enableMeetingRecordingHotkey
-                && appState.config.hotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
-                && appState.config.computerUseHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
-                && appState.config.quilHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
-                && appState.config.meetingRecordingHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultMeetingThresholdMilliseconds
-        )
+        .disabled(pendingShortcut != nil || appState.config.hasDefaultShortcuts)
     }
 
-    private func startRecording(_ target: ShortcutTarget, activateToggle: Bool = false) {
+    private func startRecording(_ target: ShortcutTarget, enableAfterCapture: Bool = false) {
         guard pendingShortcut == nil else { return }
         stopRecording()
         clearShortcutMessage(for: target)
         let failure = recorder.start(
             target,
-            requiresCombination: activateToggle,
+            requiresCombination: enableAfterCapture && target == .dictation,
+            dictationIsToggle: isDictationCombinationToggle,
             acquire: { controller.beginShortcutCapture() },
             release: { controller.endShortcutCapture() },
-            commit: { commitShortcut($0, for: target, activateToggle: activateToggle) }
+            commit: { commitShortcut($0, for: target, enableAfterCapture: enableAfterCapture) }
         )
         if let failure {
             setShortcutMessage(failure, for: target)
@@ -673,16 +658,19 @@ struct ShortcutsView: View {
 
     /// The captured shortcut shows immediately as "Saving…" and blocks further captures and
     /// Reset until the verified setter finishes; errors stay beside the shortcut.
-    private func commitShortcut(_ config: HotkeyConfig, for target: ShortcutTarget, activateToggle: Bool = false) {
+    private func commitShortcut(_ config: HotkeyConfig, for target: ShortcutTarget, enableAfterCapture: Bool = false) {
         let commit = PendingShortcut(target: target, config: config)
         pendingShortcut = commit
         Task { @MainActor in
             defer { if pendingShortcut == commit { pendingShortcut = nil } }
             do {
-                if activateToggle {
+                if enableAfterCapture && target == .dictation {
                     try await controller.applySetting("dictation_activation", value: "toggle", dictationToggleShortcut: config)
                 } else {
                     try await controller.applySetting(target.settingID, value: ShortcutAssignment.value(for: config))
+                    if enableAfterCapture, let shortcut = OptionalShortcut.all.first(where: { $0.target == target }) {
+                        try await controller.applySetting(shortcut.toggleID, value: "on")
+                    }
                 }
                 setShortcutMessage(ShortcutHotkeyPolicy.commonGlobalShortcutWarning(for: config), for: target)
             } catch {
@@ -774,8 +762,10 @@ private struct ActivationDelayField: View {
             .onChange(of: focused) { _, focused in
                 if !focused { commit() }
             }
-            .onChange(of: value) { _, value in
-                if !focused { draft = ActivationDelayDraft(value: value, resetRevision: resetRevision) }
+            .onChange(of: value) { old, value in
+                if !focused || draft.text == String(old) {
+                    draft = ActivationDelayDraft(value: value, resetRevision: resetRevision)
+                }
             }
             .onChange(of: resetRevision) { _, revision in
                 draft = ActivationDelayDraft(value: value, resetRevision: revision)

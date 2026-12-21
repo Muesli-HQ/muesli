@@ -364,6 +364,7 @@ final class OpenAIRealtimeDictationStream: @unchecked Sendable {
 enum OpenAITranscriptionClient {
     static let modelPresets = ["gpt-live-transcribe", "gpt-transcribe"]
     static let defaultModel = "gpt-live-transcribe"
+    static let fileUploadChunkSampleCount = 16_000
 
     static func normalizeModel(_ model: String) -> String {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -374,5 +375,64 @@ enum OpenAITranscriptionClient {
         let session = OpenAIRealtimeTranscriptionSession(configuration: configuration)
         try await session.start()
         await session.cancel()
+    }
+
+    static func transcribe(
+        samples: [Float],
+        configuration: OpenAIDictationConfiguration,
+        finishTimeout: Duration = .seconds(65)
+    ) async throws -> String {
+        let trimmedKey = configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { throw OpenAITranscriptionError.missingAPIKey }
+        guard !samples.isEmpty else { throw OpenAITranscriptionError.emptyTranscript }
+        let session = OpenAIRealtimeTranscriptionSession(configuration: configuration)
+        let text = try await transcribeSamples(
+            samples,
+            start: { try await session.start() },
+            append: { try await session.append($0) },
+            finish: { try await session.finish(timeout: finishTimeout) },
+            cancel: { await session.cancel() }
+        )
+        await session.cancel()
+        return text
+    }
+
+    static func transcribeSamples(
+        _ samples: [Float],
+        chunkSize: Int = fileUploadChunkSampleCount,
+        start: @Sendable () async throws -> Void,
+        append: @Sendable (Data) async throws -> Void,
+        finish: @Sendable () async throws -> String,
+        cancel: @escaping @Sendable () async -> Void
+    ) async throws -> String {
+        guard !samples.isEmpty else { throw OpenAITranscriptionError.emptyTranscript }
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                try await start()
+                var encoder = OpenAIRealtimePCMEncoder()
+                let step = max(1, chunkSize)
+                var offset = 0
+                while offset < samples.count {
+                    try Task.checkCancellation()
+                    let end = min(offset + step, samples.count)
+                    let pcm = encoder.encode(Array(samples[offset..<end]))
+                    if !pcm.isEmpty {
+                        try await append(pcm)
+                    }
+                    offset = end
+                }
+                try Task.checkCancellation()
+                let transcript = try await finish()
+                let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw OpenAITranscriptionError.emptyTranscript }
+                return trimmed
+            } catch {
+                await cancel()
+                throw error
+            }
+        } onCancel: {
+            Task { await cancel() }
+        }
     }
 }

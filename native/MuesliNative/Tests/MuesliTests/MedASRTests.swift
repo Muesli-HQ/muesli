@@ -279,6 +279,50 @@ extension MedASRTests {
 
 
 extension MedASRTests {
+    @Test("Unsupported Macs get a platform requirement before any consent check")
+    func medicalModelSetupPrerequisites() {
+        let gemma = BackendOption.gemma4LiteRT(.medGemma2)
+        let oldOS = OperatingSystemVersion(majorVersion: 14, minorVersion: 2, patchVersion: 0)
+        let supportedOS = OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
+
+        for (os, silicon) in [(oldOS, true), (supportedOS, false)] {
+            let prerequisite = gemma.setupPrerequisite(currentOSVersion: os, isAppleSilicon: silicon) { _ in
+                Issue.record("Terms were consulted on an unsupported Mac")
+                return false
+            }
+            #expect(prerequisite?.message == gemma.incompatibilityReason(currentOSVersion: os, isAppleSilicon: silicon))
+        }
+
+        for (option, expected) in [(BackendOption.medASR, HealthAIModelLicense.Model.medASR), (gemma, .medGemma)] {
+            let missing = option.setupPrerequisite(currentOSVersion: supportedOS, isAppleSilicon: true) { _ in false }
+            guard case .terms(let license) = missing else { Issue.record("Expected model terms"); continue }
+            #expect(license.model == expected)
+            let accepted = option.setupPrerequisite(currentOSVersion: supportedOS, isAppleSilicon: true) { $0.model == expected }
+            #expect(accepted == nil)
+        }
+    }
+
+    @Test("MedGemma consent is saved even when a pending selection is superseded")
+    @MainActor
+    func staleCleanupSelectionAfterTerms() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let license = HealthAIModelLicense(model: .medGemma, recordURL: directory.appendingPathComponent("terms.json"))
+        var selection = ("local", "original")
+        var response: (@MainActor (NSApplication.ModalResponse) async -> Void)?
+        let resume = MedASRTermsPresentation.resumeSelection(current: { selection }) { selection = ("gemma", "medgemma") }
+        await MedASRTermsPresentation.request(license: license, present: { _, complete in response = complete }, onAccepted: resume)
+        selection = ("local", "newer")
+        let accept = try #require(response)
+        await accept(.alertFirstButtonReturn)
+        #expect(license.isAccepted)
+        #expect(selection.1 == "newer")
+
+        let fresh = MedASRTermsPresentation.resumeSelection(current: { selection }) { selection = ("gemma", "medgemma") }
+        await MedASRTermsPresentation.request(license: license, present: { _, _ in Issue.record("Already accepted") }, onAccepted: fresh)
+        #expect(selection.1 == "medgemma")
+    }
+
     @Test("Terms presentation returns before a response and Cancel never records acceptance or resumes work")
     @MainActor
     func nonblockingTermsResponse() async throws {

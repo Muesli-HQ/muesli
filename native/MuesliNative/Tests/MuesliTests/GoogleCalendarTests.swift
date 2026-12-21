@@ -552,6 +552,7 @@ struct GoogleCalendarTests {
     func calendarMeetingLinkVisibility() {
         let state = AppState()
         let now = date("2026-04-10T10:02:00Z")
+        state.calendarSnapshotTime = now
         let url = URL(string: "https://teams.microsoft.com/meet/123?p=Test")!
         func event(_ id: String, linked: Bool, allDay: Bool = false) -> UnifiedCalendarEvent {
             UnifiedCalendarEvent(id: id, title: id, startDate: date("2026-04-10T10:00:00Z"),

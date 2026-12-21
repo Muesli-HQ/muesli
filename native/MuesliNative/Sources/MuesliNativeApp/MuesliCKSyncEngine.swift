@@ -198,13 +198,19 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
     private var accountBoundaryBlocked = true
     private var accountBoundaryError = MuesliCKSyncError.differentProductionAccount
     private var conflictBaseRecords: [CKRecord.ID: CKRecord] = [:]
+    /// The `updatedAt` of each settings record handed to CloudKit. Saves are
+    /// acknowledged from this, never from the server's possibly partial reply.
+    private var sentSettingsUpdatedAt: [CKRecord.ID: Date] = [:]
+    private var settingsCatchUpDone = false
     private var uploaded = ICloudSyncKindCounts()
+    private var uploadedSettings = 0
     private var downloaded = ICloudSyncKindCounts()
     private var bridgeRefreshTask: Task<Void, Never>?
     private var bridgeRefreshForceRequested = false
     private var targetZoneFetchProcessingFailed = false
     private let bridgeRefreshDidFinish: (@MainActor @Sendable () -> Void)?
     private let syncZoneFetchDidSucceed: (@MainActor @Sendable () -> Void)?
+    private let settingsItemsDidChange: (@MainActor @Sendable () -> Void)?
     private let engineCancellationObserver: @Sendable () async -> Void
 
     nonisolated static func isSyncNotification(_ userInfo: [AnyHashable: Any]) -> Bool {
@@ -221,6 +227,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         legacyScopeMigration: MuesliCKSyncLegacyScopeMigration? = MuesliCKSyncEngine.productionLegacyScopeMigration,
         bridgeRefreshDidFinish: (@MainActor @Sendable () -> Void)? = nil,
         syncZoneFetchDidSucceed: (@MainActor @Sendable () -> Void)? = nil,
+        settingsItemsDidChange: (@MainActor @Sendable () -> Void)? = nil,
         engineCancellationObserver: @escaping @Sendable () async -> Void = {}
     ) {
         self.store = store
@@ -229,6 +236,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         self.legacyScopeMigration = legacyScopeMigration
         self.bridgeRefreshDidFinish = bridgeRefreshDidFinish
         self.syncZoneFetchDidSucceed = syncZoneFetchDidSucceed
+        self.settingsItemsDidChange = settingsItemsDidChange
         self.engineCancellationObserver = engineCancellationObserver
     }
 
@@ -264,6 +272,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         forceBridgeDeviceRefresh: Bool
     ) async throws -> ICloudSyncResult {
         uploaded = ICloudSyncKindCounts()
+        uploadedSettings = 0
         downloaded = ICloudSyncKindCounts()
 
         try await MuesliCKSyncOperation.run(
@@ -276,7 +285,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                 let syncEngine = try self.makeEngineIfNeeded()
                 return try self.registerNextDirtyBatch(state: syncEngine.state)
             },
-            uploadedCount: { self.uploaded.total },
+            uploadedCount: { self.uploaded.total + self.uploadedSettings },
             send: {
                 try await self.runWithZoneRecovery { syncEngine in
                     // Re-registering is a no-op in steady state and restores the
@@ -307,13 +316,23 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                         scope: .zoneIDs([MuesliICloudSyncEngine.Schema.syncZoneID])
                     )
                     try await syncEngine.fetchChanges(options)
+                    // Notes and transcripts are already saved. A failed settings
+                    // catch-up leaves its marker unset and retries next sync.
+                    do {
+                        try await self.catchUpSettingsItemsIfNeeded()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        fputs("[muesli-native] Settings catch-up failed: \(String(describing: type(of: error)))\n", stderr)
+                    }
                 }
             }
         )
         let result = ICloudSyncResult(
             uploaded: uploaded,
             downloaded: downloaded,
-            hasPendingUploads: try store.hasTextRecordsNeedingSync(),
+            hasPendingUploads: try store.hasTextRecordsNeedingSync()
+                || store.hasSettingsItemsNeedingSync(),
             syncedAt: Date()
         )
         scheduleBridgeDeviceRefresh(forceRefresh: forceBridgeDeviceRefresh)
@@ -573,6 +592,11 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         } else {
             serialization = nil
         }
+        if serialization == nil,
+           try store.cloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey) == nil {
+            // Starting from scratch fetches every record, settings items included.
+            try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+        }
 
         var configuration = CKSyncEngine.Configuration(
             database: resolvedContainer().privateCloudDatabase,
@@ -595,23 +619,24 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
 
     func registerNextDirtyBatch(state: any MuesliCKSyncPendingState) throws -> Int {
         guard !accountBoundaryBlocked else { return 0 }
-        let dirtyRecords = try store.textRecordsNeedingSync(limit: Self.uploadBatchSize)
-        guard !dirtyRecords.isEmpty else { return 0 }
+        let dirtyRecordNames = try store.textRecordsNeedingSync(limit: Self.uploadBatchSize).map(\.id)
+            + store.settingsItemsNeedingSync(limit: Self.uploadBatchSize).map(\.recordName)
+        guard !dirtyRecordNames.isEmpty else { return 0 }
 
         let alreadyPending = Set(state.pendingRecordZoneChanges.compactMap { change -> CKRecord.ID? in
             guard case .saveRecord(let recordID) = change else { return nil }
             return recordID
         })
-        let additions = dirtyRecords.compactMap { record -> CKSyncEngine.PendingRecordZoneChange? in
+        let additions = dirtyRecordNames.compactMap { recordName -> CKSyncEngine.PendingRecordZoneChange? in
             let recordID = CKRecord.ID(
-                recordName: record.id,
+                recordName: recordName,
                 zoneID: MuesliICloudSyncEngine.Schema.syncZoneID
             )
             guard !alreadyPending.contains(recordID) else { return nil }
             return .saveRecord(recordID)
         }
         state.add(pendingRecordZoneChanges: additions)
-        return dirtyRecords.count
+        return dirtyRecordNames.count
     }
 
     func nextRecordZoneChangeBatch(
@@ -644,13 +669,15 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
     ) -> MuesliCKSyncRecordBatch {
         makeRecordBatch(
             pendingChanges: pendingChanges,
-            loadRecords: { try store.textRecordsForSync(recordNames: $0) }
+            loadRecords: { try store.textRecordsForSync(recordNames: $0) },
+            loadSettingsItems: { try store.settingsItemsForSync(recordNames: $0) }
         )
     }
 
     func makeRecordBatch(
         pendingChanges: [CKSyncEngine.PendingRecordZoneChange],
-        loadRecords: ([String]) throws -> [String: SyncTextRecord]
+        loadRecords: ([String]) throws -> [String: SyncTextRecord],
+        loadSettingsItems: ([String]) throws -> [String: SyncSettingsItem] = { _ in [:] }
     ) -> MuesliCKSyncRecordBatch {
         var recordsToSave: [CKRecord] = []
         var staleChanges: [CKSyncEngine.PendingRecordZoneChange] = []
@@ -663,8 +690,12 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                 return (change, recordID)
             }
         let localRecords: [String: SyncTextRecord]
+        let localSettings: [String: SyncSettingsItem]
         do {
-            localRecords = try loadRecords(relevantChanges.map { $0.1.recordName })
+            let names = relevantChanges.map { $0.1.recordName }
+            let settingsNames = names.filter(MuesliICloudSyncEngine.isSettingsRecordName)
+            localRecords = try loadRecords(names.filter { !MuesliICloudSyncEngine.isSettingsRecordName($0) })
+            localSettings = settingsNames.isEmpty ? [:] : try loadSettingsItems(settingsNames)
         } catch {
             // A transient SQLite read failure must not turn durable pending saves into
             // stale changes. Keep the outbox intact so CKSyncEngine can retry later.
@@ -676,6 +707,14 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         }
 
         for (change, recordID) in relevantChanges {
+            if let item = localSettings[recordID.recordName] {
+                sentSettingsUpdatedAt[recordID] = item.updatedAt
+                recordsToSave.append(MuesliICloudSyncEngine.settingsCloudRecord(
+                    from: item,
+                    baseRecord: conflictBaseRecords[recordID]
+                ))
+                continue
+            }
             guard let localRecord = localRecords[recordID.recordName] else {
                 staleChanges.append(change)
                 continue
@@ -792,6 +831,29 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         _ cloudRecords: [CKRecord],
         state: any MuesliCKSyncPendingState
     ) throws {
+        // Notes and transcripts go first, and neither half blocks the other: the fetch
+        // cursor moves past both whatever happens here.
+        var textError: (any Error)?
+        do {
+            try applyFetchedTextRecords(cloudRecords, state: state)
+        } catch {
+            textError = error
+        }
+        // If settings cannot be saved, read them again next sync.
+        do {
+            try handleFetchedSettingsRecords(cloudRecords, state: state)
+        } catch {
+            fputs("[muesli-native] Settings fetch failed: \(String(describing: type(of: error)))\n", stderr)
+            settingsCatchUpDone = false
+            try? store.clearCloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey)
+        }
+        if let textError { throw textError }
+    }
+
+    private func applyFetchedTextRecords(
+        _ cloudRecords: [CKRecord],
+        state: any MuesliCKSyncPendingState
+    ) throws {
         let records = cloudRecords
             .filter {
                 $0.recordID.zoneID == MuesliICloudSyncEngine.Schema.syncZoneID
@@ -825,6 +887,24 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         state: any MuesliCKSyncPendingState
     ) throws {
         for savedRecord in savedRecords {
+            if savedRecord.recordType == SettingsSyncContract.recordType {
+                // Acknowledge using the record that was sent (contract rule 3).
+                let sentUpdatedAt = sentSettingsUpdatedAt.removeValue(forKey: savedRecord.recordID)
+                    ?? savedRecord[SettingsSyncContract.Field.updatedAt] as? Date
+                if let sentUpdatedAt {
+                    try store.markSettingsItemSynced(
+                        recordName: savedRecord.recordID.recordName,
+                        changeTag: savedRecord.recordChangeTag,
+                        systemFields: MuesliICloudSyncEngine.encodedSystemFields(for: savedRecord),
+                        recordUpdatedAt: sentUpdatedAt
+                    )
+                }
+                state.remove(pendingRecordZoneChanges: [.saveRecord(savedRecord.recordID)])
+                conflictBaseRecords[savedRecord.recordID] = nil
+                // Counts as progress, so a send with only settings keeps draining past one batch.
+                uploadedSettings += 1
+                continue
+            }
             guard let syncRecord = MuesliICloudSyncEngine.syncTextRecord(from: savedRecord) else { continue }
             if try store.markTextRecordSynced(
                 kind: syncRecord.kind,
@@ -844,6 +924,12 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
             guard recordID.zoneID == MuesliICloudSyncEngine.Schema.syncZoneID else { continue }
             let pending = CKSyncEngine.PendingRecordZoneChange.saveRecord(recordID)
 
+            if failure.record.recordType == SettingsSyncContract.recordType {
+                sentSettingsUpdatedAt[recordID] = nil
+                try handleFailedSettingsSave(failure, pending: pending, state: state)
+                continue
+            }
+
             if failure.error.code == .serverRecordChanged,
                let serverRecord = failure.error.serverRecord,
                let remote = MuesliICloudSyncEngine.syncTextRecord(from: serverRecord),
@@ -862,6 +948,111 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
                 // the save discoverable again even if this pending change is dropped.
                 state.add(pendingRecordZoneChanges: [pending])
             }
+        }
+    }
+
+    /// Builds without settings sync skipped `MuesliSettingsItem` records while
+    /// moving the zone cursor past them. Once per install, read the zone from the
+    /// start asking only for settings fields, so text records come back as small
+    /// stubs instead of re-downloading every note and transcript.
+    func catchUpSettingsItemsIfNeeded() async throws {
+        guard !settingsCatchUpDone, !accountBoundaryBlocked else { return }
+        if try store.cloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey) != nil {
+            settingsCatchUpDone = true
+            return
+        }
+        let syncEngine = try makeEngineIfNeeded()
+        let database = resolvedContainer().privateCloudDatabase
+        let zoneID = MuesliICloudSyncEngine.Schema.syncZoneID
+        let desiredKeys = [
+            SettingsSyncContract.Field.itemType,
+            SettingsSyncContract.Field.payload,
+            SettingsSyncContract.Field.schemaVersion,
+            SettingsSyncContract.Field.createdAt,
+            SettingsSyncContract.Field.updatedAt,
+            SettingsSyncContract.Field.isDeleted,
+        ]
+        var token: CKServerChangeToken?
+        var settingsRecords: [CKRecord] = []
+        var someRecordsFailed = false
+        while true {
+            try Task.checkCancellation()
+            let page = try await database.recordZoneChanges(
+                inZoneWith: zoneID,
+                since: token,
+                desiredKeys: desiredKeys
+            )
+            for result in page.modificationResultsByID.values {
+                switch result {
+                case .success(let modification):
+                    guard modification.record.recordType == SettingsSyncContract.recordType else { continue }
+                    settingsRecords.append(modification.record)
+                case .failure:
+                    someRecordsFailed = true
+                }
+            }
+            token = page.changeToken
+            guard page.moreComing else { break }
+        }
+        _ = try handleFetchedSettingsRecords(settingsRecords, state: syncEngine.state)
+        // The normal fetch cursor is already past these records, so a record that
+        // failed to load is only reachable here. Stay unfinished and retry next sync.
+        if !someRecordsFailed {
+            try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+            settingsCatchUpDone = true
+        }
+    }
+
+    func handleFetchedSettingsRecords(
+        _ cloudRecords: [CKRecord],
+        state: any MuesliCKSyncPendingState
+    ) throws {
+        let items = cloudRecords
+            .filter { $0.recordID.zoneID == MuesliICloudSyncEngine.Schema.syncZoneID }
+            .compactMap(MuesliICloudSyncEngine.syncSettingsItem(from:))
+        guard !items.isEmpty else { return }
+        let applied = try store.upsertSyncedSettingsItems(items)
+        for item in items {
+            let recordID = CKRecord.ID(recordName: item.recordName, zoneID: MuesliICloudSyncEngine.Schema.syncZoneID)
+            if applied.contains(item.recordName) {
+                state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+            } else {
+                try store.updateSettingsItemCloudMetadata(
+                    recordName: item.recordName,
+                    changeTag: item.cloudChangeTag,
+                    systemFields: item.cloudSystemFields
+                )
+            }
+        }
+        // Duplicate merges can leave new local changes to upload.
+        _ = try registerNextDirtyBatch(state: state)
+        if !applied.isEmpty, let settingsItemsDidChange {
+            Task { @MainActor in settingsItemsDidChange() }
+        }
+    }
+
+    private func handleFailedSettingsSave(
+        _ failure: MuesliCKSyncFailedRecordSave,
+        pending: CKSyncEngine.PendingRecordZoneChange,
+        state: any MuesliCKSyncPendingState
+    ) throws {
+        let recordID = failure.record.recordID
+        guard failure.error.code == .serverRecordChanged,
+              let serverRecord = failure.error.serverRecord,
+              let remote = MuesliICloudSyncEngine.syncSettingsItem(from: serverRecord),
+              let local = try store.settingsItemForSync(recordName: recordID.recordName) else {
+            state.add(pendingRecordZoneChanges: [pending])
+            return
+        }
+        if remote.updatedAt > local.updatedAt {
+            let applied = try store.upsertSyncedSettingsItems([remote])
+            state.remove(pendingRecordZoneChanges: [pending])
+            if !applied.isEmpty, let settingsItemsDidChange {
+                Task { @MainActor in settingsItemsDidChange() }
+            }
+        } else {
+            conflictBaseRecords[recordID] = serverRecord
+            state.add(pendingRecordZoneChanges: [pending])
         }
     }
 

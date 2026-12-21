@@ -124,8 +124,37 @@ struct PasteShortcutTests {
         try await controller.applySetting("paste_shortcut", value: "automatic")
         #expect(controller.config.pasteShortcut == .automatic)
         #expect(configStore.load().pasteShortcut == .automatic)
-        // Assignment order cannot bypass the overlap rule for Dictation either.
-        #expect(!controller.updateDictationHotkey(overlapping).didUpdate)
+        // Use a layout-independent letter chord valid for all five modes.
+        let paste = try #require(PasteKeyChord(keyCode: 40, modifiers: .maskControl))
+        #expect(controller.updatePasteShortcut(.custom(paste)).didUpdate)
+        let shortcut = HotkeyConfig.combination(modifiers: [.control, .shift], keyCode: 40)
+        let conflict = ShortcutHotkeyUpdateResult.conflict(message: ShortcutHotkeyPolicy.pasteConflictMessage)
+        #expect(target.update(shortcut, controller: controller) == conflict)
+        #expect(configStore.load()[keyPath: keyPath] == AppConfig()[keyPath: keyPath])
+
+        // Simulate a saved binding from before validation, then turn the mode on.
+        controller.updateConfig {
+            $0.enablePushToTalk = false
+            $0[keyPath: keyPath] = shortcut
+        }
+        switch target {
+        case .dictation:
+            #expect(controller.updatePushToTalkEnabled(true) == .shortcutConflict(ShortcutHotkeyPolicy.pasteConflictMessage))
+            #expect(!configStore.load().enablePushToTalk)
+        case .computerUse:
+            #expect(controller.updateComputerUseHotkeyEnabled(true) == conflict)
+            #expect(!configStore.load().enableComputerUseHotkey)
+        case .quil:
+            #expect(controller.updateQuilModeEnabled(true) == conflict)
+            #expect(!configStore.load().enableQuilMode)
+        case .meetingRecording:
+            #expect(controller.updateMeetingRecordingHotkeyEnabled(true) == conflict)
+            #expect(!configStore.load().enableMeetingRecordingHotkey)
+        case .feedbackCapture:
+            #expect(controller.updateFeedbackCaptureEnabled(true) == conflict)
+            #expect(!configStore.load().enableFeedbackCapture)
+        }
+        #expect(configStore.load()[keyPath: keyPath] == shortcut)
     }
 
     @Test("unresolvable Automatic paste fails closed without overwriting the custom shortcut")
@@ -152,7 +181,7 @@ struct PasteShortcutTests {
     @Test("Command-Space stays assignable but reports its possible system shortcut conflict")
     func commandSpaceWarning() {
         let shortcut = HotkeyConfig.combination(modifiers: .command, keyCode: 49)
-        #expect(shortcut.isValidDictationShortcut)
+        #expect(shortcut.isValidVoiceShortcut)
         let result = ShortcutHotkeyPolicy.validateDictationHotkey(shortcut,
             computerUseHotkey: .computerUseDefault, isComputerUseEnabled: false)
         #expect(result.didUpdate)

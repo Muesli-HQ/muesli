@@ -111,7 +111,7 @@ struct CalendarAccessControl: View {
         VStack(spacing: 8) {
             if permission.granted {
                 Label("Calendar access allowed", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(MuesliTheme.success)
+                    .foregroundStyle(MuesliTheme.successText)
             } else {
                 Button(permission.requesting ? "Requesting access…" : (permission.canRequest ? "Allow Calendar Access" : "Open Calendar Privacy Settings…")) {
                     permission.refresh()

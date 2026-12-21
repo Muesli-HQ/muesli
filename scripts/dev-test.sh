@@ -11,7 +11,7 @@ set -euo pipefail
 # - CloudKit/APNs dev signing is opt-in with --cloud-entitlements
 # - External contributors can set MUESLI_SKIP_SIGN=1 to build without the
 #   maintainer signing certificate
-# - Uses a shared, worktree-isolated SwiftPM scratch path by default; set
+# - Uses a shared, lane-specific SwiftPM scratch path by default; set
 #   MUESLI_DISABLE_SWIFTPM_SCRATCH_PATH=1 to use package-local .build instead
 # - Installs to /Applications/MuesliDev*.app
 #
@@ -224,6 +224,10 @@ case "$ENTITLEMENTS_MODE" in
     ;;
 esac
 
+# Claim the app before stopping it or changing onboarding state.
+source "$ROOT/scripts/muesli_spm_cache.sh"
+muesli_lock_slot "$(muesli_dev_slot "$DEV_APP_NAME")"
+
 # Kill any running dev instance
 pkill -f "$DEV_APP" 2>/dev/null || true
 sleep 0.5
@@ -262,7 +266,7 @@ env "${BUILD_ENV[@]}" "$ROOT/scripts/build_native_app.sh" "$BUILD_CONFIG"
 
 echo ""
 echo "Launching $DEV_APP_NAME..."
-open "$DEV_APP"
+open "$DEV_APP" 9>&-
 
 echo ""
 echo "=== Dev Test Ready ==="

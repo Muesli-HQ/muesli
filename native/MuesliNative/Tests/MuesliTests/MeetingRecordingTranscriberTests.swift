@@ -7,6 +7,17 @@ import Testing
 
 @Suite("Bounded meeting recording transcription")
 struct MeetingRecordingTranscriberTests {
+    @Test("Muesli Lite transcribes synthetic speech through saved-meeting replay",
+          .enabled(if: ProcessInfo.processInfo.environment["MUESLI_LITE_REPLAY_FIXTURE"] != nil))
+    func liteReplayFixture() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["MUESLI_LITE_REPLAY_FIXTURE"])
+        let result = try await MeetingRecordingTranscriber().transcribe(url: URL(fileURLWithPath: path)) { chunk in
+            let text = try await MuesliProASR.transcribe(url: chunk, model: .lite, cleanup: false)
+            return SpeechTranscriptionResult(text: text, segments: [])
+        } progress: { _, _ in }
+        #expect(result.text.localizedCaseInsensitiveContains("meeting"))
+    }
+
     @Test("Long Canary translation uses the installed model and a speech fixture",
           .enabled(if: ProcessInfo.processInfo.environment["MUESLI_CANARY_TRANSLATION_WAV"] != nil))
     func canaryTranslationFixture() async throws {
@@ -68,7 +79,7 @@ struct MeetingRecordingTranscriberTests {
         #expect(MeetingRecordingTranscriber.timedWords(for: "missing", in: words, offset: 0) == nil)
     }
 
-    @Test("direct diarization PCM preserves mono samples and converts stereo bounded windows",
+    @Test("Meeting replay and diarization decode mono and stereo PCM at common recording rates",
           arguments: [16_000.0, 44_100.0, 48_000.0])
     func directPCM(rate: Double) throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("direct-pcm-\(UUID()).wav")
@@ -91,6 +102,13 @@ struct MeetingRecordingTranscriberTests {
                 offset += count
             }
         }
+        let replay = try RecordingAudioWindowReader(url: url, seconds: 1, overlapSeconds: 0)
+        defer { replay.close() }
+        let chunk = try #require(try replay.next())
+        let asrSamples = try MuesliProASR.loadAudioSamples(from: chunk.url)
+        try #require(abs(asrSamples.count - 16_000) <= 1)
+        #expect(abs(asrSamples[2_020] - 0.25) < 0.02)
+
         let reader = try DiarizationPCMWindowReader(url: url)
         var end = 0.0
         var count = 0

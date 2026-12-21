@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import SQLite3
 import MuesliCore
 import Testing
 @testable import MuesliNativeApp
@@ -446,6 +447,75 @@ struct MuesliCKSyncEngineTests {
         #expect(batch.recordsToSave.count == 200)
         #expect(batch.staleChanges.isEmpty)
         #expect(try store.textRecordsNeedingSync(limit: 201).count == 201)
+    }
+
+    @Test("a failed settings save does not block notes and transcripts")
+    func settingsFailureDoesNotBlockText() async throws {
+        let store = try makeStore()
+        let endedAt = Date(timeIntervalSince1970: 1_770_000_000)
+        _ = try store.insertDictation(
+            text: "Older local text",
+            durationSeconds: 2,
+            startedAt: endedAt.addingTimeInterval(-2),
+            endedAt: endedAt
+        )
+        let local = try #require(try store.textRecordsNeedingSync().first)
+        let text = makeCloudRecord(from: local, updatedAt: local.updatedAt.addingTimeInterval(60), text: "Newer server text")
+        let word = CustomWord(word: "Kubernetes")
+        let setting = MuesliICloudSyncEngine.settingsCloudRecord(from: SyncSettingsItem(
+            itemType: .vocabulary,
+            itemID: SettingsSyncContract.vocabularyItemID(word.id),
+            payload: SettingsSyncContract.payload(known: SettingsSyncContract.vocabularyFields(word), base: nil),
+            createdAt: endedAt,
+            updatedAt: endedAt,
+            isDeleted: false
+        ))
+        try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.databasePath().path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "DROP TABLE settings_sync_items", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let coordinator = MuesliCKSyncEngine(store: store)
+
+        try await coordinator.handleFetchedRecords([setting, text], state: TestCKSyncPendingState([]))
+
+        #expect(try store.textRecordForSync(recordName: local.id)?.text == "Newer server text")
+        // Settings are read again on the next sync.
+        #expect(try store.cloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey) == nil)
+    }
+
+    @Test("a failed note save does not skip settings in the same fetch")
+    func textFailureDoesNotSkipSettings() async throws {
+        let store = try makeStore()
+        let endedAt = Date(timeIntervalSince1970: 1_770_000_000)
+        _ = try store.insertDictation(
+            text: "Older local text",
+            durationSeconds: 2,
+            startedAt: endedAt.addingTimeInterval(-2),
+            endedAt: endedAt
+        )
+        let local = try #require(try store.textRecordsNeedingSync().first)
+        let text = makeCloudRecord(from: local, updatedAt: local.updatedAt.addingTimeInterval(60), text: "Newer server text")
+        let word = CustomWord(word: "Kubernetes")
+        let setting = MuesliICloudSyncEngine.settingsCloudRecord(from: SyncSettingsItem(
+            itemType: .vocabulary,
+            itemID: SettingsSyncContract.vocabularyItemID(word.id),
+            payload: SettingsSyncContract.payload(known: SettingsSyncContract.vocabularyFields(word), base: nil),
+            createdAt: endedAt,
+            updatedAt: endedAt,
+            isDeleted: false
+        ))
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.databasePath().path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "DROP TABLE dictations", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let coordinator = MuesliCKSyncEngine(store: store)
+
+        await #expect(throws: (any Error).self) {
+            try await coordinator.handleFetchedRecords([text, setting], state: TestCKSyncPendingState([]))
+        }
+
+        #expect(try store.settingsItemForSync(recordName: setting.recordID.recordName) != nil)
     }
 
     @Test("newer fetched server record replaces local row and pending save")

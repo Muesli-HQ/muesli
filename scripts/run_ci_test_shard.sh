@@ -46,6 +46,7 @@ case "${shard}" in
       MuesliCKSyncEngineTests
       ICloudContainerResolutionTests
       ICloudSyncStateScopeTests
+      SettingsSyncTests
       MuesliBridgeDeviceIdentityTests
       MuesliBridgeDeviceRefreshPolicyTests
       ICloudBridgeAppStateTests
@@ -110,6 +111,7 @@ case "${shard}" in
       BodhanBackendTests
       BodhanArtifactValidationTests
       BodhanLifecycleTests
+      BodhanMetalDecoderTests
       DictationBackendPreparationTests
       BufferedTranscriptionBackendIntegrationTests
       ContributionMilestoneTests
@@ -117,6 +119,8 @@ case "${shard}" in
       AutoTypeHistoryTests
       AutoTypeSetupGuideLayoutTests
       AutoTypeModelComparisonTests
+      AutoTypeInputMethodInstallTests
+      AutoTypeModelDeletionTests
     )
     ;;
   dictation-transcription)
@@ -175,7 +179,11 @@ case "${shard}" in
       MuesliCleanupV2Tests
       ManagedCleanupV12Tests
       CleanupMLXEvaluationTests
+      PromptLookupDecodingTests
+      Qwen35MetalTests
+      LFM3MetalTests
       CleanupModelUpdateTests
+      DictationModelUpdateTests
       QwenMLXDownloadTests
       GemmaAudioEvaluationTests
       GemmaAudioEndToEndTests
@@ -210,6 +218,7 @@ case "${shard}" in
       DiarizerPreloadCoordinationTests
       PasteControllerTests
       PasteShortcutTests
+      PasteTargetProbeTests
       DictationPasteSpacingPolicyTests
       DictationPasteSpacingTests
       DictationAppFormattingTests
@@ -227,8 +236,10 @@ case "${shard}" in
       Qwen3PostProcessingOutputCleanerTests
       InferenceGateTests
       BackendOptionTests
+      MuesliProASRPerformanceTests
       OpenAIDictationProviderTests
       OpenRouterTranscriptionClientTests
+      GeminiProviderTests
       SummaryModelPresetTests
       HotkeyMonitorTests
       PushToTalkEnablementPolicyTests
@@ -259,6 +270,7 @@ case "${shard}" in
       AudioAttributionServiceTests
       CameraActivityMonitorTests
       MicrophoneActivityMonitorTests
+      AudioFileImportBatchTests
       AudioFileImportControllerTests
       MeetingHookIntegrationTests
       # Spawns /bin/sh hooks, including a 1 s timeout kill.
@@ -290,7 +302,12 @@ case "${shard}" in
       DiagnosticIncidentTests
       DictationAudioRouteControllerTests
       MeetingContactIdentityTests
+      MeetingContactIndexTests
       MeetingContactResolverTests
+      ActiveSpeakerHighlightDetectorTests
+      SpeakerNameResolverTests
+      MeetingSpeakerAttributionStoreTests
+      MeetingSpeakerIntegrationTests
       MeetingDetectorTests
       MeetingParticipantStoreTests
       MeetingProcessingStageTests
@@ -358,6 +375,10 @@ case "${shard}" in
       CalendarPermissionStateTests
       DisabledCalendarFilterTests
       GoogleCalendarTests
+      CalendarMenuPresentationTests
+      CalendarMenuActionTests
+      CalendarInviteDocumentTests
+      CalendarDocumentTitleResolverTests
       UpcomingMeetingsWindowTests
       MeetingTitleLayoutTests
       # Builds offscreen NSPanels; kept out of core's concurrent NSApp.windows
@@ -436,6 +457,40 @@ started=$SECONDS
 test_status=0
 swift test "${args[@]}" --skip-build --xunit-output "$results/results.xml" || test_status=$?
 printf '%d %d\n' "$prepare_seconds" "$((SECONDS-started))" > "$results/timing.txt"
+python3 - "$shard" "$results/results.xml" <<'PY' || true
+import os
+import sys
+import xml.etree.ElementTree as ET
+
+shard, xml_path = sys.argv[1], sys.argv[2]
+if not os.path.isfile(xml_path):
+    sys.exit(0)
+cases = []
+for tc in ET.parse(xml_path).iter("testcase"):
+    try:
+        secs = float(tc.attrib.get("time", "0") or 0.0)
+    except ValueError:
+        secs = 0.0
+    cls = tc.attrib.get("classname", "")
+    name = tc.attrib.get("name", "")
+    cases.append((secs, f"{cls}.{name}" if cls else name))
+if not cases:
+    sys.exit(0)
+cases.sort(reverse=True)
+total = sum(s for s, _ in cases)
+top = cases[:10]
+print(f"Top {len(top)} slowest tests in {shard} ({len(cases)} cases, {total:.1f}s sum):")
+for secs, label in top:
+    print(f"  {secs:6.2f}s  {label}")
+summary = os.environ.get("GITHUB_STEP_SUMMARY")
+if summary:
+    with open(summary, "a", encoding="utf-8") as out:
+        out.write(f"\n<details><summary>Slowest tests in <code>{shard}</code> ({len(cases)} cases, {total:.1f}s sum)</summary>\n\n")
+        out.write("| Time | Test |\n| ---: | :--- |\n")
+        for secs, label in top:
+            out.write(f"| {secs:.2f}s | `{label}` |\n")
+        out.write("\n</details>\n")
+PY
 # Discover after execution so the hosted core hang sampler attaches to the
 # test process, rather than the short-lived discovery helper.
 swift test "${build_args[@]}" --skip-build list > "$results/discovery.txt"

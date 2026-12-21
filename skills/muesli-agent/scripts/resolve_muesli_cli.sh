@@ -29,31 +29,6 @@ for arg in "$@"; do
 done
 
 support_dir="$HOME/Library/Application Support/MuesliDev$lane"
-run_cli() {
-  local cli="$1"
-  shift
-  [[ -x "$cli" ]] || { echo "Missing development CLI: $cli" >&2; exit 1; }
-  exec env MUESLI_DB_PATH="$support_dir/muesli.db" MUESLI_SUPPORT_DIR="$support_dir" "$cli" "$@"
-}
-
-if [[ -n "$lane" ]]; then
-  run_cli "/Applications/MuesliDev$lane.app/Contents/MacOS/muesli-cli" "$@"
-fi
-
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
-source "$repo_root/scripts/muesli_spm_cache.sh"
-build_dirs=()
-if ! muesli_spm_scratch_disabled; then
-  channel="$(muesli_worktree_spm_scratch_channel dev "$repo_root")"
-  build_dirs+=("$(muesli_resolve_spm_scratch_path "$channel")")
-fi
-build_dirs+=("$repo_root/native/MuesliNative/.build")
-for dir in "${build_dirs[@]}"; do
-  for config in debug release; do
-    if [[ -x "$dir/$config/muesli-cli" ]]; then
-      run_cli "$dir/$config/muesli-cli" "$@"
-    fi
-  done
-done
-
-run_cli /Applications/MuesliDev.app/Contents/MacOS/muesli-cli "$@"
+cli="/Applications/MuesliDev$lane.app/Contents/MacOS/muesli-cli"
+[[ -x "$cli" ]] || { echo "Missing development CLI: $cli" >&2; exit 1; }
+exec env MUESLI_DB_PATH="$support_dir/muesli.db" MUESLI_SUPPORT_DIR="$support_dir" "$cli" "$@"

@@ -412,7 +412,7 @@ actor BodhanTranscriber {
             "endedWithEOS": result.endedWithEOS,
             "decoderRuntime": result.decoderRuntime,
             "encoderAsset": result.encoderAsset, "decoderWeightPrecision": result.decoderWeightPrecision,
-            "encoderPolicy": result.encoderPolicy, "decoderAsset": result.decoderRuntime == "mlx" ? "decoder.safetensors" : (ProcessInfo.processInfo.environment["MUESLI_BODHAN_DECODER_ASSET"] ?? "decoder"),
+            "encoderPolicy": result.encoderPolicy, "decoderAsset": (result.decoderRuntime == "mlx" || result.decoderRuntime == "metal") ? "decoder.safetensors" : (ProcessInfo.processInfo.environment["MUESLI_BODHAN_DECODER_ASSET"] ?? "decoder"),
             "threadQoS": result.threadQoS, "thermalState": result.thermalState,
             "lowPowerMode": result.lowPowerMode, "onMainThread": result.onMainThread,
             "encoderSpecialized": result.encoderSpecialized,
