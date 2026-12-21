@@ -112,7 +112,7 @@ Replaces **Muesli.app** using the same local library and account settings.
 - Existing local meetings and settings stay in place. Back up before trying an alpha.
 - Updates come from the alpha feed; stable installations remain on their own feed.
 - Leaving alpha requires a compatible stable build. Do not downgrade a migrated library.
-- Download links are public; sharing access is enforced separately by the backend.
+- This prerelease and its download link are public.
 EOF
 )"
 
@@ -135,12 +135,11 @@ echo "  Tests passed."
 # --- Step 2: Build and sign ---
 echo "[2/10] Building and signing (version: ${VERSION})..."
 ALPHA_BUILD_ENV+=(
-  MUESLI_BUILD_VERSION="$VERSION"
   "${BUILD_ENV[@]}"
   MUESLI_SIGN_IDENTITY="$SIGN_IDENTITY"
   MUESLI_PROVISIONING_PROFILE="$PROVISIONING_PROFILE"
 )
-env "${ALPHA_BUILD_ENV[@]}" "$ROOT/scripts/build_native_app.sh" > /dev/null
+env "${ALPHA_BUILD_ENV[@]}" "$ROOT/scripts/build_native_app.sh" release
 echo "  Staged at $APP_DIR"
 python3 "$ROOT/scripts/verify_alpha_bundle.py" "$APP_DIR" "$VERSION"
 "$ROOT/scripts/verify_signed_cloud_entitlements.sh" "$APP_DIR" Production com.muesli.app iCloud.com.mueslihq.muesli production
@@ -232,6 +231,8 @@ printf '%s\n' "$RELEASE_NOTES" | python3 "$ROOT/scripts/update_appcast_release_n
 python3 "$ROOT/scripts/merge_appcast_item.py" \
   --existing "$ROOT/docs/appcast-alpha.xml" --generated "$GENERATED_APPCAST" \
   --version "$ALPHA_BUILD_VERSION" --output "$CANDIDATE_APPCAST"
+python3 "$ROOT/scripts/validate_alpha_feed.py" \
+  --alpha "$CANDIDATE_APPCAST" --stable "$ROOT/docs/appcast.xml"
 "$ROOT/scripts/verify_update_flow.sh" --appcast "$CANDIDATE_APPCAST" \
   --version "$ALPHA_BUILD_VERSION" --short-version "$VERSION" --artifact-version "$VERSION" --dmg "$DMG_PATH" --feed-url "$ALPHA_FEED_URL" \
   --require-release-notes --require-notarized

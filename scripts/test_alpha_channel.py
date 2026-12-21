@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from validate_alpha_feed import validate
-from merge_appcast_item import merge_appcast_item
+from merge_appcast_item import INSERTION_MARKER, merge_appcast_item
 from xml.etree import ElementTree as ET
 from verify_alpha_bundle import verify, FEED, EDKEY
 
@@ -46,7 +46,8 @@ class AlphaChannelTests(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertNotEqual(self.plan(version).returncode, 0)
 
-    def test_feeds_are_separate_and_alpha_starts_empty(self):
+    def test_feed_isolation(self):
+        validate(ROOT / "docs/appcast-alpha.xml", ROOT / "docs/appcast.xml")
         alpha = ET.parse(ROOT / "docs/appcast-alpha.xml").getroot()
         self.assertEqual(alpha.findtext("channel/link"), FEED)
         # An empty feed is valid before first publication; entries are alpha-only later.
@@ -54,7 +55,8 @@ class AlphaChannelTests(unittest.TestCase):
         for item in alpha.findall("channel/item"):
             self.assertIn("-alpha.", item.findtext("s:shortVersionString", namespaces=ns))
         for item in ET.parse(ROOT / "docs/appcast.xml").findall("channel/item"):
-            self.assertNotIn("-alpha.", item.findtext("s:version", namespaces=ns))
+            self.assertNotIn("-alpha.", item.findtext("s:shortVersionString", "", ns))
+            self.assertNotRegex(item.findtext("s:version", "", ns), r"a[0-9]+$")
 
     def test_alpha_feed_history_and_version_guards(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -62,7 +64,11 @@ class AlphaChannelTests(unittest.TestCase):
             alpha = temp / "alpha.xml"
             stable = temp / "stable.xml"
             generated = temp / "generated.xml"
-            alpha.write_bytes((ROOT / "docs/appcast-alpha.xml").read_bytes())
+            # Keep this history independent of any real releases in the feed.
+            alpha.write_text(
+                '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                f'<channel><link>{FEED}</link>\n{INSERTION_MARKER}</channel></rss>'
+            )
             stable.write_text('<rss xmlns:s="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item><s:version>0.8.6</s:version></item></channel></rss>')
             validate(alpha, stable, "0.8.7-alpha.1")
             with self.assertRaises(ValueError):
