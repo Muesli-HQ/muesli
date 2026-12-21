@@ -45,7 +45,9 @@ Docs-only and metadata-only `merge_group` batches skip `build_release` and
 avoid adding 35+ minutes of cold release compilation to every PR iteration;
 `ci-gate` still fails closed when `build_release` or `test (native)` is
 required. Self-hosted `self-host` M5 PRs continue to run release compilation on
-every ready PR via `pr-macos.yml`.
+every ready PR via `pr-macos.yml`, and `merge_group` batches also run release
+compilation plus all native checks on the private M5 via `merge-queue-macos.yml`
+when both `M5_CI_ENABLED=true` and `M5_MERGE_QUEUE_ENABLED=true` are set.
 
 ## Accelerate a selected PR
 
@@ -184,6 +186,14 @@ The private workflow runs the core and dictation/transcription shards under
 `caffeinate -du` to wake the display and hold it awake until each shard exits.
 Between those steps the display can sleep normally.
 Only after configuration, enable the repository variable M5_CI_ENABLED=true.
+To also route `pHequals7`-triggered Merge Queue (`merge_group`) batches on
+`refs/heads/gh-readonly-queue/main/*` to the private M5 (always running release
+compilation plus all test shards, AI Elements, and CLI smoke checks via
+`merge-queue-macos.yml`), install `merge-queue-macos.yml` in
+`Muesli-HQ/muesli-private-ci` on `main` and then set
+`M5_MERGE_QUEUE_ENABLED=true`. Pushes to `main` remain on GitHub-hosted runners
+so hosted release caches stay warm. Set `M5_MERGE_QUEUE_ENABLED=false` to fall
+back immediately to GitHub-hosted Merge Queue runs.
 An offline runner can queue work; removal of the label replaces the public
 check, and already-running private tests can be cancelled in private Actions.
 The gate requires success for the current attempt and merge SHA. Use the
