@@ -2113,16 +2113,144 @@ struct LiveDictationTextTargetTests {
         #expect(editor.selections == 1)
     }
 
-    @Test func canvasEditorKindRecognizesGoogleWorkspaceEditorsOnly() {
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/document/d/abc123/edit?tab=t.0#heading=h.1") == .googleDocs)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/spreadsheets/d/xyz/edit#gid=0") == .googleSheets)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/presentation/d/pqr/edit#slide=id.p") == .googleSlides)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "  https://DOCS.GOOGLE.COM/document/d/abc/edit  ") == .googleDocs)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/forms/d/abc/viewform") == nil)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://google.com/document/d/abc") == nil)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "about:blank") == nil)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "file:///tmp/document/a") == nil)
-        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: nil) == nil)
+    @Test func canvasWebSurfaceModeRecognizesKnownCanvasWebEditors() {
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://docs.google.com/document/d/abc123/edit?tab=t.0#heading=h.1") == .document)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://docs.google.com/spreadsheets/d/xyz/edit#gid=0") == .spreadsheetCell)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://docs.google.com/presentation/d/pqr/edit#slide=id.p") == .document)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://docs.google.com/drawings/d/drw/edit") == .document)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "  https://DOCS.GOOGLE.COM/document/d/abc/edit  ") == .document)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://word.cloud.microsoft/open/onedrive/doc") == .document)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://powerpoint.cloud.microsoft/open/onedrive/deck") == .document)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://excel.cloud.microsoft/open/onedrive/sheet") == .spreadsheetCell)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://excel.office.com/open/book") == .spreadsheetCell)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://docs.google.com/forms/d/abc/viewform") == nil)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "https://google.com/document/d/abc") == nil)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "about:blank") == nil)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: "file:///tmp/document/a") == nil)
+        #expect(LiveDictationTextTarget.canvasWebSurfaceMode(forURL: nil) == nil)
+    }
+
+    @Test func matchCanvasSurfaceSupportsAnyCanvasWebOrNativeUIWithoutHijackingTierOneOrChrome() {
+        func ctx(
+            role: String? = "AXTextArea",
+            subrole: String? = "",
+            roleDescription: String? = nil,
+            bundleIdentifier: String? = "com.google.Chrome",
+            isInWebArea: Bool = true,
+            isInBlankIframeWebArea: Bool = false,
+            webURL: String? = "https://canvas-app.example.com/doc/1",
+            isEditable: Bool = false,
+            supportsAXReplacement: Bool = false,
+            hasReadableAXValue: Bool = false,
+            axValueIsEmpty: Bool = true,
+            hasFocusedWindow: Bool = true
+        ) -> LiveDictationTextTarget.CanvasCaptureContext {
+            .init(
+                role: role,
+                subrole: subrole,
+                roleDescription: roleDescription,
+                bundleIdentifier: bundleIdentifier,
+                isInWebArea: isInWebArea,
+                isInBlankIframeWebArea: isInBlankIframeWebArea,
+                webURL: webURL,
+                isEditable: isEditable,
+                supportsAXReplacement: supportsAXReplacement,
+                hasReadableAXValue: hasReadableAXValue,
+                axValueIsEmpty: axValueIsEmpty,
+                hasFocusedWindow: hasFocusedWindow
+            )
+        }
+
+        // Known canvas web editors (even when AX reports a healthy-looking proxy).
+        let docs = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            webURL: "https://docs.google.com/document/d/abc/edit",
+            supportsAXReplacement: true,
+            hasReadableAXValue: true,
+            axValueIsEmpty: false
+        ))
+        #expect(docs == .init(mode: .document, reason: "known_canvas_web_editor", requiresWebArea: true, pageIdentifier: "docs.google.com/document/d/abc/edit"))
+
+        let excelWeb = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            webURL: "https://excel.cloud.microsoft/open/book",
+            supportsAXReplacement: true,
+            hasReadableAXValue: true,
+            axValueIsEmpty: false
+        ))
+        #expect(excelWeb == .init(mode: .spreadsheetCell, reason: "known_canvas_web_editor", requiresWebArea: true, pageIdentifier: "excel.cloud.microsoft/open/book"))
+
+        // Arbitrary third-party web app using a hidden about:blank iframe proxy.
+        let blankProxy = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            isInBlankIframeWebArea: true,
+            webURL: "https://canvas-app.example.com/doc/1",
+            supportsAXReplacement: true,
+            hasReadableAXValue: true,
+            axValueIsEmpty: true
+        ))
+        #expect(blankProxy == .init(mode: .document, reason: "blank_iframe_proxy", requiresWebArea: true, pageIdentifier: "canvas-app.example.com/doc/1"))
+
+        // Generic unreadable text proxy on web (Figma/Canva/Miro/Flutter Web).
+        let webUnreadable = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            role: "AXTextArea",
+            webURL: "https://figma.com/file/xyz/Design"
+        ))
+        #expect(webUnreadable == .init(mode: .document, reason: "unreadable_text_role", requiresWebArea: true, pageIdentifier: "figma.com/file/xyz/Design"))
+
+        // Generic unreadable text proxy in a native app (JetBrains/Qt/custom editor).
+        let nativeUnreadable = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            role: "AXTextArea",
+            bundleIdentifier: "com.jetbrains.intellij",
+            isInWebArea: false,
+            webURL: nil
+        ))
+        #expect(nativeUnreadable == .init(mode: .document, reason: "unreadable_text_role", requiresWebArea: false, pageIdentifier: nil))
+
+        // AXEditable custom surface & explicit canvas roles.
+        let editableGroup = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            role: "AXGroup",
+            isEditable: true
+        ))
+        #expect(editableGroup?.mode == .document)
+        #expect(editableGroup?.reason == "ax_editable_surface")
+
+        let axCanvas = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            role: "AXCanvas",
+            bundleIdentifier: "com.example.DesignApp",
+            isInWebArea: false,
+            webURL: nil
+        ))
+        #expect(axCanvas == .init(mode: .document, reason: "canvas_role", requiresWebArea: false, pageIdentifier: nil))
+
+        let layoutArea = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            role: "AXLayoutArea",
+            bundleIdentifier: "com.example.BoardApp",
+            isInWebArea: false,
+            webURL: nil
+        ))
+        #expect(layoutArea?.reason == "canvas_role")
+
+        // Native spreadsheet table (Numbers / Excel).
+        let numbers = LiveDictationTextTarget.matchCanvasSurface(ctx(
+            role: "AXTable",
+            bundleIdentifier: "com.apple.iWork.Numbers",
+            isInWebArea: false,
+            webURL: nil
+        ))
+        #expect(numbers == .init(mode: .spreadsheetCell, reason: "spreadsheet_surface", requiresWebArea: false, pageIdentifier: nil))
+
+        // Healthy Tier-1 AX editors are never hijacked.
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(
+            supportsAXReplacement: true,
+            hasReadableAXValue: true,
+            axValueIsEmpty: false
+        )) == nil)
+
+        // Non-editable webpages, Finder desktop, chrome controls, and secure fields return nil.
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(role: "AXWebArea", webURL: "https://youtube.com/watch?v=1")) == nil)
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(role: "AXGroup", webURL: "https://mail.google.com/mail/u/0/#inbox")) == nil)
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(role: "AXGroup", bundleIdentifier: "com.apple.finder", isInWebArea: false, webURL: nil, hasFocusedWindow: false)) == nil)
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(role: "AXButton")) == nil)
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(role: "AXWindow")) == nil)
+        #expect(LiveDictationTextTarget.matchCanvasSurface(ctx(role: "AXTextField", subrole: "AXSecureTextField")) == nil)
     }
 
     @Test func normalizedCanvasPageIdentifierStripsQueryAndFragment() {
@@ -2144,6 +2272,8 @@ struct LiveDictationTextTargetTests {
         #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXMenuItem", subrole: ""))
         #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXLink", subrole: ""))
         #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXTab", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXWindow", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXSheet", subrole: ""))
         #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXTextField", subrole: "AXSecureTextField"))
         #expect(!LiveDictationTextTarget.isEligibleCanvasRole(nil, subrole: ""))
     }
@@ -2159,7 +2289,7 @@ struct LiveDictationTextTargetTests {
             transport: .appendOnlyCanvas
         )
         access.appendOnlyOperations = .init(
-            canvasKind: .googleDocs,
+            surfaceMode: .document,
             append: { delta, allowNewlines, validate, _ in
                 guard await validate() else { return false }
                 appended.append((delta, allowNewlines))
@@ -2168,7 +2298,7 @@ struct LiveDictationTextTargetTests {
         )
         let target = try #require(LiveDictationTextTarget(access: access, onDiagnostic: { diagnostics.append($0) }))
         #expect(target.isAppendOnly)
-        #expect(target.canvasKind == .googleDocs)
+        #expect(target.canvasMode == .document)
         #expect(await target.update(committedText: "Hello", tail: ""))
         #expect(await target.update(committedText: "Hello", tail: ""))
         #expect(await target.update(committedText: "Hello world\nLive line", tail: ""))
@@ -2190,7 +2320,7 @@ struct LiveDictationTextTargetTests {
             transport: .appendOnlyCanvas
         )
         access.appendOnlyOperations = .init(
-            canvasKind: .googleSheets,
+            surfaceMode: .spreadsheetCell,
             append: { delta, allowNewlines, validate, _ in
                 guard await validate() else { return false }
                 appended.append((delta, allowNewlines))
@@ -2221,7 +2351,7 @@ struct LiveDictationTextTargetTests {
             transport: .appendOnlyCanvas
         )
         access.appendOnlyOperations = .init(
-            canvasKind: .googleSlides,
+            surfaceMode: .document,
             append: { delta, _, _, _ in
                 appended.append(delta)
                 return true
@@ -2236,6 +2366,32 @@ struct LiveDictationTextTargetTests {
         #expect(diagnostics.contains("user_pointer_input"))
         #expect(!(await target.update(committedText: "Slide title", tail: "")))
         #expect(appended == ["Slide"])
+    }
+
+    @Test func appendOnlyCanvasRechecksLeaseAfterAppendCompletes() async throws {
+        var diagnostics: [String] = []
+        var targetBox: LiveDictationTextTarget?
+        var access = LiveDictationTextTarget.Access(
+            snapshot: { nil },
+            isFocused: { true },
+            select: { _ in false },
+            replaceSelection: { _ in false },
+            transport: .appendOnlyCanvas
+        )
+        access.appendOnlyOperations = .init(
+            surfaceMode: .document,
+            append: { _, _, _, _ in
+                targetBox?.focusTargetDidDepart(reason: "user_pointer_input")
+                return true
+            }
+        )
+        let target = try #require(LiveDictationTextTarget(access: access, onDiagnostic: { diagnostics.append($0) }))
+        targetBox = target
+        let ok = await target.finish(text: "Final text")
+        #expect(!ok)
+        #expect(target.isSuspended)
+        #expect(!target.hasInsertedText)
+        #expect(!diagnostics.contains("canvas_append_acknowledged:characters=10"))
     }
 
     @Test func appendOnlyCanvasPartitionSplitsPhysicalASCIIAndNonASCIIRuns() {

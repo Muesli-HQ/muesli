@@ -102,26 +102,173 @@ final class LiveDictationTextTarget {
         case appendOnlyCanvas
     }
 
-    enum CanvasEditorKind: String, Equatable, Sendable {
-        case googleDocs = "google_docs"
-        case googleSheets = "google_sheets"
-        case googleSlides = "google_slides"
+    enum CanvasSurfaceMode: String, Equatable, Sendable {
+        case document
+        case spreadsheetCell = "spreadsheet_cell"
     }
 
-    nonisolated static func canvasEditorKind(forURL rawURL: String?) -> CanvasEditorKind? {
+    struct CanvasCaptureContext: Equatable, Sendable {
+        let role: String?
+        let subrole: String?
+        let roleDescription: String?
+        let bundleIdentifier: String?
+        let isInWebArea: Bool
+        let isInBlankIframeWebArea: Bool
+        let webURL: String?
+        let isEditable: Bool
+        let supportsAXReplacement: Bool
+        let hasReadableAXValue: Bool
+        let axValueIsEmpty: Bool
+        let hasFocusedWindow: Bool
+    }
+
+    struct CanvasSurfaceMatch: Equatable, Sendable {
+        let mode: CanvasSurfaceMode
+        let reason: String
+        let requiresWebArea: Bool
+        let pageIdentifier: String?
+    }
+
+    nonisolated static func canvasWebSurfaceMode(forURL rawURL: String?) -> CanvasSurfaceMode? {
         guard let rawURL else { return nil }
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              url.host?.lowercased() == "docs.google.com" else {
+              let host = url.host?.lowercased() else {
             return nil
         }
         let path = url.path
-        if path.hasPrefix("/document/") { return .googleDocs }
-        if path.hasPrefix("/spreadsheets/") { return .googleSheets }
-        if path.hasPrefix("/presentation/") { return .googleSlides }
+        if host == "docs.google.com" {
+            if path.hasPrefix("/spreadsheets/") { return .spreadsheetCell }
+            if path.hasPrefix("/document/") || path.hasPrefix("/presentation/") || path.hasPrefix("/drawings/") {
+                return .document
+            }
+            return nil
+        }
+        if host == "excel.cloud.microsoft" || host == "excel.office.com" {
+            return .spreadsheetCell
+        }
+        if host == "word.cloud.microsoft" || host == "powerpoint.cloud.microsoft" {
+            return .document
+        }
+        return nil
+    }
+
+    private nonisolated static func isCanvasTextInputRole(role: String?, subrole: String?) -> Bool {
+        if let role, [kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String].contains(role) {
+            return true
+        }
+        return subrole == (kAXSearchFieldSubrole as String)
+    }
+
+    private nonisolated static let explicitCanvasRoleDescriptions: Set<String> = [
+        "canvas",
+        "drawing area",
+        "layout area",
+        "text editor",
+        "code editor",
+        "spreadsheet",
+    ]
+
+    private nonisolated static func isExplicitCanvasRole(role: String?, subrole: String?, roleDescription: String?) -> Bool {
+        if role == "AXCanvas" || role == (kAXLayoutAreaRole as String) || subrole == "AXCanvas" {
+            return true
+        }
+        if let description = roleDescription?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           explicitCanvasRoleDescriptions.contains(description) {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func isSpreadsheetCanvasSurface(_ context: CanvasCaptureContext) -> Bool {
+        if canvasWebSurfaceMode(forURL: context.webURL) == .spreadsheetCell {
+            return true
+        }
+        if PasteTargetProbe.isSpreadsheetTable(
+            role: context.role,
+            bundleID: context.bundleIdentifier,
+            focusedWindow: context.hasFocusedWindow
+        ) {
+            return true
+        }
+        if context.role == (kAXCellRole as String), PasteTargetProbe.isSpreadsheetApp(context.bundleIdentifier) {
+            return true
+        }
+        if context.role == (kAXTableRole as String),
+           context.roleDescription?.lowercased().contains("spreadsheet") == true {
+            return true
+        }
+        return false
+    }
+
+    /// Classifies whether a focused web or native surface should use the
+    /// append-only canvas transport. Healthy Tier-1 AX editors always return
+    /// `nil` unless they are known broken-readback canvas proxies.
+    nonisolated static func matchCanvasSurface(_ context: CanvasCaptureContext) -> CanvasSurfaceMatch? {
+        guard context.hasFocusedWindow,
+              !PasteTargetProbe.isFinderDesktop(bundleID: context.bundleIdentifier, focusedWindow: context.hasFocusedWindow),
+              isEligibleCanvasRole(context.role, subrole: context.subrole) else {
+            return nil
+        }
+        let pageID = context.isInWebArea ? normalizedCanvasPageIdentifier(forURL: context.webURL) : nil
+        // Branch 1: pre-Tier-1 interception for broken-readback web proxies.
+        if context.isInWebArea, let webMode = canvasWebSurfaceMode(forURL: context.webURL) {
+            return CanvasSurfaceMatch(
+                mode: webMode,
+                reason: "known_canvas_web_editor",
+                requiresWebArea: true,
+                pageIdentifier: pageID
+            )
+        }
+        if context.isInWebArea,
+           context.isInBlankIframeWebArea,
+           (isCanvasTextInputRole(role: context.role, subrole: context.subrole) || context.isEditable),
+           (!context.hasReadableAXValue || context.axValueIsEmpty || !context.supportsAXReplacement) {
+            return CanvasSurfaceMatch(
+                mode: isSpreadsheetCanvasSurface(context) ? .spreadsheetCell : .document,
+                reason: "blank_iframe_proxy",
+                requiresWebArea: true,
+                pageIdentifier: pageID
+            )
+        }
+        // Never hijack healthy Tier-1 AX editors.
+        guard !context.supportsAXReplacement else { return nil }
+        // Branch 2: general fallback for unreadable/unwritable canvas & custom UIs.
+        if isSpreadsheetCanvasSurface(context) {
+            return CanvasSurfaceMatch(
+                mode: .spreadsheetCell,
+                reason: "spreadsheet_surface",
+                requiresWebArea: context.isInWebArea,
+                pageIdentifier: pageID
+            )
+        }
+        if isCanvasTextInputRole(role: context.role, subrole: context.subrole) {
+            return CanvasSurfaceMatch(
+                mode: .document,
+                reason: "unreadable_text_role",
+                requiresWebArea: context.isInWebArea,
+                pageIdentifier: pageID
+            )
+        }
+        if context.isEditable {
+            return CanvasSurfaceMatch(
+                mode: .document,
+                reason: "ax_editable_surface",
+                requiresWebArea: context.isInWebArea,
+                pageIdentifier: pageID
+            )
+        }
+        if isExplicitCanvasRole(role: context.role, subrole: context.subrole, roleDescription: context.roleDescription) {
+            return CanvasSurfaceMatch(
+                mode: .document,
+                reason: "canvas_role",
+                requiresWebArea: context.isInWebArea,
+                pageIdentifier: pageID
+            )
+        }
         return nil
     }
 
@@ -155,6 +302,10 @@ final class LiveDictationTextTarget {
         kAXMenuRole as String,
         kAXMenuBarRole as String,
         kAXToolbarRole as String,
+        kAXWindowRole as String,
+        kAXSheetRole as String,
+        kAXSplitGroupRole as String,
+        kAXScrollBarRole as String,
         "AXLink",
         "AXTab",
         "AXTabGroup",
@@ -231,7 +382,7 @@ final class LiveDictationTextTarget {
             var currentProcessStatus: () -> FocusStatus = { .focused }
         }
         struct AppendOnlyOperations {
-            let canvasKind: CanvasEditorKind
+            let surfaceMode: CanvasSurfaceMode
             let append: (_ delta: String, _ allowNewlines: Bool, _ validate: @escaping () async -> Bool, _ onDiagnostic: @escaping (String) -> Void) async -> Bool
         }
         var asyncOperations: AsyncOperations? = nil
@@ -304,7 +455,7 @@ final class LiveDictationTextTarget {
     private(set) var applicationName: String?
     private(set) var bundleIdentifier: String?
     var isAppendOnly: Bool { access.transport == .appendOnlyCanvas }
-    var canvasKind: CanvasEditorKind? { access.appendOnlyOperations?.canvasKind }
+    var canvasMode: CanvasSurfaceMode? { access.appendOnlyOperations?.surfaceMode }
 
     isolated deinit {
         // AXObserver uses an unretained callback context. Remove its run-loop
@@ -367,8 +518,11 @@ final class LiveDictationTextTarget {
         target.applicationName = native.application.localizedName
         target.bundleIdentifier = native.application.bundleIdentifier
         onDiagnostic("transport:\(native.transport.rawValue)")
-        if let canvasKind = native.canvasKind {
-            onDiagnostic("canvas_kind:\(canvasKind.rawValue)")
+        if let canvasMode = native.canvasMode {
+            onDiagnostic("canvas_mode:\(canvasMode.rawValue)")
+        }
+        if let canvasMatchReason = native.canvasMatchReason {
+            onDiagnostic("canvas_reason:\(canvasMatchReason)")
         }
         guard await native.observeChanges(
             isDictationHotkeyEvent: isDictationHotkeyEvent,
@@ -403,10 +557,10 @@ final class LiveDictationTextTarget {
     func update(committedText: String, tail: String) async -> Bool {
         guard !isFinishing, await acquireOperation() else { return false }
         defer { releaseOperation() }
-        let normalizeForSheets = access.transport == .appendOnlyCanvas
-            && access.appendOnlyOperations?.canvasKind == .googleSheets
-        let committedText = normalizeForSheets ? Self.normalizeCanvasLineBreaks(committedText) : committedText
-        let tail = normalizeForSheets ? Self.normalizeCanvasLineBreaks(tail) : tail
+        let normalizeForCell = access.transport == .appendOnlyCanvas
+            && access.appendOnlyOperations?.surfaceMode == .spreadsheetCell
+        let committedText = normalizeForCell ? Self.normalizeCanvasLineBreaks(committedText) : committedText
+        let tail = normalizeForCell ? Self.normalizeCanvasLineBreaks(tail) : tail
         guard committedText.utf16.starts(with: frozenCommittedText.utf16) else {
             return suspend("committed_prefix_changed")
         }
@@ -435,7 +589,7 @@ final class LiveDictationTextTarget {
         defer { releaseOperation() }
         let delivered: Bool
         if access.transport == .appendOnlyCanvas, let canvasOps = access.appendOnlyOperations {
-            let allowsNewlines = canvasOps.canvasKind != .googleSheets
+            let allowsNewlines = canvasOps.surfaceMode != .spreadsheetCell
             let normalized = allowsNewlines ? text : Self.normalizeCanvasLineBreaks(text)
             delivered = await performCanvasUpdate(text: normalized, allowNewlines: allowsNewlines)
         } else if let paste = access.paste {
@@ -479,7 +633,7 @@ final class LiveDictationTextTarget {
             guard let canvasOps = access.appendOnlyOperations else {
                 return suspend("canvas_transport_unavailable")
             }
-            let allowsNewlines = canvasOps.canvasKind != .googleSheets
+            let allowsNewlines = canvasOps.surfaceMode != .spreadsheetCell
             let normalized = allowsNewlines ? text : Self.normalizeCanvasLineBreaks(text)
             return await performCanvasUpdate(text: normalized, allowNewlines: allowsNewlines)
         }
@@ -609,6 +763,7 @@ final class LiveDictationTextTarget {
             if isClosed || isSuspended { return false }
             return suspend("canvas_append_failed")
         }
+        guard mutationLeaseIsCurrent() else { return false }
         hasInsertedText = true
         insertedCanvasText = text
         expected = Snapshot(text: text, selection: NSRange(location: text.utf16.count, length: 0))
@@ -1195,7 +1350,9 @@ private final class AccessibilityTarget: @unchecked Sendable {
     let application: NSRunningApplication
     private let element: AXUIElement
     let transport: LiveDictationTextTarget.Transport
-    let canvasKind: LiveDictationTextTarget.CanvasEditorKind?
+    let canvasMode: LiveDictationTextTarget.CanvasSurfaceMode?
+    let canvasMatchReason: String?
+    private let requiresWebArea: Bool
     private let capturedWindow: AXUIElement?
     private let capturedPageID: String?
     private let domClasses: [String]
@@ -1203,7 +1360,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
     @MainActor private var observer: AXObserver?
     @MainActor private var activationObserver: NSObjectProtocol?
     @MainActor private var canvasInputMonitor: Any?
-    @MainActor private var hasEnteredSheetEditMode = false
+    @MainActor private var hasEnteredCellEditMode = false
     @MainActor private var onFocusChange: (() -> Void)?
     @MainActor private var onTextChange: (() -> Void)?
     @MainActor private var onKnownFocusDeparture: ((String) -> Void)?
@@ -1218,7 +1375,9 @@ private final class AccessibilityTarget: @unchecked Sendable {
 
     private init(application: NSRunningApplication, element: AXUIElement, appElement: AXUIElement,
                  transport: LiveDictationTextTarget.Transport, domClasses: [String] = [],
-                 canvasKind: LiveDictationTextTarget.CanvasEditorKind? = nil,
+                 canvasMode: LiveDictationTextTarget.CanvasSurfaceMode? = nil,
+                 canvasMatchReason: String? = nil,
+                 requiresWebArea: Bool = false,
                  capturedWindow: AXUIElement? = nil,
                  capturedPageID: String? = nil) {
         self.application = application
@@ -1226,7 +1385,9 @@ private final class AccessibilityTarget: @unchecked Sendable {
         self.transport = transport
         self.domClasses = domClasses
         self.appElement = appElement
-        self.canvasKind = canvasKind
+        self.canvasMode = canvasMode
+        self.canvasMatchReason = canvasMatchReason
+        self.requiresWebArea = requiresWebArea
         self.capturedWindow = capturedWindow
         self.capturedPageID = capturedPageID
     }
@@ -1261,30 +1422,13 @@ private final class AccessibilityTarget: @unchecked Sendable {
             AXUIElementSetMessagingTimeout(element, 0.1)
             let role = string(element, kAXRoleAttribute)
             let subrole = optionalSubrole(element)
+            let roleDescription = string(element, kAXRoleDescriptionAttribute)
+            let isEditable = boolAttribute(element, "AXEditable")
             let selectedTextSettable = settable(element, kAXSelectedTextAttribute)
             var rawClasses: CFTypeRef?
             let hasDOMClassList = AXUIElementCopyAttributeValue(element, "AXDOMClassList" as CFString, &rawClasses) == .success
             let domClasses = (rawClasses as? [String]) ?? []
             let webContext = webAreaContext(for: element, appElement: appElement, hasDOMClassList: hasDOMClassList)
-            if webContext.isInWebArea,
-               let canvasKind = LiveDictationTextTarget.canvasEditorKind(forURL: webContext.webURL),
-               let pageID = LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: webContext.webURL),
-               LiveDictationTextTarget.isEligibleCanvasRole(role, subrole: subrole) {
-                let target = AccessibilityTarget(
-                    application: app,
-                    element: element,
-                    appElement: appElement,
-                    transport: .appendOnlyCanvas,
-                    domClasses: domClasses,
-                    canvasKind: canvasKind,
-                    capturedWindow: webContext.focusedWindow,
-                    capturedPageID: pageID
-                )
-                guard target.focusStatus() == .focused else {
-                    return .init(target: nil, reason: "canvas_unfocused")
-                }
-                return .init(target: target, reason: nil)
-            }
             let isWebContent = hasDOMClassList || (role == kAXTextAreaRole && webContext.isInWebArea)
             let transport = LiveDictationTextTarget.transport(
                 for: app.bundleIdentifier,
@@ -1298,14 +1442,50 @@ private final class AccessibilityTarget: @unchecked Sendable {
             let supportsRangeRead = rawAXValue != nil
                 || supportsParameterizedAttribute(element, kAXStringForRangeParameterizedAttribute)
             let hasValue = supportsRangeRead && readText(element, preferFullRange: transport == .targetedPaste) != nil
-            guard supportsReplacement(
+            let supportsAXReplacement = supportsReplacement(
                 role: role,
                 subrole: subrole,
                 rangeSettable: rangeSettable,
                 selectedTextSettable: selectedTextSettable,
                 hasValue: hasValue,
                 transport: transport
-            ) else {
+            )
+            func makeCanvasTarget(_ match: LiveDictationTextTarget.CanvasSurfaceMatch) -> CaptureResult {
+                let target = AccessibilityTarget(
+                    application: app,
+                    element: element,
+                    appElement: appElement,
+                    transport: .appendOnlyCanvas,
+                    domClasses: domClasses,
+                    canvasMode: match.mode,
+                    canvasMatchReason: match.reason,
+                    requiresWebArea: match.requiresWebArea,
+                    capturedWindow: webContext.focusedWindow,
+                    capturedPageID: match.pageIdentifier
+                )
+                guard target.focusStatus() == .focused else {
+                    return .init(target: nil, reason: "canvas_unfocused")
+                }
+                return .init(target: target, reason: nil)
+            }
+            let canvasContext = LiveDictationTextTarget.CanvasCaptureContext(
+                role: role,
+                subrole: subrole,
+                roleDescription: roleDescription,
+                bundleIdentifier: app.bundleIdentifier,
+                isInWebArea: webContext.isInWebArea,
+                isInBlankIframeWebArea: webContext.isInBlankIframeWebArea,
+                webURL: webContext.webURL,
+                isEditable: isEditable,
+                supportsAXReplacement: supportsAXReplacement,
+                hasReadableAXValue: rawAXValue != nil,
+                axValueIsEmpty: rawAXValue?.isEmpty ?? true,
+                hasFocusedWindow: webContext.focusedWindow != nil
+            )
+            if let match = LiveDictationTextTarget.matchCanvasSurface(canvasContext) {
+                return makeCanvasTarget(match)
+            }
+            guard supportsAXReplacement else {
                 return .init(
                     target: nil,
                     reason: "unsupported:role=\(role ?? "nil"):subrole=\(subrole ?? "nil"):rangeSettable=\(rangeSettable):selectedTextSettable=\(selectedTextSettable):hasValue=\(hasValue)"
@@ -1318,7 +1498,27 @@ private final class AccessibilityTarget: @unchecked Sendable {
                 transport: transport,
                 domClasses: domClasses
             )
-            guard target.focusStatus() == .focused, let snapshot = target.snapshot() else {
+            guard target.focusStatus() == .focused else {
+                return .init(target: nil, reason: "snapshot_unavailable")
+            }
+            guard let snapshot = target.snapshot() else {
+                let fallbackContext = LiveDictationTextTarget.CanvasCaptureContext(
+                    role: role,
+                    subrole: subrole,
+                    roleDescription: roleDescription,
+                    bundleIdentifier: app.bundleIdentifier,
+                    isInWebArea: webContext.isInWebArea,
+                    isInBlankIframeWebArea: webContext.isInBlankIframeWebArea,
+                    webURL: webContext.webURL,
+                    isEditable: isEditable,
+                    supportsAXReplacement: false,
+                    hasReadableAXValue: rawAXValue != nil,
+                    axValueIsEmpty: rawAXValue?.isEmpty ?? true,
+                    hasFocusedWindow: webContext.focusedWindow != nil
+                )
+                if let match = LiveDictationTextTarget.matchCanvasSurface(fallbackContext) {
+                    return makeCanvasTarget(match)
+                }
                 return .init(target: nil, reason: "snapshot_unavailable")
             }
             target.initialSnapshot = snapshot
@@ -1347,8 +1547,18 @@ private final class AccessibilityTarget: @unchecked Sendable {
 
     private struct WebAreaContext {
         let isInWebArea: Bool
+        let isInBlankIframeWebArea: Bool
         let webURL: String?
         let focusedWindow: AXUIElement?
+    }
+
+    private static func boolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
+              let number = raw as? NSNumber else {
+            return false
+        }
+        return number.boolValue
     }
 
     private static func focusedWindow(for appElement: AXUIElement) -> AXUIElement? {
@@ -1391,6 +1601,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
     ) -> WebAreaContext {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.25
         var isInWebArea = hasDOMClassList
+        var isInBlankIframeWebArea = false
         var resolvedURL: String?
         var current = element
         for depth in 0...maxDepth {
@@ -1407,9 +1618,13 @@ private final class AccessibilityTarget: @unchecked Sendable {
             }
             if string(current, kAXRoleAttribute) == "AXWebArea" {
                 isInWebArea = true
-                if resolvedURL == nil, let url = httpURLString(current, attribute: "AXURL") {
-                    resolvedURL = url
-                    break
+                if resolvedURL == nil {
+                    if let url = httpURLString(current, attribute: "AXURL") {
+                        resolvedURL = url
+                        break
+                    } else {
+                        isInBlankIframeWebArea = true
+                    }
                 }
             }
         }
@@ -1417,7 +1632,12 @@ private final class AccessibilityTarget: @unchecked Sendable {
         if isInWebArea, resolvedURL == nil, let window {
             resolvedURL = httpURLString(window, attribute: kAXDocumentAttribute as String)
         }
-        return WebAreaContext(isInWebArea: isInWebArea, webURL: resolvedURL, focusedWindow: window)
+        return WebAreaContext(
+            isInWebArea: isInWebArea,
+            isInBlankIframeWebArea: isInBlankIframeWebArea,
+            webURL: resolvedURL,
+            focusedWindow: window
+        )
     }
 
     private static func supportsReplacement(
@@ -1572,13 +1792,13 @@ private final class AccessibilityTarget: @unchecked Sendable {
             return frontmost.processIdentifier == application.processIdentifier
                 ? .focused : .departed("focus_application_changed")
         }
-        if let canvasKind {
+        if let canvasMode {
             access.appendOnlyOperations = .init(
-                canvasKind: canvasKind,
+                surfaceMode: canvasMode,
                 append: { [self] delta, allowNewlines, validate, diagnostic in
                     await performCanvasAppend(
                         delta: delta,
-                        canvasKind: canvasKind,
+                        surfaceMode: canvasMode,
                         allowNewlines: allowNewlines,
                         validate: validate,
                         onDiagnostic: diagnostic
@@ -1592,7 +1812,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
     @MainActor
     private func performCanvasAppend(
         delta: String,
-        canvasKind: LiveDictationTextTarget.CanvasEditorKind,
+        surfaceMode: LiveDictationTextTarget.CanvasSurfaceMode,
         allowNewlines: Bool,
         validate: @escaping () async -> Bool,
         onDiagnostic: @escaping (String) -> Void
@@ -1619,11 +1839,11 @@ private final class AccessibilityTarget: @unchecked Sendable {
                         onDiagnostic("canvas_keyboard_failed:\(failureReason ?? "unknown")")
                         return false
                     }
-                    hasEnteredSheetEditMode = true
+                    hasEnteredCellEditMode = true
                     offset = end
                 }
             case .paste(let text):
-                if canvasKind == .googleSheets, !hasEnteredSheetEditMode,
+                if surfaceMode == .spreadsheetCell, !hasEnteredCellEditMode,
                    !text.contains("\n"), !text.contains("\r") {
                     guard await validate() else { return false }
                     var failureReason: String?
@@ -1637,7 +1857,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
                         onDiagnostic("canvas_unicode_failed:\(failureReason ?? "unknown")")
                         return false
                     }
-                    hasEnteredSheetEditMode = true
+                    hasEnteredCellEditMode = true
                 } else {
                     let pasted = await LiveDictationFinalPaste.performCanvasPaste(
                         text: text,
@@ -1647,7 +1867,7 @@ private final class AccessibilityTarget: @unchecked Sendable {
                         onDiagnostic: onDiagnostic
                     )
                     guard pasted else { return false }
-                    hasEnteredSheetEditMode = true
+                    hasEnteredCellEditMode = true
                 }
             }
         }
@@ -1786,23 +2006,25 @@ private final class AccessibilityTarget: @unchecked Sendable {
             guard LiveDictationTextTarget.isEligibleCanvasRole(role, subrole: subrole) else {
                 return .departed("focus_left_canvas")
             }
-            var rawClasses: CFTypeRef?
-            let hasDOMClassList = AXUIElementCopyAttributeValue(focusedElement, "AXDOMClassList" as CFString, &rawClasses) == .success
-            let context = Self.webAreaContext(
-                for: focusedElement,
-                appElement: appElement,
-                hasDOMClassList: hasDOMClassList,
-                fallbackWindow: currentWindow
-            )
-            guard context.isInWebArea else {
-                return .departed("focus_left_canvas")
-            }
-            if let capturedPageID {
-                guard let currentPageID = LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: context.webURL) else {
-                    return .unavailable("canvas_url_unavailable")
+            if requiresWebArea {
+                var rawClasses: CFTypeRef?
+                let hasDOMClassList = AXUIElementCopyAttributeValue(focusedElement, "AXDOMClassList" as CFString, &rawClasses) == .success
+                let context = Self.webAreaContext(
+                    for: focusedElement,
+                    appElement: appElement,
+                    hasDOMClassList: hasDOMClassList,
+                    fallbackWindow: currentWindow
+                )
+                guard context.isInWebArea else {
+                    return .departed("focus_left_canvas")
                 }
-                guard currentPageID == capturedPageID else {
-                    return .departed("canvas_url_changed")
+                if let capturedPageID {
+                    guard let currentPageID = LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: context.webURL) else {
+                        return .unavailable("canvas_url_unavailable")
+                    }
+                    guard currentPageID == capturedPageID else {
+                        return .departed("canvas_url_changed")
+                    }
                 }
             }
             return .focused
@@ -1884,7 +2106,6 @@ private final class AccessibilityTarget: @unchecked Sendable {
                         self.onKnownFocusDeparture?("user_pointer_input")
                     case .keyDown:
                         if MuesliSyntheticKeyboardEvent.isMarked(event) { return }
-                        if event.keyCode == 53 { return }
                         if isDictationHotkeyEvent(event) { return }
                         self.onKnownFocusDeparture?("user_keyboard_input")
                     default:

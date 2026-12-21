@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Testing
 @testable import MuesliNativeApp
 
@@ -485,7 +486,7 @@ struct LiveDictationFinalPasteTests {
     @Test("canvas paste snapshots, dispatches via target command, sleeps, and restores owned clipboard")
     func canvasPasteCommandRestoresClipboard() async {
         let fake = FakeClipboard()
-        var commandCalls: [pid_t] = []
+        let commandCalls = OSAllocatedUnfairLock<[pid_t]>(initialState: [])
         var slept: [Duration] = []
         let ok = await Paste.performCanvasPaste(
             text: "नमस्ते",
@@ -496,15 +497,13 @@ struct LiveDictationFinalPasteTests {
             onDiagnostic: { fake.diagnostics.append($0) },
             access: fake.access(),
             dispatchTargetCommand: { pid in
-                commandCalls.append(pid)
-                #expect(fake.items.first?.first?.data == Data("नमस्ते".utf8))
-                #expect(fake.restores == 0)
-                return true
+                commandCalls.withLock { $0.append(pid) }
+                return .performed
             },
             sleep: { duration in slept.append(duration) }
         )
         #expect(ok)
-        #expect(commandCalls == [42])
+        #expect(commandCalls.withLock { $0 } == [42])
         #expect(fake.posts.isEmpty)
         #expect(slept == [.milliseconds(50)])
         #expect(fake.stages == 1)
@@ -523,7 +522,7 @@ struct LiveDictationFinalPasteTests {
             pasteDelay: .milliseconds(10),
             onDiagnostic: { fake.diagnostics.append($0) },
             access: fake.access(),
-            dispatchTargetCommand: { _ in nil },
+            dispatchTargetCommand: { _ in .unavailable },
             sleep: { _ in fake.externalCopy() }
         )
         #expect(ok)
@@ -532,6 +531,58 @@ struct LiveDictationFinalPasteTests {
         #expect(fake.restores == 0)
         #expect(fake.items == FakeClipboard.newer)
         #expect(fake.diagnostics.contains("canvas_paste_shortcut_dispatched"))
+    }
+
+    @Test("canvas paste blocks fallback shortcut when target or clipboard changes during command lookup", arguments: ["target", "clipboard"])
+    func canvasPasteFallbackRevalidatesGuards(change: String) async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(10),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _ in
+                await MainActor.run {
+                    if change == "target" {
+                        fake.targetValid = false
+                    } else {
+                        fake.externalCopy()
+                    }
+                }
+                return .unavailable
+            },
+            sleep: { _ in Issue.record("Fallback should not sleep when aborted") }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == (change == "target" ? 1 : 0))
+        #expect(fake.items == (change == "target" ? FakeClipboard.original : FakeClipboard.newer))
+    }
+
+    @Test("canvas paste never double-pastes on uncertain AXPress result")
+    func canvasPasteUncertainResultSkipsShortcutFallback() async {
+        let fake = FakeClipboard()
+        var slept: [Duration] = []
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(25),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _ in .uncertain },
+            sleep: { slept.append($0) }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(slept == [.milliseconds(25)])
+        #expect(fake.restores == 1)
+        #expect(fake.items == FakeClipboard.original)
+        #expect(fake.diagnostics.contains("canvas_paste_command_uncertain"))
     }
 
     @Test("canvas paste aborts cleanly before staging when target becomes invalid")
@@ -546,7 +597,7 @@ struct LiveDictationFinalPasteTests {
             pasteDelay: .milliseconds(10),
             onDiagnostic: { fake.diagnostics.append($0) },
             access: fake.access(),
-            dispatchTargetCommand: { _ in true },
+            dispatchTargetCommand: { _ in .performed },
             sleep: { _ in }
         )
         #expect(!ok)

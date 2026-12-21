@@ -136,10 +136,12 @@ enum LiveDictationFinalPaste {
         return true
     }
 
-    /// Guarded plain-text paste for append-only browser canvas editors that do not
+    /// Guarded plain-text paste for append-only canvas editors that do not
     /// expose readable AX text for readback acknowledgment. Uses off-main clipboard
-    /// snapshotting, transient/concealed staging, ownership checks, and delayed
-    /// restoration once the browser has had time to consume the paste.
+    /// snapshotting, transient/concealed staging, ownership checks, off-main
+    /// Edit -> Paste AX command dispatch (with fallback revalidation and no
+    /// double-paste on ambiguous AXPress timeouts), and delayed restoration once
+    /// the target has had time to consume the paste.
     @MainActor
     static func performCanvasPaste(
         text: String,
@@ -149,9 +151,12 @@ enum LiveDictationFinalPaste {
         pasteDelay: Duration = .milliseconds(200),
         onDiagnostic: @escaping (String) -> Void,
         access: Access? = nil,
-        dispatchTargetCommand: @escaping @MainActor (pid_t) -> Bool? = { pid in
-            guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
-            return PasteController.performTargetPasteCommand(in: app)
+        dispatchTargetCommand: @escaping @Sendable (pid_t) async -> PasteController.TargetPasteCommandResult = { pid in
+            await boundedTargetCommand(timeout: .milliseconds(500)) {
+                await Task.detached(priority: .userInitiated) {
+                    PasteController.performTargetPasteCommandResult(in: pid)
+                }.value
+            }
         },
         sleep: @escaping (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     ) async -> Bool {
@@ -186,7 +191,6 @@ enum LiveDictationFinalPaste {
         }
         guard let saved = preparation else { return false }
         let stage = access.stage(text, saved.generation)
-        var dispatched = false
         defer {
             if let owner = stage.ownership, access.owns(owner) {
                 if !access.restore(saved, owner) { onDiagnostic("canvas_paste_restore_failed") }
@@ -202,16 +206,30 @@ enum LiveDictationFinalPaste {
             onDiagnostic("canvas_paste_dispatch_preflight_changed:clipboard_ownership")
             return false
         }
-        dispatched = true
-        if dispatchTargetCommand(pid) == true {
+        let commandResult = await dispatchTargetCommand(pid)
+        switch commandResult {
+        case .performed:
             onDiagnostic("canvas_paste_command_dispatched")
-        } else {
+            await sleep(pasteDelay)
+            return true
+        case .uncertain:
+            onDiagnostic("canvas_paste_command_uncertain")
+            await sleep(pasteDelay)
+            return false
+        case .unavailable, .rejected:
+            guard validatePreflight(events: events, pid: pid, targetValid: await validateTarget(),
+                                    access: access, stage: "canvas_fallback_preflight", onDiagnostic: onDiagnostic) else { return false }
+            guard access.owns(owner) else {
+                onDiagnostic("final_paste_canvas_fallback_preflight_changed:clipboard_ownership")
+                return false
+            }
+            // No suspension or early return may split the pair.
             access.post(events.down, pid)
             access.post(events.up, pid)
             onDiagnostic("canvas_paste_shortcut_dispatched")
+            await sleep(pasteDelay)
+            return true
         }
-        await sleep(pasteDelay)
-        return dispatched
     }
 
     /// Keep the final synchronous guards after the asynchronous target check.
@@ -294,6 +312,59 @@ enum LiveDictationFinalPaste {
             }
         }
         func resolve(_ result: Snapshot?) {
+            lock.lock()
+            guard !completed else { lock.unlock(); return }
+            completed = true
+            self.result = result
+            let continuation = continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: result)
+        }
+    }
+
+    /// Runs target Paste menu AX lookup/press off the main actor with a wall
+    /// deadline. Timeout or cancellation resolves `.uncertain` so a wedged AX
+    /// server neither blocks dictation controls nor triggers a duplicate Cmd+V.
+    private static func boundedTargetCommand(
+        timeout: Duration,
+        operation: @escaping @Sendable () async -> PasteController.TargetPasteCommandResult
+    ) async -> PasteController.TargetPasteCommandResult {
+        let gate = CommandGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.install(continuation)
+                guard !Task.isCancelled else { gate.resolve(.uncertain); return }
+                Task.detached(priority: .userInitiated) {
+                    gate.resolve(await operation())
+                }
+                Task.detached {
+                    try? await Task.sleep(for: timeout)
+                    gate.resolve(.uncertain)
+                }
+            }
+        } onCancel: {
+            gate.resolve(.uncertain)
+        }
+    }
+
+    private final class CommandGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<PasteController.TargetPasteCommandResult, Never>?
+        private var completed = false
+        private var result: PasteController.TargetPasteCommandResult = .uncertain
+        func install(_ continuation: CheckedContinuation<PasteController.TargetPasteCommandResult, Never>) {
+            lock.lock()
+            if completed {
+                let result = result
+                lock.unlock()
+                continuation.resume(returning: result)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+        func resolve(_ result: PasteController.TargetPasteCommandResult) {
             lock.lock()
             guard !completed else { lock.unlock(); return }
             completed = true

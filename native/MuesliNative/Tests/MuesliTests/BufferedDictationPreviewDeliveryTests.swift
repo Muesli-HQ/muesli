@@ -165,4 +165,34 @@ struct BufferedDictationPreviewDeliveryTests {
         #expect(pipeline.advance(committedText: "Hello world") == "Hello world")
         #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Completely different rewrite") == "Hello world")
     }
+
+    @Test func appendOnlyPipelineStripsSoundCuesConsistentlyOnFinalize() {
+        var withTail = BufferedAppendOnlyTextPipeline()
+        #expect(withTail.advance(committedText: "Hello [music] world") == "Hello world")
+        #expect(withTail.finalizeCanvasText(rawFinalTranscript: "Hello [music] world again") == "Hello world again")
+
+        var cueOnly = BufferedAppendOnlyTextPipeline()
+        #expect(cueOnly.advance(committedText: "Hello") == "Hello")
+        #expect(cueOnly.finalizeCanvasText(rawFinalTranscript: "Hello [applause]") == "Hello")
+    }
+
+    @Test func appendOnlyPipelinePreservesTrailingPunctuationWithoutDuplication() {
+        var doubleSpace = BufferedAppendOnlyTextPipeline()
+        #expect(doubleSpace.advance(committedText: "Hello  world") == "Hello world")
+        #expect(doubleSpace.finalizeCanvasText(rawFinalTranscript: "Hello  world.") == "Hello world.")
+
+        var shifted = BufferedAppendOnlyTextPipeline()
+        #expect(shifted.advance(committedText: "Hello world") == "Hello world")
+        #expect(shifted.finalizeCanvasText(rawFinalTranscript: "Hello, world.") == "Hello world.")
+
+        var alreadyPunctuated = BufferedAppendOnlyTextPipeline()
+        #expect(alreadyPunctuated.advance(committedText: "Hello, world.") == "Hello, world.")
+        #expect(alreadyPunctuated.finalizeCanvasText(rawFinalTranscript: "Hello world.") == "Hello, world.")
+    }
+
+    @Test func appendOnlyPipelinePreservesLeadingNewlineAcrossCommitBoundary() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello\nworld") == "Hello\nworld")
+    }
 }

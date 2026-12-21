@@ -35,8 +35,15 @@ struct BufferedAppendOnlyTextPipeline {
     }
 
     mutating func finalizeCanvasText(rawFinalTranscript: String) -> String {
-        let clean = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(rawFinalTranscript)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean: String
+        if rawFinalTranscript.contains("\n") || rawFinalTranscript.contains("\r") {
+            clean = TranscriptionEngineArtifactsFilter.applyPreservingLayout(
+                TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(rawFinalTranscript)
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            clean = TranscriptionEngineArtifactsFilter.apply(rawFinalTranscript)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let rawDelta = nextSuffix(from: clean)
         if !rawDelta.isEmpty {
             let transformed = transformDelta(rawDelta)
@@ -83,7 +90,14 @@ struct BufferedAppendOnlyTextPipeline {
         guard !consumedTokens.isEmpty else { return "" }
         let cleanTokens = Self.wordTokens(in: clean)
         func suffixAfter(tokenIndex endIdx: Int) -> String {
-            guard endIdx < cleanTokens.count else { return "" }
+            if endIdx >= cleanTokens.count {
+                let trailing = String(clean[cleanTokens[endIdx - 1].range.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trailing.isEmpty else { return "" }
+                let consumedTrailing = String(consumedRawCommitted[consumedTokens.last!.range.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return consumedTrailing.isEmpty ? trailing : ""
+            }
             let gap = clean[cleanTokens[endIdx - 1].range.upperBound..<cleanTokens[endIdx].range.lowerBound]
             let tail = String(clean[cleanTokens[endIdx].range.lowerBound...])
             return gap.contains(where: \.isWhitespace) ? " " + tail : tail
@@ -111,11 +125,14 @@ struct BufferedAppendOnlyTextPipeline {
     }
 
     private func transformDelta(_ rawDelta: String) -> String {
-        let hadLeadingWhitespace = rawDelta.first?.isWhitespace == true
+        let leadingWhitespace = rawDelta.prefix(while: \.isWhitespace)
+        let leadingNewlines = String(leadingWhitespace.filter { $0 == "\n" })
+        let hadLeadingWhitespace = !leadingWhitespace.isEmpty
         let bodySource = rawDelta.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !bodySource.isEmpty else { return "" }
         let trimmedEmitted = emittedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let startsSentence = trimmedEmitted.isEmpty
+        let startsSentence = !leadingNewlines.isEmpty
+            || trimmedEmitted.isEmpty
             || trimmedEmitted.last.map { ".!?".contains($0) } == true
         var body = applyFillerFilter
             ? FillerWordFilter.apply(bodySource, capitalizeSentenceStart: startsSentence)
@@ -124,6 +141,9 @@ struct BufferedAppendOnlyTextPipeline {
         body = ChineseTranscriptionOutput.apply(body, language: chineseOutputLanguage)
         body = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return "" }
+        if !leadingNewlines.isEmpty && !emittedText.isEmpty {
+            return leadingNewlines + body
+        }
         let needsSpace = hadLeadingWhitespace
             && !emittedText.isEmpty
             && emittedText.last?.isWhitespace != true
