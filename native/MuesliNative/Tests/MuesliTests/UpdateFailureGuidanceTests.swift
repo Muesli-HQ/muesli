@@ -6,6 +6,23 @@ import Testing
 
 @Suite("Update failure guidance")
 struct UpdateFailureGuidanceTests {
+    @Test func alphaVersionsOrderCorrectlyWithStableVersions() {
+        let comparator = SUStandardVersionComparator.default
+        let versions = ["0.8.6", "0.8.7a1", "0.8.7a2",
+                        "0.8.7a10", "0.8.7", "0.8.8a1"]
+        for (older, newer) in zip(versions, versions.dropFirst()) {
+            #expect(comparator.compareVersion(older, toVersion: newer) == .orderedAscending)
+            #expect(comparator.compareVersion(newer, toVersion: older) == .orderedDescending)
+        }
+    }
+
+    @Test func alphaFallbackDoesNotSendUsersToStableDownloads() {
+        #expect(UpdateFailureGuidance.downloadPageURLString(isAlpha: false) == UpdateFailureGuidance.downloadPageURLString)
+        #expect(UpdateFailureGuidance.message(isAlpha: false) == UpdateFailureGuidance.message)
+        #expect(UpdateFailureGuidance.downloadPageURLString(isAlpha: true).contains("releases?q=alpha"))
+        #expect(UpdateFailureGuidance.message(isAlpha: true).contains("newer alpha"))
+    }
+
     @Test("classifies Sparkle no-update errors as up to date")
     func classifiesNoUpdateErrorCode() {
         let error = NSError(domain: SUSparkleErrorDomain, code: 1001)

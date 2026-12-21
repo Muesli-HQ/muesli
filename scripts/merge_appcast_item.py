@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import os
+import re
 import tempfile
 from pathlib import Path
 from xml.dom import Node, minidom
@@ -26,6 +27,11 @@ def appcast_items(document: minidom.Document) -> list[minidom.Element]:
 
 
 def canonical_enclosure_url(version: str) -> str:
+    # Alpha build numbers sort correctly in Sparkle as X.Y.ZaN. GitHub tags
+    # and DMG names use X.Y.Z-alpha.N. Keep stable URLs tied to the build.
+    alpha = re.fullmatch(r"([0-9]+[.][0-9]+[.][0-9]+)a([1-9][0-9]*)", version)
+    if alpha:
+        version = f"{alpha[1]}-alpha.{alpha[2]}"
     return f"https://github.com/Muesli-HQ/muesli/releases/download/v{version}/Muesli-{version}.dmg"
 
 

@@ -149,6 +149,9 @@ jobs:
       - name: Test CI test shard assignments
         run: ./scripts/test_ci_test_shards.sh
 
+      - name: Test alpha channel isolation
+        run: python3 ./scripts/test_alpha_channel.py
+
       - name: Test append-only appcast updates
         run: python3 ./scripts/test_merge_appcast_item.py
 

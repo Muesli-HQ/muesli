@@ -21,12 +21,28 @@ BUILD_BADGE="${MUESLI_BUILD_BADGE-$(muesli_build_badge_label "$APP_NAME")}"
 BUNDLE_ID="${MUESLI_BUNDLE_ID:-com.muesli.app}"
 TELEMETRYDECK_APP_ID="${MUESLI_TELEMETRYDECK_APP_ID:-}"
 TELEMETRY_CHANNEL="${MUESLI_TELEMETRY_CHANNEL:-unconfigured}"
+RELEASE_CHANNEL="${MUESLI_RELEASE_CHANNEL:-stable}"
 DEFAULT_APP_VERSION="0.8.8"
 APP_VERSION="${MUESLI_BUILD_VERSION:-$DEFAULT_APP_VERSION}"
 APP_BUNDLE_VERSION="${MUESLI_BUNDLE_VERSION:-$APP_VERSION}"
 APP_SHORT_VERSION="${MUESLI_SHORT_VERSION:-$APP_VERSION}"
 SPARKLE_FEED_URL="${MUESLI_SPARKLE_FEED_URL-https://muesli-hq.github.io/muesli/appcast.xml}"
 SPARKLE_EDKEY="${MUESLI_SPARKLE_EDKEY-ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4=}"
+case "$RELEASE_CHANNEL" in
+  stable) ;;
+  alpha)
+    [[ "$APP_NAME" == Muesli && "$APP_BUNDLE_NAME" == Muesli.app &&
+       "$APP_EXECUTABLE_NAME" == Muesli && "$BUNDLE_ID" == com.muesli.app &&
+       "$APP_SUPPORT_DIR_NAME" == Muesli && "$BUILD_BADGE" == ALPHA &&
+       "$INSTALL_DIR" == "$ROOT/dist-release/alpha/$APP_VERSION/app" &&
+       "$SPARKLE_FEED_URL" == https://muesli-hq.github.io/muesli/appcast-alpha.xml &&
+       "$SPARKLE_EDKEY" == ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4= &&
+       "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ &&
+       "$APP_BUNDLE_VERSION" == "${APP_VERSION/-alpha./a}" && "$APP_SHORT_VERSION" == "$APP_VERSION" ]] ||
+      { echo "Use release-alpha.sh for the correct staging path, app identity, badge, feed and version." >&2; exit 2; }
+    ;;
+  *) echo "Unknown release channel: $RELEASE_CHANNEL" >&2; exit 2 ;;
+esac
 STAGED_APP_DIR="$DIST_DIR/$APP_BUNDLE_NAME"
 APP_DIR="$INSTALL_DIR/$APP_BUNDLE_NAME"
 DEFAULT_SIGN_IDENTITY="Developer ID Application: Pranav Hari Guruvayurappan (58W55QJ567)"
@@ -401,6 +417,8 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   </array>
   <key>CFBundleIconFile</key>
   <string>muesli.icns</string>
+  <key>MuesliReleaseChannel</key>
+  <string>$RELEASE_CHANNEL</string>
   <key>MuesliSupportDirectoryName</key>
   <string>$APP_SUPPORT_DIR_NAME</string>
   <key>MuesliTelemetryDeckAppID</key>
