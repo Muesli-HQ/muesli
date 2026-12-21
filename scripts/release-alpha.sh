@@ -90,8 +90,21 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-python3 "$ROOT/scripts/validate_alpha_feed.py" \
-  --alpha "$ROOT/docs/appcast-alpha.xml" --stable "$ROOT/docs/appcast.xml" --next-version "$VERSION"
+validate_next_alpha() {
+  local published_tag
+  # The stable DMG can be public before its appcast PR lands.
+  published_tag="$(gh api repos/Muesli-HQ/muesli/releases/latest --jq .tag_name)"
+  python3 "$ROOT/scripts/validate_alpha_feed.py" \
+    --alpha "$ROOT/docs/appcast-alpha.xml" --stable "$ROOT/docs/appcast.xml" \
+    --next-version "$VERSION" --published-tag "$published_tag"
+}
+
+if [[ "$MODE" == "--publish" ]]; then
+  validate_next_alpha
+else
+  python3 "$ROOT/scripts/validate_alpha_feed.py" \
+    --alpha "$ROOT/docs/appcast-alpha.xml" --stable "$ROOT/docs/appcast.xml" --next-version "$VERSION"
+fi
 
 TAG="v${VERSION}"
 RELEASE_TITLE="Muesli ${VERSION}"
@@ -315,6 +328,8 @@ if ! echo "$HOSTED_APP_SPCTL" | grep -q "accepted"; then
 fi
 echo "  Hosted asset verified."
 
+# Check again after notarization and upload, just before making the draft public.
+validate_next_alpha
 gh release edit "$TAG" \
   --latest=false \
   --draft=false \

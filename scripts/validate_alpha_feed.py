@@ -18,7 +18,7 @@ def alpha_version(value):
     return values
 
 
-def validate(alpha_path, stable_path, next_version=None):
+def validate(alpha_path, stable_path, next_version=None, published_tag=None):
     root = ET.parse(alpha_path)
     if root.findtext("channel/link") != "https://muesli-hq.github.io/muesli/appcast-alpha.xml":
         raise ValueError("Incorrect alpha feed URL")
@@ -42,7 +42,12 @@ def validate(alpha_path, stable_path, next_version=None):
         stable = ET.parse(stable_path).findtext("channel/item/" + NS + "version", "")
         if not re.fullmatch(r"\d+\.\d+\.\d+", stable):
             raise ValueError("Stable build version scheme changed; review alpha ordering")
-        if version[:3] <= tuple(map(int, stable.split("."))):
+        stable_base = tuple(map(int, stable.split(".")))
+        if published_tag is not None:
+            if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", published_tag):
+                raise ValueError("Expected the latest public stable tag in vX.Y.Z format")
+            stable_base = max(stable_base, tuple(map(int, published_tag[1:].split("."))))
+        if version[:3] <= stable_base:
             raise ValueError("Alpha base version must be newer than the current stable release")
 
 
@@ -51,9 +56,10 @@ if __name__ == "__main__":
     parser.add_argument("--alpha", type=Path, required=True)
     parser.add_argument("--stable", type=Path, required=True)
     parser.add_argument("--next-version")
+    parser.add_argument("--published-tag")
     args = parser.parse_args()
     try:
-        validate(args.alpha, args.stable, args.next_version)
+        validate(args.alpha, args.stable, args.next_version, args.published_tag)
     except (ValueError, OSError, ET.ParseError) as error:
         parser.exit(1, f"{error}\n")
     print("Alpha feed isolation and version order verified.")

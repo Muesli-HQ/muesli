@@ -71,6 +71,13 @@ class AlphaChannelTests(unittest.TestCase):
             )
             stable.write_text('<rss xmlns:s="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item><s:version>0.8.6</s:version></item></channel></rss>')
             validate(alpha, stable, "0.8.7-alpha.1")
+            # The latest published DMG can lead the stable feed, or lag it.
+            validate(alpha, stable, "0.8.8-alpha.1", "v0.8.7")
+            for tag in ["v0.8.7", "v0.8.8", "v0.8.7-alpha.2", ""]:
+                with self.subTest(tag=tag), self.assertRaises(ValueError):
+                    validate(alpha, stable, "0.8.7-alpha.1", tag)
+            with self.assertRaises(ValueError):
+                validate(alpha, stable, "0.8.6-alpha.1", "v0.8.5")
             with self.assertRaises(ValueError):
                 validate(alpha, stable, "0.8.6-alpha.1")
             for version in ["0.8.7-alpha.1", "0.8.7-alpha.10"]:
@@ -110,6 +117,10 @@ class AlphaChannelTests(unittest.TestCase):
             }
             plist.write_bytes(plistlib.dumps(info))
             verify(app, "0.8.7-alpha.1")
+            invalid = {**info, "CFBundleVersion": "0.8.7a256", "CFBundleShortVersionString": "0.8.7-alpha.256"}
+            plist.write_bytes(plistlib.dumps(invalid))
+            with self.assertRaises(ValueError):
+                verify(app, "0.8.7-alpha.256")
             for key in info:
                 plist.write_bytes(plistlib.dumps({**info, key: "wrong"}))
                 with self.subTest(key=key), self.assertRaises(ValueError):

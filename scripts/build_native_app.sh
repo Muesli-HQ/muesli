@@ -31,14 +31,15 @@ SPARKLE_EDKEY="${MUESLI_SPARKLE_EDKEY-ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH
 case "$RELEASE_CHANNEL" in
   stable) ;;
   alpha)
+    source "$ROOT/scripts/muesli_alpha_channel.sh"
+    muesli_alpha_configure "$APP_VERSION" "$ROOT"
     [[ "$APP_NAME" == Muesli && "$APP_BUNDLE_NAME" == Muesli.app &&
        "$APP_EXECUTABLE_NAME" == Muesli && "$BUNDLE_ID" == com.muesli.app &&
        "$APP_SUPPORT_DIR_NAME" == Muesli && "$BUILD_BADGE" == ALPHA &&
-       "$INSTALL_DIR" == "$ROOT/dist-release/alpha/$APP_VERSION/app" &&
-       "$SPARKLE_FEED_URL" == https://muesli-hq.github.io/muesli/appcast-alpha.xml &&
+       "$INSTALL_DIR" == "$ALPHA_INSTALL_DIR" &&
+       "$SPARKLE_FEED_URL" == "$ALPHA_FEED_URL" &&
        "$SPARKLE_EDKEY" == ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4= &&
-       "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ &&
-       "$APP_BUNDLE_VERSION" == "${APP_VERSION/-alpha./a}" && "$APP_SHORT_VERSION" == "$APP_VERSION" ]] ||
+       "$APP_BUNDLE_VERSION" == "$ALPHA_BUILD_VERSION" && "$APP_SHORT_VERSION" == "$APP_VERSION" ]] ||
       { echo "Use release-alpha.sh for the correct staging path, app identity, badge, feed and version." >&2; exit 2; }
     ;;
   *) echo "Unknown release channel: $RELEASE_CHANNEL" >&2; exit 2 ;;

@@ -16,6 +16,33 @@ struct UpdateFailureGuidanceTests {
         }
     }
 
+    @MainActor
+    @Test func installedFeedOverridesStaleSparklePreferences() throws {
+        let base = "https://muesli-hq.github.io/muesli/"
+        let stable = base + "appcast.xml"
+        let alpha = base + "appcast-alpha.xml"
+        for (installed, saved) in [(stable, alpha), (alpha, stable)] {
+            let id = "works.muesli.test." + UUID().uuidString
+            let app = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".app")
+            let contents = app.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: app) }
+            let info = ["CFBundleIdentifier": id, "CFBundleVersion": "1",
+                        "CFBundlePackageType": "APPL", "SUFeedURL": installed]
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            let host = try #require(Bundle(url: app))
+            let defaults = try #require(UserDefaults(suiteName: id))
+            defer { defaults.removePersistentDomain(forName: id) }
+            defaults.set(saved, forKey: "SUFeedURL")
+            let delegate = SparkleUpdateDelegate()
+            let updater = SPUUpdater(hostBundle: host, applicationBundle: host,
+                                     userDriver: delegate, delegate: delegate)
+            #expect(updater.feedURL?.absoluteString == installed)
+            #expect(defaults.string(forKey: "SUFeedURL") == saved)
+        }
+    }
+
     @Test func alphaFallbackDoesNotSendUsersToStableDownloads() {
         #expect(UpdateFailureGuidance.downloadPageURLString(isAlpha: false) == UpdateFailureGuidance.downloadPageURLString)
         #expect(UpdateFailureGuidance.message(isAlpha: false) == UpdateFailureGuidance.message)

@@ -431,7 +431,7 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     // The installed build selects the feed. Do not persist a feed override in
     // the shared defaults domain: it could leak alpha routing into a stable build.
     func feedURLString(for updater: SPUUpdater) -> String? {
-        Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
+        updater.hostBundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
     }
 
     weak var appState: AppState?

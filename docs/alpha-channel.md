@@ -66,7 +66,9 @@ ignores the suffix after a hyphen, so using the tag as the comparison version
 would suppress alpha-to-alpha updates. Do not use the preprod channel's numeric
 build scheme for this shared app identity. Tests exercise Sparkle's own
 comparator across stable → alpha.1 → alpha.2 → alpha.10 → stable.
-The alpha base must be newer than the currently published stable version.
+The alpha base must be newer than both the stable feed and the latest public
+stable GitHub release. Publication checks both before building and again before
+making the draft public.
 Apple prerelease build numbers run from 1 to 255. Advance the base version
 instead of exceeding that range.
 

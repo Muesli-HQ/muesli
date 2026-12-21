@@ -3,12 +3,14 @@
 import argparse
 import plistlib
 from pathlib import Path
+from validate_alpha_feed import alpha_version
 
 FEED = "https://muesli-hq.github.io/muesli/appcast-alpha.xml"
 EDKEY = "ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4="
 
 
 def verify(app: Path, version: str):
+    alpha_version(version)
     if app.name != "Muesli.app":
         raise ValueError("Alpha must replace Muesli.app")
     with (app / "Contents/Info.plist").open("rb") as stream:
