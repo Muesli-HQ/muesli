@@ -409,7 +409,7 @@ enum PasteController {
     /// found but disabled/rejected, and `nil` means the app did not expose a
     /// standard Paste command. Resolving by shortcut metadata avoids depending on
     /// localized menu titles such as "Paste".
-    private static func performTargetPasteCommand(in application: NSRunningApplication) -> Bool? {
+    static func performTargetPasteCommand(in application: NSRunningApplication) -> Bool? {
         guard AXIsProcessTrusted() else { return nil }
         let deadline = Date().addingTimeInterval(targetPasteAXTraversalBudget)
         let appElement = AXUIElementCreateApplication(application.processIdentifier)

@@ -481,4 +481,77 @@ struct LiveDictationFinalPasteTests {
                 access: access ?? self.access())
         }
     }
+
+    @Test("canvas paste snapshots, dispatches via target command, sleeps, and restores owned clipboard")
+    func canvasPasteCommandRestoresClipboard() async {
+        let fake = FakeClipboard()
+        var commandCalls: [pid_t] = []
+        var slept: [Duration] = []
+        let ok = await Paste.performCanvasPaste(
+            text: "नमस्ते",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(50),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { pid in
+                commandCalls.append(pid)
+                #expect(fake.items.first?.first?.data == Data("नमस्ते".utf8))
+                #expect(fake.restores == 0)
+                return true
+            },
+            sleep: { duration in slept.append(duration) }
+        )
+        #expect(ok)
+        #expect(commandCalls == [42])
+        #expect(fake.posts.isEmpty)
+        #expect(slept == [.milliseconds(50)])
+        #expect(fake.stages == 1)
+        #expect(fake.restores == 1)
+        #expect(fake.items == FakeClipboard.original)
+    }
+
+    @Test("canvas paste falls back to shortcut and skips restore if external clipboard changed")
+    func canvasPasteShortcutFallbackAndExternalCopy() async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "line1\nline2",
+            to: 42,
+            allowNewlines: true,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(10),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _ in nil },
+            sleep: { _ in fake.externalCopy() }
+        )
+        #expect(ok)
+        #expect(fake.posts.count == 2)
+        #expect(fake.posts.map(\.pid) == [42, 42])
+        #expect(fake.restores == 0)
+        #expect(fake.items == FakeClipboard.newer)
+        #expect(fake.diagnostics.contains("canvas_paste_shortcut_dispatched"))
+    }
+
+    @Test("canvas paste aborts cleanly before staging when target becomes invalid")
+    func canvasPasteInvalidTargetSkipsClipboard() async {
+        let fake = FakeClipboard()
+        fake.targetValid = false
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(10),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _ in true },
+            sleep: { _ in }
+        )
+        #expect(!ok)
+        #expect(fake.stages == 0)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == 0)
+    }
 }

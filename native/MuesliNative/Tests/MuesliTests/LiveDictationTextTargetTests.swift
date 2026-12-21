@@ -2113,6 +2113,174 @@ struct LiveDictationTextTargetTests {
         #expect(editor.selections == 1)
     }
 
+    @Test func canvasEditorKindRecognizesGoogleWorkspaceEditorsOnly() {
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/document/d/abc123/edit?tab=t.0#heading=h.1") == .googleDocs)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/spreadsheets/d/xyz/edit#gid=0") == .googleSheets)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/presentation/d/pqr/edit#slide=id.p") == .googleSlides)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "  https://DOCS.GOOGLE.COM/document/d/abc/edit  ") == .googleDocs)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://docs.google.com/forms/d/abc/viewform") == nil)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "https://google.com/document/d/abc") == nil)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "about:blank") == nil)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: "file:///tmp/document/a") == nil)
+        #expect(LiveDictationTextTarget.canvasEditorKind(forURL: nil) == nil)
+    }
+
+    @Test func normalizedCanvasPageIdentifierStripsQueryAndFragment() {
+        let a = LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: "https://docs.google.com/document/d/abc123/edit?tab=t.0#heading=h.1")
+        let b = LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: "https://docs.google.com/document/d/abc123/edit#heading=h.2")
+        let c = LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: "https://docs.google.com/document/d/other/edit")
+        #expect(a == "docs.google.com/document/d/abc123/edit")
+        #expect(a == b)
+        #expect(a != c)
+        #expect(LiveDictationTextTarget.normalizedCanvasPageIdentifier(forURL: "about:blank") == nil)
+    }
+
+    @Test func eligibleCanvasRolesExcludeChromeAndSecureFields() {
+        #expect(LiveDictationTextTarget.isEligibleCanvasRole("AXWebArea", subrole: ""))
+        #expect(LiveDictationTextTarget.isEligibleCanvasRole("AXGroup", subrole: ""))
+        #expect(LiveDictationTextTarget.isEligibleCanvasRole("AXTextArea", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXButton", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXPopUpButton", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXMenuItem", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXLink", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXTab", subrole: ""))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole("AXTextField", subrole: "AXSecureTextField"))
+        #expect(!LiveDictationTextTarget.isEligibleCanvasRole(nil, subrole: ""))
+    }
+
+    @Test func appendOnlyCanvasStreamsDeltasWithoutSnapshotReadback() async throws {
+        var appended: [(delta: String, allowNewlines: Bool)] = []
+        var diagnostics: [String] = []
+        var access = LiveDictationTextTarget.Access(
+            snapshot: { nil },
+            isFocused: { true },
+            select: { _ in false },
+            replaceSelection: { _ in false },
+            transport: .appendOnlyCanvas
+        )
+        access.appendOnlyOperations = .init(
+            canvasKind: .googleDocs,
+            append: { delta, allowNewlines, validate, _ in
+                guard await validate() else { return false }
+                appended.append((delta, allowNewlines))
+                return true
+            }
+        )
+        let target = try #require(LiveDictationTextTarget(access: access, onDiagnostic: { diagnostics.append($0) }))
+        #expect(target.isAppendOnly)
+        #expect(target.canvasKind == .googleDocs)
+        #expect(await target.update(committedText: "Hello", tail: ""))
+        #expect(await target.update(committedText: "Hello", tail: ""))
+        #expect(await target.update(committedText: "Hello world\nLive line", tail: ""))
+        #expect(target.hasAttemptedWrite)
+        #expect(target.hasInsertedText)
+        #expect(await target.finish(text: "Hello world\nLive line\nNext line "))
+        #expect(appended.map(\.delta) == ["Hello", " world\nLive line", "\nNext line "])
+        #expect(appended.map(\.allowNewlines) == [true, true, true])
+        #expect(diagnostics.contains("canvas_append_acknowledged:characters=5"))
+    }
+
+    @Test func appendOnlyCanvasNormalizesNewlinesForSheetsAndRejectsPrefixRewrite() async throws {
+        var appended: [(delta: String, allowNewlines: Bool)] = []
+        var access = LiveDictationTextTarget.Access(
+            snapshot: { nil },
+            isFocused: { true },
+            select: { _ in false },
+            replaceSelection: { _ in false },
+            transport: .appendOnlyCanvas
+        )
+        access.appendOnlyOperations = .init(
+            canvasKind: .googleSheets,
+            append: { delta, allowNewlines, validate, _ in
+                guard await validate() else { return false }
+                appended.append((delta, allowNewlines))
+                return true
+            }
+        )
+        let sheetsTarget = try #require(LiveDictationTextTarget(access: access))
+        #expect(await sheetsTarget.update(committedText: "Row one\nLine two", tail: ""))
+        #expect(await sheetsTarget.finish(text: "Row one\nLine two\r\nRow two\nRow three"))
+        #expect(appended.map(\.delta) == ["Row one Line two", " Row two Row three"])
+        #expect(appended.allSatisfy { !$0.allowNewlines })
+
+        let rewriteTarget = try #require(LiveDictationTextTarget(access: access))
+        #expect(await rewriteTarget.update(committedText: "Hello", tail: ""))
+        #expect(!(await rewriteTarget.update(committedText: "Hi", tail: "")))
+        #expect(rewriteTarget.isSuspended)
+    }
+
+    @Test func appendOnlyCanvasSuspendsImmediatelyOnDepartureAndInputGuards() async throws {
+        var diagnostics: [String] = []
+        var suspendedCount = 0
+        var appended: [String] = []
+        var access = LiveDictationTextTarget.Access(
+            snapshot: { nil },
+            isFocused: { true },
+            select: { _ in false },
+            replaceSelection: { _ in false },
+            transport: .appendOnlyCanvas
+        )
+        access.appendOnlyOperations = .init(
+            canvasKind: .googleSlides,
+            append: { delta, _, _, _ in
+                appended.append(delta)
+                return true
+            }
+        )
+        let target = try #require(LiveDictationTextTarget(access: access, onDiagnostic: { diagnostics.append($0) }))
+        target.onSuspended = { suspendedCount += 1 }
+        #expect(await target.update(committedText: "Slide", tail: ""))
+        target.focusTargetDidDepart(reason: "user_pointer_input")
+        #expect(target.isSuspended)
+        #expect(suspendedCount == 1)
+        #expect(diagnostics.contains("user_pointer_input"))
+        #expect(!(await target.update(committedText: "Slide title", tail: "")))
+        #expect(appended == ["Slide"])
+    }
+
+    @Test func appendOnlyCanvasPartitionSplitsPhysicalASCIIAndNonASCIIRuns() {
+        let runs = LiveDictationKeyboardInput.partitionCanvasRuns(text: "Hi नमस्ते!\nOk") { keyCode, flags in
+            if flags == .maskShift {
+                if keyCode == 4 { return "H" }
+                if keyCode == 18 { return "!" }
+                if keyCode == 31 { return "O" }
+                return nil
+            }
+            switch keyCode {
+            case 34: return "i"
+            case 49: return " "
+            case 40: return "k"
+            default: return nil
+            }
+        }
+        #expect(runs.count == 5)
+        if case .physical(let steps) = runs[0] {
+            #expect(steps.map(\.text).joined() == "Hi ")
+        } else {
+            Issue.record("Expected physical run 0")
+        }
+        if case .paste(let text) = runs[1] {
+            #expect(text == "नमस्ते")
+        } else {
+            Issue.record("Expected paste run 1")
+        }
+        if case .physical(let steps) = runs[2] {
+            #expect(steps.map(\.text).joined() == "!")
+        } else {
+            Issue.record("Expected physical run 2")
+        }
+        if case .paste(let text) = runs[3] {
+            #expect(text == "\n")
+        } else {
+            Issue.record("Expected paste newline run 3")
+        }
+        if case .physical(let steps) = runs[4] {
+            #expect(steps.map(\.text).joined() == "Ok")
+        } else {
+            Issue.record("Expected physical run 4")
+        }
+    }
+
 }
 
 private final class ManualAXDeadline: @unchecked Sendable {

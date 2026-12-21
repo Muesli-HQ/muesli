@@ -1,4 +1,5 @@
 import Testing
+import MuesliCore
 @testable import MuesliNativeApp
 
 @Suite("Buffered dictation preview delivery")
@@ -124,5 +125,44 @@ struct BufferedDictationPreviewDeliveryTests {
         delivery.offer(update(4))
         await delivery.waitUntilIdle()
         #expect(editor.revisions == [2, 4])
+    }
+
+    @Test func appendOnlyPipelineAppliesDictionaryAndPreservesSpacing() {
+        var pipeline = BufferedAppendOnlyTextPipeline(
+            customWords: [CustomWord(word: "musely", replacement: "muesli")],
+            applyFillerFilter: false
+        )
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello from musely") == "Hello from muesli")
+        #expect(pipeline.advance(committedText: "Hello from musely app") == "Hello from muesli app")
+        #expect(pipeline.advance(committedText: "Short") == "Hello from muesli app")
+    }
+
+    @Test func appendOnlyPipelineFiltersFillersWithoutDoubleSpaces() {
+        var pipeline = BufferedAppendOnlyTextPipeline(applyFillerFilter: true)
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello um") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello um world") == "Hello world")
+    }
+
+    @Test func appendOnlyPipelineFinalizesOnlyRemainingRawTail() {
+        var pipeline = BufferedAppendOnlyTextPipeline(
+            customWords: [CustomWord(word: "gdocs", replacement: "Google Docs")],
+            applyFillerFilter: false
+        )
+        #expect(pipeline.advance(committedText: "Testing live") == "Testing live")
+        #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Testing live inside gdocs.") == "Testing live inside Google Docs.")
+    }
+
+    @Test func appendOnlyPipelineDoesNotDuplicateOnPunctuationOrCasingShift() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello world this is a test") == "Hello world this is a test")
+        #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Hello, world this is a test and more") == "Hello world this is a test and more")
+    }
+
+    @Test func appendOnlyPipelineFailsClosedOnDivergedFallbackTranscript() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello world") == "Hello world")
+        #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Completely different rewrite") == "Hello world")
     }
 }

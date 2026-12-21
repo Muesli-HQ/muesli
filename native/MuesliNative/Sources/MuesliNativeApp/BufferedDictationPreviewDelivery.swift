@@ -1,4 +1,152 @@
 import Foundation
+import MuesliCore
+
+/// Deterministic per-chunk cleanup pipeline for append-only canvas targets
+/// (Google Docs, Sheets, Slides) where earlier emitted text cannot be selected
+/// and rewritten. Full LLM cleanup still runs on stop for History.
+struct BufferedAppendOnlyTextPipeline {
+    let customWords: [CustomWord]
+    let applyFillerFilter: Bool
+    let chineseOutputLanguage: String?
+
+    private(set) var consumedRawCommitted = ""
+    private(set) var emittedText = ""
+
+    init(
+        customWords: [CustomWord] = [],
+        applyFillerFilter: Bool = false,
+        chineseOutputLanguage: String? = nil
+    ) {
+        self.customWords = customWords
+        self.applyFillerFilter = applyFillerFilter
+        self.chineseOutputLanguage = chineseOutputLanguage
+    }
+
+    mutating func advance(committedText: String) -> String {
+        let clean = TranscriptionEngineArtifactsFilter.applyToCommittedText(committedText)
+        let rawDelta = nextSuffix(from: clean)
+        guard !rawDelta.isEmpty else { return emittedText }
+        let transformed = transformDelta(rawDelta)
+        if !transformed.isEmpty {
+            emittedText += transformed
+        }
+        consumedRawCommitted = clean
+        return emittedText
+    }
+
+    mutating func finalizeCanvasText(rawFinalTranscript: String) -> String {
+        let clean = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(rawFinalTranscript)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDelta = nextSuffix(from: clean)
+        if !rawDelta.isEmpty {
+            let transformed = transformDelta(rawDelta)
+            if !transformed.isEmpty {
+                emittedText += transformed
+            }
+            consumedRawCommitted = clean
+        }
+        return emittedText
+    }
+
+    private struct WordToken {
+        let normalized: String
+        let range: Range<String.Index>
+    }
+
+    private static func wordTokens(in text: String) -> [WordToken] {
+        var tokens: [WordToken] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            while index < text.endIndex, !text[index].isLetter && !text[index].isNumber {
+                index = text.index(after: index)
+            }
+            guard index < text.endIndex else { break }
+            let start = index
+            var normalized = ""
+            while index < text.endIndex, text[index].isLetter || text[index].isNumber {
+                normalized.append(text[index].lowercased())
+                index = text.index(after: index)
+            }
+            tokens.append(WordToken(normalized: normalized, range: start..<index))
+        }
+        return tokens
+    }
+
+    private func nextSuffix(from clean: String) -> String {
+        guard !clean.isEmpty else { return "" }
+        if consumedRawCommitted.isEmpty { return clean }
+        if clean.utf16.starts(with: consumedRawCommitted.utf16) {
+            let start = clean.utf16.index(clean.utf16.startIndex, offsetBy: consumedRawCommitted.utf16.count)
+            return String(decoding: clean.utf16[start...], as: UTF16.self)
+        }
+        let consumedTokens = Self.wordTokens(in: consumedRawCommitted)
+        guard !consumedTokens.isEmpty else { return "" }
+        let cleanTokens = Self.wordTokens(in: clean)
+        func suffixAfter(tokenIndex endIdx: Int) -> String {
+            guard endIdx < cleanTokens.count else { return "" }
+            let gap = clean[cleanTokens[endIdx - 1].range.upperBound..<cleanTokens[endIdx].range.lowerBound]
+            let tail = String(clean[cleanTokens[endIdx].range.lowerBound...])
+            return gap.contains(where: \.isWhitespace) ? " " + tail : tail
+        }
+        if cleanTokens.count >= consumedTokens.count,
+           (0..<consumedTokens.count).allSatisfy({ cleanTokens[$0].normalized == consumedTokens[$0].normalized }) {
+            return suffixAfter(tokenIndex: consumedTokens.count)
+        }
+        let anchorLen = min(3, consumedTokens.count)
+        if anchorLen >= 2 || consumedTokens.count == 1, cleanTokens.count >= anchorLen {
+            let anchor = consumedTokens.suffix(anchorLen).map(\.normalized)
+            let minEnd = max(anchorLen, consumedTokens.count - 2)
+            var matchStart = cleanTokens.count - anchorLen
+            while matchStart >= 0 {
+                let endIdx = matchStart + anchorLen
+                if endIdx >= minEnd,
+                   (0..<anchorLen).allSatisfy({ cleanTokens[matchStart + $0].normalized == anchor[$0] }) {
+                    return suffixAfter(tokenIndex: endIdx)
+                }
+                if matchStart == 0 { break }
+                matchStart -= 1
+            }
+        }
+        return ""
+    }
+
+    private func transformDelta(_ rawDelta: String) -> String {
+        let hadLeadingWhitespace = rawDelta.first?.isWhitespace == true
+        let bodySource = rawDelta.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bodySource.isEmpty else { return "" }
+        let trimmedEmitted = emittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let startsSentence = trimmedEmitted.isEmpty
+            || trimmedEmitted.last.map { ".!?".contains($0) } == true
+        var body = applyFillerFilter
+            ? FillerWordFilter.apply(bodySource, capitalizeSentenceStart: startsSentence)
+            : bodySource
+        body = CustomWordMatcher.apply(text: body, customWords: customWords)
+        body = ChineseTranscriptionOutput.apply(body, language: chineseOutputLanguage)
+        body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return "" }
+        let needsSpace = hadLeadingWhitespace
+            && !emittedText.isEmpty
+            && emittedText.last?.isWhitespace != true
+        return needsSpace ? " " + body : body
+    }
+}
+
+@MainActor
+final class BufferedAppendOnlyTextPipelineBox {
+    private var pipeline: BufferedAppendOnlyTextPipeline
+
+    init(_ pipeline: BufferedAppendOnlyTextPipeline) {
+        self.pipeline = pipeline
+    }
+
+    func advance(committedText: String) -> String {
+        pipeline.advance(committedText: committedText)
+    }
+
+    func finalizeCanvasText(rawFinalTranscript: String) -> String {
+        pipeline.finalizeCanvasText(rawFinalTranscript: rawFinalTranscript)
+    }
+}
 
 /// A slow editor must not replay an unbounded queue of obsolete hypotheses.
 /// Finish closes admission and drops pending previews; an already-started write
@@ -7,15 +155,20 @@ import Foundation
 final class BufferedDictationPreviewDelivery {
     private let deliver: (BufferedTranscriptionUpdate) async -> Bool
     private let onResult: (BufferedTranscriptionUpdate, Bool) -> Void
+    private let transformCommitted: (String) -> String
     private var pending: BufferedTranscriptionUpdate?
     private var latestRevision: UInt64 = 0
     private var worker: Task<Void, Never>?
     private var closed = false
 
-    init(deliver: @escaping (BufferedTranscriptionUpdate) async -> Bool,
-         onResult: @escaping (BufferedTranscriptionUpdate, Bool) -> Void = { _, _ in }) {
+    init(
+        deliver: @escaping (BufferedTranscriptionUpdate) async -> Bool,
+        onResult: @escaping (BufferedTranscriptionUpdate, Bool) -> Void = { _, _ in },
+        transformCommitted: @escaping (String) -> String = TranscriptionEngineArtifactsFilter.applyToCommittedText
+    ) {
         self.deliver = deliver
         self.onResult = onResult
+        self.transformCommitted = transformCommitted
     }
 
     func offer(_ update: BufferedTranscriptionUpdate) {
@@ -24,7 +177,7 @@ final class BufferedDictationPreviewDelivery {
         // Recognition retains its hypothesis for agreement/alignment, but the
         // destination only receives committed groups. Never revise a visible
         // draft while the user is speaking; final cleanup is a separate write.
-        pending = BufferedTranscriptionUpdate(committedText: TranscriptionEngineArtifactsFilter.applyToCommittedText(update.committedText),
+        pending = BufferedTranscriptionUpdate(committedText: transformCommitted(update.committedText),
                                               tail: "", revision: update.revision)
         guard worker == nil else { return }
         worker = Task { @MainActor in

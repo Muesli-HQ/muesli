@@ -147,6 +147,18 @@ final class HotkeyMonitor {
         combinationModifiers != nil && combinationKeyCode != nil
     }
 
+    /// Returns true when `event` matches the currently configured dictation hotkey
+    /// (either a non-modifier combination trigger or a bare key code). Used by
+    /// append-only canvas monitors so pressing the stop hotkey never cancels delivery.
+    func isDictationHotkeyEvent(_ event: NSEvent) -> Bool {
+        if let targetKey = combinationKeyCode, let targetMods = combinationModifiers {
+            let relevant: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+            return event.keyCode == targetKey
+                && event.modifierFlags.intersection(relevant) == targetMods.intersection(relevant)
+        }
+        return event.keyCode == targetKeyCode
+    }
+
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var registeredHotKey: EventHotKeyRef?
