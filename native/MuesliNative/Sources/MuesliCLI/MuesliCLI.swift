@@ -330,7 +330,7 @@ struct MuesliCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "muesli-cli",
         abstract: "Agent-friendly CLI for local muesli meetings, dictations, screen history, and captures.",
-        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
+        subcommands: [SpecCommand.self, InfoCommand.self, ModelTermsCommand.self, TranscribeCommand.self, MeetingsCommand.self, DictationsCommand.self, TimeTurnerCommand.self, HistoryCommand.self, ChatCommand.self, SettingsCommand.self, MCPCommand.self, SkillsCommand.self, CapturesCommand.self]
     )
 
     static func main() async {
@@ -338,13 +338,23 @@ struct MuesliCLI: AsyncParsableCommand {
         // the app's LSEnvironment Info.plist entry does not apply.
         setenv("MLX_ENABLE_TF32", "0", 1)
         // ArgumentParser's async extension driver uses its own error exit.
-        // Route Vidshot explicitly so parser and runtime errors share our envelope.
-        if CommandLine.arguments.dropFirst().first == "captures" {
+        // These commands expose structured errors as well as ordinary --help.
+        let group = CommandLine.arguments.dropFirst().first
+        let settings = group == "settings" || group == "configure"
+        if group == "captures" || settings {
             do {
                 var command = try parseAsRoot()
                 if var asyncCommand = command as? AsyncParsableCommand { try await asyncCommand.run() }
                 else { try command.run() }
             } catch {
+                if settings {
+                    if Self.exitCode(for: error).rawValue == 0 { SettingsCommand.exit(withError: error) }
+                    // Arguments may contain private paths, values or a misplaced API key.
+                    let failure = error as? CLIError ?? .invalidInput((error as? ValidationError)?.message
+                        ?? "Invalid settings command. Run muesli-cli settings --help.")
+                    emitFailure(command: "muesli-cli settings", error: failure.errorBody, dbPath: nil)
+                    Foundation.exit(failure.exitCode)
+                }
                 if Self.exitCode(for: error).rawValue == 0 { CapturesCommand.exit(withError: error) }
                 exit(withError: error)
             }
@@ -394,7 +404,7 @@ struct MuesliCLI: AsyncParsableCommand {
     }
 
     static func specPayload() -> CommandSpecPayload {
-        CommandSpecPayload(commands: [
+        CommandSpecPayload(commands: SettingsCommand.specs + [
             .init(name: "mcp list", usage: "muesli-cli mcp list [--support-dir PATH]", summary: "List imported servers and enabled tools.", examples: []),
             .init(name: "mcp import", usage: "muesli-cli mcp import <file|-> [--support-dir PATH]", summary: "Import a server from codex mcp get NAME --json.", examples: []),
             .init(name: "mcp tools", usage: "muesli-cli mcp tools <name> [--support-dir PATH]", summary: "Inspect the live tool catalog.", examples: []),
@@ -417,7 +427,7 @@ struct MuesliCLI: AsyncParsableCommand {
             .init(name: "spec", usage: "muesli-cli spec", summary: "Show all commands, usage, and examples as JSON.", examples: ["muesli-cli spec"]),
             .init(name: "info", usage: "muesli-cli info [--db-path <path>] [--support-dir <dir>]", summary: "Show resolved support and database paths.", examples: ["muesli-cli info", "muesli-cli info --support-dir ~/Library/Application\\ Support/Muesli"]),
             .init(name: "model-terms", usage: "muesli-cli model-terms medasr [--accept]", summary: "Read MedASR's terms and optionally record acceptance on this Mac.", examples: ["muesli-cli model-terms medasr", "muesli-cli model-terms medasr --accept"]),
-            .init(name: "transcribe", usage: "muesli-cli transcribe <file> [--format text|json|markdown] [--model \(TranscribeModel.allCases.map(\.rawValue).joined(separator: "|"))] [--language zh|zh-TW] [--summarize] [--save-meeting] [--title <title>] [--output <path>] [--dictionary <path>] [--canary-pair <source-target>] [--diarize]", summary: "Transcribe a local mp3, mp4, m4a, or wav file with muesli's bundled local ASR models.", examples: ["muesli-cli transcribe call.mp3", "muesli-cli transcribe call.m4a --format json", "muesli-cli transcribe call.wav --model nemotron35 --dictionary dictionary.json"]),
+            .init(name: "transcribe", usage: "muesli-cli transcribe <file> [--format text|json|markdown] [--model \(TranscribeModel.allCases.map(\.rawValue).joined(separator: "|"))] [--openrouter-model <provider/model>] [--language zh|zh-TW] [--summarize] [--save-meeting] [--title <title>] [--output <path>] [--dictionary <path>] [--canary-pair <source-target>] [--diarize]", summary: "Transcribe a local mp3, mp4, m4a, or wav file with muesli's local or hosted ASR models.", examples: ["muesli-cli transcribe call.mp3", "muesli-cli transcribe call.m4a --format json", "muesli-cli transcribe call.wav --model nemotron35 --dictionary dictionary.json", "muesli-cli transcribe call.wav --model gemini-transcribe-1", "muesli-cli transcribe call.wav --model openrouter --openrouter-model openai/gpt-audio-mini"]),
             .init(name: "meetings list", usage: "muesli-cli meetings list [--limit <n>] [--folder-id <id>]", summary: "List recent meetings.", examples: ["muesli-cli meetings list --limit 5", "muesli-cli meetings list --folder-id 2"]),
             .init(name: "meetings get", usage: "muesli-cli meetings get <id>", summary: "Return a full meeting record.", examples: ["muesli-cli meetings get 42"]),
             .init(name: "meetings update-notes", usage: "muesli-cli meetings update-notes <id> (--stdin | --file <path>)", summary: "Replace stored meeting notes only.", examples: ["muesli-cli meetings update-notes 42 --file notes.md", "cat notes.md | muesli-cli meetings update-notes 42 --stdin"]),

@@ -211,6 +211,34 @@ struct InferenceGateTests {
 @Suite("TranscriptionCoordinator routing")
 struct TranscriptionCoordinatorTests {
 
+    @Test("Downloading a Gemma model verifies files without preparing the runtime",
+          arguments: Gemma4LiteRTModel.allCases)
+    func gemmaLibraryDownload(_ model: Gemma4LiteRTModel) async throws {
+        let downloads = TranscriptionLifecycleTestCounter()
+        let coordinator = TranscriptionCoordinator(modelLibraryFileDownload: { backend, modelID, _, _ in
+            #expect(backend == "gemma4-litert" && modelID == model.repoID)
+            await downloads.increment()
+        })
+        await coordinator.testingInstallASR(prepare: { _ in
+            Issue.record("A library download tried to load the Gemma engine")
+        }, infer: { _, _ in .init(text: "", segments: []) })
+        try await coordinator.preloadRequired(backend: .gemma4LiteRT(model),
+            includeMeetingHelpers: false, meetingHelperTrigger: .modelLibrary)
+        #expect(await downloads.value == 1)
+    }
+
+    @Test("Gemma library downloads propagate file verification failures")
+    func gemmaLibraryVerificationFailure() async {
+        enum Failure: Error { case invalidChecksum }
+        let coordinator = TranscriptionCoordinator(modelLibraryFileDownload: { _, _, _, _ in
+            throw Failure.invalidChecksum
+        })
+        await #expect(throws: Failure.invalidChecksum) {
+            try await coordinator.preloadRequired(backend: .gemma4LiteRT(.medGemma2),
+                includeMeetingHelpers: false, meetingHelperTrigger: .modelLibrary)
+        }
+    }
+
     @Test("self-preparing file backends route without coordinator preparation",
           arguments: ["bodhan", "apple-speech", "nemotron35", "cohere", "gemma4-litert"])
     func selfPreparingFileRouting(backend: String) async throws {
@@ -503,84 +531,174 @@ private actor TranscriptionLifecycleTestLatch {
 @Suite("CohereTranscribeLanguage")
 struct CohereTranscribeLanguageTests {
 
-    @Test("english prompt ids match the current default prompt")
+    @Test("auto and english prompt ids match Cohere Transcribe 2.0 template")
     func englishPromptIds() {
-        #expect(
-            CohereTranscribeLanguage.english.promptIds == [13764, 7, 4, 16, 62, 62, 5, 9, 11, 13]
-        )
+        #expect(CohereTranscribeLanguage.auto.promptIds == [13764, 7, 4, 5, 222, 21])
+        #expect(CohereTranscribeLanguage.english.promptIds == [13764, 7, 4, 5, 222, 62])
+        #expect(CohereTranscribeLanguage.english.promptIds(mode: .verbatim) == [13764, 7, 4, 5, 221, 62])
     }
 
     @Test("german prompt ids swap in the german language token")
     func germanPromptIds() {
         #expect(
-            CohereTranscribeLanguage.german.promptIds == [13764, 7, 4, 16, 76, 76, 5, 9, 11, 13]
+            CohereTranscribeLanguage.german.promptIds == [13764, 7, 4, 5, 222, 76]
         )
     }
 
-    @Test("unset and unsupported codes fall back to english")
+    @Test("unset and unsupported codes fall back to auto")
     func resolvedFallbacks() {
-        #expect(CohereTranscribeLanguage.resolved(nil) == .english)
-        #expect(CohereTranscribeLanguage.resolved("xx") == .english)
+        #expect(CohereTranscribeLanguage.resolved(nil) == .auto)
+        #expect(CohereTranscribeLanguage.resolved("xx") == .auto)
+        #expect(CohereTranscribeLanguage.resolved("auto") == .auto)
     }
 }
 
 @Suite("CohereTranscribeUtils")
 struct CohereTranscribeUtilsTests {
 
-    @Test("single transcript returns unchanged")
-    func singleTranscript() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts(["Hello world"])
-        #expect(result == "Hello world")
+    @Test("pauseAlignedChunkRanges handles empty and short audio")
+    func pauseAlignedShortAudio() {
+        #expect(CohereTranscribeUtils.pauseAlignedChunkRanges(samples: [], maxChunkSamples: 1000).isEmpty)
+        let short = [Float](repeating: 0.5, count: 800)
+        #expect(CohereTranscribeUtils.pauseAlignedChunkRanges(samples: short, maxChunkSamples: 1000) == [0..<800])
     }
 
-    @Test("empty list returns empty string")
-    func emptyList() {
-        #expect(CohereTranscribeUtils.mergeOverlappingTranscripts([]) == "")
+    @Test("pauseAlignedChunkRanges cuts at lowest-energy valley without overlap")
+    func pauseAlignedCutsAtEnergyValley() {
+        let sampleRate = 1_000
+        let maxChunk = 35 * sampleRate
+        let search = 10 * sampleRate
+        let window = sampleRate / 10 // 100 samples
+        var samples = [Float](repeating: 0.5, count: 60 * sampleRate)
+        // Plant a 400-sample silence valley centered at 29.0s (inside [25s, 35s] search window).
+        let valleyStart = 28_800
+        let valleyEnd = 29_200
+        for i in valleyStart..<valleyEnd {
+            samples[i] = 0.0
+        }
+
+        let ranges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: maxChunk,
+            searchSamples: search,
+            energyWindowSamples: window
+        )
+
+        #expect(ranges.count == 2)
+        #expect(ranges[0].lowerBound == 0)
+        #expect(ranges[0].upperBound >= valleyStart && ranges[0].upperBound <= valleyEnd)
+        #expect(ranges[1].lowerBound == ranges[0].upperBound)
+        #expect(ranges[1].upperBound == samples.count)
+        for range in ranges {
+            #expect(range.count <= maxChunk)
+        }
     }
 
-    @Test("no overlap joins with space")
-    func noOverlap() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "The quick brown fox",
-            "jumped over the lazy dog",
+    @Test("pauseAlignedChunkRanges covers multi-chunk audio contiguously")
+    func pauseAlignedMultiChunkContiguous() {
+        let samples = [Float](repeating: 0.25, count: 10_000)
+        let ranges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: 3_500,
+            searchSamples: 1_000,
+            energyWindowSamples: 100
+        )
+
+        #expect(ranges.count >= 3)
+        #expect(ranges.first?.lowerBound == 0)
+        #expect(ranges.last?.upperBound == samples.count)
+        for idx in 0..<ranges.count {
+            #expect(ranges[idx].count > 0)
+            #expect(ranges[idx].count <= 3_500)
+            if idx > 0 {
+                #expect(ranges[idx].lowerBound == ranges[idx - 1].upperBound)
+            }
+        }
+    }
+
+    @Test("joinChunkTranscripts preserves repeated phrases and distinct numbers")
+    func joinChunkTranscriptsSpaced() {
+        #expect(CohereTranscribeUtils.joinChunkTranscripts([]) == "")
+        #expect(CohereTranscribeUtils.joinChunkTranscripts(["Hello world"]) == "Hello world")
+        let result = CohereTranscribeUtils.joinChunkTranscripts([
+            "Ship 10 boxes.",
+            "Ship 20 boxes.",
+            "Ship 20 boxes.",
         ])
-        #expect(result == "The quick brown fox jumped over the lazy dog")
+        #expect(result == "Ship 10 boxes. Ship 20 boxes. Ship 20 boxes.")
     }
 
-    @Test("exact trigram overlap deduplicates")
-    func exactOverlap() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "I went to the store and bought some milk",
-            "and bought some milk then came home",
-        ])
-        #expect(result == "I went to the store and bought some milk then came home")
+    @Test("joinChunkTranscripts omits spaces for CJK boundaries while separating Latin and digits")
+    func joinChunkTranscriptsCJKAndMixedBoundaries() {
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今天天气很好。", "我们去公园吧。"])
+                == "今天天气很好。我们去公园吧。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今日はいい天気です。", "公園に行きましょう。"])
+                == "今日はいい天気です。公園に行きましょう。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["今天去New", "York出差。"])
+                == "今天去New York出差。"
+        )
+        #expect(
+            CohereTranscribeUtils.joinChunkTranscripts(["编号是10", "20是备用编号。"])
+                == "编号是10 20是备用编号。"
+        )
     }
 
-    @Test("case-insensitive trigram matching")
-    func caseInsensitive() {
-        let result = CohereTranscribeUtils.mergeOverlappingTranscripts([
-            "The Model Works well",
-            "the model works well on device",
-        ])
-        #expect(result == "The Model Works well on device")
+    @Test("metalPlan and bundle detection distinguish Metal 4 and MLX bundles")
+    func metalPlanAndBundleDetection() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fullMetal = CohereTranscribeModel.standard.metalPlan(modelsRoot: root)
+        let nanoMetal = CohereTranscribeModel.nano.metalPlan(modelsRoot: root)
+        #expect(fullMetal.repository == "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4")
+        #expect(nanoMetal.repository == "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4")
+        #expect(CohereTranscribeLanguage.chineseTraditional.metalLanguageCode == "zh")
+        #expect(CohereTranscribeLanguage.auto.metalLanguageCode == "auto")
+
+        let metalDir = root.appendingPathComponent("metal", isDirectory: true)
+        try FileManager.default.createDirectory(at: metalDir, withIntermediateDirectories: true)
+        for name in ["weights.bin", "index.json", "vocab.json", "alignment.json"] {
+            try Data().write(to: metalDir.appendingPathComponent(name))
+        }
+        #expect(CohereTranscribeModelStore.isMetalBundle(at: metalDir))
+        #expect(!CohereTranscribeModelStore.isMLXBundle(at: metalDir))
+
+        let mlxDir = root.appendingPathComponent("mlx", isDirectory: true)
+        try FileManager.default.createDirectory(at: mlxDir, withIntermediateDirectories: true)
+        for name in ["model.safetensors", "config.json"] {
+            try Data().write(to: mlxDir.appendingPathComponent(name))
+        }
+        #expect(CohereTranscribeModelStore.isMLXBundle(at: mlxDir))
+        #expect(!CohereTranscribeModelStore.isMetalBundle(at: mlxDir))
     }
 
     @Test func cohereDistinguishesModelIDsFromSpelledControls() throws {
-        // A minimal SentencePiece ModelProto with the shipped control boundary.
-        var data = Data()
-        var pieces = Array(repeating: "<unk>", count: 255)
-        pieces[254] = "<|spltoken33|>"
-        pieces += ["<|", "spltoken33", "|>", "▁applause"]
-        for piece in pieces {
-            let bytes = Array(piece.utf8)
-            data.append(contentsOf: [10, UInt8(bytes.count + 2), 10, UInt8(bytes.count)])
-            data.append(contentsOf: bytes)
+        let json = """
+        {
+          "model": {
+            "vocab": {
+              "<|": 255,
+              "spltoken33": 256,
+              "|>": 257,
+              "▁applause": 258
+            }
+          },
+          "added_tokens": [
+            { "id": 254, "content": "<|spltoken33|>", "special": true }
+          ]
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        """
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: url) }
-        try data.write(to: url)
-        let decoder = try CohereSentencePieceDecoder(modelURL: url)
-        #expect(decoder.decode(tokenIds: [254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
+        try Data(json.utf8).write(to: url)
+        let decoder = try CohereV2Tokenizer(url: url)
+        #expect(decoder.decode([254, 255, 256, 257, 258]) == "<|spltoken33|> applause")
     }
 
     @Test func coherePreservesSpelledControlsAfterDecoding() {

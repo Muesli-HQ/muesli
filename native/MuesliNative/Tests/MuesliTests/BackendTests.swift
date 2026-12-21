@@ -217,8 +217,8 @@ struct Gemma4LiteRTTranscriberTests {
         for model in Gemma4LiteRTModel.allCases {
             let managed = GemmaNativeAudioModels.artifactDirectory(GemmaNativeAudioModels.descriptor(for: model), fileManager: fm)
             let legacy = Gemma4LiteRTModelStore.cacheDirectory(for: model, fileManager: fm)
-            let drafter = GemmaNativeAudioModels.artifactDirectory(GemmaNativeAudioModels.drafter(for: model), fileManager: fm)
-            for directory in [managed, legacy, drafter] {
+            let drafter = GemmaNativeAudioModels.drafter(for: model).map { GemmaNativeAudioModels.artifactDirectory($0, fileManager: fm) }
+            for directory in [managed, legacy, drafter].compactMap({ $0 }) {
                 try fm.createDirectory(at: directory, withIntermediateDirectories: true)
                 try Data("keep-or-delete".utf8).write(to: directory.appendingPathComponent("sentinel"))
             }
@@ -228,7 +228,7 @@ struct Gemma4LiteRTTranscriberTests {
             ], fileManager: fm)
             #expect(!fm.fileExists(atPath: managed.path))
             #expect(!fm.fileExists(atPath: legacy.path))
-            #expect(fm.fileExists(atPath: drafter.appendingPathComponent("sentinel").path))
+            if let drafter { #expect(fm.fileExists(atPath: drafter.appendingPathComponent("sentinel").path)) }
             #expect(try Data(contentsOf: external) == Data("external".utf8))
         }
     }

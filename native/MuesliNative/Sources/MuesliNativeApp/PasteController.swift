@@ -152,6 +152,7 @@ enum PasteController {
         shouldDispatchPaste: @escaping @MainActor () -> Bool = { true },
         dispatchStrategy: DispatchStrategy = .keyboardShortcut,
         retainStagedTextOnFailure: Bool = false,
+        retainStagedTextAfterDispatch: Bool = false,
         targetPasteAction: @escaping @MainActor (NSRunningApplication) -> Bool? = {
             PasteController.performTargetPasteCommand(in: $0)
         },
@@ -266,6 +267,13 @@ enum PasteController {
                 return
             }
 
+            if retainStagedTextAfterDispatch {
+                onLifecycleEvent(transaction.settle(retainingText: true))
+                onPasteFinished(targetApplication)
+                onClipboardSettled()
+                return
+            }
+
             // Arm restoration before completion bookkeeping. The dictation completion callback
             // persists attribution and refreshes UI; neither is allowed to extend how long the
             // transcript owns the user's clipboard.
@@ -277,6 +285,17 @@ enum PasteController {
 
             onPasteFinished(didDispatchPaste ? targetApplication : nil)
         }
+    }
+
+    /// Leave text on the clipboard for the user to paste, with no restore. A later
+    /// paste then snapshots this copy as the user's clipboard, and a restore still
+    /// pending from an earlier paste sees the newer generation and skips.
+    @MainActor
+    @discardableResult
+    static func copyToClipboard(_ text: String, pasteboard: NSPasteboard = .general) -> Bool {
+        guard !text.isEmpty else { return false }
+        let generation = pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string) && pasteboard.changeCount == generation
     }
 
     /// Type text directly via CGEvent keyboard simulation without touching the clipboard.

@@ -106,6 +106,18 @@ final class BufferedTranscriptionSession: @unchecked Sendable {
             configuration.windowSamples = 128_000
             return configuration
         }
+
+        static var cohere: Self {
+            var configuration = Self()
+            configuration.smoothWhisperPreviews = true
+            configuration.lexicalAgreement = true
+            // Cohere's bidirectional Conformer + 80ms CTC stride needs warm left
+            // context so rollover anchors stay intact without continuity fallback.
+            configuration.windowSamples = 240_000
+            configuration.leftContextSamples = 40_000
+            configuration.maximumTimestampDrift = 0.40
+            return configuration
+        }
     }
 
     /// Provisional telemetry thresholds, not finalization gates or calibrated correctness.

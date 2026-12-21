@@ -146,7 +146,8 @@ final class HoverIndicatorView: NSView {
     override func mouseDown(with event: NSEvent) {
         didDrag = false
         mouseDownScreenLocation = owner?.pointerLocation() ?? NSEvent.mouseLocation
-        owner?.pointerInteractionBegan()
+        let downX = convert(event.locationInWindow, from: nil).x
+        owner?.pointerInteractionBegan(atX: downX)
         windowOriginAtMouseDown = window?.frame.origin
     }
 
@@ -335,6 +336,8 @@ final class FloatingIndicatorController: NSObject {
     private var barLayers: [CALayer] = []
     private var amplitudeTimer: Timer?
     private var smoothedAmplitude: CGFloat = 0
+    private var voiceDotHistory = IndicatorWaveformDynamics.VoiceDotHistory(count: IndicatorWaveformDynamics.dotCount)
+    private var shownVoiceDotOffsetX: CGFloat?
     private var waveformAnimationMode: WaveformAnimationMode = .level
     private(set) var recordingWaveformMode: WaveformAnimationMode = .level
     private var waveformAnimationStartedAt = Date()
@@ -352,7 +355,53 @@ final class FloatingIndicatorController: NSObject {
     private var meetingDiscardButton: NSButton?
     private var meetingStopButton: NSButton?
     private var computerUseStopButton: NSButton?
-    private var transcribingTitle = "Transcribing"
+    nonisolated static let defaultTranscribingTitle = "Transcribing"
+    private var transcribingTitle = defaultTranscribingTitle
+    /// Quill, Computer Use and meeting work explain a slow microphone startup
+    /// after this delay. Plain dictation keeps its waiting dots however long it takes.
+    static let microphoneStartupLabelDelay: TimeInterval = 0.6
+    static let appearFadeDuration: TimeInterval = 0.09
+    static let exitFadeDuration: TimeInterval = 0.16
+    /// The finished pill shrinks to this scale as it fades, unless Reduce Motion is on.
+    static let exitScale: CGFloat = 0.94
+    static let controlFadeDuration: TimeInterval = 0.12
+    /// A hands-free pill eases between the hold and hands-free widths as its
+    /// controls arrive (recording starts) or retire (recording stops).
+    nonisolated static let handsFreeResizeDuration: TimeInterval = 0.14
+    /// Optical horizontal offset for hands-free voice dots: shifts one dot width
+    /// left so the bars read centred between the thin cancel glyph and filled finish disc.
+    nonisolated static let handsFreeDotHorizontalOffset: CGFloat = -2.5
+    /// Ordinary dictation keeps the recording pill while its text is produced,
+    /// however long that takes.
+    private(set) var compactTranscribing = false
+    /// Preserves whether the most recent recording was hands-free, since
+    /// `handleToggleStop()` clears `isToggleDictation` before `.transcribing`.
+    private var lastRecordingWasHandsFree = false
+    private var compactTranscribingHandsFree = false
+    private(set) var showsMicrophoneStartupLabel = false
+    private var microphoneStartupLabelWork: DispatchWorkItem?
+    /// When the preparing pill appeared; the Connecting delay counts from here.
+    private var preparingShownAt: Date?
+    private var barLevels: [(amplitude: CGFloat, opacity: CGFloat)] = []
+    /// Plain dictation draws voice dots; other work keeps the five bars.
+    private var drawsVoiceDots = false
+    /// Cached palette & opacities readable on the solid accent surface,
+    /// refreshed from `RecordingIndicatorColors` with each layout.
+    private var markPalette = IndicatorWaveformDynamics.palette(
+        surface: .muesliHex(IndicatorWaveformDynamics.darkForegroundRGB))
+    private var cancelMarkOpacity: CGFloat = 0.45
+    private var silentDotOpacity: CGFloat = IndicatorWaveformDynamics.defaultSilentDotOpacity
+    private var idleHotkeyCueOpacity: CGFloat = 0.78
+    private var idleHoverPromptOpacity: CGFloat = 0.75
+    private var messageTextOpacity: CGFloat = 0.92
+    private enum PointerClickTarget: Equatable {
+        case none, cancelPreparing, cancelComputerUse, cancelDictation, stopToggleDictation
+    }
+    private var mouseDownClickTarget: PointerClickTarget?
+    private var mouseDownAllowsOptionClick = false
+    /// Whether the panel last laid out a plain dictation activity, whose exit
+    /// also shrinks. Read after `setState(.idle)` has reset the activity.
+    private var pillShowsPlainDictation = false
     private var instructionTranscriptText: String?
     private var instructionTranscriptShowsProgress = false
     private var loadingSpinner: NSProgressIndicator?
@@ -365,13 +414,14 @@ final class FloatingIndicatorController: NSObject {
     enum WaveformAnimationMode {
         case level
         case waiting
+        case processing
     }
 
     init(configStore: ConfigStore, pointerLocation: @escaping () -> NSPoint = { NSEvent.mouseLocation },
          notchIndicator injectedNotch: NotchIndicatorController? = nil,
          loadFeedbackConfiguration: (() -> AppConfig)? = nil,
          makePanel: @escaping @MainActor (NSRect) -> InteractiveFloatingPanel = {
-             InteractiveFloatingPanel(contentRect: $0, styleMask: .borderless, backing: .buffered, defer: false)
+             InteractiveFloatingPanel(contentRect: $0, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
          },
          makeFeedbackCapturePanel: @escaping @MainActor () -> NSPanel = {
              InteractiveFloatingPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -395,6 +445,14 @@ final class FloatingIndicatorController: NSObject {
         notchIndicator.onStopRecording = { [weak self] in
             guard let self, self.state == .recording, self.isToggleDictation || self.hasDictationOverlap else { return }
             self.onStopToggleDictation?()
+        }
+        notchIndicator.onStatusEnded = { [weak self] ended in
+            guard let self else { return }
+            switch ended {
+            case .copied: self.copiedCardContent = nil
+            case .hint: self.holdHintKeyLabel = nil
+            default: break
+            }
         }
         notchIndicator.onRecordingPanelUnavailable = { [weak self] in
             guard let self, self.state == .recording, let config = self.lastLoadedConfig else { return }
@@ -433,6 +491,9 @@ final class FloatingIndicatorController: NSObject {
         if notchIndicator.refreshOutcomePlacement(on: NSScreen.main) { return true }
         guard let kind = notchIndicator.status, let message = notchIndicator.statusMessage else { return false }
         let duration = notchIndicator.statusDismissAt.map { max(0, $0.timeIntervalSinceNow) }
+        // Capture payloads before hide() fires onStatusEnded and clears them.
+        let preservedCopied = copiedCardContent
+        let preservedHintKey = holdHintKeyLabel
         notchIndicator.hide()
         switch kind {
         case .loading:
@@ -441,6 +502,27 @@ final class FloatingIndicatorController: NSObject {
         case .cursor: showComputerUseCursor(at: computerUseCursorPoint, label: message)
         case .warning: showWarning(message, duration: duration ?? 0)
         case .success: showSuccess(message, duration: duration ?? 0)
+        case .copied:
+            if let remaining = duration, remaining <= 0 {
+                if state == .idle { setState(.idle, config: feedbackConfiguration()) }
+            } else {
+                let content = preservedCopied ?? (text: message, recent: [])
+                presentFloatingCopiedCard(text: content.text, recent: content.recent,
+                                          duration: duration ?? IndicatorCardPanel.copiedDuration)
+            }
+        case .hint:
+            if let remaining = duration, remaining <= 0 {
+                if state == .idle { setState(.idle, config: feedbackConfiguration()) }
+            } else {
+                showHoldHint(keyLabel: preservedHintKey ?? feedbackConfiguration().dictationHotkey.displayLabel,
+                             duration: duration ?? IndicatorCardPanel.holdHintDuration)
+            }
+        case .nothingHeard:
+            // Too brief to move: the message ends and the dictation leaves as usual.
+            if nothingHeardWork != nil {
+                endNothingHeard(releasingPill: false)
+                if state == .idle { setState(.idle, config: feedbackConfiguration()) }
+            }
         }
         return true
     }
@@ -547,6 +629,8 @@ final class FloatingIndicatorController: NSObject {
         wandIconView?.isHidden = true
     }
 
+    var expandedNotchFrame: CGRect? { notchIndicator.expandedPanelFrame }
+
     var currentFrame: NSRect? {
         notchIndicator.screenFrame ?? indicatorScreenFrame
     }
@@ -557,17 +641,21 @@ final class FloatingIndicatorController: NSObject {
         return panel?.frame.origin != originBeforeCollapse
     }
 
-    func pointerInteractionBegan() {
+    func pointerInteractionBegan(atX x: CGFloat? = nil) {
         // Own this gesture exclusively; avoid WindowServer edge-tiling previews.
         // Restore normal screen-reconfiguration behavior after the gesture.
         panel?.isMovable = false
         isDragging = true
         hoverExitWorkItem?.cancel()
+        mouseDownClickTarget = pointerClickTarget(atX: x)
+        mouseDownAllowsOptionClick = !ignoresPointerActions
     }
 
     func pointerInteractionEnded() {
         panel?.isMovable = true
         isDragging = false
+        mouseDownClickTarget = nil
+        mouseDownAllowsOptionClick = false
         if let message = deferredLoadingMessage {
             deferredLoadingMessage = nil
             showLoading(message)
@@ -578,31 +666,53 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
-    func handleClick(atX x: CGFloat? = nil) {
-        if state == .preparing, microphoneStartupPending {
-            onCancelDictation?()
-            return
-        }
-        // Meeting commands belong to the explicit buttons. The waveform/body
-        // remains available for dragging without accidentally ending a meeting.
-        guard !isMeetingRecording else { return }
+    private func pointerClickTarget(atX x: CGFloat?) -> PointerClickTarget {
+        guard !ignoresPointerActions else { return .none }
+        if state == .preparing, microphoneStartupPending { return .cancelPreparing }
+        guard !isMeetingRecording else { return .none }
         if isComputerUseCancellationAvailable {
-            if (x ?? 0) < 34 { onCancelComputerUse?() }
-            return
+            return (x ?? 0) < 34 ? .cancelComputerUse : .none
         }
         if state == .recording, let x {
-            if x < 30 {
-                onCancelDictation?()
-            } else {
-                onStopToggleDictation?()
-            }
-        } else if state == .recording {
-            onStopToggleDictation?()
+            return x < 30 ? .cancelDictation : .stopToggleDictation
+        }
+        if state == .recording { return .stopToggleDictation }
+        return .none
+    }
+
+    func handleClick(atX x: CGFloat? = nil) {
+        let current = pointerClickTarget(atX: x)
+        if let recorded = mouseDownClickTarget {
+            guard recorded != .none, recorded == current else { return }
+        }
+        switch current {
+        case .none: return
+        case .cancelPreparing, .cancelDictation: onCancelDictation?()
+        case .cancelComputerUse: onCancelComputerUse?()
+        case .stopToggleDictation: onStopToggleDictation?()
         }
     }
 
     private var feedbackCapturePanel: NSPanel?
     private var feedbackCaptureIsPresented = false
+    /// The Copied card. While it owns the pill's place, idle refreshes leave the pill hidden.
+    private var copiedCardPanel: IndicatorCardPanel?
+    private var copiedCardOwnsPill = false
+    private var copiedCardContent: (text: String, recent: [(text: String, age: String)])?
+    var isShowingCopiedCard: Bool { copiedCardPanel?.isPresented == true }
+    #if DEBUG
+    var hasCopiedCardContentForTesting: Bool { copiedCardContent != nil }
+    #endif
+    /// The hold-to-talk hint after a quick tap: a card beside the pill's place.
+    private var holdHintPanel: IndicatorCardPanel?
+    private var holdHintKeyLabel: String?
+    var isShowingHoldHint: Bool { holdHintPanel?.isPresented == true || notchIndicator.status == .hint }
+    /// "Didn't catch that". While it is pending, the finished dictation keeps its pill.
+    private var nothingHeardWork: DispatchWorkItem?
+    private var nothingHeardShake: (timer: Timer, base: NSPoint, offsets: [CGFloat], step: Int)?
+    var isShowingNothingHeard: Bool { nothingHeardWork != nil }
+    /// A floating notice (warning or success) owns the pill until its next refresh.
+    private var isShowingFloatingNotice = false
 
     func dismissFeedbackCapturePreservingActivity() {
         feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil
@@ -621,7 +731,8 @@ final class FloatingIndicatorController: NSObject {
     func showFeedbackCapture(_ state: FeedbackCapturePillState?, config: AppConfig,
                              power: @escaping () -> Float, finish: @escaping () -> Void,
                              discard: @escaping () -> Void, open: @escaping () -> Void,
-                             repairPermission: @escaping () -> Void, copy: (() -> Void)? = nil) {
+                             repairPermission: @escaping () -> Void, copy: (() -> Void)? = nil,
+                             dismiss: @escaping () -> Void = {}) {
         guard let state else {
             feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil
             if feedbackCaptureIsPresented {
@@ -634,7 +745,7 @@ final class FloatingIndicatorController: NSObject {
         if case .busy = state { preservesActivity = true } else { preservesActivity = false }
         if !preservesActivity { feedbackCaptureIsPresented = true }
         let view = FeedbackCapturePillView(state: state, power: power, finish: finish,
-            discard: discard, open: open, repairPermission: repairPermission, copy: copy)
+            discard: discard, open: open, repairPermission: repairPermission, copy: copy, dismiss: dismiss)
         if !preservesActivity, config.indicatorAnchor == .notch, let screen = NSScreen.main,
            notchIndicator.showFeedbackCapture(on: screen, view: view) {
             feedbackCapturePanel?.orderOut(nil)
@@ -675,6 +786,262 @@ final class FloatingIndicatorController: NSObject {
         notchIndicator.showCompletion()
     }
 
+    /// The dictation stayed on the clipboard. The pill becomes the Copied chip with
+    /// a preview and recent dictations; the notch shows the same event as a status.
+    func showCopiedCard(text: String, recent: [(text: String, age: String)]) {
+        guard !feedbackCaptureIsPresented else { return }
+        if showMeetingFeedback("Dictation copied", loading: false, duration: IndicatorCardPanel.copiedDuration) { return }
+        guard state == .idle else { return }
+        guard presentsWindows else { return }
+        endNothingHeard(releasingPill: false)
+        // Like a notice, the card takes ownership from idle loading.
+        isShowingLoading = false
+        deferredLoadingMessage = nil
+        loadingSpinner?.stopAnimation(nil)
+        loadingSpinner?.isHidden = true
+        // The recent list is pill-only for now; the notch shows the preview.
+        if showNotchStatus(.copied, message: CopiedCardModel.preview(text), duration: IndicatorCardPanel.copiedDuration) {
+            dismissCopiedCard()
+            copiedCardContent = (text: text, recent: recent)
+            return
+        }
+        copiedCardContent = (text: text, recent: recent)
+        presentFloatingCopiedCard(text: text, recent: recent)
+    }
+
+    private func presentFloatingCopiedCard(text: String, recent: [(text: String, age: String)],
+                                           duration: TimeInterval = IndicatorCardPanel.copiedDuration) {
+        guard presentsWindows else { return }
+        let config = feedbackConfiguration()
+        let pillFrame = panel?.isVisible == true ? indicatorScreenFrame : nil
+        let anchor = pillFrame ?? frameForState(.recording, config: config)
+        hoverExitWorkItem?.cancel()
+        isHovered = false
+        notchIndicator.hide()
+        copiedCardContent = (text: text, recent: recent)
+        panel?.orderOut(nil)
+        let card = copiedCardPanel ?? IndicatorCardPanel()
+        copiedCardPanel = card
+        copiedCardOwnsPill = true
+        card.model.surface = RecordingIndicatorColors.forHex(config.recordingColorHex).surface
+        card.onDismiss = { [weak self] in self?.copiedCardDidDismiss() }
+        card.showCopied(text: text, recent: recent, anchor: anchor, duration: duration)
+    }
+
+    private func copiedCardDidDismiss() {
+        copiedCardOwnsPill = false
+        copiedCardContent = nil
+        guard state == .idle, presentsWindows else { return }
+        setState(.idle, config: feedbackConfiguration())
+    }
+
+    /// Retire the card without restoring the idle pill; the caller presents next.
+    private func dismissCopiedCard() {
+        copiedCardOwnsPill = false
+        copiedCardContent = nil
+        guard let card = copiedCardPanel, card.isPresented else { return }
+        card.onDismiss = nil
+        card.dismiss()
+    }
+
+    // MARK: Quick tap and "Didn't catch that"
+
+    nonisolated static let nothingHeardTitle = "Didn't catch that"
+    nonisolated static let nothingHeardSize = NSSize(width: 128, height: 22)
+    /// Helper-text size: the message is an explanation, not metadata.
+    nonisolated static let nothingHeardFontSize: CGFloat = 12
+    nonisolated static let nothingHeardDuration: TimeInterval = 1.5
+    nonisolated static let nothingHeardShakeDuration: TimeInterval = 0.36
+
+    /// The pill eases to its new width like the other plain-pill width changes,
+    /// and snaps under Reduce Motion.
+    nonisolated static func nothingHeardResizeDuration(reduceMotion: Bool) -> TimeInterval {
+        reduceMotion ? 0 : handsFreeResizeDuration
+    }
+
+    /// The shared shake sampled at about 60 Hz, ending at rest; none under Reduce Motion.
+    nonisolated static func nothingHeardShakeOffsets(reduceMotion: Bool) -> [CGFloat] {
+        guard !reduceMotion else { return [] }
+        let steps = 22
+        return (0...steps).map {
+            IndicatorWaveformDynamics.shakeOffset(
+                elapsed: CGFloat(nothingHeardShakeDuration) * CGFloat($0) / CGFloat(steps), reduceMotion: false)
+        }
+    }
+
+    /// The hint needs the indicator otherwise free: no activity, card, notice or answer.
+    var canShowHoldHint: Bool {
+        presentsWindows && state == .idle && dictationPresentation == .idle && !isMeetingRecording
+            && instructionMode == nil && question == nil && !feedbackCaptureIsPresented
+            && !isShowingLoading && !isShowingFloatingNotice && !isShowingCopiedCard
+            && !isShowingHoldHint && !isShowingNothingHeard && !isComputerUseCursorMode
+            && notchIndicator.status == nil && notchIndicator.quillAnswer == nil && notchIndicator.outcome == nil
+    }
+
+    /// A quick tap of the dictation key: how to hold it. The notch shows the same
+    /// event as a status when it owns presentation; otherwise a card beside the pill.
+    func showHoldHint(keyLabel: String, duration: TimeInterval = IndicatorCardPanel.holdHintDuration) {
+        guard presentsWindows else { return }
+        holdHintKeyLabel = keyLabel
+        if showNotchStatus(.hint, message: IndicatorCardModel.holdHintTitle(keyLabel: keyLabel),
+                           duration: duration) {
+            holdHintPanel?.dismiss()
+            return
+        }
+        let config = feedbackConfiguration()
+        let pillFrame = panel?.isVisible == true ? indicatorScreenFrame : nil
+        let anchor = pillFrame ?? frameForState(.recording, config: config)
+        let card = holdHintPanel ?? IndicatorCardPanel()
+        holdHintPanel = card
+        card.model.surface = RecordingIndicatorColors.forHex(config.recordingColorHex).surface
+        card.showHoldHint(keyLabel: keyLabel, anchor: anchor, duration: duration)
+    }
+
+    /// A new dictation retires the quick-tap hint and "Didn't catch that" at once.
+    func retireDictationFeedback() {
+        holdHintPanel?.dismiss()
+        if notchIndicator.status?.isQuiet == true { notchIndicator.hide() }
+        endNothingHeard(releasingPill: true)
+    }
+
+    /// A plain dictation that produced no words says so in its own pill, or in
+    /// the notch while that shows the dictation. The words hold for 1.5 s, then
+    /// the pill leaves as any finished dictation does. Call before the idle update.
+    @discardableResult
+    func showNothingHeard() -> Bool {
+        guard presentsWindows, isPlainDictation, !feedbackCaptureIsPresented, question == nil,
+              state == .preparing || state == .recording || state == .transcribing else { return false }
+        endNothingHeard(releasingPill: false)
+        if notchIndicator.isVisible {
+            guard showNotchStatus(.nothingHeard, message: Self.nothingHeardTitle, preferNotch: true) else { return false }
+        } else if panel?.isVisible == true {
+            presentFloatingNothingHeard()
+        } else {
+            return false
+        }
+        let work = DispatchWorkItem { [weak self] in self?.finishNothingHeard() }
+        nothingHeardWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nothingHeardDuration, execute: work)
+        return true
+    }
+
+    private func finishNothingHeard() {
+        guard nothingHeardWork != nil else { return }
+        nothingHeardWork = nil
+        stopNothingHeardShake()
+        guard state == .idle else { return }
+        setState(.idle, config: feedbackConfiguration())
+    }
+
+    /// Stop the message early. `releasingPill` dissolves the pill for a new activity.
+    private func endNothingHeard(releasingPill: Bool) {
+        guard let work = nothingHeardWork else { return }
+        work.cancel()
+        nothingHeardWork = nil
+        stopNothingHeardShake()
+        if releasingPill, panel?.isVisible == true, !notchIndicator.isVisible { close(animated: true) }
+    }
+
+    private func presentFloatingNothingHeard() {
+        guard let panel, let contentView, let iconLabel, let textLabel else { return }
+        let config = feedbackConfiguration()
+        let reduceMotion = Self.reducesMotion
+        let size = Self.nothingHeardSize
+        let duration = Self.nothingHeardResizeDuration(reduceMotion: reduceMotion)
+        // The dots and any controls retire; the words take their place.
+        stopWaveformAnimation()
+        powerProvider = nil
+        hideInstructionProgress()
+        iconLabel.isHidden = true
+        iconLabel.alphaValue = 0
+
+        // The same solid surface the dictation used, and its readable mark colour.
+        let colors = RecordingIndicatorColors.forHex(config.recordingColorHex)
+        let surface = colors.surface
+        let foreground = colors.foreground
+        glassView?.isHidden = true
+        tintLayer?.isHidden = false
+        tintLayer?.backgroundColor = surface.cgColor
+        contentView.layer?.borderWidth = 1
+        contentView.layer?.borderColor = NSColor.colorWith(hex: 0xFFFFFF, alpha: 0.14).cgColor
+        contentView.layer?.cornerRadius = size.height / 2
+        applyTintLayerGeometry(size: size, radius: size.height / 2, duration: duration)
+
+        Self.configureTextLabel(textLabel, forTranscript: false)
+        textLabel.alignment = .center
+        textLabel.font = AppFonts.font(size: Self.nothingHeardFontSize, weight: .regular)
+        textLabel.textColor = foreground.withAlphaComponent(colors.messageTextOpacity)
+        textLabel.stringValue = Self.nothingHeardTitle
+        textLabel.toolTip = nil
+        textLabel.setAccessibilityLabel(Self.nothingHeardTitle)
+        textLabel.isHidden = false
+        // The words stay centred on the pill while it widens around them.
+        let labelSize = NSSize(width: size.width - 12, height: 17)
+        let start = contentView.bounds.size
+        textLabel.frame = NSRect(x: floor((start.width - labelSize.width) / 2),
+                                 y: floor((start.height - labelSize.height) / 2), width: labelSize.width,
+                                 height: labelSize.height)
+        let labelFrame = NSRect(x: floor((size.width - labelSize.width) / 2),
+                                y: floor((size.height - labelSize.height) / 2), width: labelSize.width,
+                                height: labelSize.height)
+
+        let current = panel.frame
+        var target = NSRect(x: current.midX - size.width / 2, y: current.midY - size.height / 2,
+                            width: size.width, height: size.height)
+        if let visible = (NSScreen.screens.first { $0.frame.intersects(current) } ?? NSScreen.main)?.visibleFrame {
+            target.origin.x = min(max(target.minX, visible.minX), visible.maxX - size.width)
+        }
+        let offsets = Self.nothingHeardShakeOffsets(reduceMotion: reduceMotion)
+        textLabel.alphaValue = duration > 0 ? 0 : 1
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.allowsImplicitAnimation = duration > 0
+            (duration > 0 ? panel.animator() : panel).setFrame(target, display: true)
+            (duration > 0 ? contentView.animator() : contentView).frame = NSRect(origin: .zero, size: size)
+            (duration > 0 ? textLabel.animator() : textLabel).frame = labelFrame
+        } completionHandler: { [weak self, weak panel] in
+            MainActor.assumeIsolated {
+                guard let self, let panel, self.panel === panel, self.nothingHeardWork != nil else { return }
+                self.startNothingHeardShake(offsets)
+            }
+        }
+        if duration > 0 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.controlFadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                textLabel.animator().alphaValue = 1
+            }
+        }
+    }
+
+    /// Shake the window, not its content, so the pill's edges are never clipped.
+    private func startNothingHeardShake(_ offsets: [CGFloat]) {
+        stopNothingHeardShake()
+        guard offsets.count > 1, let panel else { return }
+        let timer = Timer(timeInterval: Self.nothingHeardShakeDuration / Double(offsets.count - 1), target: self,
+                          selector: #selector(nothingHeardShakeFired(_:)), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        nothingHeardShake = (timer: timer, base: panel.frame.origin, offsets: offsets, step: 0)
+    }
+
+    @objc private func nothingHeardShakeFired(_ timer: Timer) {
+        guard var shake = nothingHeardShake, shake.timer === timer, let panel,
+              shake.step < shake.offsets.count else {
+            timer.invalidate()
+            return
+        }
+        panel.setFrameOrigin(NSPoint(x: shake.base.x + shake.offsets[shake.step], y: shake.base.y))
+        shake.step += 1
+        nothingHeardShake = shake
+        if shake.step == shake.offsets.count { stopNothingHeardShake() }
+    }
+
+    private func stopNothingHeardShake() {
+        nothingHeardShake?.timer.invalidate()
+        nothingHeardShake = nil
+    }
+
     func cancelNotchActivity() {
         guard state != .idle else { return }
         if isMeetingRecording && !hasDictationOverlap {
@@ -695,6 +1062,8 @@ final class FloatingIndicatorController: NSObject {
     }
 
     func handleOptionClick() {
+        if mouseDownClickTarget != nil && !mouseDownAllowsOptionClick { return }
+        guard !ignoresPointerActions else { return }
         if hasDictationOverlap {
             onCancelDictation?()
         } else if isMeetingRecording, state == .recording {
@@ -717,6 +1086,7 @@ final class FloatingIndicatorController: NSObject {
     func setToggleDictation(_ active: Bool, config: AppConfig) {
         isToggleDictation = active
         if active {
+            lastRecordingWasHandsFree = true
             setState(.recording, config: config)
         } else {
             removeStopLayer()
@@ -989,6 +1359,136 @@ final class FloatingIndicatorController: NSObject {
         setState(state, config: config)
     }
 
+    /// Whether `.transcribing` keeps the recording pill. Only ordinary dictation
+    /// qualifies; instructions, custom statuses, questions and meeting work keep
+    /// their labeled presentations.
+    nonisolated static func usesCompactTranscribing(previousState: DictationState, wasCompact: Bool,
+                                                    title: String, isPlainDictation: Bool) -> Bool {
+        guard isPlainDictation, title == defaultTranscribingTitle else { return false }
+        return previousState == .recording || wasCompact
+    }
+
+    /// Frame duration from preparing to recording. A hands-free plain pill grows
+    /// to make room for cancel and finish; a hold pill keeps its size, and
+    /// other work keeps today's instant change.
+    nonisolated static func preparingToRecordingResizeDuration(plainDictation: Bool, handsFree: Bool,
+                                                               widthChanges: Bool) -> TimeInterval {
+        plainDictation && handsFree && widthChanges ? handsFreeResizeDuration : 0
+    }
+
+    /// How long a hands-free pill takes to grow into or out of its controls:
+    /// an ease, or a snap under Reduce Motion. The controls still fade.
+    nonisolated static func handsFreeWidthDuration(reduceMotion: Bool) -> TimeInterval {
+        reduceMotion ? 0 : handsFreeResizeDuration
+    }
+
+    /// Ordinary dictation, as opposed to Quill, Computer Use or meeting work
+    /// (including dictation over a meeting). Only it uses the solid pill.
+    private var isPlainDictation: Bool { instructionMode == nil && !isMeetingRecording }
+
+    /// Held plain dictation shows only its dots; hands-free adds cancel and
+    /// finish. Other recordings and insertion stops keep today's controls.
+    private var recordingShowsControls: Bool {
+        !isPlainDictation || isToggleDictation || cursorInsertionStopped
+    }
+
+    private var targetVoiceDotOffsetX: CGFloat {
+        isPlainDictation && state == .recording && recordingShowsControls && !cursorInsertionStopped
+            ? Self.handsFreeDotHorizontalOffset : 0
+    }
+
+    /// Plain dictation answers clicks only while it draws its controls, so a
+    /// preparing or held pill has no invisible actions. Esc still cancels.
+    private var ignoresPointerActions: Bool {
+        isPlainDictation && (state == .preparing || (state == .recording && !recordingShowsControls))
+    }
+
+    /// The solid surface: plain dictation from press to dismissal, and the
+    /// Classic idle pill. Everything else, insertion stops included, keeps
+    /// today's glass and tint.
+    private func usesSolidSurface(_ state: DictationState, config: AppConfig) -> Bool {
+        switch state {
+        case .idle: return config.indicatorHoverStyle != .shortcutPill
+        case .preparing, .recording: return isPlainDictation && !cursorInsertionStopped
+        case .transcribing: return compactTranscribing
+        }
+    }
+
+    /// Bars that stand in for the live waveform on either surface.
+    func syntheticWaveformActivity(for state: DictationState) -> IndicatorWaveformDynamics.SyntheticActivity? {
+        switch state {
+        case .preparing: return showsMicrophoneStartupLabel ? nil : .waiting
+        case .transcribing: return compactTranscribing ? .processing : nil
+        case .idle, .recording: return nil
+        }
+    }
+
+    /// What remains of the Connecting delay at `now`, counted from the
+    /// preparing pill's first appearance rather than from when the startup
+    /// became pending. Zero once the deadline has passed.
+    static func microphoneStartupLabelRemainingDelay(shownAt: Date, now: Date) -> TimeInterval {
+        max(0, microphoneStartupLabelDelay - max(0, now.timeIntervalSince(shownAt)))
+    }
+
+    private func updateMicrophoneStartupLabel(for state: DictationState) {
+        guard state == .preparing, microphoneStartupPending, !isPlainDictation else {
+            microphoneStartupLabelWork?.cancel()
+            microphoneStartupLabelWork = nil
+            showsMicrophoneStartupLabel = false
+            return
+        }
+        guard !showsMicrophoneStartupLabel, microphoneStartupLabelWork == nil else { return }
+        // Preparation can show the waiting pill before the startup is pending:
+        // wait only what remains of the delay, and none once it has passed.
+        let remaining = Self.microphoneStartupLabelRemainingDelay(shownAt: preparingShownAt ?? Date(), now: Date())
+        guard remaining > 0 else {
+            showsMicrophoneStartupLabel = true
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.microphoneStartupLabelWork = nil
+            guard self.state == .preparing, self.microphoneStartupPending, !self.isPlainDictation,
+                  let config = self.lastLoadedConfig else { return }
+            self.showsMicrophoneStartupLabel = true
+            self.setState(.preparing, config: config)
+        }
+        microphoneStartupLabelWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    /// Dissolve a panel the controller has already released. A `shrinking`
+    /// view scales slightly toward its centre as it fades, unless Reduce Motion is on.
+    private static func fadeOutAndClose(_ panel: NSPanel, shrinking content: NSView?) {
+        panel.ignoresMouseEvents = true
+        panel.isReleasedWhenClosed = false
+        if !reducesMotion, let layer = content?.layer {
+            // A view's layer scales about its anchor point; offset to the centre.
+            let bounds = layer.bounds
+            let dx = bounds.midX - bounds.minX - layer.anchorPoint.x * bounds.width
+            let dy = bounds.midY - bounds.minY - layer.anchorPoint.y * bounds.height
+            let shrink = CATransform3DTranslate(
+                CATransform3DScale(CATransform3DMakeTranslation(dx, dy, 0), exitScale, exitScale, 1), -dx, -dy, 0)
+            let animation = CABasicAnimation(keyPath: "transform")
+            animation.fromValue = NSValue(caTransform3D: layer.transform)
+            animation.toValue = NSValue(caTransform3D: shrink)
+            animation.duration = exitFadeDuration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = shrink
+            layer.add(animation, forKey: "exit")
+            CATransaction.commit()
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = exitFadeDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            panel.animator().alphaValue = 0
+        } completionHandler: {
+            panel.close()
+        }
+    }
+
     static func applyTransitionGeometry(
         restoresTranscript: Bool,
         geometry: (Bool, @escaping () -> Void) -> Void,
@@ -1020,6 +1520,34 @@ final class FloatingIndicatorController: NSObject {
 
     func setState(_ requestedState: DictationState, config: AppConfig) {
         if feedbackCaptureIsPresented && requestedState == .idle { return }
+        if requestedState != .idle || isMeetingRecording { retireDictationFeedback() }
+        isShowingFloatingNotice = false
+        // A new activity retires the Copied card at once. While the card is up,
+        // the idle pill stays hidden beneath it instead of reappearing.
+        if requestedState != .idle {
+            dismissCopiedCard()
+        } else if copiedCardOwnsPill, !isMeetingRecording {
+            self.state = .idle
+            lastLoadedConfig = config
+            return
+        } else if nothingHeardWork != nil {
+            // The finished pill keeps "Didn't catch that" until it has been read.
+            self.state = .idle
+            compactTranscribing = false
+            compactTranscribingHandsFree = false
+            lastRecordingWasHandsFree = false
+            insertionStopReason = nil
+            updateMicrophoneStartupLabel(for: .idle)
+            lastLoadedConfig = config
+            return
+        } else if config.indicatorAnchor == .notch,
+                  notchIndicator.isVisible,
+                  notchIndicator.status == .copied || notchIndicator.status == .hint,
+                  !isMeetingRecording {
+            self.state = .idle
+            lastLoadedConfig = config
+            return
+        }
         if requestedState != .idle {
             feedbackCapturePanel?.orderOut(nil); feedbackCapturePanel?.contentView = nil; feedbackCaptureIsPresented = false
         }
@@ -1052,6 +1580,11 @@ final class FloatingIndicatorController: NSObject {
             exitComputerUseCursorMode(restoreFrame: false)
         }
         self.state = state
+        if state != .preparing {
+            preparingShownAt = nil
+        } else if previousState != .preparing || preparingShownAt == nil {
+            preparingShownAt = Date()
+        }
         if state != .idle {
             // Activity takes ownership of presentation from background loading.
             // Late progress/completion must not replace it or reset it to idle.
@@ -1077,20 +1610,40 @@ final class FloatingIndicatorController: NSObject {
             hideShortcutPillChrome()
         }
         if state != .transcribing {
-            transcribingTitle = "Transcribing"
+            transcribingTitle = Self.defaultTranscribingTitle
             instructionTranscriptText = nil
             instructionTranscriptShowsProgress = false
             hideInstructionProgress()
         } else if !instructionTranscriptShowsProgress {
             hideInstructionProgress()
         }
+        let wasCompactTranscribing = compactTranscribing
+        compactTranscribing = state == .transcribing && Self.usesCompactTranscribing(
+            previousState: previousState,
+            wasCompact: wasCompactTranscribing,
+            title: transcribingTitle,
+            isPlainDictation: isPlainDictation && dictationPresentation == .transcribing
+                && instructionTranscriptText == nil && question == nil && !isComputerUseCancellationAvailable
+        )
+        if state == .recording {
+            lastRecordingWasHandsFree = isToggleDictation
+            compactTranscribingHandsFree = false
+        } else if compactTranscribing {
+            compactTranscribingHandsFree = previousState == .recording
+                ? (lastRecordingWasHandsFree || isToggleDictation)
+                : (wasCompactTranscribing && compactTranscribingHandsFree)
+        } else {
+            compactTranscribingHandsFree = false
+            if state == .idle { lastRecordingWasHandsFree = false }
+        }
+        updateMicrophoneStartupLabel(for: state)
         if state != .idle {
             hoverExitWorkItem?.cancel()
             isHovered = false
         }
         preservesCollapsedLeftEdge = state == .idle && isHovered
         if !config.showFloatingIndicator && config.indicatorAnchor != .notch && state == .idle {
-            close()
+            close(animated: true)
             return
         }
         // The same session owns both presentations; instruction text survives
@@ -1100,7 +1653,7 @@ final class FloatingIndicatorController: NSObject {
             let title: String
             switch state {
             case .idle: title = "muesli"
-            case .preparing: title = microphoneStartupPending ? "Connecting" : (hasDictationOverlap ? "Preparing dictation" : "Preparing")
+            case .preparing: title = showsMicrophoneStartupLabel ? "Connecting" : (hasDictationOverlap ? "Preparing dictation" : "Preparing")
             case .recording: title = hasDictationOverlap ? "Dictating" : (isMeetingRecordingPaused ? "Paused" : (isMeetingRecording ? "Meeting" : "Listening"))
             case .transcribing: title = instructionMode == .quill ? "Quill" : (instructionMode == .computerUse ? "Computer use" : transcribingTitle)
             }
@@ -1118,7 +1671,10 @@ final class FloatingIndicatorController: NSObject {
                     ? "Listening…" : (instructionTranscriptText == transcribingTitle ? "Working…" : transcribingTitle),
                 appName: instructionMode == .quill ? "Quill" : instructionAppName,
                 appIcon: instructionMode == .quill ? nil : instructionAppIcon, question: question,
-                toolResults: notchToolResults, meetingStatus: overlapMeetingStatus, insertionStopReason: insertionStopReason) {
+                toolResults: notchToolResults, meetingStatus: overlapMeetingStatus, insertionStopReason: insertionStopReason,
+                waveformActivity: syntheticWaveformActivity(for: state),
+                // Same event, same state: the notch drops its words exactly while the pill is plain.
+                plainDictation: state != .idle && usesSolidSurface(state, config: config)) {
                 prepareForNotchPresentation()
                 if state == .idle { powerProvider = nil }
                 else if isMeetingRecording && !hasDictationOverlap { powerProvider = meetingPowerProvider }
@@ -1133,19 +1689,34 @@ final class FloatingIndicatorController: NSObject {
         restoreFloatingQuestionSurface()
         if config.indicatorAnchor == .notch && state == .idle {
             // Notch's non-notched-display fallback is activity-only too.
-            close()
+            close(animated: true)
             return
         }
         if panel == nil {
             createPanel(config: config)
         }
         guard let panel, let contentView, let iconLabel, let textLabel else { return }
+        pillShowsPlainDictation = state != .idle && isPlainDictation
+        // Derived once per saved colour and cached; the timer reads `markPalette`.
+        let colors = RecordingIndicatorColors.forHex(config.recordingColorHex)
+        markPalette = (colors.foreground, colors.voice)
+        cancelMarkOpacity = colors.cancelMarkOpacity
+        silentDotOpacity = colors.silentDotOpacity
+        idleHotkeyCueOpacity = colors.idleHotkeyCueOpacity
+        idleHoverPromptOpacity = colors.idleHoverPromptOpacity
+        messageTextOpacity = colors.messageTextOpacity
 
-        let preservesWaveformAcrossTransition = previousState == .preparing && state == .recording
-        if (previousState == .recording || previousState == .preparing)
+        // The bars persist from preparing through compact transcribing; only
+        // their motion changes. Every other exit from those states retires them.
+        let preservesWaveformAcrossTransition = (previousState == .preparing && state == .recording)
+            || (previousState == .recording && compactTranscribing)
+        if ((previousState == .recording || previousState == .preparing)
             && state != previousState
-            && !preservesWaveformAcrossTransition {
+            && !preservesWaveformAcrossTransition)
+            || (wasCompactTranscribing && !compactTranscribing) {
             stopWaveformAnimation()
+            powerProvider = nil
+        } else if previousState == .recording && compactTranscribing {
             powerProvider = nil
         }
 
@@ -1180,17 +1751,32 @@ final class FloatingIndicatorController: NSObject {
         // Establish geometry before showing a new/hidden panel. AppKit may defer
         // its window animation while the layer-backed content has already resized.
         // A hover expansion would then capture two different coordinate frames.
+        // A newly shown activity dissolves in rather than popping on.
+        let appearing = !panel.isVisible && state != .idle && !restoresMeetingTranscript
         if !panel.isVisible {
             panel.setFrame(targetFrame, display: false)
             contentView.frame = NSRect(origin: .zero, size: targetFrame.size)
         }
+        if appearing { panel.alphaValue = 0 }
 
-        let duration = transitionDuration(
+        // Plain dictation keeps a single 76x22 pill from preparing through
+        // compact processing in both hold and hands-free modes; controls fade
+        // in and out at the capsule ends without changing width.
+        let widthChange = targetFrame.width - contentView.bounds.width
+        let revealsHandsFreeControls = previousState == .preparing && state == .recording
+            && isPlainDictation && isToggleDictation
+        let growsHandsFree = revealsHandsFreeControls
+            && Self.preparingToRecordingResizeDuration(
+                plainDictation: isPlainDictation, handsFree: isToggleDictation, widthChanges: widthChange != 0) > 0
+        let duration = revealsHandsFreeControls ? Self.controlFadeDuration : transitionDuration(
             from: previousState,
             to: state,
             wasHovered: previousHover,
             isHovered: isHovered
         )
+        let resizeDuration = growsHandsFree
+            ? Self.handsFreeWidthDuration(reduceMotion: Self.reducesMotion) : duration
+        if revealsHandsFreeControls { iconLabel.alphaValue = 0 }
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = restoresMeetingTranscript ? 0 : duration
@@ -1205,14 +1791,16 @@ final class FloatingIndicatorController: NSObject {
             iconLabel.alignment = .center
             if state == .recording {
                 // Dictation uses cancel on the left; meetings use native discard/stop buttons.
-                iconLabel.isHidden = isMeetingRecording
+                iconLabel.isHidden = isMeetingRecording || !recordingShowsControls
                 iconLabel.animator().alphaValue = 1
                 iconLabel.stringValue = recordingControlSymbol()
-                iconLabel.textColor = .white.withAlphaComponent(isMeetingRecording ? 0.86 : 0.45)
+                iconLabel.textColor = usesSolidSurface(state, config: config)
+                    ? markPalette.foreground.withAlphaComponent(cancelMarkOpacity)
+                    : .white.withAlphaComponent(isMeetingRecording ? 0.86 : 0.45)
                 iconLabel.font = NSFont.systemFont(ofSize: isMeetingRecording ? 8 : 7, weight: .semibold)
                 let xSize: CGFloat = 10
                 iconLabel.frame = NSRect(
-                    x: 7,
+                    x: isPlainDictation && !cursorInsertionStopped ? 6 : 7,
                     y: floor((targetFrame.height - xSize) / 2),
                     width: xSize,
                     height: xSize
@@ -1229,6 +1817,12 @@ final class FloatingIndicatorController: NSObject {
                     textLabel.setAccessibilityLabel(insertionStoppedDetail)
                     textLabel.frame = NSRect(x: 23, y: 3, width: targetFrame.width - 46, height: 16)
                 }
+            } else if compactTranscribing {
+                // The bars stay where they were; only the recording controls retire.
+                textLabel.toolTip = nil
+                textLabel.setAccessibilityLabel(nil)
+                iconLabel.animator().alphaValue = 0
+                textLabel.animator().alphaValue = 0
             } else {
                 textLabel.toolTip = nil
                 textLabel.setAccessibilityLabel(nil)
@@ -1256,7 +1850,8 @@ final class FloatingIndicatorController: NSObject {
             }
 
             // Apply glass state last so it can override iconLabel visibility set above.
-            applyGlassState(state, frameSize: targetFrame.size, config: config)
+            applyGlassState(state, frameSize: targetFrame.size, config: config,
+                            resizeDuration: growsHandsFree ? resizeDuration : 0)
             layoutDictationOverlap(in: targetFrame.size)
         }
 
@@ -1267,13 +1862,24 @@ final class FloatingIndicatorController: NSObject {
         switch state {
         case .recording:
             ensureWaveformAnimation(in: targetFrame.size, mode: recordingWaveformMode)
-            if isMeetingRecording {
+            if isMeetingRecording || !recordingShowsControls {
                 removeStopLayer()
             } else {
-                addStopLayer(in: targetFrame.size)
+                // Hands-free plain dictation finishes with a check; the rest keep the stop square.
+                addStopLayer(in: targetFrame.size,
+                             finishColorHex: isPlainDictation && !cursorInsertionStopped ? config.recordingColorHex : nil)
+                if revealsHandsFreeControls {
+                    fadeInStopLayer(duration: duration,
+                                    slideBy: growsHandsFree ? widthChange : 0,
+                                    slideDuration: growsHandsFree ? resizeDuration : 0)
+                }
             }
         case .transcribing:
-            if #available(macOS 15, *) {
+            if compactTranscribing {
+                // Fade out the finish check in place; the pill keeps its width.
+                fadeOutStopLayer(duration: duration)
+                ensureWaveformAnimation(in: targetFrame.size, mode: .processing)
+            } else if #available(macOS 15, *) {
                 wandIconView?.addSymbolEffect(
                     .wiggle.backward.byLayer,
                     options: .repeating, animated: true
@@ -1281,7 +1887,7 @@ final class FloatingIndicatorController: NSObject {
             }
         case .preparing:
             hideShortcutPillChrome()
-            if microphoneStartupPending { stopWaveformAnimation() }
+            if showsMicrophoneStartupLabel { stopWaveformAnimation() }
             else { ensureWaveformAnimation(in: targetFrame.size, mode: .waiting) }
         default:
             break
@@ -1292,13 +1898,20 @@ final class FloatingIndicatorController: NSObject {
             // Keep the panel and its child in sync before another update reads their screen frame.
             let animateFrame = animated && !(isMeetingRecording && !hasDictationOverlap && state == .recording)
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = restoresMeetingTranscript ? 0 : duration
+                context.duration = restoresMeetingTranscript ? 0 : resizeDuration
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 context.allowsImplicitAnimation = animateFrame
                 (animateFrame ? panel.animator() : panel).setFrame(targetFrame, display: true)
-                (animated ? panel.animator() : panel).alphaValue = style.alpha
+                if !appearing { (animated ? panel.animator() : panel).alphaValue = style.alpha }
                 (animateFrame ? contentView.animator() : contentView).frame = NSRect(origin: .zero, size: targetFrame.size)
             } completionHandler: { completion() }
+            if appearing {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = Self.appearFadeDuration
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = style.alpha
+                }
+            }
             layoutMeetingControls(in: targetFrame.size)
             layoutDictationOverlap(in: targetFrame.size)
             layoutComputerUseStopButton(in: targetFrame.size)
@@ -1344,6 +1957,7 @@ final class FloatingIndicatorController: NSObject {
         // requires a separate panel; switching this one would hide Stop.
         guard state == .idle, !isComputerUseCancellationAvailable, notchIndicator.quillAnswer == nil else { return }
         computerUseCursorPoint = quartzPoint
+        endNothingHeard(releasingPill: false)
         if showNotchStatus(.cursor, message: rawLabel ?? "Computer use") { return }
         notchIndicator.hide()
         hideShortcutPillChrome()
@@ -1481,6 +2095,8 @@ final class FloatingIndicatorController: NSObject {
         if showMeetingFeedback(message, loading: false, duration: duration) { return }
         guard state == .idle else { return }
         guard presentsWindows else { return }
+        dismissCopiedCard()
+        endNothingHeard(releasingPill: false)
         hideShortcutPillChrome()
         // A notice takes ownership from loading before either presentation is chosen.
         isShowingLoading = false
@@ -1544,6 +2160,7 @@ final class FloatingIndicatorController: NSObject {
             layoutLabels(iconLabel: iconLabel, textLabel: textLabel, in: warningSize, hasTitle: true, animated: true)
         }
         panel.orderFrontRegardless()
+        isShowingFloatingNotice = true
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self, self.state == .idle else { return }
@@ -1570,6 +2187,8 @@ final class FloatingIndicatorController: NSObject {
         if showMeetingFeedback(message, loading: true) { return }
         guard state == .idle, !isMeetingRecording, notchIndicator.quillAnswer == nil else { return }
         guard presentsWindows else { isShowingLoading = true; return }
+        dismissCopiedCard()
+        endNothingHeard(releasingPill: false)
         if isDragging {
             deferredLoadingMessage = message
             return
@@ -1762,7 +2381,8 @@ final class FloatingIndicatorController: NSObject {
             showMeetingTranscript()
             return
         }
-        guard state == .idle, !isShowingLoading, !isDragging, isHovered != hovered else { return }
+        guard state == .idle, !isShowingLoading, !isDragging, nothingHeardWork == nil,
+              isHovered != hovered else { return }
         hoverExitWorkItem?.cancel()
         isHovered = hovered
         let config = configStore.loadForReading()
@@ -1815,22 +2435,59 @@ final class FloatingIndicatorController: NSObject {
         if state == .idle, !isShowingLoading { close() }
     }
 
-    func close() {
+    /// `animated` dissolves the finished activity instead of cutting it. The
+    /// controller still releases the panel at once, so the next activity gets
+    /// a fresh panel rather than racing the fade.
+    func close(animated: Bool = false) {
         recordingUsesFloatingFallback = false
+        // Shutdown and settings changes close at once; an idle dissolve keeps the cards.
+        if !animated { dismissCopiedCard(); holdHintPanel?.dismiss() }
+        nothingHeardWork?.cancel()
+        nothingHeardWork = nil
+        stopNothingHeardShake()
+        isShowingFloatingNotice = false
         feedbackCapturePanel?.close(); feedbackCapturePanel = nil; feedbackCaptureIsPresented = false
         let pendingQuestion = question
         question = nil
         questionHostingView = nil
         questionReturnFrame = nil
         notchIndicator.hide()
-        stopWaveformAnimation()
+        let retiringPanel = animated ? panel.flatMap { $0.isVisible && $0.alphaValue > 0.01 ? $0 : nil } : nil
+        if retiringPanel == nil {
+            stopWaveformAnimation()
+        } else {
+            // Leave the last frame drawn in the retiring panel; only stop driving it.
+            amplitudeTimer?.invalidate()
+            amplitudeTimer = nil
+            barLayers.removeAll()
+            barLevels.removeAll()
+            stopLayer = nil
+            smoothedAmplitude = 0
+            voiceDotHistory.reset()
+            shownVoiceDotOffsetX = nil
+            waveformAnimationMode = .level
+            contentView?.owner = nil
+        }
+        microphoneStartupLabelWork?.cancel()
+        microphoneStartupLabelWork = nil
+        preparingShownAt = nil
         powerProvider = nil
         hoverExitWorkItem?.cancel()
         hoverExitWorkItem = nil
         isHovered = false
         isDragging = false
+        mouseDownClickTarget = nil
+        mouseDownAllowsOptionClick = false
+        compactTranscribing = false
+        compactTranscribingHandsFree = false
+        lastRecordingWasHandsFree = false
         preservesCollapsedLeftEdge = false
-        panel?.close()
+        if let retiringPanel {
+            Self.fadeOutAndClose(retiringPanel, shrinking: pillShowsPlainDictation ? contentView : nil)
+        } else {
+            panel?.close()
+        }
+        pillShowsPlainDictation = false
         panel = nil
         meetingDiscardButton = nil
         meetingStopButton = nil
@@ -2016,20 +2673,44 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
-    private func addStopLayer(in size: NSSize) {
+    /// The right-hand control: a stop square, or with `finishColorHex` a check
+    /// in that colour on a circle in the surface's mark colour (white by default).
+    private func addStopLayer(in size: NSSize, finishColorHex: String? = nil) {
         removeStopLayer()
         guard let contentView else { return }
 
-        let sq: CGFloat = 6
         let stop = CALayer()
-        stop.frame = CGRect(
-            x: size.width - sq - 8,
-            y: floor((size.height - sq) / 2),
-            width: sq,
-            height: sq
-        )
-        stop.cornerRadius = 1
-        stop.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        if let finishColorHex {
+            let diameter: CGFloat = 14
+            stop.frame = CGRect(x: size.width - diameter - 4, y: floor((size.height - diameter) / 2),
+                                width: diameter, height: diameter)
+            stop.cornerRadius = diameter / 2
+            stop.backgroundColor = markPalette.foreground.cgColor
+            let check = CAShapeLayer()
+            check.frame = stop.bounds
+            check.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: 4, y: 7.2))
+            path.addLine(to: CGPoint(x: 6.1, y: 5))
+            path.addLine(to: CGPoint(x: 10, y: 9.2))
+            check.path = path
+            check.fillColor = nil
+            check.strokeColor = NSColor.colorWith(hexString: finishColorHex, alpha: 1).cgColor
+            check.lineWidth = 1.6
+            check.lineCap = .round
+            check.lineJoin = .round
+            stop.addSublayer(check)
+        } else {
+            let sq: CGFloat = 6
+            stop.frame = CGRect(
+                x: size.width - sq - 8,
+                y: floor((size.height - sq) / 2),
+                width: sq,
+                height: sq
+            )
+            stop.cornerRadius = 1
+            stop.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        }
 
         contentView.layer?.addSublayer(stop)
         stopLayer = stop
@@ -2045,13 +2726,85 @@ final class FloatingIndicatorController: NSObject {
         stopLayer = nil
     }
 
+    /// Bring in the stop or finish control with the cancel glyph. `slideBy` is
+    /// the right edge's growth; the control travels with it over `slideDuration`.
+    private func fadeInStopLayer(duration: TimeInterval, slideBy dx: CGFloat, slideDuration: TimeInterval) {
+        guard let stop = stopLayer, duration > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = stop.opacity
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        stop.add(fade, forKey: "reveal")
+        if dx != 0, slideDuration > 0 {
+            let slide = CABasicAnimation(keyPath: "position.x")
+            slide.fromValue = stop.position.x - dx
+            slide.toValue = stop.position.x
+            slide.duration = slideDuration
+            slide.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            stop.add(slide, forKey: "slide")
+        }
+        CATransaction.commit()
+    }
+
+    /// Retire the stop glyph together with the cancel glyph instead of cutting it.
+    /// `slideBy` moves it with a resizing right edge over `slideDuration`.
+    private func fadeOutStopLayer(duration: TimeInterval, slideBy dx: CGFloat = 0, slideDuration: TimeInterval = 0) {
+        guard let stop = stopLayer else { return }
+        stopLayer = nil
+        guard duration > 0 else { stop.removeFromSuperlayer(); return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { stop.removeFromSuperlayer() }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = stop.opacity
+        fade.toValue = 0
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        stop.opacity = 0
+        stop.add(fade, forKey: "retire")
+        if dx != 0 {
+            // A snapped edge (Reduce Motion) moves the fading control at once.
+            if slideDuration > 0 {
+                let slide = CABasicAnimation(keyPath: "position.x")
+                slide.fromValue = stop.position.x
+                slide.toValue = stop.position.x + dx
+                slide.duration = slideDuration
+                slide.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                stop.add(slide, forKey: "slide")
+            }
+            stop.position.x += dx
+        }
+        CATransaction.commit()
+    }
+
+    #if DEBUG
+    /// Tests force Reduce Motion on or off instead of reading the system setting.
+    static var testingReducesMotion: Bool?
+
+    /// Draw one waveform frame now, as the 30 Hz timer would.
+    func tickWaveformForTesting() { drawWaveformFrame() }
+    #endif
+
+    private static var reducesMotion: Bool {
+        #if DEBUG
+        if let testingReducesMotion { return testingReducesMotion }
+        #endif
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
     /// Tear down only the floating renderer. The notch shares the audio source.
     private func stopWaveformAnimation() {
         amplitudeTimer?.invalidate()
         amplitudeTimer = nil
         barLayers.forEach { $0.removeFromSuperlayer() }
         barLayers.removeAll()
+        barLevels.removeAll()
         smoothedAmplitude = 0
+        voiceDotHistory.reset()
+        shownVoiceDotOffsetX = nil
         waveformAnimationMode = .level
         contentView?.layer?.transform = CATransform3DIdentity
         removeStopLayer()
@@ -2067,25 +2820,44 @@ final class FloatingIndicatorController: NSObject {
         barLayers.removeAll()
         guard let layer = contentView?.layer else { return }
 
-        let barCount = 5
+        drawsVoiceDots = isPlainDictation
+        voiceDotHistory.reset()
+        let dotOffsetX = targetVoiceDotOffsetX
+        shownVoiceDotOffsetX = dotOffsetX
+        let bounds = CGRect(origin: .zero, size: frameSize)
+        let dotBounds = bounds.offsetBy(dx: dotOffsetX, dy: 0)
+        let barCount = drawsVoiceDots ? IndicatorWaveformDynamics.dotCount : 5
         for i in 0..<barCount {
             let bar = CALayer()
-            bar.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
-            bar.frame = standingWaveformFrame(index: i, count: barCount, amplitude: 1 / 11,
-                bounds: CGRect(origin: .zero, size: frameSize))
+            if drawsVoiceDots {
+                // Dots start silent and ease into whatever the mode draws.
+                let silent = IndicatorWaveformDynamics.voiceDot(amplitude: 0, silentOpacity: silentDotOpacity)
+                bar.backgroundColor = markPalette.foreground.cgColor
+                bar.opacity = Float(silent.opacity)
+                bar.frame = IndicatorWaveformDynamics.dotFrame(index: i, count: barCount, height: silent.height, bounds: dotBounds)
+            } else {
+                bar.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+                bar.frame = standingWaveformFrame(index: i, count: barCount, amplitude: 1 / 11, bounds: bounds)
+            }
             bar.cornerRadius = bar.frame.width / 2
             layer.addSublayer(bar)
             barLayers.append(bar)
         }
+        barLevels = Array(repeating: (amplitude: 1 / 11, opacity: 0.85), count: barCount)
     }
 
     private func updateWaveformBarsLayout(in frameSize: NSSize) {
         guard !barLayers.isEmpty else { return }
+        let bounds = CGRect(origin: .zero, size: frameSize)
+        let dotOffsetX = Self.reducesMotion ? targetVoiceDotOffsetX : (shownVoiceDotOffsetX ?? targetVoiceDotOffsetX)
+        shownVoiceDotOffsetX = dotOffsetX
+        let dotBounds = bounds.offsetBy(dx: dotOffsetX, dy: 0)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, bar) in barLayers.enumerated() {
-            bar.frame = standingWaveformFrame(index: i, count: barLayers.count,
-                amplitude: (bar.frame.height - 3) / 11, bounds: CGRect(origin: .zero, size: frameSize))
+            bar.frame = drawsVoiceDots
+                ? IndicatorWaveformDynamics.dotFrame(index: i, count: barLayers.count, height: bar.frame.height, bounds: dotBounds)
+                : standingWaveformFrame(index: i, count: barLayers.count, amplitude: (bar.frame.height - 3) / 11, bounds: bounds)
             bar.cornerRadius = bar.frame.width / 2
         }
         CATransaction.commit()
@@ -2096,7 +2868,7 @@ final class FloatingIndicatorController: NSObject {
             if !barLayers.isEmpty { stopWaveformAnimation() }
             return
         }
-        if barLayers.isEmpty {
+        if barLayers.isEmpty || drawsVoiceDots != isPlainDictation {
             setupWaveformBars(in: frameSize)
         } else {
             updateWaveformBarsLayout(in: frameSize)
@@ -2110,6 +2882,9 @@ final class FloatingIndicatorController: NSObject {
     private func setWaveformAnimationMode(_ mode: WaveformAnimationMode) {
         guard waveformAnimationMode != mode else { return }
         waveformAnimationMode = mode
+        if mode == .level {
+            voiceDotHistory.reset()
+        }
         waveformAnimationStartedAt = Date()
     }
 
@@ -2128,34 +2903,109 @@ final class FloatingIndicatorController: NSObject {
         amplitudeTimer = timer
     }
 
-    @objc private func waveformTimerFired(_ timer: Timer) {
+    @objc private func waveformTimerFired(_ timer: Timer) { drawWaveformFrame() }
+
+    private func drawWaveformFrame() {
         guard let contentView else { return }
         let elapsed = CGFloat(Date().timeIntervalSince(waveformAnimationStartedAt))
+        let rawAmplitude: CGFloat
         let levelAmplitude: CGFloat
         if waveformAnimationMode == .level {
-            let raw = IndicatorWaveformDynamics.amplitude(decibels: powerProvider?() ?? -160)
+            let db = powerProvider?() ?? -160
+            let raw = drawsVoiceDots
+                ? IndicatorWaveformDynamics.voiceAmplitude(decibels: db)
+                : IndicatorWaveformDynamics.amplitude(decibels: db)
+            rawAmplitude = raw
             smoothedAmplitude = IndicatorWaveformDynamics.smooth(raw, previous: smoothedAmplitude)
             levelAmplitude = smoothedAmplitude
         } else {
+            rawAmplitude = 0
             levelAmplitude = 0
         }
 
+        let reduceMotion = Self.reducesMotion
+        if drawsVoiceDots {
+            drawVoiceDots(rawLevel: rawAmplitude, smoothedLevel: levelAmplitude,
+                          elapsed: elapsed, reduceMotion: reduceMotion, in: contentView)
+            return
+        }
+        if barLevels.count != barLayers.count {
+            barLevels = Array(repeating: (amplitude: 1 / 11, opacity: 0.85), count: barLayers.count)
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, bar) in barLayers.enumerated() {
             let m = IndicatorWaveformDynamics.standingWeight(index: i, count: barLayers.count)
-            let amplitude: CGFloat
+            let level: (amplitude: CGFloat, opacity: CGFloat)
             switch waveformAnimationMode {
             case .level:
-                amplitude = levelAmplitude * m
-                bar.opacity = 0.85
-            case .waiting:
-                let phase = elapsed * 5.8 + CGFloat(i) * 0.72
-                amplitude = 0.28 + (sin(phase) + 1) * 0.22 * m
-                bar.opacity = Float(0.38 + (sin(phase) + 1) * 0.18)
+                // Audio levels are already smoothed; draw them directly.
+                level = (levelAmplitude * m, 0.85)
+            case .waiting, .processing:
+                // Synthetic bars ease toward their target so a mode change
+                // (live speech -> processing) settles instead of jumping;
+                // Reduce Motion draws the target itself.
+                level = IndicatorWaveformDynamics.syntheticBarStep(
+                    waveformAnimationMode == .waiting ? .waiting : .processing,
+                    index: i, count: barLayers.count, elapsed: elapsed, reduceMotion: reduceMotion,
+                    current: barLevels[i])
             }
+            barLevels[i] = level
+            bar.opacity = Float(level.opacity)
             bar.frame = standingWaveformFrame(
-                index: i, count: barLayers.count, amplitude: amplitude, bounds: contentView.bounds)
+                index: i, count: barLayers.count, amplitude: level.amplitude, bounds: contentView.bounds)
+        }
+        CATransaction.commit()
+    }
+
+    /// Plain dictation's dots: blue while the microphone hears speech, a white
+    /// breath while it opens, and a white shimmer while the text is produced.
+    /// A light accent draws all three in near-black ink instead.
+    private func drawVoiceDots(rawLevel: CGFloat, smoothedLevel: CGFloat,
+                               elapsed: CGFloat, reduceMotion: Bool, in contentView: NSView) {
+        if waveformAnimationMode == .level && !reduceMotion {
+            voiceDotHistory.record(rawLevel)
+        }
+        // Follow the pill's on-screen width while it eases between hold and hands-free.
+        let bounds = contentView.layer?.presentation()?.bounds ?? contentView.bounds
+        let targetOffset = targetVoiceDotOffsetX
+        var offsetX = targetOffset
+        if !reduceMotion, let shown = shownVoiceDotOffsetX {
+            let next = IndicatorWaveformDynamics.approach(shown, targetOffset)
+            if abs(next - targetOffset) > 0.1 { offsetX = next }
+        }
+        shownVoiceDotOffsetX = offsetX
+        let dotBounds = bounds.offsetBy(dx: offsetX, dy: 0)
+        let count = barLayers.count
+        let ink = markPalette.foreground.cgColor
+        let voice = markPalette.voice.cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (i, dot) in barLayers.enumerated() {
+            let mode: IndicatorWaveformDynamics.VoiceDotMode
+            let stepRate: CGFloat
+            switch waveformAnimationMode {
+            case .waiting:
+                mode = .waiting
+                stepRate = IndicatorWaveformDynamics.approachRate
+            case .processing:
+                mode = .processing
+                stepRate = IndicatorWaveformDynamics.approachRate
+            case .level:
+                if reduceMotion {
+                    mode = .live(smoothedLevel)
+                    stepRate = IndicatorWaveformDynamics.approachRate
+                } else {
+                    mode = .liveSample(voiceDotHistory.level(at: i, visibleCount: count))
+                    stepRate = IndicatorWaveformDynamics.scrollingApproachRate
+                }
+            }
+            let step = IndicatorWaveformDynamics.voiceDotStep(
+                mode: mode, index: i, count: count, elapsed: elapsed, reduceMotion: reduceMotion,
+                current: (dot.frame.height, CGFloat(dot.opacity)), rate: stepRate, silentOpacity: silentDotOpacity)
+            dot.backgroundColor = step.voiced ? voice : ink
+            dot.opacity = Float(step.opacity)
+            dot.frame = IndicatorWaveformDynamics.dotFrame(index: i, count: count, height: step.height, bounds: dotBounds)
         }
         CATransaction.commit()
     }
@@ -2295,13 +3145,16 @@ final class FloatingIndicatorController: NSObject {
         }
     }
 
-    private func applyGlassState(_ state: DictationState, frameSize: NSSize, config: AppConfig) {
+    /// `resizeDuration` eases the fill with a shrinking pill instead of snapping it.
+    private func applyGlassState(_ state: DictationState, frameSize: NSSize, config: AppConfig,
+                                 resizeDuration: TimeInterval = 0) {
         let radius = frameSize.height / 2
         let themeHex = config.recordingColorHex
 
-        // During recording, hide frost and show solid accent. Otherwise frosted glass.
-        let isRecording = (state == .recording)
-        glassView?.isHidden = isRecording
+        // Plain dictation and the Classic idle pill are a solid accent surface.
+        // Other recordings show a translucent accent; everything else frosted glass.
+        let isSolid = usesSolidSurface(state, config: config)
+        glassView?.isHidden = isSolid || state == .recording
         glassView?.frame = NSRect(origin: .zero, size: frameSize)
         glassView?.layer?.cornerRadius = radius
         glassView?.layer?.masksToBounds = true
@@ -2309,27 +3162,30 @@ final class FloatingIndicatorController: NSObject {
         let tintAlpha: CGFloat
         let tintHex: String
         switch state {
+        case _ where isSolid:
+            tintAlpha = 1
+            tintHex = themeHex
         case .idle:
             tintAlpha = isHovered ? 0.72 : 0.44
             tintHex = "1e1e2e"
-        case .preparing:
+        case .preparing, .transcribing:
             tintAlpha = 0.62
             tintHex = "1e1e2e"
         case .recording:
             tintAlpha = 0.85
             tintHex = themeHex
-        case .transcribing:
-            tintAlpha = 0.62
-            tintHex = "1e1e2e"
         }
         tintLayer?.isHidden = false
         tintLayer?.backgroundColor = NSColor.colorWith(hexString: tintHex, alpha: tintAlpha).cgColor
-        applyTintLayerGeometry(size: frameSize, radius: radius)
+        applyTintLayerGeometry(size: frameSize, radius: radius, duration: resizeDuration)
 
         let iconSize = NSSize(width: 18, height: 18)
 
         switch state {
         case .idle:
+            // The solid Classic pill draws its mark in the accent's readable ink;
+            // the shortcut pill's mark sits on its own dark capsule.
+            micIconView?.contentTintColor = isSolid ? markPalette.foreground : .white
             if config.indicatorHoverStyle == .shortcutPill {
                 layoutShortcutPillIdle(frameSize: frameSize, config: config)
                 return
@@ -2345,18 +3201,17 @@ final class FloatingIndicatorController: NSObject {
                 mic.alphaValue = 1
                 if isHovered {
                     mic.frame = NSRect(
-                        x: 14,
-                        y: (frameSize.height - iconSize.height) / 2,
-                        width: iconSize.width,
-                        height: iconSize.height
+                        x: Self.idleHoverLeadingPadding,
+                        y: (frameSize.height - Self.idleHoverIconSize) / 2,
+                        width: Self.idleHoverIconSize,
+                        height: Self.idleHoverIconSize
                     )
                     if let textLabel {
-                        let textX: CGFloat = 42
                         let textHeight: CGFloat = 16
                         textLabel.frame = NSRect(
-                            x: textX,
+                            x: Self.idleHoverTextX,
                             y: floor((frameSize.height - textHeight) / 2),
-                            width: max(0, frameSize.width - textX - 14),
+                            width: max(0, frameSize.width - Self.idleHoverTextX - Self.idleHoverTrailingPadding),
                             height: textHeight
                         )
                     }
@@ -2377,7 +3232,7 @@ final class FloatingIndicatorController: NSObject {
                             for: config.dictationHotkey
                         )
                         textLabel.font = NSFont.monospacedSystemFont(ofSize: 8, weight: .semibold)
-                        textLabel.textColor = .white.withAlphaComponent(0.78)
+                        textLabel.textColor = markPalette.foreground.withAlphaComponent(idleHotkeyCueOpacity)
                         textLabel.alignment = .center
                         textLabel.isHidden = false
                         textLabel.alphaValue = 1
@@ -2394,13 +3249,21 @@ final class FloatingIndicatorController: NSObject {
             // Waveform bars replace mic icon during recording.
             wandIconView?.isHidden = true
             quillIconView?.isHidden = true
-            iconLabel?.isHidden = isMeetingRecording // Meetings have explicit controls.
+            // Meetings have explicit controls; held plain dictation has none.
+            iconLabel?.isHidden = isMeetingRecording || !recordingShowsControls
             micIconView?.isHidden = true
 
         case .transcribing:
+            micIconView?.isHidden = true
+            if compactTranscribing {
+                // The processing bars are the only content; the cancel glyph
+                // is dissolving and must stay in the view until it finishes.
+                wandIconView?.isHidden = true
+                quillIconView?.isHidden = true
+                return
+            }
             // Quill uses its feather mark plus a compact spinner while keeping the
             // dictated instruction visible. Other transcribing states keep the wand.
-            micIconView?.isHidden = true
             iconLabel?.isHidden = true
             if instructionTranscriptText != nil {
                 wandIconView?.isHidden = instructionTranscriptShowsProgress
@@ -2440,7 +3303,7 @@ final class FloatingIndicatorController: NSObject {
             quillIconView?.isHidden = true
             iconLabel?.isHidden = true
             micIconView?.isHidden = true
-            if microphoneStartupPending, let textLabel {
+            if showsMicrophoneStartupLabel, let textLabel {
                 textLabel.isHidden = false
                 textLabel.alphaValue = 1
                 textLabel.stringValue = "Connecting…"
@@ -2546,7 +3409,7 @@ final class FloatingIndicatorController: NSObject {
         panel.ignoresMouseEvents = false
         panel.isMovableByWindowBackground = false
         panel.becomesKeyOnlyIfNeeded = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.leftMouseDownHandler = { [weak self] windowPoint in
             self?.meetingTranscriptPanel.handleClick(atWindowPoint: windowPoint) ?? false
         }
@@ -2726,9 +3589,14 @@ final class FloatingIndicatorController: NSObject {
 
     }
 
-    private func applyTintLayerGeometry(size: NSSize, radius: CGFloat) {
+    private func applyTintLayerGeometry(size: NSSize, radius: CGFloat, duration: TimeInterval = 0) {
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        if duration > 0 {
+            CATransaction.setAnimationDuration(duration)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
         tintLayer?.frame = CGRect(origin: .zero, size: size)
         tintLayer?.cornerRadius = radius
         tintLayer?.cornerCurve = .continuous
@@ -2882,15 +3750,26 @@ final class FloatingIndicatorController: NSObject {
                     ? Self.idleHoverPillSize(hotkeyLabel: config.dictationHotkey.label, screenWidth: screen.width, isToggle: config.isDictationCombinationToggle)
                     : NSSize(width: 44, height: 28)
             }
-        case .preparing: size = NSSize(width: microphoneStartupPending ? 116 : 76, height: 22)
+        case .preparing:
+            if showsMicrophoneStartupLabel {
+                size = NSSize(width: 116, height: 22)
+            } else {
+                size = isPlainDictation
+                    ? Self.recordingPillSize(handsFree: isToggleDictation, insertionStopTitle: nil, cursorInsertionStopped: false)
+                    : Self.waveformPillSize
+            }
         case .recording:
-            size = Self.recordingPillSize(
-                insertionStopTitle: insertionStopReason?.title,
-                cursorInsertionStopped: cursorInsertionStopped
-            )
+            size = isPlainDictation || cursorInsertionStopped
+                ? Self.recordingPillSize(
+                    handsFree: isToggleDictation,
+                    insertionStopTitle: insertionStopReason?.title,
+                    cursorInsertionStopped: cursorInsertionStopped)
+                : Self.waveformPillSize
         case .transcribing:
             hideShortcutPillChrome()
-            if let transcript = instructionTranscriptText {
+            if compactTranscribing {
+                size = Self.recordingPillSize(handsFree: compactTranscribingHandsFree, insertionStopTitle: nil, cursorInsertionStopped: false)
+            } else if let transcript = instructionTranscriptText {
                 size = Self.instructionTranscriptPillSize(
                     transcript: transcript,
                     screen: screen,
@@ -2991,29 +3870,34 @@ final class FloatingIndicatorController: NSObject {
     }
 
     private func styleForState(_ state: DictationState, config: AppConfig) -> (background: NSColor, border: NSColor, icon: String, title: String, iconColor: NSColor, textColor: NSColor, alpha: CGFloat) {
+        // The solid surface is fully opaque with a quieter border.
+        let isSolid = usesSolidSurface(state, config: config)
+        let border = NSColor.colorWith(hex: 0xFFFFFF, alpha: isSolid ? 0.14 : 0.16)
         switch state {
         case .idle:
+            // The solid Classic pill draws its prompt in the accent's readable ink.
+            let ink = isSolid ? markPalette.foreground.withAlphaComponent(idleHoverPromptOpacity) : .colorWith(hex: 0xFFFFFF, alpha: 0.75)
             return (
                 .clear,
-                .colorWith(hex: 0xFFFFFF, alpha: isHovered ? 0.14 : 0.22),
+                isSolid ? border : .colorWith(hex: 0xFFFFFF, alpha: isHovered ? 0.14 : 0.22),
                 "",
                 isHovered ? config.dictationStartPrompt : "",
-                .colorWith(hex: 0xFFFFFF, alpha: 0.75),
-                .colorWith(hex: 0xFFFFFF, alpha: 0.75),
-                isHovered ? 1.0 : 0.90
+                ink,
+                ink,
+                isHovered || isSolid ? 1.0 : 0.90
             )
         case .preparing:
-            return (.clear, .colorWith(hex: 0xFFFFFF, alpha: 0.16), "", "", .white, .white, 1.0)
+            return (.clear, border, "", "", .white, .white, 1.0)
         case .recording:
             return (
-                .clear, .colorWith(hex: 0xFFFFFF, alpha: 0.16),
+                .clear, border,
                 isMeetingRecording ? "⏹" : "",
                 isMeetingRecording ? "" : "",
                 .white, .white, 1.0
             )
         case .transcribing:
             return (
-                .clear, .colorWith(hex: 0xFFFFFF, alpha: 0.16),
+                .clear, border,
                 "", transcribingTitle,
                 .white, .colorWith(hex: 0xFFFFFF, alpha: 0.82), 1.0
             )
@@ -3021,8 +3905,16 @@ final class FloatingIndicatorController: NSObject {
     }
 
     private func transitionDuration(from oldState: DictationState, to newState: DictationState, wasHovered: Bool, isHovered: Bool) -> TimeInterval {
+        if oldState == .preparing, newState == .preparing, showsMicrophoneStartupLabel {
+            // A slow startup grows its explanation in place of the waiting bars.
+            return Self.reducesMotion ? 0 : 0.16
+        }
         if newState == .preparing {
             return 0
+        }
+        if newState == .transcribing, compactTranscribing {
+            // Only the controls dissolve; the pill keeps its recording width.
+            return Self.controlFadeDuration
         }
         if oldState == .preparing, newState == .recording {
             return 0
@@ -3106,13 +3998,20 @@ final class FloatingIndicatorController: NSObject {
         transcribingPillSize(title: title, screenWidth: screenWidth)
     }
 
+    private static let idleHoverLeadingPadding: CGFloat = 14
+    private static let idleHoverIconSize: CGFloat = 18
+    private static let idleHoverIconTextGap: CGFloat = 8
+    private static let idleHoverTextX: CGFloat = idleHoverLeadingPadding + idleHoverIconSize + idleHoverIconTextGap
+    private static let idleHoverTextInsetAllowance: CGFloat = 6
+    private static let idleHoverTrailingPadding: CGFloat = 12
+
     static func idleHoverPillSize(hotkeyLabel: String, screenWidth: CGFloat, isToggle: Bool = false) -> NSSize {
         let title = "\(isToggle ? "Press" : "Hold") \(hotkeyLabel) to dictate"
         let font = AppFonts.font(size: 11, weight: .regular)
         let textWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
-        let preferredWidth = 42 + textWidth + 22
-        let maxWidth = max(CGFloat(180), screenWidth - 32)
-        return NSSize(width: min(max(220, preferredWidth), maxWidth), height: 36)
+        let preferredWidth = idleHoverTextX + textWidth + idleHoverTextInsetAllowance + idleHoverTrailingPadding
+        let maxWidth = max(CGFloat(120), screenWidth - 32)
+        return NSSize(width: min(preferredWidth, maxWidth), height: 36)
     }
 
     static func computerUseTranscriptPillSizeForTesting(
@@ -3170,10 +4069,20 @@ final class FloatingIndicatorController: NSObject {
         )
     }
 
-    static func recordingPillSize(insertionStopTitle: String?, cursorInsertionStopped: Bool) -> NSSize {
+    /// Plain dictation shares the standardized 76x22 capsule in both hold and
+    /// hands-free modes. An insertion stop widens it to fit its notice.
+    static func recordingPillSize(handsFree: Bool, insertionStopTitle: String?, cursorInsertionStopped: Bool) -> NSSize {
+        guard cursorInsertionStopped else { return waveformPillSize }
         let textWidth = ((insertionStopTitle ?? "") as NSString).size(withAttributes: [.font: AppFonts.font(size: 11, weight: .medium)]).width
-        return NSSize(width: cursorInsertionStopped ? ceil(textWidth) + 54 : 76, height: 22)
+        return NSSize(width: ceil(textWidth) + 54, height: 22)
     }
+
+    /// The five-bar pill kept by meetings, Quill and Computer Use.
+    static let waveformPillSize = NSSize(width: 76, height: 22)
+
+    /// The solid surface of plain dictation and the Classic idle pill: the
+    /// recording colour, fully opaque. The Appearance previews draw it too.
+    static func solidSurface(hex: String) -> NSColor { .colorWith(hexString: hex, alpha: 1) }
 
     private static func transcribingPillSize(title: String, screenWidth: CGFloat) -> NSSize {
         let font = AppFonts.font(size: 11, weight: .regular)

@@ -47,23 +47,33 @@ struct MuesliSettingControl: View {
                     .background(MuesliTheme.backgroundRaised, in: RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
                     .fixedSize(horizontal: compactAppearance, vertical: true)
                 } else if Set(state.choices.map(\.id)) == ["on", "off"] {
+                    let next = state.current == "on" ? "off" : "on"
+                    let capture = setting.shortcutCapturePreparation(next)
+                    let canCapture = capture != nil && onShortcutCapture != nil
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            if state.unavailable["on"] != nil,
+                            if capture == nil, state.unavailable["on"] != nil,
                                let requestPermission = setting.requestPermission {
                                 Button("Review access", action: requestPermission)
                                     .help(state.unavailable["on"] ?? "Grant the required permissions")
                             }
                             Spacer()
-                            Toggle("", isOn: Binding(get: { state.current == "on" }, set: { apply($0 ? "on" : "off") }))
+                            Toggle("", isOn: Binding(get: { state.current == "on" }, set: { enabled in
+                                let value = enabled ? "on" : "off"
+                                if let target = setting.shortcutCapturePreparation(value), let onShortcutCapture {
+                                    onShortcutCapture(target, value)
+                                } else {
+                                    apply(value)
+                                }
+                            }))
                                 .toggleStyle(.switch)
                                 .tint(MuesliTheme.toggleAccent)
                                 .labelsHidden()
                                 .accessibilityLabel(state.label)
-                                .disabled(state.unavailable[state.current == "on" ? "off" : "on"] != nil)
-                                .help(state.unavailable[state.current == "on" ? "off" : "on"] ?? state.label)
+                                .disabled(state.unavailable[next] != nil && !canCapture)
+                                .help(state.unavailable[next] ?? state.label)
                         }
-                        if let reason = state.unavailable["on"], setting.requestPermission != nil {
+                        if let reason = state.unavailable["on"], setting.requestPermission != nil || capture != nil {
                             Text(reason).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }

@@ -35,7 +35,8 @@ extension AppConfig {
 
 struct RecordingIndicatorStylePicker: View {
     let selection: RecordingIndicatorStyle
-    var accent: Color = MuesliTheme.accent
+    /// `AppConfig.recordingColorHex`, so the previews use the real indicator's colours.
+    var recordingColorHex = "1e1e2e"
     let onSelect: (RecordingIndicatorStyle) -> Void
 
     var body: some View {
@@ -43,7 +44,7 @@ struct RecordingIndicatorStylePicker: View {
             ForEach(RecordingIndicatorStyle.allCases, id: \.self) { style in
                 Button { onSelect(style) } label: {
                     VStack(spacing: 12) {
-                        RecordingIndicatorPreview(style: style, accent: accent)
+                        RecordingIndicatorPreview(style: style, recordingColorHex: recordingColorHex)
                             .frame(height: 200)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .accessibilityHidden(true)
@@ -83,11 +84,31 @@ struct RecordingIndicatorStylePicker: View {
     }
 }
 
-/// Resolution-independent previews: labels remain accessible native text, and
-/// the resting mark uses the same renderer as the real Muesli indicator.
+/// Resolution-independent previews of the real indicator: labels remain
+/// accessible native text, and the mark, surface, dots and colours come from
+/// the same renderer and helpers the floating pill and notch draw with.
 struct RecordingIndicatorPreview: View {
     let style: RecordingIndicatorStyle
-    var accent: Color = MuesliTheme.accent
+    /// Colours for `AppConfig.recordingColorHex`, which the real pill fills
+    /// with: looked up once per preview from the shared cache, never derived
+    /// while SwiftUI renders.
+    private let colors: RecordingIndicatorColors
+
+    init(style: RecordingIndicatorStyle, recordingColorHex: String = "1e1e2e") {
+        self.style = style
+        colors = .forHex(recordingColorHex)
+    }
+
+    /// The floating pill is drawn at 1.5x so it reads at card size.
+    private static let pillScale: CGFloat = 1.5
+    /// A frozen moment of speech: the middle dots voiced, the outer ones silent.
+    private static let speakingSample: [CGFloat] = [0, 0, 0.4, 0.75, 1, 0.6, 0.3, 0, 0]
+
+    /// The centred part of the speaking sample for `count` dots.
+    private static func speakingLevels(count: Int) -> [CGFloat] {
+        let drop = max(0, (speakingSample.count - count) / 2)
+        return Array(speakingSample.dropFirst(drop).prefix(count))
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -103,20 +124,54 @@ struct RecordingIndicatorPreview: View {
                                    startPoint: .topLeading, endPoint: .bottomTrailing))
     }
 
-    private var logo: some View {
+    private func logo(size: CGFloat, ink: NSColor = .white) -> some View {
         Group {
             if let image = MenuBarIconRenderer.make(choice: "muesli") {
                 Image(nsImage: image).resizable().scaledToFit()
             }
-        }.frame(width: 22, height: 22).foregroundStyle(.white)
+        }.frame(width: size, height: size).foregroundStyle(Color(nsColor: ink))
     }
 
-    private func bars(_ color: Color) -> some View {
-        HStack(spacing: 3) {
-            ForEach(0..<5) { index in
-                Capsule().fill(color).frame(width: 3, height: [9.0, 16, 21, 16, 9][index])
+    /// Voice dots from the shared dot math, for a frozen speaking sample.
+    private func voiceDots(count: Int, ink: NSColor, voice: NSColor,
+                           silentOpacity: CGFloat = IndicatorWaveformDynamics.defaultSilentDotOpacity,
+                           scale: CGFloat = 1) -> some View {
+        let levels = Self.speakingLevels(count: count)
+        return Canvas { context, size in
+            let bounds = CGRect(x: 0, y: 0, width: size.width / scale, height: size.height / scale)
+            context.scaleBy(x: scale, y: scale)
+            for (index, level) in levels.enumerated() {
+                let dot = IndicatorWaveformDynamics.voiceDot(amplitude: level, silentOpacity: silentOpacity)
+                let frame = IndicatorWaveformDynamics.dotFrame(index: index, count: count, height: dot.height, bounds: bounds)
+                context.fill(Capsule().path(in: frame),
+                             with: .color(Color(nsColor: dot.voiced ? voice : ink).opacity(dot.opacity)))
             }
         }
+    }
+
+    /// The solid surface shared by the Classic idle pill and plain dictation:
+    /// the recording colour at full opacity with a quiet 1 pt border.
+    private func solidPill<Content: View>(_ size: NSSize, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(width: size.width * Self.pillScale, height: size.height * Self.pillScale)
+            .background(Color(nsColor: colors.surface), in: Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1) }
+            .shadow(color: .black.opacity(0.22), radius: 5, y: 3)
+    }
+
+    /// Hold dictation: no controls, just the voice dots.
+    private var holdPill: some View {
+        solidPill(FloatingIndicatorController.recordingPillSize(
+            handsFree: false, insertionStopTitle: nil, cursorInsertionStopped: false)) {
+            voiceDots(count: IndicatorWaveformDynamics.dotCount, ink: colors.foreground, voice: colors.voice,
+                      silentOpacity: colors.silentDotOpacity, scale: Self.pillScale)
+        }
+    }
+
+    /// The Classic idle pill: 44 x 28 with the mark centred at 14 pt, in the
+    /// same readable ink as the dots.
+    private var idlePill: some View {
+        solidPill(NSSize(width: 44, height: 28)) { logo(size: 14 * Self.pillScale, ink: colors.foreground) }
     }
 
     private func sample(active: Bool) -> some View {
@@ -125,51 +180,42 @@ struct RecordingIndicatorPreview: View {
             Group {
                 if style == .notch {
                     notch(active: active)
-                } else if !active && style == .minimal {
+                } else if active {
+                    holdPill
+                } else if style == .minimal {
                     Capsule().fill(.black.opacity(0.4)).frame(width: 64, height: 5)
                         .frame(height: 34)
                 } else {
-                    HStack(spacing: 17) {
-                        if active {
-                            Image(systemName: "xmark").font(.system(size: 10))
-                            bars(.white)
-                            Image(systemName: "stop.fill").font(.system(size: 9))
-                        } else { logo }
-                    }
-                    .foregroundStyle(.white)
-                    .frame(width: active ? 138 : 66, height: 34)
-                    .background(active ? accent.opacity(0.85) : Color(white: 0.07), in: Capsule())
-                    .overlay { Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 0.75) }
-                    .shadow(color: .black.opacity(0.22), radius: 5, y: 3)
+                    idlePill
                 }
-            }.frame(height: 36)
+            }.frame(height: 42)
         }
     }
 
     private func notch(active: Bool) -> some View {
         HStack(spacing: 0) {
             if active {
-                HStack(spacing: 4) {
-                    logo.frame(width: 16).scaleEffect(0.7)
-                    Text("Listening").font(MuesliTheme.font(size: 8))
-                }.frame(width: 76)
+                // Hold dictation shows the mark alone on the left.
+                logo(size: 16).frame(width: 76)
             }
             Color.black.frame(width: 74)
             if active {
-                HStack(spacing: 8) {
-                    bars(accent).scaleEffect(0.75)
-                    Image(systemName: "xmark").font(.system(size: 8))
-                }.frame(width: 76)
+                voiceDots(count: NotchWaveformView.voiceDotCount, ink: .white, voice: IndicatorWaveformDynamics.voiceColor)
+                    .frame(height: 20)
+                    .padding(.horizontal, 6)
+                    .frame(width: 76)
             }
         }
-        .foregroundStyle(.white)
         .frame(height: 30)
         .background(.black)
         .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10))
         .overlay {
             if active {
+                // The real notch's edge light once it settles.
                 UnevenRoundedRectangle(bottomLeadingRadius: 10, bottomTrailingRadius: 10)
-                    .strokeBorder(accent.opacity(0.45), lineWidth: 0.7)
+                    .strokeBorder(NotchIndicatorView.edgeLight(
+                        accent: colors.notchAccent,
+                        intensity: NotchIndicatorView.settledEdgeIntensity), lineWidth: 0.75)
             }
         }
         .frame(width: 240, height: 30, alignment: .top)

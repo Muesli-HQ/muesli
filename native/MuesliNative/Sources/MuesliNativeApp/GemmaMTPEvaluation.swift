@@ -56,13 +56,13 @@ actor GemmaMTPEvaluation {
             let start = Date(), thermal = ProcessInfo.processInfo.thermalState.rawValue
             let ids = context.tokenizer.encode(text: prompt, addSpecialTokens: false)
             let tokenize = Date().timeIntervalSince(start)
-            let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: 2048, chunking: .remainder))
+            let parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0, topK: 1, prefill: .init(stepSize: MLXAttentionPrefill.splitHeadTokenLimit, chunking: .remainder))
             let cache = try context.model.newCache(parameters: parameters)
             let prefillStart = Date()
             var pos = 0
             while pos < ids.count - 1 {
                 try Task.checkCancellation()
-                let end = min(pos + 2048, ids.count - 1)
+                let end = min(pos + MLXAttentionPrefill.splitHeadTokenLimit, ids.count - 1)
                 _ = context.model(MLXArray(Array(ids[pos..<end])).reshaped(1, -1), cache: cache)
                 eval(cache); pos = end
             }

@@ -6,6 +6,156 @@ import Testing
 
 @Suite("MeetingNotificationController")
 struct MeetingNotificationControllerTests {
+    @Test("Notch detection buttons receive pointer hits and invoke only the selected action", arguments: [true, false])
+    @MainActor
+    func notchPromptActions(dismissPrompt: Bool) throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var started = false
+        var dismissed = false
+        let subtitle = dismissPrompt ? "Design review" : "Google Meet"
+        #expect(controller.show(title: "Meeting detected", subtitle: subtitle, preferredScreen: screen, atNotch: true, platform: .googleMeet,
+                                onStartRecording: { started = true }, onDismiss: { dismissed = true }))
+        let content = try #require(panel?.contentView)
+        let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+        let frame = try #require(panel?.frame)
+        #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+        #expect(frame.maxY == (geometry.cutout.width > 0 ? geometry.cutout.minY : min(geometry.cutout.minY, screen.visibleFrame.maxY)))
+        let labels = content.subviews.compactMap { $0 as? NSTextField }
+        #expect(labels.map(\.stringValue) == ["Meeting detected"])
+        #expect(content.toolTip?.contains(subtitle) == true)
+        let progress = try #require(content.layer?.sublayers?.first { $0.animation(forKey: "countdown") != nil })
+        #expect(progress.animation(forKey: "countdown")?.duration == 30)
+        let inside = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: content.bounds.midX, y: 8),
+            modifierFlags: [], timestamp: 0, windowNumber: panel?.windowNumber ?? 0, context: nil,
+            eventNumber: 1, clickCount: 0, pressure: 0))
+        content.mouseMoved(with: inside)
+        #expect(progress.speed == 0)
+        content.mouseExited(with: inside)
+        #expect(progress.speed == 1)
+        let start = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Start Transcribing" })
+        let dismiss = try #require(content.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Dismiss" })
+        let label = try #require(content.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(label.frame.maxX < start.frame.minX)
+        #expect(abs(label.frame.midY - start.frame.midY) <= 1)
+        #expect(label.toolTip?.contains(subtitle) == true)
+        #expect(start.title == "Start Transcribing")
+        #expect(start.frame.maxX <= dismiss.frame.minX)
+        for button in [start, dismiss] {
+            #expect(content.bounds.contains(button.frame))
+            let point = content.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
+            #expect(content.hitTest(point) === button)
+        }
+        if dismissPrompt, let directory = ProcessInfo.processInfo.environment["MUESLI_MENU_SNAPSHOT_DIR"] {
+            let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let png = try #require(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("notch-detected-meeting.png"))
+        }
+        let button = dismissPrompt ? dismiss : start
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(dismissed == dismissPrompt)
+        #expect(started == !dismissPrompt)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("Completed notes use the chosen surface and open the saved meeting", arguments: [true, false])
+    @MainActor
+    func completedNotesPlacement(atNotch: Bool) throws {
+        _ = NSApplication.shared
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var openedID: Int64?
+        let notes = PendingMeetingCompletionNotification(meetingID: 42, title: "Design review")
+        #expect(controller.showCompletion(notes, atNotch: atNotch, onViewNotes: { openedID = $0 }, onClose: {}))
+        let content = try #require(panel?.contentView)
+        let surface = try #require(atNotch ? content : content.subviews.first)
+        let button = try #require(surface.subviews.compactMap { $0 as? NSButton }.first { $0.title == "View Notes" })
+        if atNotch {
+            let screen = try #require(NSScreen.main)
+            let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+            let frame = try #require(panel?.frame)
+            #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+            #expect(content.toolTip?.contains(notes.title) == true)
+        }
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(openedID == notes.meetingID)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("Summary failures show error pill or notch notification and open the saved meeting", arguments: [true, false])
+    @MainActor
+    func summaryFailureNotificationPlacement(atNotch: Bool) throws {
+        _ = NSApplication.shared
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var openedID: Int64?
+        let failure = PendingMeetingCompletionNotification(
+            meetingID: 99,
+            title: "Design review",
+            summaryError: "Gemini summary failed (HTTP 429): Quota exceeded."
+        )
+        #expect(controller.showCompletion(failure, atNotch: atNotch, onViewNotes: { openedID = $0 }, onClose: {}))
+        let content = try #require(panel?.contentView)
+        let surface = try #require(atNotch ? content : content.subviews.first)
+        let labels = surface.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        #expect(labels.contains("Summary failed"))
+        if atNotch {
+            let screen = try #require(NSScreen.main)
+            let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+            let frame = try #require(panel?.frame)
+            #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+            #expect(content.toolTip?.contains("Quota exceeded.") == true)
+        } else {
+            #expect(labels.contains("Gemini summary failed (HTTP 429): Quota exceeded."))
+            let iconView = try #require(surface.subviews.compactMap { $0 as? NSImageView }.first)
+            #expect(iconView.contentTintColor != .white)
+        }
+        let button = try #require(surface.subviews.compactMap { $0 as? NSButton }.first { $0.title == "View Notes" })
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(openedID == failure.meetingID)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("notificationFailureMessage collapses whitespace and truncates overly long errors")
+    func notificationFailureMessageFormatting() {
+        let notConfigured = MeetingSummaryClient.notificationFailureMessage(
+            for: MeetingSummaryError.notConfigured(backend: "Gemini")
+        )
+        #expect(notConfigured.contains("Gemini"))
+        #expect(!notConfigured.contains("\n"))
+
+        let longDetail = String(repeating: "rate limit ", count: 30)
+        let formatted = MeetingSummaryClient.notificationFailureMessage(
+            for: MeetingSummaryError.backendFailed(backend: "OpenAI", statusCode: 429, message: "\n  \(longDetail)\n")
+        )
+        #expect(!formatted.contains("\n"))
+        #expect(formatted.count <= 140)
+        #expect(formatted.hasSuffix("…"))
+    }
+
+    @Test("A notes notification sits below expanded notch content")
+    @MainActor
+    func notesBelowExpandedNotch() throws {
+        _ = NSApplication.shared
+        let screen = try #require(NSScreen.main)
+        let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+        let top = geometry.cutout.width > 0 ? geometry.cutout.minY : min(geometry.cutout.minY, screen.visibleFrame.maxY)
+        let occupied = CGRect(x: geometry.cutout.midX - 150, y: top - 120, width: 300, height: 120)
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        let notes = PendingMeetingCompletionNotification(meetingID: 42, title: "Design review")
+        #expect(controller.showCompletion(notes, atNotch: true, expandedNotchFrame: occupied,
+                                          onViewNotes: { _ in }, onClose: {}))
+        #expect(panel?.frame.maxY == occupied.minY)
+    }
+
     @Test("a recently muted app cannot supply a cached calendar candidate")
     @MainActor
     func recentlyMutedCandidateIsCleared() throws {
@@ -378,6 +528,91 @@ struct MeetingNotificationControllerTests {
             startDate: startDate,
             hiddenEventIDs: []
         ) == nil)
+    }
+
+    @Test("dismissing a live system-audio warning suppresses follow-up silence/permission warnings without hiding write failures")
+    @MainActor
+    func dismissLiveSystemAudioWarningSuppressesFollowUpAndPreservesWriteFailure() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let meetingID: Int64 = 77
+
+        controller.testingPresentSystemAudioPermissionWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.meetingID == meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.isDismissible == true)
+
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Later silence/permission callbacks for the same meeting stay suppressed.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+        controller.testingPresentSystemAudioPermissionWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Non-dismissible recording write-failure warnings remain visible and cannot be dismissed.
+        controller.testingSetRecordingWriteWarning(meetingID: meetingID, message: "Disk full")
+        #expect(controller.appState.activeMeetingAudioWarning?.message == "Disk full")
+        #expect(controller.appState.activeMeetingAudioWarning?.isDismissible == false)
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.message == "Disk full")
+
+        // Clearing on capture exit resets suppression for a future recording.
+        controller.testingClearActiveMeetingAudioWarnings(for: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        #expect(controller.appState.activeMeetingAudioWarning?.action == .reconnectSystemAudio)
+    }
+
+    @Test("system-audio reconnect feedback clears immediately on audio recovery, dismissal, or capture exit")
+    @MainActor
+    func systemAudioReconnectFeedbackLifecycle() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let meetingID: Int64 = 88
+
+        // Rejected when no active capture exists.
+        #expect(!controller.reconnectActiveMeetingSystemAudio(meetingID: meetingID))
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Incoming system audio cancels reconnect feedback and clears the banner immediately.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: false)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Dismissing the live banner also clears reconnect feedback.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Capture exit clears reconnect feedback even before the timer fires.
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        controller.testingClearActiveMeetingAudioWarnings(for: meetingID)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Feedback timer auto-clears after its window.
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .milliseconds(30))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while controller.appState.isReconnectingMeetingSystemAudio && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
     }
 
     private func unifiedCalendarEvent(

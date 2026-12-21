@@ -135,7 +135,7 @@ struct CleanupModelSlot: Sendable {
 
     static let all: [CleanupModelSlot] = [
         CleanupModelSlot(id: liteID, runtime: .mlxQwen35, bundled: .qwen08V15, unmarkedLegacy: [.qwen08V12]),
-        CleanupModelSlot(id: proQwenID, runtime: .mlxQwen35, bundled: .qwen2BV14, unmarkedLegacy: [.qwen2BV12]),
+        CleanupModelSlot(id: proQwenID, runtime: .mlxQwen35, bundled: .qwen2BV15, unmarkedLegacy: [.qwen2BV12]),
         CleanupModelSlot(id: proLFMID, runtime: .mlxLFM3, bundled: .lfm3, unmarkedLegacy: [.lfmV12]),
     ]
 
@@ -299,6 +299,17 @@ extension CleanupModelRelease {
         ("tokenizer.json", 19_989_339, "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
         ("tokenizer_config.json", 1253, "62c19988f1acd7a4444246d3efac4092dd5d1f23b492fcefceed74d9d2f5cd27"),
         ("chat_template.jinja", 7755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+    ])
+    static let qwen2BV15 = Self(slot: CleanupModelSlot.proQwenID, version: "Pro Cleanup", sequence: 15, runtime: .mlxQwen35,
+        notes: "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
+        "Muesli-HQ/qwen35-2b-muesli-cleanup-v15-mlx-8bit", "22c1cc18639f4ef289cb49b67c7a1554b5f70f42", [
+        ("model.safetensors", 2_000_033_219, "7ae1a3261d495681a1d0fda4eba92f478d0f72890a97fc98f9fbd4c23a0bd57c"),
+        ("chat_template.jinja", 7_755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+        ("config.json", 1_979, "76ad7a8f5534b0a2dbc117db89f4dc24f4ab3bc75b914d32734d81ecfce1d83c"),
+        ("generation_config.json", 116, "e1b6129cc934dbc0a6e8f5fbc279e69cbc50d116a92ceb843db9caa68d40ffd0"),
+        ("model.safetensors.index.json", 48_245, "8875ef10b670a1fd491ef3e9b762dae2f140e9d3a0874471863e54caf8c0511f"),
+        ("tokenizer.json", 19_989_339, "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
+        ("tokenizer_config.json", 1_466, "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"),
     ])
     static let qwen2BV14 = Self(slot: CleanupModelSlot.proQwenID, version: "v14", sequence: 14, runtime: .mlxQwen35,
         notes: "Better list and number formatting, and more accurate use of screen context.",

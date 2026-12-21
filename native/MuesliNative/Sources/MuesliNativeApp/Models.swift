@@ -132,14 +132,9 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
-    static let cohereTranscribe = BackendOption(
-        backend: "cohere",
-        model: "Muesli-HQ/cohere-transcribe-coreml-mixed-precision",
-        label: "Cohere Transcribe",
-        sizeLabel: "~3.8 GB",
-        description: "The most deliberate option for difficult accents and tricky audio. It supports 14 languages and can be more accurate than faster models, but the download is large and you only see the result after you stop speaking.",
-        recommended: false
-    )
+    static let cohereTranscribe = CohereTranscribeModel.standard.option
+    static let cohereTranscribeNano = CohereTranscribeModel.nano.option
+    static let cohereFamily: [BackendOption] = [.cohereTranscribe, .cohereTranscribeNano]
 
     static let bodhanCore = BackendOption(
         backend: "bodhan", model: BodhanModel.core.rawValue,
@@ -195,10 +190,13 @@ struct BackendOption: Equatable {
         switch model {
         case .e2b: .gemma4E2BLiteRT
         case .e4b: .gemma4E4BLiteRT
+        case .medGemma2:
+            BackendOption(backend: "gemma4-litert", model: model.repoID, label: model.label, sizeLabel: model.sizeLabel,
+                          description: "On-device cleanup for medical dictation. Review medication names, doses, and negations before using the transcript.", recommended: false)
         case .muesliCleanupV2:
             BackendOption(backend: "gemma4-litert", model: model.repoID,
                           label: model.label, sizeLabel: model.sizeLabel,
-                          description: "Fine-tuned from Gemma 4 E2B. More capable cleanup with app and screen context.", recommended: false)
+                          description: "Fine-tuned from Gemma 4 E2B. More capable cleanup with app and screen context.\n\(PostProcessorOption.englishOnlyNote)", recommended: false)
         }
     }
 
@@ -233,8 +231,14 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let muesliProASR = MuesliProASRModel.pro.option
+    static let muesliLiteASR = MuesliProASRModel.lite.option
+    static let muesliProASRFamily: [BackendOption] = [.muesliProASR, .muesliLiteASR]
+
+    var isMuesliProASR: Bool { backend == MuesliProASRModel.backendID }
+
     static let nemotronFamily = [FluidCatalogModel.unified.option, FluidCatalogModel.lite.option]
-    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.lfm.option]
+    static let standaloneFluidModels = [FluidCatalogModel.speechPro.option, FluidCatalogModel.barkClean.option]
 
     static let experimental: [BackendOption] = [
         FluidCatalogModel.canary.option,
@@ -248,40 +252,32 @@ struct BackendOption: Equatable {
         .nemotron35Multilingual,
     ]
 
+    static let onboardingRecommended: [BackendOption] = [.parakeetUnified, .cohereTranscribeNano, .muesliLiteASR]
+    static let onboardingLarger: [BackendOption] = [.cohereTranscribe, .muesliProASR]
+    static let onboardingOther: [BackendOption] = [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual]
+
     static func catalog(appleSpeechAvailable: Bool) -> Catalog {
         let systemManaged: [BackendOption] = appleSpeechAvailable ? [.appleSpeechAnalyzer] : []
+        let muesliPro: [BackendOption] = MuesliProASR.isSupportedHardware ? muesliProASRFamily : []
         let all = systemManaged
+            + muesliPro
             + parakeetFamily
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [.phonon25, .medASR, .cohereTranscribe]
+            + [FluidCatalogModel.lfm.option, .phonon25, .medASR]
+            + cohereFamily
             + streaming
             + bodhanFamily
             + experimental
-        // Parakeet Unified (English) and v3 (multilingual) are the preferred
-        // onboarding models; Apple Speech remains available in the catalog.
         let onboardingDefault: BackendOption = .parakeetUnified
-        let onboardingCandidates: [BackendOption] = [
-            onboardingDefault,
-            .parakeetUnified,
-            .parakeetMultilingual,
-            .whisperTiny,
-            .whisperSmall,
-            .cohereTranscribe,
-            .nemotron35Multilingual,
-        ]
-        let onboarding = onboardingCandidates.reduce(into: [BackendOption]()) { options, option in
-            if !options.contains(option) {
-                options.append(option)
-            }
-        }
+        let onboarding = onboardingRecommended + onboardingLarger + onboardingOther
 
         return Catalog(
             systemManaged: systemManaged,
             all: all,
             onboardingDefault: onboardingDefault,
-            onboarding: onboarding
+            onboarding: onboarding.filter(all.contains)
         )
     }
 
@@ -297,9 +293,6 @@ struct BackendOption: Equatable {
     /// Models available for download and use.
     static let all = currentCatalog.all
 
-    /// The first-run default is Parakeet Unified (English), with Parakeet v3
-    /// (multilingual) as the second candidate; Apple Speech remains available
-    /// in the catalog but is not the onboarding default.
     static let onboardingDefault = currentCatalog.onboardingDefault
 
     /// Curated first-run choices. Experimental models are excluded by default.
@@ -309,6 +302,12 @@ struct BackendOption: Equatable {
     static let comingSoon: [BackendOption] = []
 
     /// Choices offered by model pickers; retain the full catalog for saved-ID resolution.
+    static let discoverableOptions: [BackendOption] = {
+        let options = compatibleOptions().filter { $0 != FluidCatalogModel.lfm.option }
+        let recommended: [BackendOption] = [.muesliProASR, .cohereTranscribe, .parakeetUnified]
+        return recommended.filter(options.contains) + options.filter { !recommended.contains($0) }
+    }()
+
     static func compatibleOptions(
         _ options: [BackendOption] = all,
         currentOSVersion: OperatingSystemVersion = Self.currentOSVersion
@@ -323,7 +322,7 @@ struct BackendOption: Equatable {
     ) -> [BackendOption] {
         let deletableOptions = all + Gemma4LiteRTModel.allCases.filter(\.isCleanupOnly).map(Self.gemma4LiteRT)
         return deletableOptions.filter {
-            downloadedModelIDs.contains($0.model) && !$0.isCompatible(currentOSVersion: currentOSVersion)
+            downloadedModelIDs.contains($0.model) && ($0 == FluidCatalogModel.lfm.option || !$0.isCompatible(currentOSVersion: currentOSVersion))
         }
     }
 
@@ -341,6 +340,10 @@ struct BackendOption: Equatable {
         if backend == "lfm3-audio-coreml", model == FluidCatalogModel.lfm.rawValue { return FluidCatalogModel.lfm.option }
         // Keep saved pre-rename choices without changing cache locations.
         let model = model.hasPrefix("phequals/") ? "Muesli-HQ/" + model.dropFirst(9) : model
+        // Compatibility for saved selections from retired Cohere Transcribe v1.
+        if backend == "cohere", model == CohereTranscribeModel.legacyV1ModelID {
+            return .cohereTranscribe
+        }
         // Compatibility for saved selections from the retired Indic backend.
         if backend == "indicasr" {
             return all.first { $0.backend == "bodhan" && $0.model == model } ?? .bodhanFlex
@@ -354,10 +357,13 @@ struct BackendOption: Equatable {
 
     /// Buffered previews are deliberately opt-in and independent of native streaming.
     var supportsBufferedLiveTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self)
+        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
     }
 
-    var supportsDictation: Bool { self != FluidCatalogModel.lite.option }
+    var supportsDictation: Bool {
+        if backend == "gemma4-litert" { return !Gemma4LiteRTModel.resolved(model).isCleanupOnly }
+        return self != FluidCatalogModel.lite.option
+    }
 
     var supportsHostedDictationFallback: Bool {
         supportsDictation && !isStreamingDictationBackend
@@ -371,9 +377,24 @@ struct BackendOption: Equatable {
         return compatible.contains(selected) ? selected : compatible.first
     }
 
+    var managedDownloadIDs: [String] {
+        if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
+        if backend == CohereTranscribeModel.backendID {
+            return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
+        }
+        return FluidCatalogModel.downloadIDs(for: self)
+    }
+
+    func cancelManagedDownloads(coordinator: ModelDownloadCoordinator = .shared) async {
+        for id in managedDownloadIDs {
+            await ManagedASRModelDownloader.cancelAndWait(modelID: id, coordinator: coordinator)
+        }
+    }
+
     var supportsMeetingTranscription: Bool {
         Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
-            || Self.bodhanFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
+            || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
+            || Self.muesliProASRFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
     }
 
@@ -388,7 +409,7 @@ struct BackendOption: Equatable {
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         }
         switch backend {
-        case "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
+        case "muesli-pro-asr", "fluid-catalog", "nemotron35", "qwen", "cohere", "bodhan", "gemma4-litert":
             return OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         case "apple-speech":
             return OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
@@ -397,18 +418,73 @@ struct BackendOption: Equatable {
         }
     }
 
-    func isCompatible(currentOSVersion: OperatingSystemVersion = Self.currentOSVersion) -> Bool {
+    var requiresAppleSilicon: Bool {
+        backend == "cohere" || (backend == "gemma4-litert" && model == Gemma4LiteRTModel.medGemma2.repoID)
+    }
+
+    static let currentIsAppleSilicon: Bool = {
+        #if arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    func isCompatible(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon
+    ) -> Bool {
+        if requiresAppleSilicon && !isAppleSilicon {
+            return false
+        }
         let minimum = minimumOSVersion
         return (currentOSVersion.majorVersion, currentOSVersion.minorVersion, currentOSVersion.patchVersion)
             >= (minimum.majorVersion, minimum.minorVersion, minimum.patchVersion)
     }
 
     /// Applies even to installed models; download state does not establish OS compatibility.
-    func incompatibilityReason(currentOSVersion: OperatingSystemVersion = Self.currentOSVersion) -> String? {
-        guard !isCompatible(currentOSVersion: currentOSVersion) else { return nil }
+    func incompatibilityReason(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon
+    ) -> String? {
+        if requiresAppleSilicon && !isAppleSilicon {
+            return "\(label) requires Apple Silicon."
+        }
+        guard !isCompatible(currentOSVersion: currentOSVersion, isAppleSilicon: isAppleSilicon) else { return nil }
         let minimum = minimumOSVersion
         let required = minimum.minorVersion == 0 ? "\(minimum.majorVersion)" : Self.label(for: minimum)
         return "\(label) requires macOS \(required) or later (you're on macOS \(Self.label(for: currentOSVersion)))."
+    }
+
+    enum SetupPrerequisite {
+        case unsupported(String)
+        case terms(HealthAIModelLicense)
+
+        var message: String {
+            switch self {
+            case .unsupported(let reason): return reason
+            case .terms(let license): return "Review and accept the terms for \(license.model.rawValue) in Models first."
+            }
+        }
+    }
+
+    func setupPrerequisite(
+        currentOSVersion: OperatingSystemVersion = Self.currentOSVersion,
+        isAppleSilicon: Bool = Self.currentIsAppleSilicon,
+        hasAccepted: (HealthAIModelLicense) -> Bool
+    ) -> SetupPrerequisite? {
+        if let reason = incompatibilityReason(currentOSVersion: currentOSVersion, isAppleSilicon: isAppleSilicon) {
+            return .unsupported(reason)
+        }
+        let license: HealthAIModelLicense
+        if self == .medASR {
+            license = .shared
+        } else if backend == "gemma4-litert", model == Gemma4LiteRTModel.medGemma2.repoID {
+            license = .medGemma
+        } else {
+            return nil
+        }
+        return hasAccepted(license) ? nil : .terms(license)
     }
 
     /// Restore only selectable, supported onboarding models (including after an OS downgrade).
@@ -507,6 +583,7 @@ struct BackendOption: Equatable {
 
     var isDownloaded: Bool {
         let fm = FileManager.default
+        if let entry = MuesliProASRModel(rawValue: model) { return entry.isAvailableLocally(fileManager: fm) }
         if let entry = FluidCatalogModel(rawValue: model) { return entry.plans.allSatisfy { $0.isAvailableLocally(fileManager: fm) } }
         switch backend {
         case "whisper":
@@ -523,7 +600,10 @@ struct BackendOption: Equatable {
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":
-            return CohereTranscribeModelStore.isAvailableLocally()
+            return CohereTranscribeModelStore.isAvailableLocally(
+                model: CohereTranscribeModel.resolved(model),
+                fileManager: fm
+            )
         case "bodhan":
             return BodhanModel(rawValue: model)?.isDownloaded ?? false
         case "sensevoice":
@@ -1178,6 +1258,14 @@ struct SummaryModelPreset {
         SummaryModelPreset(id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5", contextWindowTokens: 200000),
     ]
 
+    static let geminiModels: [SummaryModelPreset] = [
+        SummaryModelPreset(id: GeminiAPISettings.defaultTextModel, label: "Gemini Helium (default)", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-neon", label: "Gemini 4 Neon", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-carbon", label: "Gemini 4 Carbon", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", contextWindowTokens: 1_048_576),
+    ]
+
     static let claudeCodeModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "sonnet", label: "Claude Sonnet"),
         SummaryModelPreset(id: "opus", label: "Claude Opus"),
@@ -1362,6 +1450,7 @@ extension MeetingSummaryBackendOption {
         case .chatGPT: return \.chatGPTModel
         case .openAI: return \.openAIModel
         case .anthropic: return \.anthropicModel
+        case .gemini: return \.geminiModel
         case .openRouter: return \.openRouterModel
         case .ollama: return \.ollamaModel
         case .lmStudio: return \.lmStudioModel
@@ -1379,12 +1468,23 @@ extension MeetingSummaryBackendOption {
         return snapshot
     }
 
+    static func resolvedFallback(_ rawValue: String?, excluding primary: Self) -> Self? {
+        let normalized = (rawValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty,
+              let option = all.first(where: { $0.backend == normalized }),
+              option != primary else {
+            return nil
+        }
+        return option
+    }
+
     func summaryModels(config: AppConfig, openRouterModels: [SummaryModelPreset]) -> [SummaryModelPreset] {
         let presets: [SummaryModelPreset]
         switch self {
         case .chatGPT: presets = SummaryModelPreset.chatGPTModels
         case .openAI: presets = SummaryModelPreset.openAIModels
         case .anthropic: presets = SummaryModelPreset.anthropicModels
+        case .gemini: presets = SummaryModelPreset.geminiModels
         case .gemmaMLX: presets = Gemma4LiteRTModel.generalPurpose.map { SummaryModelPreset(id: $0.nativeChatModelID, label: $0.label, contextWindowTokens: 131_072) }
         case .claudeCode: presets = SummaryModelPreset.claudeCodeModels
         case .openRouter:
@@ -1409,6 +1509,11 @@ struct MeetingSummaryBackendOption: Equatable {
     static let anthropic = MeetingSummaryBackendOption(
         backend: "anthropic",
         label: "Anthropic"
+    )
+
+    static let gemini = MeetingSummaryBackendOption(
+        backend: "gemini",
+        label: "Gemini"
     )
 
     static let openRouter = MeetingSummaryBackendOption(
@@ -1443,7 +1548,7 @@ struct MeetingSummaryBackendOption: Equatable {
 
     static let gemmaMLX = MeetingSummaryBackendOption(backend: "gemma_mlx", label: "Gemma 4 (on-device)")
 
-    static let all: [MeetingSummaryBackendOption] = [.gemmaMLX, .chatGPT, .openAI, .anthropic, .claudeCode, .openRouter, .ollama, .lmStudio, .customLLM]
+    static let all: [MeetingSummaryBackendOption] = [.gemmaMLX, .chatGPT, .openAI, .anthropic, .gemini, .claudeCode, .openRouter, .ollama, .lmStudio, .customLLM]
 
     static func selectable(config: AppConfig, selected: MeetingSummaryBackendOption? = nil, claudeCodeAvailable: Bool? = nil) -> [MeetingSummaryBackendOption] {
         guard !(claudeCodeAvailable ?? (ClaudeCodeSummarizer.executableURL(configuredPath: config.claudeCodeExecutablePath) != nil)),
@@ -1594,7 +1699,7 @@ struct PostProcessorOption: Identifiable, Equatable {
         id: "qwen35-postproc-v4",
         label: "muesli Cleanup Lite",
         sizeLabel: CleanupModelRelease.qwen08V15.artifact.downloadSizeLabel,
-        description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.",
+        description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.\n\(englishOnlyNote)",
         downloadURL: CleanupModelRelease.qwen08V15.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.qwen08V15.artifact.modelFilename,
         inputFormat: .muesliTrainedV12Qwen08
@@ -1612,18 +1717,29 @@ struct PostProcessorOption: Identifiable, Equatable {
 
     static let lfmV12 = PostProcessorOption(
         id: "lfm25-cleanup-v12", label: "muesli Pro Cleanup — LFM", sizeLabel: CleanupModelRelease.lfm3.artifact.downloadSizeLabel,
-        description: "Formats dictated emails, lists and numbers using app and screen context. LFM Open License v1.0.",
+        description: "Formats dictated emails, lists and numbers using app and screen context. LFM Open License v1.0.\n\(englishOnlyNote)",
         downloadURL: CleanupModelRelease.lfm3.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.lfm3.artifact.modelFilename, inputFormat: .muesliTrainedV12LFM)
     static let qwenV12 = PostProcessorOption(
-        id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV14.artifact.downloadSizeLabel,
-        description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.",
-        downloadURL: CleanupModelRelease.qwen2BV14.artifact.files[0].remoteURL,
-        filename: CleanupModelRelease.qwen2BV14.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
+        id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV15.artifact.downloadSizeLabel,
+        description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.\n\(englishOnlyNote)",
+        downloadURL: CleanupModelRelease.qwen2BV15.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.qwen2BV15.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
     static let all: [PostProcessorOption] = [.finetunedV4, .lfmV12, .qwenV12, .s1Mini, .qwen35_0_8b]
 
     static let defaultOption: PostProcessorOption = .finetunedV4
     static let defaultQuilOption: PostProcessorOption = .qwen35_0_8b
+
+    /// Last line of each muesli cleanup model's card, worded like the language line on
+    /// English-only dictation cards: they are fine-tuned on English only (#463).
+    static let englishOnlyNote = "Languages: English"
+
+    /// Intro under the Cleanup heading in Models. Plain Gemma 4 is listed there
+    /// only on macOS 15 or later, so the pointer to it depends on that.
+    static func cleanupSectionIntro(listsGeneralGemma: Bool) -> String {
+        let intro = "Optional pass after transcription that removes filler words, follows spoken corrections, formats lists, and fixes obvious dictation errors. The muesli cleanup models are trained on English."
+        return listsGeneralGemma ? intro + " For other languages, try Gemma 4 E2B or E4B under Legacy and other models." : intro
+    }
 
     // Retired Lite artifacts are retained only as internal migration metadata.
     private static let knownOptions: [PostProcessorOption] = all
@@ -1904,6 +2020,10 @@ extension AppConfig {
         guard shortcutUpgradeSuggestions.contains(suggestion) else { return }
         shortcutUpgradeSuggestions.removeAll { $0 == suggestion }
         guard addShortcut, let index = customWords.firstIndex(where: { $0.id == suggestion.wordID }) else { return }
+        // Keep one shortcut per trigger, matched the way sync matches duplicates. If one
+        // already exists, leave the word untouched so its spelling is not lost.
+        let key = SettingsSyncContract.vocabularyMergeKey(kind: .shortcut, word: suggestion.trigger)
+        guard !customWords.contains(where: { SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key }) else { return }
         customWords[index].aliases.removeAll { $0 == suggestion.trigger }
         if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
             customWords.remove(at: index)
@@ -1941,16 +2061,17 @@ extension AppConfig {
               !customWords[index].targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let shortcut = customWords.remove(at: index)
         saveVocabularyWord(shortcut.targetWord, aliases: [shortcut.word] + shortcut.aliases,
-                           id: shortcut.id, threshold: shortcut.matchingThreshold)
+                           id: shortcut.id, threshold: shortcut.matchingThreshold,
+                           importSource: shortcut.importSource)
     }
 
-    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85, importSource: String? = nil) {
         let key = CustomWordDictionaryCodec.vocabularyKey(spelling)
         let index = customWords.firstIndex {
             $0.kind == .vocabulary && CustomWordDictionaryCodec.vocabularyKey($0.targetWord) == key
         } ?? customWords.endIndex
         if index == customWords.endIndex {
-            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
+            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold, importSource: importSource))
         }
         customWords[index].addAliases(aliases)
     }
@@ -2055,19 +2176,23 @@ struct HotkeyConfig: Codable, Equatable {
         return letters[keyCode]
     }
 
+    static let digitAndFunctionKeyLabels: [UInt16: String] = [
+        18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
+        122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
+        101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
+        106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20",
+    ]
+
     /// US-layout labels for keys that can anchor a combination: letters, digits,
     /// Space, punctuation, arrows, and function keys. Modifiers, Escape, and
     /// editing keys such as Return, Tab, and Delete are not shortcut keys.
     static func keyLabel(for keyCode: UInt16) -> String? {
         if let letter = letterLabel(for: keyCode) { return letter }
+        if let label = digitAndFunctionKeyLabels[keyCode] { return label }
         let keys: [UInt16: String] = [
-            18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
             49: "Space",
             24: "=", 27: "-", 33: "[", 30: "]", 42: "\\", 41: ";", 39: "'", 43: ",", 47: ".", 44: "/", 50: "`",
             123: "←", 124: "→", 125: "↓", 126: "↑",
-            122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
-            101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
-            106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20",
         ]
         return keys[keyCode]
     }
@@ -2103,11 +2228,11 @@ struct HotkeyConfig: Codable, Equatable {
         return Self.supportedCombinationModifiers(from: NSEvent.ModifierFlags(rawValue: raw))
     }
 
-    /// Dictation accepts one bare modifier, or a chord of a supported key with any
+    /// Dictation, Computer Use, and Quill accept one bare modifier, or a chord of a supported key with any
     /// modifiers except Shift alone, which would capture ordinary typing. Command
     /// alone is limited to keys that never type a letter: Automatic paste sends
     /// Command plus whichever key types "v" in the current layout.
-    var isValidDictationShortcut: Bool {
+    var isValidVoiceShortcut: Bool {
         guard combinationModifiers != nil || combinationKeyCode != nil else {
             return Self.label(for: keyCode) != nil
         }
@@ -2115,19 +2240,27 @@ struct HotkeyConfig: Codable, Equatable {
               let combinationKeyCode,
               Self.keyLabel(for: combinationKeyCode) != nil else { return false }
         if modifiers == .command {
-            return Self.layoutIndependentKeyCodes.contains(combinationKeyCode)
+            return Self.digitAndFunctionKeyLabels[combinationKeyCode] != nil
+                || combinationKeyCode == 49 || (123...126).contains(combinationKeyCode)
         }
         return !modifiers.subtracting(.shift).isEmpty
     }
 
-    /// Digits, Space, arrows, and function keys.
-    private static let layoutIndependentKeyCodes: Set<UInt16> = [
-        18, 19, 20, 21, 22, 23, 25, 26, 28, 29, 49, 123, 124, 125, 126,
-        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
-    ]
+    /// F13-F20 are absent from most keyboards and commonly emitted by dedicated
+    /// hardware or remappers, so a lone press is safe for press-to-toggle.
+    static let standaloneDictationKeyCodes: Set<UInt16> = [105, 107, 113, 106, 64, 79, 80, 90]
+
+    var isStandaloneDictationKey: Bool {
+        guard combinationModifiers == 0, let combinationKeyCode else { return false }
+        return Self.standaloneDictationKeyCodes.contains(combinationKeyCode)
+    }
+
+    var isValidDictationShortcut: Bool { isValidVoiceShortcut || isStandaloneDictationKey }
 
     static let `default` = HotkeyConfig()
     static let quilDefault = HotkeyConfig(keyCode: 63, label: "Fn")
+    /// The reserved nonphysical key code with no combination represents an unassigned shortcut.
+    static let unassigned = HotkeyConfig(keyCode: .max, label: "None")
     static let computerUseDefault = HotkeyConfig(keyCode: 54, label: "Right Cmd")
     static let feedbackCaptureDefault = HotkeyConfig.combination(modifiers: [.option, .shift], keyCode: 1)
     static let meetingRecordingDefault = HotkeyConfig(
@@ -2137,9 +2270,6 @@ struct HotkeyConfig: Codable, Equatable {
         combinationKeyCode: 15
     )
 
-    static func computerUseDefault(avoiding dictationHotkey: HotkeyConfig) -> HotkeyConfig {
-        dictationHotkey.keyCode == computerUseDefault.keyCode ? .default : .computerUseDefault
-    }
 }
 
 enum OnboardingCapability: String, Codable, CaseIterable, Hashable {
@@ -2329,6 +2459,24 @@ private enum LegacyAutoStopCodingKey: String, CodingKey {
 }
 
 struct AppConfig: Codable, Equatable {
+
+    var hasDefaultShortcuts: Bool {
+        dictationHotkey == .default
+            && dictationCombinationActivation == .pushToTalk
+            && computerUseHotkey == .computerUseDefault
+            && !enableComputerUseHotkey
+            && quilHotkey == .quilDefault
+            && !enableQuilMode
+            && feedbackCaptureHotkey == .feedbackCaptureDefault
+            && !enableFeedbackCapture
+            && meetingRecordingHotkey == .meetingRecordingDefault
+            && !enableMeetingRecordingHotkey
+            && hotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
+            && computerUseHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
+            && quilHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultThresholdMilliseconds
+            && meetingRecordingHotkeyTriggerThresholdMS == HotkeyTriggerTiming.defaultMeetingThresholdMilliseconds
+    }
+
     var dictationHotkey: HotkeyConfig = .default
     var enablePushToTalk: Bool = true
     var quilHotkey: HotkeyConfig = .quilDefault
@@ -2349,6 +2497,7 @@ struct AppConfig: Codable, Equatable {
     var sttModel: String = BackendOption.parakeetUnified.model
     var dictationProvider: String = DictationProvider.defaultProvider.rawValue
     var openaiDictationModel: String = OpenAITranscriptionClient.defaultModel
+    var geminiDictationModel: String = GeminiTranscriptionClient.defaultModel
     var openRouterDictationModel: String = ""
     var dictationInputDeviceUID: String? = nil
     var meetingInputDeviceUID: String? = nil
@@ -2364,6 +2513,7 @@ struct AppConfig: Codable, Equatable {
     var meetingTranscriptionBackend: String = BackendOption.whisper.backend
     var meetingTranscriptionModel: String = BackendOption.whisper.model
     var meetingSummaryBackend: String = MeetingSummaryBackendOption.chatGPT.backend
+    var meetingSummaryFallbackBackend: String = ""
     var defaultMeetingTemplateID: String = MeetingTemplates.autoID
     var whisperModel: String = BackendOption.whisper.model
     var idleTimeout: Double = 120
@@ -2425,9 +2575,11 @@ struct AppConfig: Codable, Equatable {
     var openAIAPIKey: String = ""
     var anthropicAPIKey: String = ""
     var anthropicWorkspaceID: String = ""
+    var geminiAPIKey: String = ""
     var openRouterAPIKey: String = ""
     var openAIModel: String = ""
     var anthropicModel: String = ""
+    var geminiModel: String = ""
     var openRouterModel: String = ""
     var chatGPTModel: String = ""
     var gemmaChatModel: String = Gemma4LiteRTModel.e2b.nativeChatModelID
@@ -2478,6 +2630,9 @@ struct AppConfig: Codable, Equatable {
     var menuBarIcon: String = "muesli"
     var showHotkeyInMenuBar: Bool = true
     var showNextMeetingInMenuBar: Bool = true
+    var calendarMenuLabelStyle: CalendarMenuLabelStyle = .titleAndTime
+    var fetchInviteDocumentTitles = false
+    var showInviteDocuments: Bool = true
     var maraudersMapUnlocked: Bool = false
     var maraudersMapAudioClip: String = "bbc_world_news"
     var maraudersMapCustomAudioPath: String?
@@ -2494,6 +2649,7 @@ struct AppConfig: Codable, Equatable {
     var postProcessorChatGPTModel: String = ""
     var postProcessorOpenAIModel: String = ""
     var postProcessorAnthropicModel: String = ""
+    var postProcessorGeminiModel: String = ""
     var transcriptCleanupReasoningEffort: ReasoningEffort?
     var postProcessorOpenRouterModel: String = ""
     var postProcessorOllamaModel: String = ""
@@ -2581,6 +2737,7 @@ struct AppConfig: Codable, Equatable {
         case sttModel = "stt_model"
         case dictationProvider = "dictation_provider"
         case openaiDictationModel = "openai_dictation_model"
+        case geminiDictationModel = "gemini_dictation_model"
         case openRouterDictationModel = "openrouter_dictation_model"
         case dictationInputDeviceUID = "dictation_input_device_uid"
         case meetingInputDeviceUID = "meeting_input_device_uid"
@@ -2597,6 +2754,7 @@ struct AppConfig: Codable, Equatable {
         case meetingTranscriptionBackend = "meeting_transcription_backend"
         case meetingTranscriptionModel = "meeting_transcription_model"
         case meetingSummaryBackend = "meeting_summary_backend"
+        case meetingSummaryFallbackBackend = "meeting_summary_fallback_backend"
         case defaultMeetingTemplateID = "default_meeting_template_id"
         case whisperModel = "whisper_model"
         case idleTimeout = "idle_timeout"
@@ -2636,9 +2794,11 @@ struct AppConfig: Codable, Equatable {
         case openAIAPIKey = "openai_api_key"
         case anthropicAPIKey = "anthropic_api_key"
         case anthropicWorkspaceID = "anthropic_workspace_id"
+        case geminiAPIKey = "gemini_api_key"
         case openRouterAPIKey = "openrouter_api_key"
         case openAIModel = "openai_model"
         case anthropicModel = "anthropic_model"
+        case geminiModel = "gemini_model"
         case openRouterModel = "openrouter_model"
         case chatGPTModel = "chatgpt_model"
         case gemmaChatModel = "gemma_chat_model"
@@ -2681,6 +2841,9 @@ struct AppConfig: Codable, Equatable {
         case menuBarIcon = "menu_bar_icon"
         case showHotkeyInMenuBar = "show_hotkey_in_menu_bar"
         case showNextMeetingInMenuBar = "show_next_meeting_in_menu_bar"
+        case calendarMenuLabelStyle = "calendar_menu_label_style"
+        case fetchInviteDocumentTitles = "fetch_invite_document_titles"
+        case showInviteDocuments = "show_invite_documents"
         case maraudersMapUnlocked = "marauders_map_unlocked"
         case maraudersMapAudioClip = "marauders_map_audio_clip"
         case maraudersMapCustomAudioPath = "marauders_map_custom_audio_path"
@@ -2697,6 +2860,7 @@ struct AppConfig: Codable, Equatable {
         case postProcessorChatGPTModel = "post_processor_chatgpt_model"
         case postProcessorOpenAIModel = "post_processor_openai_model"
         case postProcessorAnthropicModel = "post_processor_anthropic_model"
+        case postProcessorGeminiModel = "post_processor_gemini_model"
         case transcriptCleanupReasoningEffort = "transcript_cleanup_reasoning_effort"
         case postProcessorOpenRouterModel = "post_processor_openrouter_model"
         case postProcessorOllamaModel = "post_processor_ollama_model"
@@ -2791,7 +2955,7 @@ struct AppConfig: Codable, Equatable {
         quilHotkey = (try? c.decode(HotkeyConfig.self, forKey: .quilHotkey)) ?? defaults.quilHotkey
         enableQuilMode = (try? c.decode(Bool.self, forKey: .enableQuilMode)) ?? defaults.enableQuilMode
         computerUseHotkey = (try? c.decode(HotkeyConfig.self, forKey: .computerUseHotkey))
-            ?? HotkeyConfig.computerUseDefault(avoiding: dictationHotkey)
+            ?? .computerUseDefault
         let hasAppliedComputerUseHotkeyDefaultMigration = c.contains(.computerUseHotkeyDefaultDisabledMigrationApplied)
         enableComputerUseHotkey = hasAppliedComputerUseHotkeyDefaultMigration
             ? ((try? c.decode(Bool.self, forKey: .enableComputerUseHotkey)) ?? defaults.enableComputerUseHotkey)
@@ -2815,6 +2979,7 @@ struct AppConfig: Codable, Equatable {
         }
         dictationProvider = DictationProvider.resolved(try? c.decode(String.self, forKey: .dictationProvider)).rawValue
         openaiDictationModel = (try? c.decode(String.self, forKey: .openaiDictationModel)) ?? defaults.openaiDictationModel
+        geminiDictationModel = (try? c.decode(String.self, forKey: .geminiDictationModel)) ?? defaults.geminiDictationModel
         openRouterDictationModel = (try? c.decode(String.self, forKey: .openRouterDictationModel))
             ?? defaults.openRouterDictationModel
         dictationInputDeviceUID = try? c.decode(String.self, forKey: .dictationInputDeviceUID)
@@ -2839,6 +3004,7 @@ struct AppConfig: Codable, Equatable {
             meetingTranscriptionBackend = migrated.backend; meetingTranscriptionModel = migrated.model
         }
         meetingSummaryBackend = (try? c.decode(String.self, forKey: .meetingSummaryBackend)) ?? defaults.meetingSummaryBackend
+        meetingSummaryFallbackBackend = (try? c.decode(String.self, forKey: .meetingSummaryFallbackBackend)) ?? defaults.meetingSummaryFallbackBackend
         defaultMeetingTemplateID = (try? c.decode(String.self, forKey: .defaultMeetingTemplateID)) ?? defaults.defaultMeetingTemplateID
         whisperModel = (try? c.decode(String.self, forKey: .whisperModel)) ?? defaults.whisperModel
         idleTimeout = (try? c.decode(Double.self, forKey: .idleTimeout)) ?? defaults.idleTimeout
@@ -2889,6 +3055,9 @@ struct AppConfig: Codable, Equatable {
             HotkeyMonitor.CombinationActivation.self,
             forKey: .dictationCombinationActivation
         )) ?? defaults.dictationCombinationActivation
+        if dictationHotkey.isStandaloneDictationKey && dictationCombinationActivation != .toggle {
+            dictationHotkey = defaults.dictationHotkey
+        }
         if !dictationHotkey.isCombination {
             dictationCombinationActivation = .pushToTalk
         }
@@ -2923,11 +3092,13 @@ struct AppConfig: Codable, Equatable {
         openAIAPIKey = (try? c.decode(String.self, forKey: .openAIAPIKey)) ?? defaults.openAIAPIKey
         anthropicAPIKey = (try? c.decode(String.self, forKey: .anthropicAPIKey)) ?? defaults.anthropicAPIKey
         anthropicWorkspaceID = (try? c.decode(String.self, forKey: .anthropicWorkspaceID)) ?? defaults.anthropicWorkspaceID
+        geminiAPIKey = (try? c.decode(String.self, forKey: .geminiAPIKey)) ?? defaults.geminiAPIKey
         openRouterAPIKey = (try? c.decode(String.self, forKey: .openRouterAPIKey)) ?? defaults.openRouterAPIKey
         openAIModel = SummaryModelPreset.migratedFromGPT55(
             (try? c.decode(String.self, forKey: .openAIModel)) ?? defaults.openAIModel
         )
         anthropicModel = (try? c.decode(String.self, forKey: .anthropicModel)) ?? defaults.anthropicModel
+        geminiModel = (try? c.decode(String.self, forKey: .geminiModel)) ?? defaults.geminiModel
         openRouterModel = (try? c.decode(String.self, forKey: .openRouterModel)) ?? defaults.openRouterModel
         chatGPTModel = SummaryModelPreset.supportedChatGPTModel(
             SummaryModelPreset.migratedFromGPT55(
@@ -3003,6 +3174,13 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(Bool.self, forKey: .showHotkeyInMenuBar))
             ?? defaults.showHotkeyInMenuBar
         showNextMeetingInMenuBar = (try? c.decode(Bool.self, forKey: .showNextMeetingInMenuBar)) ?? defaults.showNextMeetingInMenuBar
+        let savedLabelStyle = try? c.decode(String.self, forKey: .calendarMenuLabelStyle)
+        calendarMenuLabelStyle = savedLabelStyle.flatMap(CalendarMenuLabelStyle.init(rawValue:)) ?? defaults.calendarMenuLabelStyle
+        if savedLabelStyle == "icon_only" {
+            showNextMeetingInMenuBar = false
+        }
+        fetchInviteDocumentTitles = (try? c.decode(Bool.self, forKey: .fetchInviteDocumentTitles)) ?? defaults.fetchInviteDocumentTitles
+        showInviteDocuments = (try? c.decode(Bool.self, forKey: .showInviteDocuments)) ?? defaults.showInviteDocuments
         maraudersMapUnlocked = (try? c.decode(Bool.self, forKey: .maraudersMapUnlocked)) ?? defaults.maraudersMapUnlocked
         maraudersMapAudioClip = (try? c.decode(String.self, forKey: .maraudersMapAudioClip)) ?? defaults.maraudersMapAudioClip
         maraudersMapCustomAudioPath = try? c.decode(String.self, forKey: .maraudersMapCustomAudioPath)
@@ -3041,6 +3219,7 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(String.self, forKey: .postProcessorOpenAIModel)) ?? defaults.postProcessorOpenAIModel
         )
         postProcessorAnthropicModel = (try? c.decode(String.self, forKey: .postProcessorAnthropicModel)) ?? defaults.postProcessorAnthropicModel
+        postProcessorGeminiModel = (try? c.decode(String.self, forKey: .postProcessorGeminiModel)) ?? defaults.postProcessorGeminiModel
         transcriptCleanupReasoningEffort = try? c.decode(
             ReasoningEffort.self,
             forKey: .transcriptCleanupReasoningEffort
@@ -3109,6 +3288,35 @@ struct AppConfig: Codable, Equatable {
         contributionBuyMeCoffeeClicked = (try? c.decode(Bool.self, forKey: .contributionBuyMeCoffeeClicked)) ?? defaults.contributionBuyMeCoffeeClicked
         contributionTweetClicked = (try? c.decode(Bool.self, forKey: .contributionTweetClicked)) ?? defaults.contributionTweetClicked
         contributionLinkedInClicked = (try? c.decode(Bool.self, forKey: .contributionLinkedInClicked)) ?? defaults.contributionLinkedInClicked
+        reconcileOptionalShortcuts()
+    }
+
+    /// Disabled factory shortcuts yield to dictation and active owners. Custom bindings stay available for repair.
+    mutating func reconcileOptionalShortcuts() {
+        for shortcut in OptionalShortcut.all {
+            let keyPath = shortcut.target.keyPath
+            let key = self[keyPath: keyPath]
+            if key == .unassigned {
+                self[keyPath: shortcut.enabled] = false
+                continue
+            }
+            guard !self[keyPath: shortcut.enabled], key == shortcut.defaultKey else { continue }
+            func overlaps(_ other: HotkeyConfig, owner: ShortcutAssignment) -> Bool {
+                if shortcut.target == .feedbackCapture || owner == .feedbackCapture {
+                    return ShortcutHotkeyPolicy.feedbackCaptureHotkeysConflict(key, other)
+                }
+                return ShortcutHotkeyPolicy.hotkeysConflict(key, other)
+            }
+            let activeConflict = overlaps(dictationHotkey, owner: .dictation) || OptionalShortcut.all.contains { owner in
+                self[keyPath: owner.enabled] && overlaps(self[keyPath: owner.target.keyPath], owner: owner.target)
+            }
+            if activeConflict {
+                self[keyPath: keyPath] = .unassigned
+            } else if key.isCombination, case .custom(let paste) = pasteShortcut,
+                      ShortcutHotkeyPolicy.hotkeysConflict(key, paste.hotkey) {
+                self[keyPath: keyPath] = .unassigned
+            }
+        }
     }
 
     var resolvedCohereLanguage: CohereTranscribeLanguage {

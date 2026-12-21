@@ -75,6 +75,9 @@ struct TimelineView: View {
                 onSelect: { controller.openInsights(section: $0) }
             )
 
+            if !appState.privateMode {
+                TimelinePendingTodos(appState: appState, controller: controller)
+            }
             DictationFormattingSetupCard(appState: appState, controller: controller)
 
             HStack {

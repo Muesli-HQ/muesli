@@ -8,6 +8,12 @@ import os
 final class MeetingNotificationController {
     private static let logger = Logger(subsystem: "com.muesli.native", category: "MeetingNotification")
 
+    private let presentPanel: (NSPanel) -> Void
+
+    init(presentPanel: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() }) {
+        self.presentPanel = presentPanel
+    }
+
     private var panel: NSPanel?
     private var dismissTimer: Timer?
     private var progressLayer: CALayer?
@@ -60,6 +66,38 @@ final class MeetingNotificationController {
         return min(maximumWidth, max(minimumWidth, requiredWidth))
     }
 
+    enum NotificationTone {
+        case standard
+        case error
+    }
+
+    private static let errorTintColor = NSColor(red: 0.94, green: 0.33, blue: 0.31, alpha: 1.0)
+    private static let errorButtonColor = NSColor(red: 0.79, green: 0.20, blue: 0.20, alpha: 1.0)
+
+    @discardableResult
+    func showCompletion(_ notification: PendingMeetingCompletionNotification, atNotch: Bool,
+                        expandedNotchFrame: CGRect? = nil, onViewNotes: @escaping (Int64) -> Void, onClose: @escaping () -> Void) -> Bool {
+        if let summaryError = notification.summaryError?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summaryError.isEmpty {
+            let errorIcon = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Summary failed")
+            return show(
+                title: "Summary failed",
+                subtitle: summaryError,
+                actionLabel: "View Notes",
+                opensFromBody: true,
+                atNotch: atNotch,
+                expandedNotchFrame: expandedNotchFrame,
+                icon: errorIcon,
+                tone: .error,
+                onStartRecording: { onViewNotes(notification.meetingID) },
+                onClose: onClose
+            )
+        }
+        return show(title: "Transcription complete", subtitle: notification.title, actionLabel: "View Notes",
+             atNotch: atNotch, expandedNotchFrame: expandedNotchFrame, icon: atNotch ? NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil) : nil,
+             onStartRecording: { onViewNotes(notification.meetingID) }, onClose: onClose)
+    }
+
     @discardableResult
     func show(
         promptID: String? = nil,
@@ -69,8 +107,11 @@ final class MeetingNotificationController {
         opensFromBody: Bool = false,
         meetingURL: URL? = nil,
         preferredScreen: NSScreen? = nil,
+        atNotch: Bool = false,
+        expandedNotchFrame: CGRect? = nil,
         platform explicitPlatform: MeetingPlatform? = nil,
         icon explicitIcon: NSImage? = nil,
+        tone: NotificationTone = .standard,
         dismissAfter: TimeInterval? = nil,
         defaultAction: MeetingJoinDefaultAction = .fallback,
         actionLabels: [MeetingJoinDefaultAction: String] = [:],
@@ -86,7 +127,7 @@ final class MeetingNotificationController {
         self.onClose = nil
         close()
 
-        let duration = dismissAfter ?? Self.dismissDuration
+        let duration = dismissAfter ?? (atNotch ? 30 : Self.dismissDuration)
         self.onStartRecording = onStartRecording
         self.onJoinAndRecord = onJoinAndRecord
         self.onJoinOnly = onJoinOnly
@@ -101,13 +142,73 @@ final class MeetingNotificationController {
             hasJoinOnly: hasJoinOnly
         )
         splitButtonActionLabels = actionLabels
-        // Nothing to drop down (a prompt with no join link, or "Stop Transcribing")
-        // keeps the plain single-action button.
-        let hasJoinButton = !splitButtonAlternatives.isEmpty
         let platform = explicitPlatform ?? meetingURL.flatMap { MeetingPlatform.detect(from: $0) }
         let platformIcon = explicitIcon ?? platform?.loadIcon()
+        let frame: NSRect
+        let contentView: HoverAwareView
+        if atNotch, let screen = preferredScreen ?? NSScreen.main ?? screenForMouse() ?? NSScreen.screens.first,
+           let geometry = NotchIndicatorController.geometry(for: screen) {
+            let prompt = notchPrompt(title: title, subtitle: subtitle, icon: platformIcon, actionLabel: actionLabel, tone: tone)
+            let size = prompt.bounds.size
+            let top = geometry.cutout.width > 0 ? geometry.cutout.minY : min(geometry.cutout.minY, screen.visibleFrame.maxY)
+            var promptFrame = CGRect(x: geometry.expandedOriginX(width: size.width, in: screen.frame),
+                           y: top - size.height, width: size.width, height: size.height)
+            if let expandedNotchFrame, promptFrame.intersects(expandedNotchFrame) {
+                promptFrame.origin.y = expandedNotchFrame.minY - size.height
+            }
+            frame = promptFrame
+            contentView = prompt
+        } else {
+            guard let card = notificationCard(title: title, subtitle: subtitle, actionLabel: actionLabel,
+                                              platformIcon: platformIcon, isExplicitIcon: explicitIcon != nil,
+                                              preferredScreen: preferredScreen, armedAction: armedAction,
+                                              opensFromBody: opensFromBody, tone: tone) else { return false }
+            (frame, contentView) = card
+        }
+        contentView.onMouseEntered = { [weak self] in self?.pauseDismissCountdown() }
+        contentView.onMouseExited = { [weak self] in self?.resumeDismissCountdown() }
+        self.onClose = onClose
+
+        let panel = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .screenSaver
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = !atNotch
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.becomesKeyOnlyIfNeeded = true
+
+        panel.contentView = contentView
+        panel.alphaValue = 1
+        presentPanel(panel)
+
+        self.panel = panel
+        isVisible = true
+        currentPromptID = promptID
+        shownAt = Date()
+        Self.logger.notice(
+            "notification_panel_shown promptID=\(promptID ?? "nil", privacy: .public) level=\(panel.level.rawValue) frame=\(NSStringFromRect(frame), privacy: .public)"
+        )
+
+        startDismissCountdown(duration: duration)
+        return true
+    }
+
+    private func notificationCard(title: String, subtitle: String, actionLabel: String,
+                                  platformIcon: NSImage?, isExplicitIcon: Bool, preferredScreen: NSScreen?,
+                                  armedAction: MeetingJoinDefaultAction, opensFromBody: Bool,
+                                  tone: NotificationTone = .standard) -> (CGRect, HoverAwareView)? {
+        let hasJoinButton = !splitButtonAlternatives.isEmpty
         let iconSize: CGFloat = 26
-        let textX: CGFloat = platformIcon == nil ? 14 : 14 + iconSize + 9
+        let closeButtonSize = NotificationDismissButton.size
+        let leadingInset: CGFloat = 14
+        let textX = leadingInset + (platformIcon == nil ? 0 : iconSize + 9)
         let titleFont = AppFonts.font(size: 13, weight: .semibold)
         let subtitleFont = AppFonts.font(size: 11)
 
@@ -125,61 +226,26 @@ final class MeetingNotificationController {
             )
         }
         let cardHeight: CGFloat = 60
-        let closeButtonSize = NotificationDismissButton.size
         let cardX = closeButtonSize / 2 + 1
-        let topGutter: CGFloat = closeButtonSize / 2 + 1
+        let topGutter = cardX
         let width = cardWidth + cardX
         let height = cardHeight + topGutter
-        let margin: CGFloat = 16
-        guard let frame = verifiedNotificationFrame(
-            preferredScreen: preferredScreen,
-            width: width,
-            height: height,
-            margin: margin
-        ) else {
-            Self.logger.error("notification_frame_unavailable title=\(title, privacy: .public)")
-            return false
-        }
-        self.onClose = onClose
-
-        let panel = NSPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = false
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        panel.becomesKeyOnlyIfNeeded = true
-
-        let contentView = HoverAwareView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
-        contentView.onMouseEntered = { [weak self] in self?.pauseDismissCountdown() }
-        contentView.onMouseExited = { [weak self] in self?.resumeDismissCountdown() }
+        guard let cardFrame = verifiedNotificationFrame(preferredScreen: preferredScreen, width: width,
+                                                       height: height, margin: 16) else { return nil }
+        let contentView = HoverAwareView(frame: CGRect(origin: .zero, size: cardFrame.size))
         contentView.wantsLayer = true
-
         let cardView = NSView(frame: NSRect(x: cardX, y: 0, width: cardWidth, height: cardHeight))
         cardView.wantsLayer = true
         cardView.layer?.cornerRadius = 10
         cardView.layer?.masksToBounds = true
         cardView.layer?.backgroundColor = NSColor(red: 0.10, green: 0.10, blue: 0.12, alpha: 0.97).cgColor
         cardView.layer?.borderWidth = 1
-        cardView.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        cardView.layer?.borderColor = (tone == .error
+            ? Self.errorTintColor.withAlphaComponent(0.38)
+            : NSColor.white.withAlphaComponent(0.10)).cgColor
         contentView.addSubview(cardView)
 
-        // Countdown progress bar at bottom
-        let progressBar = CALayer()
-        progressBar.frame = CGRect(x: 0, y: 0, width: cardWidth, height: 3)
-        progressBar.backgroundColor = NSColor(red: 0.3, green: 0.6, blue: 1.0, alpha: 0.8).cgColor
-        cardView.layer?.addSublayer(progressBar)
-        self.progressLayer = progressBar
-
-        progressBar.anchorPoint = CGPoint(x: 0, y: 0.5)
-        progressBar.position = CGPoint(x: 0, y: 1.5)
+        addCountdownBar(to: cardView, tone: tone)
 
         let dismissButton = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
         dismissButton.frame = NSRect(
@@ -194,9 +260,9 @@ final class MeetingNotificationController {
         // Platform icon + text layout
         if let icon = platformIcon {
             let iconView = NSImageView(image: icon)
-            if explicitIcon != nil { iconView.contentTintColor = .white }
+            if isExplicitIcon { iconView.contentTintColor = tone == .error ? Self.errorTintColor : .white }
             iconView.imageScaling = .scaleProportionallyUpOrDown
-            iconView.frame = NSRect(x: 14, y: (cardHeight - iconSize) / 2 + 1, width: iconSize, height: iconSize)
+            iconView.frame = NSRect(x: leadingInset, y: (cardHeight - iconSize) / 2 + 1, width: iconSize, height: iconSize)
             cardView.addSubview(iconView)
         }
 
@@ -204,13 +270,18 @@ final class MeetingNotificationController {
         let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = titleFont
         titleLabel.textColor = .white
+        titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.frame = NSRect(x: textX, y: 32, width: 144, height: 18)
         cardView.addSubview(titleLabel)
 
         // Subtitle label
         let subtitleLabel = NSTextField(labelWithString: subtitle)
         subtitleLabel.font = subtitleFont
-        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.55)
+        subtitleLabel.textColor = tone == .error
+            ? NSColor.white.withAlphaComponent(0.72)
+            : NSColor.white.withAlphaComponent(0.55)
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.toolTip = subtitle
         subtitleLabel.frame = NSRect(x: textX, y: 14, width: 144, height: 16)
         cardView.addSubview(subtitleLabel)
 
@@ -231,7 +302,7 @@ final class MeetingNotificationController {
 
             // Main button for the user's default action
             let joinButton = NSButton(
-                title: actionLabels[armedAction] ?? armedAction.buttonLabel,
+                title: splitButtonActionLabels[armedAction] ?? armedAction.buttonLabel,
                 target: self,
                 action: Self.selector(for: armedAction)
             )
@@ -255,7 +326,7 @@ final class MeetingNotificationController {
             chevronButton.layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
             chevronButton.isBordered = false
             Self.applyTitleColor(joinInk, to: chevronButton)
-            chevronButton.toolTip = splitButtonAlternatives.map { actionLabels[$0] ?? $0.buttonLabel }.joined(separator: " · ")
+            chevronButton.toolTip = splitButtonAlternatives.map { splitButtonActionLabels[$0] ?? $0.buttonLabel }.joined(separator: " · ")
             chevronButton.setAccessibilityLabel("More join options")
             cardView.addSubview(chevronButton)
         } else {
@@ -280,28 +351,86 @@ final class MeetingNotificationController {
             startButton.font = AppFonts.font(size: 12, weight: .medium)
             startButton.frame = NSRect(x: buttonX, y: 15, width: buttonWidth, height: 30)
             startButton.wantsLayer = true
-            // The default Light accent blue carries white text at 5.2:1 on this dark card.
-            startButton.layer?.backgroundColor = NSColor.muesliHex(MuesliTheme.defaultAccentLightHex).cgColor
+            // Both fills carry white text at >5:1 contrast on this dark card.
+            startButton.layer?.backgroundColor = (tone == .error
+                ? Self.errorButtonColor
+                : NSColor.muesliHex(MuesliTheme.defaultAccentLightHex)).cgColor
             startButton.layer?.cornerRadius = 6
             startButton.isBordered = false
             Self.applyTitleColor(.white, to: startButton)
             cardView.addSubview(startButton)
         }
 
-        panel.contentView = contentView
-        panel.alphaValue = 1
-        panel.orderFrontRegardless()
+        return (cardFrame, contentView)
+    }
 
-        self.panel = panel
-        isVisible = true
-        currentPromptID = promptID
-        shownAt = Date()
-        Self.logger.notice(
-            "notification_panel_shown promptID=\(promptID ?? "nil", privacy: .public) level=\(panel.level.rawValue) frame=\(NSStringFromRect(frame), privacy: .public)"
-        )
+    private func addCountdownBar(to view: NSView, inset: CGFloat = 0, height: CGFloat = 3, tone: NotificationTone = .standard) {
+        // Countdown progress bar at bottom
+        let progressBar = CALayer()
+        progressBar.frame = CGRect(x: 0, y: 0, width: view.bounds.width - 2 * inset, height: height)
+        progressBar.backgroundColor = (tone == .error
+            ? Self.errorTintColor.withAlphaComponent(0.85)
+            : NSColor(red: 0.3, green: 0.6, blue: 1.0, alpha: 0.8)).cgColor
+        view.layer?.addSublayer(progressBar)
+        self.progressLayer = progressBar
 
-        startDismissCountdown(duration: duration)
-        return true
+        progressBar.anchorPoint = CGPoint(x: 0, y: 0.5)
+        progressBar.position = CGPoint(x: inset, y: height / 2)
+    }
+
+    private func notchPrompt(title: String, subtitle: String, icon: NSImage?, actionLabel: String,
+                             tone: NotificationTone = .standard) -> HoverAwareView {
+        let label = NSTextField(labelWithString: title)
+        label.font = AppFonts.medium(12)
+        label.textColor = .white
+        label.sizeToFit()
+
+        let start = NSButton(title: actionLabel, target: self, action: #selector(handleStartRecording))
+        start.font = AppFonts.medium(11)
+        start.isBordered = false
+        start.sizeToFit()
+        let buttonWidth = ceil(start.frame.width) + 16
+        let width = 12 + 16 + 6 + label.frame.width + 14 + buttonWidth + 4 + NotificationDismissButton.size + 8
+        let bounds = CGRect(x: 0, y: 0, width: width, height: 34)
+        let view = HoverAwareView(frame: bounds)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        view.layer?.cornerRadius = 12
+        view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        view.layer?.masksToBounds = true
+        view.hoverFrames = [bounds]
+        view.toolTip = subtitle.isEmpty ? title : "\(title) · \(subtitle)"
+
+        let mark = NSImageView(frame: CGRect(x: 12, y: bounds.midY - 8, width: 16, height: 16))
+        mark.image = icon ?? NSImage(systemSymbolName: "video.fill", accessibilityDescription: nil)
+        mark.contentTintColor = mark.image?.isTemplate == true
+            ? (tone == .error ? Self.errorTintColor : .white)
+            : nil
+        mark.imageScaling = .scaleProportionallyUpOrDown
+        view.addSubview(mark)
+
+        label.frame.origin = CGPoint(x: mark.frame.maxX + 6, y: floor(bounds.midY - label.frame.height / 2))
+        label.toolTip = view.toolTip
+        label.setAccessibilityLabel(view.toolTip)
+        view.addSubview(label)
+
+        let buttonX = label.frame.maxX + 14
+        let actionY = floor(bounds.midY - NotificationDismissButton.size / 2)
+        let dismiss = NotificationDismissButton.make(target: self, action: #selector(handleDismiss))
+        dismiss.frame.origin = CGPoint(x: buttonX + buttonWidth + 4, y: actionY)
+        dismiss.layer?.borderWidth = 0
+        view.addSubview(dismiss)
+
+        start.frame = CGRect(x: buttonX, y: actionY, width: buttonWidth, height: NotificationDismissButton.size)
+        start.wantsLayer = true
+        start.layer?.cornerRadius = 11
+        start.layer?.backgroundColor = NSColor(white: 0.18, alpha: 1).cgColor
+        Self.applyTitleColor(.white, to: start)
+        start.toolTip = actionLabel
+        start.setAccessibilityLabel(actionLabel)
+        view.addSubview(start)
+        addCountdownBar(to: view, inset: 10, height: 2, tone: tone)
+        return view
     }
 
     var onClose: (() -> Void)?
@@ -376,6 +505,10 @@ final class MeetingNotificationController {
         animateOut { [weak self] in
             guard let self else { return }
             let wasPaused = self.isDismissPaused
+            if wasPaused {
+                self.panel?.alphaValue = 1
+                return
+            }
             let autoDismiss = self.onAutoDismiss
             let shouldFireAutoDismiss = Self.firesAutoDismissCallbackAfterFade(wasDismissPaused: wasPaused)
             if shouldFireAutoDismiss,
@@ -412,42 +545,42 @@ final class MeetingNotificationController {
 
         guard let progressLayer else { return }
         let pausedTime = progressLayer.timeOffset
-        let resumeHostTime = CACurrentMediaTime()
         progressLayer.speed = 1
         progressLayer.timeOffset = 0
-        progressLayer.beginTime = resumeHostTime - pausedTime
+        progressLayer.beginTime = 0
+        progressLayer.beginTime = progressLayer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
     }
 
     private func animateOut(completion: @escaping () -> Void) {
-        guard let panel else { completion(); return }
+        guard let panel, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            completion()
+            return
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.2
             panel.animator().alphaValue = 0
-        }, completionHandler: completion)
+        }, completionHandler: { [weak self, weak panel] in
+            guard let panel, self?.panel === panel else { return }
+            completion()
+        })
     }
 
     @objc private func handleStartRecording() {
         let action = onStartRecording
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     @objc private func handleJoinAndRecord() {
         let action = onJoinAndRecord
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     @objc private func handleJoinOnly() {
         let action = onJoinOnly
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     /// Sets a filled button's title color explicitly. `contentTintColor` alone is not
@@ -489,10 +622,8 @@ final class MeetingNotificationController {
 
     @objc private func handleDismiss() {
         let action = onDismiss
-        animateOut { [weak self] in
-            self?.close()
-            action?()
-        }
+        close()
+        action?()
     }
 
     private func verifiedNotificationFrame(

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import ObjCExceptionBridge
 import ScriptingBridge
 import os.log
 
@@ -132,11 +133,21 @@ final class BrowserMeetingActivityCollector {
             return observedFocusedNonMeetingDocumentURL ? .noMeeting : .skipped
         }
         let activeTabResult = await activeTabURL(for: app)
-        if case .failed(let code) = activeTabResult {
+        switch activeTabResult {
+        case .failed(let code):
             let key = "\(app.bundleID):\(code)"
             if loggedAutomationFailures.insert(key).inserted {
                 Self.logger.notice("Browser active-tab lookup failed for \(app.bundleID, privacy: .public), error code \(code, privacy: .public)")
             }
+        case .exception(let name, let reason):
+            let key = "\(app.bundleID):exception:\(name)"
+            if loggedAutomationFailures.insert(key).inserted {
+                Self.logger.notice(
+                    "Browser active-tab lookup raised Objective-C exception for \(app.bundleID, privacy: .public): \(name, privacy: .public) (\(reason, privacy: .public))"
+                )
+            }
+        case .url, .noURL, .timedOut:
+            break
         }
         guard case .url(let url) = activeTabResult else {
             if case .timedOut = activeTabResult {
@@ -295,34 +306,60 @@ final class BrowserMeetingActivityCollector {
     }
 
     private static func activeTabURLViaScriptingBridgeSync(for app: RunningAppSnapshot) -> BrowserActiveTabProbeResult {
-        // Target the existing process by PID. Bundle-id targets can relaunch a
-        // browser after the user quits it, which passive detection must avoid.
-        guard browserSupportsScriptingBridgeActiveTab(app.bundleID),
-              let browser = SBApplication(processIdentifier: app.processIdentifier),
-              browser.isRunning else {
+        // Target the existing process by PID inside an Objective-C @try/@catch
+        // boundary. Bundle-id targets can relaunch a quit browser, and unguarded
+        // KVC on SBObject can raise NSUndefinedKeyException (which Swift cannot
+        // catch and aborts the process).
+        guard browserSupportsScriptingBridgeActiveTab(app.bundleID) else {
             return .noURL
         }
 
         let errorDelegate = BrowserScriptingBridgeErrorDelegate()
-        browser.delegate = errorDelegate
         // SBApplication.timeout is in Apple Event ticks (1/60 s). Keep the
         // ScriptingBridge timeout slightly above the 1.8 s outer deadline so
         // the async fallback reports .timedOut before a stalled Apple Event
         // can return nil and clear cache state.
-        browser.timeout = Self.scriptingBridgeTimeoutTicks
+        let result = MuesliScriptingBridgeReadActiveTabURLForPID(
+            app.processIdentifier,
+            scriptingBridgeTabKey(for: app.bundleID),
+            Self.scriptingBridgeTimeoutTicks,
+            errorDelegate
+        )
+        return mapScriptingBridgeResult(result, errorCode: errorDelegate.errorCode)
+    }
 
-        guard let windows = browser.value(forKey: "windows") as? SBElementArray,
-              let frontWindow = windows.firstObject as? NSObject else {
-            return errorDelegate.errorCode.map(BrowserActiveTabProbeResult.failed) ?? .noURL
+    static func scriptingBridgeTabKey(for bundleID: String) -> String {
+        bundleID == "com.apple.Safari" ? "currentTab" : "activeTab"
+    }
+
+    static func activeTabURLViaScriptingBridgeObject(
+        _ browser: NSObject,
+        bundleID: String
+    ) -> BrowserActiveTabProbeResult {
+        guard browserSupportsScriptingBridgeActiveTab(bundleID) else {
+            return .noURL
         }
+        let result = MuesliScriptingBridgeReadActiveTabURLFromObject(
+            browser,
+            scriptingBridgeTabKey(for: bundleID)
+        )
+        return mapScriptingBridgeResult(result, errorCode: nil)
+    }
 
-        let tabKey = app.bundleID == "com.apple.Safari" ? "currentTab" : "activeTab"
-        guard let activeTab = frontWindow.value(forKey: tabKey) as? NSObject else {
-            return errorDelegate.errorCode.map(BrowserActiveTabProbeResult.failed) ?? .noURL
+    private static func mapScriptingBridgeResult(
+        _ result: MuesliScriptingBridgeTabURLResult,
+        errorCode: Int?
+    ) -> BrowserActiveTabProbeResult {
+        if let url = result.url {
+            return .url(url)
         }
-
-        if let url = activeTab.value(forKey: "URL") as? String { return .url(url) }
-        return errorDelegate.errorCode.map(BrowserActiveTabProbeResult.failed) ?? .noURL
+        if let exceptionName = result.exceptionName {
+            return .exception(
+                name: exceptionName,
+                reason: result.exceptionReason ?? exceptionName
+            )
+        }
+        return errorCode.map(BrowserActiveTabProbeResult.failed) ?? .noURL
     }
 
     // Keep aligned with MeetingCandidateResolver.browserApps in
@@ -355,11 +392,12 @@ enum BrowserDocumentURLProbeResult {
     case noDocumentURL
 }
 
-enum BrowserActiveTabProbeResult {
+enum BrowserActiveTabProbeResult: Equatable {
     case url(String)
     case noURL
     case timedOut
     case failed(Int)
+    case exception(name: String, reason: String)
 }
 
 private struct CachedBrowserMeeting {

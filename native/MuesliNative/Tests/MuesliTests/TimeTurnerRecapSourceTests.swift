@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import MuesliCore
 @testable import MuesliNativeApp
@@ -55,6 +56,159 @@ struct TimeTurnerRecapSourceTests {
         #expect(try reopened.todos(root: nil, databaseURL: db).first?.completed == false)
         try sourceStore.deleteDictation(id: firstID)
         #expect(try reopened.todos(root: nil, databaseURL: db).isEmpty)
+    }
+
+    @MainActor @Test func timelineKeepsOpenTasksAndLinksToTheirExactRecapVersions() throws {
+        let (root, db, sources) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        func preview(_ limit: Int = 4) throws -> [TimeTurnerRecapStore.TimelineTodo] {
+            try TimeTurnerRecapStore.timelineTodos(root: nil, databaseURL: db, limit: limit)
+        }
+        #expect(try preview().isEmpty)
+        let id = try sources.insertDictation(text: "Review the plan", durationSeconds: 1, startedAt: day, endedAt: day)
+        let source = try #require(try MuesliHistoryReader(databaseURL: db).read(kind: .dictations, id: String(id)))
+        let store = try TimeTurnerRecapStore(databaseURL: db)
+        func recap(for date: Date, generatedAt: Date, tasks: [(String, String)]) -> SavedTimeTurnerRecap {
+            .init(version: 1, dayStart: date, dayEnd: date.addingTimeInterval(86400), timeZone: "Pacific/Honolulu",
+                  generatedAt: generatedAt, provider: "test", model: "test", insights: tasks.map {
+                      .init(section: .followUps, text: $0.1, sources: ["H1"], taskID: $0.0)
+                  }, sources: saved(source).sources, inputFingerprint: "fixture")
+        }
+        let nextDay = day.addingTimeInterval(86400)
+        let first = recap(for: nextDay, generatedAt: nextDay, tasks: [("review", "Review the plan")])
+        try store.save(first)
+        // Regeneration omits the task. Its archived origin still opens, and this is not an update.
+        try store.save(recap(for: nextDay, generatedAt: nextDay.addingTimeInterval(60), tasks: []))
+        let carried = try #require(try preview().first)
+        let origin = try #require(carried.origin)
+        let archived = try #require(try store.load(key: origin.selection.key))
+        #expect(archived.key != first.key && archived.generatedAt == first.generatedAt)
+        #expect(carried.update == nil && carried.createdAt == first.generatedAt)
+        // A recap for an earlier work day generated later supplies the most recent update.
+        let latest = recap(for: day, generatedAt: nextDay.addingTimeInterval(3600),
+                           tasks: [("review", "Review the revised plan"), ("send", "Send the draft")])
+        try store.save(latest)
+        let rows = try preview()
+        #expect(rows.map(\.id) == ["send", "review"])
+        #expect(try preview(1).map(\.id) == ["send"])
+        let review = try #require(rows.last)
+        let update = try #require(review.update)
+        #expect(review.origin?.selection == origin.selection && review.createdAt == first.generatedAt)
+        #expect(review.title == "Review the revised plan" && update.generatedAt == latest.generatedAt)
+        #expect(update.selection == TimeTurnerRecapSelection(latest))
+        let state = AppState()
+        state.openTimeTurnerRecap(selection: origin.selection)
+        #expect(state.selectedTab == .timeTurner && state.timeTurnerSelectedRecap?.key == archived.key)
+        state.openTimeTurnerRecap(selection: update.selection)
+        #expect(state.timeTurnerSection == .recap && state.timeTurnerSelectedRecap?.key == latest.key)
+        state.openTimeTurnerTodo()
+        #expect(state.timeTurnerSection == .todos && state.timeTurnerFocusedTodo == nil)
+        // With only a carried link left for the original day, use the first remaining
+        // genuine mention, even though the carry-over's own evidence remains valid.
+        try store.delete(key: archived.key)
+        let remaining = try #require(try preview().first { $0.id == "review" })
+        #expect(remaining.origin?.selection.key == latest.key && remaining.update == nil)
+        try store.setTodo("send", completed: true)
+        #expect(try preview(1).map(\.id) == ["review"])
+        try store.deleteTodo("review")
+        #expect(try preview().isEmpty)
+        try store.setTodo("send", completed: false)
+        #expect(try preview().map(\.id) == ["send"])
+        try sources.deleteDictation(id: id)
+        #expect(try preview().isEmpty)
+    }
+
+    @Test func carriedTaskWithoutSurvivingMentionHasNoRecapLink() throws {
+        let (root, db, rows) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = try rows.insertDictation(text: "Review draft", durationSeconds: 1, startedAt: day, endedAt: day)
+        let extra = try rows.insertDictation(text: "Other work", durationSeconds: 1, startedAt: day, endedAt: day)
+        let reader = try MuesliHistoryReader(databaseURL: db)
+        let taskSource = try #require(try reader.read(kind: .dictations, id: String(id)))
+        let extraSource = try #require(try reader.read(kind: .dictations, id: String(extra)))
+        let first = SavedTimeTurnerRecap(version: 1, dayStart: day, dayEnd: day.addingTimeInterval(86400),
+            timeZone: "UTC", generatedAt: day, provider: "test", model: "test",
+            insights: [.init(section: .followUps, text: "Review draft", sources: ["H1"], taskID: "review")],
+            sources: saved(taskSource).sources + [.init(id: "H2", title: extraSource.title, date: day,
+                excerpt: extraSource.text, capture: nil, meeting: nil, history: extraSource)])
+        let store = try TimeTurnerRecapStore(databaseURL: db)
+        try store.save(first)
+        try store.save(.init(version: 1, dayStart: day, dayEnd: first.dayEnd, timeZone: "UTC",
+            generatedAt: day.addingTimeInterval(60), provider: "test", model: "test", insights: [],
+            sources: saved(taskSource).sources, inputFingerprint: "replacement"))
+        try rows.deleteDictation(id: extra)
+        let carried = try #require(try TimeTurnerRecapStore.timelineTodos(root: nil, databaseURL: db).first)
+        #expect(carried.id == "review" && carried.origin == nil && carried.update == nil)
+    }
+
+    @MainActor @Test func timelineTodoTitlesWrapWithAnUpdateLinkOnNarrowTimelines() {
+        let recap = SavedTimeTurnerRecap(version: 1, dayStart: day, dayEnd: day.addingTimeInterval(86400),
+                                         timeZone: "UTC", generatedAt: day, provider: "test", model: "test",
+                                         insights: [], sources: [])
+        let source = TimeTurnerRecapStore.TimelineTodo.Source(selection: .init(recap), generatedAt: day)
+        let item = TimeTurnerRecapStore.TimelineTodo(id: "review", title: "Review the revised draft before sharing it with the project team", createdAt: day,
+                                                      origin: source, update: source)
+        let card = TimelinePendingTodosCard(items: [item], error: nil, complete: { _ in },
+                                            openList: {}, openRecap: { _ in })
+        for scheme in [ColorScheme.light, .dark] {
+            func measure(_ width: CGFloat) -> CGSize {
+                NSHostingView(rootView: card.frame(width: width).fixedSize(horizontal: false, vertical: true)
+                    .environment(\.colorScheme, scheme)).fittingSize
+            }
+            let narrow = measure(250)
+            let wide = measure(760)
+            #expect(narrow.width == 250 && wide.width == 760)
+            #expect(narrow.height > wide.height && wide.height > 0)
+        }
+    }
+
+    @MainActor @Test func timelineCompletionDisablesOnlyTheSavingRowAndKeepsRecapTargetsUsable() async throws {
+        _ = NSApplication.shared
+        let attribute = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(attribute)
+        NSApp.accessibilitySetValue(true, forAttribute: attribute)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: attribute) }
+
+        let recap = SavedTimeTurnerRecap(version: 1, dayStart: day, dayEnd: day.addingTimeInterval(86400),
+            timeZone: "UTC", generatedAt: day, provider: "test", model: "test", insights: [], sources: [])
+        let source = TimeTurnerRecapStore.TimelineTodo.Source(selection: .init(recap), generatedAt: day)
+        let items = ["Review", "Send"].map {
+            TimeTurnerRecapStore.TimelineTodo(id: $0, title: $0, createdAt: day, origin: source, update: source)
+        }
+        let (writes, finish) = AsyncStream<Void>.makeStream()
+        defer { finish.finish() }
+        var attempts: [String] = []
+        let card = TimelinePendingTodosCard(items: items, error: nil, complete: { id in
+            attempts.append(id)
+            for await _ in writes { break }
+        }, openList: {}, openRecap: { _ in })
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
+                            styleMask: [.borderless], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: card)
+        panel.contentView = host
+        defer { panel.contentView = nil; panel.close() }
+        func button(_ label: String) -> FeedbackCapturePillTests.PillAccessibility? {
+            FeedbackCapturePillTests().accessibilityElements(host).first {
+                $0.accessibilityRole() == .button && $0.accessibilityLabel() == label
+            }
+        }
+        for label in ["Complete Review", "Open recap for " + source.selection.dayLabel, "Latest update from " + source.selection.dayLabel] {
+            let target = try #require(button(label))
+            let frame = try #require(target.node.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+            #expect(frame.width >= 28 && frame.height >= 28)
+        }
+
+        let review = try #require(button("Complete Review"))
+        #expect(review.accessibilityPerformPress())
+        _ = review.accessibilityPerformPress()
+        for _ in 0..<100 where attempts.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(attempts == ["Review"])
+        #expect(button("Saving completion for Review")?.isAccessibilityEnabled() == false)
+        #expect(button("Complete Send")?.isAccessibilityEnabled() == true)
+        finish.finish()
+        for _ in 0..<100 where button("Complete Review") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(button("Complete Review")?.isAccessibilityEnabled() == true)
     }
 
     @Test func deletedTodoStaysRemovedWhenRecapsAreReplayed() throws {
@@ -134,7 +288,7 @@ struct TimeTurnerRecapSourceTests {
         #expect(try !reopened.hasDueTodos(now: .distantFuture))
     }
 
-    @Test func modelReconciliationPreservesStateAndPurgesAllVersions() throws {
+    @Test func modelReconciliationRollsBackOnCancellationAndPreservesStateOnRetry() async throws {
         let (root, db, sources) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let id = try sources.insertDictation(text: "Verify the dispatcher", durationSeconds: 1, startedAt: day, endedAt: day)
@@ -151,6 +305,19 @@ struct TimeTurnerRecapSourceTests {
             generatedAt: day.addingTimeInterval(60), provider: "test", model: "test", insights: [
                 .init(section: .followUps, text: "Confirm CI dispatch", sources: ["H1"], action: "Verify CI dispatch", taskID: "one", duplicateTaskIDs: ["two"])
             ], sources: first.sources, inputFingerprint: "updated")
+        let cancelled = Task.detached {
+            let writer = try TimeTurnerRecapStore(databaseURL: db)
+            try writer.publish(updated, reconcile: {
+                try writer.reconcile(updated.insights)
+                withUnsafeCurrentTask { $0?.cancel() }
+            }, validate: { true })
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        let beforeRetry = try store.todos(root: nil, databaseURL: db)
+        #expect(beforeRetry.count == 2)
+        #expect(beforeRetry.contains { $0.id == "one" && !$0.completed && $0.remindAt != nil })
+        #expect(beforeRetry.contains { $0.id == "two" && $0.completed })
+        #expect(try store.versions(dayStart: first.dayStart, dayEnd: first.dayEnd, timeZone: "UTC").map(\.generatedAt) == [first.generatedAt])
         try TimeTurnerRetention.save(updated, root: nil, databaseURL: db, taskContext: context)
         let items = try store.todos(root: nil, databaseURL: db)
         #expect(items.count == 1)
@@ -164,6 +331,28 @@ struct TimeTurnerRecapSourceTests {
         try sources.deleteDictation(id: id)
         #expect(try store.todos(root: nil, databaseURL: db).isEmpty)
         #expect(try store.versions(dayStart: first.dayStart, dayEnd: first.dayEnd, timeZone: "UTC").isEmpty)
+    }
+
+    @Test func completingStaleTimelineRowAfterMergeUpdatesSurvivingTodo() throws {
+        let (root, db, sources) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = try sources.insertDictation(text: "Review the draft", durationSeconds: 1, startedAt: day, endedAt: day)
+        let source = try #require(try MuesliHistoryReader(databaseURL: db).read(kind: .dictations, id: String(id)))
+        var recap = saved(source)
+        recap.insights = [.init(section: .followUps, text: "Review", sources: ["H1"], taskID: "one"),
+                          .init(section: .followUps, text: "Check draft", sources: ["H1"], taskID: "two")]
+        let store = try TimeTurnerRecapStore(databaseURL: db)
+        try store.save(recap)
+        let oldRow = try #require(try TimeTurnerRecapStore.timelineTodos(root: nil, databaseURL: db).first { $0.id == "two" })
+        try store.snoozeTodo("two", interval: 43200, now: day)
+        let context = try store.taskContext(root: nil, databaseURL: db)
+        recap.insights = [.init(section: .followUps, text: "Review the draft", sources: ["H1"], taskID: "one", duplicateTaskIDs: ["two"])]
+        try TimeTurnerRetention.save(recap, root: nil, databaseURL: db, taskContext: context)
+
+        try store.setTodo(oldRow.id, completed: true)
+        let survivor = try #require(try store.todos(root: nil, databaseURL: db).first)
+        #expect(survivor.id == "one" && survivor.completed && survivor.remindAt == nil)
+        #expect(try TimeTurnerRecapStore.timelineTodos(root: nil, databaseURL: db).isEmpty)
     }
 
     @Test func concurrentCompletionAndDeletionPreserveRecapAndUserState() throws {

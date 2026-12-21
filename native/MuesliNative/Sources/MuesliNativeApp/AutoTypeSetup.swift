@@ -3,6 +3,29 @@ import Carbon
 import Foundation
 import MuesliCore
 
+struct AutoTypeModelDeletionPlan: Equatable {
+    /// Another downloaded model to switch `autoTypeModel` to when deleting the selected model.
+    let fallbackModel: AutoTypeModel?
+    /// Whether AutoType must be turned off because the selected model is being deleted with no downloaded fallback.
+    let shouldTurnOffAutoType: Bool
+
+    static func plan(
+        deleting model: AutoTypeModel,
+        selectedModel: AutoTypeModel,
+        autoTypeState: AutoTypeSetup.State,
+        downloadedModels: Set<AutoTypeModel>
+    ) -> Self {
+        guard model == selectedModel else {
+            return Self(fallbackModel: nil, shouldTurnOffAutoType: false)
+        }
+        let fallback = AutoTypeModel.allCases.first { $0 != model && downloadedModels.contains($0) }
+        return Self(
+            fallbackModel: fallback,
+            shouldTurnOffAutoType: fallback == nil && autoTypeState != .off
+        )
+    }
+}
+
 /// Turning AutoType on and off. "On" means the AutoType input source is the active one.
 ///
 /// macOS won't let an app add an input source to the user's list: enabling from code isn't
@@ -36,15 +59,21 @@ final class AutoTypeSetup: ObservableObject {
     }
     /// Set by MuesliController: the model the user selected.
     var selectedModel: () -> AutoTypeModel = { .defaultModel }
+    /// Set by MuesliController: refreshes shared `SettingsModelAvailability` after downloads settle.
+    var onModelsChanged: () -> Void = {}
     @Published private(set) var modelStates: [AutoTypeModel: ModelState] = Dictionary(
         uniqueKeysWithValues: AutoTypeModel.allCases.map { ($0, AutoTypeSetup.diskState($0)) })
     private var modelDownloads: [AutoTypeModel: Task<Void, Never>] = [:]
+    private var deletingModels: Set<AutoTypeModel> = []
     /// The shared downloader's latest progress per model (phase, file, speed, time left), for the
     /// same progress view the other model cards use.
     @Published private(set) var downloadSnapshots: [AutoTypeModel: ModelDownloadProgress] = [:]
 
     /// The selected model's state, for Settings.
     var modelState: ModelState { state(of: selectedModel()) }
+
+    /// All AutoType models whose cached state is ready on this Mac.
+    var downloadedModels: [AutoTypeModel] { AutoTypeModel.allCases.filter { state(of: $0) == .ready } }
 
     func state(of model: AutoTypeModel) -> ModelState { modelStates[model] ?? Self.diskState(model) }
 
@@ -93,7 +122,6 @@ final class AutoTypeSetup: ObservableObject {
     }
 
     func turnOn() {
-        downloadModelIfNeeded()
         rememberPreviousSource()
         if Self.selectAutoType() {
             finishGuidance()
@@ -135,23 +163,23 @@ final class AutoTypeSetup: ObservableObject {
 
     // MARK: - Model
 
-    /// Downloads the selected model when it's missing.
-    func downloadModelIfNeeded() { download(selectedModel()) }
-
     /// Downloads a model through the shared, resumable, SHA-256-verified downloader.
     func download(_ model: AutoTypeModel) {
-        guard Self.isAvailable, modelDownloads[model] == nil else { return }
+        guard Self.isAvailable, modelDownloads[model] == nil, !deletingModels.contains(model) else { return }
         guard !model.isDownloaded else { modelStates[model] = .ready; return }
         guard let release = model.release else { modelStates[model] = .unavailable; return }
         modelStates[model] = .downloading(0)
         let analytics = AnalyticsAttempt(.model_setup, fields: [.stage: .download], model: .catalog(provider: "local", model: model.rawValue))
         modelDownloads[model] = Task { @MainActor [weak self] in
-            defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+            defer {
+                analytics.finish(Task.isCancelled ? .cancelled : .failed)
+                self?.onModelsChanged()
+            }
             do {
                 // Pause cancels this task; with no one left observing, the transfer itself stops
                 // (the partial download is kept for resuming).
                 try await ModelDownloadCoordinator.shared.download(
-                    release.manifest(id: "cotypist-" + model.rawValue), to: model.directory, cancelWhenUnobserved: true
+                    release.manifest(id: model.downloadID), to: model.directory, cancelWhenUnobserved: true
                 ) { progress in
                     let fraction = progress.fractionCompleted ?? 0
                     Task { @MainActor in
@@ -176,11 +204,30 @@ final class AutoTypeSetup: ObservableObject {
         modelDownloads[model]?.cancel()
     }
 
-    /// Removes a model's files. The selected model stays: AutoType would have nothing to run.
-    func delete(_ model: AutoTypeModel) {
-        guard model != selectedModel(), modelDownloads[model] == nil else { return }
-        try? FileManager.default.removeItem(at: model.directory)
-        modelStates[model] = Self.diskState(model)
+    /// Removes a model's files off the main actor, cancelling any in-flight download first.
+    /// Any model — including the selected one — can be deleted; callers handle switching to a
+    /// fallback or turning AutoType off before removing files.
+    func deleteFiles(for model: AutoTypeModel) async throws {
+        guard !deletingModels.contains(model) else { return }
+        deletingModels.insert(model)
+        defer {
+            deletingModels.remove(model)
+            modelStates[model] = Self.diskState(model)
+            downloadSnapshots[model] = nil
+        }
+        let downloadTask = modelDownloads[model]
+        downloadTask?.cancel()
+        await downloadTask?.value
+        await ModelDownloadCoordinator.shared.cancelAndWait(modelID: model.downloadID)
+        let directory = model.directory
+        try await Task.detached(priority: .userInitiated) {
+            try Self.removeDirectoryIfPresent(at: directory, fileManager: .default)
+        }.value
+    }
+
+    nonisolated static func removeDirectoryIfPresent(at url: URL, fileManager: FileManager = .default) throws {
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        try fileManager.removeItem(at: url)
     }
 
     // MARK: - Guidance
