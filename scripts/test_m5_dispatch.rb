@@ -182,6 +182,17 @@ class M5DispatchTest < Minitest::Test
     end
   end
 
+  def test_merge_group_accepts_case_insensitive_enable_toggle
+    %w[TRUE True].each do |toggle|
+      records = dispatch(0, "RUN_DATA" => merge_group_run,
+                            "FRESH_RUN" => "1",
+                            "EXPECTED_WORKFLOW" => "merge-queue-macos.yml",
+                            "M5_MERGE_QUEUE_ENABLED" => toggle)
+      assert_equal 3, records.size
+      assert_equal "success", records.last.fetch("state")
+    end
+  end
+
   def test_merge_group_disabled_or_untrusted_ref_is_skipped
     ["false", ""].each do |toggle|
       assert_empty dispatch(0, "RUN_DATA" => merge_group_run,

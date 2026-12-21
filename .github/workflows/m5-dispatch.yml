@@ -51,7 +51,8 @@ jobs:
               any(.labels[]; .name == "self-host") and all(.labels[]; .name != "ci:blacksmith")' <<< "$data" >/dev/null || exit 0
             head=$(jq -r .head.sha <<< "$data")
           else
-            [[ "${M5_MERGE_QUEUE_ENABLED:-}" == "true" ]] || exit 0
+            merge_queue_enabled=$(printf '%s' "${M5_MERGE_QUEUE_ENABLED:-}" | tr '[:upper:]' '[:lower:]')
+            [[ "$merge_queue_enabled" == "true" ]] || exit 0
             head_branch=$(jq -er .head_branch <<< "$run")
             head=$(jq -er .head_sha <<< "$run")
             [[ "$head_branch" =~ ^gh-readonly-queue/main/[A-Za-z0-9._/-]+$ && "$head_branch" != *".."* ]] || exit 0

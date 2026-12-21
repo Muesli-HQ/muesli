@@ -192,8 +192,13 @@ compilation plus all test shards, AI Elements, and CLI smoke checks via
 `merge-queue-macos.yml`), install `merge-queue-macos.yml` in
 `Muesli-HQ/muesli-private-ci` on `main` and then set
 `M5_MERGE_QUEUE_ENABLED=true`. Pushes to `main` remain on GitHub-hosted runners
-so hosted release caches stay warm. Set `M5_MERGE_QUEUE_ENABLED=false` to fall
-back immediately to GitHub-hosted Merge Queue runs.
+so hosted release caches stay warm. Setting `M5_MERGE_QUEUE_ENABLED=false`
+applies to **new** `merge_group` runs; any batch that already evaluated
+`self_host=true` stays on the M5 path until cancelled/removed and re-enqueued
+so the new run re-evaluates the variable. Enqueueing a reviewed contributor or
+fork PR into `main`'s Merge Queue while `M5_MERGE_QUEUE_ENABLED=true` also
+authorizes running that merge batch on the private M5 runner — review fork PR
+code before enqueueing, or set `M5_MERGE_QUEUE_ENABLED=false` beforehand.
 An offline runner can queue work; removal of the label replaces the public
 check, and already-running private tests can be cancelled in private Actions.
 The gate requires success for the current attempt and merge SHA. Use the
