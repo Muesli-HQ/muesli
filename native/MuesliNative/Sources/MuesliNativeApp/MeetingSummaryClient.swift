@@ -506,52 +506,97 @@ enum MeetingSummaryClient {
         else { return emptyRecordingNotes }
         let analytics = AnalyticsAttempt(.meeting_summary, model: .summary(config))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
-        let isClaudeCode = config.meetingSummaryBackend.lowercased() == MeetingSummaryBackendOption.claudeCode.backend
-        let resolvedBackendLabel = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend).label
-        let result = try await withSummaryRetries(
-            maxRetries: config.meetingSummaryRetryCount,
-            timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
-        ) { remainingTime in
-            let allowScreenContext = isScreenContextAllowed?() ?? true
-            let attemptVisualContext = allowScreenContext ? visualContext : nil
-            let attemptCallScreenOCR = allowScreenContext ? callScreenOCR : nil
-            if !allowScreenContext,
-               hasNothingToSummarize(
-                   transcript: transcript,
-                   manualNotes: manualNotesToRetain,
-                   visualContext: nil,
-                   existingNotes: existingNotes,
-                   previousMeetingNotes: previousMeetingNotes
-               ) {
-                return emptyRecordingNotes
-            }
-            let rawResponse = try await summarizeOnce(
-                transcript: transcript,
-                meetingTitle: meetingTitle,
-                config: config,
-                template: template,
-                existingNotes: existingNotes,
-                manualNotesToRetain: manualNotesToRetain,
-                participantNames: participantNames,
-                visualContext: attemptVisualContext,
-                callScreenOCR: attemptCallScreenOCR,
-                identifySpeakers: identifySpeakers,
-                previousMeetingNotes: previousMeetingNotes,
-                images: images,
-                openRouterAPIKeyOverride: openRouterAPIKeyOverride,
-                remainingSummaryTime: remainingTime,
-                isScreenContextAllowed: isScreenContextAllowed
-            )
-            if identifySpeakers {
-                _ = try extractValidatedSpeakerAttribution(
-                    from: rawResponse,
-                    backend: resolvedBackendLabel
+        let runForConfig: (AppConfig) async throws -> String = { activeConfig in
+            let isClaudeCode = activeConfig.meetingSummaryBackend.lowercased() == MeetingSummaryBackendOption.claudeCode.backend
+            let resolvedBackendLabel = MeetingSummaryBackendOption.resolved(activeConfig.meetingSummaryBackend).label
+            return try await withSummaryRetries(
+                maxRetries: activeConfig.meetingSummaryRetryCount,
+                timeBudget: isClaudeCode ? claudeCodeSummaryTimeBudget : nil
+            ) { remainingTime in
+                let allowScreenContext = isScreenContextAllowed?() ?? true
+                let attemptVisualContext = allowScreenContext ? visualContext : nil
+                let attemptCallScreenOCR = allowScreenContext ? callScreenOCR : nil
+                if !allowScreenContext,
+                   hasNothingToSummarize(
+                       transcript: transcript,
+                       manualNotes: manualNotesToRetain,
+                       visualContext: nil,
+                       existingNotes: existingNotes,
+                       previousMeetingNotes: previousMeetingNotes
+                   ) {
+                    return emptyRecordingNotes
+                }
+                let rawResponse = try await summarizeOnce(
+                    transcript: transcript,
+                    meetingTitle: meetingTitle,
+                    config: activeConfig,
+                    template: template,
+                    existingNotes: existingNotes,
+                    manualNotesToRetain: manualNotesToRetain,
+                    participantNames: participantNames,
+                    visualContext: attemptVisualContext,
+                    callScreenOCR: attemptCallScreenOCR,
+                    identifySpeakers: identifySpeakers,
+                    previousMeetingNotes: previousMeetingNotes,
+                    images: images,
+                    openRouterAPIKeyOverride: openRouterAPIKeyOverride,
+                    remainingSummaryTime: remainingTime,
+                    isScreenContextAllowed: isScreenContextAllowed
                 )
+                if identifySpeakers {
+                    _ = try extractValidatedSpeakerAttribution(
+                        from: rawResponse,
+                        backend: resolvedBackendLabel
+                    )
+                }
+                return rawResponse
             }
-            return rawResponse
         }
+        let result = try await runWithFallback(config: config, execute: runForConfig)
         analytics.finish(.success)
         return result
+    }
+
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        if case MeetingSummaryError.requestFailed(_, let underlying) = error {
+            return isCancellationError(underlying)
+        }
+        return false
+    }
+
+    static func runWithFallback(
+        config: AppConfig,
+        log: (String) -> Void = { fputs($0 + "\n", stderr) },
+        execute: (AppConfig) async throws -> String
+    ) async throws -> String {
+        do {
+            return try await execute(config)
+        } catch {
+            if Task.isCancelled || isCancellationError(error) { throw error }
+            let primary = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend)
+            guard let fallback = MeetingSummaryBackendOption.resolvedFallback(
+                config.meetingSummaryFallbackBackend,
+                excluding: primary
+            ) else {
+                throw error
+            }
+            var fallbackConfig = config
+            fallbackConfig.meetingSummaryBackend = fallback.backend
+            fallbackConfig.meetingSummaryFallbackBackend = ""
+            log("[summary] primary backend \(primary.label) failed (\(MeetingSummaryLog.category(for: error))); trying fallback backend \(fallback.label)")
+            do {
+                return try await execute(fallbackConfig)
+            } catch let fallbackError {
+                if Task.isCancelled || isCancellationError(fallbackError) { throw fallbackError }
+                // If fallback is unconfigured, surface the primary failure.
+                if case MeetingSummaryError.notConfigured = fallbackError {
+                    throw error
+                }
+                throw fallbackError
+            }
+        }
     }
 
     static func withSummaryRetries(
@@ -710,6 +755,30 @@ enum MeetingSummaryClient {
             )
             return generatedNotes
         }
+        if backend == MeetingSummaryBackendOption.gemini.backend {
+            let apiKey = resolvedGeminiAPIKey(config: config)
+            guard !apiKey.isEmpty else {
+                throw MeetingSummaryError.notConfigured(backend: "Gemini")
+            }
+            generatedNotes = try await summarizeWithGemini(
+                apiKey: apiKey,
+                model: GeminiAPISettings.normalizedModel(config.geminiModel),
+                transcript: transcript,
+                meetingTitle: meetingTitle,
+                existingNotes: existingNotes,
+                manualNotes: manualNotesToRetain,
+                participantNames: participantNames,
+                config: config,
+                template: template,
+                visualContext: visualContext,
+                callScreenOCR: callScreenOCR,
+                identifySpeakers: identifySpeakers,
+                previousMeetingNotes: previousMeetingNotes,
+                timeout: customLLMSummaryTimeout,
+                isScreenContextAllowed: isScreenContextAllowed
+            )
+            return generatedNotes
+        }
         if backend == MeetingSummaryBackendOption.ollama.backend {
             generatedNotes = try await summarizeWithOllama(
                 transcript: transcript,
@@ -812,6 +881,17 @@ enum MeetingSummaryClient {
         let trimmed = { (text: String?) in (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         return [transcript, manualNotes, visualContext].allSatisfy { trimmed($0).isEmpty }
             && [existingNotes, previousMeetingNotes].allSatisfy { ["", emptyRecordingNotes].contains(trimmed($0)) }
+    }
+
+    static func notificationFailureMessage(for error: Error) -> String {
+        let collapsed = error.localizedDescription
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else {
+            return "Could not generate meeting notes."
+        }
+        guard collapsed.count > 140 else { return collapsed }
+        return String(collapsed.prefix(139)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     static func summaryFailureNotes(transcript: String, meetingTitle: String, error: Error, manualNotes: String? = nil) -> String {
@@ -1689,6 +1769,68 @@ enum MeetingSummaryClient {
         }
     }
 
+    static func summarizeWithGemini(
+        apiKey: String,
+        model: String,
+        transcript: String,
+        meetingTitle: String,
+        existingNotes: String?,
+        manualNotes: String?,
+        participantNames: [String],
+        config: AppConfig,
+        template: MeetingTemplateSnapshot,
+        visualContext: String?,
+        callScreenOCR: String? = nil,
+        identifySpeakers: Bool = false,
+        previousMeetingNotes: String?,
+        timeout: TimeInterval,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil,
+        send: (URLRequest) async throws -> (Data, URLResponse) = { request in
+            try await URLSession.shared.data(for: request)
+        }
+    ) async throws -> String {
+        let allowScreenContext = isScreenContextAllowed?() ?? true
+        let instructions = summaryInstructions(
+            for: template,
+            existingNotes: existingNotes,
+            manualNotes: manualNotes,
+            previousMeetingNotes: previousMeetingNotes,
+            identifySpeakers: identifySpeakers
+        )
+        let userPrompt = summaryUserPrompt(
+            transcript: transcript,
+            meetingTitle: meetingTitle,
+            existingNotes: existingNotes,
+            manualNotes: manualNotes,
+            participantNames: participantNames,
+            visualContext: allowScreenContext ? visualContext : nil,
+            callScreenOCR: allowScreenContext ? callScreenOCR : nil,
+            previousMeetingNotes: previousMeetingNotes
+        )
+        let request = try GeminiAPIRequest.makeGenerateContent(
+            model: model,
+            apiKey: apiKey,
+            systemInstruction: instructions,
+            contents: [["role": "user", "parts": [["text": userPrompt]]]],
+            maxOutputTokens: config.meetingSummaryMaxOutputTokens,
+            timeout: timeout
+        )
+
+        do {
+            let (data, response) = try await send(request)
+            try validateHTTPResponse(response, data: data, backend: "Gemini")
+            guard let text = try GeminiAPIRequest.extractText(from: data), !text.isEmpty else {
+                if let message = GeminiAPIRequest.errorMessage(from: data) ?? extractErrorMessage(from: data) {
+                    throw MeetingSummaryError.backendFailed(backend: "Gemini", statusCode: nil, message: message)
+                }
+                throw MeetingSummaryError.emptyResponse(backend: "Gemini")
+            }
+            return text
+        } catch {
+            throw summaryRequestError(backend: "Gemini", error: error)
+        }
+    }
+
     static func extractOpenAIText(from payload: [String: Any]) -> String? {
         if let outputText = payload["output_text"] as? String, !outputText.isEmpty {
             return outputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1761,6 +1903,9 @@ enum MeetingSummaryClient {
             case .emptyResponse: return MeetingSummaryError.emptyResponse(backend: backend)
             case .missingConnection, .invalidEndpoint: return MeetingSummaryError.notConfigured(backend: backend)
             }
+        }
+        if isCancellationError(error) {
+            return error
         }
         if error is MeetingSummaryError {
             return error
@@ -1849,6 +1994,16 @@ enum MeetingSummaryClient {
         )
     }
 
+    static func resolvedGeminiAPIKey(
+        config: AppConfig,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        GeminiAPISettings.resolvedAPIKey(
+            environmentValue: environment["GEMINI_API_KEY"],
+            savedValue: config.geminiAPIKey
+        )
+    }
+
     static func resolveLMStudioURL(config: AppConfig) -> URL? {
         let rawURL = config.lmStudioURL.trimmingCharacters(in: .whitespacesAndNewlines)
         return resolveEndpointURL(
@@ -1912,9 +2067,50 @@ enum MeetingSummaryClient {
         openRouterAPIKeyOverride: String? = nil
     ) async -> String? {
         guard !hasNothingToSummarize(transcript: transcript, manualNotes: manualNotes) else { return nil }
-        let backend = (config.meetingSummaryBackend.isEmpty ? MeetingSummaryBackendOption.chatGPT.backend : config.meetingSummaryBackend).lowercased()
-
         let excerpt = titlePrompt(transcript: transcript, manualNotes: manualNotes)
+        return await generateTitleWithFallback(config: config) { activeConfig in
+            await generateTitleWithConfiguredBackend(
+                excerpt: excerpt,
+                config: activeConfig,
+                openRouterAPIKeyOverride: openRouterAPIKeyOverride
+            )
+        }
+    }
+
+    static func generateTitleWithFallback(
+        config: AppConfig,
+        log: (String) -> Void = { fputs($0 + "\n", stderr) },
+        execute: (AppConfig) async -> String?
+    ) async -> String? {
+        if let title = await execute(config)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            return title
+        }
+        guard !Task.isCancelled else { return nil }
+        let primary = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend)
+        guard let fallback = MeetingSummaryBackendOption.resolvedFallback(
+            config.meetingSummaryFallbackBackend,
+            excluding: primary
+        ) else {
+            return nil
+        }
+        var fallbackConfig = config
+        fallbackConfig.meetingSummaryBackend = fallback.backend
+        fallbackConfig.meetingSummaryFallbackBackend = ""
+        log("[summary] primary title backend \(primary.label) returned no title; trying fallback backend \(fallback.label)")
+        if let fallbackTitle = await execute(fallbackConfig)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallbackTitle.isEmpty {
+            return fallbackTitle
+        }
+        return nil
+    }
+
+    private static func generateTitleWithConfiguredBackend(
+        excerpt: String,
+        config: AppConfig,
+        openRouterAPIKeyOverride: String? = nil
+    ) async -> String? {
+        let backend = (config.meetingSummaryBackend.isEmpty ? MeetingSummaryBackendOption.chatGPT.backend : config.meetingSummaryBackend).lowercased()
 
         if backend == MeetingSummaryBackendOption.chatGPT.backend {
             return await generateTitleWithChatGPT(transcript: excerpt, config: config)
@@ -1952,6 +2148,18 @@ enum MeetingSummaryClient {
                 outputEffort: AnthropicModelPolicy.briefTaskEffort(for: model),
                 backend: "Anthropic",
                 workspaceID: resolvedAnthropicWorkspaceID(config: config)
+            )
+        }
+
+        if backend == MeetingSummaryBackendOption.gemini.backend {
+            let apiKey = resolvedGeminiAPIKey(config: config)
+            guard !apiKey.isEmpty else { return nil }
+            let model = GeminiAPISettings.normalizedModel(config.geminiModel)
+            return await callGemini(
+                apiKey: apiKey,
+                model: model,
+                systemPrompt: titleInstructions,
+                userPrompt: excerpt
             )
         }
 
@@ -2240,6 +2448,35 @@ enum MeetingSummaryClient {
                 extraHeaders: extraHeaders,
                 timeout: customLLMTitleTimeout
             )
+        }
+    }
+
+    private static func callGemini(
+        apiKey: String,
+        model: String,
+        systemPrompt: String,
+        userPrompt: String,
+        timeout: TimeInterval = 45
+    ) async -> String? {
+        guard let request = try? GeminiAPIRequest.makeGenerateContent(
+            model: model,
+            apiKey: apiKey,
+            systemInstruction: systemPrompt,
+            contents: [["role": "user", "parts": [["text": userPrompt]]]],
+            timeout: timeout
+        ) else {
+            return nil
+        }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try validateHTTPResponse(response, data: data, backend: "Gemini")
+            guard let text = try GeminiAPIRequest.extractText(from: data), !text.isEmpty else {
+                return nil
+            }
+            return text
+        } catch {
+            return nil
         }
     }
 

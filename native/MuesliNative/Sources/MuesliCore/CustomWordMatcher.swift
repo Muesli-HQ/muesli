@@ -14,6 +14,9 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
     public var replacement: String?
     public var matchingThreshold: Double
     public var importSource: String?
+    /// Disabled entries stay in the dictionary but are skipped when matching.
+    /// The iPhone can switch entries off; the flag syncs between devices.
+    public var isEnabled = true
 
     enum CodingKeys: String, CodingKey {
         case id, kind
@@ -21,6 +24,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         case replacement
         case matchingThreshold = "matching_threshold"
         case importSource = "import_source"
+        case isEnabled = "is_enabled"
     }
 
     public init(id: UUID = UUID(), word: String, replacement: String? = nil, matchingThreshold: Double = 0.85, aliases: [String] = [], kind: Kind? = nil, importSource: String? = nil) {
@@ -36,11 +40,15 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
         word = try c.decode(String.self, forKey: .word)
         aliases = (try? c.decode([String].self, forKey: .aliases)) ?? []
         replacement = try c.decodeIfPresent(String.self, forKey: .replacement)
         kind = (try? c.decode(Kind.self, forKey: .kind)) ?? (replacement == "" ? .shortcut : .vocabulary)
+        // A missing id is derived from content rather than randomized, so repeated
+        // loads keep one identity for iCloud settings sync.
+        id = (try? c.decode(UUID.self, forKey: .id))
+            ?? SettingsSyncContract.derivedUUID(["vocabulary", kind.rawValue, word, replacement ?? ""])
+        isEnabled = (try? c.decode(Bool.self, forKey: .isEnabled)) ?? true
         matchingThreshold = Self.clampedThreshold(try c.decodeIfPresent(Double.self, forKey: .matchingThreshold) ?? 0.85)
         let decodedSource = try c.decodeIfPresent(String.self, forKey: .importSource)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,6 +63,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
         guard !source.isEmpty, !target.isEmpty, source.caseInsensitiveCompare(target) != .orderedSame else { return nil }
         var preferred = CustomWord(id: id, word: replacement, matchingThreshold: matchingThreshold, importSource: importSource)
         preferred.addAliases([source] + aliases)
+        preferred.isEnabled = isEnabled
         return preferred
     }
 
@@ -78,6 +87,7 @@ public struct CustomWord: Codable, Equatable, Identifiable, Sendable {
             try c.encode(matchingThreshold, forKey: .matchingThreshold)
         }
         try c.encodeIfPresent(importSource, forKey: .importSource)
+        if !isEnabled { try c.encode(false, forKey: .isEnabled) }
     }
 
     public var displayLabel: String {
@@ -155,7 +165,7 @@ public struct CustomWordMatcher {
     public static func apply(text: String, customWords: [CustomWord]) -> String {
         guard !text.isEmpty, !customWords.isEmpty else { return text }
 
-        let wordsToMatch = customWords.map { $0.spellingCorrection ?? $0 }
+        let wordsToMatch = customWords.filter(\.isEnabled).map { $0.spellingCorrection ?? $0 }
         let primaryEntries = wordsToMatch.compactMap {
             Entry(word: $0.word, replacement: $0.targetWord, kind: $0.kind, matchingThreshold: $0.kind == .vocabulary ? $0.matchingThreshold : nil)
         }

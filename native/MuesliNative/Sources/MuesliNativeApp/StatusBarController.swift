@@ -417,6 +417,29 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             }
         }
 
+        if hostedVisibility.shows(.gemini) {
+            dictationModelMenu.addItem(.separator())
+            dictationModelMenu.addItem(.sectionHeader(title: "Gemini"))
+            var geminiModels = GeminiTranscriptionClient.modelPresets
+            let configuredGeminiModel = GeminiTranscriptionClient.normalizeModel(controller.config.geminiDictationModel)
+            if !geminiModels.contains(configuredGeminiModel) {
+                geminiModels.append(configuredGeminiModel)
+            }
+            for model in geminiModels {
+                let isSelected = controller.selectedDictationProvider == .gemini
+                    && configuredGeminiModel == model
+                let prefix = isSelected ? "✓ " : ""
+                let item = NSMenuItem(
+                    title: "\(prefix)\(model)",
+                    action: #selector(MuesliController.selectGeminiDictationModelFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = controller
+                item.representedObject = model
+                dictationModelMenu.addItem(item)
+            }
+        }
+
         if hostedVisibility.shows(.openRouter) {
             controller.loadOpenRouterModels(.transcription)
             dictationModelMenu.addItem(.separator())
@@ -571,20 +594,17 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     @objc private func toggleCleanupFromMenu(_ sender: NSMenuItem) {
         guard let selection = sender.representedObject as? CleanupMenuSelection else { return }
         Task { @MainActor in
-            do {
-                try await controller.applySetting(selection.setting, value: selection.value)
-                // AppKit dismisses action menus. After enabling succeeds, open the
-                // model picker directly so choosing a model needs no second trip.
-                guard selection.value == "on", controller.config.enablePostProcessor,
-                      let button = statusItem.button,
-                      let picker = cleanupModelMenuItem().submenu else { return }
-                picker.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
-            } catch {
-                let alert = NSAlert()
-                alert.messageText = "Cleanup could not be changed"
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
-            }
+            let didApply = await controller.applySettingFromUI(
+                selection.setting,
+                value: selection.value,
+                errorTitle: "Cleanup could not be changed"
+            )
+            // AppKit dismisses action menus. After enabling succeeds, open the
+            // model picker directly so choosing a model needs no second trip.
+            guard didApply, selection.value == "on", controller.config.enablePostProcessor,
+                  let button = statusItem.button,
+                  let picker = cleanupModelMenuItem().submenu else { return }
+            picker.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
         }
     }
 

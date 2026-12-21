@@ -146,7 +146,7 @@ struct UpdateActionRoutingTests {
         #expect(!source.contains("controller.checkForUpdates()"))
     }
 
-    @Test("Info.plist enables automatic Sparkle checks and background downloads with true Boolean values")
+    @Test("Info.plist enables 4-hour automatic Sparkle checks and background downloads with true Boolean values")
     func buildScriptEnablesAutomaticBackgroundUpdates() throws {
         let buildScript = try buildNativeAppScriptSource()
 
@@ -157,6 +157,10 @@ struct UpdateActionRoutingTests {
         #expect(buildScript.contains("""
           <key>SUAutomaticallyUpdate</key>
           <true/>
+        """))
+        #expect(buildScript.contains("""
+          <key>SUScheduledCheckInterval</key>
+          <integer>14400</integer>
         """))
     }
 

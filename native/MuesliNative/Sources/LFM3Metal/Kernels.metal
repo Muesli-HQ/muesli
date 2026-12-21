@@ -580,15 +580,35 @@ kernel void gemv_small_q8_f32(
 
         uint q0, q1, q2, q3;
         load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
-        float4 fq0 = float4(as_type<uchar4>(q0)) * sc + bi;
-        float4 fq1 = float4(as_type<uchar4>(q1)) * sc + bi;
-        float4 fq2 = float4(as_type<uchar4>(q2)) * sc + bi;
-        float4 fq3 = float4(as_type<uchar4>(q3)) * sc + bi;
+        float4 qf0 = float4(as_type<uchar4>(q0));
+        float4 qf1 = float4(as_type<uchar4>(q1));
+        float4 qf2 = float4(as_type<uchar4>(q2));
+        float4 qf3 = float4(as_type<uchar4>(q3));
 
-        a0 += dot(fq0, X0[c4]) + dot(fq1, X0[c4 + 1]) + dot(fq2, X0[c4 + 2]) + dot(fq3, X0[c4 + 3]);
-        if (M > 1) a1 += dot(fq0, X1[c4]) + dot(fq1, X1[c4 + 1]) + dot(fq2, X1[c4 + 2]) + dot(fq3, X1[c4 + 3]);
-        if (M > 2) a2 += dot(fq0, X2[c4]) + dot(fq1, X2[c4 + 1]) + dot(fq2, X2[c4 + 2]) + dot(fq3, X2[c4 + 3]);
-        if (M > 3) a3 += dot(fq0, X3[c4]) + dot(fq1, X3[c4 + 1]) + dot(fq2, X3[c4 + 2]) + dot(fq3, X3[c4 + 3]);
+        {
+            float4 x0 = X0[c4], x1 = X0[c4 + 1], x2 = X0[c4 + 2], x3 = X0[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a0 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
+        if (M > 1) {
+            float4 x0 = X1[c4], x1 = X1[c4 + 1], x2 = X1[c4 + 2], x3 = X1[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a1 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
+        if (M > 2) {
+            float4 x0 = X2[c4], x1 = X2[c4 + 1], x2 = X2[c4 + 2], x3 = X2[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a2 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
+        if (M > 3) {
+            float4 x0 = X3[c4], x1 = X3[c4 + 1], x2 = X3[c4 + 2], x3 = X3[c4 + 3];
+            float4 xs = x0 + x1 + x2 + x3;
+            float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3);
+            a3 += d * sc + (xs.x + xs.y + xs.z + xs.w) * bi;
+        }
     }
 
     a0 = simd_sum(a0);
@@ -602,6 +622,125 @@ kernel void gemv_small_q8_f32(
             device float *dst = Y + m * p.out_stride + p.out_col_offset + r;
             if (p.epilogue == 1) *dst += vals[m];
             else *dst = vals[m];
+        }
+    }
+}
+
+// ============================================================================
+// 3d. Medium-M (5 <= M <= 16) PLD Verify GEMM via full-FP32 simdgroup_float8x8
+//     (TM=16, TN=32, TK=64). Zero FP16 truncation, zero +-65000 clamp, zero wasted rows.
+//     4 SGs arranged 1x4 of 16x8 tiles; 12.75 KB threadgroup memory.
+//     Grid: ((N + 31) / 32, 1, 1), Threads: (128, 1, 1)
+// ============================================================================
+kernel void gemm_affine_q8_m16_f32(
+    device const uint4  *W      [[buffer(0)]],
+    device const uchar  *scales [[buffer(1)]],
+    device const uchar  *biases [[buffer(2)]],
+    device const float4 *X      [[buffer(3)]],
+    device float        *Y      [[buffer(4)]],
+    constant GemvParams &p      [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const int n0 = int(tgid.x) * 32;
+    if (n0 >= p.N) return;
+
+    const int k4 = p.K >> 2;
+    const int k16 = p.K >> 4;
+    const int ng = p.K >> 6;
+    const int bshift = p.w_byte_shift;
+
+    threadgroup union {
+        struct {
+            float sX[16][68];
+            float sW[32][68];
+        } tiles;
+        float sOut[16][32];
+    } smem;
+
+    simdgroup_float8x8 c0(0.0f);
+    simdgroup_float8x8 c1(0.0f);
+
+    const int xr_base = int(tid >> 4);     // 0..7
+    const int xc4 = int(tid & 15);         // 0..15
+
+    const int wr = int(tid >> 2);          // 0..31
+    const int wc16 = int(tid & 3);         // 0..3
+    const bool valid_w = (n0 + wr) < p.N;
+    const ushort grp_leader = ushort(lane & ~3u);
+    const bool is_leader = (wc16 == 0);
+    const bool is_edge = (wc16 == 3);
+
+    device const uint4 *w_row = W + (valid_w ? (n0 + wr) * k16 : 0);
+    device const uchar *s_row = scales + (valid_w ? ((n0 + wr) * ng) * 2 : 0);
+    device const uchar *b_row = biases + (valid_w ? ((n0 + wr) * ng) * 2 : 0);
+
+    const int sg_n = int(sg) * 8;          // 0, 8, 16, 24
+
+    for (int g = 0; g < ng; ++g) {
+        const int g4 = g << 4;
+        const int g16 = g << 2;
+
+        #pragma unroll
+        for (int dr = 0; dr < 16; dr += 8) {
+            int r = dr + xr_base;
+            float4 fv = (r < p.M) ? X[r * k4 + g4 + xc4] : float4(0.0f);
+            ((threadgroup float4 *)&smem.tiles.sX[r][xc4 << 2])[0] = fv;
+        }
+
+        float sc_raw = (valid_w && is_leader) ? load_bf16(s_row, g) : 0.0f;
+        float bi_raw = (valid_w && is_leader) ? load_bf16(b_row, g) : 0.0f;
+        float sc = simd_shuffle(sc_raw, grp_leader);
+        float bi = simd_shuffle(bi_raw, grp_leader);
+
+        uint q0, q1, q2, q3;
+        load_u8x16_aligned16(w_row, g16 + wc16, bshift, is_edge, q0, q1, q2, q3);
+
+        threadgroup float4 *dw = (threadgroup float4 *)&smem.tiles.sW[wr][wc16 << 4];
+        if (valid_w) {
+            dw[0] = float4(as_type<uchar4>(q0)) * sc + bi;
+            dw[1] = float4(as_type<uchar4>(q1)) * sc + bi;
+            dw[2] = float4(as_type<uchar4>(q2)) * sc + bi;
+            dw[3] = float4(as_type<uchar4>(q3)) * sc + bi;
+        } else {
+            dw[0] = float4(0.0f); dw[1] = float4(0.0f); dw[2] = float4(0.0f); dw[3] = float4(0.0f);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0;
+            simdgroup_load(a0, &smem.tiles.sX[0][kk], 68, ulong2(0, 0), false);
+            simdgroup_load(a1, &smem.tiles.sX[8][kk], 68, ulong2(0, 0), false);
+            simdgroup_load(b0, &smem.tiles.sW[sg_n][kk], 68, ulong2(0, 0), true);
+
+            simdgroup_multiply_accumulate(c0, a0, b0, c0);
+            simdgroup_multiply_accumulate(c1, a1, b0, c1);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(c0, &smem.sOut[0][sg_n], 32, ulong2(0, 0), false);
+    simdgroup_store(c1, &smem.sOut[8][sg_n], 32, ulong2(0, 0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int dr = 0; dr < 16; dr += 8) {
+        int r = dr + xr_base;
+        if (r < p.M) {
+            int col = xc4 * 2;
+            device float *dst = Y + r * p.out_stride + p.out_col_offset + n0 + col;
+            if (n0 + col < p.N) {
+                if (p.epilogue == 1) dst[0] += smem.sOut[r][col];
+                else dst[0] = smem.sOut[r][col];
+            }
+            if (n0 + col + 1 < p.N) {
+                if (p.epilogue == 1) dst[1] += smem.sOut[r][col + 1];
+                else dst[1] = smem.sOut[r][col + 1];
+            }
         }
     }
 }
@@ -1231,5 +1370,272 @@ kernel void argmax_reduce(
                 state->done = 1;
             }
         }
+    }
+}
+
+// ============================================================================
+// 11. Prompt Lookup Decoding (PLD) Kernels: ShortConv Verify/Rewind + Batched LM Head
+// ============================================================================
+struct LMHeadBatchParams {
+    int K;
+    int M;
+    int num_pairs;
+    int w_byte_shift;
+};
+
+// ShortConv forward for M <= 16 verification tokens that also records the pre-batch
+// 6-slot conv state plus each token's bx = B * X into `conv_hist` ([hist_stride, D])
+// so `lfm3_short_conv_rewind` can restore the exact state after any prefix 1..<M.
+// Grid: (D / 256, 1, 1), Threads: (256, 1, 1)
+kernel void lfm3_short_conv_verify(
+    device const float *proj       [[buffer(0)]],
+    device const uchar *conv_w     [[buffer(1)]],
+    device float       *conv_state [[buffer(2)]],
+    device float       *conv_hist  [[buffer(3)]],
+    device float       *out_y      [[buffer(4)]],
+    constant int &D                [[buffer(5)]],
+    constant int &M                [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const int c = int(gid);
+    if (c >= D) return;
+
+    float w0 = load_bf16(conv_w, c * 7 + 0);
+    float w1 = load_bf16(conv_w, c * 7 + 1);
+    float w2 = load_bf16(conv_w, c * 7 + 2);
+    float w3 = load_bf16(conv_w, c * 7 + 3);
+    float w4 = load_bf16(conv_w, c * 7 + 4);
+    float w5 = load_bf16(conv_w, c * 7 + 5);
+    float w6 = load_bf16(conv_w, c * 7 + 6);
+
+    float s0 = conv_state[0 * D + c];
+    float s1 = conv_state[1 * D + c];
+    float s2 = conv_state[2 * D + c];
+    float s3 = conv_state[3 * D + c];
+    float s4 = conv_state[4 * D + c];
+    float s5 = conv_state[5 * D + c];
+
+    conv_hist[0 * D + c] = s0;
+    conv_hist[1 * D + c] = s1;
+    conv_hist[2 * D + c] = s2;
+    conv_hist[3 * D + c] = s3;
+    conv_hist[4 * D + c] = s4;
+    conv_hist[5 * D + c] = s5;
+
+    const int stride = 3 * D;
+    for (int m = 0; m < M; ++m) {
+        const int base = m * stride;
+        float b_val = proj[base + c];
+        float c_val = proj[base + D + c];
+        float x_val = proj[base + 2 * D + c];
+        float bx = b_val * x_val;
+
+        conv_hist[(6 + m) * D + c] = bx;
+
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + bx * w6;
+        s0 = s1; s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = bx;
+        out_y[m * D + c] = c_val * acc;
+    }
+
+    conv_state[0 * D + c] = s0;
+    conv_state[1 * D + c] = s1;
+    conv_state[2 * D + c] = s2;
+    conv_state[3 * D + c] = s3;
+    conv_state[4 * D + c] = s4;
+    conv_state[5 * D + c] = s5;
+}
+
+// Rewinds all ShortConv layers' conv_state to the exact state after `committed` tokens
+// of the previous `lfm3_short_conv_verify` pass in a single dispatch.
+// Grid: (D / 256, num_conv_layers, 1), Threads: (256, 1, 1)
+kernel void lfm3_short_conv_rewind(
+    device const float *conv_hist  [[buffer(0)]], // [num_conv_layers, hist_stride, D]
+    device float       *conv_state [[buffer(1)]], // [num_conv_layers, 6, D]
+    constant int &D                [[buffer(2)]],
+    constant int &hist_stride      [[buffer(3)]],
+    constant int &committed        [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const int c = int(gid.x);
+    if (c >= D) return;
+    const int layer = int(gid.y);
+    device const float *hist = conv_hist + (layer * hist_stride) * D;
+    device float *st = conv_state + (layer * 6) * D;
+
+    st[0 * D + c] = hist[(committed + 0) * D + c];
+    st[1 * D + c] = hist[(committed + 1) * D + c];
+    st[2 * D + c] = hist[(committed + 2) * D + c];
+    st[3 * D + c] = hist[(committed + 3) * D + c];
+    st[4 * D + c] = hist[(committed + 4) * D + c];
+    st[5 * D + c] = hist[(committed + 5) * D + c];
+}
+
+// Batched Fused LM Head (Tied Q8 Embed) + Per-TG Argmax for M <= 16 rows.
+// Reads each embed_tokens weight row ONCE from DRAM and scores all M vectors
+// using named float4 register accumulators (zero stack spilling on Apple GPU).
+// Grid: (vocab / 4, 1, 1), Threads: (128, 1, 1)
+kernel void lm_head_argmax_batch_q8(
+    device const uint4  *W      [[buffer(0)]],
+    device const uchar  *scales [[buffer(1)]],
+    device const uchar  *biases [[buffer(2)]],
+    device const float4 *X      [[buffer(3)]], // [M, K/4]
+    device ArgmaxPair   *pairs  [[buffer(4)]], // [M, num_pairs]
+    constant LMHeadBatchParams &p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int r = int(tgid) * 4 + int(sg);
+    const int k4 = p.K >> 2;
+    const int k16 = p.K >> 4;
+    const int ng = p.K >> 6;
+    const int M = p.M;
+    const int bshift = p.w_byte_shift;
+    const ushort grp_leader = ushort(lane & ~3u);
+    const bool is_leader = (lane & 3u) == 0u;
+    const bool is_edge = (lane == 31u);
+
+    device const uint4 *w = W + r * k16;
+    device const uchar *s = scales + (r * ng) * 2;
+    device const uchar *b = biases + (r * ng) * 2;
+
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+    float4 a2 = float4(0.0f);
+    float4 a3 = float4(0.0f);
+
+    // normBuf is allocated for prefillChunkSize (64) rows, so row indices 0..15 are always in-bounds.
+    // Reproduce lm_head_argmax_q8's exact `dot(q, x) * sc + x_sum * bi` FP32 order per row.
+    #define LFM3_LM_ACC_ROW(ACC_COMP, ROW_IDX) do { \
+        device const float4 *Xr = X + (ROW_IDX) * k4 + c4; \
+        float4 x0 = Xr[0], x1 = Xr[1], x2 = Xr[2], x3 = Xr[3]; \
+        float4 xsum4 = x0 + x1 + x2 + x3; \
+        float x_sum = xsum4.x + xsum4.y + xsum4.z + xsum4.w; \
+        float d = dot(qf0, x0) + dot(qf1, x1) + dot(qf2, x2) + dot(qf3, x3); \
+        (ACC_COMP) += d * sc + x_sum * bi; \
+    } while (0)
+
+    for (int g = int(lane >> 2), col16 = int(lane); g < ng; g += 8, col16 += 32) {
+        int c4 = col16 << 2;
+        float sc = simd_shuffle(is_leader ? load_bf16(s, g) : 0.0f, grp_leader);
+        float bi = simd_shuffle(is_leader ? load_bf16(b, g) : 0.0f, grp_leader);
+
+        uint q0, q1, q2, q3;
+        load_u8x16_aligned16(w, col16, bshift, is_edge || (col16 + 1 == k16), q0, q1, q2, q3);
+
+        float4 qf0 = float4(as_type<uchar4>(q0));
+        float4 qf1 = float4(as_type<uchar4>(q1));
+        float4 qf2 = float4(as_type<uchar4>(q2));
+        float4 qf3 = float4(as_type<uchar4>(q3));
+
+        LFM3_LM_ACC_ROW(a0.x, 0);
+        LFM3_LM_ACC_ROW(a0.y, 1);
+        if (M > 2) {
+            LFM3_LM_ACC_ROW(a0.z, 2);
+            LFM3_LM_ACC_ROW(a0.w, 3);
+        }
+        if (M > 4) {
+            LFM3_LM_ACC_ROW(a1.x, 4);
+            LFM3_LM_ACC_ROW(a1.y, 5);
+            LFM3_LM_ACC_ROW(a1.z, 6);
+            LFM3_LM_ACC_ROW(a1.w, 7);
+        }
+        if (M > 8) {
+            LFM3_LM_ACC_ROW(a2.x, 8);
+            LFM3_LM_ACC_ROW(a2.y, 9);
+            LFM3_LM_ACC_ROW(a2.z, 10);
+            LFM3_LM_ACC_ROW(a2.w, 11);
+        }
+        if (M > 12) {
+            LFM3_LM_ACC_ROW(a3.x, 12);
+            LFM3_LM_ACC_ROW(a3.y, 13);
+            LFM3_LM_ACC_ROW(a3.z, 14);
+            LFM3_LM_ACC_ROW(a3.w, 15);
+        }
+    }
+    #undef LFM3_LM_ACC_ROW
+
+    a0 = simd_sum(a0);
+    if (M > 4)  a1 = simd_sum(a1);
+    if (M > 8)  a2 = simd_sum(a2);
+    if (M > 12) a3 = simd_sum(a3);
+
+    threadgroup float4 sg_v[4][4]; // [chunk 0..3][sg 0..3]
+    if (lane == 0) {
+        sg_v[0][sg] = a0;
+        sg_v[1][sg] = a1;
+        sg_v[2][sg] = a2;
+        sg_v[3][sg] = a3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0 && int(lane) < M) {
+        const int m = int(lane);
+        const int chunk = m >> 2;
+        const int elem = m & 3;
+        const int base_r = int(tgid) * 4;
+        float v0 = sg_v[chunk][0][elem];
+        float v1 = sg_v[chunk][1][elem];
+        float v2 = sg_v[chunk][2][elem];
+        float v3 = sg_v[chunk][3][elem];
+        float bv = v0; int bi = base_r + 0;
+        if (v1 > bv) { bv = v1; bi = base_r + 1; }
+        if (v2 > bv) { bv = v2; bi = base_r + 2; }
+        if (v3 > bv) { bv = v3; bi = base_r + 3; }
+        pairs[m * p.num_pairs + int(tgid)] = ArgmaxPair{ bv, bi };
+    }
+}
+
+// Batched final argmax reduction for M rows (no DecState mutation).
+// Grid: (1, M, 1), Threads: (256, 1, 1)
+kernel void argmax_reduce_batch(
+    device const ArgmaxPair *pairs [[buffer(0)]], // [M, num_pairs]
+    device int              *out_tokens [[buffer(1)]], // [M]
+    constant int &num_pairs        [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const int m = int(tgid.y);
+    device const ArgmaxPair *row_pairs = pairs + m * num_pairs;
+
+    float bv = -INFINITY;
+    int bi = 0;
+    for (int i = int(tid); i < num_pairs; i += 256) {
+        ArgmaxPair p = row_pairs[i];
+        if (p.val > bv || (p.val == bv && p.idx < bi)) {
+            bv = p.val;
+            bi = p.idx;
+        }
+    }
+
+    for (uint off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(bv, off);
+        int oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+
+    threadgroup float sg_val[8];
+    threadgroup int sg_idx[8];
+    if (lane == 0) {
+        sg_val[sg] = bv;
+        sg_idx[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float best_v = sg_val[0];
+        int best_i = sg_idx[0];
+        for (int i = 1; i < 8; ++i) {
+            if (sg_val[i] > best_v || (sg_val[i] == best_v && sg_idx[i] < best_i)) {
+                best_v = sg_val[i];
+                best_i = sg_idx[i];
+            }
+        }
+        out_tokens[m] = best_i;
     }
 }

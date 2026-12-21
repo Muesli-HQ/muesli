@@ -4,6 +4,7 @@ import MLX
 import Testing
 @testable import LFM3Metal
 @testable import MuesliNativeApp
+@testable import PromptLookupDecoding
 
 private func lfm3CurrentPhysFootprintMB() -> Double {
     var info = task_vm_info_data_t()
@@ -130,8 +131,9 @@ struct LFM3MetalTests {
 
     @Test func benchmarkMetalOnlyWhenEnabled() async throws {
         guard ProcessInfo.processInfo.environment["MUESLI_RUN_LFM3_METAL_BENCH"] == "metal" else { return }
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/muesli/models/postproc-lfm25-cleanup-v12")
+        let dir = ProcessInfo.processInfo.environment["MUESLI_LFM3_MODEL_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".cache/muesli/models/postproc-lfm25-cleanup-v12")
         try #require(FileManager.default.fileExists(atPath: dir.appendingPathComponent("model.safetensors").path))
         let slot = try #require(CleanupModelSlot.slot(id: CleanupModelSlot.proLFMID))
         let release = CleanupModelInstallation.installedRelease(for: slot, in: dir) ?? slot.bundled
@@ -259,6 +261,107 @@ struct LFM3MetalTests {
             totalDecodeMs, totalOutTok, totalDecodeMs / Double(max(totalOutTok, 1)),
             Double(totalOutTok) / max(totalDecodeMs / 1000.0, 0.0001),
             totalWallMs
+        ))
+    }
+
+    @Test func benchmarkPLDParityWhenEnabled() async throws {
+        guard ProcessInfo.processInfo.environment["MUESLI_RUN_LFM3_METAL_BENCH"] == "pld" else { return }
+        let dir = ProcessInfo.processInfo.environment["MUESLI_LFM3_MODEL_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".cache/muesli/models/postproc-lfm25-cleanup-v12")
+        try #require(FileManager.default.fileExists(atPath: dir.appendingPathComponent("model.safetensors").path))
+
+        let tokenizer = try await CleanupHFTokenizerLoader().load(from: dir)
+        let engine = try LFM3MetalEngine(directory: dir)
+        let model = CleanupMLXEvaluation.Model.lfm3
+        var stops: [Int] = []
+        if let stopID = tokenizer.convertTokenToId(model.stop) { stops.append(stopID) }
+        if !stops.contains(engine.eosTokenID) { stops.append(engine.eosTokenID) }
+
+        let pA = tokenizer.encode(text: model.prompt("A", context: nil), addSpecialTokens: false)
+        let pB = tokenizer.encode(text: model.prompt("B", context: "Slack"), addSpecialTokens: false)
+        var staticPrefix = 0
+        while staticPrefix < pA.count && staticPrefix < pB.count && pA[staticPrefix] == pB[staticPrefix] {
+            staticPrefix += 1
+        }
+
+        // Warmup (fills prefix cache)
+        let warmIds = tokenizer.encode(text: model.prompt("Hello.", context: nil), addSpecialTokens: false)
+        _ = try engine.generate(promptTokens: warmIds, stopTokenIDs: stops, maxTokens: 16, cachePrefixLength: staticPrefix)
+        let memBaseline = lfm3CurrentPhysFootprintMB()
+
+        var baseDecodeMs = 0.0
+        var pldDecodeMs = 0.0
+        var totalTokens = 0
+        var totalPasses = 0
+        var totalProposed = 0
+        var totalAccepted = 0
+        var peakMem = memBaseline
+        var exactMatches = 0
+
+        let disabledConfig = PromptLookupConfig(maxDraftTokens: 0)
+        let activeConfig = CleanupMetalEvaluation.resolvedPLDConfig()
+        let pldSamples = Self.sampleInputs + [
+            ("asr_punct", "So basically I wanted to check if we can ship the Metal cleanup update tomorrow morning after the CI checks go green, and also let me know if we need to update the Sparkle appcast before cutting the preprod build.", "Slack"),
+            ("asr_long", "Okay, so quick update on the voice pipeline work from today. We finished wiring the reusable Prompt Lookup Decoding module into both LFM3 1.7B and Qwen3.5 0.8B and 2B Metal engines, so every cleanup tier can speculate copied spans directly from the ASR transcript without loading any separate draft model. We also verified exact greedy parity across short, medium, technical, and long multi-paragraph dictations, and added adaptive throttling so non-copying tasks like Quill rewrites automatically fall back to single-token decode.", "Mail"),
+        ]
+        for sample in pldSamples {
+            let promptIds = tokenizer.encode(text: model.prompt(sample.text, context: sample.context), addSpecialTokens: false)
+            let draftIds = tokenizer.encode(text: sample.text, addSpecialTokens: false)
+
+            let base = try engine.generate(
+                promptTokens: promptIds,
+                stopTokenIDs: stops,
+                maxTokens: 1024,
+                cachePrefixLength: staticPrefix,
+                draftSourceTokens: [],
+                pldConfig: disabledConfig
+            )
+            let pld = try engine.generate(
+                promptTokens: promptIds,
+                stopTokenIDs: stops,
+                maxTokens: 1024,
+                cachePrefixLength: staticPrefix,
+                draftSourceTokens: draftIds,
+                pldConfig: activeConfig
+            )
+            let baseText = tokenizer.decode(tokenIds: base.tokens, skipSpecialTokens: false)
+            let pldText = tokenizer.decode(tokenIds: pld.tokens, skipSpecialTokens: false)
+            let matched = (pld.tokens == base.tokens && pld.stopReason == base.stopReason)
+            if matched { exactMatches += 1 }
+            #expect(pld.tokens == base.tokens, "LFM3 PLD token mismatch on '\(sample.label)': base='\(baseText)' vs pld='\(pldText)'")
+            #expect(pld.stopReason == base.stopReason)
+
+            peakMem = max(peakMem, lfm3CurrentPhysFootprintMB())
+            baseDecodeMs += base.decodeSeconds * 1000
+            pldDecodeMs += pld.decodeSeconds * 1000
+            totalTokens += pld.tokens.count
+            if let st = pld.pldStats {
+                totalPasses += st.verifyPasses
+                totalProposed += st.proposedDraftTokens
+                totalAccepted += st.acceptedDraftTokens
+            }
+            let speedup = base.decodeSeconds / max(pld.decodeSeconds, 1e-6)
+            print(String(
+                format: "[PLD-lfm3] %-9@ | out=%3d | base=%6.1fms pld=%6.1fms (%.2fx) | tok/pass=%.2f acc=%.0f%% | exact=%@",
+                sample.label, pld.tokens.count,
+                base.decodeSeconds * 1000, pld.decodeSeconds * 1000, speedup,
+                pld.pldStats?.tokensPerPass ?? 1.0,
+                (pld.pldStats?.acceptanceRate ?? 0.0) * 100.0,
+                matched ? "YES" : "NO"
+            ))
+        }
+
+        let overallSpeedup = baseDecodeMs / max(pldDecodeMs, 0.001)
+        let baseTokS = Double(totalTokens) / max(baseDecodeMs / 1000.0, 1e-6)
+        let pldTokS = Double(totalTokens) / max(pldDecodeMs / 1000.0, 1e-6)
+        print(String(
+            format: "[PLD-lfm3 SUMMARY] exact=%d/%d | tokens=%d | base=%.1fms (%.1f tok/s) -> pld=%.1fms (%.1f tok/s, %.2fx) | tok/pass=%.2f acc=%.1f%% | mem: base=%.1fMB peak=%.1fMB (+%.1fMB)",
+            exactMatches, pldSamples.count, totalTokens,
+            baseDecodeMs, baseTokS, pldDecodeMs, pldTokS, overallSpeedup,
+            Double(totalTokens) / Double(max(totalPasses, 1)),
+            Double(totalAccepted) / Double(max(totalProposed, 1)) * 100.0,
+            memBaseline, peakMem, peakMem - memBaseline
         ))
     }
 }

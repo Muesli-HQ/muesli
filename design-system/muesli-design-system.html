@@ -483,6 +483,20 @@
   .notch-wave { width:16px; height:14px; background:repeating-linear-gradient(90deg,var(--accent) 0 1px,transparent 1px 3px); }
   .notch-stop { display:grid; place-items:center; width:20px; height:22px; }
   .notch-cancel { display:grid; place-items:center; width:22px; height:22px; border-radius:50%; background:#242424; }
+  .dictation-pills { display:flex; align-items:center; gap:28px; flex-wrap:wrap; }
+  .dictation-pills figure { margin:0; display:flex; flex-direction:column; align-items:center; }
+  .dictation-pill { position:relative; box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; height:22px; border:1px solid rgba(255,255,255,.14); border-radius:11px; color:#fff; }
+  .dictation-pill-label { font-size:11px; color:var(--text-secondary); margin-top:6px; text-align:center; }
+  .voice-dots { display:flex; align-items:center; gap:2.5px; height:14px; }
+  .voice-dots i { display:block; width:2.5px; height:2.5px; border-radius:1.25px; background:currentColor; opacity:.35; }
+  .voice-dots i.v { background:#89B4FA; opacity:1; }
+  .dictation-pill .pill-cancel { position:absolute; left:7px; width:10px; height:10px; display:grid; place-items:center; font-size:9px; line-height:1; opacity:.45; }
+  .dictation-pill .pill-finish { position:absolute; right:4px; width:14px; height:14px; display:grid; place-items:center; border-radius:50%; background:#fff; font-size:8px; font-weight:800; line-height:1; }
+  .notch-plain-left { position:relative; width:78px; display:flex; align-items:center; justify-content:center; }
+  .notch-plain-right { position:relative; width:78px; display:flex; align-items:center; }
+  .notch-target { position:absolute; top:0; bottom:0; width:28px; display:grid; place-items:center; outline:1px dashed rgba(255,255,255,.35); outline-offset:-1px; }
+  .notch-plain-cancel { width:22px; height:22px; display:grid; place-items:center; border-radius:50%; background:linear-gradient(rgba(255,255,255,.16),rgba(255,255,255,.06)); box-shadow:inset 0 0 0 .5px rgba(255,255,255,.12); font-size:9px; }
+  .notch-plain-finish { width:14px; height:14px; display:grid; place-items:center; border-radius:50%; background:#fff; color:#000; font-size:8px; font-weight:800; }
   .clearance-demo { display:grid; place-items:center; width:32px; height:32px; border:1px dashed var(--transcribing); color:var(--transcribing); font-size:9px; }
   .demo-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
   .demo-row .push-right { margin-left:auto; }
@@ -673,18 +687,18 @@
   <div class="component-preview"><span style="font-size:14px">Chat</span> <span style="font-size:11px;font-weight:600;color:#fff;background:#2861C7;border-radius:999px;padding:1px 5px">New</span></div>
   <p class="pattern-note">A small static badge marks a major feature introduced in 0.8.6: Chat, Time Turner, Granola import, AutoType, live dictation or App Formatting. The native fill follows the saved accent, deepening pale colors for at least 4.5:1 contrast with white text (also in Ultra Dark). Each badge disappears after that feature is used and stays dismissed across launches; viewing the page or tour does not dismiss it. No pulse, shadow or separate click target.</p>
   <h3>Indicator iconography and states</h3>
-  <p class="pattern-note">Source-audited against origin/main at <code>e1b52117</code>, October 31, 2026. These are static browser specimens. Validate native rendering, motion, and pointer behavior in the app before treating them as pixel-accurate screenshots.</p>
+  <p class="pattern-note">Source-audited against origin/main at <code>e1b52117</code>, October 31, 2026; plain dictation rows updated for the solid pill and voice dots (PR #891). These are static browser specimens. Validate native rendering, motion, and pointer behavior in the app before treating them as pixel-accurate screenshots.</p>
   <table>
     <tr><th>Surface / state</th><th>Current native presentation</th></tr>
     <tr><td>Classic idle</td><td>MenuBarIconRenderer resting mark; optional compact hotkey cue. Hover reveals the configured start prompt.</td></tr>
     <tr><td>Minimal idle</td><td>A resting grip; hover reveals the shortcut pill. The same active capsule renderer is used while recording.</td></tr>
-    <tr><td>Preparing / waiting</td><td>Five procedural standing bars with a timed waiting animation. This is not microphone amplitude.</td></tr>
-    <tr><td>Recording dictation</td><td>Five standing bars driven by smoothed microphone amplitude. Left cancel area and right stop square.</td></tr>
+    <tr><td>Preparing / waiting</td><td>Plain dictation: nine silent dots whose opacity breathes between 20% and 50%, never speech-like. Other work: five procedural standing bars. Neither is microphone amplitude.</td></tr>
+    <tr><td>Recording dictation</td><td>Nine voice dots driven by smoothed microphone amplitude, blue where speech is heard. Holding shows dots only; hands-free adds a left cancel ✕ and a right finish check disc. Other work keeps five standing bars, a left cancel area and a right stop square.</td></tr>
     <tr><td>Recording meeting, floating</td><td>Standing bars with explicit xmark discard and stop.fill buttons. The waveform body is draggable; clicking it does not stop a meeting.</td></tr>
-    <tr><td>Transcribing</td><td>wand.and.sparkles with the current title; repeating wiggle on macOS 15+. Quill instruction progress uses its feather and spinner.</td></tr>
-    <tr><td>Notch recording</td><td>Seven standing bars; hands-free mode uses a 15-sample scrolling waveform. Reduce Motion uses standing bars and a slower update cadence.</td></tr>
+    <tr><td>Transcribing</td><td>Plain dictation keeps the take's recording width (64×22pt held, 100×22pt hands-free) and dots while a soft highlight sweeps across them. Other work: wand.and.sparkles with the current title; repeating wiggle on macOS 15+. Quill instruction progress uses its feather and spinner.</td></tr>
+    <tr><td>Notch recording</td><td>Plain dictation: the muesli mark on the left, seven voice dots on the right; hands-free adds cancel and finish at the outer edges. Other work: seven standing bars; hands-free mode uses a 15-sample scrolling waveform. Reduce Motion uses standing bars and a slower update cadence.</td></tr>
     <tr><td>Notch meeting controls</td><td>xmark discard in the left wing; pause.fill / play.fill and stop.fill in the right wing. Paused content shows pause.fill.</td></tr>
-    <tr><td>Notch processing / outcome</td><td>Mini progress indicator while active; circle.fill for success or exclamationmark.triangle.fill for failure.</td></tr>
+    <tr><td>Notch processing / outcome</td><td>Plain dictation keeps its dots and runs the processing sweep. Otherwise a mini progress indicator while active; circle.fill for success or exclamationmark.triangle.fill for failure.</td></tr>
   </table>
   <h3 id="brand-assets">Official brand assets</h3>
   <p class="section-desc">Use the supplied artwork from <a href="https://muesli.works/brand">muesli.works/brand</a>. The waveform geometry, lowercase lettering, spacing, and proportions are already built into the files. All previews below load local assets and work offline.</p>
@@ -746,22 +760,32 @@
 <!-- 5. FLOATING INDICATOR -->
 <section class="page-break">
   <h2><span class="num">05</span> Floating Indicator</h2>
-  <p class="section-desc">Classic and Minimal floating surfaces share the active capsule. Notch has its own SwiftUI renderer. The approved brand logo is separate from these audio visualizations.</p>
+  <p class="section-desc">Classic and Minimal floating surfaces share the active capsule. Notch has its own SwiftUI renderer. Plain dictation (not Quill, Computer Use, meetings or dictation over a meeting) uses a solid pill with voice dots from key press to dismissal; other work keeps the glass pill and standing bars. The approved brand logo is separate from these audio visualizations.</p>
   <h3>Geometry and appearance</h3>
   <table>
     <tr><th>State</th><th>Current implementation</th></tr>
-    <tr><td>Classic idle</td><td>44×28pt; hover width is measured from the prompt and hotkey. Hover height is 36pt.</td></tr>
+    <tr><td>Classic idle</td><td>44×28pt on the solid surface, mark in the surface's readable ink; hover width fits the icon and prompt tightly with symmetric padding (no fixed minimum floor). Hover height is 36pt.</td></tr>
     <tr><td>Minimal idle</td><td>40pt-high window sized to the shortcut pill; only the visible grip/pill is interactive.</td></tr>
-    <tr><td>Preparing</td><td>76×22pt, waiting bars, immediate transition.</td></tr>
-    <tr><td>Recording</td><td>76×22pt normally. Cursor-insertion-stopped feedback widens to fit its title.</td></tr>
+    <tr><td>Preparing</td><td>Plain dictation: the recording size below with waiting dots, as long as the microphone takes. Other work: 76×22pt with waiting bars; “Connecting…” (116×22pt) 0.6s after the pill first appears, or at once if startup becomes pending later. Immediate transition.</td></tr>
+    <tr><td>Recording</td><td>Plain dictation: 76×22pt for both hold (7 voice dots) and hands-free (cancel, 7 voice dots optically shifted left by 2.5pt, finish); controls fade in place over 0.12s without resizing. Other work: 76×22pt. Cursor-insertion-stopped feedback widens to its title plus 54pt.</td></tr>
     <tr><td>Dictating during a meeting</td><td>28pt-high, content-sized row: “Dictating”, a red meeting-recording dot (pause symbol when paused), live waveform and separate finish/cancel actions. Stopped live-insertion warnings take precedence. Notch keeps its waveform and two-wing layout.</td></tr>
-    <tr><td>Transcribing</td><td>Measured title width and 32pt height; instruction transcript mode has separate sizing.</td></tr>
+    <tr><td>Transcribing</td><td>Plain dictation: stays 76×22pt with the processing sweep while hands-free controls fade out in place and the dots glide back to centre. Other work: measured title width and 32pt height; instruction transcript mode has separate sizing.</td></tr>
     <tr><td>Loading / notices</td><td>Message-dependent widths, 36pt high; use the dedicated loading/notice path.</td></tr>
-    <tr><td>Surface</td><td>NSVisualEffectView hudWindow material, withinWindow blending, with a separate tint layer.</td></tr>
-    <tr><td>Tint</td><td>Idle 1e1e2e at 44% / 72% on hover; preparing and transcribing 62%; recording uses the configured recording color at 85%.</td></tr>
-    <tr><td>Window alpha</td><td>Idle 0.90; hovered idle and active states 1.0.</td></tr>
-    <tr><td>Border</td><td>White 22% idle, 14% hovered idle, 16% preparing/recording/transcribing.</td></tr>
+    <tr><td>Surface</td><td>Solid: the recording color at 100%, no material, for plain dictation and the Classic idle pill, inside a nonactivating panel joining all spaces and applications so it stays visible over full-screen spaces even when a muesli window is open. Otherwise NSVisualEffectView hudWindow material, withinWindow blending, with a separate tint layer.</td></tr>
+    <tr><td>Tint</td><td>Glass only. Minimal idle 1e1e2e at 44% / 72% on hover; preparing and transcribing 62%; recording uses the configured recording color at 85%.</td></tr>
+    <tr><td>Window alpha</td><td>Glass idle 0.90; solid, hovered idle and active states 1.0.</td></tr>
+    <tr><td>Border</td><td>1pt white: 14% on the solid surface. Glass: 22% idle, 14% hovered idle, 16% preparing/recording/transcribing.</td></tr>
+    <tr><td>Marks on the solid surface</td><td>White marks and #89B4FA speech when white reaches 4.5:1 (Default, Blue), #1E1E2E when it reaches 4.5:1 (Amber, Green, Pink), and pure black or white otherwise (pure black on Red and Purple). Speech stays blue only when the mark is white and blue reaches 3:1. Cancel (45%) and silent dots (35%) strengthen to 3:1; Classic idle hotkey cue (78%), hover prompt (75%) and plain-pill message text (92%) strengthen to 4.5:1. Derived once per saved color, never while drawing.</td></tr>
   </table>
+  <div class="component-preview">
+    <div class="dictation-pills">
+      <figure><div class="dictation-pill" role="img" aria-label="Hold dictation pill, 76 by 22 points, seven voice dots" style="width:76px;background:#1e1e2e"><span class="voice-dots" aria-hidden="true"><i></i><i class="v" style="height:5px"></i><i class="v" style="height:10px"></i><i class="v" style="height:14px"></i><i class="v" style="height:11px"></i><i class="v" style="height:6px"></i><i></i></span></div><figcaption class="dictation-pill-label">Hold · 76×22</figcaption></figure>
+      <figure><div class="dictation-pill" role="img" aria-label="Hands-free dictation pill, 76 by 22 points, cancel, seven voice dots and finish" style="width:76px;background:#1e1e2e"><span class="pill-cancel" aria-hidden="true">✕</span><span class="voice-dots" aria-hidden="true" style="transform:translateX(-2.5px)"><i></i><i class="v" style="height:6px"></i><i class="v" style="height:11px"></i><i class="v" style="height:13px"></i><i class="v" style="height:8px"></i><i class="v" style="height:4px"></i><i></i></span><span class="pill-finish" aria-hidden="true" style="color:#1e1e2e">✓</span></div><figcaption class="dictation-pill-label">Hands-free · 76×22</figcaption></figure>
+      <figure><div class="dictation-pill" role="img" aria-label="Processing pill, 76 by 22 points, a highlight sweeping across the dots" style="width:76px;background:#1e1e2e"><span class="voice-dots" aria-hidden="true"><i style="height:2.5px;opacity:.3"></i><i style="height:3.4px;opacity:.55"></i><i style="height:4.4px;opacity:.82"></i><i style="height:5px;opacity:1"></i><i style="height:4.4px;opacity:.82"></i><i style="height:3.4px;opacity:.55"></i><i style="height:2.5px;opacity:.3"></i></span></div><figcaption class="dictation-pill-label">Processing</figcaption></figure>
+      <figure><div class="dictation-pill" role="img" aria-label="Hold dictation pill on a light amber recording color with near-black dots" style="width:76px;background:#f59e0b;color:#1e1e2e"><span class="voice-dots" aria-hidden="true"><i></i><i style="height:5px;opacity:1"></i><i style="height:10px;opacity:1"></i><i style="height:14px;opacity:1"></i><i style="height:11px;opacity:1"></i><i style="height:6px;opacity:1"></i><i></i></span></div><figcaption class="dictation-pill-label">Light accent</figcaption></figure>
+    </div>
+  </div>
+  <p class="pattern-note">Plain dictation specimens at 1×. The held pill ignores clicks (Esc cancels). Hands-free, the left 30pt cancels and the rest of the pill finishes; right-click and Option-click cancel. Cancel is a 7pt semibold ✕ in a 10pt frame 6pt from the left. Finish is a 14pt disc in the mark color (white, or #1E1E2E on a light accent) 4pt from the right with the check in the recording color. The seven dots shift left by 2.5pt while hands-free controls are visible to sit optically centred between the thin cancel glyph and filled finish disc.</p>
   <div class="component-preview" style="display:flex;align-items:center;min-height:60px">
     <div role="img" aria-label="Dictating while meeting recording, with waveform, finish and cancel controls" style="box-sizing:border-box;height:28px;border:1px solid rgba(255,255,255,.16);border-radius:14px;background:#252532;color:#fff;display:inline-flex;align-items:center;padding-left:8px">
       <div style="font-size:10px;font-weight:600;white-space:nowrap">Dictating</div><div aria-hidden="true" style="width:20px;text-align:center;color:#ef4444;font-size:10px">●</div>
@@ -770,10 +794,21 @@
     </div>
   </div>
   <p class="pattern-note">Illustrative overlap state; native controls provide the actual symbols, hit targets and adaptive presentation.</p>
+  <h3>Voice dots (plain dictation)</h3>
+  <table>
+    <tr><th>Property</th><th>Source value</th></tr>
+    <tr><td>Count</td><td>7 on both the pill and the notch (fewer if a notch wing is narrower)</td></tr>
+    <tr><td>Dot width / spacing</td><td>2.5pt / 2.5pt, fully rounded</td></tr>
+    <tr><td>Silence</td><td>Level ≤ 0.06: a 2.5pt dot starting at 35% in the mark color (strengthened to at least 3:1 on colored accents)</td></tr>
+    <tr><td>Speech</td><td>2.5 + 11.5 × level pt (14pt at most), 100%, #89B4FA (or the mark color on a light accent); level uses a perceptual -58dB to -14dB gamma-1.5 curve (<code>voiceAmplitude</code>) feeding a 2-frame averaged right-to-left scrolling history (standing envelope under Reduce Motion)</td></tr>
+    <tr><td>Waiting</td><td>Silent height; opacity follows the waiting wave, clamped to 20–50%; held at 35% under Reduce Motion</td></tr>
+    <tr><td>Processing sweep</td><td>A highlight h glides out and back every 1.1s: height 2.5 + 2.5h pt, opacity 30% + 70%·h; held at h = 0.4 under Reduce Motion</td></tr>
+    <tr><td>Easing</td><td>Live scrolling dots move 45% of the way to their target per 30Hz frame; waiting and processing move 35%; Reduce Motion draws the target itself and snaps the hands-free offset</td></tr>
+  </table>
   <h3>Standing waveform dynamics</h3>
   <table>
     <tr><th>Property</th><th>Source value</th></tr>
-    <tr><td>Floating bar count</td><td>5</td></tr>
+    <tr><td>Floating bar count</td><td>5 (meetings, Quill, Computer Use)</td></tr>
     <tr><td>Bar width / spacing</td><td>3pt / 3pt, scaled down if bounds are too narrow</td></tr>
     <tr><td>Height</td><td>3 + 11 × amplitude pt, capped by available height (3–14pt at full size)</td></tr>
     <tr><td>Standing envelope</td><td>[0.6, 0.85, 1.0, 0.85, 0.6]; interpolated for other bar counts</td></tr>
@@ -784,8 +819,19 @@
     <tr><td>Stop square</td><td>6×6pt, White 85%, 1pt radius; dictation only</td></tr>
   </table>
   <h3>Transitions and controls</h3>
-  <p class="pattern-note">Preparing and preparing-to-recording transitions are immediate. Idle hover uses 0.24s in / 0.20s out. Other idle transitions use 0.18s; other active transitions use 0.16s. Meeting actions use explicit buttons: discard and stop in the floating capsule; discard, pause/resume, and stop in the notch.</p>
+  <p class="pattern-note">Preparing and preparing-to-recording transitions are immediate; plain dictation stays 76×22pt and its controls fade in and out in place over 0.12s. Idle hover uses 0.24s in / 0.20s out. Other idle transitions use 0.18s; other active transitions use 0.16s. The pill fades in over 0.09s. A finished plain pill fades over 0.16s while shrinking to 94% (no shrink under Reduce Motion). Meeting actions use explicit buttons: discard and stop in the floating capsule; discard, pause/resume, and stop in the notch.</p>
   <p class="pattern-note">Sources: <code>FloatingIndicatorController.swift</code>, <code>IndicatorWaveformDynamics.swift</code>, <code>NotchIndicatorController.swift</code>, <code>RecordingIndicatorStylePicker.swift</code>. The separate <code>MWaveformIcon.swift</code> retains 5/7/9/11/13-bar static presets for native UI contexts; these are not the approved logo files.</p>
+  <h3>Dictation feedback cards</h3>
+  <table>
+    <tr><th>State</th><th>Current implementation</th></tr>
+    <tr><td>Copied</td><td>Confirmed text targets (text fields, editable muesli inputs, focused terminal windows, spreadsheet cells) paste and restore the clipboard. Confirmed non-text targets (controls, Finder's desktop, non-editable muesli views) skip the paste and keep the words on the clipboard. Ambiguous targets still dispatch paste while keeping the dictation on the clipboard and showing the card. A refused paste shows it too. 112×28pt chip on the solid surface: check in the voice colour, “Copied” at 12pt, and a recent-dictations button when History has entries (84pt wide without). A 28pt-high preview bubble above at 12pt, at most 260pt wide, with a dismiss ✕ that closes the whole card. Stays 5s, pauses while hovered, fades over 0.16s.</td></tr>
+    <tr><td>Recent dictations menu</td><td>260pt wide: 11pt uppercase heading, 32pt rows at 13pt with 11pt ages; a row copies its dictation again.</td></tr>
+    <tr><td>Hold hint</td><td>A clean quick tap of the dictation key (bare key or hold-to-talk combination, no other key, click or scroll in between). 272×72pt card: 20pt key badge, “Hold &lt;key&gt; while you speak” at 13pt semibold, “Let go when you're done and your words get typed.” at 12pt. 3s, at most once a minute.</td></tr>
+    <tr><td>Didn't catch that</td><td>A dictation without words widens the plain pill to 128×22pt with the message at 12pt for 1.5s; a 0.36s shake, none under Reduce Motion.</td></tr>
+    <tr><td>Targets and colour</td><td>Every card action has a 28pt hit region; menu rows are 32pt. Cards use the pill's surface, border and mark colours, derived once per surface. They never take keyboard focus; a new dictation dismisses them.</td></tr>
+    <tr><td>Notch</td><td>The same messages as statuses titled “Copied”, “Tip” and “Dictation”, without the menu. Copied shows a check instead of a spinner; the tip and “Didn't catch that” show none.</td></tr>
+  </table>
+  <p class="pattern-note">Sources: <code>IndicatorCardPanel.swift</code>, <code>PasteTargetProbe.swift</code>, <code>HoldHintThrottle.swift</code>, <code>HotkeyMonitor.swift</code>.</p>
 </section>
 
 <!-- 6. COMPONENTS -->
@@ -1015,9 +1061,10 @@
     <tr><th>Context</th><th>Duration</th><th>Easing</th></tr>
     <tr><td>Hover state changes (buttons, cards)</td><td>0.15s</td><td>easeInOut</td></tr>
     <tr><td>Indicator state transitions</td><td>0 / 0.16 / 0.18s</td><td>Preparing is immediate; other transitions use easeInEaseOut</td></tr>
+    <tr><td>Plain dictation pill</td><td>0.09s in, 0.12s controls, 0.16s out</td><td>Fade in easeOut; finished pill fades easeIn while shrinking to 94%. Reduce Motion drops the shrink and snaps the hands-free dot offset</td></tr>
     <tr><td>Onboarding page navigation</td><td>0.20s</td><td>easeInOut</td></tr>
     <tr><td>Permission grant animation</td><td>0.25s</td><td>easeInOut</td></tr>
-    <tr><td>Standing waveform update</td><td>30Hz</td><td>Audio smoothing or procedural waiting phase; see section 05</td></tr>
+    <tr><td>Standing waveform / voice dot update</td><td>30Hz</td><td>Audio smoothing, waiting phase or processing sweep, eased 35% per frame; drawn at target under Reduce Motion; see section 05</td></tr>
     <tr><td>Stat number transitions</td><td>System default</td><td>.numericText()</td></tr>
   </table>
 
@@ -1025,8 +1072,9 @@
   <table>
     <tr><th>Element</th><th>Click</th><th>Right-click</th><th>Option+click</th><th>Drag</th></tr>
     <tr><td>Indicator (idle)</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>Reposition</td></tr>
-    <tr><td>Indicator (recording)</td><td>Stop & save</td><td>&mdash;</td><td>&mdash;</td><td>Reposition</td></tr>
-    <tr><td>Indicator (toggle)</td><td>Left=discard, Right=save</td><td>Discard</td><td>Discard</td><td>Reposition</td></tr>
+    <tr><td>Indicator (holding to dictate)</td><td>&mdash; (Esc cancels)</td><td>&mdash;</td><td>&mdash;</td><td>Reposition</td></tr>
+    <tr><td>Indicator (hands-free dictation)</td><td>Left 30pt = cancel, rest = finish</td><td>Cancel</td><td>Cancel</td><td>Reposition</td></tr>
+    <tr><td>Notch (hands-free dictation)</td><td>Mark = Home; cancel and finish in their own 28pt full-height targets</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td></tr>
     <tr><td>Indicator (meeting)</td><td>Explicit discard / stop buttons; body does not stop</td><td>Surface-specific menu</td><td>Discard callback</td><td>Reposition floating body</td></tr>
     <tr><td>Meeting card</td><td>Select</td><td>Move to folder</td><td>&mdash;</td><td>&mdash;</td></tr>
     <tr><td>Folder row</td><td>Filter</td><td>Rename / Delete</td><td>&mdash;</td><td>&mdash;</td></tr>
@@ -1159,7 +1207,23 @@
   <div class="component-preview demo-row"><span>Correction and meeting notifications</span><span class="notification-dismiss" role="img" aria-label="Dismiss button specimen"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></span></div>
   <p class="pattern-note">Production uses an image-only SF Symbol xmark at 10pt medium in a 22pt circular NSButton. Do not use a text multiplication sign: its baseline shifts the mark down. The accessibility label and tooltip are Dismiss. Native 1×/2× rendering was verified; this SVG is only a browser specimen.</p>
 
+  <h3>Plain dictation notch</h3>
+  <div class="component-preview preview-scroll">
+    <div class="notch-schematic" role="img" aria-label="Hands-free dictation notch: cancel and the muesli mark in the left wing, camera gap, voice dots and finish in the right wing; dashed outlines mark the 28-point cancel and finish targets">
+      <div class="notch-demo"><div class="notch-plain-left"><span class="notch-target" style="left:2px"><span class="notch-plain-cancel">✕</span></span><img src="assets/brand/muesli-icon-white.svg" width="16" height="16" alt=""></div><div class="notch-camera"></div><div class="notch-plain-right"><span class="voice-dots" aria-hidden="true" style="margin-left:12px"><i></i><i class="v" style="height:6px"></i><i class="v" style="height:10px"></i><i class="v" style="height:13px"></i><i class="v" style="height:8px"></i><i class="v" style="height:4px"></i><i></i></span><span class="notch-target" style="right:2px"><span class="notch-plain-finish">✓</span></span></div></div>
+    </div>
+  </div>
+  <table>
+    <tr><th>Region</th><th>Behavior</th></tr>
+    <tr><td>Left wing</td><td>The muesli mark (16pt) at the wing's centre opens Home. Hands-free adds cancel: a 22pt circle drawn in a 28pt-wide, full-height target 2pt from the outer edge. Home's target starts where cancel's ends, so the two never overlap. Held dictation shows the mark only.</td></tr>
+    <tr><td>Right wing</td><td>Seven voice dots (white, blue for speech; waiting breath and processing sweep as on the pill). Hands-free adds finish: a 14pt white disc with a black check in a 28pt-wide, full-height target 2pt from the outer edge; the dots glide aside to end where that target starts.</td></tr>
+    <tr><td>Crowded wing</td><td>Cancel stays in the wing's menu; finish fills the right wing.</td></tr>
+    <tr><td>Edge light</td><td>The recording color, or the default accent blue while the recording color is the default 1e1e2e.</td></tr>
+  </table>
+  <p class="pattern-note">Statuses and insertion stops keep the labelled layout below. The plain layout appears exactly when the floating pill uses its solid surface, so both surfaces agree.</p>
+
   <h3>Centered Single-Line Notch</h3>
+  <p class="pattern-note">The labelled layout used outside plain dictation, for example by Quill, Computer Use, statuses and insertion stops.</p>
   <div class="component-preview preview-scroll">
     <div class="notch-schematic" role="img" aria-label="78-point title wing, camera gap, 78-point control wing, then 32 points freed at the right edge">
       <div class="notch-demo"><div class="notch-left">▥ <strong>Listening</strong></div><div class="notch-camera"></div><div class="notch-right"><span class="notch-wave"></span><span class="notch-stop">■</span><span class="notch-cancel">×</span></div></div><div class="clearance-demo">32pt</div>

@@ -393,12 +393,25 @@ struct OnboardingView: View {
                 }
             }
         case 5:
+            let hasResolvedEnvironmentKey: Bool = {
+                var previewConfig = appState.config
+                previewConfig.openAIAPIKey = ""
+                previewConfig.anthropicAPIKey = ""
+                previewConfig.geminiAPIKey = ""
+                switch summaryBackend {
+                case .openAI: return !MeetingSummaryClient.resolvedOpenAIAPIKey(config: previewConfig).isEmpty
+                case .anthropic: return !MeetingSummaryClient.resolvedAnthropicAPIKey(config: previewConfig).isEmpty
+                case .gemini: return !MeetingSummaryClient.resolvedGeminiAPIKey(config: previewConfig).isEmpty
+                default: return false
+                }
+            }()
             let canContinueSummary = OnboardingFlow.canContinueMeetingSummary(
                 backend: summaryBackend,
                 apiKey: apiKey,
                 isChatGPTAuthenticated: appState.isChatGPTAuthenticated || chatGPTSignInDone,
                 isOpenRouterAuthenticated: appState.isOpenRouterAuthenticated || openRouterSignInDone,
-                claudeCodeAuthStatus: claudeCodeAuthStatus
+                claudeCodeAuthStatus: claudeCodeAuthStatus,
+                hasResolvedEnvironmentKey: hasResolvedEnvironmentKey
             )
             HStack(spacing: MuesliTheme.spacing12) {
                 skipButton {
@@ -2344,6 +2357,10 @@ struct OnboardingView: View {
                     summaryBackend = .anthropic
                     apiKey = ""
                 }
+                providerTab("Gemini", selected: summaryBackend == .gemini) {
+                    summaryBackend = .gemini
+                    apiKey = ""
+                }
                 if ClaudeCodeSummarizer.executableURL(configuredPath: appState.config.claudeCodeExecutablePath) != nil {
                     providerTab("Claude Code", selected: summaryBackend == .claudeCode) {
                         summaryBackend = .claudeCode
@@ -2585,6 +2602,10 @@ struct OnboardingView: View {
                         Text("Use an Anthropic API key for Claude meeting summaries. This is separate from Claude Code sign-in.")
                             .font(MuesliTheme.caption())
                             .foregroundStyle(MuesliTheme.textSecondary)
+                    } else if summaryBackend == .gemini {
+                        Text("Use a Gemini API key from Google AI Studio for meeting summaries and optional Gemini dictation.")
+                            .font(MuesliTheme.caption())
+                            .foregroundStyle(MuesliTheme.textSecondary)
                     }
                     Text("API Key")
                         .font(MuesliTheme.caption())
@@ -2592,7 +2613,9 @@ struct OnboardingView: View {
 
                     PastableSecureField(
                         text: apiKey,
-                        placeholder: summaryBackend == .anthropic ? "sk-ant-api..." : "sk-...",
+                        placeholder: summaryBackend == .anthropic
+                            ? "sk-ant-api..."
+                            : (summaryBackend == .gemini ? "AIza... or AQ..." : "sk-..."),
                         onChange: { apiKey = $0 }
                     )
                     .frame(width: 320, height: 28)

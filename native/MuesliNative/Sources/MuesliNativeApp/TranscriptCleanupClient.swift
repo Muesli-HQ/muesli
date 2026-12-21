@@ -47,6 +47,8 @@ enum TranscriptCleanupClient {
             return OpenAIAPISettings.defaultTextModel
         case .some(.anthropic):
             return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
+        case .some(.gemini):
+            return GeminiAPISettings.defaultTextModel
         case .some(.openRouter):
             return SummaryModelPreset.openRouterModels.first?.id ?? "openrouter/free"
         case .some(.ollama):
@@ -72,6 +74,8 @@ enum TranscriptCleanupClient {
             raw = config.postProcessorOpenAIModel
         case .some(.anthropic):
             raw = config.postProcessorAnthropicModel
+        case .some(.gemini):
+            raw = config.postProcessorGeminiModel
         case .some(.openRouter):
             raw = config.postProcessorOpenRouterModel
         case .some(.ollama):
@@ -101,6 +105,8 @@ enum TranscriptCleanupClient {
             return !MeetingSummaryClient.resolvedOpenAIAPIKey(config: config).isEmpty
         case .some(.anthropic):
             return !MeetingSummaryClient.resolvedAnthropicAPIKey(config: config).isEmpty
+        case .some(.gemini):
+            return !MeetingSummaryClient.resolvedGeminiAPIKey(config: config).isEmpty
         case .some(.openRouter):
             return !resolvedOpenRouterAPIKey(config: config).isEmpty
         case .some(.ollama):
@@ -209,6 +215,18 @@ enum TranscriptCleanupClient {
                 maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens,
                 backend: "Anthropic",
                 workspaceID: MeetingSummaryClient.resolvedAnthropicWorkspaceID(config: config)
+            )
+        case .gemini:
+            let apiKey = MeetingSummaryClient.resolvedGeminiAPIKey(config: config)
+            guard !apiKey.isEmpty else {
+                throw TranscriptCleanupError.missingConfiguration("Gemini transcript cleanup requires an API key.")
+            }
+            return try await cleanWithGemini(
+                apiKey: apiKey,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                model: GeminiAPISettings.normalizedModel(model),
+                maxOutputTokens: maxOutputTokens
             )
         case .openRouter:
             let apiKey = resolvedOpenRouterAPIKey(config: config)
@@ -450,6 +468,35 @@ enum TranscriptCleanupClient {
             return nil
         }
         return url
+    }
+
+    private static func cleanWithGemini(
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        model: String,
+        maxOutputTokens: Int? = nil
+    ) async throws -> String {
+        let request = try GeminiAPIRequest.makeGenerateContent(
+            model: model,
+            apiKey: apiKey,
+            systemInstruction: systemPrompt,
+            contents: [["role": "user", "parts": [["text": userPrompt]]]],
+            maxOutputTokens: maxOutputTokens,
+            timeout: requestTimeout
+        )
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTPResponse(response, data: data, backend: "Gemini")
+        do {
+            guard let text = try GeminiAPIRequest.extractText(from: data), !text.isEmpty else {
+                throw TranscriptCleanupError.emptyResponse("Gemini")
+            }
+            return text
+        } catch let error as TranscriptCleanupError {
+            throw error
+        } catch {
+            throw TranscriptCleanupError.backendFailed(error.localizedDescription)
+        }
     }
 
     private static func cleanWithChatCompletions(

@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import ObjCExceptionBridge
 import Testing
 @testable import MuesliNativeApp
 
@@ -498,5 +500,227 @@ struct BrowserMeetingActivityCollectorTests {
         #expect(initial.first?.isFocused == true)
         #expect(nonMeeting.isEmpty)
         #expect(noDocumentURL.isEmpty)
+    }
+
+    // MARK: - Objective-C ScriptingBridge Exception Boundary
+
+    private final class MockScriptingBridgeBrowser: NSObject {
+        @objc let windows: Any
+        init(windows: Any) {
+            self.windows = windows
+        }
+    }
+
+    private final class MockChromiumWindow: NSObject {
+        @objc let activeTab: Any?
+        init(activeTab: Any?) {
+            self.activeTab = activeTab
+        }
+    }
+
+    private final class MockSafariWindow: NSObject {
+        @objc let currentTab: Any?
+        init(currentTab: Any?) {
+            self.currentTab = currentTab
+        }
+    }
+
+    private final class MockBrowserTab: NSObject {
+        @objc let URL: Any?
+        init(url: Any?) {
+            self.URL = url
+        }
+    }
+
+    private final class ThrowingScriptingBridgeBrowser: NSObject {
+        @objc var windows: Any {
+            NSException(name: .genericException, reason: "Simulated ScriptingBridge failure").raise()
+            return []
+        }
+    }
+
+    @Test("ScriptingBridge bridge catches NSUndefinedKeyException on missing windows key")
+    func scriptingBridgeCatchesMissingWindowsKey() {
+        let bareObject = NSObject()
+        let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+            bareObject,
+            bundleID: "com.google.Chrome"
+        )
+
+        guard case .exception(let name, _) = result else {
+            Issue.record("Expected .exception, got \(result)")
+            return
+        }
+        #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+    }
+
+    @Test("ScriptingBridge bridge catches NSUndefinedKeyException on missing tab key",
+          arguments: ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser"])
+    func scriptingBridgeCatchesMissingTabKey(bundleID: String) {
+        let browser = MockScriptingBridgeBrowser(windows: [NSObject()])
+        let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+            browser,
+            bundleID: bundleID
+        )
+
+        guard case .exception(let name, _) = result else {
+            Issue.record("Expected .exception for \(bundleID), got \(result)")
+            return
+        }
+        #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+    }
+
+    @Test("ScriptingBridge bridge catches NSUndefinedKeyException on missing URL key")
+    func scriptingBridgeCatchesMissingURLKey() {
+        let browser = MockScriptingBridgeBrowser(windows: [MockChromiumWindow(activeTab: NSObject())])
+        let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+            browser,
+            bundleID: "com.google.Chrome"
+        )
+
+        guard case .exception(let name, _) = result else {
+            Issue.record("Expected .exception, got \(result)")
+            return
+        }
+        #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+    }
+
+    @Test("ScriptingBridge bridge catches arbitrary NSException from dynamic getter")
+    func scriptingBridgeCatchesDynamicGetterException() {
+        let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+            ThrowingScriptingBridgeBrowser(),
+            bundleID: "com.apple.Safari"
+        )
+
+        guard case .exception(let name, let reason) = result else {
+            Issue.record("Expected .exception, got \(result)")
+            return
+        }
+        #expect(name == NSExceptionName.genericException.rawValue)
+        #expect(reason.contains("Simulated ScriptingBridge failure"))
+    }
+
+    @Test("ScriptingBridge bridge handles empty windows, NSNull entries, and valid Chrome/Safari tabs")
+    func scriptingBridgeHandlesEmptyNullAndValidTabs() {
+        let emptyResult = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+            MockScriptingBridgeBrowser(windows: []),
+            bundleID: "com.google.Chrome"
+        )
+        #expect(emptyResult == .noURL)
+
+        let nullWindowResult = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+            MockScriptingBridgeBrowser(windows: [NSNull()]),
+            bundleID: "com.google.Chrome"
+        )
+        #expect(nullWindowResult == .noURL)
+
+        let chromeBrowser = MockScriptingBridgeBrowser(
+            windows: [MockChromiumWindow(activeTab: MockBrowserTab(url: "https://meet.google.com/abc-defg-hij"))]
+        )
+        #expect(
+            BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+                chromeBrowser,
+                bundleID: "com.google.Chrome"
+            ) == .url("https://meet.google.com/abc-defg-hij")
+        )
+
+        let safariBrowser = MockScriptingBridgeBrowser(
+            windows: [MockSafariWindow(currentTab: MockBrowserTab(url: "https://meet.google.com/xyz-uvwx-rst"))]
+        )
+        #expect(
+            BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+                safariBrowser,
+                bundleID: "com.apple.Safari"
+            ) == .url("https://meet.google.com/xyz-uvwx-rst")
+        )
+    }
+
+    @Test("collector treats ScriptingBridge exception as non-fatal and recovers on later lookup")
+    func exceptionProbeDoesNotInventMeetingAndRecovers() async {
+        var result: BrowserActiveTabProbeResult = .exception(
+            name: NSExceptionName.undefinedKeyException.rawValue,
+            reason: "undefined key"
+        )
+        let collector = BrowserMeetingActivityCollector(
+            activeTabProbeResultProvider: { _ in result }
+        )
+
+        let first = await collector.collect(
+            runningApps: [chrome(isActive: true)],
+            refresh: true,
+            now: now,
+            shouldAttemptActiveTabFallback: { _ in true }
+        )
+        #expect(first.isEmpty)
+
+        result = .url("https://meet.google.com/abc-defg-hij")
+        let second = await collector.collect(
+            runningApps: [chrome(isActive: true)],
+            refresh: true,
+            now: now.addingTimeInterval(15),
+            shouldAttemptActiveTabFallback: { _ in true }
+        )
+        #expect(second.map(\.normalizedID) == ["googleMeet:meet.google.com/abc-defg-hij"])
+    }
+
+    @Test("ScriptingBridge bridge releases intermediate proxies when a later KVC getter throws")
+    func scriptingBridgeReleasesProxiesWhenGetterThrows() {
+        weak var weakBrowser: MockScriptingBridgeBrowser?
+        weak var weakWindow: NSObject?
+        weak var weakTab: NSObject?
+
+        autoreleasepool {
+            let throwingWindow = NSObject()
+            let browser = MockScriptingBridgeBrowser(windows: [throwingWindow])
+            weakBrowser = browser
+            weakWindow = throwingWindow
+
+            let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+                browser,
+                bundleID: "com.google.Chrome"
+            )
+            guard case .exception(let name, _) = result else {
+                Issue.record("Expected .exception on missing activeTab, got \(result)")
+                return
+            }
+            #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+        }
+        #expect(weakBrowser == nil)
+        #expect(weakWindow == nil)
+
+        autoreleasepool {
+            let throwingTab = NSObject()
+            let window = MockChromiumWindow(activeTab: throwingTab)
+            let browser = MockScriptingBridgeBrowser(windows: [window])
+            weakBrowser = browser
+            weakWindow = window
+            weakTab = throwingTab
+
+            let result = BrowserMeetingActivityCollector.activeTabURLViaScriptingBridgeObject(
+                browser,
+                bundleID: "com.google.Chrome"
+            )
+            guard case .exception(let name, _) = result else {
+                Issue.record("Expected .exception on missing URL, got \(result)")
+                return
+            }
+            #expect(name == NSExceptionName.undefinedKeyException.rawValue)
+        }
+        #expect(weakBrowser == nil)
+        #expect(weakWindow == nil)
+        #expect(weakTab == nil)
+    }
+
+    @Test("live PID ScriptingBridge probe against non-scriptable process catches real SBObject NSUndefinedKeyException")
+    func livePIDScriptingBridgeProbeCatchesRealSBObjectException() {
+        let result = MuesliScriptingBridgeReadActiveTabURLForPID(
+            getpid(),
+            "activeTab",
+            120,
+            nil
+        )
+
+        #expect(result.url == nil)
+        #expect(result.exceptionName == NSExceptionName.undefinedKeyException.rawValue)
     }
 }

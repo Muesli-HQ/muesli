@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import ObjCExceptionBridge
 import Testing
 @testable import MuesliNativeApp
 
@@ -104,5 +105,40 @@ struct CalendarMonitorLifecycleTests {
         h.postChange()
         #expect(h.changes == 1)
         h.monitor.stop()
+    }
+
+    private final class ThrowingConferenceEvent: NSObject {
+        @objc var conferenceURL: URL? {
+            NSException(name: .genericException, reason: "Simulated EventKit getter exception").raise()
+            return nil
+        }
+    }
+
+    private final class NonObjectAndOwningSelectorTarget: NSObject {
+        @objc var integerValue: Int { 42 }
+        @objc func copyValue() -> NSObject { NSObject() }
+        @objc var validURL: URL { URL(string: "https://meet.google.com/abc-defg-hij")! }
+    }
+
+    @Test("undocumented calendar video call reflection catches Objective-C exceptions safely")
+    func calendarVideoCallReflectionCatchesExceptions() {
+        let throwingEvent = ThrowingConferenceEvent()
+        #expect(CalendarMonitor.meetingURLFromCalendarVideoCall(throwingEvent) == nil)
+    }
+
+    @Test("ObjC selector bridge rejects non-object and owning-prefix selectors while returning valid objects")
+    func objcSelectorBridgeValidatesSignatures() {
+        let target = NonObjectAndOwningSelectorTarget()
+        var error: NSError?
+
+        #expect(MuesliObjCPerformObjectSelector(target, NSSelectorFromString("integerValue"), &error) == nil)
+        #expect(error == nil)
+
+        #expect(MuesliObjCPerformObjectSelector(target, NSSelectorFromString("copyValue"), &error) == nil)
+        #expect(error == nil)
+
+        let url = MuesliObjCPerformObjectSelector(target, NSSelectorFromString("validURL"), &error) as? URL
+        #expect(url?.absoluteString == "https://meet.google.com/abc-defg-hij")
+        #expect(error == nil)
     }
 }
