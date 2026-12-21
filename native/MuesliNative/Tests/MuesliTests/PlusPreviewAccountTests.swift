@@ -1,10 +1,31 @@
 import Foundation
 import Testing
+import Sparkle
 @testable import MuesliNativeApp
 
 @Suite("Muesli Plus account session")
 @MainActor
 struct PlusPreviewAccountTests {
+    @Test func previewFeaturesStayOutOfStableBuilds() {
+        let enabled: [String: Any] = ["MuesliPlusPreviewEnabled": true]
+        #expect(!PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.app", info: enabled))
+        #expect(!PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.app", info: ["MuesliReleaseChannel": "alpha"]))
+        #expect(PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.app",
+            info: ["MuesliReleaseChannel": "alpha", "MuesliPlusPreviewEnabled": true]))
+        #expect(PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.dev.c", info: enabled))
+        #expect(!PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.dev.a", info: enabled))
+    }
+
+    @Test func alphaVersionsOrderCorrectlyWithStableVersions() {
+        let comparator = SUStandardVersionComparator.default
+        let versions = ["0.8.6", "0.8.7a1", "0.8.7a2",
+                        "0.8.7a10", "0.8.7", "0.8.8a1"]
+        for (older, newer) in zip(versions, versions.dropFirst()) {
+            #expect(comparator.compareVersion(older, toVersion: newer) == .orderedAscending)
+            #expect(comparator.compareVersion(newer, toVersion: older) == .orderedDescending)
+        }
+    }
+
     @Test func signedOutRefreshDoesNotContactTheService() async {
         let fixture = AccountFixture()
         let account = fixture.account()

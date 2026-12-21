@@ -47,7 +47,7 @@ BUILD_ENV=()
 # notarized builds must never silently pick up a MUESLI_USE_XCODE_BUILD=0
 # override from the ambient environment; to cut an emergency SwiftPM-only
 # release, edit this pin deliberately. Requires xcodegen on the release host.
-BUILD_ENV+=(MUESLI_USE_XCODE_BUILD=1)
+BUILD_ENV+=(MUESLI_USE_XCODE_BUILD=1 MUESLI_RELEASE_CHANNEL=stable MUESLI_PLUS_PREVIEW=0)
 # The release channel is intentionally shared across worktrees. Do not run this
 # script concurrently from multiple worktrees unless you set an isolated
 # MUESLI_SWIFTPM_SCRATCH_PATH or MUESLI_SWIFTPM_SCRATCH_CHANNEL.
@@ -378,6 +378,7 @@ rm -rf "$INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 RELEASE_BUILD_ENV=(
   MUESLI_INSTALL_DIR="$INSTALL_DIR"
+  MUESLI_SPARKLE_FEED_URL=https://muesli-hq.github.io/muesli/appcast.xml
   MUESLI_PROVISIONING_PROFILE="$PROVISIONING_PROFILE"
   MUESLI_SIGN_IDENTITY="$SIGN_IDENTITY"
   MUESLI_ICLOUD_CONTAINER_ENVIRONMENT="Production"

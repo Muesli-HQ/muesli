@@ -25,6 +25,16 @@ def appcast_items(document: minidom.Document) -> list[minidom.Element]:
     ]
 
 
+def item_artifact_version(item: minidom.Element) -> str:
+    # Alpha uses 0.8.7a1 for Sparkle comparisons and 0.8.7-alpha.1 in filenames.
+    nodes = item.getElementsByTagNameNS(SPARKLE_NAMESPACE, "shortVersionString")
+    if len(nodes) > 1:
+        raise ValueError("appcast item has multiple display versions")
+    if nodes and nodes[0].firstChild:
+        return nodes[0].firstChild.nodeValue.strip()
+    return item_version(item)
+
+
 def canonical_enclosure_url(version: str) -> str:
     return f"https://github.com/Muesli-HQ/muesli/releases/download/v{version}/Muesli-{version}.dmg"
 
@@ -45,7 +55,7 @@ def validate_existing_history(items: list[minidom.Element]) -> None:
             raise ValueError(
                 f"existing appcast item {version} must contain exactly one full enclosure"
             )
-        expected_url = canonical_enclosure_url(version)
+        expected_url = canonical_enclosure_url(item_artifact_version(item))
         if enclosures[0].getAttribute("url") != expected_url:
             raise ValueError(
                 f"existing appcast item {version} does not use its canonical GitHub Release URL"
@@ -62,7 +72,7 @@ def prepare_generated_item(item: minidom.Element, version: str) -> str:
     if len(enclosures) != 1:
         raise ValueError("generated appcast item must contain exactly one full enclosure")
 
-    enclosures[0].setAttribute("url", canonical_enclosure_url(version))
+    enclosures[0].setAttribute("url", canonical_enclosure_url(item_artifact_version(item)))
     return "        " + item.toxml()
 
 

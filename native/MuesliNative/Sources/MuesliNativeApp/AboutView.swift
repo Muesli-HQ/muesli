@@ -411,12 +411,13 @@ struct AboutView<AnalyticsControl: View>: View {
                 tint: MuesliTheme.textTertiary
             )
         case .failed(let message, let showManualDownload):
+            let isAlpha = Bundle.main.object(forInfoDictionaryKey: "MuesliReleaseChannel") as? String == "alpha"
             let downloadAction: UpdateBannerAction? = showManualDownload ? UpdateBannerAction(
                 title: "Download Manually",
                 icon: "arrow.up.right.square",
                 isPrimary: false,
                 handler: {
-                    if let url = URL(string: UpdateFailureGuidance.downloadPageURLString) {
+                    if let url = URL(string: UpdateFailureGuidance.downloadPageURLString(isAlpha: isAlpha)) {
                         NSWorkspace.shared.open(url)
                     }
                 }
@@ -424,7 +425,7 @@ struct AboutView<AnalyticsControl: View>: View {
             return UpdateBanner(
                 icon: "xmark.octagon.fill",
                 title: "Update check failed",
-                message: showManualDownload ? "\(message)\n\n\(UpdateFailureGuidance.message)" : message,
+                message: showManualDownload ? "\(message)\n\n\(UpdateFailureGuidance.message(isAlpha: isAlpha))" : message,
                 tint: MuesliTheme.recording,
                 action: UpdateBannerAction(
                     title: "Try Again",

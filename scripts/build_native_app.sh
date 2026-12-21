@@ -21,11 +21,15 @@ BUILD_BADGE="${MUESLI_BUILD_BADGE-$(muesli_build_badge_label "$APP_NAME")}"
 BUNDLE_ID="${MUESLI_BUNDLE_ID:-com.muesli.app}"
 TELEMETRYDECK_APP_ID="${MUESLI_TELEMETRYDECK_APP_ID:-}"
 TELEMETRY_CHANNEL="${MUESLI_TELEMETRY_CHANNEL:-unconfigured}"
+RELEASE_CHANNEL="${MUESLI_RELEASE_CHANNEL:-stable}"
 PLUS_PREVIEW_ENABLED=false
 if [[ "${MUESLI_PLUS_PREVIEW:-0}" == "1" ]]; then
   case "$BUNDLE_ID" in
     com.muesli.plus.preview|com.muesli.dev.c) PLUS_PREVIEW_ENABLED=true ;;
-    *) echo "Plus Preview is only supported in its isolated bundle or dev lane C." >&2; exit 2 ;;
+    com.muesli.app)
+      [[ "$RELEASE_CHANNEL" == "alpha" ]] || { echo "Plus Preview requires the alpha channel for the stable app identity." >&2; exit 2; }
+      PLUS_PREVIEW_ENABLED=true ;;
+    *) echo "Plus Preview requires a preview bundle, dev lane C, or alpha channel." >&2; exit 2 ;;
   esac
 fi
 DEFAULT_APP_VERSION="0.8.8"
@@ -34,6 +38,20 @@ APP_BUNDLE_VERSION="${MUESLI_BUNDLE_VERSION:-$APP_VERSION}"
 APP_SHORT_VERSION="${MUESLI_SHORT_VERSION:-$APP_VERSION}"
 SPARKLE_FEED_URL="${MUESLI_SPARKLE_FEED_URL-https://muesli-hq.github.io/muesli/appcast.xml}"
 SPARKLE_EDKEY="${MUESLI_SPARKLE_EDKEY-ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4=}"
+case "$RELEASE_CHANNEL" in
+  stable) ;;
+  alpha)
+    [[ "$APP_NAME" == Muesli && "$APP_BUNDLE_NAME" == Muesli.app &&
+       "$APP_EXECUTABLE_NAME" == Muesli && "$BUNDLE_ID" == com.muesli.app &&
+       "$APP_SUPPORT_DIR_NAME" == Muesli &&
+       "$SPARKLE_FEED_URL" == https://muesli-hq.github.io/muesli/appcast-alpha.xml &&
+       "$SPARKLE_EDKEY" == ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4= &&
+       "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[1-9][0-9]*$ &&
+       "$APP_BUNDLE_VERSION" == "${APP_VERSION/-alpha./a}" && "$APP_SHORT_VERSION" == "$APP_VERSION" ]] ||
+      { echo "Alpha builds must preserve the stable identity and use the alpha feed and version." >&2; exit 2; }
+    ;;
+  *) echo "Unknown release channel: $RELEASE_CHANNEL" >&2; exit 2 ;;
+esac
 STAGED_APP_DIR="$DIST_DIR/$APP_BUNDLE_NAME"
 APP_DIR="$INSTALL_DIR/$APP_BUNDLE_NAME"
 DEFAULT_SIGN_IDENTITY="Developer ID Application: Pranav Hari Guruvayurappan (58W55QJ567)"
@@ -408,6 +426,8 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   </array>
   <key>CFBundleIconFile</key>
   <string>muesli.icns</string>
+  <key>MuesliReleaseChannel</key>
+  <string>$RELEASE_CHANNEL</string>
   <key>MuesliPlusPreviewEnabled</key>
   <$PLUS_PREVIEW_ENABLED/>
   <key>MuesliSupportDirectoryName</key>

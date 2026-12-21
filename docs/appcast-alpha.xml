@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>muesli Alpha</title>
+        <link>https://muesli-hq.github.io/muesli/appcast-alpha.xml</link>
+        <description>Opt-in insider updates for muesli</description>
+        <language>en</language>
+        <!-- Items are added by generate_appcast or the release script -->
+    </channel>
+</rss>
