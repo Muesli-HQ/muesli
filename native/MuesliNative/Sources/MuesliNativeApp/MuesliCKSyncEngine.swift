@@ -141,6 +141,12 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
             container: MuesliICloudSyncEngine.Schema.containerIdentifier
         )
     }
+    static var settingsReplayMarkerKey: String {
+        settingsReplayMarkerKey(
+            environment: MuesliICloudSyncEngine.cloudKitEnvironmentKeyComponent,
+            container: MuesliICloudSyncEngine.Schema.containerIdentifier
+        )
+    }
     static var productionLegacyScopeMigration: MuesliCKSyncLegacyScopeMigration? {
         productionLegacyScopeMigration(
             environment: MuesliICloudSyncEngine.cloudKitEnvironmentKeyComponent,
@@ -162,6 +168,19 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         "cksyncengine.private.MuesliSyncZone.\(environment)"
             + MuesliICloudSyncEngine.Schema.stateKeyScope(container: container)
             + ".account-owner.v1"
+    }
+
+    /// Records that the settings items of one environment and container were read from the start.
+    /// It is scoped like `stateKey` because it describes what that container's zone cursor has
+    /// already seen; a marker written for one container must not stop another from catching up.
+    /// Production on upstream's container keeps the key earlier builds wrote.
+    static func settingsReplayMarkerKey(environment: String, container: String) -> String {
+        if environment == "production", container == MuesliICloudSyncEngine.Schema.defaultContainerIdentifier {
+            return SettingsSyncContract.replayMarkerKey
+        }
+        return "cksyncengine.settingsItems.replay.\(environment)"
+            + MuesliICloudSyncEngine.Schema.stateKeyScope(container: container)
+            + ".v1"
     }
 
     /// The unscoped state that predates environment-keyed storage, migrated only for production.
@@ -593,9 +612,9 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
             serialization = nil
         }
         if serialization == nil,
-           try store.cloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey) == nil {
+           try store.cloudSyncStateData(forKey: Self.settingsReplayMarkerKey) == nil {
             // Starting from scratch fetches every record, settings items included.
-            try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+            try store.saveCloudSyncStateData(Data("1".utf8), forKey: Self.settingsReplayMarkerKey)
         }
 
         var configuration = CKSyncEngine.Configuration(
@@ -845,7 +864,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         } catch {
             fputs("[muesli-native] Settings fetch failed: \(String(describing: type(of: error)))\n", stderr)
             settingsCatchUpDone = false
-            try? store.clearCloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey)
+            try? store.clearCloudSyncStateData(forKey: Self.settingsReplayMarkerKey)
         }
         if let textError { throw textError }
     }
@@ -957,7 +976,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
     /// stubs instead of re-downloading every note and transcript.
     func catchUpSettingsItemsIfNeeded() async throws {
         guard !settingsCatchUpDone, !accountBoundaryBlocked else { return }
-        if try store.cloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey) != nil {
+        if try store.cloudSyncStateData(forKey: Self.settingsReplayMarkerKey) != nil {
             settingsCatchUpDone = true
             return
         }
@@ -998,7 +1017,7 @@ actor MuesliCKSyncEngine: CKSyncEngineDelegate {
         // The normal fetch cursor is already past these records, so a record that
         // failed to load is only reachable here. Stay unfinished and retry next sync.
         if !someRecordsFailed {
-            try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+            try store.saveCloudSyncStateData(Data("1".utf8), forKey: Self.settingsReplayMarkerKey)
             settingsCatchUpDone = true
         }
     }

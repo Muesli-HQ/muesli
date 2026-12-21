@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 import Testing
 @testable import MuesliNativeApp
 
@@ -126,6 +127,44 @@ struct ICloudSyncStateScopeTests {
         #expect(migration?.accountScopeKey == "cksyncengine.private.MuesliSyncZone.unspecified.account-owner.v1")
         #expect(MuesliCKSyncEngine.productionLegacyScopeMigration(environment: "production", container: mine) == nil)
         #expect(MuesliCKSyncEngine.productionLegacyScopeMigration(environment: "development", container: upstream) == nil)
+    }
+
+    @Test("upstream's production container keeps the settings replay marker earlier builds wrote")
+    func upstreamProductionReplayMarkerIsUnchanged() {
+        #expect(MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "production", container: upstream)
+            == SettingsSyncContract.replayMarkerKey)
+    }
+
+    @Test("every container and environment gets its own settings replay marker")
+    func replayMarkersAreScoped() {
+        let keys = [
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "production", container: upstream),
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "development", container: upstream),
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "unspecified", container: upstream),
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "production", container: mine),
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "development", container: mine),
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "production", container: other),
+            MuesliCKSyncEngine.settingsReplayMarkerKey(environment: "production", container: "\(mine).account-owner"),
+        ]
+        #expect(Set(keys).count == keys.count)
+    }
+
+    @Test("a marker written for one container does not stop another from catching up on settings")
+    func markerWrittenForOneContainerLeavesTheOtherUnmarked() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-replay-scope-test-\(UUID().uuidString).db")
+        let store = DictationStore(databaseURL: url)
+        try store.migrateIfNeeded()
+        let environment = "development"
+        let containerA = MuesliCKSyncEngine.settingsReplayMarkerKey(environment: environment, container: mine)
+        let containerB = MuesliCKSyncEngine.settingsReplayMarkerKey(environment: environment, container: other)
+
+        // Container B starts with an empty cursor and records its replay.
+        try store.saveCloudSyncStateData(Data("1".utf8), forKey: containerB)
+
+        // Returning to container A, which never read settings, must still find no marker.
+        #expect(try store.cloudSyncStateData(forKey: containerA) == nil)
+        #expect(try store.cloudSyncStateData(forKey: containerB) != nil)
     }
 
     @Test("the legacy change token is kept per container")
