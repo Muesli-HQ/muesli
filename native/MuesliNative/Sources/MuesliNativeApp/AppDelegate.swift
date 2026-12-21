@@ -428,6 +428,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 /// inside Muesli's own status bar, sidebar, and About page.
 @MainActor
 final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
+    // The installed build selects the feed. Do not persist a feed override in
+    // the shared defaults domain: it could leak alpha routing into a stable build.
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        updater.hostBundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
+    }
+
     weak var appState: AppState?
     var onStatusChanged: (() -> Void)?
     var onOpenAbout: (() -> Void)?
@@ -984,6 +990,15 @@ enum UpdateFailureGuidance {
 
     If this keeps happening, download the latest DMG and replace muesli manually. This can happen when the local updater cannot finish preparing or replacing the app.
     """
+
+    static func downloadPageURLString(isAlpha: Bool) -> String {
+        isAlpha ? "https://github.com/Muesli-HQ/muesli/releases?q=alpha&expanded=true" : downloadPageURLString
+    }
+
+    static func message(isAlpha: Bool) -> String {
+        guard isAlpha else { return message }
+        return "Quit muesli, reopen it from Applications, and try again. If the update still fails, download the newer alpha build and replace muesli manually. Avoid installing an older stable build over your alpha library."
+    }
 
     static func isNoUpdateError(_ error: NSError) -> Bool {
         guard error.domain == SUSparkleErrorDomain else { return false }

@@ -417,6 +417,29 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
             }
         }
 
+        if hostedVisibility.shows(.gemini) {
+            dictationModelMenu.addItem(.separator())
+            dictationModelMenu.addItem(.sectionHeader(title: "Gemini"))
+            var geminiModels = GeminiTranscriptionClient.modelPresets
+            let configuredGeminiModel = GeminiTranscriptionClient.normalizeModel(controller.config.geminiDictationModel)
+            if !geminiModels.contains(configuredGeminiModel) {
+                geminiModels.append(configuredGeminiModel)
+            }
+            for model in geminiModels {
+                let isSelected = controller.selectedDictationProvider == .gemini
+                    && configuredGeminiModel == model
+                let prefix = isSelected ? "✓ " : ""
+                let item = NSMenuItem(
+                    title: "\(prefix)\(model)",
+                    action: #selector(MuesliController.selectGeminiDictationModelFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = controller
+                item.representedObject = model
+                dictationModelMenu.addItem(item)
+            }
+        }
+
         if hostedVisibility.shows(.openRouter) {
             controller.loadOpenRouterModels(.transcription)
             dictationModelMenu.addItem(.separator())

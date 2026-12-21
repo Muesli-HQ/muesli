@@ -27,9 +27,14 @@ package struct CustomMeetingTemplate: Codable, Equatable, Identifiable, Sendable
 
     package init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        name = try c.decode(String.self, forKey: .name)
-        prompt = try c.decode(String.self, forKey: .prompt)
+        let name = try c.decode(String.self, forKey: .name)
+        let prompt = try c.decode(String.self, forKey: .prompt)
+        // A missing id is derived from content rather than randomized, so repeated
+        // loads keep one identity for iCloud settings sync.
+        id = try c.decodeIfPresent(String.self, forKey: .id)
+            ?? SettingsSyncContract.derivedUUID(["template", name, prompt]).uuidString
+        self.name = name
+        self.prompt = prompt
         icon = MeetingTemplates.normalizedCustomIcon(
             named: try c.decodeIfPresent(String.self, forKey: .icon)
         )

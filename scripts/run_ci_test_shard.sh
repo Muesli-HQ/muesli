@@ -44,6 +44,7 @@ case "${shard}" in
       ComputerUseToolRegistryTests
       ComputerUseTraceFormatterTests
       MuesliCKSyncEngineTests
+      SettingsSyncTests
       MuesliBridgeDeviceIdentityTests
       MuesliBridgeDeviceRefreshPolicyTests
       ICloudBridgeAppStateTests
@@ -215,6 +216,7 @@ case "${shard}" in
       DiarizerPreloadCoordinationTests
       PasteControllerTests
       PasteShortcutTests
+      PasteTargetProbeTests
       DictationPasteSpacingPolicyTests
       DictationPasteSpacingTests
       DictationAppFormattingTests
@@ -235,6 +237,7 @@ case "${shard}" in
       MuesliProASRPerformanceTests
       OpenAIDictationProviderTests
       OpenRouterTranscriptionClientTests
+      GeminiProviderTests
       SummaryModelPresetTests
       HotkeyMonitorTests
       PushToTalkEnablementPolicyTests

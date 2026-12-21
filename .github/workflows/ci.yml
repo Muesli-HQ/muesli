@@ -74,6 +74,26 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check alpha feed history against the target branch
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git rev-parse --verify "$BASE_SHA^{commit}" >/dev/null
+          if git diff --quiet "$BASE_SHA" HEAD -- docs/appcast-alpha.xml; then
+            exit 0
+          fi
+          history=(--initial)
+          if git cat-file -e "$BASE_SHA:docs/appcast-alpha.xml" 2>/dev/null; then
+            git show "$BASE_SHA:docs/appcast-alpha.xml" > "$RUNNER_TEMP/previous-alpha.xml"
+            history=(--previous "$RUNNER_TEMP/previous-alpha.xml")
+          fi
+          stable_tag=$(gh api repos/Muesli-HQ/muesli/releases/latest --jq .tag_name)
+          unset GH_TOKEN
+          python3 scripts/validate_alpha_feed.py --alpha docs/appcast-alpha.xml \
+            --stable docs/appcast.xml --published-tag "$stable_tag" "${history[@]}"
+
       - name: Classify changed files
         id: classify
         env:
@@ -148,6 +168,9 @@ jobs:
 
       - name: Test CI test shard assignments
         run: ./scripts/test_ci_test_shards.sh
+
+      - name: Test alpha channel isolation
+        run: python3 ./scripts/test_alpha_channel.py
 
       - name: Test append-only appcast updates
         run: python3 ./scripts/test_merge_appcast_item.py

@@ -112,6 +112,103 @@ title, 14pt body detail and semantic primary/secondary text colors. SF Symbols
 retain their system symbol font. Do not use the platform's default empty-state
 text styling, which differs from the dashboard typography.
 
+### Dictation indicator
+
+Plain dictation (not Quill, Computer Use, meetings or dictation over a meeting)
+keeps one shape from key press to dismissal, on both surfaces:
+
+- **Surface.** The floating pill is the saved recording colour, fully opaque,
+  with a 1pt white 14% border, inside a nonactivating panel
+  (`[.borderless, .nonactivatingPanel]`, joining all spaces and applications) so
+  it stays visible over full-screen spaces even when a muesli window is open.
+  The Classic idle pill (44×28pt) uses the same solid surface; its hover state
+  fits the icon and prompt tightly with symmetric padding (36pt high, no fixed
+  minimum width floor). Other work keeps the glass and tint. Derive the pill's
+  colours once per saved colour (`RecordingIndicatorColors`), never while drawing.
+- **Size.** Plain dictation uses one standardized 76×22pt capsule across
+  preparing, hold, hands-free and compact processing — matching the 76×22pt
+  five-bar pill used by meetings, Quill and Computer Use — with zero width
+  change as controls fade in or out in place. An insertion stop widens to its
+  notice.
+- **Dots.** Seven 2.5pt dots, 2.5pt apart (matching the notch). Silence is a
+  2.5pt dot starting at 35% opacity (strengthened to at least 3:1 on colored
+  accents). Speech uses a perceptual `-58dB` to `-14dB` gamma-1.5 curve
+  (`voiceAmplitude`), raising a dot to 2.5 + 11.5 × level pt (14pt at most) in
+  #89B4FA. Live samples feed a 2-frame averaged right-to-left scrolling ring
+  buffer (reacting on frame 1 out of silence), easing 45% toward their target
+  per 30Hz frame. During hands-free recording, the seven dots shift left by
+  2.5pt to sit optically centred between the thin cancel glyph and filled finish
+  disc, gliding back to centre when controls retire. While the microphone opens,
+  the dots keep their silent height and fade between 20% and 50% (floored to
+  stay readable on colored accents). While text is produced, a soft highlight
+  sweeps across the dots and back every 1.1s. Waiting and processing move 35% of
+  the way to their target per frame; under Reduce Motion live dots fall back to
+  the standing envelope, every dot is drawn directly at its target, the sweep
+  holds at a fixed middle highlight, and the hands-free offset snaps.
+- **Accent contrast.** White marks are used when white reaches 4.5:1 on the
+  recording colour (Default, Blue), #1E1E2E when it reaches 4.5:1 (Amber, Green,
+  Pink), and otherwise pure black or white — whichever contrasts more (pure black
+  on Red and Purple). Speech stays #89B4FA only when the mark is white and blue
+  reaches 3:1 on the surface; otherwise voiced dots use the mark colour. The
+  quiet cancel mark (45%) and silent dots (35%) strengthen until they reach
+  3:1; Classic idle hotkey cue (78%), hover prompt (75%) and plain-pill message
+  text (92%) strengthen until they reach 4.5:1.
+- **Controls.** Holding shows dots only. The held pill ignores clicks, and Esc
+  cancels. Hands-free adds cancel (✕, 10pt frame 6pt from the left) and finish
+  (a 14pt disc with a check in the recording colour, 4pt from the right). The
+  left 30pt cancels and the rest of the pill finishes. Controls fade in and out
+  in place over 0.12s without resizing the pill.
+- **Timing.** The pill fades in over 0.09s. When finished, it fades over 0.16s
+  and shrinks to 94%; it does not shrink under Reduce Motion. Plain dictation
+  keeps its waiting dots however long the microphone takes. Quill, Computer
+  Use and meeting work show “Connecting…” 0.6s after the pill first appears,
+  and at once if startup becomes pending later than that.
+
+In the notch, plain dictation shows the muesli mark (opens Home) in the left
+wing and seven voice dots in the right wing. The dots share the pill's
+scrolling `-58dB` to `-14dB` history (standing under Reduce Motion), in white
+and blue, and freeze their last frame while fading out. Hands-free adds cancel
+at the left wing's outer edge and finish at the right wing's outer edge. Each
+has its own full-height target, 28pt wide and 2pt in from the edge; Home's
+target starts where cancel's ends, and the dots end where finish's target
+starts. A crowded wing keeps cancel in its menu, and finish fills the right
+wing. The edge light uses the recording colour, or the default accent blue while
+the recording colour is the default `1e1e2e`.
+
+### Dictation feedback
+
+When a plain dictation cannot land, or a press of the key does nothing, a small
+card beside the pill says so. Cards use the pill's solid surface, 1pt white 14%
+border and mark colours; `IndicatorCardModel` derives its ink once per surface,
+never while drawing. Cards never take keyboard focus, and a new dictation
+dismisses them at once.
+
+- **Copied.** Confirmed text targets (text fields, editable muesli inputs,
+  focused terminal windows and spreadsheet cells) paste and restore the
+  clipboard. Confirmed non-text targets (controls such as buttons, lists or
+  outlines; Finder's desktop; non-editable muesli views) skip the paste, keep
+  the words on the clipboard and show the card. Ambiguous targets still dispatch
+  paste while retaining the dictation on the clipboard and showing the card. A
+  refused paste shows the card too. A 112×28pt
+  chip shows a check in the voice colour and “Copied” at 12pt, plus a
+  recent-dictations button when History has entries (84pt wide without). A
+  28pt-high bubble above previews the text at 12pt, at most 260pt wide, with a
+  dismiss ✕ that closes the whole card. The button opens a 260pt menu: an 11pt
+  uppercase heading, then 32pt rows at 13pt with 11pt ages; a row copies its
+  dictation again. The card stays 5s, pauses while hovered, and fades over 0.16s.
+- **Hold hint.** A clean quick tap of the dictation key (a bare key or a
+  hold-to-talk combination, released before recording starts, with no other
+  key, click or scroll in between) shows a 272×72pt card: a 20pt key badge,
+  “Hold <key> while you speak” at 13pt semibold and “Let go when you're done
+  and your words get typed.” at 12pt. It shows for 3s, at most once a minute.
+- **Didn't catch that.** A dictation with no words widens the plain pill to
+  128×22pt with “Didn't catch that” at 12pt for 1.5s, with a 0.36s shake that
+  Reduce Motion removes.
+- **Targets.** Every card action has a 28pt hit region; menu rows are 32pt.
+- **Notch.** The same messages appear as notch statuses titled “Copied”, “Tip”
+  and “Dictation”, without the recent-dictations menu. Copied shows a check
+  instead of a spinner; the tip and “Didn't catch that” show none.
+
 ### Recording interactions
 
 While dictating during a meeting, the floating indicator is a 28pt-high single
@@ -297,7 +394,7 @@ When changing these patterns, update the corresponding specimen and token descri
 ## Current constraints
 
 - The native stats header still uses four columns at narrow widths. Its compact-window behavior is an open review finding, not resolved by the reference's scrollable desktop specimen.
-- The notch's 78pt right wing leaves 32pt more space than the previous usual 110pt wing. If a Control Centre status item overlaps the bar, only the crowded wing narrows. During recording the left wing displays the muesli icon beside a live waveform when space permits and opens the activity menu. The right carries the primary action. If live text stops during dictation, a yellow warning appears directly below the notch at the same width while recording continues.
+- The notch's 78pt right wing leaves 32pt more space than the previous usual 110pt wing. If a Control Centre status item overlaps the bar, only the crowded wing narrows. During recording the left wing displays the muesli icon beside a live waveform when space permits and opens the activity menu. The right carries the primary action. Plain dictation uses the mark-and-dots layout described under Dictation indicator. If live text stops during dictation, a yellow warning appears directly below the notch at the same width while recording continues.
 - The close mark is an image-only system xmark centered in a 22pt circular button. Its native rendering has already been verified at 1×/2×; browser text glyphs are not an equivalent implementation.
 - Real UI verification must include narrow windows, Light, Dark and Ultra Dark, keyboard focus, and selected/hover states. The HTML theme toggle changes only this reference, never app preferences.
 
