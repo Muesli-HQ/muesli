@@ -272,6 +272,39 @@ final class LiveDictationTextTarget {
         return nil
     }
 
+    enum NativeCanvasFocusDecision: Equatable, Sendable {
+        case focused
+        case pinCellEditor
+        case departed(String)
+    }
+
+    nonisolated static func validateNativeCanvasFocus(
+        matchesCapturedElement: Bool,
+        matchesPinnedCellEditor: Bool,
+        hasPinnedCellEditor: Bool,
+        surfaceMode: CanvasSurfaceMode?,
+        hasEnteredCellEditMode: Bool,
+        role: String?,
+        subrole: String?
+    ) -> NativeCanvasFocusDecision {
+        guard isEligibleCanvasRole(role, subrole: subrole) else {
+            return .departed("focus_left_canvas")
+        }
+        if matchesCapturedElement { return .focused }
+        if surfaceMode == .spreadsheetCell {
+            if hasPinnedCellEditor {
+                return matchesPinnedCellEditor ? .focused : .departed("focus_field_changed")
+            }
+            if hasEnteredCellEditMode,
+               let role,
+               [kAXTextAreaRole as String, kAXTextFieldRole as String].contains(role),
+               (subrole ?? "").isEmpty {
+                return .pinCellEditor
+            }
+        }
+        return .departed("focus_field_changed")
+    }
+
     nonisolated static func normalizedCanvasPageIdentifier(forURL rawURL: String?) -> String? {
         guard let rawURL else { return nil }
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1360,7 +1393,12 @@ private final class AccessibilityTarget: @unchecked Sendable {
     @MainActor private var observer: AXObserver?
     @MainActor private var activationObserver: NSObjectProtocol?
     @MainActor private var canvasInputMonitor: Any?
-    @MainActor private var hasEnteredCellEditMode = false
+    private var hasEnteredCellEditModeStorage = false
+    private var pinnedNativeCellEditor: AXUIElement?
+    private var hasEnteredCellEditMode: Bool {
+        get { validityLock.withLock { hasEnteredCellEditModeStorage } }
+        set { validityLock.withLock { hasEnteredCellEditModeStorage = newValue } }
+    }
     @MainActor private var onFocusChange: (() -> Void)?
     @MainActor private var onTextChange: (() -> Void)?
     @MainActor private var onKnownFocusDeparture: ((String) -> Void)?
@@ -1864,6 +1902,11 @@ private final class AccessibilityTarget: @unchecked Sendable {
                         to: pid,
                         allowNewlines: allowNewlines,
                         validateTarget: validate,
+                        canDispatchCommand: { [self] in
+                            self.isValid
+                                && !self.application.isTerminated
+                                && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                        },
                         onDiagnostic: onDiagnostic
                     )
                     guard pasted else { return false }
@@ -2026,10 +2069,37 @@ private final class AccessibilityTarget: @unchecked Sendable {
                         return .departed("canvas_url_changed")
                     }
                 }
+                return .focused
             }
-            return .focused
+            let (enteredCellEdit, pinnedEditor) = validityLock.withLock {
+                (hasEnteredCellEditModeStorage, pinnedNativeCellEditor)
+            }
+            switch LiveDictationTextTarget.validateNativeCanvasFocus(
+                matchesCapturedElement: CFEqual(focusedElement, element),
+                matchesPinnedCellEditor: pinnedEditor.map { CFEqual(focusedElement, $0) } ?? false,
+                hasPinnedCellEditor: pinnedEditor != nil,
+                surfaceMode: canvasMode,
+                hasEnteredCellEditMode: enteredCellEdit,
+                role: role,
+                subrole: subrole
+            ) {
+            case .focused:
+                return .focused
+            case .pinCellEditor:
+                validityLock.withLock {
+                    if pinnedNativeCellEditor == nil {
+                        pinnedNativeCellEditor = focusedElement
+                    }
+                }
+                return .focused
+            case .departed(let reason):
+                return .departed(reason)
+            }
         }
         if result == .noValue {
+            guard requiresWebArea else {
+                return .unavailable("focused_element_unavailable")
+            }
             guard let capturedWindow, let currentWindow, CFEqual(currentWindow, capturedWindow) else {
                 return .unavailable("focused_element_unavailable")
             }
@@ -2119,7 +2189,10 @@ private final class AccessibilityTarget: @unchecked Sendable {
 
     @MainActor
     func stopObserving() {
-        validityLock.withLock { invalidated = true }
+        validityLock.withLock {
+            invalidated = true
+            pinnedNativeCellEditor = nil
+        }
         if let canvasInputMonitor {
             NSEvent.removeMonitor(canvasInputMonitor)
             self.canvasInputMonitor = nil

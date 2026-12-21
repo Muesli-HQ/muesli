@@ -148,16 +148,11 @@ enum LiveDictationFinalPaste {
         to pid: pid_t,
         allowNewlines: Bool = false,
         validateTarget: @escaping () async -> Bool,
+        canDispatchCommand: @escaping @Sendable () -> Bool = { true },
         pasteDelay: Duration = .milliseconds(200),
         onDiagnostic: @escaping (String) -> Void,
         access: Access? = nil,
-        dispatchTargetCommand: @escaping @Sendable (pid_t) async -> PasteController.TargetPasteCommandResult = { pid in
-            await boundedTargetCommand(timeout: .milliseconds(500)) {
-                await Task.detached(priority: .userInitiated) {
-                    PasteController.performTargetPasteCommandResult(in: pid)
-                }.value
-            }
-        },
+        dispatchTargetCommand: (@Sendable (pid_t, @escaping @Sendable () -> Bool) async -> PasteController.TargetPasteCommandResult)? = nil,
         sleep: @escaping (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     ) async -> Bool {
         let access = access ?? nativeCanvasAccess()
@@ -191,9 +186,17 @@ enum LiveDictationFinalPaste {
         }
         guard let saved = preparation else { return false }
         let stage = access.stage(text, saved.generation)
+        var dispatched = false
+        var restoreAllowed = true
         defer {
             if let owner = stage.ownership, access.owns(owner) {
-                if !access.restore(saved, owner) { onDiagnostic("canvas_paste_restore_failed") }
+                if !dispatched || restoreAllowed {
+                    if !access.restore(saved, owner) { onDiagnostic("canvas_paste_restore_failed") }
+                } else {
+                    // A delayed target may still be reading the staged pasteboard;
+                    // never restore the user's previous clipboard underneath it.
+                    onDiagnostic("canvas_paste_unacknowledged_clipboard_retained")
+                }
             }
         }
         guard stage.succeeded, let owner = stage.ownership else {
@@ -206,15 +209,32 @@ enum LiveDictationFinalPaste {
             onDiagnostic("canvas_paste_dispatch_preflight_changed:clipboard_ownership")
             return false
         }
-        let commandResult = await dispatchTargetCommand(pid)
+        let commandResult: PasteController.TargetPasteCommandResult
+        if let dispatchTargetCommand {
+            commandResult = await dispatchTargetCommand(pid, canDispatchCommand)
+        } else {
+            commandResult = await boundedTargetCommand(timeout: .milliseconds(500), canDispatch: canDispatchCommand) { tryBeginPress in
+                await Task.detached(priority: .userInitiated) {
+                    PasteController.performTargetPasteCommandResult(in: pid, canDispatch: tryBeginPress)
+                }.value
+            }
+        }
         switch commandResult {
         case .performed:
+            dispatched = true
+            restoreAllowed = false
             onDiagnostic("canvas_paste_command_dispatched")
             await sleep(pasteDelay)
+            guard !Task.isCancelled else { return false }
+            restoreAllowed = true
             return true
+        case .revoked:
+            onDiagnostic("canvas_paste_command_revoked")
+            return false
         case .uncertain:
+            dispatched = true
+            restoreAllowed = false
             onDiagnostic("canvas_paste_command_uncertain")
-            await sleep(pasteDelay)
             return false
         case .unavailable, .rejected:
             guard validatePreflight(events: events, pid: pid, targetValid: await validateTarget(),
@@ -224,10 +244,14 @@ enum LiveDictationFinalPaste {
                 return false
             }
             // No suspension or early return may split the pair.
+            dispatched = true
+            restoreAllowed = false
             access.post(events.down, pid)
             access.post(events.up, pid)
             onDiagnostic("canvas_paste_shortcut_dispatched")
             await sleep(pasteDelay)
+            guard !Task.isCancelled else { return false }
+            restoreAllowed = true
             return true
         }
     }
@@ -324,27 +348,34 @@ enum LiveDictationFinalPaste {
     }
 
     /// Runs target Paste menu AX lookup/press off the main actor with a wall
-    /// deadline. Timeout or cancellation resolves `.uncertain` so a wedged AX
-    /// server neither blocks dictation controls nor triggers a duplicate Cmd+V.
-    private static func boundedTargetCommand(
-        timeout: Duration,
-        operation: @escaping @Sendable () async -> PasteController.TargetPasteCommandResult
+    /// deadline and an atomic revocation gate. Timeout or cancellation before
+    /// `tryBeginPress` revokes the worker so AXPress never runs (`.revoked`);
+    /// timeout or cancellation after `tryBeginPress` returns `.uncertain` so the
+    /// caller retains staged clipboard contents instead of restoring underneath
+    /// an in-flight paste.
+    static func boundedTargetCommand(
+        timeout: Duration = .milliseconds(500),
+        canDispatch: @escaping @Sendable () -> Bool = { true },
+        operation: @escaping @Sendable (@escaping @Sendable () -> Bool) async -> PasteController.TargetPasteCommandResult
     ) async -> PasteController.TargetPasteCommandResult {
         let gate = CommandGate()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 gate.install(continuation)
-                guard !Task.isCancelled else { gate.resolve(.uncertain); return }
+                guard !Task.isCancelled else { gate.revokeAndResolve(); return }
+                let tryBeginPress: @Sendable () -> Bool = {
+                    gate.tryBeginPress(targetPermits: canDispatch)
+                }
                 Task.detached(priority: .userInitiated) {
-                    gate.resolve(await operation())
+                    gate.resolve(await operation(tryBeginPress))
                 }
                 Task.detached {
                     try? await Task.sleep(for: timeout)
-                    gate.resolve(.uncertain)
+                    gate.revokeAndResolve()
                 }
             }
         } onCancel: {
-            gate.resolve(.uncertain)
+            gate.revokeAndResolve()
         }
     }
 
@@ -352,6 +383,8 @@ enum LiveDictationFinalPaste {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<PasteController.TargetPasteCommandResult, Never>?
         private var completed = false
+        private var revoked = false
+        private var pressEntered = false
         private var result: PasteController.TargetPasteCommandResult = .uncertain
         func install(_ continuation: CheckedContinuation<PasteController.TargetPasteCommandResult, Never>) {
             lock.lock()
@@ -363,6 +396,25 @@ enum LiveDictationFinalPaste {
                 self.continuation = continuation
                 lock.unlock()
             }
+        }
+        func tryBeginPress(targetPermits: () -> Bool) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !completed, !revoked, targetPermits() else { return false }
+            pressEntered = true
+            return true
+        }
+        func revokeAndResolve() {
+            lock.lock()
+            revoked = true
+            guard !completed else { lock.unlock(); return }
+            completed = true
+            let resolved: PasteController.TargetPasteCommandResult = pressEntered ? .uncertain : .revoked
+            self.result = resolved
+            let continuation = continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: resolved)
         }
         func resolve(_ result: PasteController.TargetPasteCommandResult) {
             lock.lock()

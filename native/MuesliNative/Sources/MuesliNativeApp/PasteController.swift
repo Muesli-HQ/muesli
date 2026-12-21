@@ -407,14 +407,19 @@ enum PasteController {
         case performed
         case rejected
         case unavailable
+        case revoked
         case uncertain
     }
 
     /// Invokes the target process's standard Cmd+V menu item through Accessibility
     /// and distinguishes menu-not-found (`unavailable`), explicit rejection
-    /// (`rejected`), acceptance (`performed`), and ambiguous IPC/timeout failures
-    /// (`uncertain`, where the target may already have handled Paste).
-    nonisolated static func performTargetPasteCommandResult(in pid: pid_t) -> TargetPasteCommandResult {
+    /// (`rejected`), pre-dispatch revocation (`revoked`), acceptance (`performed`),
+    /// and ambiguous IPC/timeout failures (`uncertain`, where the target may
+    /// already have handled Paste).
+    nonisolated static func performTargetPasteCommandResult(
+        in pid: pid_t,
+        canDispatch: () -> Bool = { true }
+    ) -> TargetPasteCommandResult {
         guard AXIsProcessTrusted() else { return .unavailable }
         let deadline = Date().addingTimeInterval(targetPasteAXTraversalBudget)
         let appElement = AXUIElementCreateApplication(pid)
@@ -431,6 +436,7 @@ enum PasteController {
               ),
               configureTargetPasteTimeout(for: pasteItem, deadline: deadline)
         else { return .unavailable }
+        guard canDispatch() else { return .revoked }
         // Menu enabled state is lazily validated by AppKit/Electron and can be stale
         // while the menu is closed. AXPress is the authoritative acceptance signal.
         let actionResult = AXUIElementPerformAction(pasteItem, kAXPressAction as CFString)
@@ -454,7 +460,7 @@ enum PasteController {
         switch performTargetPasteCommandResult(in: application.processIdentifier) {
         case .performed: return true
         case .unavailable: return nil
-        case .rejected, .uncertain: return false
+        case .rejected, .revoked, .uncertain: return false
         }
     }
 

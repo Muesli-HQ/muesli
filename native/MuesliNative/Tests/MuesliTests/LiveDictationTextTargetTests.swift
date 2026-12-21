@@ -2394,6 +2394,77 @@ struct LiveDictationTextTargetTests {
         #expect(!diagnostics.contains("canvas_append_acknowledged:characters=10"))
     }
 
+    @Test func nativeCanvasFocusPreservesElementIdentityAndPinsSpreadsheetCellEditor() {
+        // Native .document target: captured element stays focused; another field departs.
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: true,
+            matchesPinnedCellEditor: false,
+            hasPinnedCellEditor: false,
+            surfaceMode: .document,
+            hasEnteredCellEditMode: false,
+            role: "AXTextArea",
+            subrole: ""
+        ) == .focused)
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: false,
+            matchesPinnedCellEditor: false,
+            hasPinnedCellEditor: false,
+            surfaceMode: .document,
+            hasEnteredCellEditMode: true,
+            role: "AXTextField",
+            subrole: ""
+        ) == .departed("focus_field_changed"))
+
+        // Native .spreadsheetCell target: only transition to inline cell editor once edit begins.
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: false,
+            matchesPinnedCellEditor: false,
+            hasPinnedCellEditor: false,
+            surfaceMode: .spreadsheetCell,
+            hasEnteredCellEditMode: false,
+            role: "AXTextArea",
+            subrole: ""
+        ) == .departed("focus_field_changed"))
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: false,
+            matchesPinnedCellEditor: false,
+            hasPinnedCellEditor: false,
+            surfaceMode: .spreadsheetCell,
+            hasEnteredCellEditMode: true,
+            role: "AXTextArea",
+            subrole: ""
+        ) == .pinCellEditor)
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: false,
+            matchesPinnedCellEditor: false,
+            hasPinnedCellEditor: false,
+            surfaceMode: .spreadsheetCell,
+            hasEnteredCellEditMode: true,
+            role: "AXTextField",
+            subrole: "AXSearchField"
+        ) == .departed("focus_field_changed"))
+
+        // Once pinned, only the pinned editor (or original element) stays focused.
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: false,
+            matchesPinnedCellEditor: true,
+            hasPinnedCellEditor: true,
+            surfaceMode: .spreadsheetCell,
+            hasEnteredCellEditMode: true,
+            role: "AXTextArea",
+            subrole: ""
+        ) == .focused)
+        #expect(LiveDictationTextTarget.validateNativeCanvasFocus(
+            matchesCapturedElement: false,
+            matchesPinnedCellEditor: false,
+            hasPinnedCellEditor: true,
+            surfaceMode: .spreadsheetCell,
+            hasEnteredCellEditMode: true,
+            role: "AXTextField",
+            subrole: ""
+        ) == .departed("focus_field_changed"))
+    }
+
     @Test func appendOnlyCanvasPartitionSplitsPhysicalASCIIAndNonASCIIRuns() {
         let runs = LiveDictationKeyboardInput.partitionCanvasRuns(text: "Hi नमस्ते!\nOk") { keyCode, flags in
             if flags == .maskShift {
