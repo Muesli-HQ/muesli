@@ -17,7 +17,6 @@ WORKFLOWS = {
     'ci-build-cache-experiment.yml': 2,
     'claude-code-review.yml': 2,
     'claude.yml': 1,
-    'openhands-resolver.yml': 1,
     'update-download-link.yml': 1,
 }
 
