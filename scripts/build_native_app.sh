@@ -26,7 +26,10 @@ PLUS_PREVIEW_ENABLED=false
 if [[ "${MUESLI_PLUS_PREVIEW:-0}" == "1" ]]; then
   case "$BUNDLE_ID" in
     com.muesli.plus.preview|com.muesli.dev.c) PLUS_PREVIEW_ENABLED=true ;;
-    *) echo "Plus Preview is only supported in its isolated bundle or dev lane C." >&2; exit 2 ;;
+    com.muesli.app)
+      [[ "$RELEASE_CHANNEL" == "alpha" ]] || { echo "Plus Preview requires the alpha channel for the stable app identity." >&2; exit 2; }
+      PLUS_PREVIEW_ENABLED=true ;;
+    *) echo "Plus Preview requires a preview bundle, dev lane C, or alpha channel." >&2; exit 2 ;;
   esac
 fi
 DEFAULT_APP_VERSION="0.8.9"

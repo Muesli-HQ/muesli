@@ -38,5 +38,6 @@ muesli_alpha_configure() {
     MUESLI_SKIP_SIGN=0
     MUESLI_TELEMETRYDECK_APP_ID=
     MUESLI_TELEMETRY_CHANNEL=unconfigured
+    MUESLI_PLUS_PREVIEW="${MUESLI_PLUS_PREVIEW:-0}"
   )
 }

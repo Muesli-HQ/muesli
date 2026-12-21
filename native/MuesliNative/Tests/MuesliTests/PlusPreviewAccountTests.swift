@@ -5,6 +5,16 @@ import Testing
 @Suite("Muesli Plus account session")
 @MainActor
 struct PlusPreviewAccountTests {
+    @Test func previewFeaturesStayOutOfStableBuilds() {
+        let enabled: [String: Any] = ["MuesliPlusPreviewEnabled": true]
+        #expect(!PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.app", info: enabled))
+        #expect(!PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.app", info: ["MuesliReleaseChannel": "alpha"]))
+        #expect(PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.app",
+            info: ["MuesliReleaseChannel": "alpha", "MuesliPlusPreviewEnabled": true]))
+        #expect(PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.dev.c", info: enabled))
+        #expect(!PlusPreviewShareView.isEnabled(bundleIdentifier: "com.muesli.dev.a", info: enabled))
+    }
+
     @Test func signedOutRefreshDoesNotContactTheService() async {
         let fixture = AccountFixture()
         let account = fixture.account()

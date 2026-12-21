@@ -2,13 +2,17 @@ import AppKit
 import Security
 import SwiftUI
 
-/// Available in the preview bundle or an explicitly opted-in DevC build. Account checks send no meeting content.
+/// Available in the preview bundle or explicitly enabled DevC/alpha builds. Account checks send no meeting content.
 struct PlusPreviewShareView: View {
     static var enabled: Bool {
-        let identifier = Bundle.main.bundleIdentifier
-        return identifier == "com.muesli.plus.preview"
-            || (identifier == "com.muesli.dev.c"
-                && Bundle.main.object(forInfoDictionaryKey: "MuesliPlusPreviewEnabled") as? Bool == true)
+        isEnabled(bundleIdentifier: Bundle.main.bundleIdentifier, info: Bundle.main.infoDictionary ?? [:])
+    }
+
+    static func isEnabled(bundleIdentifier: String?, info: [String: Any]) -> Bool {
+        if bundleIdentifier == "com.muesli.plus.preview" { return true }
+        guard info["MuesliPlusPreviewEnabled"] as? Bool == true else { return false }
+        return bundleIdentifier == "com.muesli.dev.c"
+            || (bundleIdentifier == "com.muesli.app" && info["MuesliReleaseChannel"] as? String == "alpha")
     }
     var onShared: (URL, [String], Date) -> Void
     @Environment(\.dismiss) private var dismiss

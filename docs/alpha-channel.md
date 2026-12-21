@@ -20,6 +20,12 @@ use the feed embedded in that installed build, including when shared preferences
 contain an old Sparkle feed override. There is no Settings channel switch yet.
 Normal stable installations do not subscribe to alpha.
 
+## Muesli Plus preview
+
+On the Plus branch, set `MUESLI_PLUS_PREVIEW=1` during alpha preparation to
+include the experimental sharing UI. It defaults to off. Check the backend
+invitation and payment configuration before inviting testers.
+
 ## Prepare without publishing
 
 Inspect configuration without building, signing, installing, or making requests:
