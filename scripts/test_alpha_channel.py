@@ -3,10 +3,11 @@
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import unittest
-from validate_alpha_feed import validate
+from validate_alpha_feed import validate, validate_transition
 from merge_appcast_item import INSERTION_MARKER, merge_appcast_item
 from xml.etree import ElementTree as ET
 from verify_alpha_bundle import verify, FEED, EDKEY
@@ -94,6 +95,96 @@ class AlphaChannelTests(unittest.TestCase):
             for version in ["0.8.7-alpha.2", "0.8.7-alpha.10", "0.8.6-alpha.11", "0.8.7"]:
                 with self.subTest(version=version), self.assertRaises(ValueError):
                     validate(alpha, stable, version)
+
+    def test_recover_feed_uses_verified_item_and_fresh_history(self):
+        # Exercise the actual release script without macOS tooling, network or signing.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("release-alpha.sh", "muesli_alpha_channel.sh", "muesli_spm_cache.sh",
+                         "merge_appcast_item.py", "validate_alpha_feed.py"):
+                shutil.copy(ROOT / "scripts" / name, scripts)
+            (root / "docs").mkdir()
+            local = root / "docs/appcast-alpha.xml"
+            remote = root / "remote.xml"
+            stable = root / "stable.xml"
+            empty = ('<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                     f'<channel><link>{FEED}</link>\n{INSERTION_MARKER}</channel></rss>')
+            local.write_text(empty)
+            stable.write_text('<rss xmlns:s="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                              '<channel><item><s:version>0.8.8</s:version></item></channel></rss>')
+
+            def feed(iteration):
+                version = f"0.8.9-alpha.{iteration}"
+                item = (f"<item><sparkle:version>0.8.9a{iteration}</sparkle:version>"
+                        f"<sparkle:shortVersionString>{version}</sparkle:shortVersionString>"
+                        f'<enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/'
+                        f'v{version}/Muesli-{version}.dmg"/></item>\n')
+                return empty.replace(INSERTION_MARKER, INSERTION_MARKER + item)
+
+            def stub(name, body):
+                path = scripts / name
+                path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+                path.chmod(0o755)
+
+            stub("git", """
+case "$1" in
+  status|diff) ;;
+  fetch) touch fetched ;;
+  rev-parse) test -f fetched && echo snapshot ;;
+  show) case "$2" in
+    snapshot:docs/appcast-alpha.xml) cat remote.xml ;;
+    snapshot:docs/appcast.xml) cat stable.xml ;;
+    *) exit 1 ;;
+  esac ;;
+  *) exit 1 ;;
+esac""")
+            stub("gh", """
+case "$1 $2" in
+  "release view") if [[ "$*" == *isDraft* ]]; then echo true; else echo fixture; fi ;;
+  "release download") cp Muesli-0.8.9-alpha.2.* "${!#}/" ;;
+  "api repos/Muesli-HQ/muesli/releases/latest") echo v0.8.8 ;;
+  *) exit 1 ;;
+esac""")
+            stub("hdiutil", r'if [[ "$1" == attach ]]; then printf "disk\t/Volumes/Test\n"; fi')
+            stub("verify_update_flow.sh", """
+test "$1" = --appcast && test -s "$2"
+test "$9" = --dmg
+test "$(cat "${10}")" = verified
+""")
+            stub("verify_signed_cloud_entitlements.sh", "exit 0")
+            (scripts / "verify_alpha_bundle.py").write_text("pass\n")
+            (root / "Muesli-0.8.9-alpha.2.xml").write_text(feed(2))
+            dmg = root / "Muesli-0.8.9-alpha.2.dmg"
+
+            def recover():
+                return subprocess.run(
+                    ["bash", str(scripts / "release-alpha.sh"), "0.8.9-alpha.2", "--recover-feed"],
+                    env={**os.environ, "PATH": f"{scripts}:{os.environ['PATH']}"},
+                    cwd=root, text=True, capture_output=True,
+                )
+
+            dmg.write_text("wrong")
+            remote.write_text(feed(1))
+            self.assertNotEqual(recover().returncode, 0)
+            self.assertEqual(local.read_text(), empty)
+            dmg.write_text("verified")
+            remote.write_text(feed(3))
+            stale = recover()
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("newer than the published alpha", stale.stderr)
+            self.assertEqual(local.read_text(), empty)
+            remote.write_text(feed(1))
+            result = recover()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            validate_transition(remote, local, stable)
+            self.assertEqual(len(ET.parse(local).findall("channel/item")), 2)
+            with self.assertRaises(ValueError):
+                validate_transition(remote, root / "Muesli-0.8.9-alpha.2.xml", stable)
+            remote.write_text(feed(1).replace("<item>", "<item><title>Changed</title>"))
+            with self.assertRaises(ValueError):
+                validate_transition(remote, local, stable)
 
     def test_plan_does_not_modify_any_feed(self):
         feeds = list((ROOT / "docs").glob("appcast*.xml"))

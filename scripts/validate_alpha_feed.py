@@ -51,15 +51,33 @@ def validate(alpha_path, stable_path, next_version=None, published_tag=None):
             raise ValueError("Alpha base version must be newer than the current stable release")
 
 
+def validate_transition(previous, candidate, stable):
+    """A metadata PR may prepend one newer release and must retain every old item."""
+    validate(candidate, stable)
+    if previous.read_bytes() == candidate.read_bytes():
+        return
+    prior = ET.parse(previous).findall("channel/item")
+    current = ET.parse(candidate).findall("channel/item")
+    if len(current) != len(prior) + 1 or any(
+        ET.tostring(old) != ET.tostring(new) for old, new in zip(prior, current[1:])
+    ):
+        raise ValueError("Alpha metadata must prepend one item without changing history")
+    validate(previous, stable, current[0].findtext(NS + "shortVersionString"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alpha", type=Path, required=True)
     parser.add_argument("--stable", type=Path, required=True)
     parser.add_argument("--next-version")
     parser.add_argument("--published-tag")
+    parser.add_argument("--previous", type=Path)
     args = parser.parse_args()
     try:
-        validate(args.alpha, args.stable, args.next_version, args.published_tag)
+        if args.previous:
+            validate_transition(args.previous, args.alpha, args.stable)
+        else:
+            validate(args.alpha, args.stable, args.next_version, args.published_tag)
     except (ValueError, OSError, ET.ParseError) as error:
         parser.exit(1, f"{error}\n")
     print("Alpha feed isolation and version order verified.")

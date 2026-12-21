@@ -4,8 +4,9 @@ set -euo pipefail
 # Same-app insider builds. Default is a read-only plan.
 # --prepare builds/notarizes locally. --publish additionally uploads a GitHub
 # prerelease and prepares only docs/appcast-alpha.xml for a metadata-only PR.
-# Neither mode pushes feed changes, changes stable metadata, or installs locally.
-# Usage: scripts/release-alpha.sh VERSION [--plan|--prepare|--publish]
+# --recover-feed verifies an existing public prerelease and restores its feed entry.
+# No mode pushes feed changes, changes stable metadata, or installs locally.
+# Usage: scripts/release-alpha.sh VERSION [--plan|--prepare|--publish|--recover-feed]
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -13,7 +14,7 @@ source "$ROOT/scripts/muesli_spm_cache.sh"
 source "$ROOT/scripts/muesli_alpha_channel.sh"
 VERSION="${1:-}"
 MODE="${2:---plan}"
-case "$MODE" in --plan|--prepare|--publish) ;; *) echo "Unknown mode: $MODE" >&2; exit 2 ;; esac
+case "$MODE" in --plan|--prepare|--publish|--recover-feed) ;; *) echo "Unknown mode: $MODE" >&2; exit 2 ;; esac
 [[ "$#" -le 2 ]] || exit 2
 muesli_alpha_configure "$VERSION" "$ROOT"
 if [[ "$MODE" == "--plan" ]]; then
@@ -51,7 +52,6 @@ APP_DIR="$ALPHA_APP_DIR"
 OUTPUT_DIR="$ALPHA_OUTPUT_DIR"
 GENERATE_APPCAST="$(muesli_spm_artifacts_dir "$PACKAGE_DIR" "$SWIFTPM_SCRATCH_PATH")/sparkle/Sparkle/bin/generate_appcast"
 PROVISIONING_PROFILE="${MUESLI_PROVISIONING_PROFILE:-}"
-[[ -f "$PROVISIONING_PROFILE" ]] || { echo "Set MUESLI_PROVISIONING_PROFILE to the stable com.muesli.app CloudKit profile." >&2; exit 2; }
 HOSTED_MOUNT_POINT=""
 MOUNT_POINT=""
 VERIFY_DIR=""
@@ -70,45 +70,105 @@ cleanup() {
 
 trap cleanup EXIT
 
-if [[ "$MODE" == "--publish" ]]; then
-  # Feed publication always targets main/docs; reject a stale branch copy.
-  git fetch origin main
-  if ! git diff --quiet origin/main -- docs/appcast.xml; then
-    echo "Sync stable feed metadata from origin/main before publishing so version comparisons are current." >&2
-    exit 1
-  fi
-  if git cat-file -e origin/main:docs/appcast-alpha.xml 2>/dev/null; then
-    if ! git diff --quiet origin/main -- docs/appcast-alpha.xml; then
-      echo "Sync docs/appcast-alpha.xml from origin/main before publishing." >&2
-      exit 1
-    fi
-  fi
-fi
-
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "ERROR: Working tree must be clean before running the release pipeline." >&2
   exit 1
 fi
 
-validate_next_alpha() {
-  local published_tag
-  # The stable DMG can be public before its appcast PR lands.
-  published_tag="$(gh api repos/Muesli-HQ/muesli/releases/latest --jq .tag_name)"
+TAG="v$VERSION"
+RELEASE_TITLE="Muesli $VERSION"
+DMG_PATH="$OUTPUT_DIR/Muesli-$VERSION.dmg"
+CANDIDATE_APPCAST="$OUTPUT_DIR/Muesli-$VERSION.xml"
+mkdir -p "$OUTPUT_DIR"
+VERIFY_DIR=$(mktemp -d "$OUTPUT_DIR/verify.XXXXXXXX")
+
+# Pin both files to the same fetched commit. Never use a stale local appcast
+# for the final release decision or as the base for a recovered feed.
+refresh_alpha_history() {
+  local snapshot published_tag
+  git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+  snapshot=$(git rev-parse refs/remotes/origin/main)
+  git show "$snapshot:docs/appcast-alpha.xml" > "$VERIFY_DIR/alpha.xml"
+  git show "$snapshot:docs/appcast.xml" > "$VERIFY_DIR/stable.xml"
+  published_tag=$(gh api repos/Muesli-HQ/muesli/releases/latest --jq .tag_name)
   python3 "$ROOT/scripts/validate_alpha_feed.py" \
-    --alpha "$ROOT/docs/appcast-alpha.xml" --stable "$ROOT/docs/appcast.xml" \
+    --alpha "$VERIFY_DIR/alpha.xml" --stable "$VERIFY_DIR/stable.xml" \
     --next-version "$VERSION" --published-tag "$published_tag"
 }
 
+merge_alpha_item() {
+  python3 "$ROOT/scripts/merge_appcast_item.py" \
+    --existing "$1" --generated "$2" --version "$ALPHA_BUILD_VERSION" --output "$3"
+  python3 "$ROOT/scripts/validate_alpha_feed.py" --alpha "$3" --stable "$4" --previous "$1"
+}
+
+verify_alpha_update() {
+  "$ROOT/scripts/verify_update_flow.sh" --appcast "$1" \
+    --version "$ALPHA_BUILD_VERSION" --short-version "$VERSION" --artifact-version "$VERSION" \
+    --dmg "$2" --feed-url "$ALPHA_FEED_URL" --require-release-notes --require-notarized
+}
+
+finish_alpha_release() {
+  local hosted_dmg="$VERIFY_DIR/Muesli-$VERSION.dmg"
+  local metadata="$VERIFY_DIR/Muesli-$VERSION.xml"
+  local candidate="$VERIFY_DIR/candidate.xml"
+  local release_url
+  gh release download "$TAG" -p "Muesli-$VERSION.dmg" -p "Muesli-$VERSION.xml" -D "$VERIFY_DIR"
+  if [[ "$MODE" == "--publish" ]]; then
+    cmp "$DMG_PATH" "$hosted_dmg"
+    cmp "$CANDIDATE_APPCAST" "$metadata"
+  fi
+
+  # The stored metadata must verify against the exact hosted bytes. Also
+  # pin the bundle identity and Sparkle key before accepting a recovery.
+  verify_alpha_update "$metadata" "$hosted_dmg"
+  HOSTED_MOUNT_POINT=$(hdiutil attach "$hosted_dmg" -nobrowse -readonly 2>&1 |
+    awk -F'\t' '/\/Volumes\// {print $NF; exit}')
+  [[ -n "$HOSTED_MOUNT_POINT" ]] || { echo "Cannot mount hosted DMG." >&2; exit 1; }
+  python3 "$ROOT/scripts/verify_alpha_bundle.py" "$HOSTED_MOUNT_POINT/Muesli.app" "$VERSION"
+  "$ROOT/scripts/verify_signed_cloud_entitlements.sh" "$HOSTED_MOUNT_POINT/Muesli.app" \
+    Production com.muesli.app iCloud.com.mueslihq.muesli production
+  hdiutil detach "$HOSTED_MOUNT_POINT" -quiet
+  HOSTED_MOUNT_POINT=""
+
+  # A concurrent publication may have advanced either feed while we built
+  # and verified the DMG. Carry forward only this release's verified item.
+  refresh_alpha_history
+  merge_alpha_item "$VERIFY_DIR/alpha.xml" "$metadata" "$candidate" "$VERIFY_DIR/stable.xml"
+  git diff --quiet HEAD -- docs/appcast-alpha.xml || {
+    echo "Local alpha feed changed. Preserve your edits before retrying." >&2
+    exit 1
+  }
+  if [[ "$MODE" == "--publish" ]]; then
+    gh release edit "$TAG" --latest=false --draft=false
+  fi
+  release_url=$(gh release view "$TAG" --json url -q .url)
+  mv "$candidate" "$ROOT/docs/appcast-alpha.xml"
+  echo "Verified alpha release: $release_url"
+  echo "Feed pending. Submit only docs/appcast-alpha.xml in a metadata PR against main."
+}
+
+if [[ "$MODE" == "--recover-feed" ]]; then
+  if [[ "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isPrerelease and (.isDraft | not)')" != true ]]; then
+    echo "Recovery requires an existing public alpha prerelease." >&2
+    exit 1
+  fi
+  finish_alpha_release
+  exit 0
+fi
+
+[[ -f "$PROVISIONING_PROFILE" ]] || { echo "Set MUESLI_PROVISIONING_PROFILE to the stable com.muesli.app CloudKit profile." >&2; exit 2; }
 if [[ "$MODE" == "--publish" ]]; then
-  validate_next_alpha
+  refresh_alpha_history
+  cmp "$VERIFY_DIR/alpha.xml" "$ROOT/docs/appcast-alpha.xml" &&
+    cmp "$VERIFY_DIR/stable.xml" "$ROOT/docs/appcast.xml" || {
+      echo "Sync the appcasts from origin/main before publishing." >&2
+      exit 1
+    }
 else
   python3 "$ROOT/scripts/validate_alpha_feed.py" \
     --alpha "$ROOT/docs/appcast-alpha.xml" --stable "$ROOT/docs/appcast.xml" --next-version "$VERSION"
 fi
-
-TAG="v${VERSION}"
-RELEASE_TITLE="Muesli ${VERSION}"
-DMG_PATH="$OUTPUT_DIR/Muesli-${VERSION}.dmg"
 
 RELEASE_NOTES="$(cat <<EOF
 ## Muesli ${VERSION}
@@ -131,8 +191,6 @@ EOF
 
 echo "=== Muesli Alpha v${VERSION} ==="
 echo ""
-
-mkdir -p "$OUTPUT_DIR"
 
 # --- Step 1: Run tests ---
 echo "[1/10] Running tests..."
@@ -237,18 +295,12 @@ echo "  Gatekeeper, staple, and hardened runtime verified."
 
 # Generate and validate the candidate feed before uploading anything.
 GENERATED_APPCAST="$OUTPUT_DIR/generated-appcast.xml"
-CANDIDATE_APPCAST="$OUTPUT_DIR/appcast-alpha.xml"
 "$GENERATE_APPCAST" "$OUTPUT_DIR" -o "$GENERATED_APPCAST"
 printf '%s\n' "$RELEASE_NOTES" | python3 "$ROOT/scripts/update_appcast_release_notes.py" \
   "$GENERATED_APPCAST" --sparkle-version "$ALPHA_BUILD_VERSION" --short-version "$VERSION"
-python3 "$ROOT/scripts/merge_appcast_item.py" \
-  --existing "$ROOT/docs/appcast-alpha.xml" --generated "$GENERATED_APPCAST" \
-  --version "$ALPHA_BUILD_VERSION" --output "$CANDIDATE_APPCAST"
-python3 "$ROOT/scripts/validate_alpha_feed.py" \
-  --alpha "$CANDIDATE_APPCAST" --stable "$ROOT/docs/appcast.xml"
-"$ROOT/scripts/verify_update_flow.sh" --appcast "$CANDIDATE_APPCAST" \
-  --version "$ALPHA_BUILD_VERSION" --short-version "$VERSION" --artifact-version "$VERSION" --dmg "$DMG_PATH" --feed-url "$ALPHA_FEED_URL" \
-  --require-release-notes --require-notarized
+merge_alpha_item "$ROOT/docs/appcast-alpha.xml" "$GENERATED_APPCAST" \
+  "$CANDIDATE_APPCAST" "$ROOT/docs/appcast.xml"
+verify_alpha_update "$CANDIDATE_APPCAST" "$DMG_PATH"
 
 if [[ "$MODE" != "--publish" ]]; then
   echo "Prepared $DMG_PATH and $CANDIDATE_APPCAST. Nothing published."
@@ -279,73 +331,11 @@ gh release create "$TAG" \
   --verify-tag \
   --title "$RELEASE_TITLE" \
   --notes "$RELEASE_NOTES" \
-  "$DMG_PATH"
+  "$DMG_PATH" "$CANDIDATE_APPCAST"
 
 DRAFT_URL=$(gh release view "$TAG" --json url -q .url)
 echo "  Draft prerelease: $DRAFT_URL"
 
 # --- Step 10: Verify hosted asset + publish ---
 echo "[10/10] Verifying hosted DMG and publishing..."
-VERIFY_DIR=$(mktemp -d)
-HOSTED_DMG="$VERIFY_DIR/Muesli-${VERSION}.dmg"
-
-gh release download "$TAG" \
-  -p "Muesli-${VERSION}.dmg" \
-  -D "$VERIFY_DIR" \
-  --clobber >/dev/null
-
-LOCAL_SHA=$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')
-HOSTED_SHA=$(shasum -a 256 "$HOSTED_DMG" | awk '{print $1}')
-echo "  Local SHA256:  $LOCAL_SHA"
-echo "  Hosted SHA256: $HOSTED_SHA"
-
-if [[ "$LOCAL_SHA" != "$HOSTED_SHA" ]]; then
-  echo "  RELEASE ABORTED: Hosted DMG SHA256 mismatch."
-  exit 1
-fi
-
-HOSTED_SPCTL=$(spctl -a -vv -t open --context context:primary-signature "$HOSTED_DMG" 2>&1)
-HOSTED_STAPLE=$(xcrun stapler validate "$HOSTED_DMG" 2>&1)
-
-if ! echo "$HOSTED_SPCTL" | grep -q "accepted"; then
-  echo "  RELEASE ABORTED: Hosted DMG rejected by Gatekeeper."
-  exit 1
-fi
-if ! echo "$HOSTED_STAPLE" | grep -q "worked"; then
-  echo "  RELEASE ABORTED: Hosted DMG missing valid staple."
-  exit 1
-fi
-
-HOSTED_MOUNT_POINT=$(hdiutil attach "$HOSTED_DMG" -nobrowse 2>&1 | grep "/Volumes" | awk -F'\t' '{print $NF}')
-python3 "$ROOT/scripts/verify_alpha_bundle.py" "$HOSTED_MOUNT_POINT/Muesli.app" "$VERSION"
-HOSTED_APP_SPCTL=$(spctl -a -vv "$HOSTED_MOUNT_POINT/Muesli.app" 2>&1)
-hdiutil detach "$HOSTED_MOUNT_POINT" -quiet 2>/dev/null
-HOSTED_MOUNT_POINT=""
-
-if ! echo "$HOSTED_APP_SPCTL" | grep -q "accepted"; then
-  echo "  RELEASE ABORTED: App inside hosted DMG rejected by Gatekeeper."
-  exit 1
-fi
-echo "  Hosted asset verified."
-
-# Check again after notarization and upload, just before making the draft public.
-validate_next_alpha
-gh release edit "$TAG" \
-  --latest=false \
-  --draft=false \
-  --title "$RELEASE_TITLE" \
-  --notes "$RELEASE_NOTES"
-
-RELEASE_URL=$(gh release view "$TAG" --json url -q .url)
-
-echo ""
-echo "=== Alpha release complete ==="
-echo "  Version:  ${VERSION}"
-echo "  Tag:      ${TAG} (no commit pushed to main)"
-echo "  DMG:      $DMG_PATH"
-echo "  Release:  $RELEASE_URL"
-cp "$CANDIDATE_APPCAST" "$ROOT/docs/appcast-alpha.xml"
-echo "  Sparkle: $ALPHA_FEED_URL"
-echo "  Feed is not live yet. Commit only docs/appcast-alpha.xml to a metadata-only PR targeting main."
-echo "  Do not merge the feature branch into main to publish feed metadata."
-echo "  Site:     unchanged (muesli.works stays on stable)"
+finish_alpha_release

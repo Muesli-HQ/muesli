@@ -74,6 +74,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check alpha feed history against the target branch
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          git rev-parse --verify "$BASE_SHA^{commit}" >/dev/null
+          if git cat-file -e "$BASE_SHA:docs/appcast-alpha.xml" 2>/dev/null; then
+            git show "$BASE_SHA:docs/appcast-alpha.xml" > "$RUNNER_TEMP/previous-alpha.xml"
+            python3 scripts/validate_alpha_feed.py --alpha docs/appcast-alpha.xml \
+              --stable docs/appcast.xml --previous "$RUNNER_TEMP/previous-alpha.xml"
+          fi
+
       - name: Classify changed files
         id: classify
         env:

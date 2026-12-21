@@ -54,7 +54,25 @@ GitHub Pages serves `main:/docs`. Publish **only the alpha appcast change**
 through a separate metadata-only PR to main, after the artifact is verified
 and publicly downloadable. Do not merge the feature branch to publish the
 feed. Until that PR is merged, installed alphas do not discover the new item.
-Before another release, sync feed metadata from main. The script rejects stale history.
+Before another release, sync feed metadata from main. The publisher fetches
+both feeds again after verifying the hosted DMG. A newer or equal alpha blocks
+publication. If an earlier alpha landed during preparation, the candidate
+preserves that entry. CI checks that a metadata PR prepends one release and
+preserves existing items. Publish one alpha at a time through the metadata merge.
+
+Each prerelease includes a versioned XML snapshot alongside its DMG. If the
+script stops after publication, recover the pending metadata from a clean
+checkout on the signing Mac, using the actual published version.
+
+~~~sh
+./scripts/release-alpha.sh 0.8.9-alpha.1 --recover-feed
+~~~
+
+Recovery downloads the public prerelease, verifies the DMG against the snapshot,
+and checks the app identity, signing key, entitlements and notarization. It
+inserts only that version's item into the latest feed from main. Review the
+resulting change to the alpha appcast and submit it through the same metadata
+PR process. Recovery never rebuilds, retags or edits a GitHub release.
 
 The feed starts empty. Tags, assets, and feeds in this repository are public.
 
