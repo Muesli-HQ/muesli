@@ -51,6 +51,23 @@ struct MuesliCLITests {
         }
     }
 
+    @Test("Settings help and spec cover every verb with usable examples")
+    func settingsUsage() throws {
+        let payload = MuesliCLI.specPayload()
+        for command in SettingsCommand.configuration.subcommands {
+            let verb = command.configuration.commandName ?? String(describing: command).lowercased()
+            let spec = try #require(payload.commands.first { $0.name == "settings " + verb })
+            let prefix = "muesli-cli settings " + verb
+            #expect(command.helpMessage().contains(prefix))
+            #expect(spec.examples.contains { $0.hasPrefix(prefix) })
+        }
+        #expect(try SettingsCommand.List.parse(["--filter", "activation delay"]).filter == "activation delay")
+        #expect(try SettingsCommand.Set.parse(["meeting_activation_delay_ms", "650"]).value == "650")
+        #expect(try SettingsCommand.Add.parse(["formatting_templates", "Writing", "--from-app", "com.apple.TextEdit"]).fromApp == "com.apple.TextEdit")
+        #expect(try SettingsCommand.Reset.parse(["shortcuts"]).target == "shortcuts")
+        #expect(try SettingsCommand.Open.parse(["shortcuts"]).pane == "shortcuts")
+    }
+
     @Test("every app transcription model has a CLI choice and matching model identity")
     func appModelCatalogParity() throws {
         let existing: [TranscribeModel: BackendOption] = [
@@ -63,16 +80,161 @@ struct MuesliCLITests {
             .whisperMediumEnglish: .whisperMediumEnglish, .whisperLargeTurbo: .whisperLargeTurbo,
         ]
         let native = TranscribeModel.allCases.compactMap(\.nativeModel)
+        let hosted = TranscribeModel.allCases.filter(\.isHosted)
         let appModelIDs = Set(BackendOption.catalog(appleSpeechAvailable: true).all.map(\.model))
         let cliModelIDs = Set(existing.values.map(\.model) + native.map(\.modelID))
         #expect(cliModelIDs == appModelIDs, "App/CLI transcription catalogs have drifted")
-        // EOU is a meeting-caption helper, advertised in addition to the model cards.
-        #expect(existing.count + native.count + 1 == TranscribeModel.allCases.count)
+        // EOU is a meeting-caption helper, advertised in addition to local + hosted dictation models.
+        #expect(existing.count + native.count + hosted.count + 1 == TranscribeModel.allCases.count)
         #expect(Set(native) == Set(NativeFileTranscriptionModel.allCases))
+        #expect(
+            hosted.filter { $0.hostedProvider == .gemini }.map(\.rawValue)
+                == HostedFileTranscriber.geminiModels
+        )
+        #expect(
+            hosted.filter { $0.hostedProvider == .openAI }.map(\.rawValue)
+                == HostedFileTranscriber.openAIModels
+        )
+        #expect(hosted.filter { $0.hostedProvider == .openRouter } == [.openRouter])
         for model in TranscribeModel.allCases {
             let parsed = try TranscribeCommand.parse(["recording.wav", "--model", model.rawValue])
             #expect(parsed.model == model)
             #expect(TranscribeCommand.helpMessage().contains(model.rawValue))
+        }
+    }
+
+    @Test("hosted CLI options validate OpenRouter model overrides and incompatible local flags")
+    func hostedModelOptions() throws {
+        let openRouter = try TranscribeCommand.parse([
+            "test.wav", "--model", "openrouter", "--openrouter-model", "openai/gpt-audio-mini",
+        ])
+        #expect(openRouter.model == .openRouter)
+        #expect(openRouter.openrouterModel == "openai/gpt-audio-mini")
+
+        for args in [
+            ["--model", "gemini-transcribe-1", "--openrouter-model", "openai/gpt-audio-mini"],
+            ["--model", "openrouter", "--openrouter-model", "   "],
+            ["--model", "gemini-transcribe-1", "--diarize"],
+            ["--model", "gpt-live-transcribe", "--canary-pair", "cs-en"],
+            ["--model", "openrouter", "--language", "zh"],
+        ] {
+            #expect(throws: (any Error).self) { try TranscribeCommand.parse(["test.wav"] + args) }
+        }
+    }
+
+    @Test("hosted CLI routing dispatches Gemini, OpenAI, and OpenRouter with credential and model resolution")
+    func hostedModelRouting() async throws {
+        let wavURL = URL(fileURLWithPath: "/tmp/hosted-model-routing.wav")
+        var config = CLISummaryConfig()
+        config.geminiAPIKey = "AIzaSaved"
+        config.openAIAPIKey = "sk-saved"
+        config.openRouterAPIKey = "sk-or-saved"
+        config.openRouterDictationModel = "openai/gpt-audio-mini"
+
+        for model in TranscribeModel.allCases.filter(\.isHosted) {
+            var captured: (URL, HostedFileTranscriptionProvider, String, String)?
+            let adapter = HostedCLITranscriber(
+                environment: ["GEMINI_API_KEY": "AQEnvOverride"],
+                loadConfig: { _ in config },
+                transcribeFile: { url, provider, apiKey, resolvedModel in
+                    captured = (url, provider, apiKey, resolvedModel)
+                    return "Hosted transcript for \(resolvedModel)"
+                }
+            )
+            let router = RoutingAudioTranscriber(hosted: adapter)
+            let result = try await router.transcribe(wavURL: wavURL, model: model, progress: { _ in })
+
+            let call = try #require(captured)
+            #expect(call.0 == wavURL)
+            #expect(call.1 == model.hostedProvider)
+            switch model.hostedProvider {
+            case .gemini:
+                #expect(call.2 == "AQEnvOverride")
+                #expect(call.3 == model.rawValue)
+            case .openAI:
+                #expect(call.2 == "sk-saved")
+                #expect(call.3 == model.rawValue)
+            case .openRouter:
+                #expect(call.2 == "sk-or-saved")
+                #expect(call.3 == "openai/gpt-audio-mini")
+            case nil:
+                Issue.record("Expected hostedProvider for \(model)")
+            }
+            #expect(result.text == "Hosted transcript for \(call.3)")
+            #expect(result.durationSeconds == nil)
+            #expect(model.asrModelVersion == nil)
+            #expect(model.whisperKitModelName == nil)
+            #expect(model.nativeModel == nil)
+        }
+
+        // Explicit --openrouter-model overrides saved config model.
+        var openRouterCapturedModel = ""
+        let openRouterOverride = HostedCLITranscriber(
+            openRouterModelOverride: "  google/gemini-2.5-flash  ",
+            environment: ["OPENROUTER_API_KEY": "sk-or-env"],
+            loadConfig: { _ in config },
+            transcribeFile: { _, provider, apiKey, resolvedModel in
+                #expect(provider == .openRouter)
+                #expect(apiKey == "sk-or-env")
+                openRouterCapturedModel = resolvedModel
+                return "Overridden"
+            }
+        )
+        let overridden = try await openRouterOverride.transcribe(wavURL: wavURL, model: .openRouter, progress: { _ in })
+        #expect(openRouterCapturedModel == "google/gemini-2.5-flash")
+        #expect(overridden.text == "Overridden")
+
+        // Missing API key and missing OpenRouter model surface actionable CLIError.invalidInput.
+        let emptyConfig = CLISummaryConfig()
+        let missingGeminiKey = HostedCLITranscriber(
+            environment: [:],
+            loadConfig: { _ in emptyConfig },
+            transcribeFile: { _, _, _, _ in Issue.record("Should not call backend without key"); return "" }
+        )
+        do {
+            _ = try await missingGeminiKey.transcribe(wavURL: wavURL, model: .geminiTranscribe1, progress: { _ in })
+            Issue.record("Expected missing Gemini API key error")
+        } catch let error as CLIError {
+            #expect(error.exitCode == 4)
+            #expect(error.errorBody.fix?.contains("GEMINI_API_KEY") == true)
+        }
+
+        var openRouterNoModel = CLISummaryConfig()
+        openRouterNoModel.openRouterAPIKey = "sk-or-only"
+        let missingOpenRouterModel = HostedCLITranscriber(
+            environment: [:],
+            loadConfig: { _ in openRouterNoModel },
+            transcribeFile: { _, _, _, _ in Issue.record("Should not call backend without model"); return "" }
+        )
+        do {
+            _ = try await missingOpenRouterModel.transcribe(wavURL: wavURL, model: .openRouter, progress: { _ in })
+            Issue.record("Expected missing OpenRouter model error")
+        } catch let error as CLIError {
+            #expect(error.exitCode == 4)
+            #expect(error.errorBody.fix?.contains("--openrouter-model") == true)
+        }
+
+        // Propagates cancellation and maps hosted backend errors cleanly.
+        let cancelling = HostedCLITranscriber(
+            environment: ["OPENAI_API_KEY": "sk-live"],
+            loadConfig: { _ in emptyConfig },
+            transcribeFile: { _, _, _, _ in throw CancellationError() }
+        )
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelling.transcribe(wavURL: wavURL, model: .openAILiveTranscribe, progress: { _ in })
+        }
+
+        let failing = HostedCLITranscriber(
+            environment: ["GEMINI_API_KEY": "AIzaKey"],
+            loadConfig: { _ in emptyConfig },
+            transcribeFile: { _, _, _, _ in throw HostedFileTranscriptionError.server(.gemini, statusCode: 429) }
+        )
+        do {
+            _ = try await failing.transcribe(wavURL: wavURL, model: .geminiHelium, progress: { _ in })
+            Issue.record("Expected hosted failure CLIError")
+        } catch let error as CLIError {
+            #expect(error.exitCode == 4)
+            #expect(error.errorBody.message == "Gemini transcription failed (HTTP 429).")
         }
     }
 
@@ -324,8 +486,8 @@ struct MuesliCLITests {
         #expect(context.databaseURL.path == "/tmp/muesli-support/muesli.db")
     }
 
-    @Test("only the bundled CLI migrates OpenRouter credentials", arguments: [false, true])
-    func summaryConfigReadsAppOpenRouterSettings(bundled: Bool) throws {
+    @Test("CLI reads a legacy OpenRouter credential without modifying storage")
+    func summaryConfigReadsAppOpenRouterSettings() throws {
         let supportDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("muesli-cli-openrouter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
@@ -339,16 +501,15 @@ struct MuesliCLITests {
             .write(to: supportDirectory.appendingPathComponent("openrouter-auth.json"))
 
         let vault = TestCredentialVault()
-        let config = CLISummaryConfig.load(from: supportDirectory, vault: vault,
-                                           appBundleURL: bundled ? URL(fileURLWithPath: "/synthetic/muesli.app") : nil)
+        let config = CLISummaryConfig.load(from: supportDirectory, vault: vault)
         #expect(config.meetingSummaryBackend == "openrouter")
         #expect(config.openRouterModel == "openai/gpt-oss-120b:free")
         #expect(config.openRouterAPIKey == "sk-or-cli-test")
-        #expect((try vault.read("openrouter-auth") != nil) == bundled)
-        #expect(FileManager.default.fileExists(atPath: supportDirectory.appendingPathComponent("openrouter-auth.json").path) == !bundled)
+        #expect(try vault.read("openrouter-auth") == nil)
+        #expect(FileManager.default.fileExists(atPath: supportDirectory.appendingPathComponent("openrouter-auth.json").path))
     }
 
-    @Test("standalone CLI validates vault precedence without modifying either source", arguments: [false, true])
+    @Test("CLI validates vault precedence without modifying either source", arguments: [false, true])
     func standaloneCLIOpenRouterReadsWithoutMigration(malformedVault: Bool) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("cli-readonly-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -358,7 +519,7 @@ struct MuesliCLITests {
         try vault.write(record, account: "openrouter-auth")
         let legacy = Data(#"{"api_key":"synthetic-legacy"}"#.utf8)
         let path = root.appendingPathComponent("openrouter-auth.json"); try legacy.write(to: path)
-        let loaded = CLISummaryConfig.load(from: root, vault: vault, appBundleURL: nil)
+        let loaded = CLISummaryConfig.load(from: root, vault: vault)
         #expect(loaded.openRouterAPIKey == (malformedVault ? "synthetic-legacy" : "synthetic-newer"))
         #expect(try Data(contentsOf: path) == legacy)
         #expect(try vault.read("openrouter-auth") == record)

@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import MuesliCore
 #if arch(arm64)
+import CohereMetal
 import MLX
 import MLXNN
 #endif
@@ -10,80 +11,222 @@ import MLXNN
 // MARK: - Testable Utilities
 
 enum CohereTranscribeUtils {
-    /// Merge transcripts from overlapping audio chunks by deduplicating shared content.
-    /// Uses hash-based trigram matching: build a dictionary of word trigrams from the
-    /// tail of chunk N, then scan the head of chunk N+1 to find where the overlap ends.
-    /// Words before the anchor are preserved as unique content.
-    static func mergeOverlappingTranscripts(_ transcripts: [String]) -> String {
-        guard transcripts.count > 1 else {
-            return transcripts.first ?? ""
-        }
+    /// Split audio longer than `maxChunkSamples` into non-overlapping chunks,
+    /// cutting at the lowest-energy 100 ms valley inside the trailing `searchSamples`
+    /// window of each chunk (matching Cohere's upstream `split_audio_chunks_energy`).
+    static func pauseAlignedChunkRanges(
+        samples: [Float],
+        maxChunkSamples: Int = CohereTranscribeConfig.maxAudioSamples,
+        searchSamples: Int = 10 * CohereTranscribeConfig.sampleRate,
+        energyWindowSamples: Int = CohereTranscribeConfig.sampleRate / 10
+    ) -> [Range<Int>] {
+        let total = samples.count
+        guard total > 0, maxChunkSamples > 0 else { return [] }
+        guard total > maxChunkSamples else { return [0..<total] }
 
-        var merged = transcripts[0]
-        for i in 1..<transcripts.count {
-            let prevWords = merged.split(separator: " ").map(String.init)
-            let nextWords = transcripts[i].split(separator: " ").map(String.init)
-            guard !prevWords.isEmpty, !nextWords.isEmpty else {
-                if !transcripts[i].isEmpty {
-                    merged += " " + transcripts[i]
-                }
-                continue
+        let window = max(1, min(energyWindowSamples, maxChunkSamples / 2))
+        let step = max(1, window / 2)
+        let clampedSearch = min(max(window, searchSamples), maxChunkSamples / 2)
+
+        var ranges: [Range<Int>] = []
+        var start = 0
+        while start < total {
+            let maxEnd = min(start + maxChunkSamples, total)
+            if maxEnd == total {
+                ranges.append(start..<total)
+                break
             }
-
-            let normalize: (String) -> String = { $0.lowercased().filter(\.isLetter) }
-
-            let tailSize = min(prevWords.count, 40)
-            let tail = prevWords.suffix(tailSize).map { normalize($0) }
-            var trigramIndex: [String: Int] = [:]
-            if tail.count >= 3 {
-                for j in 0...(tail.count - 3) {
-                    let key = "\(tail[j])|\(tail[j + 1])|\(tail[j + 2])"
-                    trigramIndex[key] = j
-                }
-            }
-
-            let headSize = min(nextWords.count, 40)
-            let head = nextWords.prefix(headSize).map { normalize($0) }
-            var bestAnchorStart = -1
-            var bestRunEnd = 0
-
-            if head.count >= 3 {
-                for j in 0...(head.count - 3) {
-                    let key = "\(head[j])|\(head[j + 1])|\(head[j + 2])"
-                    if let tailPos = trigramIndex[key] {
-                        var run = 3
-                        var ti = tailPos + 3
-                        var hi = j + 3
-                        while ti < tail.count && hi < head.count && tail[ti] == head[hi] {
-                            run += 1
-                            ti += 1
-                            hi += 1
-                        }
-                        if bestAnchorStart < 0 {
-                            bestAnchorStart = j
-                            bestRunEnd = j + run
-                        }
+            let searchStart = max(start + window, maxEnd - clampedSearch)
+            var bestCut = maxEnd
+            var bestEnergy = Float.greatestFiniteMagnitude
+            samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var pos = searchStart
+                while pos + window <= maxEnd {
+                    var sumSq: Float = 0
+                    vDSP_svesq(base.advanced(by: pos), 1, &sumSq, vDSP_Length(window))
+                    if sumSq < bestEnergy {
+                        bestEnergy = sumSq
+                        bestCut = pos + window / 2
                     }
+                    pos += step
                 }
             }
-
-            if bestAnchorStart >= 0 {
-                let preAnchor = nextWords.prefix(bestAnchorStart).joined(separator: " ")
-                let postOverlap = nextWords.dropFirst(bestRunEnd).joined(separator: " ")
-                let newContent = [preAnchor, postOverlap].filter { !$0.isEmpty }.joined(separator: " ")
-                if !newContent.isEmpty {
-                    merged += " " + newContent
-                }
-            } else {
-                merged += " " + transcripts[i]
-            }
+            ranges.append(start..<bestCut)
+            start = bestCut
         }
+        return ranges
+    }
 
-        return merged
+    private static func isUnspacedCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F, // CJK Symbols and Punctuation
+             0x3040...0x309F, // Hiragana
+             0x30A0...0x30FF, // Katakana
+             0x3400...0x4DBF, // CJK Unified Ideographs Extension A
+             0x4E00...0x9FFF, // CJK Unified Ideographs
+             0xF900...0xFAFF, // CJK Compatibility Ideographs
+             0xFF00...0xFFEF: // Halfwidth and Fullwidth Forms
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Join transcripts from non-overlapping pause-aligned chunks, omitting the
+    /// space when either side of the boundary is a CJK/kana character and keeping
+    /// a single space between spaced-script words or adjacent digit runs.
+    static func joinChunkTranscripts(_ transcripts: [String]) -> String {
+        let nonEmpty = transcripts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let first = nonEmpty.first else { return "" }
+        guard nonEmpty.count > 1 else { return first }
+
+        var result = first
+        for next in nonEmpty.dropFirst() {
+            let omitSpace = (result.unicodeScalars.last.map(isUnspacedCJKScalar) ?? false)
+                || (next.unicodeScalars.first.map(isUnspacedCJKScalar) ?? false)
+            if !omitSpace {
+                result.append(" ")
+            }
+            result.append(next)
+        }
+        return result
     }
 
     static func cleanTranscript(_ text: String) -> String {
         trimRepeatedSuffix(text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizedAlignmentToken(_ token: String) -> String {
+        String(token.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    /// Maps Cohere's raw CTC word timestamps onto the autoregressive decoder's
+    /// punctuated text so `BufferedTranscriptionSession` can use its 15-second
+    /// sliding window without losing capitalization or punctuation.
+    static func alignPreviewWindow(
+        text: String,
+        ctcWords: [SpeechSegment],
+        sampleCount: Int
+    ) throws -> BufferedTranscriptionWindow {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return BufferedTranscriptionWindow(text: "", words: [])
+        }
+        guard !ctcWords.isEmpty else {
+            throw BufferedTranscriptionPreviewDeferral.missingWordTimings
+        }
+        let duration = Double(max(0, sampleCount)) / Double(CohereTranscribeConfig.sampleRate)
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let n = tokens.count
+        let m = ctcWords.count
+        let decNorm = tokens.map(normalizedAlignmentToken)
+        let ctcNorm = ctcWords.map { normalizedAlignmentToken($0.text) }
+
+        // Unspaced scripts (e.g. continuous CJK) collapse into one whitespace token
+        // while CTC emits multiple timed pieces; defer to untimed continuity mode.
+        if n == 1 && m >= 2 && !tokens[0].contains("-") && !tokens[0].contains("'") {
+            throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+        }
+
+        // Exact 1:1 and exact 1:k (k = 2..3) compound concatenation DP.
+        // Every matched compound token spans the full CTC run (first.start ... last.end).
+        let maxCompoundSpan = 3
+        var dp = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        var choice = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            for j in stride(from: m - 1, through: 0, by: -1) {
+                var best = dp[i + 1][j]
+                var bestK = 0 // 0 = skip decoder token, -1 = skip CTC token, k > 0 = match k CTC tokens
+                if dp[i][j + 1] > best {
+                    best = dp[i][j + 1]
+                    bestK = -1
+                }
+                if !decNorm[i].isEmpty {
+                    var combined = ""
+                    let limit = min(maxCompoundSpan, m - j)
+                    for k in 1...limit {
+                        combined += ctcNorm[j + k - 1]
+                        if combined == decNorm[i] {
+                            let score = k + dp[i + 1][j + k]
+                            if score > best {
+                                best = score
+                                bestK = k
+                            }
+                            break
+                        }
+                        if combined.count >= decNorm[i].count { break }
+                    }
+                }
+                dp[i][j] = best
+                choice[i][j] = bestK
+            }
+        }
+
+        var matched = Array<Range<Int>?>(repeating: nil, count: n)
+        var i = 0
+        var j = 0
+        while i < n && j < m {
+            let k = choice[i][j]
+            if k > 0 {
+                matched[i] = j..<(j + k)
+                i += 1
+                j += k
+            } else if k == 0 {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+
+        var rawSpans = Array<(Double, Double)>(repeating: (0, 0), count: n)
+        var idx = 0
+        while idx < n {
+            if let range = matched[idx] {
+                rawSpans[idx] = (ctcWords[range.lowerBound].start, ctcWords[range.upperBound - 1].end)
+                idx += 1
+            } else {
+                let runStart = idx
+                while idx < n && matched[idx] == nil { idx += 1 }
+                let runEnd = idx
+                let prevAnchor: Double = runStart > 0
+                    ? rawSpans[runStart - 1].1
+                    : (ctcWords.first?.start ?? 0)
+                let nextAnchor: Double = (runEnd < n ? matched[runEnd] : nil)
+                    .map { ctcWords[$0.lowerBound].start }
+                    ?? (ctcWords.last?.end ?? duration)
+                let lo = min(prevAnchor, nextAnchor)
+                let hi = max(prevAnchor, nextAnchor)
+                let count = Double(runEnd - runStart)
+                for k in runStart..<runEnd {
+                    let frac0 = Double(k - runStart) / count
+                    let frac1 = Double(k - runStart + 1) / count
+                    rawSpans[k] = (lo + (hi - lo) * frac0, lo + (hi - lo) * frac1)
+                }
+            }
+        }
+
+        var previousStart = 0.0
+        var previewWords: [BufferedTranscriptionWord] = []
+        previewWords.reserveCapacity(n)
+        for k in 0..<n {
+            let clampedStart = min(max(rawSpans[k].0, previousStart), duration)
+            let clampedEnd = min(max(rawSpans[k].1, clampedStart), duration)
+            previousStart = clampedStart
+            previewWords.append(BufferedTranscriptionWord(
+                text: tokens[k],
+                start: clampedStart,
+                end: clampedEnd
+            ))
+        }
+
+        do {
+            return try BufferedTranscriptionWindow.aligned(text: trimmed, words: previewWords)
+        } catch {
+            throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+        }
     }
 
     static func trimRepeatedSuffix(_ text: String) -> String {
@@ -168,6 +311,18 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         return false
     }
 
+    static var supportsMetal4Runtime: Bool {
+        #if arch(arm64)
+        if #available(macOS 26, *) { return true }
+        #endif
+        return false
+    }
+
+    static var prefersMetal4Runtime: Bool {
+        supportsMetal4Runtime
+            && ProcessInfo.processInfo.environment["MUESLI_COHERE_RUNTIME"]?.lowercased() != "mlx"
+    }
+
     var option: BackendOption {
         switch self {
         case .standard:
@@ -177,7 +332,7 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
                 label: "Cohere Transcribe 2",
                 sizeLabel: "~2.2 GB",
                 description: "High-accuracy multilingual speech recognition across 14 languages with automatic language detection, disfluency cleanup, and word timestamps.",
-                recommended: false
+                recommended: true
             )
         case .nano:
             return BackendOption(
@@ -212,6 +367,27 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         }
     }
 
+    var metalRepository: String {
+        switch self {
+        case .standard: return "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4"
+        case .nano: return "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4"
+        }
+    }
+
+    var metalCacheFolderName: String {
+        switch self {
+        case .standard: return "cohere-transcribe-2.0-metal-q8q4"
+        case .nano: return "cohere-transcribe-2.0-nano-metal-q8q4"
+        }
+    }
+
+    var metalRevision: String {
+        switch self {
+        case .standard: return "28653b354d35fb964ddb6d894d9990d6422f0dc0"
+        case .nano: return "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8"
+        }
+    }
+
     static func resolved(_ rawValue: String?) -> CohereTranscribeModel {
         guard let raw = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return .standard
@@ -223,7 +399,7 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         return .standard
     }
 
-    func plan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+    func mlxPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
         let files = [
             "config.json",
             "model.safetensors",
@@ -241,6 +417,27 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
             selections: [.init(includedPaths: Set(files))],
             requiredArtifactAlternatives: files.map { [$0] }
         )
+    }
+
+    func metalPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+        let files = [
+            "weights.bin",
+            "index.json",
+            "vocab.json",
+            "alignment.json",
+        ]
+        return ManagedASRModelPlan(
+            modelID: metalCacheFolderName,
+            repository: metalRepository,
+            revision: metalRevision,
+            cacheDirectory: modelsRoot.appendingPathComponent(metalCacheFolderName),
+            selections: [.init(includedPaths: Set(files))],
+            requiredArtifactAlternatives: files.map { [$0] }
+        )
+    }
+
+    func plan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
+        Self.prefersMetal4Runtime ? metalPlan(modelsRoot: modelsRoot) : mlxPlan(modelsRoot: modelsRoot)
     }
 }
 
@@ -331,6 +528,13 @@ enum CohereTranscribeLanguage: String, CaseIterable, Codable, Sendable {
         return language
     }
 
+    var metalLanguageCode: String {
+        switch self {
+        case .chineseTraditional: return "zh"
+        default: return rawValue
+        }
+    }
+
     static func resolvedCode(_ rawValue: String?) -> String {
         resolved(rawValue).rawValue
     }
@@ -355,7 +559,6 @@ private enum CohereTranscribeConfig {
     static let nMels = 128
     static let winLength = 400
     static let maxAudioSamples = 35 * 16_000
-    static let chunkOverlapSamples = 5 * 16_000
     static let encoderFrameSeconds = 0.08 // 8x subsampling * 10ms hop
 }
 
@@ -385,6 +588,18 @@ enum CohereTranscribeModelStore {
             .appendingPathComponent("cohere-transcribe-coreml-mixed-precision", isDirectory: true)
     }
 
+    static func isMetalBundle(at directory: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: directory.appendingPathComponent("weights.bin").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("index.json").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("vocab.json").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("alignment.json").path)
+    }
+
+    static func isMLXBundle(at directory: URL, fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: directory.appendingPathComponent("model.safetensors").path)
+            && fileManager.fileExists(atPath: directory.appendingPathComponent("config.json").path)
+    }
+
     static func isAvailableLocally(
         model: CohereTranscribeModel = .standard,
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
@@ -392,10 +607,16 @@ enum CohereTranscribeModelStore {
     ) -> Bool {
         if let override = ProcessInfo.processInfo.environment[CohereTranscribeConfig.envOverride], !override.isEmpty {
             let dir = URL(fileURLWithPath: override, isDirectory: true)
-            return fileManager.fileExists(atPath: dir.appendingPathComponent("model.safetensors").path)
-                && fileManager.fileExists(atPath: dir.appendingPathComponent("config.json").path)
+            return isMetalBundle(at: dir, fileManager: fileManager)
+                || isMLXBundle(at: dir, fileManager: fileManager)
         }
-        return plan(for: model, modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+        if plan(for: model, modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            return true
+        }
+        if CohereTranscribeModel.prefersMetal4Runtime {
+            return model.mlxPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+        }
+        return false
     }
 
     static func resolvedDirectory(
@@ -414,13 +635,19 @@ enum CohereTranscribeModelStore {
             return dir
         }
         let targetPlan = plan(for: model)
-        if !allowDownload {
-            guard targetPlan.isAvailableLocally() else {
-                throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
-                ])
-            }
+        let fallbackMLXPlan = CohereTranscribeModel.prefersMetal4Runtime ? model.mlxPlan() : nil
+        if targetPlan.isAvailableLocally() {
             return targetPlan.cacheDirectory
+        }
+        // Keep an already-installed legacy MLX bundle working without triggering a surprise
+        // multi-GB Metal download on launch; the Models page offers an opt-in Metal 4 update.
+        if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+            return fallbackMLXPlan.cacheDirectory
+        }
+        if !allowDownload {
+            throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
+            ])
         }
         return try await ManagedASRModelDownloader.downloadIfNeeded(
             targetPlan,
@@ -434,7 +661,12 @@ enum CohereTranscribeModelStore {
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) throws {
-        try plan(for: model, modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        let metalDir = model.metalPlan(modelsRoot: modelsRoot).cacheDirectory
+        try model.metalPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
+        for auxiliary in DictationModelInstallation.auxiliaryDirectories(of: metalDir, fileManager: fileManager) {
+            try? fileManager.removeItem(at: auxiliary)
+        }
+        try model.mlxPlan(modelsRoot: modelsRoot).delete(fileManager: fileManager)
         if model == .standard {
             let legacy = legacyV1CacheDirectory()
             if fileManager.fileExists(atPath: legacy.path) {
@@ -1024,19 +1256,12 @@ private final class CohereV2MLXEngine {
         }
 
         let maxSamples = CohereTranscribeConfig.maxAudioSamples
-        let overlap = CohereTranscribeConfig.chunkOverlapSamples
-        let stride = maxSamples - overlap
-        var chunks: [(slice: ArraySlice<Float>, startSample: Int)] = []
-        if samples.count <= maxSamples {
-            chunks.append((samples[...], 0))
-        } else {
-            var pos = 0
-            while pos < samples.count {
-                let end = min(pos + maxSamples, samples.count)
-                chunks.append((samples[pos..<end], pos))
-                if end == samples.count { break }
-                pos += stride
-            }
+        let chunkRanges = CohereTranscribeUtils.pauseAlignedChunkRanges(
+            samples: samples,
+            maxChunkSamples: maxSamples
+        )
+        let chunks: [(slice: ArraySlice<Float>, startSample: Int)] = chunkRanges.map { range in
+            (samples[range], range.lowerBound)
         }
 
         let prompt = language.promptIds(mode: mode)
@@ -1045,7 +1270,7 @@ private final class CohereV2MLXEngine {
         var chunkTexts: [String] = []
         var allWords: [SpeechSegment] = []
 
-        for (chunkIdx, chunk) in chunks.enumerated() {
+        for chunk in chunks {
             try Task.checkCancellation()
             if Self.isSilentChunk(chunk.slice) { continue }
             let (melData, frames) = mel.compute(audio: Array(chunk.slice))
@@ -1073,16 +1298,11 @@ private final class CohereV2MLXEngine {
             if wordTiming, let ctcFrames {
                 let chunkStartSec = Double(chunk.startSample) / Double(CohereTranscribeConfig.sampleRate)
                 let chunkWords = decodeWordTimings(from: ctcFrames, chunkOffsetSeconds: chunkStartSec)
-                if chunkIdx == 0 || allWords.isEmpty {
-                    allWords.append(contentsOf: chunkWords)
-                } else {
-                    let cutoff = allWords.last?.end ?? chunkStartSec
-                    allWords.append(contentsOf: chunkWords.filter { $0.start >= cutoff - 0.04 })
-                }
+                allWords.append(contentsOf: chunkWords)
             }
         }
 
-        let merged = CohereTranscribeUtils.mergeOverlappingTranscripts(chunkTexts)
+        let merged = CohereTranscribeUtils.joinChunkTranscripts(chunkTexts)
         let duration = Double(samples.count) / Double(CohereTranscribeConfig.sampleRate)
         let segments = merged.isEmpty ? [] : [SpeechSegment(start: 0, end: duration, text: merged)]
         let result = SpeechTranscriptionResult(
@@ -1090,6 +1310,63 @@ private final class CohereV2MLXEngine {
             segments: segments,
             words: wordTiming && !allWords.isEmpty ? allWords : nil
         )
+        return convertChineseOutput
+            ? result.convertingChineseOutput(language: language.rawValue)
+            : result
+    }
+}
+private final class CohereV2MetalEngine {
+    let model: CohereTranscribeModel
+    private let engine: CohereMetal.Engine
+
+    init(model: CohereTranscribeModel, directory: URL) throws {
+        self.model = model
+        self.engine = try CohereMetal.Engine(folder: directory)
+    }
+
+    func warmup() throws {
+        try engine.keepWarm()
+        // Pre-compile Alignment.metal and load alignment.json during background warmup
+        // so the first live dictation or timestamped transcription has zero lazy-init stall.
+        _ = try? engine.align([Float](repeating: 0.01, count: 1600), text: "a", language: "en")
+    }
+
+    func keepWarm() throws {
+        try engine.keepWarm()
+    }
+
+    func transcribe(
+        samples: [Float],
+        language: CohereTranscribeLanguage,
+        mode: CohereTranscribeMode,
+        wordTiming: Bool,
+        convertChineseOutput: Bool = true
+    ) throws -> SpeechTranscriptionResult {
+        guard !samples.isEmpty else {
+            return SpeechTranscriptionResult(text: "", segments: [])
+        }
+        let metalMode: CohereMetal.Engine.Mode = mode == .verbatim ? .verbatim : .clean
+        let langCode = language.metalLanguageCode
+        let duration = Double(samples.count) / Double(CohereTranscribeConfig.sampleRate)
+
+        let rawText: String
+        let words: [SpeechSegment]?
+        // CohereMetal's word-level aligner splits on spaces and explicitly rejects "zh" and "ja".
+        // Fall back to untimed transcription for CJK so meetings and timed callers still succeed.
+        let supportsMetalTimestamps = langCode != "zh" && langCode != "ja"
+        if wordTiming && supportsMetalTimestamps {
+            let timed = try engine.transcribe(samples, mode: metalMode, language: langCode, timestamps: true)
+            rawText = CohereTranscribeUtils.cleanTranscript(timed.text)
+            let mapped = timed.words.map { SpeechSegment(start: $0.start, end: $0.end, text: $0.text) }
+            words = mapped.isEmpty ? nil : mapped
+        } else {
+            let (text, _) = try engine.transcribe(samples, mode: metalMode, language: langCode)
+            rawText = CohereTranscribeUtils.cleanTranscript(text)
+            words = nil
+        }
+
+        let segments = rawText.isEmpty ? [] : [SpeechSegment(start: 0, end: duration, text: rawText)]
+        let result = SpeechTranscriptionResult(text: rawText, segments: segments, words: words)
         return convertChineseOutput
             ? result.convertingChineseOutput(language: language.rawValue)
             : result
@@ -1116,7 +1393,60 @@ actor CohereTranscribeTranscriber {
     }
 
     #if arch(arm64)
-    private var engine: CohereV2MLXEngine?
+    private enum LoadedEngine {
+        case metal(CohereV2MetalEngine)
+        case mlx(CohereV2MLXEngine)
+
+        var model: CohereTranscribeModel {
+            switch self {
+            case .metal(let e): return e.model
+            case .mlx(let e): return e.model
+            }
+        }
+
+        func warmup() throws {
+            switch self {
+            case .metal(let e): try e.warmup()
+            case .mlx(let e): try e.warmup()
+            }
+        }
+
+        func keepWarm() throws {
+            switch self {
+            case .metal(let e): try e.keepWarm()
+            case .mlx: break
+            }
+        }
+
+        func transcribe(
+            samples: [Float],
+            language: CohereTranscribeLanguage,
+            mode: CohereTranscribeMode,
+            wordTiming: Bool,
+            convertChineseOutput: Bool = true
+        ) throws -> SpeechTranscriptionResult {
+            switch self {
+            case .metal(let e):
+                return try e.transcribe(
+                    samples: samples,
+                    language: language,
+                    mode: mode,
+                    wordTiming: wordTiming,
+                    convertChineseOutput: convertChineseOutput
+                )
+            case .mlx(let e):
+                return try e.transcribe(
+                    samples: samples,
+                    language: language,
+                    mode: mode,
+                    wordTiming: wordTiming,
+                    convertChineseOutput: convertChineseOutput
+                )
+            }
+        }
+    }
+
+    private var engine: LoadedEngine?
     #endif
 
     func prepare(
@@ -1127,7 +1457,12 @@ actor CohereTranscribeTranscriber {
         warmup: Bool = false
     ) async throws {
         #if arch(arm64)
-        if let engine, engine.model == model { return }
+        if let engine, engine.model == model {
+            if warmup {
+                try? engine.keepWarm()
+            }
+            return
+        }
         engine = nil
         Memory.clearCache()
         let directory = try await CohereTranscribeModelStore.resolvedDirectory(
@@ -1137,7 +1472,25 @@ actor CohereTranscribeTranscriber {
             progressSnapshot: progressSnapshot
         )
         try Task.checkCancellation()
-        let fresh = try CohereV2MLXEngine(model: model, directory: directory)
+        let fresh: LoadedEngine
+        if CohereTranscribeModel.supportsMetal4Runtime && CohereTranscribeModelStore.isMetalBundle(at: directory) {
+            do {
+                fresh = .metal(try CohereV2MetalEngine(model: model, directory: directory))
+                let supersededMLX = model.mlxPlan()
+                if supersededMLX.isAvailableLocally() {
+                    try? supersededMLX.delete()
+                }
+            } catch {
+                let fallbackMLX = model.mlxPlan()
+                if fallbackMLX.isAvailableLocally() {
+                    fresh = .mlx(try CohereV2MLXEngine(model: model, directory: fallbackMLX.cacheDirectory))
+                } else {
+                    throw error
+                }
+            }
+        } else {
+            fresh = .mlx(try CohereV2MLXEngine(model: model, directory: directory))
+        }
         if warmup {
             try Task.checkCancellation()
             try fresh.warmup()
@@ -1153,8 +1506,9 @@ actor CohereTranscribeTranscriber {
         samples: [Float],
         model: CohereTranscribeModel = .standard,
         language: CohereTranscribeLanguage = .defaultLanguage,
+        requiresWordTimings: Bool = true,
         convertChineseOutput: Bool = false
-    ) async throws -> String {
+    ) async throws -> BufferedTranscriptionWindow {
         #if arch(arm64)
         try Task.checkCancellation()
         if engine == nil || engine?.model != model {
@@ -1166,11 +1520,18 @@ actor CohereTranscribeTranscriber {
             samples: samples,
             language: language,
             mode: .clean,
-            wordTiming: false,
+            wordTiming: requiresWordTimings,
             convertChineseOutput: convertChineseOutput
         )
         try Task.checkCancellation()
-        return result.text
+        guard requiresWordTimings else {
+            return BufferedTranscriptionWindow(text: result.text, words: [])
+        }
+        return try CohereTranscribeUtils.alignPreviewWindow(
+            text: result.text,
+            ctcWords: result.words ?? [],
+            sampleCount: samples.count
+        )
         #else
         throw TranscriberError.unsupportedHardware
         #endif

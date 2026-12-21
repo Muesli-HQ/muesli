@@ -2,8 +2,11 @@ import CryptoKit
 import Foundation
 import Security
 
-public protocol CredentialVault: Sendable {
+public protocol CredentialReader: Sendable {
     func read(_ account: String) throws -> Data?
+}
+
+public protocol CredentialVault: CredentialReader {
     func write(_ data: Data, account: String) throws
     func remove(_ account: String) throws
 }
@@ -12,13 +15,23 @@ public protocol CredentialVault: Sendable {
 public struct ConfigCredentials: Codable, Equatable, Sendable {
     public var openAI: String = ""
     public var anthropic: String = ""
+    public var gemini: String = ""
     public var custom: String = ""
     public var customCommand: String = ""
     public var customHeaders: [CustomLLMRequestHeader] = []
     public init() {}
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        openAI = try c.decodeIfPresent(String.self, forKey: .openAI) ?? ""
+        anthropic = try c.decodeIfPresent(String.self, forKey: .anthropic) ?? ""
+        gemini = (try? c.decodeIfPresent(String.self, forKey: .gemini)) ?? ""
+        custom = try c.decodeIfPresent(String.self, forKey: .custom) ?? ""
+        customCommand = try c.decodeIfPresent(String.self, forKey: .customCommand) ?? ""
+        customHeaders = try c.decodeIfPresent([CustomLLMRequestHeader].self, forKey: .customHeaders) ?? []
+    }
     public static let account = "provider-config"
     public var isEmpty: Bool {
-        openAI.isEmpty && anthropic.isEmpty && custom.isEmpty && customCommand.isEmpty && customHeaders.isEmpty
+        openAI.isEmpty && anthropic.isEmpty && gemini.isEmpty && custom.isEmpty && customCommand.isEmpty && customHeaders.isEmpty
     }
 }
 

@@ -1,5 +1,6 @@
 import Testing
 import AppKit
+import AVFoundation
 import Foundation
 import MuesliCore
 import SQLite3
@@ -174,6 +175,68 @@ struct MeetingsNavigationTests {
         #expect(!completed.canDisplay(nil))
     }
 
+
+    @Test("a final audio save after cancellation refreshes meetings and timeline without taking over the UI")
+    func cancelledAudioImportFinishesSaving() async throws {
+        let store = try makeStore()
+        let controller = makeController(dictationStore: store)
+        let state = controller.appState
+        controller.syncAppState()
+        let revision = state.timelineHistoryRevision
+        let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 1)
+
+        let savedID = try await Task { @MainActor in
+            // Cancel already refreshed the list, but the recording copy was still running.
+            withUnsafeCurrentTask { $0?.cancel() }
+            state.meetingStartStatus = "Newer progress"
+            let id = try insertMeeting(in: store, title: "Late save", savedRecordingPath: nil)
+            await controller.refreshAfterAudioImport(item)
+            return id
+        }.value
+
+        #expect(state.meetingRows.map(\.id) == [savedID])
+        #expect(state.totalMeetingCount == 1)
+        #expect(state.timelineRows.map(\.id) == ["meeting:\(savedID)"])
+        #expect(state.timelineHistoryRevision == revision + 1)
+        #expect(state.meetingStartStatus == "Newer progress")
+        #expect(state.selectedMeetingID == nil)
+
+        // Respect active Timeline origin filter on cancelled late saves.
+        state.timelineOriginFilter = .fromIPhone
+        await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.refreshAfterAudioImport(item)
+        }.value
+        #expect(state.timelineRows.isEmpty)
+    }
+
+    @Test("between audio files only the current meeting list and folder counts refresh")
+    func intermediateAudioImportRefresh() async throws {
+        let store = try makeStore()
+        let folder = try store.createFolder(name: "Project")
+        let child = try store.createFolder(name: "Calls", parentID: folder)
+        let controller = makeController(dictationStore: store)
+        controller.showMeetingsHome(folderID: folder)
+        let state = controller.appState
+        let revision = state.timelineHistoryRevision
+        let id = try insertMeeting(in: store, title: "Project call", savedRecordingPath: nil)
+        try store.moveMeeting(id: id, toFolder: child)
+        try insertMeeting(in: store, title: "Outside project", savedRecordingPath: nil)
+        let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 2)
+        await controller.refreshAfterAudioImport(item)
+
+        #expect(state.meetingRows.map(\.id) == [id])
+        #expect(state.totalMeetingCount == 2)
+        #expect(state.meetingCountsByFolder[folder] == 1)
+        #expect(state.directMeetingCountsByFolder[child] == 1)
+        #expect(state.timelineHistoryRevision == revision)
+
+        state.meetingOriginFilter = .fromIPhone
+        await controller.refreshAfterAudioImport(item)
+        #expect(state.meetingRows.isEmpty)
+        #expect(state.totalMeetingCount == 0)
+        #expect(state.meetingCountsByFolder[folder] == 0)
+    }
 
     @Test("UI refresh publishes history once regardless of windows", arguments: [false, true], [false, true])
     func refreshUIPublishesHistoryOnce(hasHistoryWindow: Bool, hasPreferencesWindow: Bool) async throws {
@@ -1390,6 +1453,110 @@ struct MeetingsNavigationTests {
         #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
     }
 
+    @Test("stuck meeting recovery repairs unclosed staged WAV and attaches savedRecordingPath (#829)")
+    func recoverStagedMeetingRecordingAfterStuckStop() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Stuck Stop Meeting", calendarEventID: nil, startTime: Date())
+        try store.appendLiveTranscriptCheckpoints(meetingID: id, entries: [
+            LiveTranscriptCheckpointEntry(
+                timestampLabel: "00:00:01",
+                speaker: "You",
+                startSeconds: 1,
+                endSeconds: 3,
+                text: "Recovered transcript line"
+            )
+        ])
+        let meeting = try #require(try store.meeting(id: id))
+
+        // Simulate an unclosed staged WAV (header dataSize = 0, raw PCM flushed to disk)
+        // left behind when MeetingSession.stop() hung and the app was force-quit.
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-stuck.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000, 2000, -2000, 1500, -1500]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        let reference = MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        )
+        try reference.write(beside: stagedURL)
+
+        // Also place a foreign-DB staged file and an empty 44-byte staged file to verify scoping.
+        let foreignStaged = stagingDir.appendingPathComponent("foreign.wav")
+        try unclosedWAV.write(to: foreignStaged)
+        try MeetingRecordingRecoveryReference(
+            meetingID: 999,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path + ".other"
+        ).write(beside: foreignStaged)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .always
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+        controller.recoverStaleLiveMeetings()
+
+        let recoveredMeeting = try #require(try store.meeting(id: id))
+        #expect(recoveredMeeting.status == .completed)
+        #expect(recoveredMeeting.rawTranscript.contains("Recovered transcript line"))
+        let savedPath = try #require(recoveredMeeting.savedRecordingPath)
+        let savedURL = URL(fileURLWithPath: savedPath)
+        #expect(savedURL.deletingLastPathComponent().lastPathComponent == "meeting-recordings")
+        #expect(savedURL.pathExtension == "wav")
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: savedURL).path))
+        // Foreign staged file must remain untouched.
+        #expect(FileManager.default.fileExists(atPath: foreignStaged.path))
+        // Repaired WAV header must be readable by AVAudioFile with the full PCM length.
+        let audioFile = try AVAudioFile(forReading: savedURL)
+        #expect(audioFile.length == AVAudioFramePosition(pcmSamples.count))
+    }
+
+    @Test("staged recovery discards staged audio when retention policy is switched to never")
+    func recoverStagedMeetingRecordingHonorsNeverPolicy() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let id = try store.createLiveMeeting(title: "Opted Out Meeting", calendarEventID: nil, startTime: Date())
+        let meeting = try #require(try store.meeting(id: id))
+
+        let stagingDir = MeetingRecordingWriter.stagingDirectory(in: support)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let stagedURL = stagingDir.appendingPathComponent("meeting-\(id)-optout.wav")
+        var unclosedWAV = WavWriter.header(dataSize: 0)
+        let pcmSamples: [Int16] = [1000, -1000]
+        pcmSamples.withUnsafeBufferPointer { unclosedWAV.append(Data(buffer: $0)) }
+        try unclosedWAV.write(to: stagedURL)
+        try MeetingRecordingRecoveryReference(
+            meetingID: id,
+            startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: false
+        ).write(beside: stagedURL)
+
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        var config = configStore.load()
+        config.meetingRecordingSavePolicy = .never
+        try configStore.save(config)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.recoverRetainedMeetingRecordings()
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: stagedURL).path))
+    }
+
     @Test("pending model deletion blocks retry until all mutation leases end")
     func modelMutationExcludesRetry() throws {
         let store = try makeStore()
@@ -2445,6 +2612,33 @@ struct MeetingsNavigationTests {
         #expect(persisted.quilModel == controller.config.quilModel)
         #expect(persisted.resolvedDictationProvider == .local)
         #expect(persisted.openRouterDictationModel == "provider/transcribe")
+    }
+
+    @Test("Settings loads OpenRouter presets before the first picker visit")
+    func settingsLoadsOpenRouterPresets() async throws {
+        let directory = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = makeTestConfigStore(supportDirectory: directory)
+        store.save(AppConfig())
+        let probe = OpenRouterCatalogVisibilityProbe()
+        let client = OpenRouterModelCatalogClient { request in
+            await probe.recordRequest()
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let data = Data(#"{"data":[{"id":"test/text","name":"Test","context_length":128000,"pricing":{"prompt":"0","completion":"0"},"architecture":{"output_modalities":["text"]}}]}"#.utf8)
+            return (data, response)
+        }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: try makeStore(), configStore: store, openRouterModelCatalogClient: client
+        )
+        let id = "summary_openrouter_model"
+        #expect(controller.appState.openRouterSummaryModels.isEmpty)
+        _ = try await controller.handleSettingsRequest(.init(.set, id: id, value: "test/text"))
+        #expect(try store.readSavedSettings().openRouterModel == "test/text")
+        let result = try await controller.handleSettingsRequest(.init(.get, id: id), fromMeetingChat: true)
+        let detail = try #require(try JSONSerialization.jsonObject(with: result) as? [String: Any])
+        #expect((detail["choices"] as? [[String: Any]])?.first?["id"] as? String == "test/text")
+        #expect(await probe.requestCount == 1)
     }
 
     @Test("OpenRouter transcription catalog stays hidden until authentication")

@@ -127,11 +127,14 @@ enum SparkleUpdateStatus: Equatable {
     case checking
     case busy(message: String)
     case available(version: String)
+    case downloading(version: String, progress: Double? = nil)
     case downloaded(version: String)
+    case preparing(version: String)
+    case readyToRestart(version: String)
     case installing(version: String)
     case upToDate
     case disabled(message: String)
-    case failed(message: String)
+    case failed(message: String, showManualDownload: Bool = false)
 }
 
 enum ICloudBridgeState: Equatable {
@@ -151,9 +154,16 @@ enum ICloudBridgeCompanionDiscoveryState: Equatable {
     case timedOut
 }
 
+enum ActiveMeetingAudioWarningAction: Equatable {
+    case reconnectSystemAudio
+    case openSystemAudioSettings
+}
+
 struct ActiveMeetingAudioWarning: Equatable {
     let meetingID: Int64
     let message: String
+    var action: ActiveMeetingAudioWarningAction? = nil
+    var isDismissible: Bool = false
 }
 
 enum OpenRouterModelCatalogLoadState: Equatable {
@@ -190,6 +200,7 @@ final class AppState {
     var meetingDetailReturnDestination: MeetingDetailReturnDestination = .meetings
     var meetingNotesFocusRequest = 0
     var isMeetingTemplatesManagerPresented: Bool = false
+    var isGranolaImportPresented: Bool = false
     var dictationStats: DictationStats = DictationStats(
         totalWords: 0, totalSessions: 0, averageWordsPerSession: 0,
         averageWPM: 0, currentStreakDays: 0, longestStreakDays: 0
@@ -214,6 +225,7 @@ final class AppState {
     var config: AppConfig = AppConfig()
     var launchAtLoginRegistrationState: LaunchAtLoginRegistrationState = .disabled
     var interactionPermissionSnapshot: InteractionPermissionSnapshot?
+    var systemAudioPermissionGranted: Bool?
 
     // Live status
     var isMeetingRecording: Bool = false
@@ -235,6 +247,8 @@ final class AppState {
     var liveMeetingPartialYou: String = ""
     var liveMeetingPartialOthers: String = ""
     var activeMeetingAudioWarning: ActiveMeetingAudioWarning?
+    var completedMeetingAudioWarning: ActiveMeetingAudioWarning?
+    var isReconnectingMeetingSystemAudio: Bool = false
     var dictationState: DictationState = .idle
     var isVoiceNoteRecording: Bool = false
     var isChatGPTAuthenticated: Bool = false
@@ -264,7 +278,9 @@ final class AppState {
     var settingsAppleSpeechLanguages: [AppleSpeechLanguageOption] = [.system]
     var availableEventKitCalendars: [AvailableCalendar] = []
     var sparkleUpdateStatus: SparkleUpdateStatus = .idle
+    var canCancelSparkleUpdate: Bool = false
     var sparkleLastCheckedAt: Date?
+    var automaticallyDownloadsUpdates: Bool = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
     var iCloudSyncStatus: String?
     var isICloudSyncInProgress: Bool = false
     var isICloudBridgeActivationPending: Bool = false
@@ -393,9 +409,12 @@ final class AppState {
         insightsReturnTab == .dictations ? "Back to Dictations" : "Back to Timeline"
     }
     var insightsInitialSection: InsightsSection = .words
+    var shortcutResetRevision = 0
+    var requestedShortcutAssignment: ShortcutAssignment?
     var selectedSettingsPane: SettingsPane = .general
     var requestsMCPSettings = false
     var requestsPermissionsSettings = false
+    var requestsMeetingContextSettings = false
     var requestsTimeTurnerSetup = false
     var requestsTimeTurnerPermissionSetup = false
     var selectedModelsCategory: ModelsCategory = .dictation

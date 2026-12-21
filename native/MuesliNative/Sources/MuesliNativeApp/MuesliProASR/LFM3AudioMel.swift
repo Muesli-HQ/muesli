@@ -21,11 +21,24 @@ struct LFM3AudioMelBuffer: Sendable {
 
     mutating func append(_ other: LFM3AudioMelBuffer) {
         guard other.frames > 0 else { return }
+        if frames == 0 {
+            self = other
+            return
+        }
         let total = frames + other.frames
         var merged = [Float](repeating: 0, count: Self.mels * total)
-        for m in 0..<Self.mels {
-            for t in 0..<frames { merged[m * total + t] = data[m * frames + t] }
-            for t in 0..<other.frames { merged[m * total + frames + t] = other.data[m * other.frames + t] }
+        let oldFrames = frames
+        let addFrames = other.frames
+        merged.withUnsafeMutableBufferPointer { dst in
+            data.withUnsafeBufferPointer { srcA in
+                other.data.withUnsafeBufferPointer { srcB in
+                    guard let d = dst.baseAddress, let a = srcA.baseAddress, let b = srcB.baseAddress else { return }
+                    for m in 0..<Self.mels {
+                        memcpy(d + m * total, a + m * oldFrames, oldFrames * MemoryLayout<Float>.stride)
+                        memcpy(d + m * total + oldFrames, b + m * addFrames, addFrames * MemoryLayout<Float>.stride)
+                    }
+                }
+            }
         }
         data = merged
         frames = total
@@ -33,8 +46,18 @@ struct LFM3AudioMelBuffer: Sendable {
 
     func columns(_ lo: Int, _ hi: Int) -> LFM3AudioMelBuffer {
         let n = hi - lo
+        guard n > 0 else { return LFM3AudioMelBuffer() }
+        if lo == 0 && hi == frames { return self }
         var out = [Float](repeating: 0, count: Self.mels * n)
-        for m in 0..<Self.mels { for t in 0..<n { out[m * n + t] = data[m * frames + lo + t] } }
+        out.withUnsafeMutableBufferPointer { dst in
+            data.withUnsafeBufferPointer { src in
+                guard let d = dst.baseAddress, let s = src.baseAddress else { return }
+                let rowBytes = n * MemoryLayout<Float>.stride
+                for m in 0..<Self.mels {
+                    memcpy(d + m * n, s + m * frames + lo, rowBytes)
+                }
+            }
+        }
         return LFM3AudioMelBuffer(data: out, frames: n)
     }
 

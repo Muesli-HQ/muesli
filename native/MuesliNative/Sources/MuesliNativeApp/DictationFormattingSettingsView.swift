@@ -211,6 +211,7 @@ private struct DictationFormattingTemplateSheet: View {
     let rule: DictationAppFormattingRule
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var saving = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -221,6 +222,7 @@ private struct DictationFormattingTemplateSheet: View {
             TextField("Template name", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Template name")
+                .disabled(saving)
             Text(rule.formatting.apply(to: DictationFormattingTemplate.previewText))
                 .font(MuesliTheme.font(.callout))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,15 +233,19 @@ private struct DictationFormattingTemplateSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button("Save Template") {
-                    do {
-                        try controller.saveDictationFormattingTemplate(name: name, from: rule)
-                        dismiss()
-                    } catch { errorMessage = error.localizedDescription }
+                    saving = true
+                    Task { @MainActor in
+                        defer { saving = false }
+                        do {
+                            try await controller.saveDictationFormattingTemplate(name: name, from: rule)
+                            dismiss()
+                        } catch { errorMessage = error.localizedDescription }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(24)

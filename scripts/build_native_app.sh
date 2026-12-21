@@ -21,7 +21,7 @@ BUILD_BADGE="${MUESLI_BUILD_BADGE-$(muesli_build_badge_label "$APP_NAME")}"
 BUNDLE_ID="${MUESLI_BUNDLE_ID:-com.muesli.app}"
 TELEMETRYDECK_APP_ID="${MUESLI_TELEMETRYDECK_APP_ID:-}"
 TELEMETRY_CHANNEL="${MUESLI_TELEMETRY_CHANNEL:-unconfigured}"
-DEFAULT_APP_VERSION="0.8.6"
+DEFAULT_APP_VERSION="0.8.8"
 APP_VERSION="${MUESLI_BUILD_VERSION:-$DEFAULT_APP_VERSION}"
 APP_BUNDLE_VERSION="${MUESLI_BUNDLE_VERSION:-$APP_VERSION}"
 APP_SHORT_VERSION="${MUESLI_SHORT_VERSION:-$APP_VERSION}"
@@ -90,12 +90,24 @@ if [[ -z "$TELEMETRYDECK_APP_ID" && "$TELEMETRY_CHANNEL" != "unconfigured" ]]; t
 fi
 
 SWIFT_BUILD_ARGS=(--package-path "$PACKAGE_DIR" -c "$BUILD_CONFIG")
-if ! muesli_spm_scratch_disabled; then
-  DEFAULT_SCRATCH_CHANNEL="release"
-  if [[ "$BUILD_CONFIG" == "debug" ]]; then
-    DEFAULT_SCRATCH_CHANNEL="$(muesli_worktree_spm_scratch_channel dev "$ROOT")"
+if [[ -n "${MUESLI_SWIFTPM_BUILD_SYSTEM:-}" ]]; then
+  SWIFT_BUILD_ARGS+=(--build-system "$MUESLI_SWIFTPM_BUILD_SYSTEM")
+fi
+if DEV_SLOT="$(muesli_dev_slot "$APP_NAME")" || [[ "$BUILD_CONFIG" == debug ]]; then
+  DEV_SLOT="${DEV_SLOT:-default}"
+  muesli_lock_slot "$DEV_SLOT"
+  if muesli_spm_scratch_disabled; then
+    CACHE_BASE="$(muesli_default_spm_cache_root)/lanes/$DEV_SLOT"
+  else
+    CACHE_BASE="$(muesli_slot_path "$DEV_SLOT")"
   fi
-  SWIFTPM_SCRATCH_PATH="$(muesli_resolve_spm_scratch_path "$DEFAULT_SCRATCH_CHANNEL")"
+  XCODE_BASE="$CACHE_BASE"
+else
+  CACHE_BASE="$(muesli_resolve_spm_scratch_path release)"
+  XCODE_BASE="$(muesli_default_spm_cache_root)/release"
+fi
+if ! muesli_spm_scratch_disabled; then
+  SWIFTPM_SCRATCH_PATH="$CACHE_BASE"
   mkdir -p "$SWIFTPM_SCRATCH_PATH"
   SWIFT_BUILD_ARGS+=(--scratch-path "$SWIFTPM_SCRATCH_PATH")
   echo "Using SwiftPM scratch path: $SWIFTPM_SCRATCH_PATH"
@@ -113,15 +125,7 @@ if [[ "$USE_XCODE_BUILD" == "1" ]]; then
   XCODE_CONFIG="Debug"
   [[ "$BUILD_CONFIG" == "release" ]] && XCODE_CONFIG="Release"
 
-  # Scope DerivedData like the SwiftPM scratch path: per-worktree for debug
-  # builds and per-app-name so concurrent dev lanes (MuesliDevA/B/C) and the
-  # production build never share an xcodebuild cache directory.
-  if [[ "$BUILD_CONFIG" == "release" ]]; then
-    XCODE_SCRATCH_CHANNEL="release"
-  else
-    XCODE_SCRATCH_CHANNEL="$(muesli_worktree_spm_scratch_channel dev "$ROOT")"
-  fi
-  XCODE_DERIVED_DATA="${MUESLI_XCODEBUILD_DERIVED_DATA:-$(muesli_default_spm_cache_root)/$XCODE_SCRATCH_CHANNEL/xcodebuild/$APP_NAME-$BUILD_CONFIG}"
+  XCODE_DERIVED_DATA="${MUESLI_XCODEBUILD_DERIVED_DATA:-$XCODE_BASE/xcodebuild/$APP_NAME-$BUILD_CONFIG}"
   mkdir -p "$XCODE_DERIVED_DATA"
 
   echo "Generating Xcode project (xcodegen)..."
@@ -427,6 +431,10 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   <string>$SPARKLE_EDKEY</string>
   <key>SUEnableAutomaticChecks</key>
   <true/>
+  <key>SUAutomaticallyUpdate</key>
+  <true/>
+  <key>SUScheduledCheckInterval</key>
+  <integer>14400</integer>
 </dict>
 </plist>
 PLIST

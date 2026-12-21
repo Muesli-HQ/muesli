@@ -87,6 +87,58 @@ struct MeetingNotificationControllerTests {
         #expect(!controller.isVisible)
     }
 
+    @Test("Summary failures show error pill or notch notification and open the saved meeting", arguments: [true, false])
+    @MainActor
+    func summaryFailureNotificationPlacement(atNotch: Bool) throws {
+        _ = NSApplication.shared
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var openedID: Int64?
+        let failure = PendingMeetingCompletionNotification(
+            meetingID: 99,
+            title: "Design review",
+            summaryError: "Gemini summary failed (HTTP 429): Quota exceeded."
+        )
+        #expect(controller.showCompletion(failure, atNotch: atNotch, onViewNotes: { openedID = $0 }, onClose: {}))
+        let content = try #require(panel?.contentView)
+        let surface = try #require(atNotch ? content : content.subviews.first)
+        let labels = surface.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        #expect(labels.contains("Summary failed"))
+        if atNotch {
+            let screen = try #require(NSScreen.main)
+            let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+            let frame = try #require(panel?.frame)
+            #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+            #expect(content.toolTip?.contains("Quota exceeded.") == true)
+        } else {
+            #expect(labels.contains("Gemini summary failed (HTTP 429): Quota exceeded."))
+            let iconView = try #require(surface.subviews.compactMap { $0 as? NSImageView }.first)
+            #expect(iconView.contentTintColor != .white)
+        }
+        let button = try #require(surface.subviews.compactMap { $0 as? NSButton }.first { $0.title == "View Notes" })
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(openedID == failure.meetingID)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("notificationFailureMessage collapses whitespace and truncates overly long errors")
+    func notificationFailureMessageFormatting() {
+        let notConfigured = MeetingSummaryClient.notificationFailureMessage(
+            for: MeetingSummaryError.notConfigured(backend: "Gemini")
+        )
+        #expect(notConfigured.contains("Gemini"))
+        #expect(!notConfigured.contains("\n"))
+
+        let longDetail = String(repeating: "rate limit ", count: 30)
+        let formatted = MeetingSummaryClient.notificationFailureMessage(
+            for: MeetingSummaryError.backendFailed(backend: "OpenAI", statusCode: 429, message: "\n  \(longDetail)\n")
+        )
+        #expect(!formatted.contains("\n"))
+        #expect(formatted.count <= 140)
+        #expect(formatted.hasSuffix("…"))
+    }
+
     @Test("A notes notification sits below expanded notch content")
     @MainActor
     func notesBelowExpandedNotch() throws {
@@ -476,6 +528,91 @@ struct MeetingNotificationControllerTests {
             startDate: startDate,
             hiddenEventIDs: []
         ) == nil)
+    }
+
+    @Test("dismissing a live system-audio warning suppresses follow-up silence/permission warnings without hiding write failures")
+    @MainActor
+    func dismissLiveSystemAudioWarningSuppressesFollowUpAndPreservesWriteFailure() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let meetingID: Int64 = 77
+
+        controller.testingPresentSystemAudioPermissionWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.meetingID == meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.isDismissible == true)
+
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Later silence/permission callbacks for the same meeting stay suppressed.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+        controller.testingPresentSystemAudioPermissionWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Non-dismissible recording write-failure warnings remain visible and cannot be dismissed.
+        controller.testingSetRecordingWriteWarning(meetingID: meetingID, message: "Disk full")
+        #expect(controller.appState.activeMeetingAudioWarning?.message == "Disk full")
+        #expect(controller.appState.activeMeetingAudioWarning?.isDismissible == false)
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning?.message == "Disk full")
+
+        // Clearing on capture exit resets suppression for a future recording.
+        controller.testingClearActiveMeetingAudioWarnings(for: meetingID)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        #expect(controller.appState.activeMeetingAudioWarning?.action == .reconnectSystemAudio)
+    }
+
+    @Test("system-audio reconnect feedback clears immediately on audio recovery, dismissal, or capture exit")
+    @MainActor
+    func systemAudioReconnectFeedbackLifecycle() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: DictationStore(databaseURL: directory.appendingPathComponent("test.db")),
+            configStore: makeTestConfigStore(supportDirectory: directory)
+        )
+        let meetingID: Int64 = 88
+
+        // Rejected when no active capture exists.
+        #expect(!controller.reconnectActiveMeetingSystemAudio(meetingID: meetingID))
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Incoming system audio cancels reconnect feedback and clears the banner immediately.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: false)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+        #expect(controller.appState.activeMeetingAudioWarning == nil)
+
+        // Dismissing the live banner also clears reconnect feedback.
+        controller.testingUpdateSystemAudioSilenceWarning(meetingID: meetingID, isSilent: true)
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        controller.dismissActiveMeetingAudioWarning(meetingID: meetingID)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Capture exit clears reconnect feedback even before the timer fires.
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .seconds(5))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        controller.testingClearActiveMeetingAudioWarnings(for: meetingID)
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
+
+        // Feedback timer auto-clears after its window.
+        controller.testingBeginSystemAudioReconnectFeedback(duration: .milliseconds(30))
+        #expect(controller.appState.isReconnectingMeetingSystemAudio)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while controller.appState.isReconnectingMeetingSystemAudio && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.appState.isReconnectingMeetingSystemAudio)
     }
 
     private func unifiedCalendarEvent(

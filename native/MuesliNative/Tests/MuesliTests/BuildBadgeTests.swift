@@ -26,4 +26,30 @@ struct BuildBadgeTests {
         let emptyBadge = MenuBarIconRenderer.statusTitle(hotkey: .default, showsHotkey: false, badge: "")
         #expect(emptyBadge.string.isEmpty)
     }
+
+    @Test("bundled apps keep their native Info.plist icon instead of overriding applicationIconImage")
+    @MainActor
+    func bundledAppSkipsRuntimeIconOverride() {
+        let appBundle = URL(fileURLWithPath: "/Applications/Muesli.app")
+        #expect(!AppDelegate.shouldOverrideApplicationIconImage(
+            bundleURL: appBundle,
+            infoDictionary: ["CFBundleIconFile": "muesli.icns"]
+        ))
+        #expect(!AppDelegate.shouldOverrideApplicationIconImage(
+            bundleURL: appBundle,
+            infoDictionary: ["CFBundleIconName": "AppIcon"]
+        ))
+        #expect(AppDelegate.shouldOverrideApplicationIconImage(
+            bundleURL: appBundle,
+            infoDictionary: [:]
+        ))
+        #expect(AppDelegate.shouldOverrideApplicationIconImage(
+            bundleURL: appBundle,
+            infoDictionary: ["CFBundleIconFile": "   "]
+        ))
+        #expect(AppDelegate.shouldOverrideApplicationIconImage(
+            bundleURL: URL(fileURLWithPath: "/tmp/build/debug"),
+            infoDictionary: ["CFBundleIconFile": "muesli.icns"]
+        ))
+    }
 }

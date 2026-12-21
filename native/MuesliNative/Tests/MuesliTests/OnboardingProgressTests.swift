@@ -120,6 +120,16 @@ struct OnboardingProgressTests {
         #expect(decoded.hotkey.label == "⌃⌥Space")
     }
 
+    @Test("A standalone function key resumes in toggle mode")
+    func standaloneToggleRoundTrip() throws {
+        let key = HotkeyConfig.combination(modifiers: [], keyCode: 90)
+        let draft = OnboardingProgress(currentStep: 4, userName: "", selectedBackendKey: "fluidaudio",
+                                       selectedModelKey: "", hotkey: key, dictationActivation: .toggle)
+        let decoded = try JSONDecoder().decode(OnboardingProgress.self, from: JSONEncoder().encode(draft))
+        #expect(decoded.dictationActivation == .toggle)
+        #expect(decoded.hotkey == key)
+    }
+
     @Test("legacy and invalid onboarding shortcuts resume with a live hotkey")
     func legacyAndInvalidOnboardingShortcuts() throws {
         let legacy = try JSONDecoder().decode(OnboardingProgress.self, from: Data("""

@@ -1,8 +1,10 @@
 import CoreML
+import FluidAudio
 import Foundation
 #if arch(arm64)
 import MLX
 import MLXLMCommon
+import MuesliProMetal
 #endif
 
 enum MuesliProASR {
@@ -16,6 +18,11 @@ enum MuesliProASR {
         if #available(macOS 15, *) { return true }
         #endif
         return false
+    }
+
+    static func loadAudioSamples(from url: URL) throws -> [Float] {
+        // Meeting replay supplies float WAV windows at the saved recording's sample rate.
+        try AudioConverter().resampleAudioFile(url)
     }
 
     static func extractKeyTerms(from customWords: [[String: Any]]) -> [String] {
@@ -79,10 +86,10 @@ enum MuesliProASR {
         return "<APP-CONTEXT>\n" + lines.joined(separator: "\n") + "\n</APP-CONTEXT>"
     }
 
-    static func prepare(model: MuesliProASRModel) async throws {
+    static func prepare(model: MuesliProASRModel, warmup: Bool = false) async throws {
         #if arch(arm64)
         if #available(macOS 15, *) {
-            try await MuesliProASRRuntime.shared.prepare(model: model)
+            try await MuesliProASRRuntime.shared.prepare(model: model, warmup: warmup)
             return
         }
         #endif
@@ -120,11 +127,26 @@ enum MuesliProASR {
 @available(macOS 15, *)
 final class MuesliProASRDecoder {
     private static let suppressedTokens: [Int32] = [125031, 125032, 125012, 125015]
+    private static let mlxCacheLimitBytes = 64 * 1024 * 1024
+
+    private struct LayerSnapshot {
+        let cacheType: any KVCache.Type
+        let state: [MLXArray]
+        let metaState: [String]
+        let offset: Int
+    }
+
     private let network: MuesliProASRNetwork
     private let tokenizer: MuesliProASRTokenizer
+    private let embedDType: DType
+    private let suffixPrefixEmbeds: MLXArray
+    private let lastSuffixToken: Int32
+    private let suppressIds: MLXArray
+    private let negInf: MLXArray
+    private var prefixCacheByInstructions: [String: [LayerSnapshot]] = [:]
 
     init(directory: URL) throws {
-        Memory.cacheLimit = 512 * 1024 * 1024
+        Memory.cacheLimit = Self.mlxCacheLimitBytes
         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
         let config = try JSONDecoder().decode(MuesliProASRConfiguration.self, from: data)
         guard config.hiddenSize == MuesliProASRConfig.hiddenSize, config.tieWordEmbeddings else {
@@ -134,42 +156,201 @@ final class MuesliProASRDecoder {
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
         try loadWeights(modelDirectory: directory, model: network, perLayerQuantization: base.perLayerQuantization)
         tokenizer = try MuesliProASRTokenizer(url: directory.appendingPathComponent("tokenizer.json"))
+
+        let suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n")
+        guard let last = suffix.last else {
+            throw MuesliProASRError.invalidModel("Failed to tokenize assistant prompt suffix.")
+        }
+        let table = network.model.embedTokens
+        let suffixEmbeds = table(MLXArray(suffix.dropLast().map { $0 }))
+        eval(suffixEmbeds)
+        self.embedDType = suffixEmbeds.dtype
+        self.suffixPrefixEmbeds = suffixEmbeds
+        self.lastSuffixToken = last
+        self.suppressIds = MLXArray(Self.suppressedTokens)
+        self.negInf = MLXArray(Array(repeating: -Float.infinity, count: Self.suppressedTokens.count))
+            .asType(suffixEmbeds.dtype)
+    }
+
+    private func restoredPrefixCache(for instructions: String) throws -> [KVCache] {
+        let snapshots: [LayerSnapshot]
+        if let existing = prefixCacheByInstructions[instructions] {
+            snapshots = existing
+        } else {
+            let systemPrefix = "<|startoftext|><|im_start|>system\n" + instructions + "<|im_end|>\n<|im_start|>user\n"
+            let prefixIds = tokenizer.encode(systemPrefix)
+            let fresh = try network.newCache(parameters: nil)
+            let prefixEmbeds = network.model.embedTokens(MLXArray(prefixIds))
+            _ = network.model(embeddings: prefixEmbeds.expandedDimensions(axis: 0), cache: fresh)
+            eval(fresh)
+            let captured = fresh.map { layer in
+                LayerSnapshot(
+                    cacheType: type(of: layer),
+                    state: layer.state,
+                    metaState: layer.metaState,
+                    offset: layer.offset
+                )
+            }
+            if prefixCacheByInstructions.count >= 4 {
+                prefixCacheByInstructions.removeAll(keepingCapacity: true)
+            }
+            prefixCacheByInstructions[instructions] = captured
+            snapshots = captured
+        }
+        return try snapshots.map { snap in
+            let restored = try snap.cacheType.restore(state: snap.state, metaState: snap.metaState)
+            if let mamba = restored as? MambaCache, restored.offset == 0, snap.offset > 0 {
+                mamba.advance(snap.offset)
+            }
+            return restored
+        }
+    }
+
+    private func nextTokenArray(for inputToken: MLXArray, cache: [KVCache]) -> MLXArray {
+        let stepLogits = network(inputToken.reshaped(1, 1), cache: cache)
+            .squeezed(axes: [0, 1])
+        stepLogits[suppressIds] = negInf
+        return argMax(stepLogits, axis: -1)
+    }
+
+    func warmup(encoderRows: [Float16], instructions: String) throws {
+        let cache = try restoredPrefixCache(for: instructions)
+        let audio = MLXArray(encoderRows).reshaped(-1, MuesliProASRConfig.hiddenSize).asType(embedDType)
+        let prefill = concatenated([audio, suffixPrefixEmbeds])
+        _ = network.model(embeddings: prefill.expandedDimensions(axis: 0), cache: cache)
+        _ = nextTokenArray(for: MLXArray([lastSuffixToken]), cache: cache).item(Int32.self)
     }
 
     func decode(_ rows: [Float16], instructions: String, contextBlock: String? = nil) throws -> String {
-        defer { Memory.clearCache() }
-        var prefixText = "<|startoftext|><|im_start|>system\n" + instructions + "<|im_end|>\n<|im_start|>user\n"
+        let cache = try restoredPrefixCache(for: instructions)
+        let audio = MLXArray(rows).reshaped(-1, MuesliProASRConfig.hiddenSize).asType(embedDType)
+        let prefill: MLXArray
         if let ctx = contextBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
-            prefixText += ctx + "\n\n"
+            let ctxIds = tokenizer.encode(ctx + "\n\n")
+            let ctxEmbeds = network.model.embedTokens(MLXArray(ctxIds))
+            prefill = concatenated([ctxEmbeds, audio, suffixPrefixEmbeds])
+        } else {
+            prefill = concatenated([audio, suffixPrefixEmbeds])
         }
-        let prefix = tokenizer.encode(prefixText)
-        let suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n")
-        let table = network.model.embedTokens
-        let before = table(MLXArray(prefix))
-        let audio = MLXArray(rows).reshaped(-1, MuesliProASRConfig.hiddenSize).asType(before.dtype)
-        let cache = try network.newCache(parameters: nil)
-        let prefill = concatenated([before, audio, table(MLXArray(suffix.dropLast().map { $0 }))])
         _ = network.model(embeddings: prefill.expandedDimensions(axis: 0), cache: cache)
-        eval(cache)
-        var token = suffix[suffix.count - 1]
-        var output: [Int32] = []
+
         let audioTokens = rows.count / MuesliProASRConfig.hiddenSize
         let outputLimit = min(MuesliProASRConfig.maxTranscriptTokens, audioTokens * 2 + 32)
-        let suppressIds = MLXArray(Self.suppressedTokens)
-        let negInf = MLXArray(Array(repeating: Float(-1e9), count: Self.suppressedTokens.count))
+        guard outputLimit > 0 else { return "" }
+
+        var output: [Int32] = []
+        output.reserveCapacity(min(outputLimit, 256))
+
+        // Pipeline step t+1 on the GPU via `asyncEval` while the CPU reads token t.
+        var currentToken = nextTokenArray(for: MLXArray([lastSuffixToken]), cache: cache)
+        asyncEval(currentToken)
+
         while output.count < outputLimit {
             try Task.checkCancellation()
-            let stepLogits = network(MLXArray([token]).reshaped(1, 1), cache: cache)
-                .squeezed(axes: [0, 1])
-                .asType(.float32)
-            stepLogits[suppressIds] = negInf
-            token = argMax(stepLogits, axis: -1).item(Int32.self)
-            if MuesliProASRConfig.Token.eos.contains(token) {
+            let nextToken = output.count + 1 < outputLimit
+                ? nextTokenArray(for: currentToken, cache: cache)
+                : nil
+            if let nextToken {
+                asyncEval(nextToken)
+            }
+            let id = currentToken.item(Int32.self)
+            if MuesliProASRConfig.Token.eos.contains(id) {
                 return tokenizer.decode(output, skipSpecial: false).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            output.append(token)
+            output.append(id)
+            guard let nextToken else { break }
+            currentToken = nextToken
         }
         throw MuesliProASRError.processingFailed("The dictation exceeded the output limit.")
+    }
+}
+
+@available(macOS 26, *)
+private final class MuesliProMetalDecoder {
+    private let engine: MuesliProMetalEngine
+    private let tokenizer: MuesliProASRTokenizer
+    private let suffixPrefixIds: [Int32]
+    private let lastSuffixToken: Int32
+    private var prefixIdsByInstructions: [String: [Int32]] = [:]
+
+    init(directory: URL) throws {
+        self.engine = try MuesliProMetalEngine(folder: directory)
+        self.tokenizer = try MuesliProASRTokenizer(url: directory.appendingPathComponent("tokenizer.json"))
+        let suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n")
+        guard let last = suffix.last else {
+            throw MuesliProASRError.invalidModel("Failed to tokenize assistant prompt suffix.")
+        }
+        self.suffixPrefixIds = Array(suffix.dropLast())
+        self.lastSuffixToken = last
+    }
+
+    private func systemPrefixIds(for instructions: String) -> [Int32] {
+        if let cached = prefixIdsByInstructions[instructions] { return cached }
+        let systemPrefix = "<|startoftext|><|im_start|>system\n" + instructions + "<|im_end|>\n<|im_start|>user\n"
+        let ids = tokenizer.encode(systemPrefix)
+        if prefixIdsByInstructions.count >= 4 {
+            prefixIdsByInstructions.removeAll(keepingCapacity: true)
+        }
+        prefixIdsByInstructions[instructions] = ids
+        return ids
+    }
+
+    func warmup(encoderRows: [Float16], instructions: String) throws {
+        try engine.warmup(
+            audioRows: encoderRows,
+            systemPrefixIds: systemPrefixIds(for: instructions),
+            suffixPrefixIds: suffixPrefixIds,
+            lastSuffixToken: lastSuffixToken,
+            eosTokens: (MuesliProASRConfig.Token.imEnd, MuesliProASRConfig.Token.textEnd)
+        )
+    }
+
+    func decode(_ rows: [Float16], instructions: String, contextBlock: String? = nil) throws -> String {
+        let audioTokens = rows.count / MuesliProASRConfig.hiddenSize
+        let outputLimit = min(MuesliProASRConfig.maxTranscriptTokens, audioTokens * 2 + 32)
+        guard outputLimit > 0 else { return "" }
+
+        let prefixIds = systemPrefixIds(for: instructions)
+        let maxContextTokens = max(
+            0,
+            MuesliProMetalEngine.maxSupportedSequenceLength
+                - prefixIds.count
+                - audioTokens
+                - suffixPrefixIds.count
+                - outputLimit
+                - 1
+        )
+        let contextIds: [Int32]
+        if let ctx = contextBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty, maxContextTokens > 0 {
+            let encoded = tokenizer.encode(ctx + "\n\n")
+            if encoded.count <= maxContextTokens {
+                contextIds = encoded
+            } else {
+                let closingTag = tokenizer.encode("\n</APP-CONTEXT>\n\n")
+                if maxContextTokens > closingTag.count {
+                    contextIds = Array(encoded.prefix(maxContextTokens - closingTag.count)) + closingTag
+                } else {
+                    contextIds = Array(encoded.prefix(maxContextTokens))
+                }
+            }
+        } else {
+            contextIds = []
+        }
+
+        do {
+            let output = try engine.decode(
+                audioRows: rows,
+                systemPrefixIds: prefixIds,
+                contextIds: contextIds,
+                suffixPrefixIds: suffixPrefixIds,
+                lastSuffixToken: lastSuffixToken,
+                eosTokens: (MuesliProASRConfig.Token.imEnd, MuesliProASRConfig.Token.textEnd),
+                maxOutputTokens: outputLimit
+            )
+            return tokenizer.decode(output, skipSpecial: false).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch MuesliProMetalError.outputLimitExceeded {
+            throw MuesliProASRError.processingFailed("The dictation exceeded the output limit.")
+        }
     }
 }
 
@@ -177,49 +358,130 @@ final class MuesliProASRDecoder {
 actor MuesliProASRRuntime {
     static let shared = MuesliProASRRuntime()
 
+    private enum LoadedDecoder {
+        case metal(AnyObject) // MuesliProMetalDecoder (macOS 26+)
+        case mlx(MuesliProASRDecoder)
+
+        var isMLX: Bool {
+            if case .mlx = self { return true }
+            return false
+        }
+
+        func warmup(encoderRows: [Float16], instructions: String) throws {
+            switch self {
+            case .metal(let obj):
+                if #available(macOS 26, *), let decoder = obj as? MuesliProMetalDecoder {
+                    try decoder.warmup(encoderRows: encoderRows, instructions: instructions)
+                }
+            case .mlx(let decoder):
+                try decoder.warmup(encoderRows: encoderRows, instructions: instructions)
+            }
+        }
+
+        func decode(_ rows: [Float16], instructions: String, contextBlock: String? = nil) throws -> String {
+            switch self {
+            case .metal(let obj):
+                if #available(macOS 26, *), let decoder = obj as? MuesliProMetalDecoder {
+                    return try decoder.decode(rows, instructions: instructions, contextBlock: contextBlock)
+                }
+                throw MuesliProASRError.processingFailed("Metal 4 decoder unavailable on this macOS version.")
+            case .mlx(let decoder):
+                return try decoder.decode(rows, instructions: instructions, contextBlock: contextBlock)
+            }
+        }
+    }
+
     private struct Loaded {
         let model: MuesliProASRModel
         let encoder: MuesliProASREncoder
-        let decoder: MuesliProASRDecoder
+        let decoder: LoadedDecoder
+        var warmedUp = false
     }
 
+    private let logMel = MuesliProASRLogMel()
     private var loaded: Loaded?
     private var processing = false
 
     private func loadEncoder() throws -> MuesliProASREncoder {
-        guard let root = MuesliProASRModel.resolvedEncoderDirectory() else {
-            throw MuesliProASRError.modelNotFound("AudioEncoder-fp16.mlmodelc")
+        try autoreleasepool {
+            guard let root = MuesliProASRModel.resolvedEncoderDirectory() else {
+                throw MuesliProASRError.modelNotFound("AudioEncoder-fp16.mlmodelc")
+            }
+            let encoderURL = root.appendingPathComponent("coreml/AudioEncoder-fp16.mlmodelc")
+            var encoders: [Int: MLModel] = [:]
+            for n in MuesliProASRConfig.offlineEncoderTokens {
+                let options = MLModelConfiguration()
+                options.computeUnits = .cpuAndGPU
+                options.functionName = "n\(n)"
+                encoders[n] = try MLModel(contentsOf: encoderURL, configuration: options)
+            }
+            return try MuesliProASREncoder(models: encoders)
         }
-        let encoderURL = root.appendingPathComponent("coreml/AudioEncoder-fp16.mlmodelc")
-        var encoders: [Int: MLModel] = [:]
-        for n in MuesliProASRConfig.offlineEncoderTokens {
-            let options = MLModelConfiguration()
-            options.computeUnits = .cpuAndGPU
-            options.functionName = "n\(n)"
-            encoders[n] = try MLModel(contentsOf: encoderURL, configuration: options)
+    }
+
+    private func loadDecoder(for model: MuesliProASRModel) throws -> LoadedDecoder {
+        guard let decoderDir = model.resolvedDecoderDirectory() else {
+            throw MuesliProASRError.modelNotFound(model.decoderPlan().modelID)
         }
-        return try MuesliProASREncoder(models: encoders)
+        if #available(macOS 26, *),
+           MuesliProASRModel.prefersMetal4Runtime,
+           MuesliProASRModel.isMetalBundle(at: decoderDir) {
+            do {
+                let metalDecoder = try MuesliProMetalDecoder(directory: decoderDir)
+                let supersededMLX = model.mlxDecoderPlan()
+                if supersededMLX.isAvailableLocally() {
+                    try? supersededMLX.delete()
+                }
+                return .metal(metalDecoder)
+            } catch {
+                let fallbackMLX = model.mlxDecoderPlan()
+                if fallbackMLX.isAvailableLocally() {
+                    return .mlx(try MuesliProASRDecoder(directory: fallbackMLX.cacheDirectory))
+                }
+                throw error
+            }
+        }
+        return .mlx(try MuesliProASRDecoder(directory: decoderDir))
     }
 
     private func ensureLoaded(model: MuesliProASRModel) throws -> Loaded {
         if let loaded, loaded.model == model { return loaded }
         let existingEncoder = loaded?.encoder
+        let previousWasMLX = loaded?.decoder.isMLX ?? false
         loaded = nil
-        let decoderDir = model.decoderPlan().cacheDirectory
-        let decoder = try MuesliProASRDecoder(directory: decoderDir)
+        if previousWasMLX {
+            Stream.gpu.synchronize()
+            Memory.clearCache()
+        }
+        let decoder = try loadDecoder(for: model)
         let encoder = try existingEncoder ?? loadEncoder()
         let fresh = Loaded(model: model, encoder: encoder, decoder: decoder)
         loaded = fresh
         return fresh
     }
 
-    func prepare(model: MuesliProASRModel) throws {
-        _ = try ensureLoaded(model: model)
+    func prepare(model: MuesliProASRModel, warmup: Bool = false) throws {
+        let runtime = try ensureLoaded(model: model)
+        guard warmup, !runtime.warmedUp else { return }
+        try autoreleasepool {
+            let silence = [Float](repeating: 0, count: MuesliProASRConfig.inputSampleRate / 2)
+            let rows = try runtime.encoder.encode(logMel(silence[...]))
+            try runtime.decoder.warmup(encoderRows: rows, instructions: MuesliProASR.systemPrompt)
+        }
+        loaded?.warmedUp = true
     }
 
     func unload() {
-        loaded = nil
-        Memory.clearCache()
+        autoreleasepool {
+            let wasMLX = loaded?.decoder.isMLX ?? false
+            if wasMLX {
+                Stream.gpu.synchronize()
+            }
+            loaded = nil
+            if wasMLX {
+                Memory.clearCache()
+            }
+        }
     }
 
     func transcribe(
@@ -233,19 +495,20 @@ actor MuesliProASRRuntime {
         }
         processing = true
         defer { processing = false }
-        let audio = try WavReader.readFloatMonoWAV(from: url)
-        guard audio.sampleRate == MuesliProASRConfig.inputSampleRate, !audio.samples.isEmpty else {
-            throw MuesliProASRError.processingFailed("Expected a nonempty 16 kHz dictation recording.")
+        let samples = try MuesliProASR.loadAudioSamples(from: url)
+        guard !samples.isEmpty else {
+            throw MuesliProASRError.processingFailed("The recording contains no audio samples.")
         }
         let runtime = try ensureLoaded(model: model)
-        let logMel = MuesliProASRLogMel()
         let instructions = cleanup ? MuesliProASR.systemPrompt : "Transcribe only the spoken words."
-        let segments = MuesliProASRConfig.splitLongAudio(audio.samples, sampleRate: audio.sampleRate)
+        let segments = MuesliProASRConfig.splitLongAudio(samples, sampleRate: MuesliProASRConfig.inputSampleRate)
         var parts: [String] = []
         for segment in segments {
             try Task.checkCancellation()
             guard !segment.isEmpty else { continue }
-            let embeddings = try runtime.encoder.encode(logMel(segment))
+            let embeddings = try autoreleasepool {
+                try runtime.encoder.encode(logMel(segment))
+            }
             let piece = try runtime.decoder.decode(embeddings, instructions: instructions, contextBlock: contextBlock)
             if ["<tool_call>", "<function=", "<think>", "</think>"].contains(where: piece.contains) {
                 throw MuesliProASRError.processingFailed("The model returned commentary instead of dictation.")

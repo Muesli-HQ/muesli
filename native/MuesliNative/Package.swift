@@ -83,10 +83,17 @@ let package = Package(
                 .product(name: "DTLNAecCoreML", package: "dtln-aec-coreml"),
                 .product(name: "DTLNAec512", package: "dtln-aec-coreml"),
                 "AudioGraphExceptionBridge",
+                "ObjCExceptionBridge",
                 "LocalVQEBridge",
+                "CohereMetal",
+                "MuesliProMetal",
+                "BodhanMetal",
+                "PromptLookupDecoding",
+                "Qwen35Metal",
+                "LFM3Metal",
             ],
             path: "Sources/MuesliNativeApp",
-            resources: [.copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
+            resources: [.copy("Resources/Tour087"), .copy("Resources/Fonts"), .copy("Resources/Licenses"), .copy("Resources/mcp-logo.svg"), .copy("Resources/muesli-export-logo.png"), .copy("Resources/granola-export-guide.png"), .copy("Resources/recording-announcement.aiff")],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("Contacts"),
@@ -134,6 +141,14 @@ let package = Package(
             ]
         ),
         .target(
+            name: "ObjCExceptionBridge",
+            path: "Sources/ObjCExceptionBridge",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("ScriptingBridge"),
+            ]
+        ),
+        .target(
             name: "LocalVQEBridge",
             path: "Sources/LocalVQEBridge",
             publicHeadersPath: "include"
@@ -143,6 +158,43 @@ let package = Package(
             path: "Tests/AudioGraphTestSupport",
             publicHeadersPath: "include"
         ),
+        // Vendored MIT pure-Swift Metal 4 engine for Cohere Transcribe 2.0 / Nano (macOS 26+ fast path).
+        .target(
+            name: "CohereMetal",
+            path: "Sources/CohereMetal",
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("LICENSE")]
+        ),
+        // Pure-Swift Metal 4 engine for Muesli Pro / Lite ASR (LFM3-Audio-2B, macOS 26+ fast path).
+        .target(
+            name: "MuesliProMetal",
+            path: "Sources/MuesliProMetal",
+            resources: [.copy("Kernels.metal")]
+        ),
+        // Pure-Swift Metal decoder for Bodhan Core / Flex (macOS 15+ fast path, reads existing decoder.safetensors).
+        .target(
+            name: "BodhanMetal",
+            path: "Sources/BodhanMetal",
+            resources: [.copy("Kernels.metal")]
+        ),
+        // Model-agnostic Prompt Lookup Decoding (speculative n-gram verification) shared by Metal/text engines.
+        .target(
+            name: "PromptLookupDecoding",
+            path: "Sources/PromptLookupDecoding"
+        ),
+        // Pure-Swift Metal engine for Qwen3.5 0.8B / 2B cleanup & AutoType (macOS 15+ fast path, reads existing MLX safetensors).
+        .target(
+            name: "Qwen35Metal",
+            dependencies: ["PromptLookupDecoding"],
+            path: "Sources/Qwen35Metal",
+            resources: [.copy("Kernels.metal")]
+        ),
+        // Pure-Swift Metal engine for LFM3 1.7B Pro Cleanup (macOS 15+ fast path, reads existing MLX safetensors).
+        .target(
+            name: "LFM3Metal",
+            dependencies: ["PromptLookupDecoding"],
+            path: "Sources/LFM3Metal",
+            resources: [.copy("Kernels.metal")]
+        ),
         // Native E-series audio encoder, with separate opt-in reference-parity tests.
         .target(name: "GemmaAudioEvaluation",
                 dependencies: [.product(name: "MLX", package: "mlx-swift")],
@@ -151,9 +203,9 @@ let package = Package(
                     path: "Tests/GemmaAudioEvaluationTests"),
         .testTarget(
             name: "MuesliTests",
-            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "AudioGraphExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
+            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "BodhanMetal", "PromptLookupDecoding", "Qwen35Metal", "LFM3Metal", "AudioGraphExceptionBridge", "ObjCExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
             path: "Tests/MuesliTests",
-            sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
+            sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "PromptLookupDecodingTests.swift", "Qwen35MetalTests.swift", "LFM3MetalTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "BodhanMetalDecoderTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
             ]

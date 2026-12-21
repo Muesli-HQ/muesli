@@ -275,12 +275,20 @@ actor TranscriptionCoordinator {
         }
         if backend.backend == "cohere" {
             let model = CohereTranscribeModel.resolved(backend.model)
-            return BufferedTranscriptionSession(decodeWithoutTimings: { samples in
+            return BufferedTranscriptionSession(configuration: .cohere, decode: { samples in
                 try await self.transcribeBufferedCohere(
                     samples: samples,
                     model: model,
-                    language: cohereLanguage
+                    language: cohereLanguage,
+                    requiresWordTimings: true
                 )
+            }, decodeWithoutTimings: { samples in
+                try await self.transcribeBufferedCohere(
+                    samples: samples,
+                    model: model,
+                    language: cohereLanguage,
+                    requiresWordTimings: false
+                ).text
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "bodhan" {
@@ -414,8 +422,9 @@ actor TranscriptionCoordinator {
     private func transcribeBufferedCohere(
         samples: [Float],
         model: CohereTranscribeModel,
-        language: CohereTranscribeLanguage
-    ) async throws -> String {
+        language: CohereTranscribeLanguage,
+        requiresWordTimings: Bool
+    ) async throws -> BufferedTranscriptionWindow {
         guard #available(macOS 15, *) else {
             throw NSError(domain: "CohereTranscribe", code: 32,
                           userInfo: [NSLocalizedDescriptionKey: "Cohere Transcribe 2 requires macOS 15 or later."])
@@ -424,6 +433,7 @@ actor TranscriptionCoordinator {
             samples: samples,
             model: model,
             language: language,
+            requiresWordTimings: requiresWordTimings,
             convertChineseOutput: false
         )
     }
@@ -927,8 +937,8 @@ actor TranscriptionCoordinator {
         if FileManager.default.fileExists(atPath: logURL.path) {
             if let fh = try? FileHandle(forWritingTo: logURL) {
                 defer { try? fh.close() }
-                fh.seekToEndOfFile()
-                fh.write(data)
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: data)
             }
         } else {
             try? data.write(to: logURL, options: .atomic)
@@ -1036,6 +1046,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil
     ) async {
@@ -1046,6 +1057,7 @@ actor TranscriptionCoordinator {
                 includeMeetingHelpers: includeMeetingHelpers,
                 meetingHelperTrigger: meetingHelperTrigger,
                 appleSpeechLanguage: appleSpeechLanguage,
+                preserveActiveDictationModels: preserveActiveDictationModels,
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
@@ -1060,6 +1072,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil,
         permitHeld: Bool = false
@@ -1068,6 +1081,13 @@ actor TranscriptionCoordinator {
             [.onboarding, .modelLibrary].contains(meetingHelperTrigger) ? .model_setup : nil,
             fields: [.stage: .setup], model: .catalog(provider: backend.backend, model: backend.model)) {
 
+        if meetingHelperTrigger == .modelLibrary, backend.backend == "gemma4-litert" {
+            // Downloading from a model card must not replace the engine serving the selected model.
+            try Task.checkCancellation()
+            try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
+            try Task.checkCancellation()
+            return
+        }
         if backend.backend == "medasr" { try MedASRLicense.shared.requireAcceptance() }
         if backend.backend == "medasr", meetingHelperTrigger == .modelLibrary {
             try await libraryModelPreparation.run {
@@ -1121,7 +1141,9 @@ actor TranscriptionCoordinator {
             try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
             try Task.checkCancellation()
         }
-        await releaseOtherExclusiveASRModels(before: backend)
+        if !preserveActiveDictationModels {
+            await releaseOtherExclusiveASRModels(before: backend)
+        }
         let prepare = {
             try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage,
                 progress: progress, progressSnapshot: progressSnapshot, warmup: !ManagedASRModelDownloader.localOnly)
@@ -1177,7 +1199,7 @@ actor TranscriptionCoordinator {
                 try Task.checkCancellation()
                 _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
             }
-            try await MuesliProASR.prepare(model: entry)
+            try await MuesliProASR.prepare(model: entry, warmup: warmup)
             muesliProASRLoaded = true
             return
         }
@@ -1885,6 +1907,33 @@ actor TranscriptionCoordinator {
         }
     }
 
+    /// Atomically swaps a verified dictation model update into place and unloads the
+    /// active runtime under its model-use reservation so no concurrent `prepare` or
+    /// transcription can observe a half-swapped directory.
+    func commitDictationModelUpdate(
+        _ release: DictationModelRelease,
+        staging: URL,
+        liveDirectory: URL
+    ) async throws {
+        try await withModelReservation(for: release.runtime.backendReservationKey) {
+            try Task.checkCancellation()
+            try await Task.detached(priority: .userInitiated) {
+                try DictationModelInstallation.commit(release, staging: staging, liveDirectory: liveDirectory)
+            }.value
+            switch release.runtime {
+            case .cohereMetal4:
+                if #available(macOS 15, *) {
+                    await cohereTranscriber.shutdown()
+                }
+            case .muesliProMetal4:
+                if #available(macOS 15, *) {
+                    await MuesliProASR.unload()
+                    muesliProASRLoaded = false
+                }
+            }
+        }
+    }
+
     private func removeFillers(_ result: SpeechTranscriptionResult) -> SpeechTranscriptionResult {
         let filtered = FillerWordFilter.apply(result.text)
         return SpeechTranscriptionResult(text: filtered, segments: result.segments)
@@ -2045,10 +2094,10 @@ actor TranscriptionCoordinator {
             let cleanup: (text: String, rawOutput: String, processingTime: Double, didFallback: Bool)
             if GemmaNativeAudioPolicy.isEnabled(for: model) {
                 cleanup = try await nativeGemma(for: model).cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             } else {
                 cleanup = try await gemma4LiteRTTranscriber.cleanTranscript(result.text,
-                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model)
+                    systemPrompt: postProcessorSnapshot.systemPrompt, appContext: appContext, model: model, asrBackend: backend)
             }
             let elapsedMs = cleanup.processingTime * 1000
             let trimmed = cleanup.text.trimmingCharacters(in: .whitespacesAndNewlines)

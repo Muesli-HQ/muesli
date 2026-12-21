@@ -20,7 +20,12 @@ struct MuesliCleanupV2Tests {
             #expect(model.cacheDirectory.lastPathComponent == String(model.rawValue.split(separator: "/").last!))
             #expect(model.repository.hasPrefix("Muesli-HQ/"))
         }
-        #expect(CohereTranscribeModelStore.cacheDirectory().lastPathComponent == "cohere-transcribe-2.0-mlx-8bit")
+        let expectedCohereFolder = CohereTranscribeModel.prefersMetal4Runtime
+            ? "cohere-transcribe-2.0-metal-q8q4"
+            : "cohere-transcribe-2.0-mlx-8bit"
+        #expect(CohereTranscribeModelStore.cacheDirectory().lastPathComponent == expectedCohereFolder)
+        #expect(CohereTranscribeModel.standard.mlxPlan().cacheDirectory.lastPathComponent == "cohere-transcribe-2.0-mlx-8bit")
+        #expect(CohereTranscribeModel.standard.metalPlan().cacheDirectory.lastPathComponent == "cohere-transcribe-2.0-metal-q8q4")
         #expect(PostProcessorOption.finetunedV3.cacheDirectory.lastPathComponent == "postproc-qwen35-postproc-v3")
         #expect(PostProcessorOption.finetunedV3.downloadURL.path.contains("/Muesli-HQ/"))
     }

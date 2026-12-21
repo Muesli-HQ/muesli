@@ -24,6 +24,8 @@ protocol SystemAudioCapturing: AnyObject {
     /// Fired when a rebuild fails permanently (all retries exhausted). Capture
     /// is dead from this point unless a later recovery attempt succeeds.
     var onCaptureFailure: ((Error) -> Void)? { get set }
+    /// Fired once when writing captured system audio to disk fails (for example ENOSPC).
+    var onWriteFailure: ((Error) -> Void)? { get set }
     /// True while a failure-recovery rebuild (including retries) is in flight.
     var isRebuilding: Bool { get }
     /// Positive recorder state set only after tap rebuild attempts exhaust.
@@ -49,6 +51,10 @@ extension SystemAudioCapturing {
     var supportsFailureRecovery: Bool { false }
     var isRouteSettling: Bool { false }
     var onCaptureFailure: ((Error) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onWriteFailure: ((Error) -> Void)? {
         get { nil }
         set {}
     }
@@ -101,16 +107,21 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
     /// signal that lets the mic watchdog recover from the transition.
     private let routeSignalQueue = DispatchQueue(label: "com.muesli.system-audio-route-signal")
     private var defaultOutputDeviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var tapFormatListenerBlock: AudioObjectPropertyListenerBlock?
+    private var listenedTapID: AudioObjectID = kAudioObjectUnknown
 
     private var outputFile: FileHandle?
     private var outputURL: URL?
     private var totalBytesWritten = 0
+    private var writeFailure: Error?
     private var activeCaptureGeneration: UInt64 = 0
     private let recordingFlag = ManagedAtomic(false)
     private let pausedFlag = ManagedAtomic(false)
     /// Fired when a failure-recovery rebuild exhausts its retry budget and
     /// capture is dead. Bridged to episode telemetry by MeetingSession.
     var onCaptureFailure: ((Error) -> Void)?
+    /// Fired once when writing captured system audio to disk fails (for example ENOSPC).
+    var onWriteFailure: ((Error) -> Void)?
     /// True while a failure-recovery rebuild (including retries) is in flight.
     private(set) var isRebuilding = false
     var supportsFailureRecovery: Bool { true }
@@ -218,10 +229,17 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         guard let file = FileHandle(forWritingAtPath: url.path) else {
             throw RecorderError.fileCreationFailed
         }
-        file.write(WavWriter.header(dataSize: 0))
+        do {
+            try file.write(contentsOf: WavWriter.header(dataSize: 0))
+        } catch {
+            try? file.close()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         outputFile = file
         outputURL = url
         totalBytesWritten = 0
+        writeFailure = nil
         isRecording = true
         isPaused = false
 
@@ -257,20 +275,33 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
             isRebuilding = false
             teardownTapAndAudioDevice()
             onPCMSamples = nil
+            onWriteFailure = nil
         }
 
         if let file = outputFile {
             let header = WavWriter.header(dataSize: totalBytesWritten)
-            file.seek(toFileOffset: 0)
-            file.write(header)
-            file.closeFile()
+            do {
+                try file.seek(toOffset: 0)
+                try file.write(contentsOf: header)
+            } catch {
+                fputs("[system-audio] failed to finalize CoreAudio tap WAV header: \(error)\n", stderr)
+            }
+            try? file.close()
         }
         outputFile = nil
 
         let bytes = totalBytesWritten
         let url = outputURL
+        let hadWriteFailure = writeFailure != nil
         outputURL = nil
         totalBytesWritten = 0
+        writeFailure = nil
+
+        if hadWriteFailure {
+            if let url { try? FileManager.default.removeItem(at: url) }
+            fputs("[system-audio] CoreAudio tap stopped after write failure, \(bytes) bytes written\n", stderr)
+            return nil
+        }
 
         fputs("[system-audio] CoreAudio tap stopped, \(bytes) bytes written\n", stderr)
         return url
@@ -389,8 +420,7 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
     }
 
     private func setupAndStartAudioDevice() throws {
-        let format = sourceFormat
-        configureResampler(for: format)
+        configureResampler(for: sourceFormat)
         activeCaptureGeneration &+= 1
         let generation = activeCaptureGeneration
         let block: AudioDeviceIOBlock = { [weak self] _, inputData, _, _, _ in
@@ -410,7 +440,7 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
             self.processingQueue.async { [weak self] in
                 guard let self, self.isRecording, !self.isPaused else { return }
                 guard self.activeCaptureGeneration == generation else { return }
-                self.processAudioBuffers(buffers, format: format)
+                self.processAudioBuffers(buffers, format: self.sourceFormat)
             }
         }
 
@@ -436,6 +466,8 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
             deviceIOBlock = nil
             throw error
         }
+
+        installTapFormatListener(generation: generation)
     }
 
     // MARK: - Audio Processing (processing queue)
@@ -461,12 +493,38 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         return buffers
     }
 
+    private func buffersMatchFormat(_ buffers: [CapturedAudioBuffer], format: AudioStreamBasicDescription) -> Bool {
+        guard !buffers.isEmpty, format.mChannelsPerFrame > 0 else { return false }
+        let isNonInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let totalChannels = buffers.reduce(UInt32(0)) { $0 + $1.numberChannels }
+        guard totalChannels == format.mChannelsPerFrame else { return false }
+        if isNonInterleaved {
+            return buffers.allSatisfy { $0.numberChannels == 1 }
+        }
+        return buffers.count == 1 && buffers[0].numberChannels == format.mChannelsPerFrame
+    }
+
     private func processAudioBuffers(_ buffers: [CapturedAudioBuffer], format: AudioStreamBasicDescription) {
         guard isRecording, !isPaused else { return }
-        guard let mono = mixToMonoFloat(buffers: buffers, format: format), !mono.isEmpty else { return }
+        var effectiveFormat = format
+        if !buffersMatchFormat(buffers, format: effectiveFormat) {
+            if refreshTapFormatIfChanged(), buffersMatchFormat(buffers, format: sourceFormat) {
+                effectiveFormat = sourceFormat
+            } else {
+                // Drop ambiguous format-transition buffer rather than distorting samples.
+                return
+            }
+        }
+        guard let mono = mixToMonoFloat(buffers: buffers, format: effectiveFormat), !mono.isEmpty else { return }
         diagnosticsLock.withLock { $0.preConversion.addFloats(mono) }
 
-        guard let int16Samples = resampleMonoFloatToInt16(mono, sourceSampleRate: format.mSampleRate) else {
+        var int16Samples = resampleMonoFloatToInt16(mono, sourceSampleRate: effectiveFormat.mSampleRate)
+        if int16Samples == nil, refreshTapFormatIfChanged(), buffersMatchFormat(buffers, format: sourceFormat) {
+            if let retriedMono = mixToMonoFloat(buffers: buffers, format: sourceFormat), !retriedMono.isEmpty {
+                int16Samples = resampleMonoFloatToInt16(retriedMono, sourceSampleRate: sourceFormat.mSampleRate)
+            }
+        }
+        guard let int16Samples else {
             diagnosticsLock.withLock { $0.unsupportedFormatCount += 1 }
             return
         }
@@ -475,13 +533,79 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         let rawData = int16Samples.withUnsafeBufferPointer { buf in
             Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<Int16>.size)
         }
-        outputFile?.write(rawData)
-        totalBytesWritten += rawData.count
+        let writtenBytes: Int
+        if let outputFile, writeFailure == nil {
+            do {
+                try outputFile.write(contentsOf: rawData)
+                totalBytesWritten += rawData.count
+                writtenBytes = rawData.count
+            } catch {
+                if let saved = WavWriter.savedPCMByteCount(in: outputFile) {
+                    totalBytesWritten = max(totalBytesWritten, saved)
+                }
+                writeFailure = error
+                fputs("[system-audio] failed to write CoreAudio tap audio: \(error)\n", stderr)
+                onWriteFailure?(error)
+                writtenBytes = 0
+            }
+        } else {
+            writtenBytes = 0
+        }
         diagnosticsLock.withLock { state in
-            state.bytesWritten += rawData.count
+            state.bytesWritten += writtenBytes
             state.postConversion.addInt16(int16Samples)
         }
         onPCMSamples?(int16Samples)
+    }
+
+    /// Updates the live tap stream format and reconfigures the resampler on `processingQueue`.
+    /// Returns true when the format actually changed.
+    @discardableResult
+    func handleTapFormatChange(_ newFormat: AudioStreamBasicDescription) -> Bool {
+        let changed = abs(newFormat.mSampleRate - sourceFormat.mSampleRate) >= 1.0
+            || newFormat.mChannelsPerFrame != sourceFormat.mChannelsPerFrame
+            || newFormat.mFormatFlags != sourceFormat.mFormatFlags
+            || newFormat.mBitsPerChannel != sourceFormat.mBitsPerChannel
+            || newFormat.mFormatID != sourceFormat.mFormatID
+        guard changed else { return false }
+
+        sourceFormat = newFormat
+        sourceSampleRate = newFormat.mSampleRate
+        sourceChannels = newFormat.mChannelsPerFrame
+        diagnosticsLock.withLock { state in
+            state.sourceSampleRate = sourceSampleRate
+            state.sourceChannels = sourceChannels
+        }
+        configureResampler(for: newFormat)
+        fputs("[system-audio] tap format updated: \(sourceSampleRate)Hz, \(sourceChannels)ch, flags=\(newFormat.mFormatFlags), bytesPerFrame=\(newFormat.mBytesPerFrame)\n", stderr)
+        return true
+    }
+
+    /// Re-queries `kAudioTapPropertyFormat` on `processingQueue` when a live tap exists.
+    /// Non-destructive: never tears down or rebuilds the tap during route churn.
+    @discardableResult
+    private func refreshTapFormatIfChanged() -> Bool {
+        guard tapID != kAudioObjectUnknown else { return false }
+        do {
+            let latest = try Self.audioTapStreamFormat(for: tapID)
+            return handleTapFormatChange(latest)
+        } catch {
+            fputs("[system-audio] failed to refresh tap format: \(error)\n", stderr)
+            return false
+        }
+    }
+
+    /// Test-only helper to exercise buffer conversion across dynamic format changes.
+    func testing_processFloatBuffer(_ samples: [Float], channels: UInt32) -> [Int16]? {
+        var collected: [Int16]?
+        let previousSink = onPCMSamples
+        onPCMSamples = { collected = $0 }
+        defer { onPCMSamples = previousSink }
+        let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+        processingQueue.sync {
+            processAudioBuffers([CapturedAudioBuffer(numberChannels: channels, data: data)], format: sourceFormat)
+        }
+        return collected
     }
 
     private func resampleMonoFloatToInt16(_ samples: [Float], sourceSampleRate: Double) -> [Int16]? {
@@ -741,6 +865,11 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
     @discardableResult
     static func requestSystemAudioAccess(timeout: Duration = .seconds(12)) async -> Bool {
         let recorder = CoreAudioSystemRecorder()
+        defer {
+            if let tempURL = recorder.stop() {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
         let pollInterval = Duration.milliseconds(300)
         do {
             try await recorder.start()
@@ -752,13 +881,11 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         let deadline = clock.now + timeout
         while clock.now < deadline, !Task.isCancelled {
             if checkSystemAudioPermission() {
-                _ = recorder.stop()
                 return true
             }
             try? await Task.sleep(for: pollInterval)
         }
 
-        _ = recorder.stop()
         return !Task.isCancelled && checkSystemAudioPermission()
     }
 
@@ -855,6 +982,47 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
             block
         )
         defaultOutputDeviceListenerBlock = nil
+    }
+
+    /// Push-based HAL listener on our own private tap: updates the resampler live
+    /// if the tap stream format changes (e.g. Bluetooth A2DP <-> HFP/SCO) without
+    /// tearing down or rebuilding the tap.
+    private func installTapFormatListener(generation: UInt64) {
+        removeTapFormatListener()
+
+        let currentTapID = tapID
+        guard currentTapID != kAudioObjectUnknown else { return }
+        let formatBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.processingQueue.async { [weak self] in
+                guard let self, self.isRecording, self.activeCaptureGeneration == generation else { return }
+                _ = self.refreshTapFormatIfChanged()
+            }
+        }
+        var formatAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectAddPropertyListenerBlock(currentTapID, &formatAddress, nil, formatBlock)
+        if status == noErr {
+            tapFormatListenerBlock = formatBlock
+            listenedTapID = currentTapID
+        } else {
+            fputs("[system-audio] failed to install tap format listener (status=\(status))\n", stderr)
+        }
+    }
+
+    private func removeTapFormatListener() {
+        if let block = tapFormatListenerBlock, listenedTapID != kAudioObjectUnknown {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(listenedTapID, &address, nil, block)
+        }
+        tapFormatListenerBlock = nil
+        listenedTapID = kAudioObjectUnknown
     }
 
     /// All rebuild triggers (route-change listener, watchdog health recovery)
@@ -1002,6 +1170,7 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
 
     private func teardownTapAndAudioDevice() {
         activeCaptureGeneration &+= 1
+        removeTapFormatListener()
         resampler = nil
         resamplerInputFormat = nil
         resamplerOutputFormat = nil
@@ -1040,6 +1209,7 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         isRecording = false
         isPaused = false
         onPCMSamples = nil
+        onWriteFailure = nil
 
         processingQueue.sync {
             removeDefaultOutputDeviceListener()
@@ -1047,9 +1217,10 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         }
 
         if let file = outputFile {
-            file.closeFile()
+            try? file.close()
         }
         outputFile = nil
+        writeFailure = nil
 
         if let url = outputURL {
             try? FileManager.default.removeItem(at: url)

@@ -152,8 +152,9 @@ struct SettingsView: View {
     @State private var pendingDataDestruction: PendingDataDestruction?
     @State private var isShowingDictionaryAccessibilityPrompt = false
     @State private var isPreviewingClip = false
+    @State private var customAudioError: String?
     @State private var selectedPane: SettingsPane
-    private var downloadedBackendOptions: [BackendOption] { BackendOption.compatibleOptions().filter { appState.settingsModelAvailability.contains($0) } }
+    private var downloadedBackendOptions: [BackendOption] { BackendOption.discoverableOptions.filter { appState.settingsModelAvailability.contains($0) } }
     private var downloadedPostProcOptions: [PostProcessorOption] { PostProcessorOption.all.filter { appState.settingsModelAvailability.postProcessorIDs.contains($0.id) } }
     private var downloadedMeetingLiveCaptionBackends: [MeetingLiveCaptionBackend] { MeetingLiveCaptionBackend.allCases.filter { appState.settingsModelAvailability.liveCaptionIDs.contains($0.rawValue) } }
     @State private var audioInputDevices: [AudioInputDeviceInfo] = []
@@ -163,15 +164,24 @@ struct SettingsView: View {
     @AppStorage("settings.pendingScreenContextEnable") private var pendingScreenContextEnable = false
     @AppStorage("settings.pendingScreenContextRequestedAt") private var pendingScreenContextRequestedAt = 0.0
     @State private var systemAudioGranted = false
+    @State private var hasCheckedSystemAudioPermission = false
     @State private var isCheckingSystemAudioPermission = false
     @State private var calendarPermission = CalendarPermissionState()
     @State private var calendarSourcesRefresh = CalendarSourceRefreshState()
     @State private var isShowingICloudSyncReconnectConfirmation = false
     @State private var isShowingICloudSyncResetConfirmation = false
     @State private var isShowingIPhoneBridgeQRCode = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var openAIDictationAPIKey: String = ""
     @State private var openAITestState: OpenAIConnectionTestState = .idle
+    @State private var geminiTestState: OpenAIConnectionTestState = .idle
+    @State private var geminiTestTask: Task<Void, Never>?
+    @State private var geminiTestRequestID = UUID()
+    @State private var isShowingDictationFallback = false
+    @State private var isShowingSummaryFallback = false
     @State private var stacksSettingsControls = false
+    @State private var isHighlightingMeetingContext = false
+    @State private var meetingContextHighlightTask: Task<Void, Never>?
 
     init(appState: AppState, controller: MuesliController) {
         self.appState = appState
@@ -335,7 +345,7 @@ struct SettingsView: View {
         (appState.selectedPostProcessorBackend == .local
             && appState.activePostProcessor.inputFormat != .configurable)
             || (appState.selectedPostProcessorBackend == .gemma4LiteRT
-                && Gemma4LiteRTModel.resolved(appState.config.postProcessorGemmaModel).isCleanupOnly)
+                && Gemma4LiteRTModel.resolved(appState.config.postProcessorGemmaModel) == .muesliCleanupV2)
     }
 
     private var gemmaCleanupIsUnavailable: Bool {
@@ -406,7 +416,10 @@ struct SettingsView: View {
 
     var body: some View {
         // Geometry, hover and permission updates reuse the same catalog.
-        settingsContent.environment(\.muesliSettingDefinitions, presentationCatalog.definitions(for: controller))
+        settingsContent.environment(
+            \.muesliSettingDefinitions,
+            presentationCatalog.definitions(for: controller, inputDevices: audioInputDevices)
+        )
             .safeAreaInset(edge: .top) {
                 if let issue = appState.credentialStorageError {
                     Text(issue).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.warningText)
@@ -418,6 +431,8 @@ struct SettingsView: View {
 
     private var settingsContent: some View {
         ScrollViewReader { scrollProxy in
+            let scrollID = SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)
+                .scrollID(timeTurnerEnabled: appState.config.timeTurnerEnabled)
             ScrollView {
                 VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
                     Text("Settings")
@@ -460,10 +475,17 @@ struct SettingsView: View {
                 isPreviewingClip = false
                 audioInputDeviceRefreshTask?.cancel()
                 audioInputDeviceRefreshTask = nil
+                resetGeminiTestState()
+                clearMeetingContextHighlight()
                 stopPermissionMonitoring()
             }
             .onChange(of: appState.selectedTab) { _, tab in
-                if tab != .settings { appState.requestsPermissionsSettings = false; appState.requestsMCPSettings = false }
+                if tab != .settings {
+                    appState.requestsPermissionsSettings = false
+                    appState.requestsMCPSettings = false
+                    appState.requestsMeetingContextSettings = false
+                    clearMeetingContextHighlight()
+                }
                 if tab == .settings {
                     selectedPane = appState.selectedSettingsPane
                     refreshDownloadedModelOptions(force: true)
@@ -477,17 +499,26 @@ struct SettingsView: View {
             .onChange(of: selectedPane) { _, pane in
                 if pane != .general { appState.requestsPermissionsSettings = false }
                 if pane != .experimental { appState.requestsMCPSettings = false }
+                if pane != .meetings {
+                    appState.requestsMeetingContextSettings = false
+                    clearMeetingContextHighlight()
+                }
                 appState.selectedSettingsPane = pane
                 calendarPermission.refresh()
                 if pane == .dictation || pane == .meetings {
                     loadCachedAudioInputDevices()
                 }
             }
+            .onChange(of: appState.config.enableScreenContext) { _, enabled in
+                if enabled {
+                    clearMeetingContextHighlight()
+                }
+            }
             .task(id: appState.requestsMCPSettings && selectedPane == .experimental && appState.selectedTab == .settings) {
                 guard appState.requestsMCPSettings else { return }
                 await Task.yield()
                 guard !Task.isCancelled, selectedPane == .experimental, appState.selectedTab == .settings else { return }
-                scrollProxy.scrollTo("settings.mcpConnections", anchor: .top)
+                scrollProxy.scrollTo(FeatureTourTarget.mcpConnections.rawValue, anchor: .top)
                 appState.requestsMCPSettings = false
             }
             .task(id: appState.requestsPermissionsSettings && selectedPane == .general && appState.selectedTab == .settings) {
@@ -501,16 +532,30 @@ struct SettingsView: View {
                 withTransaction(transaction) { scrollProxy.scrollTo("settings.permissions", anchor: .top) }
                 appState.requestsPermissionsSettings = false
             }
-            .task(id: SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)) {
-                let request = SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)
+            .task(id: appState.requestsMeetingContextSettings && selectedPane == .meetings && appState.selectedTab == .settings) {
+                guard appState.requestsMeetingContextSettings, selectedPane == .meetings,
+                      appState.selectedTab == .settings else { return }
+                await Task.yield()
+                guard !Task.isCancelled, selectedPane == .meetings,
+                      appState.selectedTab == .settings else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { scrollProxy.scrollTo("settings.meetingContext", anchor: .center) }
+                appState.requestsMeetingContextSettings = false
+                if !appState.config.enableScreenContext {
+                    startMeetingContextHighlight()
+                }
+            }
+            .task(id: scrollID) {
+                guard let scrollID else { return }
                 // Give the destination pane one layout pass. Cancellation prevents an old
                 // step from scrolling a newer pane after rapid Next/Back navigation.
                 await Task.yield()
-                guard !Task.isCancelled, let target = request.scrollTarget else { return }
+                guard !Task.isCancelled else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    scrollProxy.scrollTo(target.rawValue, anchor: .center)
+                    scrollProxy.scrollTo(scrollID, anchor: .center)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -737,6 +782,10 @@ struct SettingsView: View {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Open dashboard on launch") {
                     settingsControl("open_dashboard")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsCompactRow("Automatically download updates") {
+                    settingsControl("automatically_download_updates")
                 }
             }
 
@@ -977,54 +1026,75 @@ struct SettingsView: View {
             if appState.dictationProvider == .openAI {
                 openAIDictationSettingsRows
                 Divider().background(MuesliTheme.surfaceBorder)
+            } else if appState.dictationProvider == .gemini {
+                geminiDictationSettingsRows
+                Divider().background(MuesliTheme.surfaceBorder)
             } else if appState.dictationProvider == .openRouter {
                 openRouterDictationSettingsRows
                 Divider().background(MuesliTheme.surfaceBorder)
             }
-            settingsRow(
-                appState.dictationProvider.isHosted ? "Fallback model" : "Dictation model",
-                description: dictationModelDescription,
-                controlWidth: meetingControlWidth
-            ) {
-                if displayedDictationBackend != nil {
-                    settingsControl(appState.dictationProvider.isHosted ? "dictation_fallback_model" : "dictation_model")
-                } else {
-                    Text("No compatible model installed")
-                        .font(MuesliTheme.callout())
+            if appState.dictationProvider.isHosted {
+                DisclosureGroup(isExpanded: $isShowingDictationFallback) {
+                    VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+                        localDictationModelRows
+                    }
+                    .padding(.top, MuesliTheme.spacing8)
+                } label: {
+                    Text("Fallback")
+                        .font(MuesliTheme.captionMedium())
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
+            } else {
+                localDictationModelRows
             }
-            if appState.dictationProvider == .local,
-               displayedDictationBackend?.supportsBufferedLiveTranscription == true {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow(
-                    "Watch text appear during hands-free mode",
-                    description: "Preview as you speak; apply enabled cleanup when you stop.",
-                    newFeature: .liveDictation
-                ) {
-                    settingsControl("buffered_live_dictation")
-                }
-                .id(FeatureTourTarget.liveDictation.rawValue)
-                .featureTourTarget(.liveDictation)
+        }
+    }
+
+    @ViewBuilder
+    private var localDictationModelRows: some View {
+        settingsRow(
+            appState.dictationProvider.isHosted ? "Fallback model" : "Dictation model",
+            description: dictationModelDescription,
+            controlWidth: meetingControlWidth
+        ) {
+            if displayedDictationBackend != nil {
+                settingsControl(appState.dictationProvider.isHosted ? "dictation_fallback_model" : "dictation_model")
+            } else {
+                Text("No compatible model installed")
+                    .font(MuesliTheme.callout())
+                    .foregroundStyle(MuesliTheme.textSecondary)
             }
-            if displayedDictationBackend?.backend == BackendOption.cohereTranscribe.backend {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Cohere language", controlWidth: meetingControlWidth) {
-                    cohereLanguageMenu
-                }
+        }
+        if appState.dictationProvider == .local,
+           displayedDictationBackend?.supportsBufferedLiveTranscription == true {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsCompactRow(
+                "Watch text appear during hands-free mode",
+                description: "Preview as you speak; apply enabled cleanup when you stop.",
+                newFeature: .liveDictation
+            ) {
+                settingsControl("buffered_live_dictation")
             }
-            if displayedDictationBackend?.backend == BackendOption.bodhanFlex.backend {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Bodhan language", controlWidth: meetingControlWidth) {
-                    indicLanguageMenu(model: displayedDictationBackend?.model ?? "")
-                }
-                bodhanOutputMenu(model: displayedDictationBackend?.model ?? "")
+            .id(FeatureTourTarget.liveDictation.rawValue)
+            .featureTourTarget(.liveDictation)
+        }
+        if displayedDictationBackend?.backend == BackendOption.cohereTranscribe.backend {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Cohere language", controlWidth: meetingControlWidth) {
+                cohereLanguageMenu
             }
-            if displayedDictationBackend?.supportsWhisperLanguageSelection == true {
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Whisper language", controlWidth: meetingControlWidth) {
-                    whisperLanguageMenu(model: displayedDictationBackend?.model ?? appState.config.sttModel)
-                }
+        }
+        if displayedDictationBackend?.backend == BackendOption.bodhanFlex.backend {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Bodhan language", controlWidth: meetingControlWidth) {
+                indicLanguageMenu(model: displayedDictationBackend?.model ?? "")
+            }
+            bodhanOutputMenu(model: displayedDictationBackend?.model ?? "")
+        }
+        if displayedDictationBackend?.supportsWhisperLanguageSelection == true {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Whisper language", controlWidth: meetingControlWidth) {
+                whisperLanguageMenu(model: displayedDictationBackend?.model ?? appState.config.sttModel)
             }
         }
     }
@@ -1074,6 +1144,43 @@ struct SettingsView: View {
 
     private var openAIDictationModelPresets: [SummaryModelPreset] {
         OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }
+    }
+
+    @ViewBuilder
+    private var geminiDictationSettingsRows: some View {
+        settingsRow("API Key", description: "Use a Gemini API key from Google AI Studio.", controlWidth: meetingControlWidth) {
+            PastableSecureField(
+                text: appState.config.geminiAPIKey,
+                placeholder: "AIza... or AQ...",
+                commitsOnEndEditing: true,
+                onChange: { val in
+                    resetGeminiTestState()
+                    controller.setGeminiDictationAPIKey(val)
+                }
+            )
+            .frame(height: 22)
+        }
+        Divider().background(MuesliTheme.surfaceBorder)
+        settingsRow("Model", controlWidth: meetingControlWidth) {
+            settingsControl("gemini_dictation_model")
+        }
+        Divider().background(MuesliTheme.surfaceBorder)
+        settingsRow("Custom model ID", description: "For Gemini transcription models not in the list.", controlWidth: meetingControlWidth) {
+            settingsModelTextField(
+                currentModel: appState.config.geminiDictationModel,
+                placeholder: GeminiTranscriptionClient.defaultModel
+            ) { controller.selectGeminiDictationModel($0) }
+        }
+        if controller.hostedDictationModelVisibility.shows(.gemini) {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Connection", controlWidth: meetingControlWidth) {
+                geminiTestControl
+            }
+            if case .failed(let message) = geminiTestState {
+                SettingsNote(message, tone: .error)
+                    .padding(.bottom, MuesliTheme.spacing4)
+            }
+        }
     }
 
     @ViewBuilder
@@ -1150,6 +1257,83 @@ struct SettingsView: View {
                 await MainActor.run { openAITestState = .success }
             } catch {
                 await MainActor.run { openAITestState = .failed(error.localizedDescription) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var geminiTestControl: some View {
+        switch geminiTestState {
+        case .idle:
+            HStack {
+                Spacer()
+                compactActionButton("Test connection") {
+                    testGeminiConnection()
+                }
+            }
+        case .testing:
+            HStack(spacing: 8) {
+                Spacer()
+                ProgressView()
+                    .controlSize(.small)
+                Text("Testing…")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+            }
+        case .success:
+            HStack(spacing: 6) {
+                Spacer()
+                Circle()
+                    .fill(MuesliTheme.success)
+                    .frame(width: 6, height: 6)
+                Text("Connected")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.successText)
+                compactActionButton("Test again") {
+                    testGeminiConnection()
+                }
+            }
+        case .failed:
+            HStack(spacing: 6) {
+                Spacer()
+                Text("Failed")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.destructiveText)
+                compactActionButton("Retry") {
+                    testGeminiConnection()
+                }
+            }
+        }
+    }
+
+    private func resetGeminiTestState() {
+        geminiTestTask?.cancel()
+        geminiTestTask = nil
+        geminiTestRequestID = UUID()
+        geminiTestState = .idle
+    }
+
+    private func testGeminiConnection() {
+        geminiTestTask?.cancel()
+        let requestID = UUID()
+        geminiTestRequestID = requestID
+        geminiTestState = .testing
+        geminiTestTask = Task {
+            do {
+                try await controller.testGeminiConnection()
+                await MainActor.run {
+                    guard geminiTestRequestID == requestID, !Task.isCancelled else { return }
+                    geminiTestTask = nil
+                    geminiTestState = .success
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    guard geminiTestRequestID == requestID, !Task.isCancelled else { return }
+                    geminiTestTask = nil
+                    geminiTestState = .failed(error.localizedDescription)
+                }
             }
         }
     }
@@ -1304,7 +1488,7 @@ struct SettingsView: View {
                 "Rewrite selected text",
                 description: "Highlight text to transform it. With no selection, Quill generates and pastes at the cursor."
             ) {
-                settingsControl("quill")
+                optionalShortcutControl(.quil)
             }
             if let quilPermissionMessage = controller.independentShortcutPermissionMessageIfNeeded(
                 isEnabled: appState.config.enableQuilMode
@@ -1375,6 +1559,19 @@ struct SettingsView: View {
                     text: appState.config.anthropicWorkspaceID,
                     placeholder: "Optional workspace ID",
                     onChange: { value in controller.updateConfig { $0.anthropicWorkspaceID = value } }
+                ).frame(height: 22)
+            }
+        } else if backend == .hosted(.gemini) {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("API Key", controlWidth: meetingControlWidth) {
+                PastableSecureField(
+                    text: appState.config.geminiAPIKey,
+                    placeholder: "AIza... or AQ...",
+                    commitsOnEndEditing: true,
+                    onChange: { value in
+                        resetGeminiTestState()
+                        controller.updateConfig { $0.geminiAPIKey = value }
+                    }
                 ).frame(height: 22)
             }
         } else if backend == .hosted(.openRouter) {
@@ -1520,6 +1717,32 @@ struct SettingsView: View {
                 .frame(height: 22)
             }
             keyStatusRow(key: MeetingSummaryClient.resolvedAnthropicAPIKey(config: appState.config))
+        case .some(.gemini):
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("API Key", controlWidth: meetingControlWidth) {
+                PastableSecureField(
+                    text: appState.config.geminiAPIKey,
+                    placeholder: "AIza... or AQ...",
+                    commitsOnEndEditing: true,
+                    onChange: { val in
+                        resetGeminiTestState()
+                        controller.updateConfig { $0.geminiAPIKey = val }
+                    }
+                )
+                .frame(height: 22)
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Cleanup model", controlWidth: meetingControlWidth) {
+                settingsControl("cleanup_gemini_model")
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Custom model ID", controlWidth: meetingControlWidth) {
+                settingsModelTextField(
+                    currentModel: appState.config.postProcessorGeminiModel,
+                    placeholder: "Optional model ID"
+                ) { controller.updatePostProcessorModel($0, for: backend) }
+            }
+            keyStatusRow(key: MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config))
         case .some(.openRouter):
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow("Account", controlWidth: meetingControlWidth) {
@@ -1721,6 +1944,41 @@ struct SettingsView: View {
                     .frame(height: 22)
                 }
                 keyStatusRow(key: MeetingSummaryClient.resolvedAnthropicAPIKey(config: appState.config))
+            } else if appState.selectedMeetingSummaryBackend == .gemini {
+                settingsRow("API Key", description: "Use a Gemini API key from Google AI Studio.", controlWidth: meetingControlWidth) {
+                    PastableSecureField(
+                        text: appState.config.geminiAPIKey,
+                        placeholder: "AIza... or AQ...",
+                        commitsOnEndEditing: true,
+                        onChange: { val in
+                            resetGeminiTestState()
+                            controller.updateConfig { $0.geminiAPIKey = val }
+                        }
+                    )
+                    .frame(height: 22)
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("Model", controlWidth: meetingControlWidth) {
+                    settingsControl("summary_gemini_model")
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("Custom model ID", description: "For Gemini API models not in the list.", controlWidth: meetingControlWidth) {
+                    settingsModelTextField(
+                        currentModel: appState.config.geminiModel,
+                        placeholder: "Optional model ID"
+                    ) { val in controller.updateConfig { $0.geminiModel = val } }
+                }
+                if !MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config).isEmpty {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Connection", controlWidth: meetingControlWidth) {
+                        geminiTestControl
+                    }
+                    if case .failed(let message) = geminiTestState {
+                        SettingsNote(message, tone: .error)
+                            .padding(.bottom, MuesliTheme.spacing4)
+                    }
+                }
+                keyStatusRow(key: MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config))
             } else if appState.selectedMeetingSummaryBackend == .gemmaMLX {
                 settingsRow("Model", description: "Runs entirely on this Mac. Uses downloaded Gemma 4 models and supports meeting and document text.", controlWidth: meetingControlWidth) {
                     settingsControl("summary_gemma_model")
@@ -1808,6 +2066,21 @@ struct SettingsView: View {
                         placeholder: "provider/model"
                     ) { val in controller.updateConfig { $0.openRouterModel = val } }
                 }
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            DisclosureGroup(isExpanded: $isShowingSummaryFallback) {
+                settingsRow(
+                    "Fallback backend",
+                    description: "Used automatically if \(appState.selectedMeetingSummaryBackend.label) fails to generate notes.",
+                    controlWidth: meetingControlWidth
+                ) {
+                    settingsControl("summary_fallback_backend")
+                }
+                .padding(.top, MuesliTheme.spacing8)
+            } label: {
+                Text("Fallback")
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.textSecondary)
             }
             if ![MeetingSummaryBackendOption.chatGPT, .claudeCode].contains(appState.selectedMeetingSummaryBackend) {
                 Divider().background(MuesliTheme.surfaceBorder)
@@ -1995,6 +2268,8 @@ struct SettingsView: View {
                     }
                 }
             }
+            .id(FeatureTourTarget.dictationRecordings.rawValue)
+            .featureTourTarget(.dictationRecordings)
 
             dictationCleanupSettingsSection
 
@@ -2014,8 +2289,16 @@ struct SettingsView: View {
                         .help("Custom applies to keyboard paste in Dictation, Quill, and Computer Use. Browser Paste commands and live streaming are unchanged. Re-record custom shortcuts after changing keyboard layouts.")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow("Pause media during dictation") {
+                settingsCompactRow(
+                    "Pause media during dictation",
+                    description: pauseMediaPermissionDescription
+                ) {
                     settingsControl("pause_media")
+                }
+                .onChange(of: appState.config.pauseMediaDuringDictation) { _, enabled in
+                    if enabled {
+                        refreshSystemAudioPermissionIfNeeded()
+                    }
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Mute system audio during dictation") {
@@ -2032,7 +2315,8 @@ struct SettingsView: View {
     /// AutoType (experimental, dev builds): on means its input source is active. Turning it on
     /// selects it, or opens Keyboard settings with a guide until the user has added it.
     private var autoTypeSettingsSection: some View {
-        settingsSection("AutoType", newFeature: .autoType) {
+        let downloadedModels = controller.eligibleAutoTypeModels(availability: appState.settingsModelAvailability)
+        return settingsSection("AutoType", newFeature: .autoType) {
             settingsCompactRow("Typeahead suggestions", description: autoTypeStatus) {
                 settingsControl("cotypist_enabled")
             }
@@ -2042,9 +2326,20 @@ struct SettingsView: View {
                 }
                 .padding(.bottom, MuesliTheme.spacing12)
             }
-            if autoType.modelState != .ready {
-                autoTypeModelRow
-                    .padding(.bottom, MuesliTheme.spacing12)
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Typeahead model", controlWidth: meetingControlWidth) {
+                if downloadedModels.isEmpty {
+                    compactActionButton("View AutoType models", systemImage: "arrow.right") {
+                        controller.showModels(category: .autoType)
+                    }
+                } else {
+                    MuesliSettingControl(
+                        controller: controller,
+                        id: "cotypist_model",
+                        allowedChoiceIDs: Set(downloadedModels.map(\.rawValue))
+                    )
+                    .frame(height: 24)
+                }
             }
             if autoType.state == .on {
                 autoTypeKeyHints
@@ -2059,8 +2354,6 @@ struct SettingsView: View {
     /// Shown only while AutoType is on: off, none of them do anything.
     @ViewBuilder
     private var autoTypeOptions: some View {
-        Divider().background(MuesliTheme.surfaceBorder)
-        autoTypeModelLine
         Divider().background(MuesliTheme.surfaceBorder)
         settingsRow("Suggestion length") {
             settingsControl("cotypist_length")
@@ -2099,55 +2392,6 @@ struct SettingsView: View {
                 : "Add \(AutoTypeSetup.displayName) in Keyboard settings. It turns on as soon as it's added."
         case .off:
             "Local typeahead in every app, running on this Mac."
-        }
-    }
-
-    /// The selected typeahead model, until it's on this Mac: its size, download progress, or what
-    /// went wrong. Models › AutoType has the full choice.
-    private var autoTypeModelRow: some View {
-        let model = appState.config.autoTypeModel
-        return HStack(spacing: MuesliTheme.spacing12) {
-            Image(systemName: "cpu")
-                .font(.system(size: 14))
-                .foregroundStyle(MuesliTheme.accent)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Typeahead model: \(model.label)")
-                    .font(MuesliTheme.font(size: 13, weight: .medium))
-                    .foregroundStyle(MuesliTheme.textPrimary)
-                switch autoType.modelState {
-                case .downloading(let fraction):
-                    ProgressView(value: fraction).tint(MuesliTheme.accent)
-                    SettingsNote("Downloading… \(Int(fraction * 100))% of \(model.sizeLabel)")
-                case .failed(let message):
-                    SettingsNote("Download failed: \(message)", tone: .error)
-                case .unavailable:
-                    SettingsNote("Coming soon. Choose another model in Models.")
-                default:
-                    SettingsNote("\(model.sizeLabel). Runs on this Mac; downloaded when you turn AutoType on.")
-                }
-            }
-            Spacer(minLength: 0)
-            switch autoType.modelState {
-            case .missing, .failed:
-                compactActionButton("Download", systemImage: "arrow.down.circle") { autoType.downloadModelIfNeeded() }
-            default:
-                compactActionButton("Models", systemImage: "square.stack.3d.up") { controller.showModels(category: .autoType) }
-            }
-        }
-        .padding(MuesliTheme.spacing12)
-        .background(MuesliTheme.surfacePrimary.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
-    }
-
-    /// The model in use, with a way to change it, once AutoType is set up.
-    private var autoTypeModelLine: some View {
-        settingsCompactRow("Model") {
-            HStack(spacing: MuesliTheme.spacing8) {
-                Text(appState.config.autoTypeModel.label)
-                    .font(MuesliTheme.callout())
-                    .foregroundStyle(MuesliTheme.textSecondary)
-                compactActionButton("Change", systemImage: "square.stack.3d.up") { controller.showModels(category: .autoType) }
-            }
         }
     }
 
@@ -2372,7 +2616,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             settingsSection("Vidshot", icon: VidshotIcon.image()) {
                 settingsRow("Enable Vidshot", description: "Record a window or screen region with microphone narration. Captures stay on this Mac.") {
-                    settingsControl("feedback_capture")
+                    optionalShortcutControl(.vidshot)
                 }
                 settingsRow("Draw modifier") { settingsControl("feedback_capture_draw_modifier") }
                 compactActionButton(controller.feedbackCaptureOwnsMicrophone ? "Finish Vidshot" : "Start Vidshot") { controller.toggleFeedbackCapture() }
@@ -2380,7 +2624,9 @@ struct SettingsView: View {
             }
             settingsSection("MCP connections", icon: MCPConnectionIcon.image) {
                 MCPConnectionsSettings(controller: controller, claudePath: appState.config.claudeCodeExecutablePath)
-            }.id("settings.mcpConnections")
+            }
+            .id(FeatureTourTarget.mcpConnections.rawValue)
+            .featureTourTarget(.mcpConnections)
             TimeTurnerSettingsView(controller: controller, appState: appState)
             computerUseSettingsPane
             quilSettingsSection
@@ -2456,9 +2702,15 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             meetingTranscriptionSettingsSection
 
-            settingsSection("Meeting Context") {
+            settingsSection(
+                "Meeting Context",
+                highlighted: isHighlightingMeetingContext,
+                highlightHint: "Toggle on to identify speakers"
+            ) {
                 screenContextRow("Meeting context", includesScreenOCR: true)
             }
+            .id("settings.meetingContext")
+            .featureTourTarget(.meetingContext)
 
             meetingSummarySettingsSection
 
@@ -2661,7 +2913,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             settingsSection("Recording indicator") {
                 RecordingIndicatorStylePicker(selection: appState.config.recordingIndicatorStyle,
-                    accent: Color(nsColor: RecordingIndicatorPalette.accent(hex: appState.config.recordingColorHex))) { style in
+                    recordingColorHex: appState.config.recordingColorHex) { style in
                     controller.setSettingFromUI("indicator_style", value: style.rawValue)
                 }
                 .disabled(controller.feedbackCaptureOwnsMicrophone)
@@ -2712,6 +2964,8 @@ struct SettingsView: View {
                 settingsCompactRow("Show next meeting in menu bar") {
                     settingsControl("show_next_meeting")
                 }
+                .id(FeatureTourTarget.calendarMenu.rawValue)
+                .featureTourTarget(.calendarMenu)
                 settingsRow("Meeting label") {
                     settingsControl("calendar_menu_label")
                 }
@@ -3064,7 +3318,7 @@ struct SettingsView: View {
     }
 
 
-    private var maraudersMapControl: some View {
+    @ViewBuilder private var maraudersMapControl: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             settingsControl("marauders_audio")
             Button("Custom…") { pickCustomAudioFile() }
@@ -3091,6 +3345,7 @@ struct SettingsView: View {
             .help(isPreviewingClip ? "Stop preview" : "Preview sound")
             .accessibilityLabel(isPreviewingClip ? "Stop preview" : "Preview sound")
         }
+        if let customAudioError { SettingsNote(customAudioError, tone: .error) }
     }
 
     // MARK: - Marauder's Map
@@ -3102,24 +3357,15 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        guard let appSupportBase = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            fputs("[muesli-native] Could not resolve Application Support directory\n", stderr)
-            return
-        }
-
-        do {
-            let supportDir = appSupportBase
-                .appendingPathComponent(Bundle.main.infoDictionary?["MuesliSupportDirectoryName"] as? String ?? "Muesli")
-            let destPath = try SoundController.importCustomClip(from: url, supportDir: supportDir)
-            controller.updateConfig {
-                $0.maraudersMapAudioClip = SoundController.customClipID
-                $0.maraudersMapCustomAudioPath = destPath
+        presentOpenPanel(panel) { url in
+            Task {
+                do {
+                    try await controller.importMaraudersAudioClip(url)
+                    customAudioError = nil
+                } catch {
+                    customAudioError = error.localizedDescription
+                }
             }
-            controller.updateMaraudersMapAudioClip()
-        } catch {
-            fputs("[muesli-native] Failed to import custom audio: \(error)\n", stderr)
         }
     }
 
@@ -3244,7 +3490,7 @@ struct SettingsView: View {
                 action: FeaturePermission.screenRecording.request,
                 pane: "Privacy_ScreenCapture"
             )
-            if appState.config.useCoreAudioTap {
+            if appState.config.useCoreAudioTap || MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
                 Divider().background(MuesliTheme.surfaceBorder)
                 permissionStatusRow(
                     "System Audio",
@@ -3254,7 +3500,10 @@ struct SettingsView: View {
                         isCheckingSystemAudioPermission = true
                         Task { @MainActor in
                             defer { isCheckingSystemAudioPermission = false }
-                            systemAudioGranted = await CoreAudioSystemRecorder.requestSystemAudioAccess()
+                            let granted = await CoreAudioSystemRecorder.requestSystemAudioAccess()
+                            systemAudioGranted = granted
+                            hasCheckedSystemAudioPermission = true
+                            appState.systemAudioPermissionGranted = granted
                         }
                     },
                     pane: "Privacy_ScreenCapture",
@@ -3453,8 +3702,20 @@ struct SettingsView: View {
         pendingScreenContextRequestedAt = 0
     }
 
+    private var pauseMediaPermissionDescription: String? {
+        guard appState.config.pauseMediaDuringDictation,
+              MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS,
+              hasCheckedSystemAudioPermission,
+              !systemAudioGranted else {
+            return nil
+        }
+        return "Requires System Audio permission in General to confirm active playback on macOS 15.4+."
+    }
+
     private func refreshSystemAudioPermissionIfNeeded() {
-        guard appState.config.useCoreAudioTap, !isCheckingSystemAudioPermission else { return }
+        let needsSystemAudioCheck = appState.config.useCoreAudioTap
+            || MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS
+        guard needsSystemAudioCheck, !isCheckingSystemAudioPermission else { return }
         isCheckingSystemAudioPermission = true
 
         Task {
@@ -3463,6 +3724,8 @@ struct SettingsView: View {
             }.value
             await MainActor.run {
                 self.systemAudioGranted = granted
+                self.hasCheckedSystemAudioPermission = true
+                self.appState.systemAudioPermissionGranted = granted
                 self.isCheckingSystemAudioPermission = false
             }
         }
@@ -3470,27 +3733,75 @@ struct SettingsView: View {
 
     // MARK: - Layout Primitives
 
+    private func startMeetingContextHighlight() {
+        meetingContextHighlightTask?.cancel()
+        isHighlightingMeetingContext = true
+        meetingContextHighlightTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled else { return }
+            isHighlightingMeetingContext = false
+            meetingContextHighlightTask = nil
+        }
+    }
+
+    private func clearMeetingContextHighlight() {
+        meetingContextHighlightTask?.cancel()
+        meetingContextHighlightTask = nil
+        isHighlightingMeetingContext = false
+    }
+
     @ViewBuilder
     private func settingsSection(
         _ title: String,
         icon: NSImage? = nil,
         newFeature: NewFeature? = nil,
+        highlighted: Bool = false,
+        highlightHint: String? = nil,
         @ViewBuilder content: () -> some View
     ) -> some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
-            SettingsSectionHeading(title: title, icon: icon, newFeature: newFeature)
+            HStack(alignment: .center, spacing: MuesliTheme.spacing8) {
+                SettingsSectionHeading(title: title, icon: icon, newFeature: newFeature)
+                if highlighted, let highlightHint {
+                    Spacer(minLength: MuesliTheme.spacing8)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(highlightHint)
+                            .font(MuesliTheme.font(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(MuesliTheme.onAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(MuesliTheme.accent)
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("settings.sectionHighlightHint")
+                }
+            }
 
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
             .padding(MuesliTheme.spacing16)
             .background(MuesliTheme.backgroundRaised)
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
+                    .fill(MuesliTheme.accent.opacity(highlighted ? 0.06 : 0))
+                    .allowsHitTesting(false)
+            )
             .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
             .overlay(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
-                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .strokeBorder(
+                        highlighted ? MuesliTheme.accent : MuesliTheme.surfaceBorder,
+                        lineWidth: highlighted ? 2 : 1
+                    )
+                    .allowsHitTesting(false)
             )
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: highlighted)
     }
 
     /// Menus, fields and compound controls: a bounded trailing column that stacks in narrow windows.
@@ -3527,6 +3838,13 @@ struct SettingsView: View {
     }
 
     // MARK: - Controls
+
+    private func optionalShortcutControl(_ shortcut: OptionalShortcut) -> some View {
+        MuesliSettingControl(controller: controller, id: shortcut.toggleID, onShortcutCapture: { target, _ in
+            appState.requestedShortcutAssignment = target
+            appState.selectedTab = .shortcuts
+        })
+    }
 
     private func settingsControl(_ id: String) -> some View {
         MuesliSettingControl(controller: controller, id: id)

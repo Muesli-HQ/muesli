@@ -440,6 +440,10 @@ scope, issued handles, citation registry and cumulative call limit. Incomplete
 native call batches and opaque reasoning never enter working notes. A single
 result that cannot fit still uses the bounded partial-answer path.
 
+### App settings
+
+Hosted and local chat models can call `muesli_settings` to find a preference, inspect its choices or range, and apply a requested change. For example, “Set my dictation activation delay to 375 ms” updates Shortcuts through the same app-owned settings service as the bundled CLI. The tool returns the verified value. Model-dependent changes require compatible active transcription models. Inspecting the default meeting template includes custom template names in the tool result sent to the selected provider. Provider keys expose configured/unset status only. Credential edits, private paths, prompt editing, and changes requiring deletion confirmation stay in native Settings.
+
 ### External MCP tools
 
 Type `@` and choose an enabled MCP server by name to insert an inline mention. Return, Tab or a click selects the server for that message. In a fresh meeting-note chat, the open note supplies the meeting context alongside the connection. Clearing an unsent general draft allows it to pick up the next open note. Editing or deleting the selected server name releases its grant. Plain text alone grants no access.

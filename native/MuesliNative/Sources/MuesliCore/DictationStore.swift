@@ -10,6 +10,8 @@ public enum DictationStoreError: Error, LocalizedError {
     case staleParticipantSuggestion
     case invalidPeopleMerge
     case peopleMergeUndoOrder
+    case invalidSpeakerLabel
+    case speakerLabelCollision
 
     public var errorDescription: String? {
         switch self {
@@ -27,6 +29,10 @@ public enum DictationStoreError: Error, LocalizedError {
             return "This dictation changed or was deleted before retranscription finished."
         case .staleParticipantSuggestion:
             return "The meeting changed. Find participants again to review current evidence."
+        case .invalidSpeakerLabel:
+            return "Speaker name must be between 1 and \(SpeakerTranscriptRewriter.maxSpeakerLabelLength) characters and cannot be \"You\", start with \"[\", or be a URL or reserved heading."
+        case .speakerLabelCollision:
+            return "That speaker name is already used by another speaker in this transcript."
         }
     }
 }
@@ -228,6 +234,23 @@ public final class DictationStore {
             updated_at REAL NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS settings_sync_items (
+            record_name TEXT PRIMARY KEY,
+            item_type TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            payload BLOB,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            deleted_at REAL,
+            sync_dirty INTEGER NOT NULL DEFAULT 1,
+            needs_projection INTEGER NOT NULL DEFAULT 0,
+            cloud_change_tag TEXT,
+            cloud_system_fields BLOB,
+            last_synced_at REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_settings_sync_items_dirty
+            ON settings_sync_items(sync_dirty, updated_at);
+
         CREATE TABLE IF NOT EXISTS local_migrations (
             identifier TEXT PRIMARY KEY,
             completed_at REAL NOT NULL
@@ -390,6 +413,22 @@ public final class DictationStore {
             CREATE INDEX IF NOT EXISTS idx_meeting_person_emails_email ON meeting_person_emails(email, person_id);
             CREATE INDEX IF NOT EXISTS idx_meeting_person_emails_source ON meeting_person_emails(source_identifier, person_id);
             CREATE INDEX IF NOT EXISTS idx_meeting_participants_person ON meeting_participants(person_id, meeting_id);
+            CREATE TABLE IF NOT EXISTS meeting_speaker_attributions (
+                meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                speaker_key TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0,
+                person_id TEXT REFERENCES meeting_people(id) ON DELETE SET NULL,
+                rejected_names_json TEXT NOT NULL DEFAULT '[]',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (meeting_id, speaker_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_meeting_speaker_attributions_meeting
+                ON meeting_speaker_attributions(meeting_id);
+            CREATE TRIGGER IF NOT EXISTS meeting_speaker_attributions_tombstone
+            AFTER UPDATE OF deleted_at ON meetings WHEN NEW.deleted_at IS NOT NULL
+            BEGIN DELETE FROM meeting_speaker_attributions WHERE meeting_id = NEW.id; END;
             """, db: db)
         try MeetingChatSQL.transaction(db: db) {
             let migrated = try MeetingChatSQL.rows("SELECT 1 FROM local_migrations WHERE identifier='meeting_people_v1'", db: db) { _ in true }.first ?? false
@@ -2370,6 +2409,92 @@ public final class DictationStore {
         }
     }
 
+    /// Permanently deletes a local person from Muesli's People Rolodex (`meeting_people`),
+    /// removing their identifiers, emails, merge journal entries, and manual participant links
+    /// while preserving calendar suppression so deleted calendar attendees do not re-attach on sync.
+    /// Does not modify transcripts or Apple Contacts.
+    @discardableResult
+    public func deleteMeetingPerson(id: String) throws -> Bool {
+        let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedID.isEmpty else { return false }
+
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+
+        var deleted = false
+        try MeetingChatSQL.transaction(db: db) {
+            let exists = try MeetingChatSQL.rows(
+                "SELECT 1 FROM meeting_people WHERE id = ? LIMIT 1",
+                [.text(normalizedID)],
+                db: db
+            ) { _ in true }.first ?? false
+            guard exists else { return }
+
+            let affectedMerges = try MeetingChatSQL.rows(
+                "SELECT id FROM meeting_people_merges WHERE target_id = ? OR source_id = ?",
+                [.text(normalizedID), .text(normalizedID)],
+                db: db
+            ) { MeetingChatSQL.text($0, 0) }
+            for mergeID in affectedMerges {
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merge_identifiers WHERE merge_id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merge_emails WHERE merge_id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merge_participants WHERE merge_id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+                try MeetingChatSQL.execute(
+                    "DELETE FROM meeting_people_merges WHERE id = ?",
+                    [.text(mergeID)],
+                    db: db
+                )
+            }
+
+            // Retain suppression for calendar-sourced and OCR-discovered rows so EventKit
+            // refreshes and summary regeneration don't resurrect them; remove manual Contact rows outright.
+            try MeetingChatSQL.execute(
+                "UPDATE meeting_participants SET is_suppressed = 1, person_id = NULL WHERE person_id = ? AND (source = ? OR participant_identifier LIKE 'ocr:%')",
+                [.text(normalizedID), .text(MeetingParticipantSource.calendar.rawValue)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_participants WHERE person_id = ? AND source != ? AND participant_identifier NOT LIKE 'ocr:%'",
+                [.text(normalizedID), .text(MeetingParticipantSource.calendar.rawValue)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "UPDATE meeting_speaker_attributions SET person_id = NULL WHERE person_id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_person_emails WHERE person_id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_person_identifiers WHERE person_id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            try MeetingChatSQL.execute(
+                "DELETE FROM meeting_people WHERE id = ?",
+                [.text(normalizedID)],
+                db: db
+            )
+            deleted = true
+        }
+        return deleted
+    }
+
     public func relatedMeetings(meetingID: Int64, limit: Int = 20, offset: Int = 0) throws -> [RelatedMeeting] {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
@@ -2411,7 +2536,7 @@ public final class DictationStore {
         defer { sqlite3_close(db) }
 
         let sql = """
-        SELECT meeting_id, participant_identifier, display_name, email_address, insertion_order
+        SELECT meeting_id, participant_identifier, display_name, email_address, insertion_order, person_id
         FROM (
             SELECT p.*, ROW_NUMBER() OVER (
                 PARTITION BY COALESCE(person_id, participant_identifier)
@@ -2439,7 +2564,10 @@ public final class DictationStore {
                     emailAddress: sqlite3_column_type(statement, 3) == SQLITE_NULL
                         ? nil
                         : stringColumn(statement, index: 3),
-                    insertionOrder: Int(sqlite3_column_int64(statement, 4))
+                    insertionOrder: Int(sqlite3_column_int64(statement, 4)),
+                    personID: sqlite3_column_type(statement, 5) == SQLITE_NULL
+                        ? nil
+                        : stringColumn(statement, index: 5)
                 ))
             case SQLITE_DONE:
                 return participants
@@ -2470,6 +2598,112 @@ public final class DictationStore {
             participants: participants,
             source: .calendar
         )
+    }
+
+    /// Attaches newly OCR-discovered participants that are not already attached to
+    /// (and not suppressed on) `meetingID`. Never overwrites calendar/manual rows
+    /// and never un-suppresses a previously removed attendee.
+    /// When `expectedRawTranscript` is provided, aborts without writing if the meeting
+    /// was deleted or its `raw_transcript` changed concurrently.
+    @discardableResult
+    public func attachDiscoveredMeetingParticipants(
+        meetingID: Int64,
+        participants: [MeetingParticipantDraft],
+        expectedRawTranscript: String? = nil
+    ) throws -> Int {
+        guard !participants.isEmpty else { return 0 }
+        let normalizedParticipants = try Self.normalizedMeetingParticipants(participants)
+
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            if let expectedRawTranscript {
+                guard let currentTranscript = try liveMeetingRawTranscript(id: meetingID, db: db),
+                      currentTranscript == expectedRawTranscript else {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return 0
+                }
+            } else {
+                guard try isLiveMeeting(id: meetingID, db: db) else {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return 0
+                }
+            }
+            let existingRows = try MeetingChatSQL.rows(
+                """
+                SELECT participant_identifier, display_name, email_address, person_id
+                FROM meeting_participants
+                WHERE meeting_id = ?
+                """,
+                [.integer(meetingID)],
+                db: db
+            ) { statement in
+                (
+                    identifier: MeetingChatSQL.text(statement, 0),
+                    displayName: MeetingChatSQL.text(statement, 1),
+                    email: self.optionalStringColumn(statement, index: 2),
+                    personID: self.optionalStringColumn(statement, index: 3)
+                )
+            }
+
+            var blockedIdentifiers: Set<String> = []
+            var blockedFoldedNames: Set<String> = []
+            var blockedCompactNames: Set<String> = []
+            var blockedEmails: Set<String> = []
+            var blockedPersonIDs: Set<String> = []
+
+            for row in existingRows {
+                blockedIdentifiers.insert(row.identifier.lowercased())
+                let folded = OCRNameplateParser.foldName(row.displayName)
+                if !folded.isEmpty { blockedFoldedNames.insert(folded) }
+                let compact = OCRNameplateParser.compactKey(row.displayName)
+                if !compact.isEmpty { blockedCompactNames.insert(compact) }
+                if let email = row.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !email.isEmpty {
+                    blockedEmails.insert(email)
+                }
+                if let personID = row.personID?.trimmingCharacters(in: .whitespacesAndNewlines), !personID.isEmpty {
+                    blockedPersonIDs.insert(personID)
+                }
+            }
+
+            var toAttach: [MeetingParticipantDraft] = []
+            for candidate in normalizedParticipants {
+                let idKey = candidate.participantIdentifier.lowercased()
+                let foldedName = OCRNameplateParser.foldName(candidate.displayName)
+                let compactName = OCRNameplateParser.compactKey(candidate.displayName)
+                let emailKey = candidate.emailAddress?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let personKey = candidate.personID?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if blockedIdentifiers.contains(idKey) { continue }
+                if !foldedName.isEmpty, blockedFoldedNames.contains(foldedName) { continue }
+                if !compactName.isEmpty, blockedCompactNames.contains(compactName) { continue }
+                if let emailKey, !emailKey.isEmpty, blockedEmails.contains(emailKey) { continue }
+                if let personKey, !personKey.isEmpty, blockedPersonIDs.contains(personKey) { continue }
+
+                blockedIdentifiers.insert(idKey)
+                if !foldedName.isEmpty { blockedFoldedNames.insert(foldedName) }
+                if !compactName.isEmpty { blockedCompactNames.insert(compactName) }
+                if let emailKey, !emailKey.isEmpty { blockedEmails.insert(emailKey) }
+                if let personKey, !personKey.isEmpty { blockedPersonIDs.insert(personKey) }
+                toAttach.append(candidate)
+            }
+
+            if !toAttach.isEmpty {
+                try upsertMeetingParticipants(
+                    meetingID: meetingID,
+                    participants: toAttach,
+                    source: .manual,
+                    db: db
+                )
+            }
+            try exec("COMMIT", db: db)
+            return toAttach.count
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
     }
 
     private enum MeetingParticipantSource: String {
@@ -2565,7 +2799,7 @@ public final class DictationStore {
                     (MeetingChatSQL.text($0, 0), MeetingChatSQL.text($0, 1))
                 }
             for (identifier, source) in ids {
-                if source == MeetingParticipantSource.calendar.rawValue {
+                if source == MeetingParticipantSource.calendar.rawValue || identifier.hasPrefix("ocr:") {
                     try suppressMeetingParticipant(meetingID: meetingID, participantIdentifier: identifier, db: db)
                 } else {
                     try deleteMeetingParticipant(meetingID: meetingID, participantIdentifier: identifier, db: db)
@@ -2675,7 +2909,7 @@ public final class DictationStore {
                 AND NOT EXISTS (SELECT 1 FROM meeting_person_identifiers i
                                 WHERE i.person_id=? AND i.identifier NOT LIKE 'calendar:%' AND i.identifier NOT LIKE 'email:%')
                 AND NOT EXISTS (SELECT 1 FROM meeting_participants p
-                                WHERE p.person_id=? AND p.source='manual')
+                                WHERE p.person_id=? AND p.source='manual' AND p.is_suppressed = 0)
                 AND NOT EXISTS (SELECT 1 FROM meeting_people_merges m
                                 WHERE m.undone=0 AND m.target_id=?)
               """, [.text(participant.displayName), .text(id), .text(id), .text(id), .text(id)], db: db)
@@ -3898,6 +4132,7 @@ public final class DictationStore {
             try deleteResumeSnapshot(meetingID: id, db: db)
             try deleteLiveTranscriptCheckpoints(meetingID: id, db: db)
             try deleteMeetingParticipants(meetingID: id, db: db)
+            try deleteMeetingSpeakerAttributions(meetingID: id, db: db)
             let sql = """
             UPDATE meetings
             SET title = 'Deleted Meeting',
@@ -4065,6 +4300,7 @@ public final class DictationStore {
         try exec("DELETE FROM meeting_resume_snapshots", db: db)
         try exec("DELETE FROM meeting_transcript_checkpoints", db: db)
         try exec("DELETE FROM meeting_participant_suggestions", db: db)
+        try exec("DELETE FROM meeting_speaker_attributions", db: db)
         try exec("DELETE FROM meeting_participants", db: db)
         try exec("DELETE FROM meeting_people_merge_participants", db: db)
         try exec("DELETE FROM meeting_people_merge_emails", db: db)
@@ -4155,6 +4391,670 @@ public final class DictationStore {
         }
         try deleteLiveTranscriptCheckpoints(meetingID: id, db: db)
         try deleteResumeSnapshot(meetingID: id, db: db)
+    }
+
+    // MARK: - Meeting Speaker Attributions (local-only)
+
+    public func listMeetingSpeakerAttributions(meetingID: Int64) throws -> [MeetingSpeakerAttribution] {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        return try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+    }
+
+    public func saveMeetingSpeakerAttributions(
+        meetingID: Int64,
+        attributions: [MeetingSpeakerAttribution]
+    ) throws {
+        guard !attributions.isEmpty else { return }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        do {
+            guard try isLiveMeeting(id: meetingID, db: db) else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                return
+            }
+            let now = Date().timeIntervalSince1970
+            for attribution in attributions {
+                try upsertMeetingSpeakerAttribution(
+                    meetingID: meetingID,
+                    attribution: attribution,
+                    updatedAt: now,
+                    db: db
+                )
+            }
+            try exec("COMMIT", db: db)
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Atomically applies automatic speaker attributions and an optional transcript rewrite
+    /// only if the meeting is still live (`deleted_at IS NULL`) and its `raw_transcript`
+    /// still matches `expectedRawTranscript`. Returns `false` without writing if the meeting
+    /// was deleted or the transcript changed concurrently.
+    @discardableResult
+    public func applyAutomaticSpeakerAttribution(
+        meetingID: Int64,
+        expectedRawTranscript: String,
+        updatedRawTranscript: String,
+        attributions: [MeetingSpeakerAttribution]
+    ) throws -> Bool {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        do {
+            guard let live = try liveMeetingRawTranscriptAndStatus(id: meetingID, db: db),
+                  live.rawTranscript == expectedRawTranscript else {
+                _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                return false
+            }
+            if updatedRawTranscript != expectedRawTranscript {
+                let hasSnapshot = try hasResumeSnapshot(meetingID: meetingID, db: db)
+                if live.status == MeetingStatus.recording.rawValue || hasSnapshot {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return false
+                }
+            }
+
+            let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+            let existingManualRows = existing.filter { $0.source == .manual }
+            if !existingManualRows.isEmpty && !attributions.isEmpty {
+                let existingManualKeys = Set(existingManualRows.map(\.speakerKey))
+                let existingManualKeysFolded = Set(
+                    existingManualRows
+                        .map { OCRNameplateParser.foldName($0.speakerKey) }
+                        .filter { !$0.isEmpty }
+                )
+                let existingManualDisplayNamesFolded = Set(
+                    existingManualRows
+                        .map { OCRNameplateParser.foldName($0.displayName) }
+                        .filter { !$0.isEmpty }
+                )
+                let hasManualConflict = attributions.contains { attribution in
+                    guard attribution.source != .manual else { return false }
+                    if existingManualKeys.contains(attribution.speakerKey) {
+                        return true
+                    }
+                    let foldedIncomingKey = OCRNameplateParser.foldName(attribution.speakerKey)
+                    guard !foldedIncomingKey.isEmpty else { return false }
+                    return existingManualKeysFolded.contains(foldedIncomingKey)
+                        || existingManualDisplayNamesFolded.contains(foldedIncomingKey)
+                }
+                if hasManualConflict {
+                    _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    return false
+                }
+            }
+
+            if !attributions.isEmpty {
+                let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
+                let now = Date().timeIntervalSince1970
+                for attribution in attributions {
+                    if existingByKey[attribution.speakerKey]?.source == .manual && attribution.source != .manual {
+                        continue
+                    }
+                    try upsertMeetingSpeakerAttribution(
+                        meetingID: meetingID,
+                        attribution: attribution,
+                        updatedAt: now,
+                        db: db
+                    )
+                }
+            }
+
+            if updatedRawTranscript != expectedRawTranscript {
+                try updateMeetingTranscriptInTransaction(id: meetingID, rawTranscript: updatedRawTranscript, db: db)
+            }
+
+            try exec("COMMIT", db: db)
+            return true
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Atomically marks the speaker attribution as `.manual`, rewrites `raw_transcript`,
+    /// and fires normal transcript update triggers (FTS, Ask Meetings invalidation, sync_dirty).
+    @discardableResult
+    public func renameMeetingSpeaker(
+        meetingID: Int64,
+        currentLabel: String,
+        newLabel: String,
+        speakerKey: String? = nil,
+        personID: String? = nil,
+        addToPeople: Bool = false
+    ) throws -> String {
+        let trimmedCurrent = currentLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedNew = SpeakerTranscriptRewriter.sanitizeReplacementLabel(newLabel)
+        guard !trimmedCurrent.isEmpty,
+              !sanitizedNew.isEmpty,
+              SpeakerTranscriptRewriter.speakerLabelValidationError(
+                  for: newLabel,
+                  currentLabel: trimmedCurrent,
+                  requiresUntimestampedRecognition: false
+              ) == nil else {
+            throw DictationStoreError.invalidSpeakerLabel
+        }
+
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        do {
+            guard let currentTranscript = try liveMeetingRawTranscript(id: meetingID, db: db) else {
+                throw DictationStoreError.meetingNotFound(id: meetingID)
+            }
+            let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+            let knownSpeakerLabels = Set(existing.map(\.displayName)).union([trimmedCurrent])
+            let requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+                for: trimmedCurrent,
+                in: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            if SpeakerTranscriptRewriter.speakerLabelValidationError(
+                for: newLabel,
+                currentLabel: trimmedCurrent,
+                requiresUntimestampedRecognition: requiresUntimestampedRecognition
+            ) != nil {
+                throw DictationStoreError.invalidSpeakerLabel
+            }
+
+            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
+                from: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            let transcriptLabelSet = Set(transcriptLabels)
+            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
+            let ownedKeys = ownedSpeakerKeys(
+                explicitKey: speakerKey,
+                matchingLabel: trimmedCurrent,
+                existing: existing,
+                existingByKey: existingByKey,
+                transcriptLabels: transcriptLabelSet
+            )
+            let targetKeys = resolvedTargetSpeakerKeys(
+                ownedKeys: ownedKeys,
+                preferredKey: trimmedCurrent,
+                existingByKey: existingByKey
+            )
+            let foldedNew = OCRNameplateParser.foldName(sanitizedNew)
+            let collidesWithTranscriptSpeaker = transcriptLabels.contains { label in
+                label != trimmedCurrent && OCRNameplateParser.foldName(label) == foldedNew
+            }
+            let ownedKeySet = Set(ownedKeys)
+            let collidesWithAttribution = existing.contains { attribution in
+                !ownedKeySet.contains(attribution.speakerKey)
+                    && OCRNameplateParser.foldName(attribution.displayName) == foldedNew
+            }
+            if collidesWithTranscriptSpeaker || collidesWithAttribution {
+                throw DictationStoreError.speakerLabelCollision
+            }
+
+            let normalizedPersonID = personID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var resolvedPersonID = (normalizedPersonID?.isEmpty == false) ? normalizedPersonID : nil
+            if addToPeople {
+                resolvedPersonID = try attachRenamedSpeakerToPeopleInTransaction(
+                    meetingID: meetingID,
+                    displayName: sanitizedNew,
+                    requestedPersonID: resolvedPersonID,
+                    db: db
+                )
+            }
+            let now = Date().timeIntervalSince1970
+
+            for key in targetKeys {
+                let prior = existingByKey[key]
+                let filteredRejected = (prior?.rejectedNames ?? []).filter {
+                    OCRNameplateParser.foldName($0) != foldedNew
+                }
+                let preservesPriorPersonID = prior.map {
+                    OCRNameplateParser.foldName($0.displayName) == foldedNew
+                } ?? false
+                let effectivePersonID = resolvedPersonID ?? (preservesPriorPersonID ? prior?.personID : nil)
+                let updated = MeetingSpeakerAttribution(
+                    speakerKey: key,
+                    displayName: sanitizedNew,
+                    source: .manual,
+                    confidence: 1.0,
+                    personID: effectivePersonID,
+                    rejectedNames: filteredRejected
+                )
+                try upsertMeetingSpeakerAttribution(
+                    meetingID: meetingID,
+                    attribution: updated,
+                    updatedAt: now,
+                    db: db
+                )
+            }
+
+            let rewritten = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+                in: currentTranscript,
+                from: trimmedCurrent,
+                to: sanitizedNew,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            try updateMeetingTranscriptInTransaction(id: meetingID, rawTranscript: rewritten, db: db)
+            try exec("COMMIT", db: db)
+            return rewritten
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Atomically records `currentLabel` as rejected, reverts to `fallbackLabel`,
+    /// rewrites `raw_transcript`, and fires normal transcript update triggers.
+    @discardableResult
+    public func rejectMeetingSpeakerAttribution(
+        meetingID: Int64,
+        currentLabel: String,
+        fallbackLabel: String,
+        speakerKey: String? = nil
+    ) throws -> String {
+        let trimmedCurrent = currentLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedFallback = SpeakerTranscriptRewriter.sanitizeReplacementLabel(fallbackLabel)
+        guard !trimmedCurrent.isEmpty,
+              !sanitizedFallback.isEmpty,
+              SpeakerTranscriptRewriter.speakerLabelValidationError(
+                  for: fallbackLabel,
+                  currentLabel: trimmedCurrent,
+                  requiresUntimestampedRecognition: false
+              ) == nil else {
+            throw DictationStoreError.invalidSpeakerLabel
+        }
+
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE", db: db)
+        do {
+            guard let currentTranscript = try liveMeetingRawTranscript(id: meetingID, db: db) else {
+                throw DictationStoreError.meetingNotFound(id: meetingID)
+            }
+            let existing = try listMeetingSpeakerAttributions(meetingID: meetingID, db: db)
+            let knownSpeakerLabels = Set(existing.map(\.displayName)).union([trimmedCurrent])
+            let requiresUntimestampedRecognition = SpeakerTranscriptRewriter.hasUntimestampedTurns(
+                for: trimmedCurrent,
+                in: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            if SpeakerTranscriptRewriter.speakerLabelValidationError(
+                for: fallbackLabel,
+                currentLabel: trimmedCurrent,
+                requiresUntimestampedRecognition: requiresUntimestampedRecognition
+            ) != nil {
+                throw DictationStoreError.invalidSpeakerLabel
+            }
+
+            let transcriptLabels = SpeakerTranscriptRewriter.extractSpeakerLabels(
+                from: currentTranscript,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            let transcriptLabelSet = Set(transcriptLabels)
+            let existingByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.speakerKey, $0) })
+            let ownedKeys = ownedSpeakerKeys(
+                explicitKey: speakerKey,
+                matchingLabel: trimmedCurrent,
+                existing: existing,
+                existingByKey: existingByKey,
+                transcriptLabels: transcriptLabelSet
+            )
+            let targetKeys = resolvedTargetSpeakerKeys(
+                ownedKeys: ownedKeys,
+                preferredKey: sanitizedFallback,
+                existingByKey: existingByKey
+            )
+            let foldedFallback = OCRNameplateParser.foldName(sanitizedFallback)
+            let collidesWithTranscriptSpeaker = transcriptLabels.contains { label in
+                label != trimmedCurrent && OCRNameplateParser.foldName(label) == foldedFallback
+            }
+            let ownedKeySet = Set(ownedKeys)
+            let collidesWithAttribution = existing.contains { attribution in
+                !ownedKeySet.contains(attribution.speakerKey)
+                    && OCRNameplateParser.foldName(attribution.displayName) == foldedFallback
+            }
+            if collidesWithTranscriptSpeaker || collidesWithAttribution {
+                throw DictationStoreError.speakerLabelCollision
+            }
+
+            let foldedRejected = OCRNameplateParser.foldName(trimmedCurrent)
+            let now = Date().timeIntervalSince1970
+
+            for key in targetKeys {
+                var rejected = existingByKey[key]?.rejectedNames ?? []
+                if !rejected.contains(where: { OCRNameplateParser.foldName($0) == foldedRejected }) {
+                    rejected.append(trimmedCurrent)
+                }
+                let updated = MeetingSpeakerAttribution(
+                    speakerKey: key,
+                    displayName: sanitizedFallback,
+                    source: .manual,
+                    confidence: 0,
+                    personID: nil,
+                    rejectedNames: rejected
+                )
+                try upsertMeetingSpeakerAttribution(
+                    meetingID: meetingID,
+                    attribution: updated,
+                    updatedAt: now,
+                    db: db
+                )
+            }
+
+            let rewritten = SpeakerTranscriptRewriter.replaceSpeakerLabel(
+                in: currentTranscript,
+                from: trimmedCurrent,
+                to: sanitizedFallback,
+                knownSpeakerLabels: knownSpeakerLabels
+            )
+            try updateMeetingTranscriptInTransaction(id: meetingID, rawTranscript: rewritten, db: db)
+            try exec("COMMIT", db: db)
+            return rewritten
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    private func listMeetingSpeakerAttributions(
+        meetingID: Int64,
+        db: OpaquePointer?
+    ) throws -> [MeetingSpeakerAttribution] {
+        let sql = """
+        SELECT speaker_key, display_name, source, confidence, person_id, rejected_names_json
+        FROM meeting_speaker_attributions
+        WHERE meeting_id = ?
+        ORDER BY speaker_key ASC
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, meetingID)
+
+        var result: [MeetingSpeakerAttribution] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                let speakerKey = stringColumn(statement, index: 0)
+                let displayName = stringColumn(statement, index: 1)
+                let sourceRaw = stringColumn(statement, index: 2)
+                let source = SpeakerAttributionSource(rawValue: sourceRaw) ?? .manual
+                let confidence = sqlite3_column_double(statement, 3)
+                let personID = optionalStringColumn(statement, index: 4)
+                let rejectedJSON = stringColumn(statement, index: 5)
+                let rejectedNames = (try? JSONDecoder().decode([String].self, from: Data(rejectedJSON.utf8))) ?? []
+                result.append(MeetingSpeakerAttribution(
+                    speakerKey: speakerKey,
+                    displayName: displayName,
+                    source: source,
+                    confidence: confidence,
+                    personID: personID,
+                    rejectedNames: rejectedNames
+                ))
+            case SQLITE_DONE:
+                return result
+            default:
+                throw lastError(db)
+            }
+        }
+    }
+
+    private func upsertMeetingSpeakerAttribution(
+        meetingID: Int64,
+        attribution: MeetingSpeakerAttribution,
+        updatedAt: Double,
+        db: OpaquePointer?
+    ) throws {
+        let sql = """
+        INSERT INTO meeting_speaker_attributions (
+            meeting_id, speaker_key, display_name, source, confidence, person_id, rejected_names_json, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(meeting_id, speaker_key) DO UPDATE SET
+            display_name = excluded.display_name,
+            source = excluded.source,
+            confidence = excluded.confidence,
+            person_id = excluded.person_id,
+            rejected_names_json = excluded.rejected_names_json,
+            updated_at = excluded.updated_at
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let rejectedJSONData = (try? JSONEncoder().encode(attribution.rejectedNames)) ?? Data("[]".utf8)
+        let rejectedJSON = String(data: rejectedJSONData, encoding: .utf8) ?? "[]"
+
+        sqlite3_bind_int64(statement, 1, meetingID)
+        sqlite3_bind_text(statement, 2, attribution.speakerKey, -1, transient)
+        sqlite3_bind_text(statement, 3, attribution.displayName, -1, transient)
+        sqlite3_bind_text(statement, 4, attribution.source.rawValue, -1, transient)
+        sqlite3_bind_double(statement, 5, attribution.confidence)
+        if let personID = attribution.personID, !personID.isEmpty {
+            sqlite3_bind_text(statement, 6, personID, -1, transient)
+        } else {
+            sqlite3_bind_null(statement, 6)
+        }
+        sqlite3_bind_text(statement, 7, rejectedJSON, -1, transient)
+        sqlite3_bind_double(statement, 8, updatedAt)
+
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw lastError(db)
+        }
+    }
+
+    private func deleteMeetingSpeakerAttributions(meetingID: Int64, db: OpaquePointer?) throws {
+        let sql = "DELETE FROM meeting_speaker_attributions WHERE meeting_id = ?"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, meetingID)
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw lastError(db)
+        }
+    }
+
+    private func isLiveMeeting(id: Int64, db: OpaquePointer?) throws -> Bool {
+        let sql = "SELECT 1 FROM meetings WHERE id = ? AND deleted_at IS NULL LIMIT 1"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, id)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            return true
+        case SQLITE_DONE:
+            return false
+        default:
+            throw lastError(db)
+        }
+    }
+
+    private func liveMeetingRawTranscript(id: Int64, db: OpaquePointer?) throws -> String? {
+        try liveMeetingRawTranscriptAndStatus(id: id, db: db)?.rawTranscript
+    }
+
+    private func liveMeetingRawTranscriptAndStatus(
+        id: Int64,
+        db: OpaquePointer?
+    ) throws -> (rawTranscript: String, status: String)? {
+        let sql = "SELECT raw_transcript, meeting_status FROM meetings WHERE id = ? AND deleted_at IS NULL LIMIT 1"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, id)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            return (stringColumn(statement, index: 0), stringColumn(statement, index: 1))
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw lastError(db)
+        }
+    }
+
+    private func hasResumeSnapshot(meetingID: Int64, db: OpaquePointer?) throws -> Bool {
+        let rows = try MeetingChatSQL.rows(
+            "SELECT 1 FROM meeting_resume_snapshots WHERE meeting_id = ? LIMIT 1",
+            [.integer(meetingID)],
+            db: db
+        ) { _ in true }
+        return !rows.isEmpty
+    }
+
+    private func attachRenamedSpeakerToPeopleInTransaction(
+        meetingID: Int64,
+        displayName: String,
+        requestedPersonID: String?,
+        db: OpaquePointer?
+    ) throws -> String {
+        let identifier = "manual:speaker:\(UUID().uuidString)"
+        let effectiveRequestedPersonID: String?
+        if let requestedPersonID, !requestedPersonID.isEmpty {
+            effectiveRequestedPersonID = try MeetingChatSQL.rows(
+                "SELECT id FROM meeting_people WHERE id = ? LIMIT 1",
+                [.text(requestedPersonID)],
+                db: db
+            ) { MeetingChatSQL.text($0, 0) }.first
+        } else {
+            effectiveRequestedPersonID = nil
+        }
+        let draft = MeetingParticipantDraft(
+            participantIdentifier: identifier,
+            displayName: displayName,
+            emailAddress: nil,
+            personID: effectiveRequestedPersonID
+        )
+        let normalized = try Self.normalizedMeetingParticipants([draft])
+        try upsertMeetingParticipants(
+            meetingID: meetingID,
+            participants: normalized,
+            source: .manual,
+            db: db
+        )
+        let savedPersonID = try MeetingChatSQL.rows(
+            "SELECT person_id FROM meeting_participants WHERE meeting_id = ? AND participant_identifier = ? LIMIT 1",
+            [.integer(meetingID), .text(normalized[0].participantIdentifier)],
+            db: db
+        ) { MeetingChatSQL.text($0, 0) }.first
+        return savedPersonID ?? effectiveRequestedPersonID ?? identifier
+    }
+
+    private func updateMeetingTranscriptInTransaction(
+        id: Int64,
+        rawTranscript: String,
+        db: OpaquePointer?
+    ) throws {
+        let manualNotes = try manualNotesForMeeting(id: id, db: db)
+        let wordCount = Self.countWords(in: rawTranscript) + Self.countWords(in: manualNotes)
+        let sql = "UPDATE meetings SET raw_transcript = ?, word_count = ?, updated_at = ?, sync_dirty = 1 WHERE id = ? AND deleted_at IS NULL"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(statement, 1, rawTranscript, -1, transient)
+        sqlite3_bind_int(statement, 2, Int32(wordCount))
+        sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
+        sqlite3_bind_int64(statement, 4, id)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
+            throw lastError(db)
+        }
+        guard sqlite3_changes(db) > 0 else {
+            throw DictationStoreError.meetingNotFound(id: id)
+        }
+        try deleteLiveTranscriptCheckpoints(meetingID: id, db: db)
+        try deleteResumeSnapshot(meetingID: id, db: db)
+    }
+
+    private func ownedSpeakerKeys(
+        explicitKey: String?,
+        matchingLabel: String,
+        existing: [MeetingSpeakerAttribution],
+        existingByKey: [String: MeetingSpeakerAttribution],
+        transcriptLabels: Set<String>
+    ) -> [String] {
+        let exactMatches = existing.filter {
+            $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) == matchingLabel
+        }.map(\.speakerKey)
+        let foldedTarget = OCRNameplateParser.foldName(matchingLabel)
+        let canClaimFolded: (String) -> Bool = { existingDisplay in
+            guard existingDisplay != matchingLabel else { return true }
+            guard OCRNameplateParser.foldName(existingDisplay) == foldedTarget else { return false }
+            // Never take an attribution row whose exact display label still identifies a distinct turn.
+            return !transcriptLabels.contains(existingDisplay)
+        }
+        let matchingKeys: [String]
+        if !exactMatches.isEmpty {
+            matchingKeys = exactMatches
+        } else {
+            matchingKeys = existing.filter {
+                canClaimFolded($0.displayName.trimmingCharacters(in: .whitespacesAndNewlines))
+            }.map(\.speakerKey)
+        }
+
+        if let explicit = explicitKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            let explicitAllowed: Bool
+            if let existingRow = existingByKey[explicit] {
+                let existingDisplay = existingRow.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                explicitAllowed = canClaimFolded(existingDisplay)
+            } else {
+                explicitAllowed = true
+            }
+
+            if explicitAllowed {
+                var keys: [String] = [explicit]
+                for key in matchingKeys where !keys.contains(key) {
+                    keys.append(key)
+                }
+                return keys
+            }
+        }
+        return matchingKeys
+    }
+
+    private func resolvedTargetSpeakerKeys(
+        ownedKeys: [String],
+        preferredKey: String,
+        existingByKey: [String: MeetingSpeakerAttribution]
+    ) -> [String] {
+        if !ownedKeys.isEmpty {
+            return ownedKeys
+        }
+        let trimmedPreferred = preferredKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPreferred.isEmpty && existingByKey[trimmedPreferred] == nil {
+            return [trimmedPreferred]
+        }
+        return [nextAvailableManualSpeakerKey(base: trimmedPreferred, existingKeys: Set(existingByKey.keys))]
+    }
+
+    private func nextAvailableManualSpeakerKey(
+        base: String,
+        existingKeys: Set<String>
+    ) -> String {
+        let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = trimmedBase.isEmpty ? "speaker" : trimmedBase
+        var index = 1
+        while true {
+            let candidate = "manual-\(index):\(suffix)"
+            if !existingKeys.contains(candidate) {
+                return candidate
+            }
+            index += 1
+        }
     }
 
     /// Returns the stored raw transcript for a meeting, or `nil` if the meeting does not exist.
@@ -4416,14 +5316,16 @@ public final class DictationStore {
         selectedTemplateName: String? = nil,
         selectedTemplateKind: MeetingTemplateKind? = nil,
         selectedTemplatePrompt: String? = nil,
-        visualContext: String? = nil
+        visualContext: String? = nil,
+        preserveExistingVisualContext: Bool = false
     ) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
+        let visualContextClause = preserveExistingVisualContext ? "" : "visual_context = ?, "
         let sql = """
         UPDATE meetings
         SET \(Self.preserveLegacyNotesSQL(originalStatus: .recording))
-            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, visual_context = ?, updated_at = ?, sync_dirty = 1
+            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, \(visualContextClause)updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -4455,9 +5357,13 @@ public final class DictationStore {
         bindOptionalText(selectedTemplateName, at: 14, statement: statement)
         bindOptionalText(selectedTemplateKind?.rawValue, at: 15, statement: statement)
         bindOptionalText(selectedTemplatePrompt, at: 16, statement: statement)
-        bindOptionalText(visualContext, at: 17, statement: statement)
-        sqlite3_bind_double(statement, 18, Date().timeIntervalSince1970)
-        sqlite3_bind_int64(statement, 19, id)
+        var nextIndex: Int32 = 17
+        if !preserveExistingVisualContext {
+            bindOptionalText(visualContext, at: nextIndex, statement: statement)
+            nextIndex += 1
+        }
+        sqlite3_bind_double(statement, nextIndex, Date().timeIntervalSince1970)
+        sqlite3_bind_int64(statement, nextIndex + 1, id)
         guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
             throw lastError(db)
         }
@@ -5420,6 +6326,7 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
             return true
         } catch {
@@ -5533,6 +6440,7 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
             return true
         } catch {
@@ -5606,6 +6514,7 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
             return true
         } catch {
@@ -6048,6 +6957,8 @@ public final class DictationStore {
                 """,
                 db: db
             )
+            // Words, shortcuts and templates lived in the deleted zone too.
+            try exec(Self.requeueSettingsSyncItemsSQL, db: db)
             try exec("COMMIT", db: db)
         } catch {
             _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
@@ -7254,5 +8165,379 @@ extension DictationStore {
         try exec("COMMIT", db: db)
         committed = true
         return GranolaImportReport(imported: imported, skipped: skipped)
+    }
+}
+
+// MARK: - iCloud settings sync (dictionary, shortcuts, meeting templates)
+
+/// A local settings item as the app currently holds it, before reconciliation.
+public struct LocalSettingsItem {
+    public var itemID: String
+    public var fields: [String: Any]
+
+    public init(itemID: String, fields: [String: Any]) {
+        self.itemID = itemID
+        self.fields = fields
+    }
+}
+
+extension DictationStore {
+    static let requeueSettingsSyncItemsSQL = """
+    UPDATE settings_sync_items
+    SET cloud_change_tag = NULL,
+        cloud_system_fields = NULL,
+        last_synced_at = NULL,
+        sync_dirty = 1
+    """
+
+    private static let settingsItemColumns = """
+    record_name, item_type, item_id, payload, created_at, updated_at, deleted_at,
+    cloud_change_tag, cloud_system_fields
+    """
+
+    private func makeSettingsItem(_ statement: OpaquePointer?) -> SyncSettingsItem? {
+        guard let type = SyncSettingsItemType(rawValue: stringColumn(statement, index: 1)) else { return nil }
+        let isDeleted = sqlite3_column_type(statement, 6) != SQLITE_NULL
+        return SyncSettingsItem(
+            itemType: type,
+            itemID: stringColumn(statement, index: 2),
+            payload: optionalDataColumn(statement, index: 3),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5)),
+            isDeleted: isDeleted,
+            cloudChangeTag: sqlite3_column_type(statement, 7) == SQLITE_NULL ? nil : stringColumn(statement, index: 7),
+            cloudSystemFields: optionalDataColumn(statement, index: 8)
+        )
+    }
+
+    private func settingsItems(where clause: String, db: OpaquePointer?, bind: (OpaquePointer?) -> Void = { _ in }) throws -> [SyncSettingsItem] {
+        let sql = "SELECT \(Self.settingsItemColumns) FROM settings_sync_items WHERE \(clause)"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bind(statement)
+        var items: [SyncSettingsItem] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let item = makeSettingsItem(statement) { items.append(item) }
+        }
+        return items
+    }
+
+    /// Records local additions, edits and removals of one item type. Rows waiting
+    /// to be projected into the app's settings are skipped: they carry a newer
+    /// remote change that the app has not applied yet, so their absence or older
+    /// content locally is not a user edit. Returns the number of rows marked dirty.
+    @discardableResult
+    public func reconcileLocalSettingsItems(
+        type: SyncSettingsItemType,
+        items: [LocalSettingsItem],
+        now: Date = Date()
+    ) throws -> Int {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            struct Row { var payload: Data?; var isDeleted: Bool; var needsProjection: Bool }
+            var rows: [String: Row] = [:]
+            let selectSQL = """
+            SELECT record_name, payload, deleted_at, needs_projection
+            FROM settings_sync_items WHERE item_type = ?
+            """
+            var select: OpaquePointer?
+            guard sqlite3_prepare_v2(db, selectSQL, -1, &select, nil) == SQLITE_OK else { throw lastError(db) }
+            sqlite3_bind_text(select, 1, (type.rawValue as NSString).utf8String, -1, nil)
+            while sqlite3_step(select) == SQLITE_ROW {
+                rows[stringColumn(select, index: 0)] = Row(
+                    payload: optionalDataColumn(select, index: 1),
+                    isDeleted: sqlite3_column_type(select, 2) != SQLITE_NULL,
+                    needsProjection: sqlite3_column_int(select, 3) != 0
+                )
+            }
+            sqlite3_finalize(select)
+
+            let upsertSQL = """
+            INSERT INTO settings_sync_items (
+                record_name, item_type, item_id, payload, created_at, updated_at,
+                deleted_at, sync_dirty, needs_projection
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, 0)
+            ON CONFLICT(record_name) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL,
+                sync_dirty = 1
+            """
+            let tombstoneSQL = """
+            UPDATE settings_sync_items
+            SET payload = NULL, updated_at = ?, deleted_at = ?, sync_dirty = 1
+            WHERE record_name = ?
+            """
+            var changed = 0
+            var seen = Set<String>()
+            for item in items {
+                let recordName = SettingsSyncContract.recordName(itemType: type, itemID: item.itemID)
+                guard seen.insert(recordName).inserted else { continue }
+                let existing = rows[recordName]
+                if existing?.needsProjection == true { continue }
+                let payload = SettingsSyncContract.payload(known: item.fields, base: existing?.payload)
+                if let existing, !existing.isDeleted, existing.payload == payload { continue }
+
+                var upsert: OpaquePointer?
+                guard sqlite3_prepare_v2(db, upsertSQL, -1, &upsert, nil) == SQLITE_OK else { throw lastError(db) }
+                defer { sqlite3_finalize(upsert) }
+                sqlite3_bind_text(upsert, 1, (recordName as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(upsert, 2, (type.rawValue as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(upsert, 3, (item.itemID as NSString).utf8String, -1, nil)
+                bindOptionalBlob(payload, at: 4, statement: upsert)
+                sqlite3_bind_double(upsert, 5, now.timeIntervalSince1970)
+                sqlite3_bind_double(upsert, 6, now.timeIntervalSince1970)
+                guard try GlobalSearchIndex.stepSourceWrite(upsert) == SQLITE_DONE else { throw lastError(db) }
+                changed += 1
+            }
+
+            for (recordName, row) in rows where !row.isDeleted && !row.needsProjection && !seen.contains(recordName) {
+                var tombstone: OpaquePointer?
+                guard sqlite3_prepare_v2(db, tombstoneSQL, -1, &tombstone, nil) == SQLITE_OK else { throw lastError(db) }
+                defer { sqlite3_finalize(tombstone) }
+                sqlite3_bind_double(tombstone, 1, now.timeIntervalSince1970)
+                sqlite3_bind_double(tombstone, 2, now.timeIntervalSince1970)
+                sqlite3_bind_text(tombstone, 3, (recordName as NSString).utf8String, -1, nil)
+                guard try GlobalSearchIndex.stepSourceWrite(tombstone) == SQLITE_DONE else { throw lastError(db) }
+                changed += 1
+            }
+            try exec("COMMIT", db: db)
+            return changed
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    public func settingsItemsNeedingSync(limit: Int = 200) throws -> [SyncSettingsItem] {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        return try settingsItems(where: "sync_dirty = 1 ORDER BY updated_at ASC LIMIT ?", db: db) {
+            sqlite3_bind_int($0, 1, Int32(max(limit, 1)))
+        }
+    }
+
+    public func hasSettingsItemsNeedingSync() throws -> Bool {
+        try !settingsItemsNeedingSync(limit: 1).isEmpty
+    }
+
+    public func settingsItemsForSync(recordNames: [String]) throws -> [String: SyncSettingsItem] {
+        guard !recordNames.isEmpty else { return [:] }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var result: [String: SyncSettingsItem] = [:]
+        // Stay well under SQLite's bound-parameter limit.
+        for chunk in stride(from: 0, to: recordNames.count, by: 500).map({ Array(recordNames[$0..<min($0 + 500, recordNames.count)]) }) {
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let items = try settingsItems(where: "record_name IN (\(placeholders))", db: db) { statement in
+                for (index, name) in chunk.enumerated() {
+                    sqlite3_bind_text(statement, Int32(index + 1), (name as NSString).utf8String, -1, nil)
+                }
+            }
+            for item in items { result[item.recordName] = item }
+        }
+        return result
+    }
+
+    public func settingsItemForSync(recordName: String) throws -> SyncSettingsItem? {
+        try settingsItemsForSync(recordNames: [recordName])[recordName]
+    }
+
+    /// Applies fetched items with per-item last-writer-wins (contract rule 1), then
+    /// merges duplicate vocabulary entries the fetch introduced (rule 4).
+    /// Returns the record names whose content was applied.
+    @discardableResult
+    public func upsertSyncedSettingsItems(_ remoteItems: [SyncSettingsItem], now: Date = Date()) throws -> Set<String> {
+        guard !remoteItems.isEmpty else { return [] }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            var applied = Set<String>()
+            for remote in remoteItems {
+                let local = try settingsItems(where: "record_name = ?", db: db) {
+                    sqlite3_bind_text($0, 1, (remote.recordName as NSString).utf8String, -1, nil)
+                }.first
+                if let local {
+                    let localDirty = try settingsItemIsDirty(recordName: remote.recordName, db: db)
+                    let wins = remote.updatedAt > local.updatedAt
+                        || (remote.updatedAt == local.updatedAt && !localDirty)
+                    guard wins else { continue }
+                }
+                try writeSettingsItem(remote, dirty: false, syncedAt: now, db: db)
+                applied.insert(remote.recordName)
+            }
+            if applied.contains(where: { $0.hasPrefix(SyncSettingsItemType.vocabulary.rawValue + "-") }) {
+                try mergeDuplicateVocabulary(involving: applied, now: now, db: db)
+            }
+            try exec("COMMIT", db: db)
+            return applied
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    private func settingsItemIsDirty(recordName: String, db: OpaquePointer?) throws -> Bool {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT sync_dirty FROM settings_sync_items WHERE record_name = ?", -1, &statement, nil) == SQLITE_OK else {
+            throw lastError(db)
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (recordName as NSString).utf8String, -1, nil)
+        return sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement, 0) != 0
+    }
+
+    private func writeSettingsItem(_ item: SyncSettingsItem, dirty: Bool, syncedAt: Date?, db: OpaquePointer?) throws {
+        let sql = """
+        INSERT INTO settings_sync_items (
+            record_name, item_type, item_id, payload, created_at, updated_at, deleted_at,
+            sync_dirty, needs_projection, cloud_change_tag, cloud_system_fields, last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT(record_name) DO UPDATE SET
+            payload = excluded.payload,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            sync_dirty = excluded.sync_dirty,
+            needs_projection = 1,
+            cloud_change_tag = COALESCE(excluded.cloud_change_tag, settings_sync_items.cloud_change_tag),
+            cloud_system_fields = COALESCE(excluded.cloud_system_fields, settings_sync_items.cloud_system_fields),
+            last_synced_at = COALESCE(excluded.last_synced_at, settings_sync_items.last_synced_at)
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (item.recordName as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 2, (item.itemType.rawValue as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 3, (item.itemID as NSString).utf8String, -1, nil)
+        bindOptionalBlob(item.isDeleted ? nil : item.payload, at: 4, statement: statement)
+        sqlite3_bind_double(statement, 5, item.createdAt.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 6, item.updatedAt.timeIntervalSince1970)
+        bindOptionalDouble(item.isDeleted ? item.updatedAt.timeIntervalSince1970 : nil, at: 7, statement: statement)
+        sqlite3_bind_int(statement, 8, dirty ? 1 : 0)
+        bindOptionalText(item.cloudChangeTag, at: 9, statement: statement)
+        bindOptionalBlob(item.cloudSystemFields, at: 10, statement: statement)
+        bindOptionalDouble(syncedAt?.timeIntervalSince1970, at: 11, statement: statement)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+    }
+
+    private func mergeDuplicateVocabulary(involving applied: Set<String>, now: Date, db: OpaquePointer?) throws {
+        let live = try settingsItems(where: "item_type = 'vocabulary' AND deleted_at IS NULL", db: db)
+        var groups: [String: [SyncSettingsItem]] = [:]
+        for item in live {
+            guard let payload = item.payload,
+                  let key = SettingsSyncContract.vocabularyMergeKey(payload: payload) else { continue }
+            groups[key, default: []].append(item)
+        }
+        for group in groups.values where group.count > 1 && group.contains(where: { applied.contains($0.recordName) }) {
+            let candidates = group.compactMap { item in
+                item.payload.map { SettingsSyncDuplicateResolver.Candidate(recordName: item.recordName, payload: $0, updatedAt: item.updatedAt) }
+            }
+            guard let resolution = SettingsSyncDuplicateResolver.resolve(candidates) else { continue }
+            for var item in group {
+                if item.recordName == resolution.survivorRecordName {
+                    guard resolution.survivorChanged else { continue }
+                    item.payload = resolution.survivorPayload
+                } else if resolution.tombstonedRecordNames.contains(item.recordName) {
+                    item.isDeleted = true
+                    item.payload = nil
+                } else {
+                    continue
+                }
+                item.updatedAt = now
+                try writeSettingsItem(item, dirty: true, syncedAt: nil, db: db)
+            }
+        }
+    }
+
+    /// Clears the outbox flag only when the row has not changed since the upload.
+    @discardableResult
+    public func markSettingsItemSynced(
+        recordName: String,
+        changeTag: String?,
+        systemFields: Data?,
+        recordUpdatedAt: Date,
+        syncedAt: Date = Date()
+    ) throws -> Bool {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        let sql = """
+        UPDATE settings_sync_items
+        SET cloud_change_tag = ?, cloud_system_fields = ?, last_synced_at = ?, sync_dirty = 0
+        WHERE record_name = ? AND updated_at <= ?
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bindOptionalText(changeTag, at: 1, statement: statement)
+        bindOptionalBlob(systemFields, at: 2, statement: statement)
+        sqlite3_bind_double(statement, 3, syncedAt.timeIntervalSince1970)
+        sqlite3_bind_text(statement, 4, (recordName as NSString).utf8String, -1, nil)
+        sqlite3_bind_double(statement, 5, recordUpdatedAt.timeIntervalSince1970)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+        return sqlite3_changes(db) > 0
+    }
+
+    /// Refreshes CloudKit version metadata without touching content or the outbox flag.
+    public func updateSettingsItemCloudMetadata(recordName: String, changeTag: String?, systemFields: Data?) throws {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        let sql = "UPDATE settings_sync_items SET cloud_change_tag = ?, cloud_system_fields = ? WHERE record_name = ?"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        bindOptionalText(changeTag, at: 1, statement: statement)
+        bindOptionalBlob(systemFields, at: 2, statement: statement)
+        sqlite3_bind_text(statement, 3, (recordName as NSString).utf8String, -1, nil)
+        guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+    }
+
+    /// Items whose newest state came from another device and still has to be
+    /// applied to the app's settings.
+    public func settingsItemsNeedingProjection(type: SyncSettingsItemType) throws -> [SyncSettingsItem] {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        return try settingsItems(where: "item_type = ? AND needs_projection = 1 ORDER BY created_at ASC", db: db) {
+            sqlite3_bind_text($0, 1, (type.rawValue as NSString).utf8String, -1, nil)
+        }
+    }
+
+    /// Marks items as applied, unless a newer remote change arrived meanwhile.
+    public func markSettingsItemsProjected(_ items: [SyncSettingsItem]) throws {
+        guard !items.isEmpty else { return }
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try exec("BEGIN IMMEDIATE TRANSACTION", db: db)
+        do {
+            let sql = "UPDATE settings_sync_items SET needs_projection = 0 WHERE record_name = ? AND updated_at = ?"
+            for item in items {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+                defer { sqlite3_finalize(statement) }
+                sqlite3_bind_text(statement, 1, (item.recordName as NSString).utf8String, -1, nil)
+                sqlite3_bind_double(statement, 2, item.updatedAt.timeIntervalSince1970)
+                guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else { throw lastError(db) }
+            }
+            try exec("COMMIT", db: db)
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Content-free counts for diagnostics.
+    public func settingsSyncCounts() throws -> (live: Int, dirty: Int) {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        let sql = "SELECT COALESCE(SUM(deleted_at IS NULL), 0), COALESCE(SUM(sync_dirty), 0) FROM settings_sync_items"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw lastError(db) }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return (0, 0) }
+        return (Int(sqlite3_column_int(statement, 0)), Int(sqlite3_column_int(statement, 1)))
     }
 }

@@ -11,6 +11,30 @@ struct CredentialMigrationTests {
         return url
     }
 
+    @Test func orderedSettingsSavesVerifyTheLatestValueAndKeepCredentialsInTheVault() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = TestCredentialVault()
+        let store = ConfigStore(supportDirectory: root, vault: vault)
+        var config = AppConfig()
+        config.openAIAPIKey = "synthetic-settings-key"
+        #expect(store.save(config))
+        for delay in [200, 400, 375] {
+            config.hotkeyTriggerThresholdMS = delay
+            store.enqueueSettingsSave(config)
+        }
+        let saved = try await store.verifiedSettings()
+        #expect(saved.hotkeyTriggerThresholdMS == 375)
+        #expect(saved.openAIAPIKey.isEmpty)
+        #expect(store.load().openAIAPIKey == config.openAIAPIKey)
+
+        config.hotkeyTriggerThresholdMS = 250
+        store.enqueueSettingsSave(config)
+        config.hotkeyTriggerThresholdMS = 50
+        #expect(store.save(config))
+        #expect(try await store.verifiedSettings().hotkeyTriggerThresholdMS == 50)
+    }
+
     @Test func migratesAllConfigSecretsAndHydratesRestart() throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let vault = TestCredentialVault()

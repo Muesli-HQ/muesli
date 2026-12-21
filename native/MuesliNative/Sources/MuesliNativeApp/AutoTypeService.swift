@@ -303,6 +303,12 @@ final class AutoTypeService {
         on ? modelChanged() : unloadEngine()
     }
 
+    /// Releases the engine if it is loaded or loading for `model`, e.g. before deleting its files.
+    func unloadEngineIfLoaded(_ model: AutoTypeModel) {
+        guard engineModel == model else { return }
+        unloadEngine()
+    }
+
     private func unloadEngine() {
         guard engineTask != nil else { return }
         engineTask?.cancel()

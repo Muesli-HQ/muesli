@@ -242,7 +242,7 @@ enum MeetingBrowserLogic {
 struct MeetingsView: View {
     let appState: AppState
     let controller: MuesliController
-    @State private var isGranolaImportPresented = false
+    @State private var hasDetectedGranola = false
     @State private var selectedFilter: MeetingBrowserFilter = .all
     @State private var selectedSort: MeetingBrowserSort = .newestFirst
     @State private var showsPeople = false
@@ -300,8 +300,22 @@ struct MeetingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MuesliTheme.backgroundBase)
-        .sheet(isPresented: $isGranolaImportPresented) {
-            GranolaImportView(controller: controller)
+        .sheet(
+            isPresented: Binding(
+                get: { appState.isGranolaImportPresented },
+                set: { appState.isGranolaImportPresented = $0 }
+            )
+        ) {
+            GranolaImportView(
+                controller: controller,
+                onRemindLater: hasDetectedGranola ? { controller.scheduleGranolaImportReminder() } : nil
+            )
+        }
+        .task {
+            let detected = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.isGranolaDetected()
+            }.value
+            hasDetectedGranola = detected
         }
         .sheet(
             isPresented: Binding(
@@ -404,18 +418,10 @@ struct MeetingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
             localeChangeVersion &+= 1
         }
-        .onDrop(of: ["public.file-url"], isTargeted: nil) { providers in
-            guard let provider = providers.first else { return false }
-            let folderID = appState.selectedFolderID
-            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let urlString = String(data: data, encoding: .utf8),
-                      let url = URL(string: urlString) else { return }
-                guard AudioFileImportController.isSupportedFileURL(url) else { return }
-                DispatchQueue.main.async {
-                    controller.importAudioFileFromURL(url, folderID: folderID)
-                }
-            }
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = AudioFileImportController.droppedFileURLs(from: urls)
+            guard files.contains(where: AudioFileImportController.isSupportedFileURL) else { return false }
+            controller.importAudioFiles(files, folderID: appState.selectedFolderID)
             return true
         }
     }
@@ -831,10 +837,10 @@ struct MeetingsView: View {
     private var browserHeaderActions: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             Menu {
-                Button("Audio file…") { controller.importAudioFile(folderID: appState.selectedFolderID) }
+                Button("Audio files…") { controller.importAudioFiles(folderID: appState.selectedFolderID) }
                 Button("Granola…") {
                     NewFeatureDiscovery.shared.markUsed(.granolaImport)
-                    isGranolaImportPresented = true
+                    appState.isGranolaImportPresented = true
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -1102,6 +1108,9 @@ private struct MeetingPeopleDirectory: View {
     @State private var duplicates: [DuplicateMeetingPeople] = []
     @State private var history: [MeetingPeopleMerge] = []
     @State private var candidate: DuplicateMeetingPeople?
+    @State private var personToDelete: MeetingParticipantDraft?
+    @State private var hoveredPersonID: String?
+    @State private var hoveredDeletePersonID: String?
     @State private var peopleError: String?
     @State private var meetingsError: String?
     @State private var reviewError: String?
@@ -1112,9 +1121,22 @@ private struct MeetingPeopleDirectory: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let selected {
-                Button { self.selected = nil; meetings = [] } label: {
-                    Label("People", systemImage: "chevron.left")
-                }.buttonStyle(.muesli(.quiet))
+                HStack(alignment: .center, spacing: 12) {
+                    Button { self.selected = nil; meetings = [] } label: {
+                        Label("People", systemImage: "chevron.left")
+                    }.buttonStyle(.muesli(.quiet))
+                    Spacer()
+                    if selected.personID != nil {
+                        Button(role: .destructive) {
+                            personToDelete = selected
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                        .buttonStyle(.muesli(.destructive))
+                        .disabled(busy)
+                        .accessibilityLabel("Delete \(selected.displayName)")
+                    }
+                }
                 Text(selected.displayName).font(MuesliTheme.title2())
                 if let email = selected.emailAddress { Text(email).foregroundStyle(MuesliTheme.textSecondary) }
                 if meetings.isEmpty { Text("No meetings found.").foregroundStyle(MuesliTheme.textSecondary) }
@@ -1203,19 +1225,7 @@ private struct MeetingPeopleDirectory: View {
                     }
                     LazyVStack(spacing: 0) {
                         ForEach(people, id: \.participantIdentifier) { person in
-                            Button { selected = person } label: {
-                                HStack {
-                                    Image(systemName: "person.crop.circle").foregroundStyle(MuesliTheme.accentText)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(person.displayName).font(MuesliTheme.headline())
-                                        if let email = person.emailAddress {
-                                            Text(email).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right").foregroundStyle(MuesliTheme.textSecondary)
-                                }.padding(12).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                            personRow(person)
                         }
                     }
                 }
@@ -1253,6 +1263,83 @@ private struct MeetingPeopleDirectory: View {
         } message: { pair in
             Text("Choose a name for the merged person. Their meetings and email addresses will be combined. You can undo this from Merged people.")
         }
+        .confirmationDialog(
+            "Delete \(personToDelete?.displayName ?? "person")?",
+            isPresented: Binding(get: { personToDelete != nil }, set: { if !$0 { personToDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: personToDelete
+        ) { person in
+            Button("Delete Person", role: .destructive) { Task { await delete(person) } }
+            Button("Cancel", role: .cancel) { personToDelete = nil }
+        } message: { person in
+            Text("This removes \(person.displayName) from People and unlinks them from their meetings. Transcripts and Apple Contacts are not affected.")
+        }
+    }
+
+    @ViewBuilder
+    private func personRow(_ person: MeetingParticipantDraft) -> some View {
+        let rowKey = person.personID ?? person.participantIdentifier
+        let isHovered = hoveredPersonID == rowKey
+        HStack(spacing: 8) {
+            Button { selected = person } label: {
+                HStack {
+                    Image(systemName: "person.crop.circle").foregroundStyle(MuesliTheme.accentText)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(person.displayName).font(MuesliTheme.headline())
+                        if let email = person.emailAddress {
+                            Text(email).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
+                        }
+                    }
+                    Spacer()
+                }.padding(.vertical, 12).padding(.leading, 12).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+
+            if person.personID != nil {
+                let isDeleteHovered = hoveredDeletePersonID == rowKey
+                Button(role: .destructive) {
+                    personToDelete = person
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isDeleteHovered ? MuesliTheme.recording : MuesliTheme.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(isDeleteHovered ? MuesliTheme.recording.opacity(MuesliTheme.destructiveTintHover) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered && !busy)
+                .disabled(busy)
+                .onHover { hovering in
+                    hoveredDeletePersonID = hovering ? rowKey : (hoveredDeletePersonID == rowKey ? nil : hoveredDeletePersonID)
+                }
+                .help("Delete \(person.displayName)")
+                .accessibilityLabel("Delete \(person.displayName)")
+            }
+
+            Image(systemName: "chevron.right")
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .padding(.trailing, 12)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isHovered ? MuesliTheme.backgroundHover : Color.clear)
+        )
+        .onHover { hovering in
+            hoveredPersonID = hovering ? rowKey : (hoveredPersonID == rowKey ? nil : hoveredPersonID)
+        }
+        .contextMenu {
+            if person.personID != nil {
+                Button(role: .destructive) {
+                    personToDelete = person
+                } label: {
+                    Label("Delete Person", systemImage: "trash")
+                }
+            }
+        }
     }
 
     private func refreshReview() async {
@@ -1284,6 +1371,25 @@ private struct MeetingPeopleDirectory: View {
             try await controller.globalSearchWorker.undoPeopleMerge(id: merge.id)
             actionError = nil; revision += 1
         } catch { actionError = error.localizedDescription }
+    }
+
+    private func delete(_ person: MeetingParticipantDraft) async {
+        guard let personID = person.personID else { return }
+        busy = true; defer { busy = false }
+        do {
+            _ = try await controller.globalSearchWorker.deletePerson(id: personID)
+            personToDelete = nil
+            if selected?.personID == personID {
+                selected = nil
+                meetings = []
+            }
+            actionError = nil
+            revision += 1
+            NotificationCenter.default.post(name: .meetingParticipantsDidChange, object: nil)
+        } catch {
+            actionError = "Couldn’t delete \(person.displayName). Try again."
+            revision += 1
+        }
     }
 
     private func loadMeetings(_ person: MeetingParticipantDraft, append: Bool) async {

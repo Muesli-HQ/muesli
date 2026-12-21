@@ -63,6 +63,20 @@ struct SystemAudioCaptureDiagnosticsSnapshot: Codable {
     let sourceChannels: UInt32
     let preConversion: AudioSampleStatsSnapshot
     let postConversion: AudioSampleStatsSnapshot
+
+    /// Privacy-safe aggregate health classification for `meeting.finished` telemetry.
+    var analyticsStatus: AnalyticsValue {
+        if callbackCount == 0 {
+            return .no_callbacks
+        }
+        if unsupportedFormatCount > 0 && bytesWritten == 0 {
+            return .format_error
+        }
+        if bytesWritten == 0 || postConversion.peak == 0 {
+            return .silent
+        }
+        return .active
+    }
 }
 
 protocol SystemAudioDiagnosticsProviding {
@@ -256,7 +270,15 @@ final class MeetingSessionDiagnostics {
             let cleanedURL = runDirectory.appendingPathComponent("cleaned-mic-aec.wav")
             FileManager.default.createFile(atPath: cleanedURL.path, contents: nil)
             let file = FileHandle(forWritingAtPath: cleanedURL.path)
-            file?.write(WavWriter.header(dataSize: 0))
+            if let file {
+                do {
+                    try file.write(contentsOf: WavWriter.header(dataSize: 0))
+                } catch {
+                    try? file.close()
+                    try? FileManager.default.removeItem(at: cleanedURL)
+                    throw error
+                }
+            }
             outputDirectory = runDirectory
             cleanedMicURL = cleanedURL
             cleanedMicFile = file
@@ -274,8 +296,18 @@ final class MeetingSessionDiagnostics {
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         lock.withLock { state in
             guard !state.isClosed else { return }
-            cleanedMicFile?.write(data)
-            state.bytesWritten += data.count
+            if let cleanedMicFile {
+                do {
+                    try cleanedMicFile.write(contentsOf: data)
+                    state.bytesWritten += data.count
+                } catch {
+                    if let saved = WavWriter.savedPCMByteCount(in: cleanedMicFile) {
+                        state.bytesWritten = max(state.bytesWritten, saved)
+                    }
+                    state.isClosed = true
+                    fputs("[meeting-diagnostics] failed to write cleaned mic audio: \(error)\n", stderr)
+                }
+            }
             state.stats.addInt16(samples)
         }
     }
@@ -360,9 +392,13 @@ final class MeetingSessionDiagnostics {
             state.isClosed = true
             return state
         }
-        cleanedMicFile.seek(toFileOffset: 0)
-        cleanedMicFile.write(WavWriter.header(dataSize: UInt32(finalState.bytesWritten)))
-        cleanedMicFile.closeFile()
+        do {
+            try cleanedMicFile.seek(toOffset: 0)
+            try cleanedMicFile.write(contentsOf: WavWriter.header(dataSize: UInt32(finalState.bytesWritten)))
+        } catch {
+            fputs("[meeting-diagnostics] failed to finalize cleaned mic header: \(error)\n", stderr)
+        }
+        try? cleanedMicFile.close()
         return finalState.stats.snapshot()
     }
 

@@ -115,7 +115,7 @@ struct ModelLanguageSearchResult: Identifiable, Equatable {
 /// Immutable, in-memory index. Locale lookup and normalization happen at construction,
 /// never in the per-keystroke search or card rendering paths.
 struct ModelLanguageSearchIndex {
-    static let current = ModelLanguageSearchIndex(options: BackendOption.compatibleOptions())
+    static let current = ModelLanguageSearchIndex(options: BackendOption.discoverableOptions)
     private static let foldingLocale = Locale(identifier: "en_US_POSIX")
 
     private struct Language {

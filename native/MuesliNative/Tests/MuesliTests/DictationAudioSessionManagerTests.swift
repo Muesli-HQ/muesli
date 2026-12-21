@@ -777,15 +777,19 @@ struct DictationAudioSessionManagerTests {
         #expect(harness.ducking.restoreCalls == 1)
     }
 
-    @Test("stop restores media pause state")
+    @Test("stop restores media pause state without waiting for ducking restore completion")
     func stopRestoresMediaPauseState() {
         let harness = Harness(routeKind: .speakerLike)
+        harness.ducking.completeRestoreImmediately = false
 
         harness.manager.beginRecording(mode: "toggle", duckingEnabled: false, mediaPauseEnabled: true)
         harness.wait()
         harness.manager.stop()
         harness.wait()
 
+        #expect(harness.media.restoreCalls == 1)
+        harness.ducking.finishPendingRestore()
+        harness.wait()
         #expect(harness.media.restoreCalls == 1)
     }
 

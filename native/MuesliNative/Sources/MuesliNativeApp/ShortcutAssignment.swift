@@ -24,7 +24,7 @@ enum ShortcutAssignment: String, CaseIterable {
         }
     }
 
-    var keyPath: KeyPath<AppConfig, HotkeyConfig> {
+    var keyPath: WritableKeyPath<AppConfig, HotkeyConfig> {
         switch self {
         case .dictation: \.dictationHotkey
         case .computerUse: \.computerUseHotkey
@@ -34,11 +34,10 @@ enum ShortcutAssignment: String, CaseIterable {
         }
     }
 
-    var maximumModifiers: Int {
+    var usesVoiceShortcutRules: Bool {
         switch self {
-        case .computerUse: 0
-        case .quil: 1
-        case .dictation, .meetingRecording, .feedbackCapture: 4
+        case .dictation, .computerUse, .quil: true
+        case .meetingRecording, .feedbackCapture: false
         }
     }
 
@@ -49,13 +48,12 @@ enum ShortcutAssignment: String, CaseIterable {
         let valueFormat: String
     }
 
-    var combinationRules: CombinationRules? {
-        guard maximumModifiers > 0 else { return nil }
+    var combinationRules: CombinationRules {
         return .init(modifiers: Self.modifiers.map(\.name), keys: availableKeyTokens.sorted(),
-                     maximumModifiers: maximumModifiers,
-                     valueFormat: self == .dictation
-                        ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side."
-                        : "Join modifiers in listed order and one lowercase letter with +, e.g. control+k. Do not infer left/right for single modifier keys.")
+                     maximumModifiers: Self.modifiers.count,
+                     valueFormat: usesVoiceShortcutRules
+                        ? "Use modifier names in the supplied order, then a key: control+space. Shift alone cannot start a chord. Command alone requires a digit, space, arrow or function key. Bare modifiers use the listed key: values, including their side." + (self == .dictation ? " In Press to toggle, f13 through f20 also work alone." : "")
+                        : "Join modifiers in listed order and one key from the supplied list with +, e.g. control+k. Do not infer left/right for single modifier keys.")
     }
 
     static let singleKeys: [HotkeyConfig] = (UInt16(0)...127).compactMap { code in
@@ -92,14 +90,32 @@ enum ShortcutAssignment: String, CaseIterable {
     private static let codeByToken: [String: UInt16] = Dictionary(uniqueKeysWithValues:
         (UInt16(0)...127).compactMap { code in token(for: code).map { ($0, code) } })
 
+    func allowsCombinationKey(_ code: UInt16) -> Bool {
+        switch self {
+        case .dictation, .computerUse, .quil: HotkeyConfig.keyLabel(for: code) != nil
+        case .meetingRecording:
+            HotkeyConfig.letterLabel(for: code) != nil || HotkeyConfig.digitAndFunctionKeyLabels[code] != nil
+        case .feedbackCapture: HotkeyConfig.letterLabel(for: code) != nil
+        }
+    }
+
     private var availableKeyTokens: [String] {
-        Self.codeByToken.compactMap { name, code in
-            if self == .dictation || HotkeyConfig.letterLabel(for: code) != nil { return name }
-            return nil
+        Self.codeByToken.compactMap { name, code in allowsCombinationKey(code) ? name : nil }
+    }
+
+    static let letterDigitFunctionKeyRange = "A–Z, 0–9, or F1–F20"
+
+    var formatHint: String {
+        switch self {
+        case .dictation: ShortcutHotkeyPolicy.voiceShortcutMessage + " In Press to toggle, F13–F20 also work alone."
+        case .computerUse, .quil: ShortcutHotkeyPolicy.voiceShortcutMessage
+        case .meetingRecording: "Use a single modifier, or hold one or more of ⌘, ⌃, ⌥, ⇧ and press \(Self.letterDigitFunctionKeyRange)."
+        case .feedbackCapture: "Hold one or more of ⌘, ⌃, ⌥, ⇧ and press a letter (A–Z)."
         }
     }
 
     static func value(for hotkey: HotkeyConfig) -> String {
+        if hotkey == .unassigned { return "none" }
         guard hotkey.isCombination, let flags = hotkey.resolvedCombinationModifiers,
               let code = hotkey.combinationKeyCode, let name = token(for: code) else {
             return "key:\(hotkey.keyCode)"
@@ -109,11 +125,14 @@ enum ShortcutAssignment: String, CaseIterable {
 
     func hotkey(for value: String) -> HotkeyConfig? {
         if let key = assignableSingleKeys.first(where: { Self.value(for: $0) == value }) { return key }
-        guard maximumModifiers > 0 else { return nil }
+        if self == .dictation,
+           let code = Self.codeByToken[value],
+           HotkeyConfig.standaloneDictationKeyCodes.contains(code) {
+            return HotkeyConfig.combination(modifiers: [], keyCode: code)
+        }
         let parts = value.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count >= 2, parts.count - 1 <= maximumModifiers,
-              let name = parts.last, availableKeyTokens.contains(name),
-              let code = Self.codeByToken[name] else { return nil }
+        guard parts.count >= 2, parts.count - 1 <= Self.modifiers.count,
+              let name = parts.last, let code = Self.codeByToken[name] else { return nil }
         var flags: NSEvent.ModifierFlags = []
         for name in parts.dropLast() {
             guard let modifier = Self.modifiers.first(where: { $0.name == name }),
@@ -135,4 +154,25 @@ enum ShortcutAssignment: String, CaseIterable {
         case .feedbackCapture: controller.updateFeedbackCaptureHotkey(hotkey)
         }
     }
+}
+
+/// Global shortcuts that can be enabled independently of dictation.
+struct OptionalShortcut {
+    let target: ShortcutAssignment
+    let name: String
+    let toggleID: String
+    let enabled: WritableKeyPath<AppConfig, Bool>
+    let defaultKey: HotkeyConfig
+
+    static let computerUse = Self(target: .computerUse, name: "Computer Use", toggleID: "cua_shortcut",
+                                  enabled: \.enableComputerUseHotkey, defaultKey: .computerUseDefault)
+    static let quil = Self(target: .quil, name: "Quill", toggleID: "quill",
+                           enabled: \.enableQuilMode, defaultKey: .quilDefault)
+    static let meeting = Self(target: .meetingRecording, name: "Meeting Recording", toggleID: "meeting_shortcut",
+                              enabled: \.enableMeetingRecordingHotkey, defaultKey: .meetingRecordingDefault)
+    static let vidshot = Self(target: .feedbackCapture, name: "Vidshot", toggleID: "feedback_capture",
+                              enabled: \.enableFeedbackCapture, defaultKey: .feedbackCaptureDefault)
+    static let all = [computerUse, quil, meeting, vidshot]
+
+    var assignmentPrompt: String { "Assign a shortcut to enable \(name)." }
 }

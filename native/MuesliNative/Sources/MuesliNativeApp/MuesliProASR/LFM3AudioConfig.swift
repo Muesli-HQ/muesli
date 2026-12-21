@@ -52,8 +52,10 @@ enum MuesliProASRConfig {
     static let hiddenSize = 2048
 
     /// `AudioEncoder-fp16` functions (tokens per call at 12.5 tokens/s); n12 is one 0.96 s LiveASR chunk.
+    /// Loading only `n96` (7.68 s) avoids duplicating the 220 MB Core ML model weights on both CPU and GPU
+    /// while remaining bit-exact via causal `(conv, k, v)` state carryover for longer clips.
     static let liveEncoderTokens = 12
-    static let offlineEncoderTokens = [96, 375]
+    static let offlineEncoderTokens = [96]
 
     /// Backbone prefill buckets loaded on first use rather than with the pack. q13 runs the LiveASR chunks
     /// (12 encoder rows + `<|text_end|>`); otherwise q13 and q16 only take the short remainder of a prefill.
