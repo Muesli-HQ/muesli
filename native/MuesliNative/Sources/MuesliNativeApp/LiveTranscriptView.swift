@@ -266,11 +266,13 @@ struct LiveTranscriptView: View {
                         Color.clear.frame(height: 1).id(bottomID)
                     }
                     .background {
-                        LiveTranscriptScrollObserver { top, bottom in
+                        LiveTranscriptScrollObserver { top, bottom, scrolledUp in
                             var next = follow
-                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom)
+                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom, scrolledAway: newestFirst || scrolledUp)
+                            // Catch up on return, or when a resize moved the end out of view.
+                            let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -24)
                             if next != follow { follow = next }
-                            if shouldRefresh { refreshPresentation() }
+                            if catchUp { jumpToLatest(proxy) } else if shouldRefresh { refreshPresentation() }
                         }
                     }
                     .textSelection(.enabled)
@@ -346,7 +348,7 @@ private struct LiveTranscriptInput: Equatable {
 /// reliably update when the native scroll view moves its content.
 private struct LiveTranscriptScrollObserver: NSViewRepresentable {
     /// Offsets past the top and bottom edges: 0 at the edge, negative when scrolled away.
-    var onScroll: (_ top: CGFloat, _ bottom: CGFloat) -> Void
+    var onScroll: (_ top: CGFloat, _ bottom: CGFloat, _ scrolledUp: Bool) -> Void
 
     func makeNSView(context: Context) -> ObserverView { ObserverView() }
     func updateNSView(_ view: ObserverView, context: Context) {
@@ -355,7 +357,8 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
     }
 
     final class ObserverView: NSView {
-        var onScroll: ((CGFloat, CGFloat) -> Void)?
+        var onScroll: ((CGFloat, CGFloat, Bool) -> Void)?
+        private var last = NSRect.zero
         private weak var clip: NSClipView?
         private var observation: NSObjectProtocol?
 
@@ -368,6 +371,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             if let observation { NotificationCenter.default.removeObserver(observation) }
             observation = nil
             clip = next
+            last = .zero
             guard let next else { return }
             next.postsBoundsChangedNotifications = true
             observation = NotificationCenter.default.addObserver(
@@ -379,11 +383,16 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
         }
 
         private func report() {
+            guard let clip else { return }
+            // Read now: the lazy feed can revise its estimated height before delivery.
+            let bounds = clip.bounds, bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
+            // A resize moves the origin too, and SwiftUI rounds it by under half a point.
+            let movedUp = bounds.size == last.size && bounds.minY <= last.minY - 0.5
+            last = bounds
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
-                guard let self, let clip = self.clip else { return }
-                let contentHeight = clip.documentView?.frame.height ?? 0
-                self.onScroll?(-clip.bounds.minY, clip.bounds.maxY - contentHeight)
+                guard let self else { return }
+                self.onScroll?(-bounds.minY, bottom, movedUp && self.clip?.bounds.size == bounds.size)
             }
         }
 
@@ -400,8 +409,9 @@ struct LiveTranscriptFollowState: Equatable {
     private(set) var hasPendingUpdates = false
 
     /// `minY`: offset past the newest line's edge (the top in newest first, the bottom in oldest first).
-    mutating func updateTop(_ minY: CGFloat) -> Bool {
-        isFollowing = minY >= -24
+    /// `scrolledAway`: false when only the content or window size changed, which isn't the reader leaving.
+    mutating func updateTop(_ minY: CGFloat, scrolledAway: Bool = true) -> Bool {
+        isFollowing = minY >= -24 || (isFollowing && !scrolledAway)
         guard isFollowing, hasPendingUpdates else { return false }
         hasPendingUpdates = false
         return true
