@@ -64,6 +64,8 @@ def evaluate(expression, context):
             args = [visit(arg) for arg in node.args]
             if node.func.id == 'contains' and len(args) == 2:
                 return any(str(value).casefold() == str(args[1]).casefold() for value in args[0])
+            if node.func.id == 'startsWith' and len(args) == 2:
+                return str(args[0]).casefold().startswith(str(args[1]).casefold())
             if node.func.id == 'always' and not args:
                 return True
             if node.func.id == 'cancelled' and not args:
@@ -219,6 +221,53 @@ class RunnerRoutingTests(unittest.TestCase):
                 target = target[key]
             target[path[-1]] = value
             self.assertFalse(evaluate(expression, case), path)
+
+    def test_private_mac_merge_queue_requires_enabled_toggle_and_trusted_ref(self):
+        ctx = context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-899-abc')
+        ctx['vars'] = {'M5_CI_ENABLED': 'true', 'M5_MERGE_QUEUE_ENABLED': 'true'}
+        ctx['github']['triggering_actor'] = 'pHequals7'
+        expression = self.expression('self_host')
+        self.assertTrue(evaluate(expression, ctx))
+        for path, value in [
+            (('vars', 'M5_MERGE_QUEUE_ENABLED'), 'false'),
+            (('vars', 'M5_MERGE_QUEUE_ENABLED'), None),
+            (('vars', 'M5_CI_ENABLED'), 'false'),
+            (('github', 'event_name'), 'push'),
+            (('github', 'ref'), 'refs/heads/gh-readonly-queue/other/pr-1'),
+            (('github', 'ref'), 'refs/heads/main'),
+            (('github', 'actor'), 'contributor'),
+            (('github', 'triggering_actor'), 'contributor'),
+            (('github', 'repository'), 'fork/muesli'),
+        ]:
+            case = deepcopy(ctx)
+            target = case
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            self.assertFalse(evaluate(expression, case), path)
+
+        def parse_if(job_name):
+            job = self.job(job_name)
+            multiline = re.search(r'^    if: >-\n((?:      .+\n)+)', job, re.M)
+            if multiline:
+                return ' '.join(multiline[1].split())
+            return re.search(r'^    if: (.+)$', job, re.M)[1]
+
+        m5_if = parse_if('m5-tests')
+        build_if = parse_if('build_release')
+        test_if = parse_if('test_shards')
+        native_ctx = {'needs': {'changes': {'outputs': {
+            'self_host': 'true', 'native_or_packaging': 'true', 'release_check': 'true', 'warm_blacksmith_cache': 'false',
+        }}}}
+        docs_ctx = {'needs': {'changes': {'outputs': {
+            'self_host': 'true', 'native_or_packaging': 'false', 'release_check': 'true', 'warm_blacksmith_cache': 'false',
+        }}}}
+        self.assertTrue(evaluate(m5_if, native_ctx))
+        self.assertFalse(evaluate(build_if, native_ctx))
+        self.assertFalse(evaluate(test_if, native_ctx))
+        self.assertFalse(evaluate(m5_if, docs_ctx))
+        self.assertFalse(evaluate(build_if, docs_ctx))
+        self.assertFalse(evaluate(test_if, docs_ctx))
 
     def test_hosted_prs_consolidate_macos_checks_and_gate_release_builds(self):
         self.assertIn('  merge_group:\n    types: [checks_requested]\n', self.workflow)

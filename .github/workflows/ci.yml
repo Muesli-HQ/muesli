@@ -41,7 +41,7 @@ jobs:
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
-      self_host: ${{ vars.M5_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.event_name == 'pull_request' && github.actor == 'pHequals7' && github.triggering_actor == 'pHequals7' && github.event.pull_request.user.login == 'pHequals7' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'self-host') && !contains(github.event.pull_request.labels.*.name, 'ci:blacksmith') }}
+      self_host: ${{ vars.M5_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.triggering_actor == 'pHequals7' && ((github.event_name == 'pull_request' && github.event.pull_request.user.login == 'pHequals7' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'self-host') && !contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) || (github.event_name == 'merge_group' && vars.M5_MERGE_QUEUE_ENABLED == 'true' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
       release_check: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'ci:release-check')) }}
       warm_blacksmith_cache: ${{ github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_blacksmith_cache == true }}
       cache_write_allowed: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_blacksmith_cache == true) }}
@@ -563,7 +563,7 @@ jobs:
             esac
             sleep 20
           done
-          echo "::error::Timed out waiting for the private runner. Remove self-host for hosted CI."
+          echo "::error::Timed out waiting for the private runner. Remove self-host (or set M5_MERGE_QUEUE_ENABLED=false for Merge Queue) to use hosted CI."
           exit 1
 
   # Sparkle appcast/update metadata smoke test — catches broken release URLs,
