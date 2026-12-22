@@ -268,7 +268,7 @@ struct LiveTranscriptView: View {
                     .background {
                         LiveTranscriptScrollObserver { top, bottom, scrolledUp in
                             var next = follow
-                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom, scrolledAway: newestFirst || scrolledUp)
+                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom, scrolledUp: newestFirst ? nil : scrolledUp)
                             // Catch up on return, or when a resize moved the end out of view.
                             let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -24)
                             if next != follow { follow = next }
@@ -391,8 +391,8 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             last = bounds
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.onScroll?(-bounds.minY, bottom, movedUp && self.clip?.bounds.size == bounds.size)
+                guard let self, self.clip === clip else { return }
+                self.onScroll?(-bounds.minY, bottom, movedUp && clip.bounds.size == bounds.size)
             }
         }
 
@@ -409,9 +409,10 @@ struct LiveTranscriptFollowState: Equatable {
     private(set) var hasPendingUpdates = false
 
     /// `minY`: offset past the newest line's edge (the top in newest first, the bottom in oldest first).
-    /// `scrolledAway`: false when only the content or window size changed, which isn't the reader leaving.
-    mutating func updateTop(_ minY: CGFloat, scrolledAway: Bool = true) -> Bool {
-        isFollowing = minY >= -24 || (isFollowing && !scrolledAway)
+    /// `scrolledUp` (oldest first only): any scroll up leaves; a content or window size change alone doesn't.
+    mutating func updateTop(_ minY: CGFloat, scrolledUp: Bool? = nil) -> Bool {
+        let nearLatest = minY >= -24
+        isFollowing = scrolledUp.map { minY >= -1 || !$0 && (isFollowing || nearLatest) } ?? nearLatest
         guard isFollowing, hasPendingUpdates else { return false }
         hasPendingUpdates = false
         return true

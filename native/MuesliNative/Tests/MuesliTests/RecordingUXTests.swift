@@ -167,15 +167,16 @@ struct RecordingUXTests {
             #expect(presentation.transcript == input.transcript)
             #expect(atBottom())
         }
-        // A slow scroll up leaves, and the next caption doesn't pull the reader back.
-        for _ in 0..<40 {
+        // Even a small, slow scroll up leaves, and the next caption doesn't pull the reader back.
+        for _ in 0..<10 {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY - 1))
             try await Task.sleep(for: .milliseconds(5))
         }
         let reading = scroll.contentView.bounds.minY
         input.transcript += "\n[01:03] You: Later caption."
         try await settle()
-        #expect(abs(scroll.contentView.bounds.minY - reading) < 1 && !atBottom())
+        #expect(presentation.transcript == input.transcript)
+        #expect(abs(scroll.contentView.bounds.minY - reading) < 1)
     }
 
     @MainActor
