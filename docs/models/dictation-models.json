@@ -69,19 +69,19 @@
     },
     {
       "slot": "Muesli-HQ/muesli-pro-asr-v1-mlx-8bit",
-      "version": "Muesli Pro ASR",
-      "sequence": 1,
+      "version": "Muesli Pro ASR v2",
+      "sequence": 2,
       "runtime": "muesli-pro-metal4",
-      "repo": "Muesli-HQ/muesli-pro-asr-v1-metal-q8",
-      "revision": "238d5fe9677c49c6a971d067ae0cc3e7171cf356",
+      "repo": "Muesli-HQ/muesli-pro-asr-v2-metal-q8",
+      "revision": "16a35862598eb0cb99fdf6f68bca756ebb5b5f1f",
       "minimum_app_version": "0.8.7",
       "minimum_macos_version": 26,
-      "notes": "Native Metal 4 engine — faster dictation and 5× lower RAM (~500 MB vs ~2.5 GB) with identical accuracy (macOS 26+).",
+      "notes": "Higher accuracy in noisy environments, plus improved casual self-corrections, coding terms, lists, and global English emails/currencies (Metal 4, macOS 26+).",
       "files": [
         {
           "path": "weights.bin",
           "size": 1732804608,
-          "sha256": "82148c31ce556b87706702135554308d7464ab6085c1df88dd97923517dfa48a"
+          "sha256": "314cf38496a80f59fe24c0c8a6e35d4cc621e2a532e5df87cc35d9c2d274042c"
         },
         {
           "path": "index.json",
@@ -102,19 +102,19 @@
     },
     {
       "slot": "Muesli-HQ/muesli-lite-asr-v1-mlx-4bit",
-      "version": "Muesli Lite",
-      "sequence": 1,
+      "version": "Muesli Lite v2",
+      "sequence": 2,
       "runtime": "muesli-pro-metal4",
-      "repo": "Muesli-HQ/muesli-lite-asr-v1-metal-q4",
-      "revision": "37dc1995272658c42c59e2066adf24b6bdd38a0d",
+      "repo": "Muesli-HQ/muesli-lite-asr-v2-metal-q4",
+      "revision": "31bf996c58091e5050e831e903bd0028d5f2cadc",
       "minimum_app_version": "0.8.7",
       "minimum_macos_version": 26,
-      "notes": "Native Metal 4 engine — ~1.7× faster dictation and ~3× lower RAM (~580 MB) with identical accuracy (macOS 26+).",
+      "notes": "Higher accuracy in noisy environments, plus improved casual self-corrections, coding terms, lists, and global English emails/currencies in a compact ~1 GB Metal 4 bundle (macOS 26+).",
       "files": [
         {
           "path": "weights.bin",
           "size": 973799424,
-          "sha256": "da632c9e5ec01946dc98107a927e5479e6768deb2765aa36fcf3ffc09cd7e360"
+          "sha256": "0bfce240cfcc441370f42a1786ebecd07ebbd2d3d68b8dd7d452904cc3993ad9"
         },
         {
           "path": "index.json",
