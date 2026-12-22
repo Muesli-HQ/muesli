@@ -1197,7 +1197,8 @@ struct FloatingIndicatorPointerInteractionTests {
         controller.testingPermissionSnapshot = .init(microphone: true, accessibility: false,
             inputMonitoring: false, systemAudio: false, screenRecording: false)
         controller.testingIndicator.presentsWindows = false
-        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        var completedDictations = 0
+        controller.dictationTestCallback = { _ in completedDictations += 1 } // Synthetic admission; never pastes.
         await controller.transcriptionCoordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
             .init(text: "Synthetic note.", segments: [])
         })
@@ -1225,7 +1226,11 @@ struct FloatingIndicatorPointerInteractionTests {
         indicator.handleClick(atX: 89)
         #expect(try await Self.waitUntil { recorder.stopCalls == 1 })
         #expect(!indicator.isToggleDictation)
-        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+        // Test mode drops the recording pill to .idle on stop before the audio session
+        // finishes retiring and clears pendingDictationStopSessionID; wait for completion.
+        #expect(try await Self.waitUntil {
+            completedDictations == 1 && !manager.hasActiveSession && controller.appState.dictationState == .idle
+        })
 
         // Escape on a hands-free take clears its controls, so the next held
         // press prepares at the held width.
@@ -1233,14 +1238,14 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(try await Self.waitUntil { controller.appState.dictationState == .recording })
         #expect(indicator.isToggleDictation)
         controller.testingDictationAction("cancel")
-        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+        #expect(try await Self.waitUntil { !manager.hasActiveSession && controller.appState.dictationState == .idle })
         #expect(!indicator.isToggleDictation, "Cancel leaves no hands-free flag behind")
         // So does a meeting that ends the take as it starts.
         controller.toggleVoiceNoteRecording()
         #expect(try await Self.waitUntil { controller.appState.dictationState == .recording })
         #expect(indicator.isToggleDictation)
         controller.testingDictationAction("meeting-restart")
-        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+        #expect(try await Self.waitUntil { !manager.hasActiveSession && controller.appState.dictationState == .idle })
         #expect(!indicator.isToggleDictation, "A meeting start leaves no hands-free flag behind")
 
         // A later held take never inherits hands-free controls, even from a
@@ -1250,7 +1255,9 @@ struct FloatingIndicatorPointerInteractionTests {
         #expect(try await Self.waitUntil { controller.appState.dictationState == .recording })
         #expect(!indicator.isToggleDictation)
         controller.testingDictationAction("stop")
-        #expect(try await Self.waitUntil { controller.appState.dictationState == .idle })
+        #expect(try await Self.waitUntil {
+            completedDictations == 2 && !manager.hasActiveSession && controller.appState.dictationState == .idle
+        })
 
         // Latency lines land in this test's folder, never the real app's.
         let latencyLog = directory.appendingPathComponent("dictation-latency.log")
@@ -1283,7 +1290,8 @@ struct FloatingIndicatorPointerInteractionTests {
             dictationStore: store, configStore: configStore, audioDuckingController: FakeDuckingManager(),
             dictationAudioRoutingController: route, downloadedBackendOptions: { [] })
         controller.testingIndicator.presentsWindows = false
-        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        var completedDictations = 0
+        controller.dictationTestCallback = { _ in completedDictations += 1 } // Synthetic admission; never pastes.
         let recorder = FakeDictationRecorder()
         let manager = DictationAudioSessionManager(recorder: recorder, duckingController: FakeDuckingManager(),
             routingController: route, queue: DispatchQueue(label: "arm.manager"),
@@ -1381,7 +1389,8 @@ struct FloatingIndicatorPointerInteractionTests {
         controller.testingPermissionSnapshot = .init(microphone: true, accessibility: false,
             inputMonitoring: false, systemAudio: false, screenRecording: false)
         controller.testingIndicator.presentsWindows = false
-        controller.dictationTestCallback = { _ in } // Synthetic admission; never pastes.
+        var completedDictations = 0
+        controller.dictationTestCallback = { _ in completedDictations += 1 } // Synthetic admission; never pastes.
         await controller.transcriptionCoordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
             try await Task.sleep(for: .seconds(1))
             return .init(text: "Synthetic note.", segments: [])
