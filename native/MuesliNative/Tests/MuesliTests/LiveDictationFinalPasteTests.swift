@@ -650,31 +650,40 @@ struct LiveDictationFinalPasteTests {
         #expect(fake.diagnostics.contains("canvas_paste_command_revoked"))
     }
 
-    @Test("boundedTargetCommand timeout does not block on a stalled canDispatch check")
+    @Test("boundedTargetCommand revocation does not block on a stalled canDispatch check")
     func boundedTargetCommandTimeoutDoesNotBlockOnStalledCanDispatch() async {
         let entered = AsyncStream<Void>.makeStream()
         let release = DispatchSemaphore(value: 0)
         let workerFinished = AsyncStream<Bool>.makeStream()
-        let result = await Paste.boundedTargetCommand(
-            timeout: .milliseconds(50),
-            canDispatch: {
-                entered.continuation.yield()
-                release.wait()
-                return true
-            },
-            operation: { tryBeginPress in
-                let allowed = tryBeginPress()
-                workerFinished.continuation.yield(allowed)
-                return allowed ? .performed : .revoked
-            }
-        )
-        #expect(result == .revoked)
+        let task = Task {
+            await Paste.boundedTargetCommand(
+                timeout: .seconds(5),
+                canDispatch: {
+                    entered.continuation.yield()
+                    release.wait()
+                    return true
+                },
+                operation: { tryBeginPress in
+                    defer { entered.continuation.finish() }
+                    let allowed = tryBeginPress()
+                    workerFinished.continuation.yield(allowed)
+                    workerFinished.continuation.finish()
+                    return allowed ? .performed : .revoked
+                }
+            )
+        }
         var enteredIter = entered.stream.makeAsyncIterator()
-        _ = await enteredIter.next()
+        let didEnter = await enteredIter.next() != nil
+        #expect(didEnter)
+        // Timeout and cancellation both invoke gate.revokeAndResolve();
+        // revoking only after entry guarantees we test the stalled IPC path deterministically.
+        task.cancel()
+        let result = await task.value
+        #expect(result == .revoked)
         release.signal()
         var workerIter = workerFinished.stream.makeAsyncIterator()
-        let allowedAfterTimeout = await workerIter.next()
-        #expect(allowedAfterTimeout == false)
+        let allowedAfterRevoke = await workerIter.next()
+        #expect(allowedAfterRevoke == false)
     }
 
     @Test("boundedTargetCommand cancellation revokes before press and returns uncertain after press")
