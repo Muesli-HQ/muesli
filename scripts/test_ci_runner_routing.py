@@ -2,17 +2,21 @@
 """Exercise the actual runs-on expressions without installing CI dependencies."""
 import ast
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = {
-    'ci.yml': 9,
+    'ci.yml': 7,
     'ci-build-cache-experiment.yml': 2,
     'claude-code-review.yml': 2,
     'claude.yml': 1,
-    'openhands-resolver.yml': 1,
     'update-download-link.yml': 1,
 }
 
@@ -59,8 +63,12 @@ def evaluate(expression, context):
             args = [visit(arg) for arg in node.args]
             if node.func.id == 'contains' and len(args) == 2:
                 return any(str(value).casefold() == str(args[1]).casefold() for value in args[0])
+            if node.func.id == 'startsWith' and len(args) == 2:
+                return str(args[0]).casefold().startswith(str(args[1]).casefold())
             if node.func.id == 'always' and not args:
                 return True
+            if node.func.id == 'cancelled' and not args:
+                return bool(context.get('_cancelled', False))
             if node.func.id == 'format':
                 return args[0].format(*args[1:])
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
@@ -74,10 +82,14 @@ def evaluate(expression, context):
 
 
 def context(event='pull_request', actor='pHequals7', labels=(), ref='refs/pull/698/merge',
-            warm=False, action='synchronize', changed_label='ci:blacksmith', author='pHequals7'):
+            warm=False, action='synchronize', changed_label='ci:blacksmith', author='pHequals7',
+            head_repo='Muesli-HQ/muesli', draft=False):
     return {'github': {'repository': 'Muesli-HQ/muesli', 'event_name': event, 'actor': actor,
                        'ref': ref, 'run_id': 123, 'event': {'action': action, 'label': {'name': changed_label},
-                       'pull_request': {'user': {'login': author}, 'labels': [{'name': l} for l in labels]}}},
+                       'pull_request': {'draft': draft,
+                                        'user': {'login': author},
+                                        'head': {'repo': {'full_name': head_repo}},
+                                        'labels': [{'name': l} for l in labels]}}},
             'inputs': {'warm_blacksmith_cache': warm}}
 
 
@@ -156,7 +168,7 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertIn('WARM_ALLOWED: ${{ ' + warm + ' }}', validation)
         self.assertIn('"$CACHE_DISABLED" == "true"', validation)
         self.assertIn('exit 1', validation)
-        for name in ('test_shards', 'ai-elements', 'cli-smoke', 'update-flow'):
+        for name in ('test_shards', 'update-flow'):
             condition = re.search(r'^    if: (.+)$', self.job(name), re.M)[1]
             for warm_mode in ('true', 'false'):
                 ctx = {'needs': {'changes': {'outputs': {'native_or_packaging': 'true', 'full_ci': 'true', 'warm_blacksmith_cache': warm_mode}}}}
@@ -171,9 +183,9 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertEqual(normal, 'ci-refs/pull/698/merge')
         gate_name = re.search(r'^    name: (.+)$', self.job('ci-gate'), re.M)[1]
         for action in ('labeled', 'unlabeled', 'synchronize'):
-            for label in ('ci:blacksmith', 'self-host', 'bug'):
+            for label in ('ci:blacksmith', 'self-host', 'ci:release-check', 'bug'):
                 ctx = context(action=action, changed_label=label)
-                relevant = action == 'synchronize' or label in ('ci:blacksmith', 'self-host')
+                relevant = action == 'synchronize' or label in ('ci:blacksmith', 'self-host', 'ci:release-check')
                 for job in ('changes', 'classifier-tests', 'ci-gate'):
                     condition = re.search(r'^    if: >-\n((?:      .+\n)+)', self.job(job), re.M)[1]
                     self.assertEqual(bool(evaluate(' '.join(condition.split()), ctx)), relevant)
@@ -208,6 +220,275 @@ class RunnerRoutingTests(unittest.TestCase):
                 target = target[key]
             target[path[-1]] = value
             self.assertFalse(evaluate(expression, case), path)
+
+    def test_private_mac_merge_queue_requires_enabled_toggle_and_trusted_ref(self):
+        ctx = context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-899-abc')
+        ctx['vars'] = {'M5_CI_ENABLED': 'true', 'M5_MERGE_QUEUE_ENABLED': 'true'}
+        ctx['github']['triggering_actor'] = 'pHequals7'
+        expression = self.expression('self_host')
+        self.assertTrue(evaluate(expression, ctx))
+        for path, value in [
+            (('vars', 'M5_MERGE_QUEUE_ENABLED'), 'false'),
+            (('vars', 'M5_MERGE_QUEUE_ENABLED'), None),
+            (('vars', 'M5_CI_ENABLED'), 'false'),
+            (('github', 'event_name'), 'push'),
+            (('github', 'ref'), 'refs/heads/gh-readonly-queue/other/pr-1'),
+            (('github', 'ref'), 'refs/heads/main'),
+            (('github', 'actor'), 'contributor'),
+            (('github', 'triggering_actor'), 'contributor'),
+            (('github', 'repository'), 'fork/muesli'),
+        ]:
+            case = deepcopy(ctx)
+            target = case
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            self.assertFalse(evaluate(expression, case), path)
+
+        def parse_if(job_name):
+            job = self.job(job_name)
+            multiline = re.search(r'^    if: >-\n((?:      .+\n)+)', job, re.M)
+            if multiline:
+                return ' '.join(multiline[1].split())
+            return re.search(r'^    if: (.+)$', job, re.M)[1]
+
+        m5_if = parse_if('m5-tests')
+        build_if = parse_if('build_release')
+        test_if = parse_if('test_shards')
+        native_ctx = {'needs': {'changes': {'outputs': {
+            'self_host': 'true', 'native_or_packaging': 'true', 'release_check': 'true', 'warm_blacksmith_cache': 'false',
+        }}}}
+        docs_ctx = {'needs': {'changes': {'outputs': {
+            'self_host': 'true', 'native_or_packaging': 'false', 'release_check': 'true', 'warm_blacksmith_cache': 'false',
+        }}}}
+        self.assertTrue(evaluate(m5_if, native_ctx))
+        self.assertFalse(evaluate(build_if, native_ctx))
+        self.assertFalse(evaluate(test_if, native_ctx))
+        self.assertFalse(evaluate(m5_if, docs_ctx))
+        self.assertFalse(evaluate(build_if, docs_ctx))
+        self.assertFalse(evaluate(test_if, docs_ctx))
+
+    def test_hosted_prs_consolidate_macos_checks_and_gate_release_builds(self):
+        self.assertIn('  merge_group:\n    types: [checks_requested]\n', self.workflow)
+        release_check = self.expression('release_check')
+        cases = [
+            ('ordinary ready PR', context(), False),
+            ('ordinary draft PR', context(draft=True), False),
+            ('ready PR with ci:release-check', context(labels=['ci:release-check']), True),
+            ('draft PR with ci:release-check', context(labels=['ci:release-check'], draft=True), False),
+            ('community ready PR with ci:release-check', context(actor='contributor', author='contributor', head_repo='contributor/muesli', labels=['ci:release-check']), True),
+            ('push to main', context(event='push', ref='refs/heads/main'), True),
+            ('merge_group batch', context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-1'), True),
+            ('manual dispatch', context(event='workflow_dispatch', ref='refs/heads/main'), True),
+        ]
+        for label, ctx, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(bool(evaluate(release_check, ctx)), expected)
+
+        # Standalone ai-elements, cli-smoke, and community_macos_checks jobs
+        # are folded into test_shards so hosted PRs request at most one macos-26 VM.
+        for removed in ('ai-elements', 'cli-smoke', 'community_macos_checks'):
+            self.assertIsNone(re.search(r'^  ' + re.escape(removed) + r':\n', self.workflow, re.M), removed)
+
+        test_job = self.job('test_shards')
+        self.assertIn('echo "MUESLI_SWIFTPM_SCRATCH_PATH=${RUNNER_TEMP}/muesli-spm-debug" >> "$GITHUB_ENV"', test_job)
+        self.assertIn('MUESLI_SWIFTPM_BUILD_SYSTEM: native', test_job)
+        self.assertIn('./scripts/test_packaged_cli.sh', test_job)
+        self.assertIn('swift test --package-path native/AIElementsSwift', test_job)
+        self.assertLess(
+            test_job.index('./scripts/test_packaged_cli.sh'),
+            test_job.index('python3 native/AIElementsSwift/Scripts/generate_icons.py'),
+        )
+
+        build_if = ' '.join(re.search(r'^    if: >-\n((?:      .+\n)+)', self.job('build_release'), re.M)[1].split())
+        for self_host in ('true', 'false'):
+            for release_flag in ('true', 'false'):
+                ctx = {'needs': {'changes': {'outputs': {
+                    'self_host': self_host,
+                    'native_or_packaging': 'true',
+                    'release_check': release_flag,
+                }}}}
+                self.assertEqual(
+                    bool(evaluate(build_if, ctx)),
+                    self_host == 'false' and release_flag == 'true',
+                )
+
+        gate = self.job('ci-gate')
+        self.assertIn('RELEASE_REQUIRED:', gate)
+        self.assertIn('TEST_SHARDS_REQUIRED:', gate)
+        self.assertIn('needs.changes.outputs.release_check == \'true\'', gate)
+        self.assertIn('needs.test_shards.result', gate)
+
+    def test_merge_group_classifies_base_to_head_and_fails_closed(self):
+        changes_job = self.job('changes')
+        step_match = re.search(
+            r'      - name: Classify changed files\n'
+            r'        id: classify\n'
+            r'        env:\n((?:          .+\n)+)'
+            r'        run: \|\n((?:(?:          .*)?\n)+)',
+            changes_job,
+        )
+        self.assertIsNotNone(step_match, 'Classify changed files step should bind env vars and run script')
+        env_block, run_block = step_match[1], step_match[2]
+        self.assertIn('MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}', env_block)
+        self.assertIn('MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}', env_block)
+        script = textwrap.dedent(run_block)
+        self.assertIn('./scripts/classify_changed_files.sh', script)
+
+        def parse_if(job_name):
+            job = self.job(job_name)
+            multiline = re.search(r'^    if: >-\n((?:      .+\n)+)', job, re.M)
+            if multiline:
+                return ' '.join(multiline[1].split())
+            return re.search(r'^    if: (.+)$', job, re.M)[1]
+
+        build_if = parse_if('build_release')
+        test_if = parse_if('test_shards')
+        update_if = parse_if('update-flow')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            scripts_dir = repo / 'scripts'
+            scripts_dir.mkdir()
+            shutil.copy2(ROOT / 'scripts/classify_changed_files.sh', scripts_dir / 'classify_changed_files.sh')
+
+            def git(*args):
+                return subprocess.run(
+                    ['git', *args],
+                    cwd=repo,
+                    check=True,
+                    text=True,
+                    capture_output=True,
+                ).stdout.strip()
+
+            git('init', '-q')
+            git('config', 'user.name', 'Test')
+            git('config', 'user.email', 'test@example.com')
+
+            def commit(rel_path, content, message):
+                target = repo / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                git('add', rel_path)
+                git('commit', '-q', '-m', message)
+                return git('rev-parse', 'HEAD')
+
+            base_sha = commit('README.md', 'base\n', 'base')
+            docs_sha = commit('README.md', 'docs update\n', 'docs only')
+            mixed_sha = commit('native/MuesliNative/Sources/App.swift', 'struct App {}\n', 'code change')
+            (repo / 'docs').mkdir(exist_ok=True)
+            git('mv', 'native/MuesliNative/Sources/App.swift', 'docs/moved-app.txt')
+            git('commit', '-q', '-m', 'move source into docs')
+            renamed_source_sha = git('rev-parse', 'HEAD')
+
+            git('checkout', '-q', base_sha)
+            metadata_sha = commit('docs/appcast.xml', '<rss/>\n', 'metadata only')
+            git('mv', 'docs/appcast.xml', 'docs/archived-appcast.txt')
+            git('commit', '-q', '-m', 'move appcast to generic docs path')
+            renamed_appcast_sha = git('rev-parse', 'HEAD')
+
+            git('checkout', '-q', base_sha)
+            model_catalog_sha = commit('docs/models/cleanup-models.json', '{}\n', 'cleanup model catalog')
+
+            def run_classify(event_name, **extra_env):
+                output_file = repo / 'github_output.txt'
+                output_file.write_text('')
+                env = {
+                    **os.environ,
+                    'GITHUB_OUTPUT': str(output_file),
+                    'EVENT_NAME': event_name,
+                    'PR_BASE_SHA': '',
+                    'PR_HEAD_SHA': '',
+                    'MERGE_GROUP_BASE_SHA': '',
+                    'MERGE_GROUP_HEAD_SHA': '',
+                    'PUSH_BEFORE_SHA': '',
+                    'PUSH_HEAD_SHA': '',
+                    **extra_env,
+                }
+                subprocess.run(['bash', '-e', '-c', script], cwd=repo, env=env, check=True, text=True, capture_output=True)
+                return dict(line.split('=', 1) for line in output_file.read_text().splitlines() if '=' in line)
+
+            def evaluate_jobs(outputs):
+                ctx = {'needs': {'changes': {'outputs': {
+                    'self_host': 'false',
+                    'release_check': 'true',
+                    'warm_blacksmith_cache': 'false',
+                    **outputs,
+                }}}}
+                return (
+                    bool(evaluate(build_if, ctx)),
+                    bool(evaluate(test_if, ctx)),
+                    bool(evaluate(update_if, ctx)),
+                )
+
+            docs_out = run_classify('merge_group', MERGE_GROUP_BASE_SHA=base_sha, MERGE_GROUP_HEAD_SHA=docs_sha)
+            self.assertEqual(docs_out['docs_only'], 'true')
+            self.assertEqual(docs_out['native_or_packaging'], 'false')
+            self.assertEqual(docs_out['full_ci'], 'false')
+            self.assertEqual(evaluate_jobs(docs_out), (False, False, False))
+
+            metadata_out = run_classify('merge_group', MERGE_GROUP_BASE_SHA=base_sha, MERGE_GROUP_HEAD_SHA=metadata_sha)
+            self.assertEqual(metadata_out['native_or_packaging'], 'false')
+            self.assertEqual(metadata_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(metadata_out), (False, False, True))
+
+            mixed_out = run_classify('merge_group', MERGE_GROUP_BASE_SHA=base_sha, MERGE_GROUP_HEAD_SHA=mixed_sha)
+            self.assertEqual(mixed_out['native_or_packaging'], 'true')
+            self.assertEqual(mixed_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(mixed_out), (True, True, True))
+
+            renamed_source_out = run_classify(
+                'merge_group',
+                MERGE_GROUP_BASE_SHA=mixed_sha,
+                MERGE_GROUP_HEAD_SHA=renamed_source_sha,
+            )
+            self.assertEqual(renamed_source_out['app_source'], 'true')
+            self.assertEqual(renamed_source_out['native_or_packaging'], 'true')
+            self.assertEqual(evaluate_jobs(renamed_source_out), (True, True, True))
+
+            renamed_appcast_out = run_classify(
+                'merge_group',
+                MERGE_GROUP_BASE_SHA=metadata_sha,
+                MERGE_GROUP_HEAD_SHA=renamed_appcast_sha,
+            )
+            self.assertEqual(renamed_appcast_out['release_surface'], 'true')
+            self.assertEqual(renamed_appcast_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(renamed_appcast_out), (False, False, True))
+
+            catalog_out = run_classify(
+                'merge_group',
+                MERGE_GROUP_BASE_SHA=base_sha,
+                MERGE_GROUP_HEAD_SHA=model_catalog_sha,
+            )
+            self.assertEqual(catalog_out['native_or_packaging'], 'true')
+            self.assertEqual(catalog_out['full_ci'], 'true')
+            self.assertEqual(evaluate_jobs(catalog_out), (True, True, True))
+
+            zero_sha = '0' * 40
+            fail_closed_cases = [
+                ('missing base_sha', {'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('zero base_sha', {'MERGE_GROUP_BASE_SHA': zero_sha, 'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('missing head_sha', {'MERGE_GROUP_BASE_SHA': base_sha}),
+                ('zero head_sha', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': zero_sha}),
+                ('flag-like base_sha', {'MERGE_GROUP_BASE_SHA': '--stat', 'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('ref-like head_sha', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': 'HEAD'}),
+                ('invalid sha', {'MERGE_GROUP_BASE_SHA': 'deadbeef' * 5, 'MERGE_GROUP_HEAD_SHA': docs_sha}),
+                ('empty diff', {'MERGE_GROUP_BASE_SHA': base_sha, 'MERGE_GROUP_HEAD_SHA': base_sha}),
+            ]
+            for label, extra in fail_closed_cases:
+                with self.subTest(case=label):
+                    out = run_classify('merge_group', **extra)
+                    self.assertEqual(out['unknown'], 'true')
+                    self.assertEqual(out['native_or_packaging'], 'true')
+                    self.assertEqual(out['full_ci'], 'true')
+                    self.assertEqual(evaluate_jobs(out), (True, True, True))
+
+            dispatch_out = run_classify('workflow_dispatch')
+            self.assertEqual(dispatch_out['unknown'], 'true')
+            self.assertEqual(dispatch_out['native_or_packaging'], 'true')
+            self.assertEqual(evaluate_jobs(dispatch_out), (True, True, True))
+
+        self.assertIn('UPDATE_FLOW_REQUIRED:', self.job('ci-gate'))
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)

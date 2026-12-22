@@ -87,6 +87,58 @@ struct MeetingNotificationControllerTests {
         #expect(!controller.isVisible)
     }
 
+    @Test("Summary failures show error pill or notch notification and open the saved meeting", arguments: [true, false])
+    @MainActor
+    func summaryFailureNotificationPlacement(atNotch: Bool) throws {
+        _ = NSApplication.shared
+        var panel: NSPanel?
+        let controller = MeetingNotificationController { panel = $0 }
+        defer { controller.close() }
+        var openedID: Int64?
+        let failure = PendingMeetingCompletionNotification(
+            meetingID: 99,
+            title: "Design review",
+            summaryError: "Gemini summary failed (HTTP 429): Quota exceeded."
+        )
+        #expect(controller.showCompletion(failure, atNotch: atNotch, onViewNotes: { openedID = $0 }, onClose: {}))
+        let content = try #require(panel?.contentView)
+        let surface = try #require(atNotch ? content : content.subviews.first)
+        let labels = surface.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        #expect(labels.contains("Summary failed"))
+        if atNotch {
+            let screen = try #require(NSScreen.main)
+            let geometry = try #require(NotchIndicatorController.geometry(for: screen))
+            let frame = try #require(panel?.frame)
+            #expect(abs(frame.midX - geometry.cutout.midX) <= 1)
+            #expect(content.toolTip?.contains("Quota exceeded.") == true)
+        } else {
+            #expect(labels.contains("Gemini summary failed (HTTP 429): Quota exceeded."))
+            let iconView = try #require(surface.subviews.compactMap { $0 as? NSImageView }.first)
+            #expect(iconView.contentTintColor != .white)
+        }
+        let button = try #require(surface.subviews.compactMap { $0 as? NSButton }.first { $0.title == "View Notes" })
+        #expect(button.sendAction(button.action, to: button.target))
+        #expect(openedID == failure.meetingID)
+        #expect(!controller.isVisible)
+    }
+
+    @Test("notificationFailureMessage collapses whitespace and truncates overly long errors")
+    func notificationFailureMessageFormatting() {
+        let notConfigured = MeetingSummaryClient.notificationFailureMessage(
+            for: MeetingSummaryError.notConfigured(backend: "Gemini")
+        )
+        #expect(notConfigured.contains("Gemini"))
+        #expect(!notConfigured.contains("\n"))
+
+        let longDetail = String(repeating: "rate limit ", count: 30)
+        let formatted = MeetingSummaryClient.notificationFailureMessage(
+            for: MeetingSummaryError.backendFailed(backend: "OpenAI", statusCode: 429, message: "\n  \(longDetail)\n")
+        )
+        #expect(!formatted.contains("\n"))
+        #expect(formatted.count <= 140)
+        #expect(formatted.hasSuffix("…"))
+    }
+
     @Test("A notes notification sits below expanded notch content")
     @MainActor
     func notesBelowExpandedNotch() throws {

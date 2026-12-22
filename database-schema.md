@@ -28,7 +28,10 @@ Personal dictionary entries live in the app configuration under `custom_words`. 
 The optional `aliases` string array lists additional spoken forms for an entry.
 Entries store `kind` as `vocabulary` or `shortcut`. Missing or unrecognized kinds use the legacy default (vocabulary, or shortcut for an empty replacement). Unreadable entries in local config are skipped individually. When a legacy pair has a different nonempty replacement, the replacement is the preferred spelling and its source is an exact alias. Pairs for the same preferred word are grouped on load. For potential shortcut expansions, grouping and import preserve the exact output, including capitalization, indentation and trailing newlines. A legacy empty replacement remains an exact deletion shortcut. An explicit shortcut retains its kind regardless of its text. Only vocabulary uses `matching_threshold` (default 0.85). Missing or malformed alias lists decode as an empty list. An absent `replacement` emits the preferred
 word itself, while an explicit replacement (including an empty string) retains
-its existing meaning. Portable dictionary JSON uses the same fields without IDs.
+its existing meaning. Entries imported from another dictation app store an
+optional `import_source` display label (for example, `"Wispr Flow"`), decoded
+as `nil` when absent in older configurations or manually created entries.
+Portable dictionary JSON uses the same fields without IDs.
 
 The app scans legacy pairs without `kind` once, before grouping, for replacements containing whitespace, email addresses, URLs with a host, or bare domains (including ones with a path). The replacement alone determines eligibility, so a domain-to-domain spelling correction is also offered for review. Pairs stay in Words until the user chooses Add to Shortcuts. `shortcut_upgrade_suggestions` in local config holds the pending trigger, expansion, vocabulary entry ID, and whether grouping created that entry. Malformed review items are skipped individually. An empty array records completion. Each decision saves the remaining queue and dictionary together. Portable dictionary exports contain only entries. Later imports and newly saved aliases do not start an upgrade review.
 
@@ -265,6 +268,16 @@ preserves this acknowledgement. It is local-only and does not enter SQLite,
 CloudKit, telemetry, transcripts or exports. Complete terms ship as resources;
 see [MedASR setup](docs/medasr.md).
 
+### External app import reminders outside SQLite
+
+`GranolaImportReminder` owns `granola-import-reminder.json` inside the active
+app's Application Support directory (`Muesli` or the active dev lane). When a
+user with Granola detected chooses **I’ll do this later**, it writes a JSON
+object containing ISO-8601 `scheduledAt` and `dueAt` timestamps atomically.
+Malformed files are cleared on load, and the reminder is deleted once delivered,
+dismissed, imported, or if Granola is no longer detected. It is local-only and
+does not enter SQLite, CloudKit, telemetry, exports, or CLI output.
+
 ## Storage rules at a glance
 
 - SQLite foreign keys are enabled, the journal mode is WAL, and connections use
@@ -302,7 +315,9 @@ erDiagram
     meeting_folders ||--o{ meetings : "organizes"
     meetings ||--o{ meetings : "has follow-ups"
     meetings ||--o{ meeting_participants : "has local people"
+    meetings ||--o{ meeting_speaker_attributions : "has local speaker attributions"
     meeting_people ||--o{ meeting_participants : "participates"
+    meeting_people ||--o{ meeting_speaker_attributions : "attributed speaker"
     meeting_people ||--o{ meeting_person_identifiers : "has source identifiers"
     meeting_people ||--o{ meeting_person_emails : "has sourced email addresses"
     meetings ||--o{ meeting_transcript_checkpoints : "has live checkpoints"
@@ -444,6 +459,7 @@ it does not alter sync state or infer a device from unrelated imported meetings.
 | `meeting_people_merges` | Confirmed person merges and undo state | `id`; ordered for reversal | Local-only |
 | `meeting_people_merge_identifiers`, `meeting_people_merge_emails`, `meeting_people_merge_participants` | Original ownership needed to reverse a confirmed merge | Merge ID and respective source keys | Local-only |
 | `meeting_participant_suggestions` | Reviewable AI candidate name and quoted transcript or manual-note evidence, source fingerprint, and review state | Meeting, fingerprint and candidate name; cascades with its meeting | Local-only |
+| `meeting_speaker_attributions` | Local-only speaker attribution provenance (`manual`, `ocrActiveSpeaker`, `oneOnOneRoster`), confidence, optional `person_id`, and remembered rejected names | `(meeting_id, speaker_key)`; cascades with its meeting, clears on tombstone, and sets `person_id` to `NULL` if person is deleted | Local-only |
 | `meeting_transcript_checkpoints` | Incremental live transcript recovery segments | `id`; cascades with its meeting | Local-only |
 | `meeting_resume_snapshots` | Safety copy used while resuming a finished meeting | One row per `meeting_id`; cascades with its meeting | Local-only |
 
@@ -467,8 +483,9 @@ and maintained by database triggers. Keep that index consistent when adding new
 mutation paths.
 
 The `source` column distinguishes `calendar` from `manual` meeting rows. Removing
-a calendar attendee sets `is_suppressed` so a later EventKit refresh does not make
-that row visible again; removing a manually added Contact deletes its row. Only
+a calendar attendee or OCR-discovered (`ocr:`) attendee sets `is_suppressed` so a
+later EventKit refresh or summary regeneration does not make that row visible
+again; removing a manually added Contact deletes its row. Only
 unsuppressed associations on undeleted meetings are shown in People or related
 meetings. Clearing meetings also clears local people, identifiers and emails.
 Deleting an individual meeting removes its participant snapshots and suggestions,
@@ -484,6 +501,22 @@ Suggestion generation is explicit and uses the configured meeting AI provider.
 Candidates remain separate from participants until confirmed. Source text changes
 and meeting deletion remove suggestions; a transaction checks the source fingerprint
 again when the user acts. Dismissed candidates remain dismissed for unchanged source.
+
+`meeting_speaker_attributions` stores local-only provenance for speaker labels in
+`meetings.raw_transcript`: `speaker_key`, `display_name`, `source` (`manual`,
+`ocrActiveSpeaker`, or `oneOnOneRoster`), `confidence`, optional `person_id`
+(`TEXT REFERENCES meeting_people(id) ON DELETE SET NULL`), `rejected_names_json`
+(JSON array of user-rejected names that automatic resolution must not reapply),
+and `updated_at`. Manual renames and attribution rejections (`renameMeetingSpeaker`,
+`rejectMeetingSpeakerAttribution`) update this table and rewrite `meetings.raw_transcript`
+in a single transaction through `GlobalSearchIndex.stepSourceWrite`, firing FTS,
+Ask Meetings invalidation, suggestion invalidation, and `sync_dirty = 1` automatically.
+The attribution metadata itself is strictly local-only and never enters `SyncTextRecord`,
+CloudKit, telemetry, or CLI exports; only the rewritten speaker labels in
+`meetings.raw_transcript` sync through the existing `SyncTextRecord.text` field.
+Hard deletion cascades via FK, soft deletion/tombstones clear rows via
+`meeting_speaker_attributions_tombstone` and `deleteMeeting`, and `clearMeetings`
+empties the table.
 
 Recording recovery sidecars may also carry an optional pending retention decision.
 System-suspension stops preserve the audio and finalize the meeting before asking;
@@ -700,6 +733,27 @@ Opaque key/value state used by the CloudKit sync engine. Values are binary and
 must be treated as implementation-owned serialization, not application data for
 manual editing.
 
+#### `settings_sync_items`
+
+Outbox and last-known state for iCloud settings sync: dictionary words, spoken
+shortcuts and custom meeting templates (`MuesliSettingsItem` records; contract
+in [docs/icloud-settings-sync.md](docs/icloud-settings-sync.md)).
+
+- Key: `record_name` (`vocabulary-<lowercased UUID>` or `template-<id>`)
+- `item_type` is `vocabulary` or `template`; `payload` is canonical JSON and
+  is NULL for tombstones (`deleted_at` set)
+- `config.json` (`custom_words`, `custom_meeting_templates`) stays the source
+  the app reads. Every `updateConfig` diffs those lists against this table by
+  payload, so unchanged entries are never re-uploaded
+- `needs_projection = 1` marks a newer remote change not yet applied to
+  `config.json`; reconciliation skips those rows so a pending remote item is
+  never mistaken for a local delete
+- Sync bookkeeping: `updated_at`, `sync_dirty`, `cloud_change_tag`,
+  `cloud_system_fields`, `last_synced_at`. Account resets requeue every row
+- Local-only fields such as `import_source` and the default template choice
+  are not in the payload. Words, shortcuts and prompts never enter logs or
+  telemetry
+
 #### `local_migrations`
 
 Records one-time local data migrations that cannot be represented by idempotent
@@ -808,6 +862,12 @@ the selected window for the recording attempt; optional `windowFrame` stores
 its initial bounds. Older targets without these fields remain display captures.
 These fields do not change the database projection or reacquire a window during recovery.
 
+The manifest's existing `video` path identifies the file for playback and sharing.
+When finalization successfully renders saved ink, it points to `annotated.mp4`.
+The original `recording.mp4` remains the source for interrupted capture recovery,
+keyframes and CLI zoom. Unmarked and legacy captures continue to use the original
+video. Both files belong to the same capture bundle.
+
 Timeline reads the local capture rows alongside other activity, ordering and
 paginating them by `created_at`. Transcript search reads the capture manifest;
 the Timeline does not copy transcripts or media into the dictation tables.
@@ -828,6 +888,11 @@ contains default-empty `events`, `inputGaps`, and `keyframes`, plus optional
 `contactSheet`; older manifests decode without these fields. Event coordinates
 are normalized to the selected region or window with a top-left origin; window
 coordinates track its current bounds. Legacy display captures use the display.
+The optional `windowLayouts` array records changes to the window content rectangle
+inside the fixed video frame. Each entry contains `videoMs` from the first video
+frame and a normalized top-left `rect`. Before the first change, or when the
+array is absent, the window fills the frame. This keeps ink and click markers
+aligned with resized windows without changing the stored pointer coordinates.
 Events are tagged
 `click`, `drag`, or `scroll`, with capture-relative millisecond times. Keyframes
 store `index`, decoded capture time `t`, `reason`, relative `file`, optional

@@ -1,4 +1,5 @@
 import Foundation
+import MuesliCore
 
 struct HostedDictationResult: Equatable, Sendable {
     let text: String
@@ -79,6 +80,50 @@ final class OpenRouterHostedDictationSession: HostedDictationSession, @unchecked
     }
 }
 
+final class GeminiHostedDictationSession: HostedDictationSession, @unchecked Sendable {
+    private let configuration: GeminiDictationConfiguration
+    private let client: GeminiTranscriptionClient
+    private let lock = NSLock()
+    private var task: Task<GeminiTranscriptionResult, Error>?
+    private var cancelled = false
+
+    let acceptsLiveAudio = false
+
+    init(
+        configuration: GeminiDictationConfiguration,
+        client: GeminiTranscriptionClient = GeminiTranscriptionClient()
+    ) {
+        self.configuration = configuration
+        self.client = client
+    }
+
+    func append(_: [Float]) {}
+
+    func finish(recordedWAVURL: URL) async throws -> HostedDictationResult {
+        let task = Task { try await client.transcribe(wavURL: recordedWAVURL, configuration: configuration) }
+        lock.withLock {
+            self.task = task
+            if cancelled { task.cancel() }
+        }
+        defer { lock.withLock { self.task = nil } }
+        let result = try await task.value
+        let model = GeminiTranscriptionClient.normalizeModel(configuration.model)
+        return HostedDictationResult(
+            text: result.text,
+            backend: "gemini-stt",
+            model: model,
+            endpoint: GeminiAPISettings.transcriptionEndpointURL(model: model)?.absoluteString
+        )
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            task?.cancel()
+        }
+    }
+}
+
 enum HostedDictationFallbackPolicy {
     static func shouldFallback(
         after error: Error,
@@ -96,6 +141,8 @@ enum HostedDictationActivationPolicy {
     static func blockingMessage(
         provider: DictationProvider,
         openAIAPIKey: String,
+        geminiAPIKey: String = "",
+        geminiModel: String = GeminiTranscriptionClient.defaultModel,
         openRouterAPIKey: String,
         openRouterModel: String,
         requiresTranscript: Bool = true
@@ -108,6 +155,13 @@ enum HostedDictationActivationPolicy {
         case .openAI:
             return openAIAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "OpenAI API key not configured. Add one in Settings → Dictation."
+                : nil
+        case .gemini:
+            if geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Gemini API key not configured. Add one in Settings → Dictation."
+            }
+            return GeminiTranscriptionClient.normalizeModel(geminiModel).isEmpty
+                ? "Choose a Gemini transcription model in Settings → Dictation."
                 : nil
         case .openRouter:
             if openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

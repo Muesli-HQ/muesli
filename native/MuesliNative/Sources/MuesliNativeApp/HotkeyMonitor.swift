@@ -112,8 +112,19 @@ final class HotkeyMonitor {
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    /// A bare Escape while this monitor holds no press or session of its own,
+    /// so its owner can cancel work the hotkey no longer holds. It is heard only
+    /// while the monitor runs, that is, while the dictation hotkey is enabled.
+    var onEscapeWithoutSession: (() -> Void)?
     var onToggleStart: (() -> Void)?
     var onToggleStop: (() -> Void)?
+    /// A clean tap of the target key ended before recording started, and no
+    /// double-tap followed. Clean means no other key, click or scroll anywhere
+    /// from the press until the report. Fires once, usually just before that
+    /// press's `onCancel`. A press that had prepared while double-tap is on has
+    /// already cancelled at release, so it reports after `onCancel`, once the
+    /// double-tap window passes. A hold-to-talk combination reports at release.
+    var onShortTap: (() -> Void)?
     var targetKeyCode: UInt16 = 55
     var doubleTapEnabled: Bool = true
     var combinationActivation: CombinationActivation = .toggle
@@ -136,6 +147,18 @@ final class HotkeyMonitor {
         combinationModifiers != nil && combinationKeyCode != nil
     }
 
+    /// Returns true when `event` matches the currently configured dictation hotkey
+    /// (either a non-modifier combination trigger or a bare key code). Used by
+    /// append-only canvas monitors so pressing the stop hotkey never cancels delivery.
+    func isDictationHotkeyEvent(_ event: NSEvent) -> Bool {
+        if let targetKey = combinationKeyCode, let targetMods = combinationModifiers {
+            let relevant: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+            return event.keyCode == targetKey
+                && event.modifierFlags.intersection(relevant) == targetMods.intersection(relevant)
+        }
+        return event.keyCode == targetKeyCode
+    }
+
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var registeredHotKey: EventHotKeyRef?
@@ -150,6 +173,7 @@ final class HotkeyMonitor {
     private var prepareWorkItem: DispatchWorkItem?
     private var startWorkItem: DispatchWorkItem?
     private var armCancelWorkItem: DispatchWorkItem?
+    private var shortTapWorkItem: DispatchWorkItem?
     private var combinationWorkItem: DispatchWorkItem?
     private var targetKeyDown = false
     private var otherKeyPressed = false
@@ -162,6 +186,13 @@ final class HotkeyMonitor {
     // Double-tap detection
     private var lastTapUpTime: Date?
     private var lastTapWasShort = false
+    /// System-wide input counts when the target key went down.
+    private var tapInputCounts: [UInt32] = []
+    /// Another modifier pressed after the target key went up during a tap report wait.
+    private var interruptedByModifier = false
+    /// A hold-to-talk combination press that can still end as a quick tap: it
+    /// was a fresh press, not the press that stops a hands-free session.
+    private var combinationTapCandidate = false
     private var toggleActive = false
     private var sessionGeneration: UInt64 = 0
 
@@ -170,6 +201,7 @@ final class HotkeyMonitor {
     private var doubleTapWindow: TimeInterval
     private let scheduleAfter: (TimeInterval, DispatchWorkItem) -> Void
     private let now: () -> Date
+    private let inputEventCounts: () -> [UInt32]
     private let registerEvents: (() -> (() -> Void))?
     private var unregisterEvents: (() -> Void)?
 
@@ -181,8 +213,10 @@ final class HotkeyMonitor {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         },
         now: @escaping () -> Date = Date.init,
+        inputEventCounts: @escaping () -> [UInt32] = HotkeyMonitor.systemInputEventCounts,
         registerEvents: (() -> (() -> Void))? = nil
     ) {
+        self.inputEventCounts = inputEventCounts
         self.registerEvents = registerEvents
         self.prepareDelay = prepareDelay
         self.startDelay = startDelay
@@ -394,6 +428,7 @@ final class HotkeyMonitor {
         toggleActive = false
         combinationKeyDown = false
         combinationTriggered = false
+        combinationTapCandidate = false
         lastTapWasShort = false
         lastTapUpTime = nil
     }
@@ -427,6 +462,11 @@ final class HotkeyMonitor {
         // events. They must not look like a second physical key and cancel an
         // Fn/hold hotkey that is currently preparing or recording.
         guard !MuesliSyntheticKeyboardEvent.isMarked(event) else { return false }
+        // Fn counts as held here, unlike in hotkey combinations; Caps Lock does not.
+        if event.type == .keyDown, event.keyCode == 53, !event.isARepeat, !hasPendingOrActiveSession,
+           event.modifierFlags.intersection([.command, .control, .option, .shift, .function]).isEmpty {
+            onEscapeWithoutSession?()
+        }
         if isCombinationMode {
             return handleCombination(event)
         }
@@ -496,6 +536,11 @@ final class HotkeyMonitor {
 
         if type == .flagsChanged, combinationKeyDown,
            HotkeyConfig.supportedCombinationModifiers(from: flags) != targetMods {
+            // Another modifier joining the chord interrupts it: not a clean
+            // tap. Releasing one of the chord's modifiers still ends the press.
+            if !HotkeyConfig.supportedCombinationModifiers(from: flags).isSubset(of: targetMods) {
+                combinationTapCandidate = false
+            }
             if combinationActivation == .pushToTalk {
                 finishCombinationPushToTalk(cancelled: false)
             } else {
@@ -571,6 +616,9 @@ final class HotkeyMonitor {
 
     private func beginCombinationPushToTalk() {
         guard !combinationKeyDown else { return }
+        combinationTapCandidate = !toggleActive
+        tapInputCounts = inputEventCounts()
+        interruptedByModifier = false
         combinationKeyDown = true
         targetKeyDown = true
         otherKeyPressed = false
@@ -587,6 +635,8 @@ final class HotkeyMonitor {
     private func finishCombinationPushToTalk(cancelled: Bool) {
         let wasActive = active
         let wasPrepared = prepared
+        let wasTapCandidate = combinationTapCandidate
+        combinationTapCandidate = false
         combinationKeyDown = false
         targetKeyDown = false
         prepared = false
@@ -596,8 +646,11 @@ final class HotkeyMonitor {
             if wasActive || wasPrepared { onCancel?() }
         } else if wasActive {
             onStop?()
-        } else if wasPrepared {
-            onCancel?()
+        } else {
+            // Released before recording started: a quick tap, reported like the
+            // bare key's, just before the press's cancel.
+            if wasTapCandidate, tapStayedClean { onShortTap?() }
+            if wasPrepared { onCancel?() }
         }
     }
 
@@ -757,9 +810,14 @@ final class HotkeyMonitor {
                     let owesCancellation = armCancelWorkItem != nil
                     armCancelWorkItem?.cancel()
                     armCancelWorkItem = nil
+                    // A new press, double-tap or not, supersedes the last tap's report.
+                    shortTapWorkItem?.cancel()
+                    shortTapWorkItem = nil
                     targetKeyDown = true
                     otherKeyPressed = false
                     prepared = false
+                    tapInputCounts = inputEventCounts()
+                    interruptedByModifier = false
 
                     // If in toggle mode, stop it on next key press
                     if toggleActive {
@@ -835,11 +893,15 @@ final class HotkeyMonitor {
                     onStop?()
                 } else if prepared {
                     prepared = false
+                    if lastTapWasShort {
+                        if doubleTapEnabled { scheduleShortTapReport() } else if tapStayedClean { onShortTap?() }
+                    }
                     onCancel?()
                 } else if wasArmed {
                     if doubleTapEnabled, lastTapWasShort {
                         scheduleArmCancel()
                     } else {
+                        if lastTapWasShort, tapStayedClean { onShortTap?() }
                         onCancel?()
                     }
                 }
@@ -861,6 +923,11 @@ final class HotkeyMonitor {
             } else if wasArmed {
                 onCancel?()
             }
+        } else if !targetKeyDown && !toggleActive && isModifierDown(keyCode: keyCode, flags: flags) {
+            // Another modifier went down after the tap released: not a clean tap.
+            interruptedByModifier = true
+            shortTapWorkItem?.cancel()
+            shortTapWorkItem = nil
         }
     }
 
@@ -879,6 +946,9 @@ final class HotkeyMonitor {
         guard !feedbackReleaseToggle else { return }
         // Escape cancels any active recording
         if keyCode == 53 {
+            // Escape withdraws a quick tap's pending report as well.
+            shortTapWorkItem?.cancel()
+            shortTapWorkItem = nil
             if toggleActive || active || armed || prepared || armCancelWorkItem != nil {
                 cancelCurrentSession()
                 onCancel?()
@@ -954,9 +1024,39 @@ final class HotkeyMonitor {
                   !self.active
             else { return }
             self.armCancelWorkItem = nil
+            // Only a short tap waits out the double-tap window; it reports if it stayed clean.
+            if self.tapStayedClean { self.onShortTap?() }
             self.onCancel?()
         }
         armCancelWorkItem = item
+        scheduleAfter(doubleTapWindow, item)
+    }
+
+    /// Input that interrupts a quick tap. The monitor never sees clicks or scrolls,
+    /// and misses keys where its event tap is blind, so it reads the system's counts.
+    static let shortTapInterruptions: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown,
+                                                       .otherMouseDown, .scrollWheel]
+
+    /// Per-type counts of `shortTapInterruptions` from every source since login.
+    static func systemInputEventCounts() -> [UInt32] {
+        shortTapInterruptions.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
+    }
+
+    /// No key, click, scroll or follow-up modifier anywhere since the target key went down.
+    private var tapStayedClean: Bool { !interruptedByModifier && inputEventCounts() == tapInputCounts }
+
+    /// A prepared tap has already cancelled; report it once no double-tap follows.
+    private func scheduleShortTapReport() {
+        shortTapWorkItem?.cancel()
+        let generation = sessionGeneration
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionGeneration == generation,
+                  !self.targetKeyDown, !self.toggleActive, !self.prepared, !self.active
+            else { return }
+            self.shortTapWorkItem = nil
+            if self.tapStayedClean { self.onShortTap?() }
+        }
+        shortTapWorkItem = item
         scheduleAfter(doubleTapWindow, item)
     }
 
@@ -977,10 +1077,12 @@ final class HotkeyMonitor {
         prepareWorkItem?.cancel()
         startWorkItem?.cancel()
         armCancelWorkItem?.cancel()
+        shortTapWorkItem?.cancel()
         combinationWorkItem?.cancel()
         prepareWorkItem = nil
         startWorkItem = nil
         armCancelWorkItem = nil
+        shortTapWorkItem = nil
         combinationWorkItem = nil
     }
 

@@ -1,4 +1,5 @@
 import Testing
+import MuesliCore
 @testable import MuesliNativeApp
 
 @Suite("Buffered dictation preview delivery")
@@ -124,5 +125,104 @@ struct BufferedDictationPreviewDeliveryTests {
         delivery.offer(update(4))
         await delivery.waitUntilIdle()
         #expect(editor.revisions == [2, 4])
+    }
+
+    @Test func appendOnlyPipelineAppliesDictionaryAndPreservesSpacing() {
+        var pipeline = BufferedAppendOnlyTextPipeline(
+            customWords: [CustomWord(word: "musely", replacement: "muesli")],
+            applyFillerFilter: false
+        )
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello from musely") == "Hello from muesli")
+        #expect(pipeline.advance(committedText: "Hello from musely app") == "Hello from muesli app")
+        #expect(pipeline.advance(committedText: "Short") == "Hello from muesli app")
+    }
+
+    @Test func appendOnlyPipelineFiltersFillersWithoutDoubleSpaces() {
+        var pipeline = BufferedAppendOnlyTextPipeline(applyFillerFilter: true)
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello um") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello um world") == "Hello world")
+    }
+
+    @Test func appendOnlyPipelineFinalizesOnlyRemainingRawTail() {
+        var pipeline = BufferedAppendOnlyTextPipeline(
+            customWords: [CustomWord(word: "gdocs", replacement: "Google Docs")],
+            applyFillerFilter: false
+        )
+        #expect(pipeline.advance(committedText: "Testing live") == "Testing live")
+        #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Testing live inside gdocs.") == "Testing live inside Google Docs.")
+    }
+
+    @Test func appendOnlyPipelineDoesNotDuplicateOnPunctuationOrCasingShift() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello world this is a test") == "Hello world this is a test")
+        #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Hello, world this is a test and more") == "Hello world this is a test and more")
+    }
+
+    @Test func appendOnlyPipelineFailsClosedOnDivergedFallbackTranscript() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello world") == "Hello world")
+        #expect(pipeline.finalizeCanvasText(rawFinalTranscript: "Completely different rewrite") == "Hello world")
+    }
+
+    @Test func appendOnlyPipelineStripsSoundCuesConsistentlyOnFinalize() {
+        var withTail = BufferedAppendOnlyTextPipeline()
+        #expect(withTail.advance(committedText: "Hello [music] world") == "Hello world")
+        #expect(withTail.finalizeCanvasText(rawFinalTranscript: "Hello [music] world again") == "Hello world again")
+
+        var cueOnly = BufferedAppendOnlyTextPipeline()
+        #expect(cueOnly.advance(committedText: "Hello") == "Hello")
+        #expect(cueOnly.finalizeCanvasText(rawFinalTranscript: "Hello [applause]") == "Hello")
+    }
+
+    @Test func appendOnlyPipelinePreservesTrailingPunctuationWithoutDuplication() {
+        var doubleSpace = BufferedAppendOnlyTextPipeline()
+        #expect(doubleSpace.advance(committedText: "Hello  world") == "Hello world")
+        #expect(doubleSpace.finalizeCanvasText(rawFinalTranscript: "Hello  world.") == "Hello world.")
+
+        var shifted = BufferedAppendOnlyTextPipeline()
+        #expect(shifted.advance(committedText: "Hello world") == "Hello world")
+        #expect(shifted.finalizeCanvasText(rawFinalTranscript: "Hello, world.") == "Hello world.")
+
+        var alreadyPunctuated = BufferedAppendOnlyTextPipeline()
+        #expect(alreadyPunctuated.advance(committedText: "Hello, world.") == "Hello, world.")
+        #expect(alreadyPunctuated.finalizeCanvasText(rawFinalTranscript: "Hello world.") == "Hello, world.")
+    }
+
+    @Test func appendOnlyPipelinePreservesLeadingNewlineAcrossCommitBoundary() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hello\nworld") == "Hello\nworld")
+    }
+
+    @Test func appendOnlyPipelinePreservesBoundaryPunctuationWhenPrefixShifts() {
+        var shifted = BufferedAppendOnlyTextPipeline()
+        #expect(shifted.advance(committedText: "Hello world") == "Hello world")
+        #expect(shifted.finalizeCanvasText(rawFinalTranscript: "Hello, world. Again") == "Hello world. Again")
+
+        var noDuplicate = BufferedAppendOnlyTextPipeline()
+        #expect(noDuplicate.advance(committedText: "Hello world.") == "Hello world.")
+        #expect(noDuplicate.finalizeCanvasText(rawFinalTranscript: "Hello, world. Again") == "Hello world. Again")
+
+        var newline = BufferedAppendOnlyTextPipeline()
+        #expect(newline.advance(committedText: "Hello world") == "Hello world")
+        #expect(newline.finalizeCanvasText(rawFinalTranscript: "Hello, world.\nNext line") == "Hello world.\nNext line")
+    }
+
+    @Test func appendOnlyPipelineSelectsEarliestTrailingAnchorMatch() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hi Hello there Hello again") == "Hello there Hello again")
+    }
+
+    @Test func appendOnlyPipelineAlignsUnspacedScriptsAcrossInsertedPunctuation() {
+        var withTail = BufferedAppendOnlyTextPipeline()
+        #expect(withTail.advance(committedText: "你好世界") == "你好世界")
+        #expect(withTail.finalizeCanvasText(rawFinalTranscript: "你好，世界。再见") == "你好世界。再见")
+
+        var trailingOnly = BufferedAppendOnlyTextPipeline()
+        #expect(trailingOnly.advance(committedText: "你好世界") == "你好世界")
+        #expect(trailingOnly.finalizeCanvasText(rawFinalTranscript: "你好，世界。") == "你好世界。")
     }
 }

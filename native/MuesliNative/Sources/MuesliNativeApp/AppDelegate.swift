@@ -9,8 +9,9 @@ import MuesliCore
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var controller: MuesliController?
     private var terminationTask: Task<Void, Never>?
-    private(set) var updaterController: SPUStandardUpdaterController?
+    private(set) var updater: SPUUpdater?
     private let sparkleUpdateDelegate = SparkleUpdateDelegate()
+    private var appMenuPendingUpdateItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStandardEditMenu()
@@ -23,20 +24,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         do {
             let runtime = try RuntimePaths.resolve()
             AppFonts.registerIfNeeded(runtime: runtime)
-            if let appIcon = runtime.appIcon, let image = NSImage(contentsOf: appIcon) {
+            // Bundled .app builds already declare their icon in Info.plist; overwriting
+            // applicationIconImage at runtime sends a raw NSImage to the Dock and drops
+            // macOS 26's Liquid Glass icon rendering. Keep the override only for
+            // unbundled dev launches (e.g. `swift run`) or bundles without an icon key.
+            if Self.shouldOverrideApplicationIconImage(),
+               let appIcon = runtime.appIcon,
+               let image = NSImage(contentsOf: appIcon) {
                 NSApplication.shared.applicationIconImage = image
             }
             let controller = MuesliController(runtime: runtime)
             controller.applyAppThemeAppearance()
             sparkleUpdateDelegate.appState = controller.appState
+            sparkleUpdateDelegate.onStatusChanged = { [weak self, weak controller] in
+                controller?.refreshStatusBar()
+                self?.refreshAppMenuPendingUpdateItem()
+            }
+            sparkleUpdateDelegate.onOpenAbout = { [weak controller] in
+                controller?.openAboutTab()
+            }
+            controller.sparkleUpdateDelegate = sparkleUpdateDelegate
             if Self.hasConfiguredSparkleFeed {
-                let updaterController = SPUStandardUpdaterController(
-                    startingUpdater: true,
-                    updaterDelegate: sparkleUpdateDelegate,
-                    userDriverDelegate: sparkleUpdateDelegate
+                let updater = SPUUpdater(
+                    hostBundle: Bundle.main,
+                    applicationBundle: Bundle.main,
+                    userDriver: sparkleUpdateDelegate,
+                    delegate: sparkleUpdateDelegate
                 )
-                controller.updaterController = updaterController
-                self.updaterController = updaterController
+                do {
+                    try updater.start()
+                    controller.updater = updater
+                    controller.appState.automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
+                    self.updater = updater
+                    refreshAppMenuPendingUpdateItem()
+                } catch {
+                    fputs("[muesli-native] Sparkle updater failed to start: \(error)\n", stderr)
+                }
             }
             self.controller = controller
             controller.start()
@@ -86,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if controller.isRelaunchRequested {
                 guard controller.prepareRequestedRelaunch() else { return .terminateCancel }
             } else if !controller.shouldTerminateApplication() {
+                sparkleUpdateDelegate.noteTerminationCancelled()
                 return .terminateCancel
             }
         }
@@ -132,6 +156,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return false // The meeting reopen has been handled here.
     }
 
+    static func shouldOverrideApplicationIconImage(
+        bundleURL: URL = Bundle.main.bundleURL,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> Bool {
+        guard bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame else {
+            return true
+        }
+        let iconFile = (infoDictionary?["CFBundleIconFile"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let iconName = (infoDictionary?["CFBundleIconName"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return iconFile.isEmpty && iconName.isEmpty
+    }
+
     private static var hasConfiguredSparkleFeed: Bool {
         guard let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String else {
             return false
@@ -151,8 +189,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         controller?.showWhatsNew()
     }
 
+    @objc func performUpdateAction(_ sender: Any?) {
+        controller?.performUpdateAction()
+    }
+
     @objc func checkForUpdates(_ sender: Any?) {
         controller?.checkForUpdates()
+    }
+
+    func refreshAppMenuPendingUpdateItem(
+        status: SparkleUpdateStatus? = nil,
+        updaterAvailable: Bool? = nil
+    ) {
+        guard let menuItem = appMenuPendingUpdateItem else { return }
+        let effectiveStatus = status ?? controller?.appState.sparkleUpdateStatus ?? .idle
+        let hasUpdater = updaterAvailable ?? (updater != nil || sparkleUpdateDelegate.hasPendingAction)
+        guard hasUpdater,
+              let presentation = SparkleUpdatePresentation.pendingMenuItem(for: effectiveStatus) else {
+            menuItem.isHidden = true
+            menuItem.isEnabled = false
+            return
+        }
+        // Update visibility directly on status transitions because AppKit skips
+        // hidden items during automatic `validateMenuItem(_:)` passes.
+        menuItem.isHidden = false
+        menuItem.title = presentation.title
+        menuItem.isEnabled = presentation.isEnabled
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -160,8 +222,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             || menuItem.action == #selector(AppDelegate.discardMeeting(_:)) {
             return Self.meetingCommandsEnabled(isMeetingRecording: controller?.appState.isMeetingRecording == true)
         }
+        if menuItem.action == #selector(AppDelegate.performUpdateAction(_:)) {
+            refreshAppMenuPendingUpdateItem()
+            return !menuItem.isHidden && menuItem.isEnabled
+        }
         if menuItem.action == #selector(AppDelegate.checkForUpdates(_:)) {
-            return updaterController != nil
+            return updater != nil || sparkleUpdateDelegate.hasPendingAction
         }
         return true
     }
@@ -215,6 +281,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         )
         whatsNewItem.target = self
         appMenu.addItem(whatsNewItem)
+        let pendingUpdateItem = NSMenuItem(
+            title: "Update Available…",
+            action: #selector(AppDelegate.performUpdateAction(_:)),
+            keyEquivalent: ""
+        )
+        pendingUpdateItem.target = self
+        pendingUpdateItem.isHidden = true
+        appMenuPendingUpdateItem = pendingUpdateItem
+        appMenu.addItem(pendingUpdateItem)
         let updatesItem = NSMenuItem(
             title: "Check for Updates…",
             action: #selector(AppDelegate.checkForUpdates(_:)),
@@ -345,50 +420,253 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 }
 
+/// Native, non-modal Sparkle user driver and updater delegate.
+///
+/// Using `SPUUserDriver` directly (instead of `SPUStandardUserDriver`) ensures
+/// Sparkle never calls `NSAlert.runModal()` or spawns off-Space windows that
+/// can deadlock the main thread behind the dashboard. All update states render
+/// inside Muesli's own status bar, sidebar, and About page.
 @MainActor
-final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
+final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUUserDriver {
+    // The installed build selects the feed. Do not persist a feed override in
+    // the shared defaults domain: it could leak alpha routing into a stable build.
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        updater.hostBundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
+    }
+
     weak var appState: AppState?
-    private var lastPresentedAt: Date?
+    var onStatusChanged: (() -> Void)?
+    var onOpenAbout: (() -> Void)?
+
     private var updateCycleGeneration = 0
+    private var lastFoundVersion: String?
+    private var isUserInitiatedCheck = false
+    private var installOnNextUpdateFound = false
+    private var expectedDownloadBytes: UInt64 = 0
+    private var downloadedBytes: UInt64 = 0
+    private var lastReportedDownloadPercent: Int = -1
+
+    private var pendingCheckCancellation: (() -> Void)?
+    private var pendingDownloadCancellation: (() -> Void)?
+    private var pendingReadyToInstallReply: (version: String, reply: (SPUUserUpdateChoice) -> Void)?
+    private var pendingRetryTermination: (version: String, handler: () -> Void)?
+    private var pendingImmediateInstall: (version: String, handler: () -> Void)?
+
+    var hasPendingImmediateInstall: Bool {
+        pendingImmediateInstall != nil
+    }
+
+    var hasPendingRestartAction: Bool {
+        pendingImmediateInstall != nil
+            || pendingReadyToInstallReply != nil
+            || pendingRetryTermination != nil
+    }
+
+    var hasPendingAction: Bool {
+        hasPendingRestartAction
+    }
+
+    var pendingActionVersion: String? {
+        pendingImmediateInstall?.version
+            ?? pendingRetryTermination?.version
+            ?? pendingReadyToInstallReply?.version
+            ?? lastFoundVersion
+    }
+
+    var pendingImmediateInstallVersion: String? {
+        pendingImmediateInstall?.version
+    }
+
+    func requestInstallOnNextUpdateFound() {
+        installOnNextUpdateFound = true
+    }
+
+    func clearPendingInstallRequest() {
+        installOnNextUpdateFound = false
+    }
+
+    @discardableResult
+    func invokePendingImmediateInstall() -> Bool {
+        if let handler = pendingImmediateInstall?.handler {
+            // Keep pendingImmediateInstall intact: Sparkle 2.3+ allows invoking the
+            // handler again if applicationShouldTerminate cancels (e.g. active meeting).
+            handler()
+            return true
+        }
+        if let retry = pendingRetryTermination {
+            retry.handler()
+            return true
+        }
+        if let ready = pendingReadyToInstallReply {
+            pendingReadyToInstallReply = nil
+            finishUpdateCheck(with: .installing(version: ready.version))
+            ready.reply(.install)
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func cancelActiveUpdateOperation() -> Bool {
+        if let cancel = pendingDownloadCancellation {
+            pendingDownloadCancellation = nil
+            pendingCheckCancellation = nil
+            installOnNextUpdateFound = false
+            syncCancellableState()
+            cancel()
+            if case .downloading = appState?.sparkleUpdateStatus {
+                if let version = lastFoundVersion, !version.isEmpty {
+                    finishUpdateCheck(with: .available(version: version))
+                } else {
+                    finishUpdateCheck(with: .idle)
+                }
+            }
+            return true
+        }
+        if let cancel = pendingCheckCancellation {
+            pendingCheckCancellation = nil
+            installOnNextUpdateFound = false
+            syncCancellableState()
+            cancel()
+            if case .checking = appState?.sparkleUpdateStatus {
+                finishUpdateCheck(with: .idle)
+            }
+            return true
+        }
+        return false
+    }
+
+    func noteTerminationCancelled() {
+        if let version = pendingImmediateInstall?.version ?? pendingRetryTermination?.version {
+            finishUpdateCheck(with: .readyToRestart(version: version))
+        }
+    }
+
+    func recordPendingImmediateInstall(version: String, handler: @escaping () -> Void) {
+        pendingImmediateInstall = (version: version, handler: handler)
+        lastFoundVersion = version
+        finishUpdateCheck(with: .readyToRestart(version: version))
+    }
+
+    func clearPendingImmediateInstall() {
+        pendingImmediateInstall = nil
+    }
+
+    // MARK: - SPUUpdaterDelegate
 
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         updateCycleGeneration += 1
         let generation = updateCycleGeneration
         let restoreStatus = recoverableUpdateStatus(appState?.sparkleUpdateStatus ?? .idle)
-        appState?.sparkleUpdateStatus = .checking
+        if case .readyToRestart = restoreStatus {
+            return
+        }
+        isUserInitiatedCheck = (updateCheck == .updates)
+        setUpdateStatus(.checking)
         restoreStaleUpdateCheck(generation: generation, to: restoreStatus)
     }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        lastFoundVersion = item.displayVersionString
+        if case .readyToRestart = appState?.sparkleUpdateStatus {
+            return
+        }
         finishUpdateCheck(with: .available(version: item.displayVersionString))
     }
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: Error) {
         let nsError = error as NSError
+        installOnNextUpdateFound = false
+        clearPendingImmediateInstall()
         if UpdateFailureGuidance.isNoUpdateError(nsError) {
             finishUpdateCheck(with: .upToDate)
         } else {
-            finishUpdateCheck(with: .failed(message: nsError.localizedDescription))
+            finishUpdateCheck(with: .failed(
+                message: nsError.localizedDescription,
+                showManualDownload: UpdateFailureGuidance.shouldShowFallback(for: nsError)
+            ))
         }
     }
 
+    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        lastFoundVersion = item.displayVersionString
+        expectedDownloadBytes = 0
+        downloadedBytes = 0
+        lastReportedDownloadPercent = -1
+        finishUpdateCheck(with: .downloading(version: item.displayVersionString, progress: nil))
+    }
+
     func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
-        finishUpdateCheck(with: .downloaded(version: item.displayVersionString))
+        lastFoundVersion = item.displayVersionString
+        finishUpdateCheck(with: .preparing(version: item.displayVersionString))
+    }
+
+    func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
+        installOnNextUpdateFound = false
+        clearPendingImmediateInstall()
+        let nsError = error as NSError
+        finishUpdateCheck(with: .failed(
+            message: nsError.localizedDescription,
+            showManualDownload: UpdateFailureGuidance.shouldShowFallback(for: nsError)
+        ))
+    }
+
+    func userDidCancelDownload(_ updater: SPUUpdater) {
+        installOnNextUpdateFound = false
+        clearPendingImmediateInstall()
+        if let version = lastFoundVersion {
+            finishUpdateCheck(with: .available(version: version))
+        } else {
+            finishUpdateCheck(with: .idle)
+        }
     }
 
     func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        lastFoundVersion = item.displayVersionString
         finishUpdateCheck(with: .installing(version: item.displayVersionString))
     }
 
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        if let version = pendingActionVersion {
+            finishUpdateCheck(with: .installing(version: version))
+        }
+    }
+
+    func updater(
+        _ updater: SPUUpdater,
+        willInstallUpdateOnQuit item: SUAppcastItem,
+        immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
+    ) -> Bool {
+        installOnNextUpdateFound = false
+        recordPendingImmediateInstall(
+            version: item.displayVersionString,
+            handler: immediateInstallHandler
+        )
+        return true
+    }
+
     func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice, forUpdate item: SUAppcastItem, state: SPUUserUpdateState) {
+        lastFoundVersion = item.displayVersionString
         switch choice {
         case .install:
-            finishUpdateCheck(with: .installing(version: item.displayVersionString))
+            if state.stage == .installing {
+                finishUpdateCheck(with: .installing(version: item.displayVersionString))
+            } else if state.stage == .downloaded {
+                finishUpdateCheck(with: .preparing(version: item.displayVersionString))
+            } else {
+                finishUpdateCheck(with: .downloading(version: item.displayVersionString, progress: nil))
+            }
+        case .dismiss where state.stage == .installing:
+            finishUpdateCheck(with: .readyToRestart(version: item.displayVersionString))
         case .dismiss where state.stage == .downloaded:
             finishUpdateCheck(with: .downloaded(version: item.displayVersionString))
         case .dismiss:
             finishUpdateCheck(with: .available(version: item.displayVersionString))
         case .skip:
+            installOnNextUpdateFound = false
+            clearPendingImmediateInstall()
+            clearDriverClosures()
+            lastFoundVersion = nil
             finishUpdateCheck(with: .idle)
         @unknown default:
             finishUpdateCheck(with: .available(version: item.displayVersionString))
@@ -397,38 +675,289 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUStandardUser
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
         let nsError = error as NSError
+        installOnNextUpdateFound = false
         if UpdateFailureGuidance.isNoUpdateError(nsError) {
+            clearPendingImmediateInstall()
             finishUpdateCheck(with: .upToDate)
             return
         }
-
-        finishUpdateCheck(with: .failed(message: nsError.localizedDescription))
-        guard UpdateFailureGuidance.shouldShowFallback(for: nsError) else { return }
-
-        // Sparkle shows its own error alert first. Delay briefly so this
-        // recovery path appears after the generic updater failure alert.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            self?.showManualInstallGuidance()
+        if UpdateFailureGuidance.isUserCancelledError(nsError) {
+            clearPendingImmediateInstall()
+            if let version = lastFoundVersion {
+                finishUpdateCheck(with: .available(version: version))
+            } else {
+                finishUpdateCheck(with: .idle)
+            }
+            return
         }
+
+        clearPendingImmediateInstall()
+        finishUpdateCheck(with: .failed(
+            message: nsError.localizedDescription,
+            showManualDownload: UpdateFailureGuidance.shouldShowFallback(for: nsError)
+        ))
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         appState?.sparkleLastCheckedAt = Date()
+        isUserInitiatedCheck = false
+        installOnNextUpdateFound = false
+        pendingCheckCancellation = nil
+        pendingDownloadCancellation = nil
+        syncCancellableState()
         guard let error else { return }
         let nsError = error as NSError
-        // didAbortWithError is the primary error callback; this keeps the
-        // final-cycle handler self-contained for any Sparkle path that ends here.
         if UpdateFailureGuidance.isNoUpdateError(nsError) {
+            clearPendingImmediateInstall()
             finishUpdateCheck(with: .upToDate)
+        } else if UpdateFailureGuidance.isUserCancelledError(nsError) {
+            clearPendingImmediateInstall()
+            if let version = lastFoundVersion {
+                finishUpdateCheck(with: .available(version: version))
+            } else {
+                finishUpdateCheck(with: .idle)
+            }
         } else {
-            finishUpdateCheck(with: .failed(message: nsError.localizedDescription))
+            clearPendingImmediateInstall()
+            finishUpdateCheck(with: .failed(
+                message: nsError.localizedDescription,
+                showManualDownload: UpdateFailureGuidance.shouldShowFallback(for: nsError)
+            ))
         }
+    }
+
+    // MARK: - SPUUserDriver (non-modal, in-app UI)
+
+    func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
+        let automaticChecks = UserDefaults.standard.object(forKey: "SUEnableAutomaticChecks") as? Bool ?? true
+        reply(SUUpdatePermissionResponse(automaticUpdateChecks: automaticChecks, sendSystemProfile: false))
+    }
+
+    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
+        isUserInitiatedCheck = true
+        pendingCheckCancellation = cancellation
+        syncCancellableState()
+        setUpdateStatus(.checking)
+    }
+
+    func showUpdateFound(
+        with appcastItem: SUAppcastItem,
+        state: SPUUserUpdateState,
+        reply: @escaping (SPUUserUpdateChoice) -> Void
+    ) {
+        handleUpdateFound(
+            version: appcastItem.displayVersionString,
+            infoURL: appcastItem.infoURL,
+            isInformationOnly: appcastItem.isInformationOnlyUpdate,
+            stage: state.stage,
+            userInitiated: state.userInitiated,
+            reply: reply
+        )
+    }
+
+    func handleUpdateFound(
+        version: String,
+        infoURL: URL?,
+        isInformationOnly: Bool,
+        stage: SPUUserUpdateStage,
+        userInitiated: Bool,
+        reply: @escaping (SPUUserUpdateChoice) -> Void
+    ) {
+        pendingCheckCancellation = nil
+        syncCancellableState()
+        lastFoundVersion = version
+
+        let shouldInstallNow = installOnNextUpdateFound
+        installOnNextUpdateFound = false
+
+        if shouldInstallNow {
+            if isInformationOnly {
+                if let infoURL {
+                    NSWorkspace.shared.open(infoURL)
+                }
+                finishUpdateCheck(with: .available(version: version))
+                reply(.dismiss)
+                return
+            }
+            switch stage {
+            case .installing:
+                finishUpdateCheck(with: .installing(version: version))
+            case .downloaded:
+                finishUpdateCheck(with: .preparing(version: version))
+            case .notDownloaded:
+                finishUpdateCheck(with: .downloading(version: version, progress: nil))
+            @unknown default:
+                finishUpdateCheck(with: .downloading(version: version, progress: nil))
+            }
+            if userInitiated, stage != .installing {
+                onOpenAbout?()
+            }
+            reply(.install)
+            return
+        }
+
+        // Release Sparkle's reply immediately with `.dismiss` so the session
+        // finishes and future scheduled/manual checks can fetch newer versions
+        // from the feed. Muesli preserves the passive status indicator in the
+        // menu bar, sidebar, and About page; clicking Update/Install starts a
+        // fresh check with `installOnNextUpdateFound = true`.
+        switch stage {
+        case .installing:
+            finishUpdateCheck(with: .readyToRestart(version: version))
+        case .downloaded:
+            finishUpdateCheck(with: .downloaded(version: version))
+        case .notDownloaded:
+            finishUpdateCheck(with: .available(version: version))
+        @unknown default:
+            finishUpdateCheck(with: .available(version: version))
+        }
+        reply(.dismiss)
+        if userInitiated {
+            onOpenAbout?()
+        }
+    }
+
+    func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
+
+    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
+
+    func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        installOnNextUpdateFound = false
+        clearDriverClosures()
+        clearPendingImmediateInstall()
+        finishUpdateCheck(with: .upToDate)
+        let shouldOpenAbout = isUserInitiatedCheck
+        isUserInitiatedCheck = false
+        acknowledgement()
+        if shouldOpenAbout {
+            onOpenAbout?()
+        }
+    }
+
+    func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        installOnNextUpdateFound = false
+        clearDriverClosures()
+        clearPendingImmediateInstall()
+        let nsError = error as NSError
+        if UpdateFailureGuidance.isUserCancelledError(nsError) {
+            if let version = lastFoundVersion {
+                finishUpdateCheck(with: .available(version: version))
+            } else {
+                finishUpdateCheck(with: .idle)
+            }
+        } else {
+            finishUpdateCheck(with: .failed(
+                message: nsError.localizedDescription,
+                showManualDownload: UpdateFailureGuidance.shouldShowFallback(for: nsError)
+            ))
+        }
+        let shouldOpenAbout = isUserInitiatedCheck
+        isUserInitiatedCheck = false
+        acknowledgement()
+        if shouldOpenAbout {
+            onOpenAbout?()
+        }
+    }
+
+    func showDownloadInitiated(cancellation: @escaping () -> Void) {
+        pendingCheckCancellation = nil
+        pendingDownloadCancellation = cancellation
+        syncCancellableState()
+        expectedDownloadBytes = 0
+        downloadedBytes = 0
+        lastReportedDownloadPercent = -1
+        finishUpdateCheck(with: .downloading(version: lastFoundVersion ?? "", progress: nil))
+    }
+
+    func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) {
+        guard pendingDownloadCancellation != nil else { return }
+        expectedDownloadBytes = expectedContentLength
+    }
+
+    func showDownloadDidReceiveData(ofLength length: UInt64) {
+        guard pendingDownloadCancellation != nil else { return }
+        downloadedBytes += length
+        guard expectedDownloadBytes > 0 else { return }
+        let ratio = min(1.0, Double(downloadedBytes) / Double(expectedDownloadBytes))
+        let percent = Int((ratio * 100).rounded())
+        guard percent != lastReportedDownloadPercent, percent >= lastReportedDownloadPercent + 2 || percent == 100 else {
+            return
+        }
+        lastReportedDownloadPercent = percent
+        setUpdateStatus(.downloading(version: lastFoundVersion ?? "", progress: ratio))
+    }
+
+    func showDownloadDidStartExtractingUpdate() {
+        pendingDownloadCancellation = nil
+        syncCancellableState()
+        finishUpdateCheck(with: .preparing(version: lastFoundVersion ?? ""))
+    }
+
+    func showExtractionReceivedProgress(_ progress: Double) {
+        // Keep status cleanly at .preparing while Sparkle extracts and stages.
+    }
+
+    func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        pendingDownloadCancellation = nil
+        syncCancellableState()
+        let version = lastFoundVersion ?? ""
+        pendingReadyToInstallReply = (version: version, reply: reply)
+        finishUpdateCheck(with: .readyToRestart(version: version))
+    }
+
+    func showInstallingUpdate(
+        withApplicationTerminated applicationTerminated: Bool,
+        retryTerminatingApplication: @escaping () -> Void
+    ) {
+        let version = pendingActionVersion ?? ""
+        if !applicationTerminated {
+            pendingRetryTermination = (version: version, handler: retryTerminatingApplication)
+        } else {
+            pendingRetryTermination = nil
+        }
+        finishUpdateCheck(with: .installing(version: version))
+    }
+
+    func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
+        clearDriverClosures()
+        clearPendingImmediateInstall()
+        acknowledgement()
+    }
+
+    func showUpdateInFocus() {
+        onOpenAbout?()
+    }
+
+    func dismissUpdateInstallation() {
+        installOnNextUpdateFound = false
+        clearDriverClosures()
+        if case .checking = appState?.sparkleUpdateStatus {
+            finishUpdateCheck(with: .idle)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func clearDriverClosures() {
+        pendingCheckCancellation = nil
+        pendingDownloadCancellation = nil
+        pendingReadyToInstallReply = nil
+        pendingRetryTermination = nil
+        syncCancellableState()
+    }
+
+    private func syncCancellableState() {
+        appState?.canCancelSparkleUpdate = pendingCheckCancellation != nil || pendingDownloadCancellation != nil
+    }
+
+    private func setUpdateStatus(_ status: SparkleUpdateStatus) {
+        appState?.sparkleUpdateStatus = status
+        onStatusChanged?()
     }
 
     private func finishUpdateCheck(with status: SparkleUpdateStatus) {
         updateCycleGeneration += 1
-        appState?.sparkleUpdateStatus = status
+        setUpdateStatus(status)
     }
 
     private func restoreStaleUpdateCheck(generation: Int, to restoreStatus: SparkleUpdateStatus) {
@@ -448,68 +977,11 @@ final class SparkleUpdateDelegate: NSObject, SPUUpdaterDelegate, SPUStandardUser
             return status
         }
     }
-
-    nonisolated func standardUserDriverWillHandleShowingUpdate(
-        _ handleShowingUpdate: Bool,
-        forUpdate update: SUAppcastItem,
-        state: SPUUserUpdateState
-    ) {
-        guard handleShowingUpdate else { return }
-        activateBeforeSparklePresentsUI()
-    }
-
-    nonisolated func standardUserDriverWillShowModalAlert() {
-        activateBeforeSparklePresentsUI()
-    }
-
-    private func showManualInstallGuidance() {
-        if let lastPresentedAt, Date().timeIntervalSince(lastPresentedAt) < 60 {
-            return
-        }
-        lastPresentedAt = Date()
-
-        let alert = NSAlert()
-        alert.messageText = "Update did not finish"
-        alert.informativeText = UpdateFailureGuidance.message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Open Download Page")
-        alert.addButton(withTitle: "OK")
-
-        if alert.runModal() == .alertFirstButtonReturn,
-           let url = URL(string: UpdateFailureGuidance.downloadPageURLString) {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private nonisolated func activateBeforeSparklePresentsUI() {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                Self.activateApplicationForSparkle()
-            }
-        } else {
-            // Sparkle calls this immediately before presenting update UI.
-            // Complete activation before returning so LSUIElement update
-            // prompts are ordered in front of the current app. This block only
-            // performs AppKit activation and does not wait on Sparkle work.
-            DispatchQueue.main.sync {
-                MainActor.assumeIsolated {
-                    Self.activateApplicationForSparkle()
-                }
-            }
-        }
-    }
-
-    @MainActor
-    private static func activateApplicationForSparkle() {
-        // Sparkle UI is opened from an LSUIElement menu-bar app. This is a
-        // user-initiated update action, so use strong activation even though
-        // AppKit deprecated the argumented API on macOS 14.
-        NSApplication.shared.activate(ignoringOtherApps: true)
-    }
 }
 
 enum UpdateFailureGuidance {
     private static let noUpdateErrorCode = 1001
+    private static let installationCancelledErrorCode = 4007
 
     static let downloadPageURLString = "https://muesli-hq.github.io/muesli/"
 
@@ -519,10 +991,23 @@ enum UpdateFailureGuidance {
     If this keeps happening, download the latest DMG and replace muesli manually. This can happen when the local updater cannot finish preparing or replacing the app.
     """
 
+    static func downloadPageURLString(isAlpha: Bool) -> String {
+        isAlpha ? "https://github.com/Muesli-HQ/muesli/releases?q=alpha&expanded=true" : downloadPageURLString
+    }
+
+    static func message(isAlpha: Bool) -> String {
+        guard isAlpha else { return message }
+        return "Quit muesli, reopen it from Applications, and try again. If the update still fails, download the newer alpha build and replace muesli manually. Avoid installing an older stable build over your alpha library."
+    }
+
     static func isNoUpdateError(_ error: NSError) -> Bool {
         guard error.domain == SUSparkleErrorDomain else { return false }
         if error.code == noUpdateErrorCode { return true }
         return error.userInfo[SPUNoUpdateFoundReasonKey] != nil
+    }
+
+    static func isUserCancelledError(_ error: NSError) -> Bool {
+        error.domain == SUSparkleErrorDomain && error.code == installationCancelledErrorCode
     }
 
     static func shouldShowFallback(for error: NSError) -> Bool {

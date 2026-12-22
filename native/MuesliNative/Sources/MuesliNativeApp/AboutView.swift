@@ -7,6 +7,9 @@ struct AboutView<AnalyticsControl: View>: View {
     let onShare: (ContributionMilestoneAction) -> Void
     let onOpenManualDiagnosticReport: () -> Void
     let onSetAutomaticDiagnosticIssuePrompts: (Bool) -> Void
+    let onCheckForUpdates: () -> Void
+    let onPerformUpdateAction: () -> Void
+    let onCancelUpdate: () -> Void
 
     private let githubURL = "https://github.com/Muesli-HQ/muesli"
     private let donateURL = "https://buymeacoffee.com/phequals7"
@@ -44,10 +47,7 @@ struct AboutView<AnalyticsControl: View>: View {
                     Divider().background(MuesliTheme.surfaceBorder)
 
                     aboutRow("Updates") {
-                        Text(updateRowGuidance)
-                            .font(MuesliTheme.callout())
-                            .foregroundStyle(MuesliTheme.textSecondary)
-                            .multilineTextAlignment(.trailing)
+                        updateRowControl
                     }
                 }
 
@@ -215,26 +215,80 @@ struct AboutView<AnalyticsControl: View>: View {
         )
     }
 
+    private struct UpdateBannerAction {
+        let title: String
+        let icon: String
+        let isPrimary: Bool
+        let handler: () -> Void
+    }
+
     private struct UpdateBanner {
         let icon: String
         let title: String
         let message: String
         let tint: Color
+        let progress: Double?
+        let action: UpdateBannerAction?
+        let secondaryAction: UpdateBannerAction?
+
+        init(
+            icon: String,
+            title: String,
+            message: String,
+            tint: Color,
+            progress: Double? = nil,
+            action: UpdateBannerAction? = nil,
+            secondaryAction: UpdateBannerAction? = nil
+        ) {
+            self.icon = icon
+            self.title = title
+            self.message = message
+            self.tint = tint
+            self.progress = progress
+            self.action = action
+            self.secondaryAction = secondaryAction
+        }
     }
 
-    private var updateRowGuidance: String {
+    @ViewBuilder
+    private var updateRowControl: some View {
         switch appState.sparkleUpdateStatus {
-        case .available:
-            return "Use the menu bar icon > Check for Updates..."
-        case .downloaded:
-            return "Use the menu bar updater to finish installation."
-        case .checking, .busy, .installing:
-            return "Checking..."
-        case .failed:
-            return "Use the menu bar icon > Check for Updates..."
-        case .idle, .upToDate, .disabled:
-            return "Use the menu bar icon > Check for Updates..."
+        case .idle, .upToDate, .failed:
+            actionButton("Check Now", icon: "arrow.triangle.2.circlepath") {
+                onCheckForUpdates()
+            }
+        case .checking:
+            updateRowStatus("Checking…")
+        case .busy:
+            updateRowStatus("Updater busy…")
+        case .downloading(let version, let progress):
+            if let progress {
+                let percent = Int((max(0, min(1, progress)) * 100).rounded())
+                updateRowStatus("Downloading \(SparkleUpdatePresentation.formattedVersion(version)) (\(percent)%)…")
+            } else {
+                updateRowStatus("Downloading \(SparkleUpdatePresentation.formattedVersion(version))…")
+            }
+        case .available(let version):
+            updateRowStatus("\(SparkleUpdatePresentation.formattedVersion(version)) available")
+        case .downloaded(let version):
+            updateRowStatus("\(SparkleUpdatePresentation.formattedVersion(version)) downloaded")
+        case .preparing(let version):
+            updateRowStatus("Preparing \(SparkleUpdatePresentation.formattedVersion(version))…")
+        case .readyToRestart(let version):
+            updateRowStatus("\(SparkleUpdatePresentation.formattedVersion(version)) ready")
+        case .installing(let version):
+            updateRowStatus("Installing \(SparkleUpdatePresentation.formattedVersion(version))…")
+        case .disabled:
+            updateRowStatus("Disabled for this build")
         }
+    }
+
+    @ViewBuilder
+    private func updateRowStatus(_ text: String) -> some View {
+        Text(text)
+            .font(MuesliTheme.callout())
+            .foregroundStyle(MuesliTheme.textSecondary)
+            .multilineTextAlignment(.trailing)
     }
 
     private var updateBanner: UpdateBanner? {
@@ -245,8 +299,14 @@ struct AboutView<AnalyticsControl: View>: View {
             return UpdateBanner(
                 icon: "arrow.triangle.2.circlepath",
                 title: "Checking for updates",
-                message: "muesli is checking the appcast for the latest version.",
-                tint: MuesliTheme.transcribing
+                message: "Checking for the latest version of muesli.",
+                tint: MuesliTheme.transcribing,
+                action: appState.canCancelSparkleUpdate ? UpdateBannerAction(
+                    title: "Cancel",
+                    icon: "xmark",
+                    isPrimary: false,
+                    handler: onCancelUpdate
+                ) : nil
             )
         case .busy(let message):
             return UpdateBanner(
@@ -256,31 +316,84 @@ struct AboutView<AnalyticsControl: View>: View {
                 tint: MuesliTheme.transcribing
             )
         case .available(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateBanner(
-                icon: "exclamationmark.triangle.fill",
-                title: "muesli \(version) is available",
-                message: "An update is available. Use the menu bar icon > Check for Updates... to open the updater.",
-                tint: MuesliTheme.transcribing
+                icon: "arrow.up.circle.fill",
+                title: "muesli \(displayVersion) is available",
+                message: "A newer version of muesli is ready to download and install.",
+                tint: MuesliTheme.transcribing,
+                action: UpdateBannerAction(
+                    title: "Update Now",
+                    icon: "arrow.down.circle",
+                    isPrimary: true,
+                    handler: onPerformUpdateAction
+                )
+            )
+        case .downloading(let version, let progress):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
+            let progressLabel = progress.map { " (\(Int((max(0, min(1, $0)) * 100).rounded()))%)" } ?? ""
+            return UpdateBanner(
+                icon: "arrow.down.circle",
+                title: "Downloading muesli \(displayVersion)\(progressLabel)",
+                message: "muesli is downloading the update in the background. You can keep working until it is ready to restart.",
+                tint: MuesliTheme.transcribing,
+                progress: progress,
+                action: appState.canCancelSparkleUpdate ? UpdateBannerAction(
+                    title: "Cancel",
+                    icon: "xmark",
+                    isPrimary: false,
+                    handler: onCancelUpdate
+                ) : nil
             )
         case .downloaded(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateBanner(
-                icon: "exclamationmark.triangle.fill",
-                title: "muesli \(version) is ready to install",
-                message: "The update is downloaded. Use the menu bar updater to finish installation.",
+                icon: "arrow.up.circle.fill",
+                title: "muesli \(displayVersion) is ready to install",
+                message: "The update has been downloaded and is ready to install.",
+                tint: MuesliTheme.transcribing,
+                action: UpdateBannerAction(
+                    title: "Install Update",
+                    icon: "arrow.down.circle",
+                    isPrimary: true,
+                    handler: onPerformUpdateAction
+                )
+            )
+        case .preparing(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
+            return UpdateBanner(
+                icon: "arrow.clockwise.circle.fill",
+                title: "Preparing muesli \(displayVersion)",
+                message: "Extracting and verifying the update. Restart to Update will appear as soon as it is ready.",
                 tint: MuesliTheme.transcribing
             )
+        case .readyToRestart(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
+            return UpdateBanner(
+                icon: "arrow.up.circle.fill",
+                title: "muesli \(displayVersion) is ready to install",
+                message: "Restart now to apply it, or it will install automatically when you quit.",
+                tint: MuesliTheme.success,
+                action: UpdateBannerAction(
+                    title: "Restart to Update",
+                    icon: "arrow.clockwise",
+                    isPrimary: true,
+                    handler: onPerformUpdateAction
+                )
+            )
         case .installing(let version):
+            let displayVersion = SparkleUpdatePresentation.formattedVersion(version)
             return UpdateBanner(
                 icon: "arrow.down.circle.fill",
-                title: "Installing muesli \(version)",
-                message: "Sparkle is preparing the update. muesli may relaunch when installation finishes.",
+                title: "Installing muesli \(displayVersion)",
+                message: "Applying the update. muesli will relaunch when installation finishes.",
                 tint: MuesliTheme.transcribing
             )
         case .upToDate:
             return UpdateBanner(
                 icon: "checkmark.circle.fill",
                 title: "muesli is up to date",
-                message: "No newer version was found in the appcast.",
+                message: "No updates are required at the moment.",
                 tint: MuesliTheme.success
             )
         case .disabled(let message):
@@ -290,18 +403,85 @@ struct AboutView<AnalyticsControl: View>: View {
                 message: message,
                 tint: MuesliTheme.textTertiary
             )
-        case .failed(let message):
+        case .failed(let message, let showManualDownload):
+            let isAlpha = Bundle.main.object(forInfoDictionaryKey: "MuesliReleaseChannel") as? String == "alpha"
+            let downloadAction: UpdateBannerAction? = showManualDownload ? UpdateBannerAction(
+                title: "Download Manually",
+                icon: "arrow.up.right.square",
+                isPrimary: false,
+                handler: {
+                    if let url = URL(string: UpdateFailureGuidance.downloadPageURLString(isAlpha: isAlpha)) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            ) : nil
             return UpdateBanner(
                 icon: "xmark.octagon.fill",
                 title: "Update check failed",
-                message: "\(message) Use the menu bar icon > Check for Updates... to try again.",
-                tint: MuesliTheme.recording
+                message: showManualDownload ? "\(message)\n\n\(UpdateFailureGuidance.message(isAlpha: isAlpha))" : message,
+                tint: MuesliTheme.recording,
+                action: UpdateBannerAction(
+                    title: "Try Again",
+                    icon: "arrow.triangle.2.circlepath",
+                    isPrimary: false,
+                    handler: onCheckForUpdates
+                ),
+                secondaryAction: downloadAction
             )
         }
     }
 
     @ViewBuilder
     private func updateBannerView(_ banner: UpdateBanner) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                updateBannerContent(banner)
+                Spacer(minLength: MuesliTheme.spacing16)
+                updateBannerActions(banner, stacked: false)
+            }
+
+            VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
+                updateBannerContent(banner)
+                updateBannerActions(banner, stacked: true)
+                    .padding(.leading, 34)
+            }
+        }
+        .padding(MuesliTheme.spacing16)
+        .background(banner.tint.opacity(0.14))
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
+        .overlay(
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
+                .strokeBorder(banner.tint.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func updateBannerActions(_ banner: UpdateBanner, stacked: Bool) -> some View {
+        if banner.action != nil || banner.secondaryAction != nil {
+            if stacked {
+                VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                    if let action = banner.action {
+                        updateBannerActionButton(action)
+                    }
+                    if let secondaryAction = banner.secondaryAction {
+                        updateBannerActionButton(secondaryAction)
+                    }
+                }
+            } else {
+                HStack(spacing: MuesliTheme.spacing8) {
+                    if let secondaryAction = banner.secondaryAction {
+                        updateBannerActionButton(secondaryAction)
+                    }
+                    if let action = banner.action {
+                        updateBannerActionButton(action)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func updateBannerContent(_ banner: UpdateBanner) -> some View {
         HStack(alignment: .top, spacing: MuesliTheme.spacing12) {
             Image(systemName: banner.icon)
                 .font(.system(size: 17, weight: .semibold))
@@ -316,17 +496,35 @@ struct AboutView<AnalyticsControl: View>: View {
                     .font(MuesliTheme.callout())
                     .foregroundStyle(MuesliTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let progress = banner.progress {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                        .tint(banner.tint)
+                        .padding(.top, MuesliTheme.spacing4)
+                }
             }
-
-            Spacer(minLength: MuesliTheme.spacing16)
         }
-        .padding(MuesliTheme.spacing16)
-        .background(banner.tint.opacity(0.14))
-        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
-        .overlay(
-            RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
-                .strokeBorder(banner.tint.opacity(0.45), lineWidth: 1)
-        )
+    }
+
+    @ViewBuilder
+    private func updateBannerActionButton(_ action: UpdateBannerAction) -> some View {
+        let button = Button(action: action.handler) {
+            HStack(spacing: 6) {
+                Image(systemName: action.icon)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(action.title)
+                    .font(MuesliTheme.font(size: 13, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, MuesliTheme.spacing16)
+            .padding(.vertical, MuesliTheme.spacing8)
+            .fixedSize()
+        }
+        if action.isPrimary {
+            button.buttonStyle(.muesli(.primary))
+        } else {
+            button.buttonStyle(.muesli(.secondary))
+        }
     }
 
     @ViewBuilder

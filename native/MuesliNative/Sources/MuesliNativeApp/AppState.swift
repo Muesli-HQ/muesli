@@ -127,11 +127,14 @@ enum SparkleUpdateStatus: Equatable {
     case checking
     case busy(message: String)
     case available(version: String)
+    case downloading(version: String, progress: Double? = nil)
     case downloaded(version: String)
+    case preparing(version: String)
+    case readyToRestart(version: String)
     case installing(version: String)
     case upToDate
     case disabled(message: String)
-    case failed(message: String)
+    case failed(message: String, showManualDownload: Bool = false)
 }
 
 enum ICloudBridgeState: Equatable {
@@ -197,6 +200,7 @@ final class AppState {
     var meetingDetailReturnDestination: MeetingDetailReturnDestination = .meetings
     var meetingNotesFocusRequest = 0
     var isMeetingTemplatesManagerPresented: Bool = false
+    var isGranolaImportPresented: Bool = false
     var dictationStats: DictationStats = DictationStats(
         totalWords: 0, totalSessions: 0, averageWordsPerSession: 0,
         averageWPM: 0, currentStreakDays: 0, longestStreakDays: 0
@@ -221,6 +225,7 @@ final class AppState {
     var config: AppConfig = AppConfig()
     var launchAtLoginRegistrationState: LaunchAtLoginRegistrationState = .disabled
     var interactionPermissionSnapshot: InteractionPermissionSnapshot?
+    var systemAudioPermissionGranted: Bool?
 
     // Live status
     var isMeetingRecording: Bool = false
@@ -273,7 +278,9 @@ final class AppState {
     var settingsAppleSpeechLanguages: [AppleSpeechLanguageOption] = [.system]
     var availableEventKitCalendars: [AvailableCalendar] = []
     var sparkleUpdateStatus: SparkleUpdateStatus = .idle
+    var canCancelSparkleUpdate: Bool = false
     var sparkleLastCheckedAt: Date?
+    var automaticallyDownloadsUpdates: Bool = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
     var iCloudSyncStatus: String?
     var isICloudSyncInProgress: Bool = false
     var isICloudBridgeActivationPending: Bool = false
@@ -407,6 +414,7 @@ final class AppState {
     var selectedSettingsPane: SettingsPane = .general
     var requestsMCPSettings = false
     var requestsPermissionsSettings = false
+    var requestsMeetingContextSettings = false
     var requestsTimeTurnerSetup = false
     var requestsTimeTurnerPermissionSetup = false
     var selectedModelsCategory: ModelsCategory = .dictation

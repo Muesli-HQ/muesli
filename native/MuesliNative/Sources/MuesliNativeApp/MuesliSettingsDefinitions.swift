@@ -58,6 +58,47 @@ extension MuesliController {
             readPersisted: { UserDefaults.standard.bool(forKey: ContentPrivacy.preferenceKey) ? "on" : "off" })
     }
 
+    func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+        if let updater {
+            updater.automaticallyDownloadsUpdates = enabled
+            appState.automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
+        } else {
+            UserDefaults.standard.set(enabled, forKey: SparkleUpdatePreferences.automaticDownloadsKey)
+            appState.automaticallyDownloadsUpdates = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
+        }
+    }
+
+    func automaticUpdateDownloadsDefinition() -> MuesliSetting {
+        MuesliSetting(
+            id: "automatically_download_updates",
+            label: "Automatically download updates",
+            choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in
+                _ = self.appState.automaticallyDownloadsUpdates
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            },
+            unavailable: { _ in
+                if SparkleUpdatePreferences.isAutomaticDownloadsManaged() {
+                    return "Managed by your organization's configuration profile."
+                }
+                if let updater = self.updater, !updater.allowsAutomaticUpdates {
+                    return "Automatic update downloads are disabled for this build."
+                }
+                return nil
+            },
+            apply: { self.setAutomaticallyDownloadsUpdates($0 == "on") },
+            readPersisted: {
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            }
+        )
+    }
+
     func setAnonymousAnalyticsDisabled(_ disabled: Bool) {
         MuesliTelemetry.setDisabled(disabled)
         appState.anonymousAnalyticsDisabled = UserDefaults.standard.bool(forKey: TelemetryPrivacyGate.disabledKey)
@@ -184,6 +225,9 @@ extension MuesliController {
         }
         presets("cleanup_anthropic_model", "Anthropic cleanup model", SummaryModelPreset.anthropicModels, \.postProcessorAnthropicModel) {
             self.updatePostProcessorModel($0, for: .hosted(.anthropic))
+        }
+        presets("cleanup_gemini_model", "Gemini cleanup model", SummaryModelPreset.geminiModels, \.postProcessorGeminiModel) {
+            self.updatePostProcessorModel($0, for: .hosted(.gemini))
         }
         presets("cleanup_openrouter_model", "OpenRouter cleanup model", SummaryModelPreset.openRouterModels, \.postProcessorOpenRouterModel) {
             self.updatePostProcessorModel($0, for: .hosted(.openRouter))
@@ -402,10 +446,16 @@ extension MuesliController {
 
         toggle("launch_at_login", "Launch at login", \.launchAtLogin, apply: setLaunchAtLogin)
         toggle("open_dashboard", "Open dashboard on launch", \.openDashboardOnLaunch)
+        settings.append(automaticUpdateDownloadsDefinition())
         settings.append(appearanceDefinition())
         toggle("sound", "Sound effects", \.soundEnabled)
         toggle("quill_sound", "Quill sounds", \.quilSoundEnabled)
-        toggle("pause_media", "Pause media during dictation", \.pauseMediaDuringDictation)
+        add("pause_media", "Pause media during dictation", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { $0.pauseMediaDuringDictation ? "on" : "off" },
+            requestPermission: self.showPermissionsSettings,
+            voiceUnavailable: { self.pauseMediaVoicePrerequisite(value: $0) }) { value in
+            self.updateConfig { $0.pauseMediaDuringDictation = value == "on" }
+        }
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)
@@ -664,6 +714,8 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        presets("gemini_dictation_model", "Gemini dictation model", GeminiTranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.geminiDictationModel,
+                apply: selectGeminiDictationModel)
         var pairs = [Choice(id: "en-en", label: "English transcription")]
         for language in CanaryLanguage.allCases where language != .english {
             let code = language.rawValue
@@ -829,6 +881,36 @@ extension MuesliController {
             }) { value in
             if let option = MeetingSummaryBackendOption.all.first(where: { $0.backend == value }) { self.selectMeetingSummaryBackend(option) }
         }
+        let configuredFallbackSummary = MeetingSummaryBackendOption.resolvedFallback(
+            config.meetingSummaryFallbackBackend,
+            excluding: appState.selectedMeetingSummaryBackend
+        )
+        let fallbackSummaryChoices = [Choice(id: "", label: "None")]
+            + MeetingSummaryBackendOption.selectable(
+                config: config,
+                selected: configuredFallbackSummary ?? appState.selectedMeetingSummaryBackend,
+                claudeCodeAvailable: availability?.claudeCodeAvailable
+            ).map { Choice(id: $0.backend, label: $0.label) }
+        add("summary_fallback_backend", "Fallback meeting summary backend", fallbackSummaryChoices,
+            read: {
+                let primary = MeetingSummaryBackendOption.resolved($0.meetingSummaryBackend)
+                return MeetingSummaryBackendOption.resolvedFallback($0.meetingSummaryFallbackBackend, excluding: primary)?.backend ?? ""
+            },
+            unavailable: { value in
+                guard !value.isEmpty else { return nil }
+                if value == self.config.meetingSummaryBackend {
+                    return "Already selected as the primary meeting summary backend."
+                }
+                if value == MeetingSummaryBackendOption.gemmaMLX.backend {
+                    if #available(macOS 15, *) { return nil }
+                    return "On-device Gemma chat requires macOS 15 or later."
+                }
+                return nil
+            }) { value in
+            self.updateConfig {
+                $0.meetingSummaryFallbackBackend = value == $0.meetingSummaryBackend ? "" : value
+            }
+        }
         add("summary_gemma_model", "On-device Gemma chat and summary model",
             Gemma4LiteRTModel.generalPurpose.map { Choice(id: $0.nativeChatModelID, label: $0.label) },
             read: { $0.gemmaChatModel }, unavailable: { value in
@@ -839,6 +921,7 @@ extension MuesliController {
         presets("summary_chatgpt_model", "ChatGPT meeting summary model", SummaryModelPreset.chatGPTModels, \.chatGPTModel)
         presets("summary_openai_model", "OpenAI meeting summary model", SummaryModelPreset.openAIModels, \.openAIModel)
         presets("summary_anthropic_model", "Anthropic meeting summary model", SummaryModelPreset.anthropicModels, \.anthropicModel)
+        presets("summary_gemini_model", "Gemini meeting summary model", SummaryModelPreset.geminiModels, \.geminiModel)
         let configuredClaudeModel = config.claudeCodeModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let claudeModels = SummaryModelPreset.claudeCodeModels
         let claudeChoices = [Choice(id: "", label: "Follow Claude Code settings")]

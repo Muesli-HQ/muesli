@@ -15,7 +15,7 @@ concurrency:
 permissions: {}
 jobs:
   dispatch:
-    if: vars.M5_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && github.actor == 'pHequals7') || (github.event.workflow_run.path == '.github/workflows/ci.yml' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.actor.login == 'pHequals7' && github.event.workflow_run.head_repository.full_name == github.repository))
+    if: vars.M5_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && github.actor == 'pHequals7') || (github.event.workflow_run.path == '.github/workflows/ci.yml' && (github.event.workflow_run.event == 'pull_request' || (github.event.workflow_run.event == 'merge_group' && vars.M5_MERGE_QUEUE_ENABLED == 'true')) && github.event.workflow_run.actor.login == 'pHequals7' && github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 100
     environment: m5-dispatch
@@ -30,22 +30,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PRIVATE_TOKEN: ${{ secrets.M5_DISPATCH_TOKEN }}
+          M5_MERGE_QUEUE_ENABLED: ${{ vars.M5_MERGE_QUEUE_ENABLED }}
           RUN: ${{ github.event.workflow_run.id || inputs.run_id }}
         run: |
           set -euo pipefail
           [[ "$RUN" =~ ^[0-9]+$ ]]
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN")
-          jq -e '.path == ".github/workflows/ci.yml" and .event == "pull_request" and
+          jq -e '.path == ".github/workflows/ci.yml" and
+            (.event == "pull_request" or .event == "merge_group") and
             .actor.login == "pHequals7" and .triggering_actor.login == "pHequals7" and
             .head_repository.full_name == "Muesli-HQ/muesli"' <<< "$run" >/dev/null || exit 0
           ATTEMPT=$(jq -er .run_attempt <<< "$run")
-          pr=$(jq -er '.pull_requests | if length == 1 then .[0].number else empty end' <<< "$run") || exit 0
-          data=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr")
-          jq -e --arg head "$(jq -r .head_sha <<< "$run")" '
-            .state == "open" and .base.ref == "main" and .user.login == "pHequals7" and
-            .head.repo.full_name == "Muesli-HQ/muesli" and .head.sha == $head and
-            any(.labels[]; .name == "self-host") and all(.labels[]; .name != "ci:blacksmith")' <<< "$data" >/dev/null || exit 0
-          head=$(jq -r .head.sha <<< "$data")
+          event=$(jq -er .event <<< "$run")
+          if [[ "$event" == "pull_request" ]]; then
+            pr=$(jq -er '.pull_requests | if length == 1 then .[0].number else empty end' <<< "$run") || exit 0
+            data=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr")
+            jq -e --arg head "$(jq -r .head_sha <<< "$run")" '
+              .state == "open" and .base.ref == "main" and .user.login == "pHequals7" and
+              .head.repo.full_name == "Muesli-HQ/muesli" and .head.sha == $head and
+              any(.labels[]; .name == "self-host") and all(.labels[]; .name != "ci:blacksmith")' <<< "$data" >/dev/null || exit 0
+            head=$(jq -r .head.sha <<< "$data")
+          else
+            merge_queue_enabled=$(printf '%s' "${M5_MERGE_QUEUE_ENABLED:-}" | tr '[:upper:]' '[:lower:]')
+            [[ "$merge_queue_enabled" == "true" ]] || exit 0
+            head_branch=$(jq -er .head_branch <<< "$run")
+            head=$(jq -er .head_sha <<< "$run")
+            [[ "$head_branch" =~ ^gh-readonly-queue/main/[A-Za-z0-9._/-]+$ && "$head_branch" != *".."* ]] || exit 0
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          fi
           # Ignore unrelated-label and docs-only runs. Dispatch only for a live waiting job.
           for ((i=0; i<40; i++)); do
             job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --jq '.jobs[] | select(.name == "macOS build and tests (M5)" or (.name | startswith("m5-tests ") or startswith("m5-macos "))) |
@@ -62,36 +74,51 @@ jobs:
           polls=270
           status_sha=$head
           attempt_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT"
-          case "$name" in
-            "macOS build and tests (M5)")
-              merge=${revision_step#Verify merge }
-              status_sha=$merge
-              context="M5 runner result"
-              ;;
-            # Open PRs can still be running either of the earlier workflow versions.
-            m5-macos\ *)
-              merge=${name#m5-macos }
-              context="m5-macos/$RUN/$ATTEMPT/$merge"
-              ;;
-            m5-tests\ *)
-              merge=${name#m5-tests }
-              context="m5/$RUN/$ATTEMPT/$merge"
-              workflow=pr-tests.yml
-              polls=100
-              ;;
-          esac
-          [[ "$merge" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$event" == "merge_group" ]]; then
+            [[ "$name" == "macOS build and tests (M5)" ]] || exit 0
+            merge=${revision_step#Verify merge }
+            [[ "$merge" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$merge" == "$head" ]] || exit 1
+            status_sha=$merge
+            context="M5 runner result"
+            workflow=merge-queue-macos.yml
+          else
+            case "$name" in
+              "macOS build and tests (M5)")
+                merge=${revision_step#Verify merge }
+                status_sha=$merge
+                context="M5 runner result"
+                ;;
+              # Open PRs can still be running either of the earlier workflow versions.
+              m5-macos\ *)
+                merge=${name#m5-macos }
+                context="m5-macos/$RUN/$ATTEMPT/$merge"
+                ;;
+              m5-tests\ *)
+                merge=${name#m5-tests }
+                context="m5/$RUN/$ATTEMPT/$merge"
+                workflow=pr-tests.yml
+                polls=100
+                ;;
+            esac
+            [[ "$merge" =~ ^[0-9a-f]{40}$ ]]
+          fi
           status() {
             gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$status_sha" -f state="$1" -f context="$context" -f target_url="$attempt_url" >/dev/null
           }
-          # Verify the reported merge belongs to this PR head before posting to it.
-          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$merge" --jq '.parents[1].sha')" != "$head" ]]; then
-            [[ "$status_sha" == "$head" ]] && status failure
-            exit 1
+          if [[ "$event" == "pull_request" ]]; then
+            # Verify the reported merge belongs to this PR head before posting to it.
+            if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$merge" --jq '.parents[1].sha')" != "$head" ]]; then
+              [[ "$status_sha" == "$head" ]] && status failure
+              exit 1
+            fi
+            trap 'status failure' ERR
+            # A queued/rerun request for an obsolete merge fails immediately.
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/pull/$pr/merge" --jq .object.sha)" == "$merge" ]] || { status failure; exit 1; }
+          else
+            trap 'status failure' ERR
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$head_branch" --jq .object.sha)" == "$merge" ]] || { status failure; exit 1; }
           fi
-          trap 'status failure' ERR
-          # A queued/rerun request for an obsolete merge fails immediately.
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/pull/$pr/merge" --jq .object.sha)" == "$merge" ]] || { status failure; exit 1; }
           status pending
           repo=Muesli-HQ/muesli-private-ci
           private() { GH_TOKEN="$PRIVATE_TOKEN" gh "$@"; }
@@ -101,7 +128,11 @@ jobs:
           }
           private_id=$(matching_run)
           if [[ -z "$private_id" ]]; then
-            private workflow run "$workflow" -R "$repo" --ref main -f "pr=$pr" -f "revision=$merge" -f "request=$RUN-$ATTEMPT"
+            if [[ "$event" == "pull_request" ]]; then
+              private workflow run "$workflow" -R "$repo" --ref main -f "pr=$pr" -f "revision=$merge" -f "request=$RUN-$ATTEMPT"
+            else
+              private workflow run "$workflow" -R "$repo" --ref main -f "head_branch=$head_branch" -f "revision=$merge" -f "request=$RUN-$ATTEMPT"
+            fi
           fi
           for ((i=0; i<polls; i++)); do
             [[ -n "$private_id" ]] || private_id=$(matching_run)

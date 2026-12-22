@@ -250,7 +250,7 @@ enum MeetingChatClient {
         var documentBudgetExhausted = false
         var pendingMeetingPage: [MeetingChatPassage] = []
         let meetings = (discovery || library || initial.coverage.eligibleMeetingCount > 0)
-        let vision = [.chatGPT, .openAI, .openRouter, .anthropic].contains(MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend))
+        let vision = [.chatGPT, .openAI, .openRouter, .anthropic, .gemini].contains(MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend))
         let definitions = MeetingChatNativeHarness.definitions(library: library, meetings: meetings, skills: skillTools, documents: !attachments.documents.isEmpty, vision: vision, settings: settings) + (mcp?.definitions ?? [])
         let catalog = String(decoding: try JSONSerialization.data(withJSONObject: definitions, options: [.sortedKeys]), as: UTF8.self)
         return try await MuesliTaskRunner.runCompatibility(maximumToolCalls: toolLimit) { iteration, correction, toolsAllowed in

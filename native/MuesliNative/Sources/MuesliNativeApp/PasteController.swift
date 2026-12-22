@@ -152,6 +152,7 @@ enum PasteController {
         shouldDispatchPaste: @escaping @MainActor () -> Bool = { true },
         dispatchStrategy: DispatchStrategy = .keyboardShortcut,
         retainStagedTextOnFailure: Bool = false,
+        retainStagedTextAfterDispatch: Bool = false,
         targetPasteAction: @escaping @MainActor (NSRunningApplication) -> Bool? = {
             PasteController.performTargetPasteCommand(in: $0)
         },
@@ -266,6 +267,13 @@ enum PasteController {
                 return
             }
 
+            if retainStagedTextAfterDispatch {
+                onLifecycleEvent(transaction.settle(retainingText: true))
+                onPasteFinished(targetApplication)
+                onClipboardSettled()
+                return
+            }
+
             // Arm restoration before completion bookkeeping. The dictation completion callback
             // persists attribution and refreshes UI; neither is allowed to extend how long the
             // transcript owns the user's clipboard.
@@ -277,6 +285,17 @@ enum PasteController {
 
             onPasteFinished(didDispatchPaste ? targetApplication : nil)
         }
+    }
+
+    /// Leave text on the clipboard for the user to paste, with no restore. A later
+    /// paste then snapshots this copy as the user's clipboard, and a restore still
+    /// pending from an earlier paste sees the newer generation and skips.
+    @MainActor
+    @discardableResult
+    static func copyToClipboard(_ text: String, pasteboard: NSPasteboard = .general) -> Bool {
+        guard !text.isEmpty else { return false }
+        let generation = pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string) && pasteboard.changeCount == generation
     }
 
     /// Type text directly via CGEvent keyboard simulation without touching the clipboard.
@@ -384,16 +403,26 @@ enum PasteController {
         return true
     }
 
-    /// Invokes the target process's standard Cmd+V menu item through Accessibility.
-    ///
-    /// `true` means the target app accepted AXPress, `false` means the command was
-    /// found but disabled/rejected, and `nil` means the app did not expose a
-    /// standard Paste command. Resolving by shortcut metadata avoids depending on
-    /// localized menu titles such as "Paste".
-    private static func performTargetPasteCommand(in application: NSRunningApplication) -> Bool? {
-        guard AXIsProcessTrusted() else { return nil }
+    enum TargetPasteCommandResult: Equatable, Sendable {
+        case performed
+        case rejected
+        case unavailable
+        case revoked
+        case uncertain
+    }
+
+    /// Invokes the target process's standard Cmd+V menu item through Accessibility
+    /// and distinguishes menu-not-found (`unavailable`), explicit rejection
+    /// (`rejected`), pre-dispatch revocation (`revoked`), acceptance (`performed`),
+    /// and ambiguous IPC/timeout failures (`uncertain`, where the target may
+    /// already have handled Paste).
+    nonisolated static func performTargetPasteCommandResult(
+        in pid: pid_t,
+        canDispatch: () -> Bool = { true }
+    ) -> TargetPasteCommandResult {
+        guard AXIsProcessTrusted() else { return .unavailable }
         let deadline = Date().addingTimeInterval(targetPasteAXTraversalBudget)
-        let appElement = AXUIElementCreateApplication(application.processIdentifier)
+        let appElement = AXUIElementCreateApplication(pid)
         guard let menuBar = axElement(
             appElement,
             attribute: kAXMenuBarAttribute as String,
@@ -406,10 +435,33 @@ enum PasteController {
                 visited: []
               ),
               configureTargetPasteTimeout(for: pasteItem, deadline: deadline)
-        else { return nil }
+        else { return .unavailable }
+        guard canDispatch() else { return .revoked }
         // Menu enabled state is lazily validated by AppKit/Electron and can be stale
         // while the menu is closed. AXPress is the authoritative acceptance signal.
-        return AXUIElementPerformAction(pasteItem, kAXPressAction as CFString) == .success
+        let actionResult = AXUIElementPerformAction(pasteItem, kAXPressAction as CFString)
+        switch actionResult {
+        case .success:
+            return .performed
+        case .actionUnsupported, .invalidUIElement, .noValue, .attributeUnsupported, .illegalArgument, .notImplemented:
+            return .rejected
+        default:
+            return .uncertain
+        }
+    }
+
+    /// Invokes the target process's standard Cmd+V menu item through Accessibility.
+    ///
+    /// `true` means the target app accepted AXPress, `false` means the command was
+    /// found but disabled/rejected, and `nil` means the app did not expose a
+    /// standard Paste command. Resolving by shortcut metadata avoids depending on
+    /// localized menu titles such as "Paste".
+    static func performTargetPasteCommand(in application: NSRunningApplication) -> Bool? {
+        switch performTargetPasteCommandResult(in: application.processIdentifier) {
+        case .performed: return true
+        case .unavailable: return nil
+        case .rejected, .revoked, .uncertain: return false
+        }
     }
 
     private static func standardPasteMenuItem(

@@ -33,36 +33,35 @@ enum AudioFileImportController {
         supportedExtensions.contains(url.pathExtension.lowercased())
     }
 
+    /// Keeps only local file URLs from a drop payload and resolves file-reference
+    /// URLs so extension checks see the real filename.
+    static func droppedFileURLs(from urls: [URL]) -> [URL] {
+        urls.compactMap { url in
+            guard url.isFileURL else { return nil }
+            return ((url as NSURL).filePathURL ?? url).standardizedFileURL
+        }
+    }
+
     // MARK: - File Selection
 
-    /// Presents an NSOpenPanel for selecting an audio file and returns the chosen URL.
-    static func selectFile() async -> URL? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                let panel = NSOpenPanel()
-                panel.title = "Import Audio File for Transcription"
-                panel.message = "Choose an audio file (m4a, mp4, wav, mp3)"
-                panel.allowedContentTypes = allowedTypes
-                panel.allowsMultipleSelection = false
-                panel.canChooseDirectories = false
-                panel.canCreateDirectories = false
+    @MainActor
+    static func selectFiles() async -> [URL] {
+        let panel = NSOpenPanel()
+        panel.title = "Import Audio Files"
+        panel.message = "Choose one or more files (m4a, mp4, wav, mp3). Each file becomes a separate meeting."
+        panel.allowedContentTypes = allowedTypes
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canCreateDirectories = false
 
-                NSApp.activate()
-                if let window = NSApp.keyWindow {
-                    panel.beginSheetModal(for: window) { response in
-                        continuation.resume(
-                            returning: response == .OK ? panel.url : nil
-                        )
-                    }
-                } else {
-                    panel.begin { response in
-                        continuation.resume(
-                            returning: response == .OK ? panel.url : nil
-                        )
-                    }
-                }
-            }
+        NSApp.activate()
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow {
+            response = await panel.beginSheetModal(for: window)
+        } else {
+            response = await panel.begin()
         }
+        return response == .OK ? panel.urls : []
     }
 
     // MARK: - Audio Conversion
@@ -128,6 +127,7 @@ enum AudioFileImportController {
         let formattedNotes: String
         let durationSeconds: Double
         let wordCount: Int
+        var summaryFailureMessage: String? = nil
     }
 
     struct ImportContext {
@@ -137,12 +137,30 @@ enum AudioFileImportController {
         let templateSnapshot: MeetingTemplateSnapshot
     }
 
+    struct PreloadKey: Equatable, Sendable {
+        let backend: String
+        let model: String
+        let appleSpeechLanguage: String
+
+        init(backend: BackendOption, appleSpeechLanguage: String) {
+            self.backend = backend.backend
+            self.model = backend.model
+            self.appleSpeechLanguage = appleSpeechLanguage
+        }
+    }
+
+    static func shouldPreloadModel(for key: PreloadKey, alreadyPreloaded: PreloadKey?) -> Bool {
+        alreadyPreloaded != key
+    }
+
     /// Runs the full import pipeline: convert, transcribe, diarize, format, persist, summarize.
     static func importAudioFile(
         sourceURL: URL,
         title: String,
         folderID: Int64?,
         controller: MuesliController,
+        alreadyPreloaded: PreloadKey? = nil,
+        onModelPreloaded: (@MainActor @Sendable (PreloadKey) -> Void)? = nil,
         progress: @escaping @Sendable (String) -> Void
     ) async throws -> ImportResult {
         progress("Converting audio file...")
@@ -156,14 +174,21 @@ enum AudioFileImportController {
         let backend = context.backend
         let transcriptionCoordinator = context.transcriptionCoordinator
 
-        progress("Loading transcription model...")
-        try await transcriptionCoordinator.preloadRequired(
+        let preloadKey = PreloadKey(
             backend: backend,
-            enablePostProcessor: false,
-            includeMeetingHelpers: true,
-            meetingHelperTrigger: .audioImport,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage
         )
+        if shouldPreloadModel(for: preloadKey, alreadyPreloaded: alreadyPreloaded) {
+            progress("Loading transcription model...")
+            try await transcriptionCoordinator.preloadRequired(
+                backend: backend,
+                enablePostProcessor: false,
+                includeMeetingHelpers: true,
+                meetingHelperTrigger: .audioImport,
+                appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+            )
+            await onModelPreloaded?(preloadKey)
+        }
 
         try Task.checkCancellation()
 
@@ -231,6 +256,7 @@ enum AudioFileImportController {
         progress("Generating summary...")
         let templateSnapshot = context.templateSnapshot
         let formattedNotes: String
+        var summaryFailureMessage: String? = nil
         do {
             formattedNotes = try await MeetingSummaryClient.summarize(
                 transcript: finalTranscript,
@@ -242,6 +268,7 @@ enum AudioFileImportController {
             )
         } catch {
             fputs("[import] summary generation failed: \(MeetingSummaryLog.category(for: error))\n", stderr)
+            summaryFailureMessage = MeetingSummaryClient.notificationFailureMessage(for: error)
             formattedNotes = MeetingSummaryClient.summaryFailureNotes(
                 transcript: finalTranscript,
                 meetingTitle: generatedTitle,
@@ -281,7 +308,8 @@ enum AudioFileImportController {
             rawTranscript: finalTranscript,
             formattedNotes: formattedNotes,
             durationSeconds: duration,
-            wordCount: wordCount
+            wordCount: wordCount,
+            summaryFailureMessage: summaryFailureMessage
         )
     }
 
@@ -446,7 +474,7 @@ enum AudioFileImportController {
         let speakerCount = Set(diarizationSegments.map(\.speakerId)).count
         guard speakerCount > 1 else { return rawText }
 
-        if rawText.range(of: #"(?m)^\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+(You|Others|Multiple speakers|Unknown speaker|Speaker\s+\d+):"#, options: .regularExpression) != nil {
+        if hasTimestampedSpeakerLabels(rawText) {
             return rawText
         }
 
@@ -463,6 +491,29 @@ enum AudioFileImportController {
             conservativeSpeakerAttribution: true
         )
         return formatted.isEmpty ? rawText : formatted
+    }
+
+    static func hasTimestampedSpeakerLabels(_ text: String) -> Bool {
+        let timestampPrefixPattern = #"^\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+"#
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let prefixRange = line.range(of: timestampPrefixPattern, options: .regularExpression) else {
+                continue
+            }
+            let remainder = line[prefixRange.upperBound...]
+            guard let separator = remainder.firstIndex(of: ":") else {
+                continue
+            }
+            let afterSeparator = remainder.index(after: separator)
+            if afterSeparator < remainder.endIndex, !remainder[afterSeparator].isWhitespace {
+                continue
+            }
+            let candidate = remainder[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
+            if TranscriptChatMessage.isLikelySpeakerLabel(candidate) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Backward-compatible helper for tests and any callers that only have raw text.

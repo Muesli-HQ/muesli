@@ -21,12 +21,29 @@ BUILD_BADGE="${MUESLI_BUILD_BADGE-$(muesli_build_badge_label "$APP_NAME")}"
 BUNDLE_ID="${MUESLI_BUNDLE_ID:-com.muesli.app}"
 TELEMETRYDECK_APP_ID="${MUESLI_TELEMETRYDECK_APP_ID:-}"
 TELEMETRY_CHANNEL="${MUESLI_TELEMETRY_CHANNEL:-unconfigured}"
-DEFAULT_APP_VERSION="0.8.7"
+RELEASE_CHANNEL="${MUESLI_RELEASE_CHANNEL:-stable}"
+DEFAULT_APP_VERSION="0.8.8"
 APP_VERSION="${MUESLI_BUILD_VERSION:-$DEFAULT_APP_VERSION}"
 APP_BUNDLE_VERSION="${MUESLI_BUNDLE_VERSION:-$APP_VERSION}"
 APP_SHORT_VERSION="${MUESLI_SHORT_VERSION:-$APP_VERSION}"
 SPARKLE_FEED_URL="${MUESLI_SPARKLE_FEED_URL-https://muesli-hq.github.io/muesli/appcast.xml}"
 SPARKLE_EDKEY="${MUESLI_SPARKLE_EDKEY-ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4=}"
+case "$RELEASE_CHANNEL" in
+  stable) ;;
+  alpha)
+    source "$ROOT/scripts/muesli_alpha_channel.sh"
+    muesli_alpha_configure "$APP_VERSION" "$ROOT"
+    [[ "$APP_NAME" == Muesli && "$APP_BUNDLE_NAME" == Muesli.app &&
+       "$APP_EXECUTABLE_NAME" == Muesli && "$BUNDLE_ID" == com.muesli.app &&
+       "$APP_SUPPORT_DIR_NAME" == Muesli && "$BUILD_BADGE" == ALPHA &&
+       "$INSTALL_DIR" == "$ALPHA_INSTALL_DIR" &&
+       "$SPARKLE_FEED_URL" == "$ALPHA_FEED_URL" &&
+       "$SPARKLE_EDKEY" == ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4= &&
+       "$APP_BUNDLE_VERSION" == "$ALPHA_BUILD_VERSION" && "$APP_SHORT_VERSION" == "$APP_VERSION" ]] ||
+      { echo "Use release-alpha.sh for the correct staging path, app identity, badge, feed and version." >&2; exit 2; }
+    ;;
+  *) echo "Unknown release channel: $RELEASE_CHANNEL" >&2; exit 2 ;;
+esac
 STAGED_APP_DIR="$DIST_DIR/$APP_BUNDLE_NAME"
 APP_DIR="$INSTALL_DIR/$APP_BUNDLE_NAME"
 DEFAULT_SIGN_IDENTITY="Developer ID Application: Pranav Hari Guruvayurappan (58W55QJ567)"
@@ -90,6 +107,9 @@ if [[ -z "$TELEMETRYDECK_APP_ID" && "$TELEMETRY_CHANNEL" != "unconfigured" ]]; t
 fi
 
 SWIFT_BUILD_ARGS=(--package-path "$PACKAGE_DIR" -c "$BUILD_CONFIG")
+if [[ -n "${MUESLI_SWIFTPM_BUILD_SYSTEM:-}" ]]; then
+  SWIFT_BUILD_ARGS+=(--build-system "$MUESLI_SWIFTPM_BUILD_SYSTEM")
+fi
 if DEV_SLOT="$(muesli_dev_slot "$APP_NAME")" || [[ "$BUILD_CONFIG" == debug ]]; then
   DEV_SLOT="${DEV_SLOT:-default}"
   muesli_lock_slot "$DEV_SLOT"
@@ -398,6 +418,8 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   </array>
   <key>CFBundleIconFile</key>
   <string>muesli.icns</string>
+  <key>MuesliReleaseChannel</key>
+  <string>$RELEASE_CHANNEL</string>
   <key>MuesliSupportDirectoryName</key>
   <string>$APP_SUPPORT_DIR_NAME</string>
   <key>MuesliTelemetryDeckAppID</key>
@@ -428,6 +450,10 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   <string>$SPARKLE_EDKEY</string>
   <key>SUEnableAutomaticChecks</key>
   <true/>
+  <key>SUAutomaticallyUpdate</key>
+  <true/>
+  <key>SUScheduledCheckInterval</key>
+  <integer>14400</integer>
 </dict>
 </plist>
 PLIST

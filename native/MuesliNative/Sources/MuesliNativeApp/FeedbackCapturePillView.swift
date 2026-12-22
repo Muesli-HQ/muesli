@@ -8,19 +8,22 @@ struct FeedbackCapturePillView: View {
     var open: () -> Void = {}
     var repairPermission: () -> Void = {}
     var copy: (() -> Void)?
+    var dismiss: () -> Void = {}
     var reduceMotionOverride: Bool?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private func crossButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                .frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            if case .recording = state {
-                Button(action: discard) {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-                        .frame(width: 22, height: 22).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Cancel Vidshot")
-                .help("Cancel Vidshot")
-            }
+            if state.isRecording { crossButton("Cancel Vidshot", action: discard) }
             VidshotIcon().frame(width: 14, height: 14)
             switch state {
             case .preparing, .processing:
@@ -49,6 +52,7 @@ struct FeedbackCapturePillView: View {
                 case .failed(_, _, let retained) where retained: Button("Open", action: open)
                 default: EmptyView()
                 }
+                if state.isComplete { crossButton("Dismiss Vidshot notice", action: dismiss) }
             }
         }
         .font(MuesliTheme.font(size: 12, weight: .medium)).buttonStyle(.plain)
