@@ -209,4 +209,20 @@ struct BufferedDictationPreviewDeliveryTests {
         #expect(newline.advance(committedText: "Hello world") == "Hello world")
         #expect(newline.finalizeCanvasText(rawFinalTranscript: "Hello, world.\nNext line") == "Hello world.\nNext line")
     }
+
+    @Test func appendOnlyPipelineSelectsEarliestTrailingAnchorMatch() {
+        var pipeline = BufferedAppendOnlyTextPipeline()
+        #expect(pipeline.advance(committedText: "Hello") == "Hello")
+        #expect(pipeline.advance(committedText: "Hi Hello there Hello again") == "Hello there Hello again")
+    }
+
+    @Test func appendOnlyPipelineAlignsUnspacedScriptsAcrossInsertedPunctuation() {
+        var withTail = BufferedAppendOnlyTextPipeline()
+        #expect(withTail.advance(committedText: "你好世界") == "你好世界")
+        #expect(withTail.finalizeCanvasText(rawFinalTranscript: "你好，世界。再见") == "你好世界。再见")
+
+        var trailingOnly = BufferedAppendOnlyTextPipeline()
+        #expect(trailingOnly.advance(committedText: "你好世界") == "你好世界")
+        #expect(trailingOnly.finalizeCanvasText(rawFinalTranscript: "你好，世界。") == "你好世界。")
+    }
 }

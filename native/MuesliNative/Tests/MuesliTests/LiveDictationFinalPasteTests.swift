@@ -650,6 +650,33 @@ struct LiveDictationFinalPasteTests {
         #expect(fake.diagnostics.contains("canvas_paste_command_revoked"))
     }
 
+    @Test("boundedTargetCommand timeout does not block on a stalled canDispatch check")
+    func boundedTargetCommandTimeoutDoesNotBlockOnStalledCanDispatch() async {
+        let entered = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let workerFinished = AsyncStream<Bool>.makeStream()
+        let result = await Paste.boundedTargetCommand(
+            timeout: .milliseconds(50),
+            canDispatch: {
+                entered.continuation.yield()
+                release.wait()
+                return true
+            },
+            operation: { tryBeginPress in
+                let allowed = tryBeginPress()
+                workerFinished.continuation.yield(allowed)
+                return allowed ? .performed : .revoked
+            }
+        )
+        #expect(result == .revoked)
+        var enteredIter = entered.stream.makeAsyncIterator()
+        _ = await enteredIter.next()
+        release.signal()
+        var workerIter = workerFinished.stream.makeAsyncIterator()
+        let allowedAfterTimeout = await workerIter.next()
+        #expect(allowedAfterTimeout == false)
+    }
+
     @Test("boundedTargetCommand cancellation revokes before press and returns uncertain after press")
     func boundedTargetCommandCancellationRevokesBeforePressAndRetainsAfterPress() async {
         // Case 1: cancelled before tryBeginPress.

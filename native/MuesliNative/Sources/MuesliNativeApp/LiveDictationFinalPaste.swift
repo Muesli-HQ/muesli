@@ -404,8 +404,15 @@ enum LiveDictationFinalPaste {
         }
         func tryBeginPress(targetPermits: () -> Bool) -> Bool {
             lock.lock()
+            if completed || revoked {
+                lock.unlock()
+                return false
+            }
+            lock.unlock()
+            guard targetPermits() else { return false }
+            lock.lock()
             defer { lock.unlock() }
-            guard !completed, !revoked, targetPermits() else { return false }
+            guard !completed, !revoked else { return false }
             pressEntered = true
             return true
         }

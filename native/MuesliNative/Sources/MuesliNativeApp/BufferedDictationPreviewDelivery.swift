@@ -79,6 +79,19 @@ struct BufferedAppendOnlyTextPipeline {
         return tokens
     }
 
+    private static func alphanumericUnits(in text: String) -> [WordToken] {
+        var units: [WordToken] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(after: index)
+            if text[index].isLetter || text[index].isNumber {
+                units.append(WordToken(normalized: text[index].lowercased(), range: index..<next))
+            }
+            index = next
+        }
+        return units
+    }
+
     private func nextSuffix(from clean: String) -> String {
         guard !clean.isEmpty else { return "" }
         if consumedRawCommitted.isEmpty { return clean }
@@ -118,15 +131,44 @@ struct BufferedAppendOnlyTextPipeline {
         if anchorLen >= 2 || consumedTokens.count == 1, cleanTokens.count >= anchorLen {
             let anchor = consumedTokens.suffix(anchorLen).map(\.normalized)
             let minEnd = max(anchorLen, consumedTokens.count - 2)
-            var matchStart = cleanTokens.count - anchorLen
-            while matchStart >= 0 {
-                let endIdx = matchStart + anchorLen
-                if endIdx >= minEnd,
-                   (0..<anchorLen).allSatisfy({ cleanTokens[matchStart + $0].normalized == anchor[$0] }) {
-                    return suffixAfter(tokenIndex: endIdx)
+            let firstStart = max(0, minEnd - anchorLen)
+            let lastStart = cleanTokens.count - anchorLen
+            if firstStart <= lastStart {
+                for matchStart in firstStart...lastStart {
+                    if (0..<anchorLen).allSatisfy({ cleanTokens[matchStart + $0].normalized == anchor[$0] }) {
+                        return suffixAfter(tokenIndex: matchStart + anchorLen)
+                    }
                 }
-                if matchStart == 0 { break }
-                matchStart -= 1
+            }
+        }
+        // Fallback for unspaced scripts (e.g. CJK) where newly inserted
+        // punctuation splits a previously single token.
+        let consumedUnits = Self.alphanumericUnits(in: consumedRawCommitted)
+        if !consumedUnits.isEmpty {
+            let cleanUnits = Self.alphanumericUnits(in: clean)
+            if cleanUnits.count >= consumedUnits.count,
+               (0..<consumedUnits.count).allSatisfy({ cleanUnits[$0].normalized == consumedUnits[$0].normalized }) {
+                let consumedTrailing = String(consumedRawCommitted[consumedUnits.last!.range.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if consumedUnits.count == cleanUnits.count {
+                    let trailing = String(clean[cleanUnits.last!.range.upperBound...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trailing.isEmpty else { return "" }
+                    return consumedTrailing.isEmpty ? trailing : ""
+                }
+                let lastMatchedEnd = cleanUnits[consumedUnits.count - 1].range.upperBound
+                let nextUnitStart = cleanUnits[consumedUnits.count].range.lowerBound
+                let gap = String(clean[lastMatchedEnd..<nextUnitStart])
+                let tail = String(clean[nextUnitStart...])
+                let gapPunctuation = gap.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !gapPunctuation.isEmpty && consumedTrailing.isEmpty {
+                    return gap + tail
+                }
+                let gapNewlines = String(gap.filter { $0 == "\n" })
+                if !gapNewlines.isEmpty {
+                    return gapNewlines + tail
+                }
+                return gap.contains(where: \.isWhitespace) ? " " + tail : tail
             }
         }
         return ""
