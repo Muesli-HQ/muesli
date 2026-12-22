@@ -90,16 +90,24 @@ struct BufferedAppendOnlyTextPipeline {
         guard !consumedTokens.isEmpty else { return "" }
         let cleanTokens = Self.wordTokens(in: clean)
         func suffixAfter(tokenIndex endIdx: Int) -> String {
+            let consumedTrailing = String(consumedRawCommitted[consumedTokens.last!.range.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if endIdx >= cleanTokens.count {
                 let trailing = String(clean[cleanTokens[endIdx - 1].range.upperBound...])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trailing.isEmpty else { return "" }
-                let consumedTrailing = String(consumedRawCommitted[consumedTokens.last!.range.upperBound...])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 return consumedTrailing.isEmpty ? trailing : ""
             }
-            let gap = clean[cleanTokens[endIdx - 1].range.upperBound..<cleanTokens[endIdx].range.lowerBound]
+            let gap = String(clean[cleanTokens[endIdx - 1].range.upperBound..<cleanTokens[endIdx].range.lowerBound])
             let tail = String(clean[cleanTokens[endIdx].range.lowerBound...])
+            let gapPunctuation = gap.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !gapPunctuation.isEmpty && consumedTrailing.isEmpty {
+                return gap + tail
+            }
+            let gapNewlines = String(gap.filter { $0 == "\n" })
+            if !gapNewlines.isEmpty {
+                return gapNewlines + tail
+            }
             return gap.contains(where: \.isWhitespace) ? " " + tail : tail
         }
         if cleanTokens.count >= consumedTokens.count,

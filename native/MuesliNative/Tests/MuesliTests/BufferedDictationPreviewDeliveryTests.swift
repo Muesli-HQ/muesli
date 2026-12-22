@@ -195,4 +195,18 @@ struct BufferedDictationPreviewDeliveryTests {
         #expect(pipeline.advance(committedText: "Hello") == "Hello")
         #expect(pipeline.advance(committedText: "Hello\nworld") == "Hello\nworld")
     }
+
+    @Test func appendOnlyPipelinePreservesBoundaryPunctuationWhenPrefixShifts() {
+        var shifted = BufferedAppendOnlyTextPipeline()
+        #expect(shifted.advance(committedText: "Hello world") == "Hello world")
+        #expect(shifted.finalizeCanvasText(rawFinalTranscript: "Hello, world. Again") == "Hello world. Again")
+
+        var noDuplicate = BufferedAppendOnlyTextPipeline()
+        #expect(noDuplicate.advance(committedText: "Hello world.") == "Hello world.")
+        #expect(noDuplicate.finalizeCanvasText(rawFinalTranscript: "Hello, world. Again") == "Hello world. Again")
+
+        var newline = BufferedAppendOnlyTextPipeline()
+        #expect(newline.advance(committedText: "Hello world") == "Hello world")
+        #expect(newline.finalizeCanvasText(rawFinalTranscript: "Hello, world.\nNext line") == "Hello world.\nNext line")
+    }
 }

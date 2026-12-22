@@ -12,7 +12,7 @@ enum LiveDictationFinalPaste {
         let generation: Int
         let items: [[Flavor]]
     }
-    struct Ownership: Equatable {
+    struct Ownership: Equatable, Sendable {
         let generation: Int
         let marker: Data?
     }
@@ -31,6 +31,7 @@ enum LiveDictationFinalPaste {
         var generation: () -> Int
         var stage: (String, Int) -> StageResult
         var owns: (Ownership) -> Bool
+        var ownsOffMain: @Sendable (Ownership) -> Bool = { _ in true }
         var restore: (Snapshot, Ownership) -> Bool
         var createEvents: () -> EventPair?
         var processIsCurrent: (pid_t) -> Bool
@@ -209,11 +210,15 @@ enum LiveDictationFinalPaste {
             onDiagnostic("canvas_paste_dispatch_preflight_changed:clipboard_ownership")
             return false
         }
+        let ownsOffMain = access.ownsOffMain
+        let guardedCanDispatch: @Sendable () -> Bool = {
+            canDispatchCommand() && ownsOffMain(owner)
+        }
         let commandResult: PasteController.TargetPasteCommandResult
         if let dispatchTargetCommand {
-            commandResult = await dispatchTargetCommand(pid, canDispatchCommand)
+            commandResult = await dispatchTargetCommand(pid, guardedCanDispatch)
         } else {
-            commandResult = await boundedTargetCommand(timeout: .milliseconds(500), canDispatch: canDispatchCommand) { tryBeginPress in
+            commandResult = await boundedTargetCommand(timeout: .milliseconds(500), canDispatch: guardedCanDispatch) { tryBeginPress in
                 await Task.detached(priority: .userInitiated) {
                     PasteController.performTargetPasteCommandResult(in: pid, canDispatch: tryBeginPress)
                 }.value
@@ -438,7 +443,7 @@ enum LiveDictationFinalPaste {
     @MainActor
     static func nativeAccess(board: NSPasteboard = .general) -> Access {
         let boardName = board.name
-        return Access(snapshot: {
+        var access = Access(snapshot: {
             // NSPasteboardItem providers may synchronously perform IPC or fetch
             // promised data. Neither they nor their objects cross to MainActor.
             await Task.detached(priority: .userInitiated) {
@@ -493,6 +498,14 @@ enum LiveDictationFinalPaste {
                 && events.down.getIntegerValueField(.keyboardEventKeycode) == Int64(chord.keyCode)
                 && events.up.getIntegerValueField(.keyboardEventKeycode) == Int64(chord.keyCode)
         })
+        access.ownsOffMain = { owner in
+            let checkBoard = NSPasteboard(name: boardName)
+            guard checkBoard.changeCount == owner.generation else { return false }
+            guard let marker = owner.marker else { return true }
+            return checkBoard.data(forType: ownershipType) == marker
+                && checkBoard.changeCount == owner.generation
+        }
+        return access
     }
 
     @MainActor

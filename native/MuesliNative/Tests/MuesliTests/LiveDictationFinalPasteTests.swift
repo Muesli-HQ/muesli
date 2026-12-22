@@ -427,9 +427,20 @@ struct LiveDictationFinalPasteTests {
             let repeatCount: Int64
             let marker: Int64
         }
-        var generation = 1
+        private let ownershipBox = OSAllocatedUnfairLock<(generation: Int, ownership: Paste.Ownership?)>(initialState: (1, nil))
+        var generation = 1 {
+            didSet {
+                let value = generation
+                ownershipBox.withLock { $0.generation = value }
+            }
+        }
         var items = original
-        var ownership: Paste.Ownership?
+        var ownership: Paste.Ownership? {
+            didSet {
+                let value = ownership
+                ownershipBox.withLock { $0.ownership = value }
+            }
+        }
         var stages = 0
         var restores = 0
         var posts: [Posted] = []
@@ -447,7 +458,8 @@ struct LiveDictationFinalPasteTests {
         }
 
         func access() -> Paste.Access {
-            Paste.Access(snapshot: { .init(generation: self.generation, items: self.items) },
+            let ownershipBox = self.ownershipBox
+            var access = Paste.Access(snapshot: { .init(generation: self.generation, items: self.items) },
                 generation: { self.generation }, stage: { text, expected in
                     guard self.generation == expected else { return .init(succeeded: false, ownership: nil) }
                     self.stages += 1
@@ -473,6 +485,12 @@ struct LiveDictationFinalPasteTests {
                         marker: event.getIntegerValueField(.eventSourceUserData)))
                     if event.type == .keyDown { self.afterDown?() }
                 }, eventsAreCurrent: { _ in self.layoutValid })
+            access.ownsOffMain = { owner in
+                ownershipBox.withLock { state in
+                    state.ownership == owner && state.generation == owner.generation
+                }
+            }
+            return access
         }
 
         func perform(text: String = "final", access: Paste.Access? = nil,
@@ -604,6 +622,31 @@ struct LiveDictationFinalPasteTests {
         #expect(fake.posts.isEmpty)
         #expect(fake.restores == 1)
         #expect(fake.items == FakeClipboard.original)
+        #expect(fake.diagnostics.contains("canvas_paste_command_revoked"))
+    }
+
+    @Test("canvas paste worker revokes AXPress when clipboard is replaced during command lookup")
+    func canvasPasteWorkerRevokesPressWhenClipboardReplacedDuringLookup() async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(25),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, canDispatch in
+                await MainActor.run { fake.externalCopy() }
+                #expect(!canDispatch())
+                return canDispatch() ? .performed : .revoked
+            },
+            sleep: { _ in Issue.record("Revoked command must not sleep") }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == 0)
+        #expect(fake.items == FakeClipboard.newer)
         #expect(fake.diagnostics.contains("canvas_paste_command_revoked"))
     }
 
