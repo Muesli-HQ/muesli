@@ -1047,6 +1047,7 @@ public final class MuesliController: NSObject {
         let backend: BackendOption
         let whisperLanguage: WhisperKitLanguage
         let parakeetLanguage: ParakeetLanguage
+        let appendOnlyPipeline: BufferedAppendOnlyTextPipelineBox?
     }
     private var bufferedDictationContext: BufferedDictationContext?
     private var bufferedCaptureTask: Task<Void, Never>?
@@ -15288,9 +15289,15 @@ public final class MuesliController: NSObject {
         // while bounded AX capture is pending, then hand it off in sample order.
         bufferedCaptureTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let target = await LiveDictationTextTarget.capture(application: captureApplication, onDiagnostic: { [weak self] reason in
-                self?.markDictationLatency("buffered_target:\(reason)", trace: previewTrace)
-            })
+            let target = await LiveDictationTextTarget.capture(
+                application: captureApplication,
+                isDictationHotkeyEvent: { [weak self] event in
+                    self?.hotkeyMonitor.isDictationHotkeyEvent(event) ?? false
+                },
+                onDiagnostic: { [weak self] reason in
+                    self?.markDictationLatency("buffered_target:\(reason)", trace: previewTrace)
+                }
+            )
             guard !Task.isCancelled, self.bufferedCaptureID == id else { target?.cancel(); return }
             self.bufferedCaptureTask = nil
             self.bufferedCaptureID = nil
@@ -15317,13 +15324,33 @@ public final class MuesliController: NSObject {
             self.indicator.setCursorInsertionStopped(true, config: self.config)
             self.statusBarController?.setStatus(self.indicator.insertionStoppedDetail)
         }
+        let appendOnlyPipeline: BufferedAppendOnlyTextPipelineBox?
+        if target.isAppendOnly {
+            let ppOption = runtimePostProcessorOption()
+            let outputLanguage = TranscriptionCoordinator.chineseOutputLanguage(
+                backend: backend,
+                whisper: whisperLanguage,
+                qwen: config.resolvedQwen3AsrLanguage,
+                cohere: cohereLanguage,
+                nemotron: config.resolvedNemotron35Language
+            )
+            appendOnlyPipeline = BufferedAppendOnlyTextPipelineBox(
+                BufferedAppendOnlyTextPipeline(
+                    customWords: config.customWords,
+                    applyFillerFilter: !canRunTranscriptCleanup(option: ppOption),
+                    chineseOutputLanguage: outputLanguage
+                )
+            )
+        } else {
+            appendOnlyPipeline = nil
+        }
         let delivery = BufferedDictationPreviewDelivery(deliver: { update in
-            if backend.supportsWhisperLanguageSelection && whisperLanguage == .chineseTraditional {
+            if !target.isAppendOnly, backend.supportsWhisperLanguageSelection && whisperLanguage == .chineseTraditional {
                 // Keep contextual glyphs editable until finalization.
                 return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
                     update.committedText + update.tail, language: whisperLanguage.rawValue))
             }
-            if backend.backend == "cohere" && cohereLanguage == .chineseTraditional {
+            if !target.isAppendOnly, backend.backend == "cohere" && cohereLanguage == .chineseTraditional {
                 return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
                     update.committedText + update.tail, language: cohereLanguage.rawValue))
             }
@@ -15341,7 +15368,9 @@ public final class MuesliController: NSObject {
                     self.statusBarController?.setStatus(self.indicator.insertionStoppedDetail)
                 }
             }
-        })
+        }, transformCommitted: appendOnlyPipeline.map { pipeline in
+            { committed in pipeline.advance(committedText: committed) }
+        } ?? TranscriptionEngineArtifactsFilter.applyToCommittedText)
         do {
             let session = try transcriptionCoordinator.makeBufferedTranscriptionSession(
                 backend: backend,
@@ -15377,7 +15406,8 @@ public final class MuesliController: NSObject {
             )
             bufferedDictationContext = BufferedDictationContext(
                 id: id, session: session, target: target, delivery: delivery, backend: backend,
-                whisperLanguage: whisperLanguage, parakeetLanguage: parakeetLanguage
+                whisperLanguage: whisperLanguage, parakeetLanguage: parakeetLanguage,
+                appendOnlyPipeline: appendOnlyPipeline
             )
             guard pendingAudio.attach({ session.enqueue($0) }) else {
                 cancelBufferedDictation()
@@ -16610,6 +16640,8 @@ public final class MuesliController: NSObject {
         if !isTestMode, let hostedSession {
             finalizingHostedDictationSession = (transcriptionTaskID, hostedSession)
         }
+        let isAppendOnlyCanvas = liveContext?.appendOnlyPipeline != nil
+        let rawReusedTranscriptBox = OSAllocatedUnfairLock<String?>(initialState: nil)
         let task = privateContentTask(session: dictationPrivacy) { [weak self] in
             guard let self else { return }
             var recordingCleanup = DictationRecordingCleanup(wavURL: wavURL)
@@ -16693,7 +16725,8 @@ public final class MuesliController: NSObject {
                             self.markDictationLatency("buffered_finalization:\(decision)", trace: completionLatencyTrace)
                         },
                         reuse: { transcript in
-                            await self.transcriptionCoordinator.finalizeDictationTranscript(
+                            rawReusedTranscriptBox.withLock { $0 = transcript }
+                            return await self.transcriptionCoordinator.finalizeDictationTranscript(
                                 SpeechTranscriptionResult(text: transcript, segments: [],
                                     bodhanMeasurement: liveContext?.session.bodhanMeasurement(for: transcript)),
                                 backend: transcriptionBackend,
@@ -16782,11 +16815,28 @@ public final class MuesliController: NSObject {
                 }
                 let liveDelivered: Bool?
                 if let liveContext {
+                    let deliveryText: String
+                    if let pipeline = liveContext.appendOnlyPipeline {
+                        let rawReused = rawReusedTranscriptBox.withLock { $0 }
+                        if rawReused == nil && !liveContext.target.hasAttemptedWrite {
+                            deliveryText = text
+                        } else {
+                            deliveryText = await MainActor.run {
+                                pipeline.finalizeCanvasText(rawFinalTranscript: rawReused ?? text)
+                            }
+                        }
+                    } else {
+                        deliveryText = text
+                    }
                     liveDelivered = try await BufferedDictationFinalizer.deliver(
-                        text: text,
+                        text: deliveryText,
                         target: liveContext.target,
                         isCurrent: { self.isCurrentDictationTranscription(id: transcriptionTaskID) },
-                        correctionMonitoringEnabled: { self.config.enableDictionaryCorrectionPrompts && ContentPrivacy.shared.permits(ContentPrivacy.session) },
+                        correctionMonitoringEnabled: {
+                            !isAppendOnlyCanvas
+                                && self.config.enableDictionaryCorrectionPrompts
+                                && ContentPrivacy.shared.permits(ContentPrivacy.session)
+                        },
                         onDelivered: { finalText in
                             self.dictationCorrectionMonitor.start(
                                 originalText: finalText,

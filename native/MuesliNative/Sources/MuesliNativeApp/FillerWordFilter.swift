@@ -77,7 +77,7 @@ struct FillerWordFilter {
     }
 
     /// Remove filler words from transcribed text.
-    static func apply(_ text: String) -> String {
+    static func apply(_ text: String, capitalizeSentenceStart: Bool = true) -> String {
         guard !text.isEmpty else { return text }
 
         var result = text
@@ -106,7 +106,7 @@ struct FillerWordFilter {
         result = result.trimmingCharacters(in: .whitespaces)
 
         // Fix capitalization after removal (re-capitalize sentence starts)
-        if let first = result.first, first.isLowercase {
+        if capitalizeSentenceStart, let first = result.first, first.isLowercase {
             result = result.prefix(1).uppercased() + result.dropFirst()
         }
 
