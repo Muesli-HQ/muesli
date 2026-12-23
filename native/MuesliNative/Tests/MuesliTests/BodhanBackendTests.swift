@@ -297,33 +297,81 @@ struct BodhanBackendTests {
         #expect(roundTrip.resolvedBodhanFallbackLanguage == .tamil)
     }
 
-    @Test("skipped segments point at the fallback setting only when it is reachable and would help")
-    func fallbackLanguageHint() {
+    @Test("skipped segments point at the next fallback setting only when it is reachable and would help")
+    func skippedSegmentsHint() {
+        let language = "Set a fallback language in Settings → Meetings to retry them."
+        let script = "Turn on Retry in other script in Settings → Meetings to retry them."
         var config = AppConfig()
         config.bodhanLanguage = BodhanLanguage.hindi.rawValue
-        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanFlex) == language)
         // Settings shows the Bodhan rows only while a Bodhan model is the meeting model.
-        #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .whisper))
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .whisper) == nil)
         // A fallback equal to the fixed language retries nothing.
         config.bodhanFallbackLanguage = BodhanLanguage.hindi.rawValue
-        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanFlex) == language)
+        // With a usable fallback, the script change is what is left, and only Flex has one.
         config.bodhanFallbackLanguage = BodhanLanguage.english.rawValue
-        #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanFlex) == script)
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanCore) == nil)
+        config.bodhanFallbackScriptChange = true
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanFlex) == nil)
         // A fallback the meeting model lacks retries nothing either.
         config.bodhanFallbackLanguage = BodhanLanguage.chhattisgarhi.rawValue
-        #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
-        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanCore))
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanCore) == language)
         // A live transcript that is also the final one hides the Bodhan rows.
         config.bodhanFallbackLanguage = BodhanLanguage.noFallbackCode
         config.enableLiveStreamingPartials = true
         config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.parakeetRealtimeEOU.rawValue
         #expect(!config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript)
-        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanFlex) == language)
         for backend in [MeetingLiveCaptionBackend.appleSpeech, .nemotron35] {
             config.meetingLiveCaptionBackend = backend.rawValue
             #expect(config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript)
-            #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+            #expect(config.bodhanSkippedSegmentsHint(settingsMeetingBackend: .bodhanFlex) == nil)
         }
+    }
+
+    @Test("the retry ladder tries the fallback language, then the other script only when allowed")
+    func loopRecoveryAttempts() {
+        let flex = BodhanModel.flex.rawValue
+        typealias Attempt = BodhanLoopRecovery.Attempt
+        func attempts(_ language: BodhanLanguage, _ fallback: BodhanLanguage?, script: Bool, _ mode: BodhanOutputMode,
+                      detected: String? = "en", model: String = flex, error: Error? = nil) -> [Attempt] {
+            BodhanLoopRecovery.attempts(after: error ?? BodhanDecodingPolicy.tokenLimitError(language: detected),
+                                        language: language, fallback: fallback, allowScriptChange: script,
+                                        outputMode: mode, modelID: model)
+        }
+        // Language only, in the user's script.
+        #expect(attempts(.automatic, .hindi, script: false, .romanized) == [Attempt(language: .hindi, outputMode: .romanized)])
+        #expect(attempts(.automatic, nil, script: false, .romanized).isEmpty)
+        // The script change comes last and uses a named language.
+        #expect(attempts(.automatic, .hindi, script: true, .romanized) == [
+            Attempt(language: .hindi, outputMode: .romanized), Attempt(language: .hindi, outputMode: .mixed)])
+        #expect(attempts(.automatic, .hindi, script: true, .mixed) == [
+            Attempt(language: .hindi, outputMode: .mixed), Attempt(language: .hindi, outputMode: .romanized)])
+        #expect(attempts(.automatic, .hindi, script: true, .native) == [
+            Attempt(language: .hindi, outputMode: .native), Attempt(language: .hindi, outputMode: .mixed)])
+        // When the language retry would repeat the failed decode, only the script change is left.
+        #expect(attempts(.automatic, .hindi, script: true, .romanized, detected: "hi") == [Attempt(language: .hindi, outputMode: .mixed)])
+        #expect(attempts(.hindi, .hindi, script: true, .romanized) == [Attempt(language: .hindi, outputMode: .mixed)])
+        // Without a fallback the fixed language names the script change; automatic detection cannot.
+        #expect(attempts(.hindi, nil, script: true, .romanized) == [Attempt(language: .hindi, outputMode: .mixed)])
+        #expect(attempts(.automatic, nil, script: true, .romanized).isEmpty)
+        // Core has one output script.
+        #expect(attempts(.automatic, .hindi, script: true, .romanized, model: BodhanModel.core.rawValue)
+            == [Attempt(language: .hindi, outputMode: .native)])
+        #expect(attempts(.hindi, .english, script: true, .romanized, model: "missing").isEmpty)
+        // Only the token-limit failure is retried.
+        #expect(attempts(.hindi, .english, script: true, .romanized, error: CocoaError(.fileReadUnknown)).isEmpty)
+    }
+
+    @Test("the script-change retry is off by default and survives a round trip")
+    func fallbackScriptChangeConfig() throws {
+        #expect(!AppConfig().bodhanFallbackScriptChange)
+        #expect(try !JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8)).bodhanFallbackScriptChange)
+        var config = AppConfig()
+        config.bodhanFallbackScriptChange = true
+        #expect(try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config)).bodhanFallbackScriptChange)
     }
 
     @Test("Romanization derives the upstream task token without changing cached prompts")

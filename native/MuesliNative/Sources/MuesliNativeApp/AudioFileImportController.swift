@@ -224,6 +224,7 @@ enum AudioFileImportController {
             cohereLanguage: config.resolvedCohereLanguage,
             bodhanLanguage: config.resolvedBodhanLanguage,
             bodhanFallbackLanguage: config.resolvedBodhanFallbackLanguage,
+            bodhanFallbackScriptChange: config.bodhanFallbackScriptChange,
             bodhanOutputMode: config.resolvedBodhanOutputMode,
             whisperLanguage: config.resolvedWhisperLanguage,
             qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,

@@ -1000,6 +1000,11 @@ struct ComputerUseSettingsTests {
         #expect(voice.unavailable["hi"] == nil)
         #expect((voice.unavailable["hne"] == nil) == flexOnlyAvailable)
         #expect(setting.snapshot(config: controller.config, source: .manualUI).unavailable["hne"] == nil)
+        // Only Flex has a second output script to retry in.
+        let script = try #require(controller.settingsDefinitions().first { $0.id == "bodhan_fallback_script_change" })
+        #expect(script.snapshot(config: controller.config).unavailable["off"] == nil)
+        #expect((script.snapshot(config: controller.config).unavailable["on"] == nil) == !meeting.isCore)
+        #expect(!controller.config.bodhanFallbackScriptChange)
         #expect(controller.config.resolvedBodhanFallbackLanguage == nil)
         _ = try await controller.handleSettingsRequest(.init(.set, id: "bodhan_fallback_language", value: "hi"), fromMeetingChat: true)
         #expect(controller.config.resolvedBodhanFallbackLanguage == .hindi)

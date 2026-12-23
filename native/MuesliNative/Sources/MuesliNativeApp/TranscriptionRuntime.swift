@@ -1169,10 +1169,10 @@ actor TranscriptionCoordinator {
     }
     private var testingASRPreparation: (@Sendable (BackendOption) async throws -> Void)?
     private var testingASRInference: (@Sendable (BackendOption, URL) async throws -> SpeechTranscriptionResult)?
-    private var testingBodhanLanguageProbe: (@Sendable (BodhanLanguage) -> Void)?
-    /// Reports the Bodhan language of each routed request that reaches the testing inference hook.
-    func testingObserveBodhanLanguage(_ probe: @escaping @Sendable (BodhanLanguage) -> Void) {
-        testingBodhanLanguageProbe = probe
+    private var testingBodhanRequestProbe: (@Sendable (BodhanLanguage, BodhanOutputMode) -> Void)?
+    /// Reports the Bodhan language and output script of each routed request that reaches the testing inference hook.
+    func testingObserveBodhanRequests(_ probe: @escaping @Sendable (BodhanLanguage, BodhanOutputMode) -> Void) {
+        testingBodhanRequestProbe = probe
     }
     func testingInstallASR(onWait: (@Sendable () -> Void)? = nil, prepare: @escaping @Sendable (BackendOption) async throws -> Void,
                            infer: @escaping @Sendable (BackendOption, URL) async throws -> SpeechTranscriptionResult) {
@@ -1768,6 +1768,7 @@ actor TranscriptionCoordinator {
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanFallbackLanguage: BodhanLanguage? = nil,
+        bodhanFallbackScriptChange: Bool = false,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         whisperLanguage: WhisperKitLanguage = WhisperKitLanguage.defaultLanguage,
         qwen3AsrLanguage: Qwen3AsrLanguage = .defaultLanguage,
@@ -1796,6 +1797,7 @@ actor TranscriptionCoordinator {
                 cohereLanguage: cohereLanguage,
                 bodhanLanguage: bodhanLanguage,
                 bodhanFallbackLanguage: bodhanFallbackLanguage,
+                bodhanFallbackScriptChange: bodhanFallbackScriptChange,
                 bodhanOutputMode: bodhanOutputMode,
                 whisperLanguage: whisperLanguage,
                 qwen3AsrLanguage: qwen3AsrLanguage,
@@ -1805,7 +1807,7 @@ actor TranscriptionCoordinator {
             )
         }, skipWindow: { error, start, end in
             // A short window that exhausts Bodhan's token budget is a decoder repetition
-            // loop. The chunk has already had its fallback retry, so drop it, as live
+            // loop. The chunk has already had its fallback retries, so drop it, as live
             // capture does, instead of ending the whole replay.
             guard BodhanDecodingPolicy.isTokenLimitError(error) else { return false }
             fputs("[muesli-native] Bodhan repeated itself at \(String(format: "%.1f", start))–\(String(format: "%.1f", end))s; skipping this window\n", stderr)
@@ -1827,6 +1829,7 @@ actor TranscriptionCoordinator {
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanFallbackLanguage: BodhanLanguage? = nil,
+        bodhanFallbackScriptChange: Bool = false,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         whisperLanguage: WhisperKitLanguage = WhisperKitLanguage.defaultLanguage,
         qwen3AsrLanguage: Qwen3AsrLanguage = .defaultLanguage,
@@ -1849,13 +1852,13 @@ actor TranscriptionCoordinator {
                 fputs("[muesli-native] VAD check failed, transcribing anyway: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             }
         }
-        func transcribe(_ language: BodhanLanguage) async throws -> SpeechTranscriptionResult {
+        func transcribe(_ language: BodhanLanguage, _ outputMode: BodhanOutputMode) async throws -> SpeechTranscriptionResult {
             cleanMeetingTranscript(try await route(
                 url: url,
                 backend: backend,
                 cohereLanguage: cohereLanguage,
                 bodhanLanguage: language,
-                bodhanOutputMode: bodhanOutputMode,
+                bodhanOutputMode: outputMode,
                 whisperLanguage: whisperLanguage,
                 qwen3AsrLanguage: qwen3AsrLanguage,
                 parakeetLanguage: parakeetLanguage,
@@ -1865,24 +1868,26 @@ actor TranscriptionCoordinator {
             ))
         }
         do {
-            return try await transcribe(bodhanLanguage)
+            return try await transcribe(bodhanLanguage, bodhanOutputMode)
         } catch {
             // A short chunk that exhausts Bodhan's token budget is a decoder repetition
-            // loop. The same audio often decodes in another language, so try the user's
-            // fallback once, in the same output script, before the caller drops the chunk.
-            guard let fallback = BodhanLoopRecovery.retryLanguage(
-                after: error, language: bodhanLanguage, fallback: bodhanFallbackLanguage, modelID: backend.model) else { throw error }
-            do {
-                let result = try await transcribe(fallback)
-                // An empty retry recovered nothing: keep the failure so the chunk is still counted as lost.
-                if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    fputs("[muesli-native] Bodhan repeated itself; chunk recovered with fallback language=\(fallback.rawValue)\n", stderr)
-                    return result
+            // loop. The same audio often decodes in another language or script, so try
+            // the user's fallback settings before the caller drops the chunk.
+            for attempt in BodhanLoopRecovery.attempts(
+                after: error, language: bodhanLanguage, fallback: bodhanFallbackLanguage,
+                allowScriptChange: bodhanFallbackScriptChange, outputMode: bodhanOutputMode, modelID: backend.model) {
+                do {
+                    let result = try await transcribe(attempt.language, attempt.outputMode)
+                    // An empty retry recovered nothing: keep going so the chunk is still counted as lost.
+                    if !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fputs("[muesli-native] Bodhan repeated itself; chunk recovered with language=\(attempt.language.rawValue) output=\(attempt.outputMode.rawValue)\n", stderr)
+                        return result
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Report the original failure so the caller's handling does not depend on the retries.
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // Report the original failure so the caller's handling does not depend on the retry.
             }
             throw error
         }
@@ -2319,7 +2324,7 @@ actor TranscriptionCoordinator {
             try Task.checkCancellation()
             #if DEBUG
             if let infer = self.testingASRInference {
-                self.testingBodhanLanguageProbe?(bodhanLanguage)
+                self.testingBodhanRequestProbe?(bodhanLanguage, bodhanOutputMode)
                 return try await infer(backend, url)
             }
             #endif

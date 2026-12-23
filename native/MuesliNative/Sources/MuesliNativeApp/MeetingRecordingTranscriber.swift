@@ -385,11 +385,11 @@ struct MeetingRetranscriptionProgress: Equatable {
     }
 
     /// Joins the notices shown once a re-transcription finishes with gaps.
-    /// `suggestFallbackLanguage` points skipped segments at the Bodhan fallback setting.
-    static func warning(diarization: String?, skippedWindows: Int, suggestFallbackLanguage: Bool = false) -> String? {
+    /// `hint` follows the skipped-segments notice, for example a setting that would retry them.
+    static func warning(diarization: String?, skippedWindows: Int, hint: String? = nil) -> String? {
         var skipped = skippedSegmentsNotice(skippedWindows)
-        if skipped != nil, suggestFallbackLanguage {
-            skipped? += " Set a fallback language in Settings → Meetings to retry them."
+        if skipped != nil, let hint {
+            skipped? += " " + hint
         }
         let notices = [diarization, skipped].compactMap { $0 }
         return notices.isEmpty ? nil : notices.joined(separator: " ")

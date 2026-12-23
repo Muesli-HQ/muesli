@@ -2505,6 +2505,7 @@ struct AppConfig: Codable, Equatable {
     var bodhanOutputMode: String = BodhanOutputMode.mixed.rawValue
     var bodhanLanguage: String = BodhanLanguage.defaultLanguage.rawValue
     var bodhanFallbackLanguage: String = BodhanLanguage.noFallbackCode
+    var bodhanFallbackScriptChange: Bool = false
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
     var whisperLanguage: String = WhisperKitLanguage.defaultLanguage.rawValue
     var qwen3AsrLanguage: String = Qwen3AsrLanguage.defaultLanguage.rawValue
@@ -2747,6 +2748,7 @@ struct AppConfig: Codable, Equatable {
         case bodhanOutputMode = "bodhan_output_mode"
         case bodhanLanguage = "indic_asr_language"
         case bodhanFallbackLanguage = "bodhan_fallback_language"
+        case bodhanFallbackScriptChange = "bodhan_fallback_script_change"
         case nemotron35Language = "nemotron35_language"
         case whisperLanguage = "whisper_language"
         case qwen3AsrLanguage = "qwen3_asr_language"
@@ -2991,6 +2993,7 @@ struct AppConfig: Codable, Equatable {
         bodhanLanguage = BodhanLanguage.resolvedCode(try? c.decode(String.self, forKey: .bodhanLanguage))
         bodhanFallbackLanguage = BodhanLanguage.resolvedFallback(try? c.decode(String.self, forKey: .bodhanFallbackLanguage))?.rawValue
             ?? BodhanLanguage.noFallbackCode
+        bodhanFallbackScriptChange = (try? c.decode(Bool.self, forKey: .bodhanFallbackScriptChange)) ?? false
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
         whisperLanguage = WhisperKitLanguage.resolvedCode(try? c.decode(String.self, forKey: .whisperLanguage))
         qwen3AsrLanguage = Qwen3AsrLanguage.resolvedCode(try? c.decode(String.self, forKey: .qwen3AsrLanguage))
@@ -3342,14 +3345,18 @@ struct AppConfig: Codable, Equatable {
         BodhanLanguage.resolvedFallback(bodhanFallbackLanguage)
     }
 
-    /// Whether to point at the fallback setting after replay skipped segments: only
-    /// when no usable fallback is set and Settings currently shows the Bodhan rows.
-    func suggestsBodhanFallbackLanguage(settingsMeetingBackend: BackendOption) -> Bool {
+    /// What to suggest after replay skipped segments: the next fallback setting that
+    /// is still off, and only while Settings shows the Bodhan rows.
+    func bodhanSkippedSegmentsHint(settingsMeetingBackend: BackendOption) -> String? {
+        let unifiedTranscript = enableLiveStreamingPartials && resolvedMeetingLiveCaptionBackend.producesFinalTranscript
+        guard !unifiedTranscript, settingsMeetingBackend.backend == BackendOption.bodhanFlex.backend else { return nil }
         let usable = resolvedBodhanFallbackLanguage.map {
             $0 != resolvedBodhanLanguage && BodhanLanguage.choices(for: settingsMeetingBackend.model).contains($0)
         } ?? false
-        let unifiedTranscript = enableLiveStreamingPartials && resolvedMeetingLiveCaptionBackend.producesFinalTranscript
-        return !usable && !unifiedTranscript && settingsMeetingBackend.backend == BackendOption.bodhanFlex.backend
+        if !usable { return "Set a fallback language in Settings → Meetings to retry them." }
+        let hasOtherScript = BodhanModel(rawValue: settingsMeetingBackend.model)?.isCore == false
+        return hasOtherScript && !bodhanFallbackScriptChange
+            ? "Turn on Retry in other script in Settings → Meetings to retry them." : nil
     }
 
     var resolvedNemotron35Language: Nemotron35Language {

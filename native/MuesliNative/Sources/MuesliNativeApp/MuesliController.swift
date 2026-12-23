@@ -7599,6 +7599,7 @@ public final class MuesliController: NSObject {
                     cohereLanguage: snapshot.resolvedCohereLanguage,
                     bodhanLanguage: snapshot.resolvedBodhanLanguage,
                     bodhanFallbackLanguage: snapshot.resolvedBodhanFallbackLanguage,
+                    bodhanFallbackScriptChange: snapshot.bodhanFallbackScriptChange,
                     bodhanOutputMode: snapshot.resolvedBodhanOutputMode,
                     whisperLanguage: snapshot.resolvedWhisperLanguage,
                     qwen3AsrLanguage: snapshot.resolvedQwen3AsrLanguage,
@@ -7642,7 +7643,7 @@ public final class MuesliController: NSObject {
                 try Task.checkCancellation()
                 self.appState.meetingRetranscriptions[meeting.id]?.warning = MeetingRetranscriptionProgress.warning(
                     diarization: diarization.warning, skippedWindows: skippedWindows.withLock { $0 },
-                    suggestFallbackLanguage: snapshot.suggestsBodhanFallbackLanguage(
+                    hint: snapshot.bodhanSkippedSegmentsHint(
                         settingsMeetingBackend: self.appState.selectedMeetingTranscriptionBackend))
 
                 let templateSnapshot = self.meetingTemplateSnapshot(for: meeting)

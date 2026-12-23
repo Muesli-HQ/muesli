@@ -1418,6 +1418,13 @@ struct SettingsView: View {
                             controlWidth: meetingControlWidth) {
                     bodhanFallbackLanguageMenu(model: appState.selectedMeetingTranscriptionBackend.model)
                 }
+                if BodhanModel(rawValue: appState.selectedMeetingTranscriptionBackend.model)?.isCore == false {
+                    settingsRow("Retry in other script",
+                                description: "If a segment still repeats, retries it in the other output script. Those lines can appear in a different script from the rest.",
+                                controlWidth: meetingControlWidth) {
+                        settingsControl("bodhan_fallback_script_change")
+                    }
+                }
                 bodhanOutputMenu(model: appState.selectedMeetingTranscriptionBackend.model)
             } else if appState.selectedMeetingTranscriptionBackend.supportsWhisperLanguageSelection {
                 Divider().background(MuesliTheme.surfaceBorder)

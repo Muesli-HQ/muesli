@@ -66,8 +66,36 @@ enum BodhanDecodingPolicy {
     }
 }
 
-/// A chunk whose decoder looped on the user's language can decode in another one.
+/// A chunk whose decoder looped on the user's settings can decode in another
+/// language, or in the other output script.
 enum BodhanLoopRecovery {
+    struct Attempt: Equatable {
+        let language: BodhanLanguage
+        let outputMode: BodhanOutputMode
+    }
+
+    /// The retries for a chunk that hit the token limit, in order: the fallback
+    /// language in the same script, then, when the user allows it, the other
+    /// script. Automatic detection also picks the script and mislabels short
+    /// code-mixed audio, so the script change needs a named language: the
+    /// fallback, or else the fixed Bodhan language.
+    static func attempts(after error: Error, language: BodhanLanguage, fallback: BodhanLanguage?,
+                         allowScriptChange: Bool, outputMode: BodhanOutputMode, modelID: String) -> [Attempt] {
+        guard BodhanDecodingPolicy.isTokenLimitError(error) else { return [] }
+        let outputMode = outputMode.supported(for: modelID)
+        var attempts: [Attempt] = []
+        let retry = retryLanguage(after: error, language: language, fallback: fallback, modelID: modelID)
+        if let retry { attempts.append(.init(language: retry, outputMode: outputMode)) }
+        let otherMode: BodhanOutputMode = outputMode == .mixed ? .romanized : .mixed
+        let configured = language.supported(for: modelID)
+        let supportedFallback = fallback.flatMap { BodhanLanguage.choices(for: modelID).contains($0) && $0 != .automatic ? $0 : nil }
+        if allowScriptChange, otherMode.supported(for: modelID) == otherMode,
+           let named = supportedFallback ?? (configured == .automatic ? nil : configured) {
+            attempts.append(.init(language: named, outputMode: otherMode))
+        }
+        return attempts
+    }
+
     /// The language for the single retry, or nil when there is no fallback or the
     /// retry would repeat the decode that just failed. With automatic detection the
     /// failed language is the one the decoder chose, carried by the error.

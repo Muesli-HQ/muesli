@@ -789,6 +789,14 @@ extension MuesliController {
                     self.selectBodhanFallbackLanguage(language)
                 }
             }
+        toggle("bodhan_fallback_script_change", "Bodhan retry in other script", \.bodhanFallbackScriptChange,
+               unavailable: { enabled in
+                   // Only Flex has a second output script, and only meeting chunks retry.
+                   guard enabled else { return nil }
+                   let isFlex = self.config.meetingTranscriptionBackend == BackendOption.bodhanFlex.backend
+                       && BodhanModel(rawValue: self.config.meetingTranscriptionModel)?.isCore == false
+                   return isFlex ? nil : "Retrying in the other script needs Bodhan Flex as the meeting model."
+               })
         add("bodhan_output", "Bodhan Flex output script", BodhanOutputMode.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.resolvedBodhanOutputMode.rawValue }, activation: bodhanActivation { model, value in
                 !model.isCore || value == BodhanOutputMode.native.rawValue
