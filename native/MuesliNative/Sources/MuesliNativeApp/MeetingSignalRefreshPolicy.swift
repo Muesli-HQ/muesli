@@ -298,3 +298,43 @@ struct MeetingSignalRefreshPolicy {
         return now.timeIntervalSince(date) >= throttle
     }
 }
+
+/// Controls when background meeting monitoring activates so non-Meetings onboarding
+/// flows never start background meeting monitors until the user visits Meetings
+/// (or explicitly enables/starts a meeting feature).
+enum MeetingMonitoringActivationPolicy {
+    static func initialActivationAfterOnboarding(
+        useCase: OnboardingUseCase,
+        existingActivation: Bool?
+    ) -> Bool {
+        if useCase.includesMeetings {
+            return true
+        }
+        return existingActivation ?? false
+    }
+
+    static func shouldRunMeetingFeatureMonitors(
+        isMeetingMonitoringActivated: Bool,
+        showMeetingDetectionNotification: Bool,
+        showScheduledMeetingNotifications: Bool,
+        autoRecordMeetings: Bool
+    ) -> Bool {
+        guard isMeetingMonitoringActivated else { return false }
+        return showMeetingDetectionNotification
+            || showScheduledMeetingNotifications
+            || autoRecordMeetings
+    }
+
+    static func shouldRunMeetingDetectionMonitor(
+        monitorsAllowed: Bool,
+        isMeetingMonitoringActivated: Bool,
+        showMeetingDetectionNotification: Bool,
+        autoRecordMeetings: Bool,
+        isAutoStopArmed: Bool
+    ) -> Bool {
+        guard monitorsAllowed else { return false }
+        if isAutoStopArmed { return true }
+        guard isMeetingMonitoringActivated else { return false }
+        return showMeetingDetectionNotification || autoRecordMeetings
+    }
+}

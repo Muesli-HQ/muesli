@@ -17,6 +17,11 @@ joined by `_and_`, including `time_turner` when explicitly selected. The
 Time Turner capture switch is a separate preference. Onboarding progress also saves the
 selected dictation shortcut and optional `dictationActivation` mode for the practice step.
 Older drafts use the configured mode for a combination and hold-to-talk for a single modifier.
+Optional `meeting_monitoring_activated` in `config.json` defaults to `true` when absent
+(preserving prior behavior on upgraded installs), is set to `false` when onboarding completes
+without Meetings so background meeting detection stays off, and flips to `true` when the user
+navigates to Meetings, starts a meeting recording, or enables a meeting notification or
+auto-record setting.
 
 The optional Computer Use, Quill, Meeting Recording, and Vidshot shortcuts store an unassigned
 binding as `keyCode` 65535, label `None`, and no combination fields. Missing legacy fields start

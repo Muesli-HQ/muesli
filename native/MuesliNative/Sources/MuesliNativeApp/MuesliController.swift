@@ -1595,9 +1595,13 @@ public final class MuesliController: NSObject {
         }
         meetingMonitor.detectionEnabledProvider = { [weak self] in
             guard let self else { return false }
-            return self.config.showMeetingDetectionNotification
-                || self.config.autoRecordMeetings
-                || self.activeMeetingAutoStop.isArmed
+            return MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+                monitorsAllowed: self.meetingFeatureMonitorsAllowed,
+                isMeetingMonitoringActivated: self.config.isMeetingMonitoringActivated,
+                showMeetingDetectionNotification: self.config.showMeetingDetectionNotification,
+                autoRecordMeetings: self.config.autoRecordMeetings,
+                isAutoStopArmed: self.activeMeetingAutoStop.isArmed
+            )
         }
         meetingMonitor.mutedDetectionBundleIDsProvider = { [weak self] in
             Set(self?.config.mutedMeetingDetectionAppBundleIDs ?? [])
@@ -4909,9 +4913,12 @@ public final class MuesliController: NSObject {
     }
 
     private var shouldRunMeetingFeatureMonitors: Bool {
-        config.showMeetingDetectionNotification
-            || config.showScheduledMeetingNotifications
-            || config.autoRecordMeetings
+        MeetingMonitoringActivationPolicy.shouldRunMeetingFeatureMonitors(
+            isMeetingMonitoringActivated: config.isMeetingMonitoringActivated,
+            showMeetingDetectionNotification: config.showMeetingDetectionNotification,
+            showScheduledMeetingNotifications: config.showScheduledMeetingNotifications,
+            autoRecordMeetings: config.autoRecordMeetings
+        )
     }
 
     private var shouldRunCalendarMonitor: Bool {
@@ -4920,8 +4927,13 @@ public final class MuesliController: NSObject {
     }
 
     private func syncMeetingDetectionMonitor() {
-        let shouldRun = meetingFeatureMonitorsAllowed
-            && (config.showMeetingDetectionNotification || config.autoRecordMeetings || activeMeetingAutoStop.isArmed)
+        let shouldRun = MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+            monitorsAllowed: meetingFeatureMonitorsAllowed,
+            isMeetingMonitoringActivated: config.isMeetingMonitoringActivated,
+            showMeetingDetectionNotification: config.showMeetingDetectionNotification,
+            autoRecordMeetings: config.autoRecordMeetings,
+            isAutoStopArmed: activeMeetingAutoStop.isArmed
+        )
         if shouldRun && !meetingDetectionMonitorStarted {
             meetingMonitor.start()
             meetingDetectionMonitorStarted = true
@@ -4929,6 +4941,20 @@ public final class MuesliController: NSObject {
             meetingMonitor.stop()
             meetingDetectionMonitorStarted = false
             dismissPresentedMeetingDetection()
+        }
+    }
+
+    /// Activates background meeting monitoring once a user who skipped Meetings in
+    /// onboarding navigates to the Meetings surface or explicitly uses a meeting feature.
+    func activateMeetingMonitoringIfNeeded() {
+        guard config.hasCompletedOnboarding else { return }
+        if config.meetingMonitoringActivated != true {
+            updateConfig { $0.meetingMonitoringActivated = true }
+        }
+        guard meetingFeatureMonitorsAllowed else { return }
+        syncCalendarMonitor()
+        if shouldRunMeetingFeatureMonitors {
+            startMeetingFeatureMonitors(includeMaraudersMap: false)
         }
     }
 
@@ -5936,6 +5962,9 @@ public final class MuesliController: NSObject {
     // MARK: - Onboarding
 
     func showOnboarding(resumeFrom progress: OnboardingProgress? = nil) {
+        meetingFeatureMonitorsAllowed = false
+        syncMeetingDetectionMonitor()
+        syncCalendarMonitor()
         if let onboardingWindowController {
             onboardingWindowController.show()
             return
@@ -5943,6 +5972,16 @@ public final class MuesliController: NSObject {
         let wc = OnboardingWindowController(controller: self, resumeProgress: progress)
         self.onboardingWindowController = wc
         wc.show()
+    }
+
+    func onboardingWindowDidClose() {
+        onboardingWindowController = nil
+        guard config.hasCompletedOnboarding, !isShuttingDown else { return }
+        meetingFeatureMonitorsAllowed = true
+        syncCalendarMonitor()
+        if shouldRunMeetingFeatureMonitors {
+            startMeetingFeatureMonitors(includeMaraudersMap: false)
+        }
     }
 
     @MainActor
@@ -6439,6 +6478,10 @@ public final class MuesliController: NSObject {
             config.enableComputerUseHotkey = false
             config.enableComputerUsePlanner = true
             config.onboardingUseCase = onboardingUseCase.rawValue
+            config.meetingMonitoringActivated = MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+                useCase: onboardingUseCase,
+                existingActivation: config.meetingMonitoringActivated
+            )
             config.enablePushToTalk = onboardingUseCase.includesPushToTalk
             if let summaryBackend {
                 config.meetingSummaryBackend = summaryBackend.backend
@@ -6530,6 +6573,9 @@ public final class MuesliController: NSObject {
         presentation: DashboardWindowPresentation = .restored
     ) {
         appState.selectedTab = tab
+        if tab == .meetings {
+            activateMeetingMonitoringIfNeeded()
+        }
         syncAppState()
         DispatchQueue.main.async { [weak self] in
             self?.historyWindowController?.show(presentation: presentation)
@@ -8966,6 +9012,7 @@ public final class MuesliController: NSObject {
     ) -> Bool {
         guard ensureNoMeetingRetranscription() else { return false }
         guard !isMeetingRecording(), !isStartingMeetingRecording else { return false }
+        activateMeetingMonitoringIfNeeded()
         guard ensureRecordingAccess(pastesText: false) else { return false }
         guard let meetingBackend = normalizeMeetingTranscriptionSelectionForAvailability() else {
             presentErrorAlert(
@@ -12233,10 +12280,23 @@ public final class MuesliController: NSObject {
 
     func noteWindowOpened() {
         openWindowCount += 1
-        if NSApplication.shared.activationPolicy() != .regular {
+        let changedPolicy = NSApplication.shared.activationPolicy() != .regular
+        if changedPolicy {
             NSApplication.shared.setActivationPolicy(.regular)
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
+        if changedPolicy {
+            // When promoting from .accessory to .regular while already active
+            // (for example, opening the Dashboard right after onboarding),
+            // LaunchServices completes the process-type change asynchronously.
+            // Re-activate on the next main-queue turn so WindowServer records
+            // Muesli in its foreground app stack ahead of System Settings.
+            DispatchQueue.main.async {
+                guard NSApplication.shared.activationPolicy() == .regular else { return }
+                NSRunningApplication.current.activate(options: [.activateAllWindows])
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+        }
     }
 
     func noteWindowClosed() {

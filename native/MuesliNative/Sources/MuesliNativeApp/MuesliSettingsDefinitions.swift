@@ -812,12 +812,27 @@ extension MuesliController {
 
         toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting transcripts and notes", \.useVocabularyInMeetingTranscripts)
         toggle("meeting_hover_transcript", "Show meeting transcript on hover", \.showMeetingTranscriptOnIndicatorHover)
-        toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings)
+        toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings, apply: { enabled in
+            self.updateConfig {
+                $0.autoRecordMeetings = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("auto_export_meetings", "Auto-export meetings", \.autoExportMarkdownEnabled)
-        toggle("meeting_reminders", "Scheduled meeting notifications", \.showScheduledMeetingNotifications)
+        toggle("meeting_reminders", "Scheduled meeting notifications", \.showScheduledMeetingNotifications, apply: { enabled in
+            self.updateConfig {
+                $0.showScheduledMeetingNotifications = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("calendar_meeting_links_only", "Only show events with a meeting link", \.calendarMeetingLinksOnly,
                apply: updateCalendarMeetingLinkFilter)
-        toggle("meeting_detection", "Detected meeting notifications", \.showMeetingDetectionNotification)
+        toggle("meeting_detection", "Detected meeting notifications", \.showMeetingDetectionNotification, apply: { enabled in
+            self.updateConfig {
+                $0.showMeetingDetectionNotification = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("meeting_auto_stop", "Stop recording when a meeting ends", \.meetingAutoStopEnabled,
                apply: setMeetingAutoStopEnabled)
         toggle("meeting_hook", "Post-meeting hook", \.meetingHookEnabled)

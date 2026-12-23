@@ -311,6 +311,9 @@ struct MeetingsView: View {
                 onRemindLater: hasDetectedGranola ? { controller.scheduleGranolaImportReminder() } : nil
             )
         }
+        .onAppear {
+            controller.activateMeetingMonitoringIfNeeded()
+        }
         .task {
             let detected = await Task.detached(priority: .utility) {
                 ExternalAppMigrationDiscovery.isGranolaDetected()

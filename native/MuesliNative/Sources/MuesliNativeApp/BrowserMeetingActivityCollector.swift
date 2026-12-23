@@ -21,10 +21,13 @@ final class BrowserMeetingActivityCollector {
     private let documentURLProbeProvider: ((RunningAppSnapshot) -> BrowserDocumentURLProbeResult)?
     private let activeTabURLProviderOverride: ((RunningAppSnapshot) -> String?)?
     private let activeTabProbeResultProvider: ((RunningAppSnapshot) -> BrowserActiveTabProbeResult)?
+    private let automationPermissionStatusProvider: (@Sendable (RunningAppSnapshot) -> OSStatus)?
+    private let automationPermissionRequester: (@Sendable (RunningAppSnapshot) -> Void)?
     private let activeTabFallbackEnabled: Bool
     private var cachedMeetings: [String: CachedBrowserMeeting] = [:]
     private var activeTabFallbacksAwaitingFreshResult: Set<String> = []
     private var loggedAutomationFailures: Set<String> = []
+    private var automationConsentRequestedBundleIDs: Set<String> = []
 
     init(
         cachedMeetingTTL: TimeInterval = 30,
@@ -32,6 +35,8 @@ final class BrowserMeetingActivityCollector {
         documentURLProbeProvider: ((RunningAppSnapshot) -> BrowserDocumentURLProbeResult)? = nil,
         activeTabURLProvider: ((RunningAppSnapshot) -> String?)? = nil,
         activeTabProbeResultProvider: ((RunningAppSnapshot) -> BrowserActiveTabProbeResult)? = nil,
+        automationPermissionStatusProvider: (@Sendable (RunningAppSnapshot) -> OSStatus)? = nil,
+        automationPermissionRequester: (@Sendable (RunningAppSnapshot) -> Void)? = nil,
         activeTabFallbackEnabled: Bool = true
     ) {
         self.cachedMeetingTTL = cachedMeetingTTL
@@ -39,6 +44,8 @@ final class BrowserMeetingActivityCollector {
         self.documentURLProbeProvider = documentURLProbeProvider
         self.activeTabURLProviderOverride = activeTabURLProvider
         self.activeTabProbeResultProvider = activeTabProbeResultProvider
+        self.automationPermissionStatusProvider = automationPermissionStatusProvider
+        self.automationPermissionRequester = automationPermissionRequester
         self.activeTabFallbackEnabled = activeTabFallbackEnabled
     }
 
@@ -191,6 +198,7 @@ final class BrowserMeetingActivityCollector {
     }
 
     private func axDocumentURLProbe(for app: RunningAppSnapshot) -> BrowserDocumentURLProbeResult {
+        guard AXIsProcessTrusted() else { return .noDocumentURL }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var observedFocusedNonMeetingDocumentURL = false
         var observedBackgroundNonMeetingDocumentURL = false
@@ -280,7 +288,62 @@ final class BrowserMeetingActivityCollector {
         if let activeTabURLProviderOverride {
             return activeTabURLProviderOverride(app).map(BrowserActiveTabProbeResult.url) ?? .noURL
         }
+        guard Self.browserSupportsScriptingBridgeActiveTab(app.bundleID) else {
+            return .noURL
+        }
+        let permissionStatus = automationPermissionStatusProvider?(app)
+            ?? Self.automationPermissionStatus(for: app.processIdentifier, askUserIfNeeded: false)
+        if permissionStatus == OSStatus(errAEEventWouldRequireUserConsent) {
+            if automationConsentRequestedBundleIDs.insert(app.bundleID).inserted {
+                if let automationPermissionRequester {
+                    automationPermissionRequester(app)
+                } else {
+                    await Self.requestAutomationPermissionRestoringFocusIfNeeded(
+                        for: app.processIdentifier
+                    )
+                }
+            }
+            return .noURL
+        }
+        guard permissionStatus == noErr else {
+            return .failed(Int(permissionStatus))
+        }
         return await Self.activeTabURLViaScriptingBridge(for: app, deadline: Self.activeTabFallbackDeadline)
+    }
+
+    static func automationPermissionStatus(
+        for processIdentifier: pid_t,
+        askUserIfNeeded: Bool
+    ) -> OSStatus {
+        var pid = processIdentifier
+        var target = AEAddressDesc()
+        let createStatus = AECreateDesc(
+            DescType(typeKernelProcessID),
+            &pid,
+            MemoryLayout<pid_t>.size,
+            &target
+        )
+        guard createStatus == noErr else { return OSStatus(createStatus) }
+        defer { AEDisposeDesc(&target) }
+        return AEDeterminePermissionToAutomateTarget(
+            &target,
+            AEEventClass(typeWildCard),
+            AEEventID(typeWildCard),
+            askUserIfNeeded
+        )
+    }
+
+    private static func requestAutomationPermissionRestoringFocusIfNeeded(
+        for processIdentifier: pid_t
+    ) async {
+        let session = await MainActor.run { BrowserAutomationConsentFocusSession() }
+        DispatchQueue.global(qos: .utility).async {
+            _ = Self.automationPermissionStatus(for: processIdentifier, askUserIfNeeded: true)
+            let completedAt = Date()
+            Task { @MainActor in
+                session.finish(promptCompletedAt: completedAt)
+            }
+        }
     }
 
     private static let activeTabFallbackDeadline: TimeInterval = 1.8
@@ -428,5 +491,352 @@ private final class BrowserActiveTabProbeCompletion: @unchecked Sendable {
         lock.unlock()
 
         continuation?.resume(returning: value)
+    }
+}
+
+enum BrowserAutomationConsentFocusPolicy {
+    static let dismissTransitionGraceInterval: TimeInterval = 0.5
+    static let userNotificationCenterBundleID = "com.apple.UserNotificationCenter"
+
+    static func shouldRecordExternalAppActivation(
+        bundleID: String?,
+        muesliBundleID: String?
+    ) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        if bundleID == muesliBundleID { return false }
+        if bundleID == userNotificationCenterBundleID { return false }
+        return true
+    }
+
+    static func shouldRestoreMuesliFocus(
+        wasMuesliActiveBeforePrompt: Bool,
+        hasVisibleMainWindow: Bool,
+        lastExternalAppActivationAt: Date?,
+        promptCompletedAt: Date
+    ) -> Bool {
+        guard wasMuesliActiveBeforePrompt, hasVisibleMainWindow else { return false }
+        guard let lastExternalAppActivationAt else { return true }
+        return promptCompletedAt.timeIntervalSince(lastExternalAppActivationAt) <= dismissTransitionGraceInterval
+    }
+}
+
+@MainActor
+private final class BrowserAutomationConsentFocusSession {
+    private let wasMuesliActiveBeforePrompt: Bool
+    private let muesliBundleID: String?
+    private var lastExternalAppActivationAt: Date?
+    private var observer: NSObjectProtocol?
+
+    init() {
+        let muesliBundleID = Bundle.main.bundleIdentifier
+        self.muesliBundleID = muesliBundleID
+        let hasVisibleWindow = Self.hasVisibleMainWindow()
+        self.wasMuesliActiveBeforePrompt = NSApplication.shared.isActive && hasVisibleWindow
+        if wasMuesliActiveBeforePrompt {
+            observer = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                Task { @MainActor [weak self] in
+                    self?.recordActivation(bundleID: bundleID)
+                }
+            }
+        }
+    }
+
+    private func recordActivation(bundleID: String?) {
+        if BrowserAutomationConsentFocusPolicy.shouldRecordExternalAppActivation(
+            bundleID: bundleID,
+            muesliBundleID: muesliBundleID
+        ) {
+            lastExternalAppActivationAt = Date()
+        }
+    }
+
+    func finish(promptCompletedAt: Date = Date()) {
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            self.observer = nil
+        }
+        guard BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
+            wasMuesliActiveBeforePrompt: wasMuesliActiveBeforePrompt,
+            hasVisibleMainWindow: Self.hasVisibleMainWindow(),
+            lastExternalAppActivationAt: lastExternalAppActivationAt,
+            promptCompletedAt: promptCompletedAt
+        ) else {
+            return
+        }
+        let frontmostBeforeRestore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        Self.restoreMuesliFrontmostFocus()
+        if frontmostBeforeRestore == BrowserAutomationConsentFocusPolicy.userNotificationCenterBundleID {
+            let expectedBundleID = muesliBundleID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard Self.hasVisibleMainWindow(),
+                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier != expectedBundleID else {
+                    return
+                }
+                Self.restoreMuesliFrontmostFocus()
+            }
+        }
+    }
+
+    private static func hasVisibleMainWindow() -> Bool {
+        NSApplication.shared.windows.contains { window in
+            window.isVisible && !window.isMiniaturized && window.canBecomeMain
+        }
+    }
+
+    private static func restoreMuesliFrontmostFocus() {
+        if let mainWindow = NSApplication.shared.windows.first(where: {
+            $0.isVisible && !$0.isMiniaturized && $0.canBecomeMain
+        }) {
+            mainWindow.makeKeyAndOrderFront(nil)
+            mainWindow.orderFrontRegardless()
+        }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+}
+
+enum BrowserAutomationTargetAuthorization: Equatable, Sendable {
+    case granted
+    case notDetermined
+    case denied
+    case unavailable
+
+    init(status: OSStatus) {
+        switch status {
+        case noErr:
+            self = .granted
+        case OSStatus(errAEEventWouldRequireUserConsent):
+            self = .notDetermined
+        case OSStatus(errAEEventNotPermitted):
+            self = .denied
+        default:
+            self = .unavailable
+        }
+    }
+}
+
+struct BrowserAutomationTargetStatus: Equatable, Sendable {
+    let bundleID: String
+    let appName: String
+    let processIdentifier: pid_t
+    let authorization: BrowserAutomationTargetAuthorization
+}
+
+struct BrowserAutomationPermissionSnapshot: Equatable, Sendable {
+    let targets: [BrowserAutomationTargetStatus]
+
+    var granted: Bool {
+        !targets.isEmpty && targets.allSatisfy { $0.authorization == .granted }
+    }
+
+    var canRequest: Bool {
+        targets.contains { $0.authorization == .notDetermined }
+    }
+
+    var actionTitle: String {
+        canRequest ? "Grant" : "Open Settings"
+    }
+
+    var description: String? {
+        guard !targets.isEmpty else {
+            return "Open a supported browser to check or grant access."
+        }
+        guard !granted else { return nil }
+        let grantedTargets = targets.filter { $0.authorization == .granted }
+        guard !grantedTargets.isEmpty else { return nil }
+        let grantedNames = Self.formattedNames(grantedTargets.map(\.appName))
+        let pendingTargets = targets.filter { $0.authorization == .notDetermined }
+        if !pendingTargets.isEmpty {
+            let pendingNames = Self.formattedNames(pendingTargets.map(\.appName))
+            return "\(grantedNames) granted; grant access for \(pendingNames)."
+        }
+        let deniedTargets = targets.filter { $0.authorization == .denied }
+        if !deniedTargets.isEmpty {
+            let deniedNames = Self.formattedNames(deniedTargets.map(\.appName))
+            return "\(grantedNames) granted; allow \(deniedNames) in System Settings."
+        }
+        return nil
+    }
+
+    private static func formattedNames(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return ""
+        case 1: return names[0]
+        case 2: return "\(names[0]) and \(names[1])"
+        default:
+            let head = names.dropLast().joined(separator: ", ")
+            return "\(head), and \(names.last ?? "")"
+        }
+    }
+
+    static func runningSupportedBrowsers(
+        from runningApplications: [NSRunningApplication] = NSWorkspace.shared.runningApplications
+    ) -> [RunningAppSnapshot] {
+        var byBundleID: [String: RunningAppSnapshot] = [:]
+        for app in runningApplications {
+            guard let bundleID = app.bundleIdentifier,
+                  BrowserMeetingActivityCollector.scriptingBridgeActiveTabBrowserBundleIDs.contains(bundleID),
+                  app.processIdentifier > 0 else {
+                continue
+            }
+            let snapshot = RunningAppSnapshot(
+                bundleID: bundleID,
+                appName: app.localizedName ?? MeetingCandidateResolver.browserApps[bundleID] ?? bundleID,
+                processIdentifier: app.processIdentifier,
+                isActive: app.isActive
+            )
+            if let existing = byBundleID[bundleID], existing.isActive, !snapshot.isActive {
+                continue
+            }
+            byBundleID[bundleID] = snapshot
+        }
+        return byBundleID.values.sorted {
+            $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending
+        }
+    }
+
+    static func evaluate(
+        runningBrowsers: [RunningAppSnapshot],
+        statusProvider: @Sendable (RunningAppSnapshot) -> OSStatus = {
+            BrowserMeetingActivityCollector.automationPermissionStatus(
+                for: $0.processIdentifier,
+                askUserIfNeeded: false
+            )
+        }
+    ) -> Self {
+        let targets = runningBrowsers.compactMap { browser -> BrowserAutomationTargetStatus? in
+            let authorization = BrowserAutomationTargetAuthorization(status: statusProvider(browser))
+            guard authorization != .unavailable else { return nil }
+            return BrowserAutomationTargetStatus(
+                bundleID: browser.bundleID,
+                appName: browser.appName,
+                processIdentifier: browser.processIdentifier,
+                authorization: authorization
+            )
+        }
+        return Self(targets: targets)
+    }
+}
+
+@MainActor
+@Observable
+final class BrowserAutomationPermissionState {
+    private(set) var snapshot = BrowserAutomationPermissionSnapshot(targets: [])
+    private(set) var hasChecked = false
+    private(set) var requesting = false
+
+    private var refreshGeneration = 0
+    private var refreshTask: Task<Void, Never>?
+
+    private let runningBrowsersProvider: @MainActor () -> [RunningAppSnapshot]
+    private let statusProvider: @Sendable (RunningAppSnapshot) -> OSStatus
+    private let consentRequester: @Sendable (BrowserAutomationTargetStatus) -> OSStatus
+    private let openAutomationSettings: @MainActor () -> Void
+
+    init(
+        runningBrowsersProvider: @escaping @MainActor () -> [RunningAppSnapshot] = {
+            BrowserAutomationPermissionSnapshot.runningSupportedBrowsers()
+        },
+        statusProvider: @escaping @Sendable (RunningAppSnapshot) -> OSStatus = {
+            BrowserMeetingActivityCollector.automationPermissionStatus(
+                for: $0.processIdentifier,
+                askUserIfNeeded: false
+            )
+        },
+        consentRequester: @escaping @Sendable (BrowserAutomationTargetStatus) -> OSStatus = {
+            BrowserMeetingActivityCollector.automationPermissionStatus(
+                for: $0.processIdentifier,
+                askUserIfNeeded: true
+            )
+        },
+        openAutomationSettings: @escaping @MainActor () -> Void = {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    ) {
+        self.runningBrowsersProvider = runningBrowsersProvider
+        self.statusProvider = statusProvider
+        self.consentRequester = consentRequester
+        self.openAutomationSettings = openAutomationSettings
+    }
+
+    func refresh() {
+        refreshTask?.cancel()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        let browsers = runningBrowsersProvider()
+        let statusProvider = self.statusProvider
+        refreshTask = Task { @MainActor [weak self] in
+            let captured = await Task.detached(priority: .utility) {
+                BrowserAutomationPermissionSnapshot.evaluate(
+                    runningBrowsers: browsers,
+                    statusProvider: statusProvider
+                )
+            }.value
+            guard let self, !Task.isCancelled, self.refreshGeneration == generation else { return }
+            self.snapshot = captured
+            self.hasChecked = true
+            self.refreshTask = nil
+        }
+    }
+
+    func cancelRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
+
+    func requestAccess() async {
+        guard !requesting else { return }
+        refreshTask?.cancel()
+        refreshTask = nil
+        requesting = true
+        defer { requesting = false }
+
+        let initialBrowsers = runningBrowsersProvider()
+        let statusProvider = self.statusProvider
+        let current = await Task.detached(priority: .utility) {
+            BrowserAutomationPermissionSnapshot.evaluate(
+                runningBrowsers: initialBrowsers,
+                statusProvider: statusProvider
+            )
+        }.value
+        refreshGeneration &+= 1
+        snapshot = current
+        hasChecked = true
+
+        let pendingTargets = current.targets.filter { $0.authorization == .notDetermined }
+        guard !pendingTargets.isEmpty else {
+            if !current.granted {
+                openAutomationSettings()
+            }
+            return
+        }
+
+        let consentRequester = self.consentRequester
+        for target in pendingTargets {
+            let focusSession = BrowserAutomationConsentFocusSession()
+            let completedAt = await Task.detached(priority: .utility) { () -> Date in
+                _ = consentRequester(target)
+                return Date()
+            }.value
+            focusSession.finish(promptCompletedAt: completedAt)
+        }
+
+        let updatedBrowsers = runningBrowsersProvider()
+        let updated = await Task.detached(priority: .utility) {
+            BrowserAutomationPermissionSnapshot.evaluate(
+                runningBrowsers: updatedBrowsers,
+                statusProvider: statusProvider
+            )
+        }.value
+        refreshGeneration &+= 1
+        snapshot = updated
+        hasChecked = true
     }
 }
