@@ -163,8 +163,88 @@ final class FluidSpeechMLX {
     return x
   }
 
-  func transcribe(samples: [Float]) throws -> String {
-    guard samples.count >= 320 else { return "" }
+  struct TimedPiece: Equatable, Sendable {
+    let tokenID: Int
+    let piece: String
+    let startFrame: Int
+    let durationFrames: Int
+  }
+
+  static func isControlToken(_ tokenID: Int) -> Bool {
+    tokenID == 0 || (1...233).contains(tokenID) || (244...273).contains(tokenID)
+  }
+
+  static func renderText(from pieces: [TimedPiece]) -> String {
+    pieces
+      .filter { !isControlToken($0.tokenID) }
+      .map(\.piece)
+      .joined()
+      .replacingOccurrences(of: "▁", with: " ")
+      .replacingOccurrences(of: #"\s([.!?])"#, with: "$1", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func previewWindow(
+    from pieces: [TimedPiece], sampleCount: Int, requiresWordTimings: Bool = true
+  ) throws -> BufferedTranscriptionWindow {
+    let text = renderText(from: pieces)
+    guard requiresWordTimings, !text.isEmpty else {
+      return BufferedTranscriptionWindow(text: text, words: [])
+    }
+    let frameSeconds = 0.08
+    let clipDuration = Double(max(0, sampleCount)) / 16_000.0
+    var words: [BufferedTranscriptionWord] = []
+    var currentWord = ""
+    var wordStart = 0.0
+    var wordEnd = 0.0
+    var previousStart = 0.0
+
+    func flush() {
+      let trimmed = currentWord.trimmingCharacters(in: .whitespacesAndNewlines)
+      currentWord = ""
+      guard !trimmed.isEmpty else { return }
+      let start = max(previousStart, wordStart)
+      let end = max(start, wordEnd)
+      if let last = words.last, last.end > start {
+        words[words.count - 1] = BufferedTranscriptionWord(
+          text: last.text, start: last.start, end: max(last.start, start)
+        )
+      }
+      words.append(BufferedTranscriptionWord(text: trimmed, start: start, end: end))
+      previousStart = start
+    }
+
+    for piece in pieces where !isControlToken(piece.tokenID) {
+      let token = piece.piece
+      guard !token.isEmpty else { continue }
+      let start = min(clipDuration, max(0, Double(piece.startFrame) * frameSeconds))
+      let end = min(clipDuration, max(start, Double(piece.startFrame + max(1, piece.durationFrames)) * frameSeconds))
+      let startsNewWord = token.hasPrefix("▁") || currentWord.isEmpty
+      if startsNewWord && !currentWord.isEmpty {
+        flush()
+      }
+      let cleaned = token.hasPrefix("▁")
+        ? String(token.dropFirst()).replacingOccurrences(of: "▁", with: " ")
+        : token.replacingOccurrences(of: "▁", with: " ")
+      if currentWord.isEmpty {
+        wordStart = start
+        wordEnd = end
+      } else {
+        wordEnd = max(wordEnd, end)
+      }
+      currentWord += cleaned
+    }
+    flush()
+
+    do {
+      return try BufferedTranscriptionWindow.aligned(text: text, words: words)
+    } catch BufferedTranscriptionSession.Failure.invalidTimings {
+      throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+    }
+  }
+
+  private func decodeTokens(samples: [Float]) throws -> [TimedPiece] {
+    guard samples.count >= 320 else { return [] }
     let features = try encode(samples)
     let encoded = linear(features, "joint.enc")
     var last: Int?
@@ -173,7 +253,7 @@ final class FluidSpeechMLX {
     var prediction: MLXArray?
     var frame = 0
     var symbols = 0
-    var text = ""
+    var pieces: [TimedPiece] = []
     while frame < features.dim(1) {
       try Task.checkCancellation()
       if prediction == nil {
@@ -202,7 +282,9 @@ final class FluidSpeechMLX {
       let token = Int(ids[0])
       let duration = Int(ids[1])
       if token != blank {
-        text += vocabulary[token]
+        pieces.append(TimedPiece(
+          tokenID: token, piece: vocabulary[token], startFrame: frame, durationFrames: duration
+        ))
         last = token
         state = next
         prediction = nil
@@ -216,8 +298,16 @@ final class FluidSpeechMLX {
         symbols = 0
       }
     }
-    return text.replacingOccurrences(of: "▁", with: " ")
-      .replacingOccurrences(of: #"\s([.!?])"#, with: "$1", options: .regularExpression)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return pieces
+  }
+
+  func transcribe(samples: [Float]) throws -> String {
+    Self.renderText(from: try decodeTokens(samples: samples))
+  }
+
+  func transcribePreview(samples: [Float], requiresWordTimings: Bool = true) throws -> BufferedTranscriptionWindow {
+    guard samples.count >= 320 else { return BufferedTranscriptionWindow(text: "", words: []) }
+    let pieces = try decodeTokens(samples: samples)
+    return try Self.previewWindow(from: pieces, sampleCount: samples.count, requiresWordTimings: requiresWordTimings)
   }
 }

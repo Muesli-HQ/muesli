@@ -108,36 +108,56 @@ actor MedASRTranscriber {
         let vocabulary: [Int: String]
     }
     typealias Loader = @Sendable (((Double, String?) -> Void)?, ModelDownloadProgressHandler?) async throws -> Runtime
+    typealias ManagedLoader = @Sendable (Bool, ((Double, String?) -> Void)?, ModelDownloadProgressHandler?) async throws -> Runtime
     private struct Pending: Sendable {
         let id: UUID
+        let allowDownload: Bool
         let task: Task<Runtime, Error>
         var waiters: Set<UUID>
     }
     private var runtime: Runtime?
     private var pending: Pending?
     private var generation: UInt64 = 0
-    private let loader: Loader
+    private let loader: ManagedLoader
     private let license: MedASRLicense
 
     init(loader: Loader? = nil, license: MedASRLicense = .shared) {
         self.license = license
-        self.loader = loader ?? { progress, snapshot in
-            try await Self.loadRuntime(progress: progress, progressSnapshot: snapshot)
+        if let loader {
+            self.loader = { _, progress, snapshot in
+                try await loader(progress, snapshot)
+            }
+        } else {
+            self.loader = { allowDownload, progress, snapshot in
+                try await Self.loadRuntime(
+                    allowDownload: allowDownload, progress: progress, progressSnapshot: snapshot
+                )
+            }
         }
     }
 
+    init(managedLoader: @escaping ManagedLoader, license: MedASRLicense = .shared) {
+        self.license = license
+        self.loader = managedLoader
+    }
+
     func prepare(
+        allowDownload: Bool = true,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil
     ) async throws {
         try Task.checkCancellation()
         try license.requireAcceptance()
         if runtime != nil { return }
+        if let existing = pending, !existing.allowDownload && allowDownload {
+            existing.task.cancel()
+            pending = nil
+        }
         let waiter = UUID()
         if pending == nil {
             let loader = self.loader
             let task = Task {
-                let loaded = try await loader(progress, progressSnapshot)
+                let loaded = try await loader(allowDownload, progress, progressSnapshot)
                 try Task.checkCancellation()
                 progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Preparing MedASR..."))
                 progress?(0.98, "Preparing MedASR...")
@@ -145,7 +165,7 @@ actor MedASRTranscriber {
                 try Task.checkCancellation()
                 return loaded
             }
-            pending = Pending(id: UUID(), task: task, waiters: [])
+            pending = Pending(id: UUID(), allowDownload: allowDownload, task: task, waiters: [])
         }
         pending?.waiters.insert(waiter)
         progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Preparing MedASR..."))
@@ -170,6 +190,44 @@ actor MedASRTranscriber {
             cancel(waiter: waiter, preparation: loading.id)
             throw error
         }
+    }
+
+    func transcribePreview(samples: [Float], requiresWordTimings: Bool = true) async throws -> BufferedTranscriptionWindow {
+        try Task.checkCancellation()
+        try await prepare(allowDownload: false)
+        try Task.checkCancellation()
+        guard let runtime else { throw MedASRError.notLoaded }
+        guard samples.count >= MedASRModel.minimumSamples else {
+            return BufferedTranscriptionWindow(text: "", words: [])
+        }
+        let owner = generation
+        let sampleRate = Double(MedASRModel.sampleRate)
+        let clipDuration = Double(samples.count) / sampleRate
+        var windows = MedASRAudioWindows()
+        windows.append(samples)
+        var frames: [MedASRFormatting.TimedFrame] = []
+        var windowStartSample = 0
+        while let window = windows.next(final: true) {
+            let hasMore = !windows.pending.isEmpty
+            let predicted = try await runtime.predict(window)
+            try checkOwner(owner)
+            let retained = window.retainedFrames
+            for (frame, tokenID) in zip(retained, predicted) {
+                let centerSample = windowStartSample + 1160 + 640 * frame
+                let start = min(clipDuration, max(0, Double(centerSample) / sampleRate))
+                let end = min(clipDuration, max(start, start + 0.04))
+                frames.append(MedASRFormatting.TimedFrame(tokenID: tokenID, start: start, end: end))
+            }
+            if hasMore {
+                windowStartSample += 256_000
+            }
+        }
+        return try MedASRFormatting.previewWindow(
+            frames: frames,
+            vocabulary: runtime.vocabulary,
+            clipDuration: clipDuration,
+            requiresWordTimings: requiresWordTimings
+        )
     }
 
     func transcribe(wavURL: URL) async throws -> (text: String, processingTime: Double) {
@@ -216,9 +274,12 @@ actor MedASRTranscriber {
     }
 
     private static func loadRuntime(
-        progress: ((Double, String?) -> Void)?, progressSnapshot: ModelDownloadProgressHandler?
+        allowDownload: Bool,
+        progress: ((Double, String?) -> Void)?,
+        progressSnapshot: ModelDownloadProgressHandler?
     ) async throws -> Runtime {
         let loaded = try await ManagedASRModelDownloader.loadValidated(MedASRModel.plan(),
+            allowDownload: allowDownload,
             progress: progress, progressSnapshot: progressSnapshot) { directory in
             progress?(0.95, "Loading MedASR...")
             progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Loading MedASR..."))

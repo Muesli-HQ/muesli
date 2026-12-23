@@ -240,17 +240,280 @@ struct BufferedLiveTranscriptionPolicyTests {
         }
     }
 
-    @Test("Parakeet, Whisper, Bodhan, and Cohere catalog models support buffered previews")
+    @Test("All fast local catalog models support buffered previews with analytics routes")
     func supportedModels() {
-        let supported = [BackendOption.parakeetMultilingual, .parakeetEnglish, .parakeetRedux, .parakeetUnified]
-            + BackendOption.whisperFamily + BackendOption.bodhanFamily + BackendOption.cohereFamily
+        let supported = [
+            BackendOption.parakeetMultilingual, .parakeetEnglish, .parakeetRedux, .parakeetUnified,
+            .phonon25, .medASR, .senseVoiceSmall,
+            FluidCatalogModel.unified.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.speechPro.option,
+        ] + BackendOption.whisperFamily + BackendOption.bodhanFamily + BackendOption.cohereFamily
         for model in supported {
             #expect(model.supportsBufferedLiveTranscription)
             #expect(!model.isStreamingDictationBackend)
+            #expect(model.bufferedLiveAnalyticsRoute != .unknown)
         }
         for model in BackendOption.all where !supported.contains(model) {
             #expect(!model.supportsBufferedLiveTranscription)
+            #expect(model.bufferedLiveAnalyticsRoute == .unknown)
         }
+    }
+
+    @Test("Coordinator creates buffered sessions for every eligible model and rejects ineligible ones")
+    func coordinatorSessionCreation() throws {
+        let coordinator = TranscriptionCoordinator()
+        let eligible = BackendOption.all.filter(\.supportsBufferedLiveTranscription)
+        #expect(eligible.count == 22)
+        for model in eligible {
+            let session = try coordinator.makeBufferedTranscriptionSession(
+                backend: model,
+                whisperLanguage: .auto,
+                parakeetLanguage: .auto,
+                onUpdate: { _ in },
+                onFailure: { _ in }
+            )
+            session.cancel()
+        }
+        for model in BackendOption.all where !model.supportsBufferedLiveTranscription {
+            #expect(throws: (any Error).self) {
+                let session = try coordinator.makeBufferedTranscriptionSession(
+                    backend: model,
+                    whisperLanguage: .auto,
+                    parakeetLanguage: .auto,
+                    onUpdate: { _ in },
+                    onFailure: { _ in }
+                )
+                session.cancel()
+            }
+        }
+    }
+
+    @Test("Phonon-2.5 buffered session passes its exact modelID and allowDownload false")
+    func phonon25BufferedSessionPassesExpectedModelID() async throws {
+        let loads = BufferedBackendLoadRecorder()
+        let coordinator = TranscriptionCoordinator(fluidAudioTranscriberFactory: {
+            FluidAudioTranscriber(modelLoader: { modelID, allowDownload, _, _ in
+                _ = await loads.record(modelID, allowDownload: allowDownload)
+                throw BufferedBackendLoadRecorder.Failure.requestedReload
+            })
+        })
+        let failureReceived = AsyncStream<Error>.makeStream()
+        let session = try coordinator.makeBufferedTranscriptionSession(
+            backend: .phonon25,
+            whisperLanguage: .auto,
+            parakeetLanguage: .auto,
+            onUpdate: { _ in },
+            onFailure: { error in
+                failureReceived.continuation.yield(error)
+                failureReceived.continuation.finish()
+            }
+        )
+        session.enqueue([Float](repeating: 0.25, count: 32_000))
+        var iterator = failureReceived.stream.makeAsyncIterator()
+        let error = await iterator.next()
+        #expect((error as? BufferedBackendLoadRecorder.Failure) == .requestedReload)
+        #expect(await loads.values == [BackendOption.phonon25.model])
+        #expect(await loads.downloadPermissions == [false])
+        session.cancel()
+    }
+
+    @Test("SenseVoice preview disallows downloads, respects cancellation, and releases its permit")
+    func senseVoicePreviewPolicy() async {
+        let loads = BufferedBackendLoadRecorder()
+        let transcriber = SenseVoiceTranscriber(modelLoader: { allowDownload, _, _ in
+            _ = await loads.record("sensevoice", allowDownload: allowDownload)
+            throw BufferedBackendLoadRecorder.Failure.requestedReload
+        })
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await #expect(throws: CancellationError.self) {
+                _ = try await transcriber.transcribePreview(samples: [Float](repeating: 0.1, count: 16_000))
+            }
+        }
+        await cancelled.value
+        #expect(await loads.values.isEmpty)
+        // Second call also verifies the cancelled request released the decode permit.
+        await #expect(throws: BufferedBackendLoadRecorder.Failure.requestedReload) {
+            _ = try await transcriber.transcribePreview(samples: [Float](repeating: 0.1, count: 16_000))
+        }
+        #expect(await loads.values == ["sensevoice"])
+        #expect(await loads.downloadPermissions == [false])
+        await transcriber.shutdown()
+    }
+
+    @Test("Fluid Speech Pro preview filters v3 controls, aligns 80 ms frames, and defers mismatches")
+    func fluidSpeechMLXPreviewWindow() throws {
+        let pieces: [FluidSpeechMLX.TimedPiece] = [
+            .init(tokenID: 0, piece: "<unk>", startFrame: 0, durationFrames: 0),
+            .init(tokenID: 1, piece: "<|nospeech|>", startFrame: 0, durationFrames: 1),
+            .init(tokenID: 244, piece: "<|spltoken0|>", startFrame: 0, durationFrames: 1),
+            .init(tokenID: 300, piece: "▁Hello", startFrame: 2, durationFrames: 4),
+            .init(tokenID: 301, piece: "▁wor", startFrame: 6, durationFrames: 2),
+            .init(tokenID: 302, piece: "ld", startFrame: 8, durationFrames: 2),
+            .init(tokenID: 303, piece: "▁.", startFrame: 10, durationFrames: 0),
+        ]
+        #expect(FluidSpeechMLX.renderText(from: pieces) == "Hello world.")
+        let window = try FluidSpeechMLX.previewWindow(from: pieces, sampleCount: 32_000)
+        #expect(window.text == "Hello world.")
+        #expect(window.words.count == 3)
+        #expect(window.words[0].text == "Hello")
+        #expect(abs(window.words[0].start - 0.16) < 0.0001)
+        #expect(abs(window.words[0].end - 0.48) < 0.0001)
+        #expect(window.words[0].confidence == nil)
+        #expect(window.words[1].text == " world")
+        #expect(abs(window.words[1].start - 0.48) < 0.0001)
+        #expect(abs(window.words[1].end - 0.80) < 0.0001)
+        #expect(window.words[2].text == ".")
+        #expect(abs(window.words[2].start - 0.80) < 0.0001)
+        #expect(abs(window.words[2].end - 0.88) < 0.0001)
+
+        let untimed = try FluidSpeechMLX.previewWindow(from: pieces, sampleCount: 32_000, requiresWordTimings: false)
+        #expect(untimed.text == "Hello world.")
+        #expect(untimed.words.isEmpty)
+
+        let empty = try FluidSpeechMLX.previewWindow(from: [], sampleCount: 16_000)
+        #expect(empty.text.isEmpty && empty.words.isEmpty)
+    }
+
+    @Test("Bark 3.0 Clean and Nemotron Unified strip reserved control tokens")
+    func barkAndUnifiedControlTokenFiltering() {
+        let timings = [
+            TokenTiming(token: "<unk>", tokenId: 0, startTime: 0, endTime: 0.1, confidence: 1),
+            TokenTiming(token: "<|nospeech|>", tokenId: 1, startTime: 0.1, endTime: 0.2, confidence: 1),
+            TokenTiming(token: "<|spltoken0|>", tokenId: 244, startTime: 0.2, endTime: 0.3, confidence: 1),
+            TokenTiming(token: "▁Hello", tokenId: 300, startTime: 0.3, endTime: 0.6, confidence: 0.9),
+            TokenTiming(token: "▁world", tokenId: 301, startTime: 0.6, endTime: 0.9, confidence: 0.9),
+        ]
+        let raw = ASRResult(
+            text: timings.map(\.token).joined(),
+            confidence: 0.9, duration: 1.0, processingTime: 0.1, tokenTimings: timings
+        )
+        let barkFiltered = FluidAudioTranscriber.speechResult(raw, modelID: FluidCatalogModel.barkClean.rawValue)
+        #expect(barkFiltered.text == "Hello world")
+        #expect(barkFiltered.tokenTimings?.map(\.tokenId) == [300, 301])
+
+        let unifiedRaw = UnifiedAsrManager.TranscriptionWithTimings(
+            text: "<unk>Hello world",
+            tokenTimings: [
+                TokenTiming(token: "<unk>", tokenId: 0, startTime: 0, endTime: 0.1, confidence: 1),
+                TokenTiming(token: "Hello", tokenId: 10, startTime: 0.1, endTime: 0.5, confidence: 0.9),
+                TokenTiming(token: " world", tokenId: 11, startTime: 0.5, endTime: 0.9, confidence: 0.9),
+            ]
+        )
+        let unifiedFiltered = ParakeetUnifiedTranscriber.filterSpeechResult(unifiedRaw)
+        #expect(unifiedFiltered.text == "Hello world")
+        #expect(unifiedFiltered.tokenTimings.map(\.tokenId) == [10, 11])
+    }
+
+    @Test("FluidCatalogRuntime warmup runs once, retries after failure, and honors cancellation")
+    func fluidCatalogRuntimeWarmupLifecycle() async throws {
+        let counter = WarmupCounter()
+        var shouldFail = true
+        let runtime = FluidCatalogRuntime(
+            entry: .unified,
+            decode: { _, _ in .init(text: "", segments: []) },
+            warmup: {
+                let count = await counter.increment()
+                if shouldFail && count == 1 {
+                    throw BufferedBackendLoadRecorder.Failure.requestedReload
+                }
+            }
+        )
+        #expect(runtime.supportsWarmup)
+        #expect(!runtime.hasCompletedWarmup)
+
+        // Pre-cancelled call does not invoke warmup or mark complete
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await #expect(throws: CancellationError.self) {
+                try await runtime.warmup()
+            }
+        }
+        await cancelled.value
+        #expect(await counter.value == 0)
+        #expect(!runtime.hasCompletedWarmup)
+
+        // First attempt throws and leaves hasCompletedWarmup false
+        await #expect(throws: BufferedBackendLoadRecorder.Failure.requestedReload) {
+            try await runtime.warmup()
+        }
+        #expect(await counter.value == 1)
+        #expect(!runtime.hasCompletedWarmup)
+
+        // Retry succeeds and subsequent calls are no-ops
+        shouldFail = false
+        try await runtime.warmup()
+        try await runtime.warmup()
+        #expect(await counter.value == 2)
+        #expect(runtime.hasCompletedWarmup)
+
+        // In-flight cancellation prevents marking complete
+        let cancellingRuntime = FluidCatalogRuntime(
+            entry: .barkClean,
+            decode: { _, _ in .init(text: "", segments: []) },
+            warmup: {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        )
+        await #expect(throws: CancellationError.self) {
+            try await cancellingRuntime.warmup()
+        }
+        #expect(!cancellingRuntime.hasCompletedWarmup)
+    }
+
+    @Test("ParakeetUnifiedTranscriber warmup is opt-in, non-repeating, clears failed fresh loads, and resets on shutdown")
+    func parakeetUnifiedWarmupLifecycle() async throws {
+        let loads = WarmupCounter()
+        let warmups = WarmupCounter()
+        let failWarmup = WarmupFlag()
+        let transcriber = ParakeetUnifiedTranscriber(
+            modelLoader: { _, _, _, _ in
+                _ = await loads.increment()
+                return UnifiedAsrManager()
+            },
+            warmupRunner: { _ in
+                _ = await warmups.increment()
+                if await failWarmup.value {
+                    throw BufferedBackendLoadRecorder.Failure.requestedReload
+                }
+            }
+        )
+
+        // warmup: false loads without running warmup
+        try await transcriber.loadModels(localOnly: true, warmup: false)
+        #expect(await loads.value == 1)
+        #expect(await warmups.value == 0)
+        #expect(!(await transcriber.hasCompletedWarmup))
+
+        // Calling again with warmup: true warms the loaded manager once
+        try await transcriber.loadModels(localOnly: true, warmup: true)
+        try await transcriber.loadModels(localOnly: true, warmup: true)
+        #expect(await loads.value == 1)
+        #expect(await warmups.value == 1)
+        #expect(await transcriber.hasCompletedWarmup)
+
+        // shutdown() resets warmup state so reload with warmup: true warms again
+        await transcriber.shutdown()
+        #expect(!(await transcriber.hasCompletedWarmup))
+
+        // Warmup failure on a freshly loaded manager clears it so preview throws .notLoaded
+        await failWarmup.set(true)
+        await #expect(throws: BufferedBackendLoadRecorder.Failure.requestedReload) {
+            try await transcriber.loadModels(localOnly: true, warmup: true)
+        }
+        #expect(await loads.value == 2)
+        #expect(await warmups.value == 2)
+        #expect(!(await transcriber.hasCompletedWarmup))
+        await #expect(throws: ParakeetUnifiedTranscriber.TranscriberError.self) {
+            _ = try await transcriber.transcribePreview(samples: [0])
+        }
+
+        // Subsequent clean load + warmup succeeds
+        await failWarmup.set(false)
+        try await transcriber.loadModels(localOnly: true, warmup: true)
+        #expect(await loads.value == 3)
+        #expect(await warmups.value == 3)
+        #expect(await transcriber.hasCompletedWarmup)
+        await transcriber.shutdown()
     }
 
     @Test("Cohere CTC word timings align exact and compound words with full spans")
@@ -368,4 +631,17 @@ private actor BufferedBackendLoadRecorder {
         downloadPermissions.append(allowDownload)
         return values.count
     }
+}
+
+private actor WarmupCounter {
+    private(set) var value = 0
+    func increment() -> Int {
+        value += 1
+        return value
+    }
+}
+
+private actor WarmupFlag {
+    private(set) var value = false
+    func set(_ newValue: Bool) { value = newValue }
 }

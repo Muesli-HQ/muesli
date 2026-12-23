@@ -203,12 +203,16 @@ actor FluidAudioTranscriber {
 
     static func speechResult(_ result: ASRResult, modelID: String?) -> ASRResult {
         guard let timings = result.tokenTimings, let modelID else { return result }
-        let multilingual = [BackendOption.parakeetMultilingual.model, BackendOption.parakeetRedux.model,
-                            BackendOption.phonon25.model].contains(modelID)
+        let v3Controls = [
+            BackendOption.parakeetMultilingual.model,
+            BackendOption.parakeetRedux.model,
+            BackendOption.phonon25.model,
+            FluidCatalogModel.barkClean.rawValue,
+        ].contains(modelID)
         let speech = timings.filter { token in
             let id = token.tokenId
             if id == 0 { return false }
-            return !multilingual || !((1...233).contains(id) || (244...273).contains(id))
+            return !v3Controls || !((1...233).contains(id) || (244...273).contains(id))
         }
         guard speech.count != timings.count else { return result }
         let text = speech.map(\.token).joined().replacingOccurrences(of: "▁", with: " ")
