@@ -193,6 +193,70 @@ struct MedASRTests {
         #expect(window.words[1].start > 16.0)
         await transcriber.shutdown()
     }
+    @Test("MedASR transcribePreview pads short audible tails and preserves coverage in continuity mode")
+    func transcribePreviewShortAudibleTail() async throws {
+        let license = try MedASRTestLicense()
+        defer { license.remove() }
+        let recordedWindows = MedASRWindowRecorder()
+        let vocab: [Int: String] = [0: "", 1: "▁chunk", 2: "▁tail"]
+        let transcriber = MedASRTranscriber(managedLoader: { _, _, _ in
+            return .init(predict: { window in
+                let call = await recordedWindows.record(window.samples)
+                var tokens = [Int](repeating: 0, count: window.retainedFrames.count)
+                if tokens.count > 10 {
+                    tokens[10] = call == 1 ? 1 : 2 // warmup is call 1 (32k)
+                } else if !tokens.isEmpty {
+                    tokens[tokens.count - 1] = 2
+                }
+                return tokens
+            }, vocabulary: vocab)
+        }, license: license.store)
+
+        // Direct 120 ms (1,920-sample) clip < MedASRModel.minimumSamples (2,320)
+        let shortClip: [Float] = (0..<1_920).map { Float($0) * 0.0001 + 0.05 }
+        let timed = try await transcriber.transcribePreview(samples: shortClip, requiresWordTimings: true)
+        #expect(timed.text == "tail")
+        #expect(timed.words.count == 1)
+        #expect(timed.words[0].start <= timed.words[0].end)
+        #expect(timed.words[0].end <= 0.12)
+
+        let untimed = try await transcriber.transcribePreview(samples: shortClip, requiresWordTimings: false)
+        #expect(untimed.text == "tail")
+        #expect(untimed.words.isEmpty)
+
+        let empty = try await transcriber.transcribePreview(samples: [])
+        #expect(empty.text.isEmpty && empty.words.isEmpty)
+
+        let firstCallSamples = await recordedWindows.windows[1] // index 0 is warmup (32k)
+        #expect(firstCallSamples.count == MedASRModel.minimumSamples)
+        #expect(Array(firstCallSamples.prefix(1_920)) == shortClip)
+        #expect(firstCallSamples.dropFirst(1_920).allSatisfy { $0 == 0 })
+
+        // Continuity mode: 2 s chunk + 120 ms audible tail must both be decoded and accepted.
+        let session = BufferedTranscriptionSession(
+            decodeWithoutTimings: { samples in
+                try await transcriber.transcribePreview(samples: samples, requiresWordTimings: false).text
+            },
+            onUpdate: { _ in },
+            onFailure: { error in Issue.record("Unexpected MedASR continuity failure: \(error)") }
+        )
+        session.enqueue([Float](repeating: 0.25, count: 32_000))
+        session.enqueue(shortClip)
+        let result = await session.finishForReuse()
+        #expect(result.canReuse)
+        #expect(result.text.contains("tail"))
+        #expect(result.receivedSamples == 33_920)
+        #expect(result.decodedThroughSample == 33_920)
+        await transcriber.shutdown()
+    }
+}
+
+private actor MedASRWindowRecorder {
+    private(set) var windows: [[Float]] = []
+    func record(_ samples: [Float]) -> Int {
+        windows.append(samples)
+        return windows.count
+    }
 }
 
 private actor MedASRBoolRecorder {
@@ -291,6 +355,98 @@ struct MedASRPreparationTests {
         await #expect(throws: CancellationError.self) { try await first.value }
         try await second.value
         #expect(await calls.value == 1)
+        await transcriber.shutdown()
+    }
+
+    @Test("Normal prepare upgrading a preview load supersedes it without failing the preview waiter")
+    func upgradeSupersedesPreviewWithoutCancellationError() async throws {
+        let license = try MedASRTestLicense()
+        defer { license.remove() }
+        let previewStarted = MedASRTestSignal()
+        let previewCancelled = MedASRTestSignal()
+        let upgradeStarted = MedASRTestSignal()
+        let upgradeRelease = MedASRTestSignal()
+        let downloadFlags = MedASRBoolRecorder()
+        let vocab: [Int: String] = [0: "", 1: "▁ok"]
+        let transcriber = MedASRTranscriber(managedLoader: { allowDownload, _, _ in
+            await downloadFlags.record(allowDownload)
+            if !allowDownload {
+                await previewStarted.signal()
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch is CancellationError {
+                    await previewCancelled.signal()
+                    throw CancellationError()
+                }
+            } else {
+                await upgradeStarted.signal()
+                await upgradeRelease.wait()
+            }
+            return .init(predict: { window in
+                var tokens = [Int](repeating: 0, count: window.retainedFrames.count)
+                if !tokens.isEmpty { tokens[0] = 1 }
+                return tokens
+            }, vocabulary: vocab)
+        }, license: license.store)
+
+        let previewTask = Task {
+            try await transcriber.transcribePreview(samples: [Float](repeating: 0.2, count: 16_000))
+        }
+        await previewStarted.wait()
+
+        let normalTask = Task {
+            try await transcriber.prepare(allowDownload: true)
+        }
+        await previewCancelled.wait()
+        await upgradeStarted.wait()
+        await upgradeRelease.signal()
+
+        try await normalTask.value
+        let previewResult = try await previewTask.value
+        #expect(previewResult.text == "ok")
+        #expect(await downloadFlags.values == [false, true])
+        await transcriber.shutdown()
+    }
+
+    @Test("Cancelling a superseded preview caller still throws CancellationError")
+    func cancellingSupersededPreviewStillCancels() async throws {
+        let license = try MedASRTestLicense()
+        defer { license.remove() }
+        let previewStarted = MedASRTestSignal()
+        let previewCancelled = MedASRTestSignal()
+        let upgradeStarted = MedASRTestSignal()
+        let upgradeRelease = MedASRTestSignal()
+        let transcriber = MedASRTranscriber(managedLoader: { allowDownload, _, _ in
+            if !allowDownload {
+                await previewStarted.signal()
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch is CancellationError {
+                    await previewCancelled.signal()
+                    throw CancellationError()
+                }
+            } else {
+                await upgradeStarted.signal()
+                await upgradeRelease.wait()
+            }
+            return .init(predict: { _ in [] }, vocabulary: [:])
+        }, license: license.store)
+
+        let previewTask = Task {
+            try await transcriber.prepare(allowDownload: false)
+        }
+        await previewStarted.wait()
+
+        let normalTask = Task {
+            try await transcriber.prepare(allowDownload: true)
+        }
+        await previewCancelled.wait()
+        await upgradeStarted.wait()
+        previewTask.cancel()
+        await upgradeRelease.signal()
+
+        await #expect(throws: CancellationError.self) { try await previewTask.value }
+        try await normalTask.value
         await transcriber.shutdown()
     }
 }

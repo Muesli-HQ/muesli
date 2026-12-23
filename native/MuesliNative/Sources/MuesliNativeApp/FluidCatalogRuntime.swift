@@ -130,13 +130,17 @@ final class FluidCatalogRuntime {
       }
       decodePreview = { samples, requiresWordTimings in
         try Task.checkCancellation()
+        guard !samples.isEmpty else { return .init(text: "", words: []) }
         var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-        let raw = try await manager.transcribe(samples, decoderState: &state)
+        let raw = try await manager.transcribe(
+          FluidAudioTranscriber.previewInputSamples(for: samples), decoderState: &state)
         try Task.checkCancellation()
-        let result = FluidAudioTranscriber.speechResult(raw, modelID: FluidCatalogModel.barkClean.rawValue)
-        guard requiresWordTimings else { return .init(text: result.text, words: []) }
-        let words = FluidAudioBufferedWordTimings.build(from: result.tokenTimings ?? [])
-        return try FluidAudioTranscriber.previewWindow(text: result.text, words: words)
+        return try FluidAudioTranscriber.previewDecodeWindow(
+          from: raw,
+          modelID: FluidCatalogModel.barkClean.rawValue,
+          originalSampleCount: samples.count,
+          requiresWordTimings: requiresWordTimings
+        )
       }
       warmupAction = {
         try Task.checkCancellation()

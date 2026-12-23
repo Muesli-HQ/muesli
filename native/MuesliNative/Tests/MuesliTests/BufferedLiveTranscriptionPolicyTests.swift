@@ -597,6 +597,151 @@ struct BufferedLiveTranscriptionPolicyTests {
         await transcriber.shutdown()
     }
 
+    @Test("FluidAudio TDT short preview tails zero-pad input and clamp timestamps for Phonon and Bark")
+    func fluidAudioShortTailPaddingAndClamping() throws {
+        #expect(FluidAudioTranscriber.minimumPreviewSamples == 4_800)
+        #expect(FluidAudioTranscriber.previewInputSamples(for: []).isEmpty)
+
+        let shortPrefix: [Float] = (0..<3_200).map { Float($0) * 0.0001 + 0.05 } // 200 ms
+        let padded = FluidAudioTranscriber.previewInputSamples(for: shortPrefix)
+        #expect(padded.count == 4_800)
+        #expect(Array(padded.prefix(3_200)) == shortPrefix)
+        #expect(padded.dropFirst(3_200).allSatisfy { $0 == 0 })
+
+        let full = [Float](repeating: 0.1, count: 4_800)
+        #expect(FluidAudioTranscriber.previewInputSamples(for: full) == full)
+        let longer = [Float](repeating: 0.1, count: 6_400)
+        #expect(FluidAudioTranscriber.previewInputSamples(for: longer) == longer)
+
+        let raw = ASRResult(
+            text: "hello world",
+            confidence: 0.9,
+            duration: 0.30,
+            processingTime: 0.01,
+            tokenTimings: [
+                TokenTiming(token: "▁hello", tokenId: 300, startTime: 0.05, endTime: 0.18, confidence: 0.9),
+                TokenTiming(token: "▁world", tokenId: 301, startTime: 0.24, endTime: 0.30, confidence: 0.8),
+            ]
+        )
+        for modelID in [BackendOption.phonon25.model, FluidCatalogModel.barkClean.rawValue] {
+            let window = try FluidAudioTranscriber.previewDecodeWindow(
+                from: raw,
+                modelID: modelID,
+                originalSampleCount: shortPrefix.count,
+                requiresWordTimings: true
+            )
+            #expect(window.text == "hello world")
+            #expect(window.words.count == 2)
+            #expect(window.words[0].start == 0.05)
+            #expect(window.words[0].end == 0.18)
+            #expect(window.words[1].start == 0.20)
+            #expect(window.words[1].end == 0.20)
+            #expect(window.words.allSatisfy { $0.start <= $0.end && $0.end <= 0.20 })
+
+            let untimed = try FluidAudioTranscriber.previewDecodeWindow(
+                from: raw,
+                modelID: modelID,
+                originalSampleCount: shortPrefix.count,
+                requiresWordTimings: false
+            )
+            #expect(untimed.text == "hello world")
+            #expect(untimed.words.isEmpty)
+        }
+    }
+
+    @Test("BufferedTranscriptionSession completes FluidAudio continuity and timed short audible tails")
+    func fluidAudioShortTailSessionCompletion() async throws {
+        // Untimed continuity mode: 2 s audible chunk followed by 200 ms audible tail.
+        let continuityCount = WarmupCounter()
+        let continuity = BufferedTranscriptionSession(
+            decodeWithoutTimings: { samples in
+                let call = await continuityCount.increment()
+                let prepared = FluidAudioTranscriber.previewInputSamples(for: samples)
+                guard prepared.count >= FluidAudioTranscriber.minimumPreviewSamples else {
+                    throw ASRError.invalidAudioData
+                }
+                return call == 1 ? "first" : "tail"
+            },
+            onUpdate: { _ in },
+            onFailure: { error in Issue.record("Unexpected continuity failure: \(error)") }
+        )
+        continuity.enqueue([Float](repeating: 0.25, count: 32_000))
+        continuity.enqueue([Float](repeating: 0.25, count: 3_200))
+        let continuityResult = await continuity.finishForReuse()
+        #expect(continuityResult.canReuse)
+        #expect(continuityResult.text == "first tail")
+        #expect(continuityResult.receivedSamples == 35_200)
+        #expect(continuityResult.decodedThroughSample == 35_200)
+        #expect(await continuityCount.value == 2)
+
+        // Timed mode: 200 ms audible clip whose padded decode emits timestamps past 0.20 s.
+        let timed = BufferedTranscriptionSession(
+            decode: { samples in
+                let prepared = FluidAudioTranscriber.previewInputSamples(for: samples)
+                guard prepared.count >= FluidAudioTranscriber.minimumPreviewSamples else {
+                    throw ASRError.invalidAudioData
+                }
+                let raw = ASRResult(
+                    text: "quick",
+                    confidence: 0.9,
+                    duration: 0.30,
+                    processingTime: 0.01,
+                    tokenTimings: [
+                        TokenTiming(token: "▁quick", tokenId: 300, startTime: 0.22, endTime: 0.30, confidence: 0.9),
+                    ]
+                )
+                return try FluidAudioTranscriber.previewDecodeWindow(
+                    from: raw,
+                    modelID: BackendOption.phonon25.model,
+                    originalSampleCount: samples.count,
+                    requiresWordTimings: true
+                )
+            },
+            onUpdate: { _ in },
+            onFailure: { error in Issue.record("Unexpected timed failure: \(error)") }
+        )
+        timed.enqueue([Float](repeating: 0.25, count: 3_200))
+        let timedResult = await timed.finishForReuse()
+        #expect(timedResult.canReuse)
+        #expect(timedResult.text == "quick")
+        #expect(timedResult.receivedSamples == 3_200)
+        #expect(timedResult.decodedThroughSample == 3_200)
+    }
+
+    @Test("SenseVoice and FluidSpeechMLX short preview tails pad to minimum input sizes and clamp timings")
+    func senseVoiceAndFluidSpeechShortTailPadding() throws {
+        #expect(SenseVoiceTranscriber.minimumPreviewSamples == 3_200)
+        #expect(SenseVoiceTranscriber.previewInputSamples(for: []).isEmpty)
+        for count in [200, 1_600] {
+            let input: [Float] = (0..<count).map { Float($0) * 0.0001 + 0.02 }
+            let padded = SenseVoiceTranscriber.previewInputSamples(for: input)
+            #expect(padded.count == 3_200)
+            #expect(Array(padded.prefix(count)) == input)
+            #expect(padded.dropFirst(count).allSatisfy { $0 == 0 })
+        }
+        #expect(SenseVoiceTranscriber.previewInputSamples(for: [Float](repeating: 0.1, count: 3_200)).count == 3_200)
+        #expect(SenseVoiceTranscriber.previewInputSamples(for: [Float](repeating: 0.1, count: 4_000)).count == 4_000)
+
+        #expect(FluidSpeechMLX.minimumPreviewSamples == 320)
+        #expect(FluidSpeechMLX.previewInputSamples(for: []).isEmpty)
+        let speechShort: [Float] = (0..<160).map { Float($0) * 0.001 + 0.01 }
+        let speechPadded = FluidSpeechMLX.previewInputSamples(for: speechShort)
+        #expect(speechPadded.count == 320)
+        #expect(Array(speechPadded.prefix(160)) == speechShort)
+        #expect(speechPadded.dropFirst(160).allSatisfy { $0 == 0 })
+        #expect(FluidSpeechMLX.previewInputSamples(for: [Float](repeating: 0.1, count: 320)).count == 320)
+        #expect(FluidSpeechMLX.previewInputSamples(for: [Float](repeating: 0.1, count: 640)).count == 640)
+
+        let window = try FluidSpeechMLX.previewWindow(
+            from: [.init(tokenID: 300, piece: "▁hi", startFrame: 0, durationFrames: 2)],
+            sampleCount: 160
+        )
+        #expect(window.text == "hi")
+        #expect(window.words.count == 1)
+        #expect(window.words[0].start == 0)
+        #expect(abs(window.words[0].end - 0.01) < 0.0001)
+    }
+
     @Test("Old and malformed configurations do not enable live field mutation")
     func defaultOff() throws {
         #expect(!AppConfig().enableBufferedLiveDictation)

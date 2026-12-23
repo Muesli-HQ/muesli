@@ -305,9 +305,16 @@ final class FluidSpeechMLX {
     Self.renderText(from: try decodeTokens(samples: samples))
   }
 
+  static let minimumPreviewSamples = 320
+
+  static func previewInputSamples(for samples: [Float]) -> [Float] {
+    guard !samples.isEmpty, samples.count < minimumPreviewSamples else { return samples }
+    return samples + [Float](repeating: 0, count: minimumPreviewSamples - samples.count)
+  }
+
   func transcribePreview(samples: [Float], requiresWordTimings: Bool = true) throws -> BufferedTranscriptionWindow {
-    guard samples.count >= 320 else { return BufferedTranscriptionWindow(text: "", words: []) }
-    let pieces = try decodeTokens(samples: samples)
+    guard !samples.isEmpty else { return BufferedTranscriptionWindow(text: "", words: []) }
+    let pieces = try decodeTokens(samples: Self.previewInputSamples(for: samples))
     return try Self.previewWindow(from: pieces, sampleCount: samples.count, requiresWordTimings: requiresWordTimings)
   }
 }

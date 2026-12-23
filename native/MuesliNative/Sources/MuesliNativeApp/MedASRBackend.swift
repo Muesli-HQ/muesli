@@ -109,14 +109,22 @@ actor MedASRTranscriber {
     }
     typealias Loader = @Sendable (((Double, String?) -> Void)?, ModelDownloadProgressHandler?) async throws -> Runtime
     typealias ManagedLoader = @Sendable (Bool, ((Double, String?) -> Void)?, ModelDownloadProgressHandler?) async throws -> Runtime
-    private struct Pending: Sendable {
+    private final class Preparation {
         let id: UUID
         let allowDownload: Bool
         let task: Task<Runtime, Error>
         var waiters: Set<UUID>
+        var superseded = false
+
+        init(id: UUID, allowDownload: Bool, task: Task<Runtime, Error>, waiters: Set<UUID> = []) {
+            self.id = id
+            self.allowDownload = allowDownload
+            self.task = task
+            self.waiters = waiters
+        }
     }
     private var runtime: Runtime?
-    private var pending: Pending?
+    private var pending: Preparation?
     private var generation: UInt64 = 0
     private let loader: ManagedLoader
     private let license: MedASRLicense
@@ -148,48 +156,64 @@ actor MedASRTranscriber {
     ) async throws {
         try Task.checkCancellation()
         try license.requireAcceptance()
-        if runtime != nil { return }
-        if let existing = pending, !existing.allowDownload && allowDownload {
-            existing.task.cancel()
-            pending = nil
-        }
-        let waiter = UUID()
-        if pending == nil {
-            let loader = self.loader
-            let task = Task {
-                let loaded = try await loader(allowDownload, progress, progressSnapshot)
-                try Task.checkCancellation()
-                progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Preparing MedASR..."))
-                progress?(0.98, "Preparing MedASR...")
-                _ = try await loaded.predict(.init(samples: [Float](repeating: 0, count: 32_000), leftContext: 0, rightContext: 0))
-                try Task.checkCancellation()
-                return loaded
-            }
-            pending = Pending(id: UUID(), allowDownload: allowDownload, task: task, waiters: [])
-        }
-        pending?.waiters.insert(waiter)
-        progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Preparing MedASR..."))
-        let loading = pending!
         let owner = generation
-        do {
-            let loaded = try await withTaskCancellationHandler {
-                try await loading.task.value
-            } onCancel: {
-                Task { await self.cancel(waiter: waiter, preparation: loading.id) }
-            }
+        while runtime == nil {
             try Task.checkCancellation()
             guard generation == owner else { throw CancellationError() }
-            if pending?.id == loading.id {
-                runtime = loaded
+            if let existing = pending, !existing.allowDownload && allowDownload {
+                existing.superseded = true
+                existing.task.cancel()
                 pending = nil
             }
-            guard runtime != nil else { throw CancellationError() }
-            progress?(1, nil)
-            progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Model ready").replacing(phase: .ready, message: "Model ready"))
-        } catch {
-            cancel(waiter: waiter, preparation: loading.id)
-            throw error
+            let waiter = UUID()
+            if pending == nil {
+                let loader = self.loader
+                let task = Task {
+                    let loaded = try await loader(allowDownload, progress, progressSnapshot)
+                    try Task.checkCancellation()
+                    progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Preparing MedASR..."))
+                    progress?(0.98, "Preparing MedASR...")
+                    _ = try await loaded.predict(.init(samples: [Float](repeating: 0, count: 32_000), leftContext: 0, rightContext: 0))
+                    try Task.checkCancellation()
+                    return loaded
+                }
+                pending = Preparation(id: UUID(), allowDownload: allowDownload, task: task)
+            }
+            let loading = pending!
+            loading.waiters.insert(waiter)
+            progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Preparing MedASR..."))
+            let loadingID = loading.id
+            let loadingTask = loading.task
+            do {
+                let loaded = try await withTaskCancellationHandler {
+                    try await loadingTask.value
+                } onCancel: {
+                    Task { await self.cancel(waiter: waiter, preparation: loadingID) }
+                }
+                try Task.checkCancellation()
+                guard generation == owner else { throw CancellationError() }
+                if loading.superseded { continue }
+                if pending?.id == loadingID {
+                    runtime = loaded
+                    pending = nil
+                }
+                guard runtime != nil else { throw CancellationError() }
+                progress?(1, nil)
+                progressSnapshot?(.preparing(modelID: MedASRModel.id, message: "Model ready").replacing(phase: .ready, message: "Model ready"))
+                return
+            } catch {
+                cancel(waiter: waiter, preparation: loadingID)
+                if loading.superseded && !Task.isCancelled && generation == owner {
+                    continue
+                }
+                throw error
+            }
         }
+    }
+
+    static func previewInputSamples(for samples: [Float]) -> [Float] {
+        guard !samples.isEmpty, samples.count < MedASRModel.minimumSamples else { return samples }
+        return samples + [Float](repeating: 0, count: MedASRModel.minimumSamples - samples.count)
     }
 
     func transcribePreview(samples: [Float], requiresWordTimings: Bool = true) async throws -> BufferedTranscriptionWindow {
@@ -197,14 +221,14 @@ actor MedASRTranscriber {
         try await prepare(allowDownload: false)
         try Task.checkCancellation()
         guard let runtime else { throw MedASRError.notLoaded }
-        guard samples.count >= MedASRModel.minimumSamples else {
+        guard !samples.isEmpty else {
             return BufferedTranscriptionWindow(text: "", words: [])
         }
         let owner = generation
         let sampleRate = Double(MedASRModel.sampleRate)
         let clipDuration = Double(samples.count) / sampleRate
         var windows = MedASRAudioWindows()
-        windows.append(samples)
+        windows.append(Self.previewInputSamples(for: samples))
         var frames: [MedASRFormatting.TimedFrame] = []
         var windowStartSample = 0
         while let window = windows.next(final: true) {

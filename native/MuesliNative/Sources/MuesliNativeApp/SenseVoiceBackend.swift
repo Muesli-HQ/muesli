@@ -106,6 +106,14 @@ actor SenseVoiceTranscriber {
         return (Self.restoreLiteralText(text), processingTime)
     }
 
+    /// Matches SenseVoicePreprocessor.mlmodelc's RangeDims lower bound ([3200, 480000] = 200 ms at 16 kHz).
+    static let minimumPreviewSamples = 3_200
+
+    static func previewInputSamples(for samples: [Float]) -> [Float] {
+        guard !samples.isEmpty, samples.count < minimumPreviewSamples else { return samples }
+        return samples + [Float](repeating: 0, count: minimumPreviewSamples - samples.count)
+    }
+
     func transcribePreview(samples: [Float]) async throws -> String {
         await acquireDecode()
         defer { releaseDecode() }
@@ -113,8 +121,8 @@ actor SenseVoiceTranscriber {
         try await loadModelsLocked(allowDownload: false, progress: nil, progressSnapshot: nil)
         try Task.checkCancellation()
         guard let manager else { throw TranscriberError.notLoaded }
-        guard samples.count >= 400 else { return "" }
-        let text = try await manager.transcribe(audio: samples)
+        guard !samples.isEmpty else { return "" }
+        let text = try await manager.transcribe(audio: Self.previewInputSamples(for: samples))
         try Task.checkCancellation()
         return Self.restoreLiteralText(text)
     }
