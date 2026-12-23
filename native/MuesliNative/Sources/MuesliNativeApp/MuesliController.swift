@@ -1649,8 +1649,12 @@ public final class MuesliController: NSObject {
         syncCalendarMonitor()
 
         // Defer permission-triggering monitors until after onboarding
-        if canRunMainApp && shouldRunMeetingFeatureMonitors {
-            startMeetingFeatureMonitors(includeMaraudersMap: true)
+        if canRunMainApp {
+            if shouldRunMeetingFeatureMonitors {
+                startMeetingFeatureMonitors(includeMaraudersMap: true)
+            } else if config.maraudersMapUnlocked {
+                startMaraudersMapMonitoring()
+            }
         }
 
         if canRunMainApp && DictationBackendPreparationState.shouldPrepareAtLaunch(config) {
@@ -4949,12 +4953,14 @@ public final class MuesliController: NSObject {
     func activateMeetingMonitoringIfNeeded() {
         guard config.hasCompletedOnboarding else { return }
         if config.meetingMonitoringActivated != true {
-            updateConfig { $0.meetingMonitoringActivated = true }
+            config.meetingMonitoringActivated = true
+            configStore.enqueueSettingsSave(config)
+            publishConfig()
         }
         guard meetingFeatureMonitorsAllowed else { return }
         syncCalendarMonitor()
         if shouldRunMeetingFeatureMonitors {
-            startMeetingFeatureMonitors(includeMaraudersMap: false)
+            startMeetingFeatureMonitors(includeMaraudersMap: true)
         }
     }
 
@@ -4975,6 +4981,9 @@ public final class MuesliController: NSObject {
             return
         }
         guard !isStartingMeetingRecording else { return }
+        guard MeetingMonitoringActivationPolicy.shouldDispatchCalendarNotifications(
+            isMeetingMonitoringActivated: config.isMeetingMonitoringActivated
+        ) else { return }
 
         let now = Date()
         let leadTime = config.scheduledMeetingNotificationLeadTime.seconds
@@ -9012,7 +9021,6 @@ public final class MuesliController: NSObject {
     ) -> Bool {
         guard ensureNoMeetingRetranscription() else { return false }
         guard !isMeetingRecording(), !isStartingMeetingRecording else { return false }
-        activateMeetingMonitoringIfNeeded()
         guard ensureRecordingAccess(pastesText: false) else { return false }
         guard let meetingBackend = normalizeMeetingTranscriptionSelectionForAvailability() else {
             presentErrorAlert(
@@ -9040,6 +9048,7 @@ public final class MuesliController: NSObject {
             persistCalendarAttendees(for: calendarOccurrence, meetingID: meetingID)
             installMeetingCapture(id: meetingID, title: title, calendarEventID: resolvedCalendarEventID,
                 occurrence: calendarOccurrence, backend: meetingBackend, templateSnapshot: templateSnapshot)
+            activateMeetingMonitoringIfNeeded()
             clearActiveMeetingAudioWarnings()
             syncAppState()
             if openDocument {

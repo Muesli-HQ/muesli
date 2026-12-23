@@ -698,6 +698,7 @@ struct BrowserMeetingActivityCollectorTests {
             BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
                 wasMuesliActiveBeforePrompt: true,
                 hasVisibleMainWindow: true,
+                lastExternalAppBundleID: nil,
                 lastExternalAppActivationAt: nil,
                 promptCompletedAt: completedAt
             )
@@ -706,6 +707,7 @@ struct BrowserMeetingActivityCollectorTests {
             BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
                 wasMuesliActiveBeforePrompt: true,
                 hasVisibleMainWindow: true,
+                lastExternalAppBundleID: BrowserAutomationConsentFocusPolicy.systemSettingsBundleID,
                 lastExternalAppActivationAt: completedAt.addingTimeInterval(-0.02),
                 promptCompletedAt: completedAt
             )
@@ -714,6 +716,16 @@ struct BrowserMeetingActivityCollectorTests {
             !BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
                 wasMuesliActiveBeforePrompt: true,
                 hasVisibleMainWindow: true,
+                lastExternalAppBundleID: "com.apple.dt.Xcode",
+                lastExternalAppActivationAt: completedAt.addingTimeInterval(-0.02),
+                promptCompletedAt: completedAt
+            )
+        )
+        #expect(
+            !BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
+                wasMuesliActiveBeforePrompt: true,
+                hasVisibleMainWindow: true,
+                lastExternalAppBundleID: BrowserAutomationConsentFocusPolicy.systemSettingsBundleID,
                 lastExternalAppActivationAt: completedAt.addingTimeInterval(-2.0),
                 promptCompletedAt: completedAt
             )
@@ -722,6 +734,7 @@ struct BrowserMeetingActivityCollectorTests {
             !BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
                 wasMuesliActiveBeforePrompt: false,
                 hasVisibleMainWindow: true,
+                lastExternalAppBundleID: nil,
                 lastExternalAppActivationAt: nil,
                 promptCompletedAt: completedAt
             )
@@ -730,8 +743,24 @@ struct BrowserMeetingActivityCollectorTests {
             !BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
                 wasMuesliActiveBeforePrompt: true,
                 hasVisibleMainWindow: false,
+                lastExternalAppBundleID: nil,
                 lastExternalAppActivationAt: nil,
                 promptCompletedAt: completedAt
+            )
+        )
+        #expect(
+            BrowserAutomationConsentFocusPolicy.shouldRetryRestoreFocus(
+                frontmostBundleID: BrowserAutomationConsentFocusPolicy.userNotificationCenterBundleID
+            )
+        )
+        #expect(
+            BrowserAutomationConsentFocusPolicy.shouldRetryRestoreFocus(
+                frontmostBundleID: BrowserAutomationConsentFocusPolicy.systemSettingsBundleID
+            )
+        )
+        #expect(
+            !BrowserAutomationConsentFocusPolicy.shouldRetryRestoreFocus(
+                frontmostBundleID: "com.apple.dt.Xcode"
             )
         )
     }

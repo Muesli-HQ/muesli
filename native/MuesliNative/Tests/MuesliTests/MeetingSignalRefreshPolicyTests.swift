@@ -251,6 +251,14 @@ struct MeetingMonitoringModePolicyTests {
             autoRecordMeetings: false,
             isAutoStopArmed: true
         ))
+
+        // Calendar reminder/auto-record dispatch requires meeting activation even if calendar monitor runs for menu bar.
+        #expect(!MeetingMonitoringActivationPolicy.shouldDispatchCalendarNotifications(
+            isMeetingMonitoringActivated: false
+        ))
+        #expect(MeetingMonitoringActivationPolicy.shouldDispatchCalendarNotifications(
+            isMeetingMonitoringActivated: true
+        ))
     }
 
 }

@@ -337,4 +337,10 @@ enum MeetingMonitoringActivationPolicy {
         guard isMeetingMonitoringActivated else { return false }
         return showMeetingDetectionNotification || autoRecordMeetings
     }
+
+    static func shouldDispatchCalendarNotifications(
+        isMeetingMonitoringActivated: Bool
+    ) -> Bool {
+        isMeetingMonitoringActivated
+    }
 }

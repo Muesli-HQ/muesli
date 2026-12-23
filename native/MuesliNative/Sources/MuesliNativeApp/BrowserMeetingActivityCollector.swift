@@ -497,6 +497,7 @@ private final class BrowserActiveTabProbeCompletion: @unchecked Sendable {
 enum BrowserAutomationConsentFocusPolicy {
     static let dismissTransitionGraceInterval: TimeInterval = 0.5
     static let userNotificationCenterBundleID = "com.apple.UserNotificationCenter"
+    static let systemSettingsBundleID = "com.apple.systempreferences"
 
     static func shouldRecordExternalAppActivation(
         bundleID: String?,
@@ -511,12 +512,19 @@ enum BrowserAutomationConsentFocusPolicy {
     static func shouldRestoreMuesliFocus(
         wasMuesliActiveBeforePrompt: Bool,
         hasVisibleMainWindow: Bool,
+        lastExternalAppBundleID: String?,
         lastExternalAppActivationAt: Date?,
         promptCompletedAt: Date
     ) -> Bool {
         guard wasMuesliActiveBeforePrompt, hasVisibleMainWindow else { return false }
         guard let lastExternalAppActivationAt else { return true }
+        guard lastExternalAppBundleID == systemSettingsBundleID else { return false }
         return promptCompletedAt.timeIntervalSince(lastExternalAppActivationAt) <= dismissTransitionGraceInterval
+    }
+
+    static func shouldRetryRestoreFocus(frontmostBundleID: String?) -> Bool {
+        frontmostBundleID == userNotificationCenterBundleID
+            || frontmostBundleID == systemSettingsBundleID
     }
 }
 
@@ -524,6 +532,7 @@ enum BrowserAutomationConsentFocusPolicy {
 private final class BrowserAutomationConsentFocusSession {
     private let wasMuesliActiveBeforePrompt: Bool
     private let muesliBundleID: String?
+    private var lastExternalAppBundleID: String?
     private var lastExternalAppActivationAt: Date?
     private var observer: NSObjectProtocol?
 
@@ -551,6 +560,7 @@ private final class BrowserAutomationConsentFocusSession {
             bundleID: bundleID,
             muesliBundleID: muesliBundleID
         ) {
+            lastExternalAppBundleID = bundleID
             lastExternalAppActivationAt = Date()
         }
     }
@@ -563,6 +573,7 @@ private final class BrowserAutomationConsentFocusSession {
         guard BrowserAutomationConsentFocusPolicy.shouldRestoreMuesliFocus(
             wasMuesliActiveBeforePrompt: wasMuesliActiveBeforePrompt,
             hasVisibleMainWindow: Self.hasVisibleMainWindow(),
+            lastExternalAppBundleID: lastExternalAppBundleID,
             lastExternalAppActivationAt: lastExternalAppActivationAt,
             promptCompletedAt: promptCompletedAt
         ) else {
@@ -571,10 +582,11 @@ private final class BrowserAutomationConsentFocusSession {
         let frontmostBeforeRestore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         Self.restoreMuesliFrontmostFocus()
         if frontmostBeforeRestore == BrowserAutomationConsentFocusPolicy.userNotificationCenterBundleID {
-            let expectedBundleID = muesliBundleID
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 guard Self.hasVisibleMainWindow(),
-                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier != expectedBundleID else {
+                      BrowserAutomationConsentFocusPolicy.shouldRetryRestoreFocus(
+                          frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                      ) else {
                     return
                 }
                 Self.restoreMuesliFrontmostFocus()
