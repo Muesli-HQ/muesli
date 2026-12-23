@@ -391,7 +391,7 @@ final class BodhanCoreML {
             tokens.append(next)
             ids = [next]
         }
-        try policy.validateCompletion(endedWithEOS: ended)
+        try policy.validateCompletion(endedWithEOS: ended, language: chosen)
         let text = tokens.filter { $0 >= tokenizer.special_count }.map { tokenizer.pieces[$0] }.joined().replacingOccurrences(of:"▁",with:" ").trimmingCharacters(in:.whitespacesAndNewlines)
         var result = Result(text:text,language:chosen,tokens:tokens.count,endedWithEOS:ended,
                       frontendSeconds:frontendSeconds,encoderSeconds:encoderSeconds,crossSeconds:crossSeconds,

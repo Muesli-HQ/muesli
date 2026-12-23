@@ -234,6 +234,98 @@ struct BodhanBackendTests {
         #expect(BodhanOutputMode.mixed.maximumGeneratedTokens == 256)
     }
 
+    @Test("a looping chunk retries once in the fallback language unless that repeats the failed decode")
+    func loopRecoveryLanguage() {
+        let flex = BodhanModel.flex.rawValue
+        func retry(_ language: BodhanLanguage, _ fallback: BodhanLanguage?, detected: String? = nil,
+                   model: String = flex, error: Error? = nil) -> BodhanLanguage? {
+            BodhanLoopRecovery.retryLanguage(after: error ?? BodhanDecodingPolicy.tokenLimitError(language: detected),
+                                             language: language, fallback: fallback, modelID: model)
+        }
+        // No fallback, or one that cannot name a language, never retries.
+        #expect(retry(.hindi, nil) == nil)
+        #expect(retry(.automatic, nil, detected: "en") == nil)
+        #expect(retry(.hindi, .automatic) == nil)
+        // A fixed language retries in a different fallback only.
+        #expect(retry(.hindi, .english) == .english)
+        #expect(retry(.hindi, .hindi) == nil)
+        // Automatic detection retries unless it had already chosen the fallback.
+        #expect(retry(.automatic, .hindi, detected: "en") == .hindi)
+        #expect(retry(.automatic, .hindi, detected: "hi") == nil)
+        #expect(retry(.automatic, .hindi) == .hindi)
+        // A language the active model lacks resolves to automatic detection.
+        #expect(retry(.chhattisgarhi, .hindi, detected: "hi", model: BodhanModel.core.rawValue) == nil)
+        #expect(retry(.chhattisgarhi, .hindi, detected: "mr", model: BodhanModel.core.rawValue) == .hindi)
+        #expect(retry(.hindi, .chhattisgarhi, model: BodhanModel.core.rawValue) == nil)
+        #expect(retry(.hindi, .english, model: "missing") == nil)
+        // Only the token-limit failure is retried.
+        #expect(retry(.hindi, .english, error: CocoaError(.fileReadUnknown)) == nil)
+        #expect(retry(.hindi, .english, error: NSError(domain: "BodhanASR", code: 7)) == nil)
+    }
+
+    @Test("the token-limit error names the language of the decode that looped")
+    func tokenLimitLanguage() {
+        func language(_ error: Error) -> String? {
+            (error as NSError).userInfo[BodhanDecodingPolicy.tokenLimitLanguageKey] as? String
+        }
+        #expect(language(BodhanDecodingPolicy.tokenLimitError) == nil)
+        #expect(throws: Never.self) { try BodhanDecodingPolicy.batch.validateCompletion(endedWithEOS: true, language: "hi") }
+        #expect(throws: Never.self) { try BodhanDecodingPolicy.preview.validateCompletion(endedWithEOS: false, language: "hi") }
+        do {
+            try BodhanDecodingPolicy.batch.validateCompletion(endedWithEOS: false, language: "ur")
+            Issue.record("Expected the token-limit failure")
+        } catch {
+            #expect(BodhanDecodingPolicy.isTokenLimitError(error))
+            #expect(language(error) == "ur")
+            #expect(error.localizedDescription == BodhanDecodingPolicy.tokenLimitError.localizedDescription)
+        }
+    }
+
+    @Test("the fallback language defaults to none, normalizes and survives a round trip")
+    func fallbackLanguageConfig() throws {
+        #expect(AppConfig().resolvedBodhanFallbackLanguage == nil)
+        func decoded(_ json: String) throws -> AppConfig {
+            try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+        }
+        #expect(try decoded(#"{"indic_asr_language":"ta"}"#).resolvedBodhanFallbackLanguage == nil)
+        #expect(try decoded(#"{"bodhan_fallback_language":"nope"}"#).bodhanFallbackLanguage == BodhanLanguage.noFallbackCode)
+        #expect(try decoded(#"{"bodhan_fallback_language":"auto"}"#).resolvedBodhanFallbackLanguage == nil)
+        #expect(try decoded(#"{"bodhan_fallback_language":" HI "}"#).bodhanFallbackLanguage == "hi")
+        var config = AppConfig()
+        config.bodhanFallbackLanguage = BodhanLanguage.tamil.rawValue
+        let roundTrip = try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config))
+        #expect(roundTrip.resolvedBodhanFallbackLanguage == .tamil)
+    }
+
+    @Test("skipped segments point at the fallback setting only when it is reachable and would help")
+    func fallbackLanguageHint() {
+        var config = AppConfig()
+        config.bodhanLanguage = BodhanLanguage.hindi.rawValue
+        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        // Settings shows the Bodhan rows only while a Bodhan model is the meeting model.
+        #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .whisper))
+        // A fallback equal to the fixed language retries nothing.
+        config.bodhanFallbackLanguage = BodhanLanguage.hindi.rawValue
+        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        config.bodhanFallbackLanguage = BodhanLanguage.english.rawValue
+        #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        // A fallback the meeting model lacks retries nothing either.
+        config.bodhanFallbackLanguage = BodhanLanguage.chhattisgarhi.rawValue
+        #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanCore))
+        // A live transcript that is also the final one hides the Bodhan rows.
+        config.bodhanFallbackLanguage = BodhanLanguage.noFallbackCode
+        config.enableLiveStreamingPartials = true
+        config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.parakeetRealtimeEOU.rawValue
+        #expect(!config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript)
+        #expect(config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        for backend in [MeetingLiveCaptionBackend.appleSpeech, .nemotron35] {
+            config.meetingLiveCaptionBackend = backend.rawValue
+            #expect(config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript)
+            #expect(!config.suggestsBodhanFallbackLanguage(settingsMeetingBackend: .bodhanFlex))
+        }
+    }
+
     @Test("Romanization derives the upstream task token without changing cached prompts")
     func romanizedPrompt() throws {
         guard #available(macOS 15, *) else { return }

@@ -382,8 +382,131 @@ struct MeetingRecordingTranscriberTests {
         #expect(await skipped.windows.isEmpty)
     }
 
+    @Test("a looping Bodhan chunk retries once in the fallback language", arguments: [
+        // loops, language, fallback, language of the failed decode, languages requested, recovers
+        (1, BodhanLanguage.automatic, BodhanLanguage?.some(.hindi), String?.some("en"), [BodhanLanguage.automatic, .hindi], true),
+        (2, .automatic, .hindi, "en", [.automatic, .hindi], false),
+        (1, .automatic, .hindi, "hi", [.automatic], false),
+        (1, .hindi, .english, "hi", [.hindi, .english], true),
+        (1, .hindi, .hindi, "hi", [.hindi], false),
+        (1, .hindi, nil, "hi", [.hindi], false),
+    ])
+    func loopingChunkRetries(loops: Int, language: BodhanLanguage, fallback: BodhanLanguage?, failed: String?,
+                             requested: [BodhanLanguage], recovers: Bool) async throws {
+        let url = try recording(seconds: 2)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let languages = OSAllocatedUnfairLock(initialState: [BodhanLanguage]())
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingObserveBodhanLanguage { language in languages.withLock { $0.append(language) } }
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            let call = calls.withLock { $0 += 1; return $0 }
+            if call <= loops { throw BodhanDecodingPolicy.tokenLimitError(language: failed) }
+            return SpeechTranscriptionResult(text: "recovered speech", segments: [])
+        })
+        do {
+            let result = try await coordinator.transcribeMeetingChunk(
+                at: url, backend: .bodhanFlex, bodhanLanguage: language,
+                bodhanFallbackLanguage: fallback, bodhanOutputMode: .romanized)
+            #expect(recovers)
+            #expect(result.text.localizedCaseInsensitiveContains("recovered speech"))
+        } catch {
+            #expect(!recovers)
+            #expect(BodhanDecodingPolicy.isTokenLimitError(error))
+        }
+        #expect(languages.withLock { $0 } == requested)
+    }
+
+    @Test("a fallback retry that fails differently reports the original token-limit failure")
+    func fallbackRetryFailureKeepsOriginalError() async throws {
+        let url = try recording(seconds: 2)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            let call = calls.withLock { $0 += 1; return $0 }
+            if call == 1 { throw BodhanDecodingPolicy.tokenLimitError(language: "en") }
+            throw NSError(domain: "BodhanASR", code: 7)
+        })
+        do {
+            _ = try await coordinator.transcribeMeetingChunk(
+                at: url, backend: .bodhanFlex, bodhanLanguage: .automatic,
+                bodhanFallbackLanguage: .hindi, bodhanOutputMode: .romanized)
+            Issue.record("Expected the token-limit failure")
+        } catch {
+            #expect(BodhanDecodingPolicy.isTokenLimitError(error))
+        }
+        #expect(calls.withLock { $0 } == 2)
+    }
+
+    @Test("an empty fallback retry leaves the chunk failed so it is still counted as lost")
+    func emptyFallbackRetryIsNotARecovery() async throws {
+        let url = try recording(seconds: 2)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            let call = calls.withLock { $0 += 1; return $0 }
+            if call == 1 { throw BodhanDecodingPolicy.tokenLimitError(language: "en") }
+            return SpeechTranscriptionResult(text: "  ", segments: [])
+        })
+        do {
+            _ = try await coordinator.transcribeMeetingChunk(
+                at: url, backend: .bodhanFlex, bodhanLanguage: .automatic,
+                bodhanFallbackLanguage: .hindi, bodhanOutputMode: .romanized)
+            Issue.record("Expected the token-limit failure")
+        } catch {
+            #expect(BodhanDecodingPolicy.isTokenLimitError(error))
+        }
+        #expect(calls.withLock { $0 } == 2)
+    }
+
+    @Test("an unrelated chunk failure is not retried")
+    func unrelatedChunkFailureIsNotRetried() async throws {
+        let url = try recording(seconds: 2)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            calls.withLock { $0 += 1 }
+            throw CocoaError(.fileReadUnknown)
+        })
+        await #expect(throws: CocoaError.self) {
+            try await coordinator.transcribeMeetingChunk(
+                at: url, backend: .bodhanFlex, bodhanLanguage: .automatic,
+                bodhanFallbackLanguage: .hindi, bodhanOutputMode: .romanized)
+        }
+        #expect(calls.withLock { $0 } == 1)
+    }
+
+    @Test("recorded-audio replay keeps a looping window that its fallback language recovers")
+    func recordedAudioRecoversLoopingWindow() async throws {
+        let url = try recording(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let skipped = SkippedWindowProbe()
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            let call = calls.withLock { $0 += 1; return $0 }
+            if call == 2 { throw BodhanDecodingPolicy.tokenLimitError(language: "en") }
+            return SpeechTranscriptionResult(text: ["opening remarks", "", "middle remarks", "closing remarks"][call - 1], segments: [])
+        })
+        let result = try await coordinator.transcribeRecordedAudio(
+            at: url, backend: .bodhanFlex, bodhanLanguage: .automatic, bodhanFallbackLanguage: .hindi,
+            onSkippedWindow: { start, end in await skipped.record(start: start, end: end) })
+        #expect(calls.withLock { $0 } == 4)
+        for part in ["opening remarks", "middle remarks", "closing remarks"] {
+            #expect(result.text.localizedCaseInsensitiveContains(part))
+        }
+        #expect(await skipped.windows.isEmpty)
+    }
+
     @Test("skipped windows are reported beside speaker notices")
     func skippedWindowWarning() {
+        #expect(MeetingRetranscriptionProgress.warning(diarization: nil, skippedWindows: 2, suggestFallbackLanguage: true)
+            == "Skipped 2 short segments the model could not transcribe. Set a fallback language in Settings → Meetings to retry them.")
+        #expect(MeetingRetranscriptionProgress.warning(diarization: "Speakers unavailable.", skippedWindows: 0, suggestFallbackLanguage: true)
+            == "Speakers unavailable.")
         #expect(MeetingRetranscriptionProgress.skippedSegmentsNotice(0) == nil)
         #expect(MeetingRetranscriptionProgress.skippedSegmentsNotice(1)
             == "Skipped 1 short segment the model could not transcribe.")

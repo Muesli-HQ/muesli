@@ -45,19 +45,41 @@ enum BodhanDecodingPolicy {
     }
 
     static let tokenLimitErrorCode = 6
-    static var tokenLimitError: NSError {
-        NSError(domain: "BodhanASR", code: tokenLimitErrorCode,
-                userInfo: [NSLocalizedDescriptionKey: "Bodhan reached its token limit. Try a shorter recording."])
+    static let tokenLimitLanguageKey = "BodhanLanguage"
+    static var tokenLimitError: NSError { tokenLimitError(language: nil) }
+
+    /// `language` is the prompt language of the decode that ran out of tokens.
+    static func tokenLimitError(language: String?) -> NSError {
+        var userInfo: [String: Any] = [NSLocalizedDescriptionKey: "Bodhan reached its token limit. Try a shorter recording."]
+        userInfo[tokenLimitLanguageKey] = language
+        return NSError(domain: "BodhanASR", code: tokenLimitErrorCode, userInfo: userInfo)
     }
 
-    func validateCompletion(endedWithEOS: Bool) throws {
-        if self == .batch && !endedWithEOS { throw Self.tokenLimitError }
+    func validateCompletion(endedWithEOS: Bool, language: String? = nil) throws {
+        if self == .batch && !endedWithEOS { throw Self.tokenLimitError(language: language) }
     }
 
     /// Identifies the batch failure above, so bounded replay can drop one looping window.
     static func isTokenLimitError(_ error: Error) -> Bool {
         let error = error as NSError
         return error.domain == "BodhanASR" && error.code == tokenLimitErrorCode
+    }
+}
+
+/// A chunk whose decoder looped on the user's language can decode in another one.
+enum BodhanLoopRecovery {
+    /// The language for the single retry, or nil when there is no fallback or the
+    /// retry would repeat the decode that just failed. With automatic detection the
+    /// failed language is the one the decoder chose, carried by the error.
+    static func retryLanguage(after error: Error, language: BodhanLanguage, fallback: BodhanLanguage?,
+                              modelID: String) -> BodhanLanguage? {
+        guard BodhanDecodingPolicy.isTokenLimitError(error), let fallback, fallback != .automatic,
+              BodhanLanguage.choices(for: modelID).contains(fallback) else { return nil }
+        let configured = language.supported(for: modelID)
+        let failed = configured == .automatic
+            ? (error as NSError).userInfo[BodhanDecodingPolicy.tokenLimitLanguageKey] as? String
+            : configured.rawValue
+        return failed == fallback.rawValue ? nil : fallback
     }
 }
 
@@ -160,6 +182,14 @@ enum BodhanLanguage: String, CaseIterable, Codable, Sendable {
 
     static func resolvedCode(_ rawValue: String?) -> String {
         resolved(rawValue).rawValue
+    }
+
+    /// The stored fallback preference: a named language, or "none" for no retry.
+    static let noFallbackCode = "none"
+    static func resolvedFallback(_ rawValue: String?) -> Self? {
+        let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let normalized, let language = Self(rawValue: normalized), language != .automatic else { return nil }
+        return language
     }
 }
 

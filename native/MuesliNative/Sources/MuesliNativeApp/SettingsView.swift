@@ -1413,6 +1413,11 @@ struct SettingsView: View {
                 settingsRow("Bodhan language", controlWidth: meetingControlWidth) {
                     indicLanguageMenu(model: appState.selectedMeetingTranscriptionBackend.model)
                 }
+                settingsRow("Bodhan fallback language",
+                            description: "Retries a segment once in this language when the model gets stuck repeating itself.",
+                            controlWidth: meetingControlWidth) {
+                    bodhanFallbackLanguageMenu(model: appState.selectedMeetingTranscriptionBackend.model)
+                }
                 bodhanOutputMenu(model: appState.selectedMeetingTranscriptionBackend.model)
             } else if appState.selectedMeetingTranscriptionBackend.supportsWhisperLanguageSelection {
                 Divider().background(MuesliTheme.surfaceBorder)
@@ -1635,6 +1640,13 @@ struct SettingsView: View {
                 settingsControl("bodhan_output")
             }
         }
+    }
+
+    private func bodhanFallbackLanguageMenu(model: String) -> some View {
+        return MuesliSettingControl(controller: controller, id: "bodhan_fallback_language",
+            allowedChoiceIDs: Set([BodhanLanguage.noFallbackCode]
+                + BodhanLanguage.choices(for: model).filter { $0 != .automatic }.map(\.rawValue)))
+        .frame(height: 24)
     }
 
     private func indicLanguageMenu(model: String) -> some View {

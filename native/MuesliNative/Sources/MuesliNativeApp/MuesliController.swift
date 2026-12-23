@@ -4257,6 +4257,10 @@ public final class MuesliController: NSObject {
         }
     }
 
+    func selectBodhanFallbackLanguage(_ language: BodhanLanguage?) {
+        updateConfig { $0.bodhanFallbackLanguage = language?.rawValue ?? BodhanLanguage.noFallbackCode }
+    }
+
     func selectWhisperLanguage(_ language: WhisperKitLanguage) {
         updateConfig {
             $0.whisperLanguage = language.rawValue
@@ -7594,6 +7598,7 @@ public final class MuesliController: NSObject {
                     backend: backend,
                     cohereLanguage: snapshot.resolvedCohereLanguage,
                     bodhanLanguage: snapshot.resolvedBodhanLanguage,
+                    bodhanFallbackLanguage: snapshot.resolvedBodhanFallbackLanguage,
                     bodhanOutputMode: snapshot.resolvedBodhanOutputMode,
                     whisperLanguage: snapshot.resolvedWhisperLanguage,
                     qwen3AsrLanguage: snapshot.resolvedQwen3AsrLanguage,
@@ -7636,7 +7641,9 @@ public final class MuesliController: NSObject {
                 }.value
                 try Task.checkCancellation()
                 self.appState.meetingRetranscriptions[meeting.id]?.warning = MeetingRetranscriptionProgress.warning(
-                    diarization: diarization.warning, skippedWindows: skippedWindows.withLock { $0 })
+                    diarization: diarization.warning, skippedWindows: skippedWindows.withLock { $0 },
+                    suggestFallbackLanguage: snapshot.suggestsBodhanFallbackLanguage(
+                        settingsMeetingBackend: self.appState.selectedMeetingTranscriptionBackend))
 
                 let templateSnapshot = self.meetingTemplateSnapshot(for: meeting)
                 let participantNames = await self.summaryParticipantNames(meetingID: meeting.id)

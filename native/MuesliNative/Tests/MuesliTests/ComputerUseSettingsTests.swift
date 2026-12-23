@@ -969,6 +969,45 @@ struct ComputerUseSettingsTests {
         #expect(setting.availability("en-fr") != nil)
     }
 
+    @Test("the Bodhan fallback language follows the meeting model only", arguments: [
+        // dictation model, meeting model, Flex-only fallback available by voice
+        (BodhanModel.core, BodhanModel.flex, true),
+        (.flex, .core, false),
+    ])
+    func bodhanFallbackFollowsMeetingModel(dictation: BodhanModel, meeting: BodhanModel, flexOnlyAvailable: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try store.migrateIfNeeded()
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var initial = AppConfig()
+        initial.sttBackend = "bodhan"
+        initial.sttModel = dictation.rawValue
+        initial.meetingTranscriptionBackend = "bodhan"
+        initial.meetingTranscriptionModel = meeting.rawValue
+        initial.enableLiveStreamingPartials = false
+        configStore.save(initial)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: store, configStore: configStore,
+            downloadedBackendOptions: { BackendOption.bodhanFamily })
+        #expect(controller.config.sttModel == dictation.rawValue)
+        #expect(controller.config.meetingTranscriptionModel == meeting.rawValue)
+        let setting = try #require(controller.settingsDefinitions().first { $0.id == "bodhan_fallback_language" })
+        let voice = setting.snapshot(config: controller.config)
+        #expect(voice.unavailable[BodhanLanguage.noFallbackCode] == nil)
+        #expect(voice.unavailable["hi"] == nil)
+        #expect((voice.unavailable["hne"] == nil) == flexOnlyAvailable)
+        #expect(setting.snapshot(config: controller.config, source: .manualUI).unavailable["hne"] == nil)
+        #expect(controller.config.resolvedBodhanFallbackLanguage == nil)
+        _ = try await controller.handleSettingsRequest(.init(.set, id: "bodhan_fallback_language", value: "hi"), fromMeetingChat: true)
+        #expect(controller.config.resolvedBodhanFallbackLanguage == .hindi)
+        _ = try await controller.handleSettingsRequest(
+            .init(.set, id: "bodhan_fallback_language", value: BodhanLanguage.noFallbackCode), fromMeetingChat: true)
+        #expect(controller.config.resolvedBodhanFallbackLanguage == nil)
+    }
+
     @Test("Bodhan voice choices must work on all selected Bodhan models", arguments: BodhanModel.allCases)
     func bodhanEffectiveChoices(model: BodhanModel) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -995,6 +1034,7 @@ struct ComputerUseSettingsTests {
         let definitions = controller.settingsDefinitions()
         #expect(definitions.first { $0.id == "bodhan_language" }?.availability("en") == nil)
         #expect(definitions.first { $0.id == "bodhan_output" }?.availability(BodhanOutputMode.native.rawValue) == nil)
+        #expect(definitions.first { $0.id == "bodhan_fallback_language" }?.availability(BodhanLanguage.noFallbackCode) == nil)
         for (id, value) in [("bodhan_language", "hne"), ("bodhan_output", BodhanOutputMode.mixed.rawValue)] {
             let setting = try #require(definitions.first { $0.id == id })
             let snapshot = setting.snapshot(config: controller.config)
@@ -1278,6 +1318,8 @@ struct ComputerUseSettingsTests {
         controller.appState.systemAudioPermissionGranted = nil
         #expect(settings.first { $0.id == "bodhan_output" }?.choices.map(\.id) == BodhanOutputMode.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "bodhan_language" }?.choices.map(\.id) == BodhanLanguage.allCases.map(\.rawValue))
+        #expect(settings.first { $0.id == "bodhan_fallback_language" }?.choices.map(\.id)
+            == [BodhanLanguage.noFallbackCode] + BodhanLanguage.allCases.filter { $0 != .automatic }.map(\.rawValue))
         #expect(settings.first { $0.id == "whisper_language" }?.choices.map(\.id) == WhisperKitLanguage.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "nemotron_language" }?.choices.map(\.id) == Nemotron35Language.allCases.map(\.rawValue))
         try await controller.applySetting("whisper_language", value: "ta")

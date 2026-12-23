@@ -2504,6 +2504,7 @@ struct AppConfig: Codable, Equatable {
     var cohereLanguage: String = CohereTranscribeLanguage.defaultLanguage.rawValue
     var bodhanOutputMode: String = BodhanOutputMode.mixed.rawValue
     var bodhanLanguage: String = BodhanLanguage.defaultLanguage.rawValue
+    var bodhanFallbackLanguage: String = BodhanLanguage.noFallbackCode
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
     var whisperLanguage: String = WhisperKitLanguage.defaultLanguage.rawValue
     var qwen3AsrLanguage: String = Qwen3AsrLanguage.defaultLanguage.rawValue
@@ -2745,6 +2746,7 @@ struct AppConfig: Codable, Equatable {
         // Retained wire key for existing language preferences and synced configs.
         case bodhanOutputMode = "bodhan_output_mode"
         case bodhanLanguage = "indic_asr_language"
+        case bodhanFallbackLanguage = "bodhan_fallback_language"
         case nemotron35Language = "nemotron35_language"
         case whisperLanguage = "whisper_language"
         case qwen3AsrLanguage = "qwen3_asr_language"
@@ -2987,6 +2989,8 @@ struct AppConfig: Codable, Equatable {
         cohereLanguage = CohereTranscribeLanguage.resolvedCode(try? c.decode(String.self, forKey: .cohereLanguage))
         bodhanOutputMode = BodhanOutputMode.resolved(try? c.decode(String.self, forKey: .bodhanOutputMode)).rawValue
         bodhanLanguage = BodhanLanguage.resolvedCode(try? c.decode(String.self, forKey: .bodhanLanguage))
+        bodhanFallbackLanguage = BodhanLanguage.resolvedFallback(try? c.decode(String.self, forKey: .bodhanFallbackLanguage))?.rawValue
+            ?? BodhanLanguage.noFallbackCode
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
         whisperLanguage = WhisperKitLanguage.resolvedCode(try? c.decode(String.self, forKey: .whisperLanguage))
         qwen3AsrLanguage = Qwen3AsrLanguage.resolvedCode(try? c.decode(String.self, forKey: .qwen3AsrLanguage))
@@ -3331,6 +3335,21 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedBodhanLanguage: BodhanLanguage {
         BodhanLanguage.resolved(bodhanLanguage)
+    }
+
+    /// Nil means a chunk whose decoder loops is not retried.
+    var resolvedBodhanFallbackLanguage: BodhanLanguage? {
+        BodhanLanguage.resolvedFallback(bodhanFallbackLanguage)
+    }
+
+    /// Whether to point at the fallback setting after replay skipped segments: only
+    /// when no usable fallback is set and Settings currently shows the Bodhan rows.
+    func suggestsBodhanFallbackLanguage(settingsMeetingBackend: BackendOption) -> Bool {
+        let usable = resolvedBodhanFallbackLanguage.map {
+            $0 != resolvedBodhanLanguage && BodhanLanguage.choices(for: settingsMeetingBackend.model).contains($0)
+        } ?? false
+        let unifiedTranscript = enableLiveStreamingPartials && resolvedMeetingLiveCaptionBackend.producesFinalTranscript
+        return !usable && !unifiedTranscript && settingsMeetingBackend.backend == BackendOption.bodhanFlex.backend
     }
 
     var resolvedNemotron35Language: Nemotron35Language {

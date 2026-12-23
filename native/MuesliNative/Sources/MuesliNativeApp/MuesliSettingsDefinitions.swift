@@ -766,6 +766,29 @@ extension MuesliController {
             }) { value in
                 if let language = BodhanLanguage(rawValue: value) { self.selectBodhanLanguage(language) }
             }
+        add("bodhan_fallback_language", "Bodhan fallback language",
+            [.init(id: BodhanLanguage.noFallbackCode, label: "None")]
+                + BodhanLanguage.allCases.filter { $0 != .automatic }.map { .init(id: $0.rawValue, label: $0.label) },
+            read: { $0.resolvedBodhanFallbackLanguage?.rawValue ?? BodhanLanguage.noFallbackCode },
+            // Only meeting chunks retry, so only the meeting model decides what is usable.
+            activation: .init(label: "Bodhan", targets: [.init(id: "meeting_model", label: "Meetings")], compatibleChoices: { value in
+                Set(BodhanModel.allCases.filter { model in
+                    value == BodhanLanguage.noFallbackCode
+                        || BodhanLanguage.choices(for: model.rawValue).contains { $0.rawValue == value }
+                }.map { "bodhan:" + $0.rawValue })
+            }, unavailable: { value in
+                guard value != BodhanLanguage.noFallbackCode else { return nil }
+                let model = self.config.meetingTranscriptionBackend == BackendOption.bodhanFlex.backend
+                    ? self.config.meetingTranscriptionModel : ""
+                return BodhanLanguage.choices(for: model).contains { $0.rawValue == value }
+                    ? nil : "A compatible Bodhan model is not the meeting model. Choose one for Meetings, or save the preference for later."
+            })) { value in
+                if value == BodhanLanguage.noFallbackCode {
+                    self.selectBodhanFallbackLanguage(nil)
+                } else if let language = BodhanLanguage.resolvedFallback(value) {
+                    self.selectBodhanFallbackLanguage(language)
+                }
+            }
         add("bodhan_output", "Bodhan Flex output script", BodhanOutputMode.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.resolvedBodhanOutputMode.rawValue }, activation: bodhanActivation { model, value in
                 !model.isCore || value == BodhanOutputMode.native.rawValue

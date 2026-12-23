@@ -119,7 +119,7 @@ final class BodhanMetalDecoder {
         let prompt = try tokenizer.prompt(language: chosen, mode: outputMode)
         let maxTokens = policy.tokenLimit(outputMode: outputMode)
         let (tokens, ended) = try engine.decode(prompt: prompt, encLen: length, eosID: tokenizer.eos_id, maxTokens: maxTokens)
-        try policy.validateCompletion(endedWithEOS: ended)
+        try policy.validateCompletion(endedWithEOS: ended, language: chosen)
 
         let seconds = Date().timeIntervalSince(decodeStart)
         let text = tokens
