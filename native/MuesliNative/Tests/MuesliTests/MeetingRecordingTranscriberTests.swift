@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import FluidAudio
 import MuesliCore
+import os
 import Testing
 @testable import MuesliNativeApp
 
@@ -267,6 +268,131 @@ struct MeetingRecordingTranscriberTests {
         #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
 
+    @Test("a looping Bodhan window is skipped while the rest of the recording is kept")
+    func skippedWindow() async throws {
+        let url = try recording(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let probe = RecordingWindowProbe()
+        let skipped = SkippedWindowProbe()
+        let result = try await MeetingRecordingTranscriber().transcribe(url: url, infer: { chunk in
+            let window = try await probe.infer(chunk)
+            if await probe.count == 2 { throw BodhanDecodingPolicy.tokenLimitError }
+            return window
+        }, skipWindow: { error, start, end in
+            guard BodhanDecodingPolicy.isTokenLimitError(error) else { return false }
+            await skipped.record(start: start, end: end)
+            return true
+        }, progress: { value, preview in
+            await probe.progress(value, preview: preview)
+        })
+        #expect(await probe.count == 3)
+        #expect(result.text == "window 1 window 3")
+        #expect(result.segments.map(\.start) == [0, 9.2])
+        let windows = await skipped.windows
+        #expect(windows.count == 1)
+        #expect(abs((windows.first?.start ?? 0) - 4.6) < 0.001)
+        #expect(abs((windows.first?.end ?? 0) - 9.6) < 0.001)
+        #expect(await probe.fraction == 1)
+        let directory = try #require(await probe.directory)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    @Test("only the Bodhan token-limit failure is confined to its window")
+    func unrelatedFailureStillEndsReplay() async throws {
+        #expect(BodhanDecodingPolicy.isTokenLimitError(BodhanDecodingPolicy.tokenLimitError))
+        #expect(throws: (any Error).self) { try BodhanDecodingPolicy.batch.validateCompletion(endedWithEOS: false) }
+        #expect(!BodhanDecodingPolicy.isTokenLimitError(CocoaError(.fileReadUnknown)))
+        #expect(!BodhanDecodingPolicy.isTokenLimitError(NSError(domain: "BodhanASR", code: 4)))
+        #expect(!BodhanDecodingPolicy.isTokenLimitError(CancellationError()))
+        let url = try recording(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let probe = RecordingWindowProbe()
+        do {
+            _ = try await MeetingRecordingTranscriber().transcribe(url: url, infer: { chunk in
+                _ = try await probe.infer(chunk)
+                throw CocoaError(.fileReadUnknown)
+            }, skipWindow: { error, _, _ in
+                BodhanDecodingPolicy.isTokenLimitError(error)
+            }, progress: { _, _ in })
+            Issue.record("Expected injected inference failure")
+        } catch {}
+        #expect(await probe.count == 1)
+    }
+
+    @Test("recorded-audio replay drops a looping Bodhan window and reports it")
+    func recordedAudioSkipsLoopingWindow() async throws {
+        let url = try recording(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let skipped = SkippedWindowProbe()
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            let call = calls.withLock { $0 += 1; return $0 }
+            if call == 2 { throw BodhanDecodingPolicy.tokenLimitError }
+            return SpeechTranscriptionResult(text: call == 1 ? "opening remarks" : "closing remarks", segments: [])
+        })
+        let result = try await coordinator.transcribeRecordedAudio(
+            at: url, backend: .bodhanFlex,
+            onSkippedWindow: { start, end in await skipped.record(start: start, end: end) })
+        #expect(calls.withLock { $0 } == 3)
+        #expect(result.text.localizedCaseInsensitiveContains("opening remarks"))
+        #expect(result.text.localizedCaseInsensitiveContains("closing remarks"))
+        let windows = await skipped.windows
+        #expect(windows.count == 1)
+        #expect(abs((windows.first?.start ?? 0) - 4.6) < 0.001)
+    }
+
+    @Test("recorded-audio replay reports the token limit when every window loops")
+    func recordedAudioFailsWhenEveryWindowLoops() async throws {
+        let url = try recording(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let skipped = SkippedWindowProbe()
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            throw BodhanDecodingPolicy.tokenLimitError
+        })
+        do {
+            _ = try await coordinator.transcribeRecordedAudio(
+                at: url, backend: .bodhanFlex,
+                onSkippedWindow: { start, end in await skipped.record(start: start, end: end) })
+            Issue.record("Expected the token-limit failure")
+        } catch {
+            #expect(BodhanDecodingPolicy.isTokenLimitError(error))
+        }
+        #expect(await skipped.windows.count == 3)
+    }
+
+    @Test("recorded-audio replay still ends on an unrelated failure")
+    func recordedAudioEndsOnUnrelatedFailure() async throws {
+        let url = try recording(seconds: 12)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let skipped = SkippedWindowProbe()
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            calls.withLock { $0 += 1 }
+            throw CocoaError(.fileReadUnknown)
+        })
+        await #expect(throws: CocoaError.self) {
+            try await coordinator.transcribeRecordedAudio(
+                at: url, backend: .bodhanFlex,
+                onSkippedWindow: { start, end in await skipped.record(start: start, end: end) })
+        }
+        #expect(calls.withLock { $0 } == 1)
+        #expect(await skipped.windows.isEmpty)
+    }
+
+    @Test("skipped windows are reported beside speaker notices")
+    func skippedWindowWarning() {
+        #expect(MeetingRetranscriptionProgress.skippedSegmentsNotice(0) == nil)
+        #expect(MeetingRetranscriptionProgress.skippedSegmentsNotice(1)
+            == "Skipped 1 short segment the model could not transcribe.")
+        #expect(MeetingRetranscriptionProgress.warning(diarization: nil, skippedWindows: 0) == nil)
+        #expect(MeetingRetranscriptionProgress.warning(diarization: "Speakers unavailable.", skippedWindows: 0) == "Speakers unavailable.")
+        #expect(MeetingRetranscriptionProgress.warning(diarization: "Speakers unavailable.", skippedWindows: 5)
+            == "Speakers unavailable. Skipped 5 short segments the model could not transcribe.")
+    }
+
     @Test("cancellation stops before another window is decoded")
     func cancellation() async throws {
         let url = try recording(seconds: 12)
@@ -501,5 +627,13 @@ private actor ReplayPhraseProbe {
         defer { index += 1 }
         let text = index < texts.count ? texts[index] : ""
         return SpeechTranscriptionResult(text: text, segments: [])
+    }
+}
+
+private actor SkippedWindowProbe {
+    var windows: [(start: Double, end: Double)] = []
+
+    func record(start: Double, end: Double) {
+        windows.append((start, end))
     }
 }

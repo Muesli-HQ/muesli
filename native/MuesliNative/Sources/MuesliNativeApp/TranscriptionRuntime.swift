@@ -1,6 +1,7 @@
 import FluidAudio
 import Foundation
 import MuesliCore
+import os
 
 struct SpeechSegment: Sendable {
     let start: Double
@@ -1767,6 +1768,7 @@ actor TranscriptionCoordinator {
         nemotronLanguage: Nemotron35Language? = nil,
         parakeetLanguage: ParakeetLanguage = ParakeetLanguage.defaultLanguage,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        onSkippedWindow: @escaping @Sendable (_ start: Double, _ end: Double) async -> Void = { _, _ in },
         progress: @escaping @Sendable (Double, String) async -> Void = { _, _ in }
     ) async throws -> SpeechTranscriptionResult {
         let language = nemotronLanguage ?? nemotron35Language
@@ -1780,6 +1782,7 @@ actor TranscriptionCoordinator {
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .postprocess],
             model: .catalog(provider: backend.backend, model: backend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+        let skippedWindows = OSAllocatedUnfairLock(initialState: 0)
         let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend), outputLanguage: outputLanguage, infer: { chunk in
             try await self.transcribeMeetingChunk(
                 at: chunk,
@@ -1793,7 +1796,19 @@ actor TranscriptionCoordinator {
                 parakeetLanguage: parakeetLanguage,
                 appleSpeechLanguage: appleSpeechLanguage
             )
+        }, skipWindow: { error, start, end in
+            // A short window that exhausts Bodhan's token budget is a decoder repetition
+            // loop. Drop it, as live capture does, instead of ending the whole replay.
+            guard BodhanDecodingPolicy.isTokenLimitError(error) else { return false }
+            fputs("[muesli-native] Bodhan repeated itself at \(String(format: "%.1f", start))–\(String(format: "%.1f", end))s; skipping this window\n", stderr)
+            skippedWindows.withLock { $0 += 1 }
+            await onSkippedWindow(start, end)
+            return true
         }, progress: progress)
+        // When nothing else was transcribed, report the cause instead of an empty result.
+        if skippedWindows.withLock({ $0 }) > 0, result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw BodhanDecodingPolicy.tokenLimitError
+        }
         analytics.finish(.success)
         return result
     }

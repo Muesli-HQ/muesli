@@ -16,6 +16,35 @@ struct AudioFileImportControllerTests {
         #expect(AudioFileImportController.floatingProgressLabel("Generating summary...") == "Generating summary...")
     }
 
+    @Test("a finished import reports failures and the files whose transcripts have skipped segments")
+    func completionAlert() throws {
+        typealias Controller = AudioFileImportController
+        let one = "Skipped 1 short segment the model could not transcribe."
+        let five = "Skipped 5 short segments the model could not transcribe."
+        #expect(Controller.completionAlert(failureMessage: nil, importedCount: 1, skipped: [("Standup", 0)]) == nil)
+        #expect(Controller.completionAlert(failureMessage: nil, importedCount: 0, skipped: []) == nil)
+
+        let single = try #require(Controller.completionAlert(failureMessage: nil, importedCount: 1, skipped: [("Standup", 5)]))
+        #expect(single.title == "Import Finished With Gaps")
+        #expect(single.message == five)
+
+        // A batch names each file with gaps and leaves out the complete ones.
+        let batch = try #require(Controller.completionAlert(
+            failureMessage: nil, importedCount: 3, skipped: [("Standup", 5), ("Review", 0), ("Planning", 1)]))
+        #expect(batch.title == "Import Finished With Gaps")
+        #expect(batch.message == "Standup: \(five)\nPlanning: \(one)")
+
+        let partial = try #require(Controller.completionAlert(
+            failureMessage: "notes.mp3 could not be read.", importedCount: 2, skipped: [("Standup", 1), ("Review", 0)]))
+        #expect(partial.title == "Some Files Couldn’t Be Imported")
+        #expect(partial.message == "notes.mp3 could not be read.\n\nStandup: \(one)")
+
+        let failed = try #require(Controller.completionAlert(
+            failureMessage: "notes.mp3 could not be read.", importedCount: 0, skipped: []))
+        #expect(failed.title == "Import Failed")
+        #expect(failed.message == "notes.mp3 could not be read.")
+    }
+
     // MARK: - WAV Conversion Tests
 
     @Test("convertToWAV produces valid 16kHz mono WAV from valid audio")

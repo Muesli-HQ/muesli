@@ -7588,6 +7588,7 @@ public final class MuesliController: NSObject {
                 await self.transcriptionCoordinator.setNemotron35Language(snapshot.resolvedNemotron35Language)
                 try Task.checkCancellation()
                 self.appState.meetingRetranscriptions[meeting.id]?.phase = .transcribing
+                let skippedWindows = OSAllocatedUnfairLock(initialState: 0)
                 let transcription = try await self.transcriptionCoordinator.transcribeRecordedAudio(
                     at: recordingURL,
                     backend: backend,
@@ -7599,6 +7600,7 @@ public final class MuesliController: NSObject {
                     nemotronLanguage: snapshot.resolvedNemotron35Language,
                     parakeetLanguage: snapshot.resolvedParakeetLanguage,
                     appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage,
+                    onSkippedWindow: { _, _ in skippedWindows.withLock { $0 += 1 } },
                     progress: { [weak self] fraction, preview in
                         await MainActor.run {
                             self?.appState.meetingRetranscriptions[meeting.id]?.fraction = fraction
@@ -7633,7 +7635,8 @@ public final class MuesliController: NSObject {
                     TranscriptFormatter.applyingVocabulary(to: diarization.transcript, words: snapshot.meetingTranscriptVocabulary)
                 }.value
                 try Task.checkCancellation()
-                self.appState.meetingRetranscriptions[meeting.id]?.warning = diarization.warning
+                self.appState.meetingRetranscriptions[meeting.id]?.warning = MeetingRetranscriptionProgress.warning(
+                    diarization: diarization.warning, skippedWindows: skippedWindows.withLock { $0 })
 
                 let templateSnapshot = self.meetingTemplateSnapshot(for: meeting)
                 let participantNames = await self.summaryParticipantNames(meetingID: meeting.id)
@@ -9281,6 +9284,7 @@ public final class MuesliController: NSObject {
 
         var preloadedModelKey: AudioFileImportController.PreloadKey?
         var lastImportSummaryFailure: PendingMeetingCompletionNotification?
+        var skipped: [(title: String, windows: Int)] = []
         let batch = await AudioFileImportBatch.run(files) { item in
             guard !self.isShuttingDown else { throw CancellationError() }
             // Late progress from a finished file must not overwrite the next one.
@@ -9301,6 +9305,7 @@ public final class MuesliController: NSObject {
                     }
                 )
             }
+            skipped.append((result.title, result.skippedWindows))
             if let summaryError = result.summaryFailureMessage {
                 lastImportSummaryFailure = PendingMeetingCompletionNotification(
                     meetingID: result.meetingID,
@@ -9325,11 +9330,9 @@ public final class MuesliController: NSObject {
         if files.count == 1, let id = batch.meetingIDs.first {
             showMeetingDocument(id: id)
         }
-        if let message = batch.failureMessage {
-            presentErrorAlert(
-                title: batch.meetingIDs.isEmpty ? "Import Failed" : "Some Files Couldn’t Be Imported",
-                message: message
-            )
+        if let alert = AudioFileImportController.completionAlert(
+            failureMessage: batch.failureMessage, importedCount: batch.meetingIDs.count, skipped: skipped) {
+            presentErrorAlert(title: alert.title, message: alert.message)
         }
         if let summaryFailure = lastImportSummaryFailure {
             enqueueOrShowMeetingCompletionNotification(

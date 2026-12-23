@@ -238,6 +238,7 @@ actor MeetingRecordingTranscriber {
         preserveWordTimes: Bool = false,
         outputLanguage: String? = nil,
         infer: @Sendable (URL) async throws -> SpeechTranscriptionResult,
+        skipWindow: @Sendable (_ error: Error, _ start: Double, _ end: Double) async -> Bool = { _, _, _ in false },
         progress: @Sendable (Double, String) async -> Void
     ) async throws -> SpeechTranscriptionResult {
         let reader = try RecordingAudioWindowReader(url: url, seconds: preserveWordTimes ? 60 : Self.windowSeconds, overlapSeconds: Self.overlapSeconds)
@@ -246,7 +247,16 @@ actor MeetingRecordingTranscriber {
         var previousWindowText = ""
         var segments: [SpeechSegment] = []
         while let window = try reader.next() {
-            let result = try await infer(window.url)
+            let result: SpeechTranscriptionResult
+            do {
+                result = try await infer(window.url)
+            } catch {
+                // Failures still end the replay unless the caller confines this one to
+                // its window; that window is then dropped exactly like a silent one.
+                guard !(error is CancellationError), !Task.isCancelled,
+                      await skipWindow(error, window.start, window.end) else { throw error }
+                result = SpeechTranscriptionResult(text: "", segments: [])
+            }
             try Task.checkCancellation()
             let addition = Self.removingOverlap(
                 previous: previousWindowText,
@@ -366,6 +376,20 @@ struct MeetingRetranscriptionProgress: Equatable {
     var preview: String = ""
     var message: String = "Preparing model…"
     var warning: String?
+
+    /// The notice for replay windows the model could not transcribe, shared by
+    /// re-transcription and audio import.
+    static func skippedSegmentsNotice(_ skippedWindows: Int) -> String? {
+        guard skippedWindows > 0 else { return nil }
+        return "Skipped \(skippedWindows) short segment\(skippedWindows == 1 ? "" : "s") the model could not transcribe."
+    }
+
+    /// Joins the notices shown once a re-transcription finishes with gaps.
+    static func warning(diarization: String?, skippedWindows: Int) -> String? {
+        let notices = [diarization, skippedSegmentsNotice(skippedWindows)].compactMap { $0 }
+        return notices.isEmpty ? nil : notices.joined(separator: " ")
+    }
+
     var isRunning: Bool { phase == .preparing || phase == .transcribing || phase == .diarizing || phase == .summarizing }
 }
 

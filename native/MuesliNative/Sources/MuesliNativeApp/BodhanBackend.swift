@@ -44,11 +44,20 @@ enum BodhanDecodingPolicy {
         self == .preview ? min(64, outputMode.maximumGeneratedTokens) : outputMode.maximumGeneratedTokens
     }
 
+    static let tokenLimitErrorCode = 6
+    static var tokenLimitError: NSError {
+        NSError(domain: "BodhanASR", code: tokenLimitErrorCode,
+                userInfo: [NSLocalizedDescriptionKey: "Bodhan reached its token limit. Try a shorter recording."])
+    }
+
     func validateCompletion(endedWithEOS: Bool) throws {
-        if self == .batch && !endedWithEOS {
-            throw NSError(domain: "BodhanASR", code: 6,
-                          userInfo: [NSLocalizedDescriptionKey: "Bodhan reached its token limit. Try a shorter recording."])
-        }
+        if self == .batch && !endedWithEOS { throw Self.tokenLimitError }
+    }
+
+    /// Identifies the batch failure above, so bounded replay can drop one looping window.
+    static func isTokenLimitError(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == "BodhanASR" && error.code == tokenLimitErrorCode
     }
 }
 

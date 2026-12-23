@@ -4,6 +4,7 @@ import FluidAudio
 import Foundation
 import MuesliCore
 import UniformTypeIdentifiers
+import os
 
 /// Handles importing audio files (m4a, mp4, wav, mp3) for offline transcription.
 /// Converts the source file to 16kHz mono WAV, transcribes it, optionally runs
@@ -128,6 +129,29 @@ enum AudioFileImportController {
         let durationSeconds: Double
         let wordCount: Int
         var summaryFailureMessage: String? = nil
+        /// Replay windows the model could not transcribe and left out of the transcript.
+        let skippedWindows: Int
+    }
+
+    /// The alert for a finished batch that had failures, transcripts with skipped
+    /// segments, or both. `skipped` lists each imported file that has gaps.
+    static func completionAlert(
+        failureMessage: String?,
+        importedCount: Int,
+        skipped: [(title: String, windows: Int)]
+    ) -> (title: String, message: String)? {
+        let gaps = skipped.filter { $0.windows > 0 }
+        let notices = gaps.compactMap { file in
+            MeetingRetranscriptionProgress.skippedSegmentsNotice(file.windows).map {
+                importedCount > 1 ? "\(file.title): \($0)" : $0
+            }
+        }
+        let skippedNotice = notices.isEmpty ? nil : notices.joined(separator: "\n")
+        if let failureMessage {
+            return (importedCount == 0 ? "Import Failed" : "Some Files Couldn’t Be Imported",
+                    [failureMessage, skippedNotice].compactMap { $0 }.joined(separator: "\n\n"))
+        }
+        return skippedNotice.map { ("Import Finished With Gaps", $0) }
     }
 
     struct ImportContext {
@@ -193,6 +217,7 @@ enum AudioFileImportController {
         try Task.checkCancellation()
 
         progress("Transcribing audio...")
+        let skippedWindows = OSAllocatedUnfairLock(initialState: 0)
         let transcription = try await transcriptionCoordinator.transcribeRecordedAudio(
             at: wavURL,
             backend: backend,
@@ -204,6 +229,7 @@ enum AudioFileImportController {
             nemotronLanguage: config.resolvedNemotron35Language,
             parakeetLanguage: config.resolvedParakeetLanguage,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+            onSkippedWindow: { _, _ in skippedWindows.withLock { $0 += 1 } },
             progress: { fraction, _ in
                 progress("Transcribing audio · \(Int(fraction * 100))%")
             }
@@ -309,7 +335,8 @@ enum AudioFileImportController {
             formattedNotes: formattedNotes,
             durationSeconds: duration,
             wordCount: wordCount,
-            summaryFailureMessage: summaryFailureMessage
+            summaryFailureMessage: summaryFailureMessage,
+            skippedWindows: skippedWindows.withLock { $0 }
         )
     }
 
