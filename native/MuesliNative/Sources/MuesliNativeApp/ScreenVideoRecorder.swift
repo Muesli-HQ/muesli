@@ -102,6 +102,11 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
     ) throws -> [String: Any] {
         let codec: AVVideoCodecType
         let encoderSpecification: [String: Any]
+        var compressionProperties: [String: Any] = [
+            AVVideoAverageBitRateKey: 2_000_000,
+            AVVideoMaxKeyFrameIntervalKey: 30,
+            AVVideoAllowFrameReorderingKey: false
+        ]
         if hardwareAvailable(kCMVideoCodecType_HEVC) {
             codec = .hevc
             encoderSpecification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
@@ -111,6 +116,8 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         } else if allowSoftwareFallback {
             codec = .h264
             encoderSpecification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
+            // Avoid CPU H.264's ~35-frame High/Main lookahead buffering so fragmented MP4 writes flush promptly.
+            compressionProperties[AVVideoProfileLevelKey] = AVVideoProfileLevelH264BaselineAutoLevel
         } else {
             throw error("A hardware video encoder is unavailable.")
         }
@@ -119,11 +126,7 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoEncoderSpecificationKey: encoderSpecification,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 2_000_000,
-                AVVideoMaxKeyFrameIntervalKey: 30,
-                AVVideoAllowFrameReorderingKey: false
-            ]
+            AVVideoCompressionPropertiesKey: compressionProperties
         ]
     }
 
@@ -357,7 +360,7 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         let available = probe(codec)
         if available {
-            cache.withLock { $0.insert(codec) }
+            cache.withLock { _ = $0.insert(codec) }
         }
         return available
     }

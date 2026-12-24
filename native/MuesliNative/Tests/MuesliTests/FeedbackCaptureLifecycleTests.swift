@@ -1106,6 +1106,8 @@ struct FeedbackCaptureLifecycleTests {
         #expect(hevc[AVVideoCodecKey] as? AVVideoCodecType == .hevc)
         let hevcSpec = hevc[AVVideoEncoderSpecificationKey] as? [String: Any]
         #expect(hevcSpec?[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] as? Bool == true)
+        let hevcCompression = hevc[AVVideoCompressionPropertiesKey] as? [String: Any]
+        #expect(hevcCompression?[AVVideoProfileLevelKey] == nil)
 
         let h264 = try ScreenVideoRecorder.videoOutputSettings(
             width: 64, height: 64, hardwareAvailable: { $0 == kCMVideoCodecType_H264 }
@@ -1113,6 +1115,8 @@ struct FeedbackCaptureLifecycleTests {
         #expect(h264[AVVideoCodecKey] as? AVVideoCodecType == .h264)
         let h264Spec = h264[AVVideoEncoderSpecificationKey] as? [String: Any]
         #expect(h264Spec?[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] as? Bool == true)
+        let h264Compression = h264[AVVideoCompressionPropertiesKey] as? [String: Any]
+        #expect(h264Compression?[AVVideoProfileLevelKey] == nil)
 
         #expect(throws: Error.self) {
             _ = try ScreenVideoRecorder.videoOutputSettings(
@@ -1126,6 +1130,8 @@ struct FeedbackCaptureLifecycleTests {
         #expect(software[AVVideoCodecKey] as? AVVideoCodecType == .h264)
         let softwareSpec = software[AVVideoEncoderSpecificationKey] as? [String: Any]
         #expect(softwareSpec?[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String] as? Bool == false)
+        let softwareCompression = software[AVVideoCompressionPropertiesKey] as? [String: Any]
+        #expect(softwareCompression?[AVVideoProfileLevelKey] as? String == AVVideoProfileLevelH264BaselineAutoLevel)
 
         let cache = OSAllocatedUnfairLock<Set<CMVideoCodecType>>(initialState: [])
         var probes = 0
