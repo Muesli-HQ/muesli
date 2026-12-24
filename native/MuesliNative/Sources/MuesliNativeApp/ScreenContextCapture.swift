@@ -38,7 +38,7 @@ enum DictationContextCapture {
 
     private static let browserBundleIDs: Set<String> = [
         "com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser",
-        "org.mozilla.firefox", "com.brave.Browser", "com.microsoft.edgemac",
+        "app.zen-browser.zen", "org.mozilla.firefox", "com.brave.Browser", "com.microsoft.edgemac",
     ]
 
     /// Captures focused app name + text context via Accessibility API, with optional
@@ -262,25 +262,29 @@ enum DictationContextCapture {
     }
 
     static func browserURL(for app: NSRunningApplication?) -> String? {
-        guard let app else { return nil }
+        guard let app, let bundleID = app.bundleIdentifier else { return nil }
         guard isBrowserApplication(app) else { return nil }
 
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.2)
         var windowRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
               let window = windowRef,
               CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
 
         let axWindow = (window as! AXUIElement)
-        var urlValue: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axWindow, kAXDocumentAttribute as CFString, &urlValue) == .success,
-           let url = urlValue as? String, !url.isEmpty {
-            if let parsed = URL(string: url) {
-                return "\(parsed.host ?? "")\(parsed.path)"
-            }
-            return String(url.prefix(100))
+        let allowWebAreaFallback = BrowserMeetingActivityCollector.accessibilityOnlyBrowserBundleIDs.contains(bundleID)
+        let rawURLs = BrowserAccessibilityURLReader.documentURLs(
+            in: axWindow,
+            allowWebAreaFallback: allowWebAreaFallback,
+            deadline: Date().addingTimeInterval(0.15),
+            maxNodes: 600
+        )
+        guard let url = rawURLs.first, !url.isEmpty else { return nil }
+        if let parsed = URL(string: url) {
+            return "\(parsed.host ?? "")\(parsed.path)"
         }
-        return nil
+        return String(url.prefix(100))
     }
 
     /// Returns the focused document identifier. Window titles are useful as

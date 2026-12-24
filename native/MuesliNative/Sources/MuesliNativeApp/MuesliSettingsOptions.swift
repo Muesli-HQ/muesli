@@ -52,6 +52,8 @@ extension MuesliSettings {
     static let meetingDetectionAppOptions: [MeetingDetectionAppOption] = [
         MeetingDetectionAppOption(bundleID: "com.google.Chrome", name: "Chrome", icon: "globe"),
         MeetingDetectionAppOption(bundleID: "company.thebrowser.Browser", name: "Arc", icon: "globe"),
+        MeetingDetectionAppOption(bundleID: "app.zen-browser.zen", name: "Zen", icon: "globe"),
+        MeetingDetectionAppOption(bundleID: "org.mozilla.firefox", name: "Firefox", icon: "globe"),
         MeetingDetectionAppOption(bundleID: "com.apple.Safari", name: "Safari", icon: "globe"),
         MeetingDetectionAppOption(bundleID: "com.microsoft.edgemac", name: "Edge", icon: "globe"),
         MeetingDetectionAppOption(bundleID: "com.brave.Browser", name: "Brave", icon: "globe"),

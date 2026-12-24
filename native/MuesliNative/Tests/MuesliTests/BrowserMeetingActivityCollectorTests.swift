@@ -8,11 +8,20 @@ import Testing
 struct BrowserMeetingActivityCollectorTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-    @Test("ScriptingBridge browser allowlist stays aligned with meeting browser resolver")
+    @Test("browser probing allowlists partition the meeting browser resolver cleanly")
     func scriptingBridgeBrowserAllowlistStaysAlignedWithMeetingBrowserResolver() {
-        #expect(
-            BrowserMeetingActivityCollector.scriptingBridgeActiveTabBrowserBundleIDs
-                == Set(MeetingCandidateResolver.browserApps.keys)
+        let scriptingBridge = BrowserMeetingActivityCollector.scriptingBridgeActiveTabBrowserBundleIDs
+        let accessibilityOnly = BrowserMeetingActivityCollector.accessibilityOnlyBrowserBundleIDs
+        #expect(scriptingBridge.isDisjoint(with: accessibilityOnly))
+        #expect(scriptingBridge.union(accessibilityOnly) == Set(MeetingCandidateResolver.browserApps.keys))
+    }
+
+    private func zen(isActive: Bool) -> RunningAppSnapshot {
+        RunningAppSnapshot(
+            bundleID: "app.zen-browser.zen",
+            appName: "Zen",
+            processIdentifier: 53945,
+            isActive: isActive
         )
     }
 
@@ -407,6 +416,90 @@ struct BrowserMeetingActivityCollectorTests {
 
         #expect(cached.map(\.normalizedID) == ["googleMeet:meet.google.com/pwm-txwq-txy"])
         #expect(cached.first?.isFocused == false)
+    }
+
+    @Test("classifyDocumentURLs finds meeting URLs across split-view AXWebAreas")
+    func classifyDocumentURLsFindsMeetingAcrossMultipleWebAreas() {
+        let splitView = BrowserMeetingActivityCollector.classifyDocumentURLs(
+            ["https://docs.google.com/document/d/123", "https://meet.google.com/qfm-jwnh-ret"],
+            isFocused: true
+        )
+        switch splitView {
+        case .meeting(let normalized, let isFocused):
+            #expect(normalized.id == "googleMeet:meet.google.com/qfm-jwnh-ret")
+            #expect(isFocused == true)
+        default:
+            Issue.record("Expected meeting URL from split-view web areas")
+        }
+
+        let ordinary = BrowserMeetingActivityCollector.classifyDocumentURLs(
+            ["https://example.com"],
+            isFocused: false
+        )
+        switch ordinary {
+        case .nonMeetingDocument(let isFocused):
+            #expect(isFocused == false)
+        default:
+            Issue.record("Expected nonMeetingDocument for ordinary URL")
+        }
+
+        let empty = BrowserMeetingActivityCollector.classifyDocumentURLs(["   "], isFocused: true)
+        switch empty {
+        case .noDocumentURL:
+            break
+        default:
+            Issue.record("Expected noDocumentURL for blank URLs")
+        }
+    }
+
+    @Test("accessibility-only browser (Zen) skips ScriptingBridge fallback")
+    func zenSkipsScriptingBridgeActiveTabFallback() async {
+        let meet = MeetingURLNormalizer.normalize("https://meet.google.com/qfm-jwnh-ret")!
+        var probe: BrowserDocumentURLProbeResult = .meeting(meet, isFocused: true)
+        var attemptedActiveTabFallback = false
+        let collector = BrowserMeetingActivityCollector(
+            documentURLProbeProvider: { _ in probe }
+        )
+
+        let initial = await collector.collect(
+            runningApps: [zen(isActive: true)],
+            refresh: true,
+            now: now,
+            shouldAttemptActiveTabFallback: { _ in
+                attemptedActiveTabFallback = true
+                return true
+            }
+        )
+
+        // Gecko browsers expose the URL through AXWebArea; when the focused tab
+        // is not a meeting, no ScriptingBridge active-tab probe is attempted.
+        probe = .nonMeetingDocument(isFocused: true)
+        let nonMeeting = await collector.collect(
+            runningApps: [zen(isActive: true)],
+            refresh: true,
+            now: now.addingTimeInterval(3),
+            shouldAttemptActiveTabFallback: { _ in
+                attemptedActiveTabFallback = true
+                return true
+            }
+        )
+
+        probe = .noDocumentURL
+        let noDocumentURL = await collector.collect(
+            runningApps: [zen(isActive: true)],
+            refresh: true,
+            now: now.addingTimeInterval(6),
+            shouldAttemptActiveTabFallback: { _ in
+                attemptedActiveTabFallback = true
+                return true
+            }
+        )
+
+        #expect(attemptedActiveTabFallback == false)
+        #expect(initial.map(\.normalizedID) == ["googleMeet:meet.google.com/qfm-jwnh-ret"])
+        #expect(initial.first?.isFocused == true)
+        #expect(nonMeeting.isEmpty)
+        #expect(noDocumentURL.isEmpty)
     }
 
     // MARK: - Objective-C ScriptingBridge Exception Boundary
