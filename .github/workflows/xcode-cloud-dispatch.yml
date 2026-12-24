@@ -17,7 +17,7 @@ jobs:
   dispatch:
     if: vars.XCODE_CLOUD_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && github.actor == 'pHequals7') || (github.event.workflow_run.path == '.github/workflows/ci.yml' && (github.event.workflow_run.event == 'pull_request' || (github.event.workflow_run.event == 'merge_group' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true' && !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true'))) && github.event.workflow_run.actor.login == 'pHequals7' && github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 120
     environment: xcode-cloud-dispatch
     permissions:
       actions: read
