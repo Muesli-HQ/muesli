@@ -153,14 +153,16 @@ final class BrowserMeetingActivityCollector {
                     "Browser active-tab lookup raised Objective-C exception for \(app.bundleID, privacy: .public): \(name, privacy: .public) (\(reason, privacy: .public))"
                 )
             }
-        case .url, .noURL, .timedOut:
+        case .url, .noURL, .timedOut, .pendingConsent:
             break
         }
         guard case .url(let url) = activeTabResult else {
-            if case .timedOut = activeTabResult {
+            switch activeTabResult {
+            case .timedOut, .pendingConsent:
                 return observedFocusedNonMeetingDocumentURL ? .noMeeting : .inconclusive
+            default:
+                return .noMeeting
             }
-            return .noMeeting
         }
         guard let normalized = MeetingURLNormalizer.normalize(url) else {
             return .noMeeting
@@ -303,7 +305,7 @@ final class BrowserMeetingActivityCollector {
                     )
                 }
             }
-            return .noURL
+            return .pendingConsent
         }
         guard permissionStatus == noErr else {
             return .failed(Int(permissionStatus))
@@ -459,6 +461,7 @@ enum BrowserActiveTabProbeResult: Equatable {
     case url(String)
     case noURL
     case timedOut
+    case pendingConsent
     case failed(Int)
     case exception(name: String, reason: String)
 }
@@ -548,7 +551,7 @@ private final class BrowserAutomationConsentFocusSession {
                 queue: .main
             ) { [weak self] notification in
                 let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.recordActivation(bundleID: bundleID)
                 }
             }

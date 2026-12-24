@@ -648,6 +648,40 @@ struct BrowserMeetingActivityCollectorTests {
         #expect(consentRequests == 1)
     }
 
+    @Test("pending Automation consent preserves cached AX room until TTL or focused non-meeting document")
+    func pendingAutomationConsentPreservesCachedRoomUntilFocusedNonMeetingDocument() async {
+        var documentProbe: BrowserDocumentURLProbeResult = .meeting(
+            MeetingURLNormalizer.normalize("https://meet.google.com/pwm-txwq-txy")!,
+            isFocused: true
+        )
+        let collector = BrowserMeetingActivityCollector(
+            documentURLProbeProvider: { _ in documentProbe },
+            automationPermissionStatusProvider: { _ in OSStatus(-1744) },
+            automationPermissionRequester: { _ in }
+        )
+
+        let initial = await collector.collect(runningApps: [chrome(isActive: true)], refresh: true, now: now)
+        #expect(initial.map(\.normalizedID) == ["googleMeet:meet.google.com/pwm-txwq-txy"])
+
+        // When AX temporarily cannot read a document URL while Automation consent is pending, preserve cached room.
+        documentProbe = .noDocumentURL
+        let whilePending = await collector.collect(
+            runningApps: [chrome(isActive: true)],
+            refresh: true,
+            now: now.addingTimeInterval(5)
+        )
+        #expect(whilePending.map(\.normalizedID) == ["googleMeet:meet.google.com/pwm-txwq-txy"])
+
+        // A focused non-meeting AX document still clears stale evidence immediately.
+        documentProbe = .nonMeetingDocument(isFocused: true)
+        let afterNonMeeting = await collector.collect(
+            runningApps: [chrome(isActive: true)],
+            refresh: true,
+            now: now.addingTimeInterval(10)
+        )
+        #expect(afterNonMeeting.isEmpty)
+    }
+
     @Test("denied Automation permission does not re-prompt")
     func deniedAutomationPermissionDoesNotReprompt() async {
         var consentRequests = 0
