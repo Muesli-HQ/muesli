@@ -9292,7 +9292,7 @@ public final class MuesliController: NSObject {
 
         var preloadedModelKey: AudioFileImportController.PreloadKey?
         var lastImportSummaryFailure: PendingMeetingCompletionNotification?
-        var skipped: [(title: String, windows: Int)] = []
+        var skipped: [(filename: String, windows: Int)] = []
         let batch = await AudioFileImportBatch.run(files) { item in
             guard !self.isShuttingDown else { throw CancellationError() }
             // Late progress from a finished file must not overwrite the next one.
@@ -9313,7 +9313,7 @@ public final class MuesliController: NSObject {
                     }
                 )
             }
-            skipped.append((result.title, result.skippedWindows))
+            skipped.append((item.url.lastPathComponent, result.skippedWindows))
             if let summaryError = result.summaryFailureMessage {
                 lastImportSummaryFailure = PendingMeetingCompletionNotification(
                     meetingID: result.meetingID,
@@ -9339,7 +9339,8 @@ public final class MuesliController: NSObject {
             showMeetingDocument(id: id)
         }
         if let alert = AudioFileImportController.completionAlert(
-            failureMessage: batch.failureMessage, importedCount: batch.meetingIDs.count, skipped: skipped) {
+            failureMessage: batch.failureMessage, selectedCount: files.count,
+            importedCount: batch.meetingIDs.count, skipped: skipped) {
             presentErrorAlert(title: alert.title, message: alert.message)
         }
         if let summaryFailure = lastImportSummaryFailure {

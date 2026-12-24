@@ -134,16 +134,18 @@ enum AudioFileImportController {
     }
 
     /// The alert for a finished batch that had failures, transcripts with skipped
-    /// segments, or both. `skipped` lists each imported file that has gaps.
+    /// segments, or both. `skipped` lists each imported file by its source
+    /// filename; a batch of more than one selected file names the ones with gaps.
     static func completionAlert(
         failureMessage: String?,
+        selectedCount: Int,
         importedCount: Int,
-        skipped: [(title: String, windows: Int)]
+        skipped: [(filename: String, windows: Int)]
     ) -> (title: String, message: String)? {
         let gaps = skipped.filter { $0.windows > 0 }
         let notices = gaps.compactMap { file in
             MeetingRetranscriptionProgress.skippedSegmentsNotice(file.windows).map {
-                importedCount > 1 ? "\(file.title): \($0)" : $0
+                selectedCount > 1 ? "\(file.filename): \($0)" : $0
             }
         }
         let skippedNotice = notices.isEmpty ? nil : notices.joined(separator: "\n")

@@ -21,26 +21,39 @@ struct AudioFileImportControllerTests {
         typealias Controller = AudioFileImportController
         let one = "Skipped 1 short segment the model could not transcribe."
         let five = "Skipped 5 short segments the model could not transcribe."
-        #expect(Controller.completionAlert(failureMessage: nil, importedCount: 1, skipped: [("Standup", 0)]) == nil)
-        #expect(Controller.completionAlert(failureMessage: nil, importedCount: 0, skipped: []) == nil)
+        #expect(Controller.completionAlert(
+            failureMessage: nil, selectedCount: 1, importedCount: 1, skipped: [("standup.m4a", 0)]) == nil)
+        #expect(Controller.completionAlert(
+            failureMessage: nil, selectedCount: 0, importedCount: 0, skipped: []) == nil)
 
-        let single = try #require(Controller.completionAlert(failureMessage: nil, importedCount: 1, skipped: [("Standup", 5)]))
+        // One selected file needs no name.
+        let single = try #require(Controller.completionAlert(
+            failureMessage: nil, selectedCount: 1, importedCount: 1, skipped: [("standup.m4a", 5)]))
         #expect(single.title == "Import Finished With Gaps")
         #expect(single.message == five)
 
         // A batch names each file with gaps and leaves out the complete ones.
         let batch = try #require(Controller.completionAlert(
-            failureMessage: nil, importedCount: 3, skipped: [("Standup", 5), ("Review", 0), ("Planning", 1)]))
+            failureMessage: nil, selectedCount: 3, importedCount: 3,
+            skipped: [("standup.m4a", 5), ("review.m4a", 0), ("planning.m4a", 1)]))
         #expect(batch.title == "Import Finished With Gaps")
-        #expect(batch.message == "Standup: \(five)\nPlanning: \(one)")
+        #expect(batch.message == "standup.m4a: \(five)\nplanning.m4a: \(one)")
 
         let partial = try #require(Controller.completionAlert(
-            failureMessage: "notes.mp3 could not be read.", importedCount: 2, skipped: [("Standup", 1), ("Review", 0)]))
+            failureMessage: "notes.mp3 could not be read.", selectedCount: 3, importedCount: 2,
+            skipped: [("standup.m4a", 1), ("review.m4a", 0)]))
         #expect(partial.title == "Some Files Couldn’t Be Imported")
-        #expect(partial.message == "notes.mp3 could not be read.\n\nStandup: \(one)")
+        #expect(partial.message == "notes.mp3 could not be read.\n\nstandup.m4a: \(one)")
+
+        // The only file that imported is still named when others in the batch failed.
+        let oneOfTwo = try #require(Controller.completionAlert(
+            failureMessage: "notes.mp3 could not be read.", selectedCount: 2, importedCount: 1,
+            skipped: [("standup.m4a", 1)]))
+        #expect(oneOfTwo.title == "Some Files Couldn’t Be Imported")
+        #expect(oneOfTwo.message == "notes.mp3 could not be read.\n\nstandup.m4a: \(one)")
 
         let failed = try #require(Controller.completionAlert(
-            failureMessage: "notes.mp3 could not be read.", importedCount: 0, skipped: []))
+            failureMessage: "notes.mp3 could not be read.", selectedCount: 1, importedCount: 0, skipped: []))
         #expect(failed.title == "Import Failed")
         #expect(failed.message == "notes.mp3 could not be read.")
     }
