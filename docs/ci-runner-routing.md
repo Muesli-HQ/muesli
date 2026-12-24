@@ -233,3 +233,134 @@ allows 90 minutes for queueing and completion, and the public check polls
 for up to 100 minutes. These are failure bounds, not intentional delays.
 LocalVQE retains the current fingerprint plus two older entries under an
 exclusive kernel cache lock that releases when its process exits.
+
+### Xcode Cloud CI and Merge Queue
+
+A maintainer can add `ci:xcode-cloud` to their own same-repository PR (when
+`XCODE_CLOUD_CI_ENABLED=true`) to run Muesli's native CI suite on Apple's
+Xcode Cloud macOS compute (included free compute hours with the Apple Developer
+Program) instead of waiting for GitHub-hosted `macos-26` runners.
+
+#### Precedence
+
+- **Pull requests:** `ci:blacksmith` (explicit paid override) > `self-host`
+  (when `M5_CI_ENABLED=true`) > `ci:xcode-cloud` (when
+  `XCODE_CLOUD_CI_ENABLED=true`) > GitHub-hosted `macos-26`.
+- **Merge Queue (`merge_group`):** private M5 (`M5_CI_ENABLED=true` and
+  `M5_MERGE_QUEUE_ENABLED=true`) > Xcode Cloud (`XCODE_CLOUD_CI_ENABLED=true`
+  and `XCODE_CLOUD_MERGE_QUEUE_ENABLED=true`) > Blacksmith
+  (`BLACKSMITH_MERGE_QUEUE_ENABLED=true`) > GitHub-hosted `macos-26`.
+- **Pushes to `main`:** remain on GitHub-hosted runners so hosted release
+  caches stay warm.
+
+#### Architecture
+
+- `native/MuesliXcodeCloud/MuesliXcodeCloud.xcodeproj` is a committed minimal
+  macOS **Framework** wrapper (`productType: FRAMEWORK`, `CODE_SIGNING_ALLOWED=NO`)
+  generated from `native/MuesliXcodeCloud/project.yml` with `projectFormat: xcode14_0`
+  (`objectVersion = 56`). Using a framework product avoids requiring a Mac App
+  Store app record for Muesli.
+- `native/MuesliXcodeCloud/ci_scripts/ci_post_clone.sh` logs toolchain metadata
+  and installs `cmake` via Homebrew when missing (needed for LocalVQE).
+- `native/MuesliXcodeCloud/ci_scripts/ci_pre_xcodebuild.sh` delegates build
+  actions to `scripts/run_ci_xcode_cloud.sh`, which runs:
+  - `scripts/run_ci_test_shard.sh --prepare-only core`
+  - `core`, `dictation-transcription`, and `meetings` shards (`--reuse-build`)
+  - `scripts/test_packaged_cli.sh` (`MUESLI_SWIFTPM_BUILD_SYSTEM=native`)
+  - `swift test --package-path native/AIElementsSwift` and icon diff check
+  - `swift build ... -c release --product MuesliNativeApp --force-resolved-versions`
+    when `$CI_BRANCH` is `ci/xcode-cloud/mq-*`, `ci/xcode-cloud/pr-release-*`, or `main`.
+- `.github/workflows/xcode-cloud-dispatch.yml` runs strictly from
+  `refs/heads/main` inside the `main`-restricted `xcode-cloud-dispatch`
+  environment and executes `scripts/xcode_cloud_dispatch.py`. It never checks
+  out or executes PR code.
+- After validating the waiting job (`macOS build and tests (Xcode Cloud)`),
+  actor, repository, label/toggle eligibility, and merge commit ownership/freshness,
+  the dispatcher pushes an ephemeral branch
+  `ci/xcode-cloud/<mode>-<run_id>-<attempt>` pointing at the exact merge SHA,
+  waits for App Store Connect to sync that `scmGitReference`, triggers
+  `POST /v1/ciBuildRuns`, polls until completion (refreshing ES256 JWTs before
+  expiry), posts **Xcode Cloud runner result** on the merge commit with the
+  attempt URL, and always deletes the ephemeral branch in a `finally` block.
+- `scripts/test_xcode_cloud_dispatch.py` and `scripts/test_run_ci_xcode_cloud.sh`
+  verify JWT signing/refresh, eligibility/precedence, stale-ref rejection,
+  idempotency, cleanup, and producer/gate status matching offline.
+
+#### Security boundary
+
+- Credentials live only in the `main`-restricted `xcode-cloud-dispatch` GitHub
+  environment: `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY`,
+  `XCODE_CLOUD_WORKFLOW_ID`, and optional `XCODE_CLOUD_REPOSITORY_ID`. Never
+  store App Store Connect `.p8` keys in repository secrets or PR jobs.
+- Enqueueing a reviewed contributor or fork PR into `main`'s Merge Queue while
+  `XCODE_CLOUD_MERGE_QUEUE_ENABLED=true` authorizes running that merge batch on
+  Xcode Cloud — review fork PR code before enqueueing, or set
+  `XCODE_CLOUD_MERGE_QUEUE_ENABLED=false` beforehand.
+- Setting `XCODE_CLOUD_MERGE_QUEUE_ENABLED=false` applies to **new**
+  `merge_group` runs; in-flight batches must be cancelled/removed and
+  re-enqueued to re-evaluate the variable.
+
+#### One-time App Store Connect and `asc` CLI setup
+
+1. Create an App Store Connect API key (with Xcode Cloud access) at
+   `https://appstoreconnect.apple.com/access/integrations/api`, download
+   `AuthKey_<KEY_ID>.p8`, and log in locally without pasting the key into chat:
+   ```bash
+   asc auth login --name muesli-ci --key-id KEY_ID --issuer-id ISSUER_ID --private-key /path/to/AuthKey_KEY_ID.p8
+   ```
+2. Complete the one-time GitHub ↔ Xcode Cloud onboarding in Xcode: open
+   `native/MuesliXcodeCloud/MuesliXcodeCloud.xcodeproj`, open **Report Navigator → Cloud → Get Started**,
+   select the `MuesliXcodeCloudRunner` framework product, and grant the Xcode
+   Cloud GitHub App access to `Muesli-HQ/muesli`.
+3. Discover the product, repository, macOS, and Xcode IDs with `asc`
+   (verified IDs for Muesli's toolchain: `macOsVersion`
+   `c538a952-ac84-4277-bea4-b9dab48bb96c` for `macOS Tahoe 26.5.1` (`25F80`) and
+   `xcodeVersion` `42533094-17d3-46b2-ada5-1f94ceb94b61` for `Xcode 26.6` (`17F113`)):
+   ```bash
+   asc xcode-cloud products list --product-type FRAMEWORK
+   asc xcode-cloud products primary-repositories --id PRODUCT_ID
+   asc xcode-cloud macos-versions list
+   asc xcode-cloud xcode-versions list
+   ```
+4. Create a manual-trigger workflow (`workflow.json`) with **no automatic start
+   conditions** using `asc xcode-cloud workflows create --file ./workflow.json`:
+   ```json
+   {
+     "data": {
+       "type": "ciWorkflows",
+       "attributes": {
+         "name": "Muesli CI",
+         "description": "Dispatched by GitHub Actions for ci:xcode-cloud PRs and Merge Queue",
+         "branchStartCondition": null,
+         "tagStartCondition": null,
+         "pullRequestStartCondition": null,
+         "scheduledStartCondition": null,
+         "actions": [
+           {
+             "name": "Run Muesli CI",
+             "actionType": "BUILD",
+             "platform": "MACOS",
+             "scheme": "MuesliXcodeCloudRunner",
+             "destination": "ANY_MAC",
+             "isRequiredToPass": true
+           }
+         ],
+         "isEnabled": true,
+         "isLockedForEditing": false,
+         "clean": true,
+         "containerFilePath": "native/MuesliXcodeCloud/MuesliXcodeCloud.xcodeproj"
+       },
+       "relationships": {
+         "product": { "data": { "type": "ciProducts", "id": "PRODUCT_ID" } },
+         "repository": { "data": { "type": "scmRepositories", "id": "REPOSITORY_ID" } },
+         "macOsVersion": { "data": { "type": "ciMacOsVersions", "id": "MACOS_VERSION_ID" } },
+         "xcodeVersion": { "data": { "type": "ciXcodeVersions", "id": "XCODE_VERSION_ID" } }
+       }
+     }
+   }
+   ```
+5. Create the `ci:xcode-cloud` label and a `main`-restricted GitHub environment
+   named `xcode-cloud-dispatch`, upload `ASC_KEY_ID`, `ASC_ISSUER_ID`,
+   `ASC_PRIVATE_KEY`, `XCODE_CLOUD_WORKFLOW_ID`, and optionally
+   `XCODE_CLOUD_REPOSITORY_ID`, then enable `XCODE_CLOUD_CI_ENABLED=true` (and
+   `XCODE_CLOUD_MERGE_QUEUE_ENABLED=true` when routing Merge Queue batches).
