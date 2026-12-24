@@ -17,31 +17,39 @@ on:
 
 concurrency:
   # Ignore unrelated labels without cancelling real checks; warming is independent of main CI.
-  group: ci-${{ github.ref }}${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check') && format('-ignored-label-{0}', github.run_id) || (inputs.warm_blacksmith_cache && '-blacksmith-warm' || '') }}
+  group: ci-${{ github.ref }}${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:xcode-cloud' && github.event.label.name != 'ci:release-check') && format('-ignored-label-{0}', github.run_id) || (inputs.warm_blacksmith_cache && '-blacksmith-warm' || '') }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
-# Blacksmith is opt-in for labelled PRs triggered by pHequals7, or manual main warming.
-# Pushes (including merges), unlabelled PRs and other actors use GitHub.
+# Blacksmith is opt-in for labelled PRs triggered by pHequals7, manual main
+# warming, or merge_group batches when BLACKSMITH_MERGE_QUEUE_ENABLED=true and
+# both M5 and Xcode Cloud merge-queue routing are disabled. Pushes (including
+# merges), unlabelled PRs and other actors use GitHub.
 jobs:
   # Detect which files changed. This gates expensive native CI only; security
   # checks live in security.yml and are intentionally not path-filtered here.
   changes:
     if: >-
-      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check')
+      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:xcode-cloud' && github.event.label.name != 'ci:release-check')
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       self_host: ${{ vars.M5_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.triggering_actor == 'pHequals7' && ((github.event_name == 'pull_request' && github.event.pull_request.user.login == 'pHequals7' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'self-host') && !contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) || (github.event_name == 'merge_group' && vars.M5_MERGE_QUEUE_ENABLED == 'true' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
+      xcode_cloud: ${{ vars.XCODE_CLOUD_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.triggering_actor == 'pHequals7' && ((github.event_name == 'pull_request' && github.event.pull_request.user.login == 'pHequals7' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:xcode-cloud') && !contains(github.event.pull_request.labels.*.name, 'ci:blacksmith') && !(vars.M5_CI_ENABLED == 'true' && contains(github.event.pull_request.labels.*.name, 'self-host'))) || (github.event_name == 'merge_group' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true' && !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) }}
       release_check: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'ci:release-check')) }}
       warm_blacksmith_cache: ${{ github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_blacksmith_cache == true }}
       cache_write_allowed: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.repository == 'Muesli-HQ/muesli' && github.actor == 'pHequals7' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.warm_blacksmith_cache == true) }}
@@ -141,14 +149,19 @@ jobs:
 
   classifier-tests:
     if: >-
-      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check')
+      !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:xcode-cloud' && github.event.label.name != 'ci:release-check')
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -165,6 +178,11 @@ jobs:
 
       - name: Test private M5 dispatch and result matching
         run: ruby scripts/test_m5_dispatch.rb
+
+      - name: Test Xcode Cloud dispatch and runner script
+        run: |
+          python3 ./scripts/test_xcode_cloud_dispatch.py
+          bash ./scripts/test_run_ci_xcode_cloud.sh
 
       - name: Test CI test shard assignments
         run: ./scripts/test_ci_test_shards.sh
@@ -203,6 +221,7 @@ jobs:
       cache_backend: ${{ runner.environment == 'github-hosted' && 'github' || 'blacksmith' }}
     if: >-
       needs.changes.outputs.self_host != 'true' &&
+      needs.changes.outputs.xcode_cloud != 'true' &&
       needs.changes.outputs.native_or_packaging == 'true' &&
       needs.changes.outputs.release_check == 'true'
     runs-on: >-
@@ -211,7 +230,12 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-6vcpu-macos-26' || 'macos-26' }}
     timeout-minutes: 45
     env:
@@ -370,7 +394,12 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     concurrency:
@@ -419,14 +448,19 @@ jobs:
   # Keeps hosted PR peak macos-26 VM usage at 1 (down from 4).
   test_shards:
     needs: changes
-    if: needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true'
+    if: needs.changes.outputs.self_host != 'true' && needs.changes.outputs.xcode_cloud != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true'
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-6vcpu-macos-26' || 'macos-26' }}
     timeout-minutes: 100
     env:
@@ -566,6 +600,33 @@ jobs:
           echo "::error::Timed out waiting for the private runner. Remove self-host (or set M5_MERGE_QUEUE_ENABLED=false for Merge Queue) to use hosted CI."
           exit 1
 
+  xcode-cloud-tests:
+    name: macOS build and tests (Xcode Cloud)
+    needs: changes
+    if: needs.changes.outputs.xcode_cloud == 'true' && needs.changes.outputs.native_or_packaging == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    permissions:
+      statuses: read
+    steps:
+      - name: Verify merge ${{ github.sha }} (${{ needs.changes.outputs.release_check == 'true' && 'release' || 'debug' }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          attempt_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          for ((i=0; i<300; i++)); do
+            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" |
+              jq -sr --arg url "$attempt_url" 'first(.[][] | select(.context == "Xcode Cloud runner result" and
+                .target_url == $url and .creator.login == "github-actions[bot]") | .state) // "pending"')
+            case "$state" in
+              success) exit 0 ;;
+              failure|error) echo "::error::Xcode Cloud test job failed"; exit 1 ;;
+            esac
+            sleep 20
+          done
+          echo "::error::Timed out waiting for Xcode Cloud. Remove ci:xcode-cloud (or set XCODE_CLOUD_MERGE_QUEUE_ENABLED=false for Merge Queue) to use hosted CI."
+          exit 1
+
   # Sparkle appcast/update metadata smoke test — catches broken release URLs,
   # missing signatures, accidental delta entries, and malformed appcast XML.
   update-flow:
@@ -577,7 +638,12 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -595,17 +661,22 @@ jobs:
   # Unrelated labels must not publish a skipped check named ci-gate.
   # Warm-up has its own name because it does not execute the full test suite.
   ci-gate:
-    name: ${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check') && 'ignored-label-event' || (inputs.warm_blacksmith_cache && 'blacksmith-cache-warm' || 'ci-gate') }}
+    name: ${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:xcode-cloud' && github.event.label.name != 'ci:release-check') && 'ignored-label-event' || (inputs.warm_blacksmith_cache && 'blacksmith-cache-warm' || 'ci-gate') }}
     if: >-
-      always() && !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:release-check')
-    needs: [changes, classifier-tests, build_release, release_cache_cleanup, m5-tests, test_shards, update-flow]
+      always() && !(github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:blacksmith' && github.event.label.name != 'self-host' && github.event.label.name != 'ci:xcode-cloud' && github.event.label.name != 'ci:release-check')
+    needs: [changes, classifier-tests, build_release, release_cache_cleanup, m5-tests, xcode-cloud-tests, test_shards, update-flow]
     runs-on: >-
       ${{ github.repository == 'Muesli-HQ/muesli' &&
           github.actor == 'pHequals7' &&
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            !(vars.XCODE_CLOUD_CI_ENABLED == 'true' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     steps:
       # A successful draft gate could otherwise be reused on the same SHA when
@@ -618,12 +689,16 @@ jobs:
 
       - name: Check result
         env:
-          RELEASE_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.release_check == 'true' }}
-          TEST_SHARDS_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
+          RELEASE_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.xcode_cloud != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.release_check == 'true' }}
+          TEST_SHARDS_REQUIRED: ${{ needs.changes.outputs.self_host != 'true' && needs.changes.outputs.xcode_cloud != 'true' && needs.changes.outputs.native_or_packaging == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
           UPDATE_FLOW_REQUIRED: ${{ needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.warm_blacksmith_cache != 'true' }}
         run: |
           if [[ "${{ needs.changes.outputs.self_host }}" == true && "${{ needs.changes.outputs.native_or_packaging }}" == true && "${{ needs.m5-tests.result }}" != success ]]; then
             echo "Required M5 macOS checks did not succeed."
+            exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.xcode_cloud }}" == true && "${{ needs.changes.outputs.native_or_packaging }}" == true && "${{ needs.xcode-cloud-tests.result }}" != success ]]; then
+            echo "Required Xcode Cloud macOS checks did not succeed."
             exit 1
           fi
           if [[ "$RELEASE_REQUIRED" == "true" && "${{ needs.build_release.result }}" != "success" ]]; then
@@ -642,10 +717,12 @@ jobs:
              [[ "${{ needs.classifier-tests.result }}" == "success" ]] && \
              [[ "${{ needs.build_release.result }}" =~ ^(success|skipped)$ ]] && \
              [[ "${{ needs.release_cache_cleanup.result }}" =~ ^(success|skipped)$ ]] && \
+             [[ "${{ needs.m5-tests.result }}" =~ ^(success|skipped)$ ]] && \
+             [[ "${{ needs.xcode-cloud-tests.result }}" =~ ^(success|skipped)$ ]] && \
              [[ "${{ needs.test_shards.result }}" =~ ^(success|skipped)$ ]] && \
              [[ "${{ needs.update-flow.result }}" =~ ^(success|skipped)$ ]]; then
-            echo "CI passed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, test_shards: ${{ needs.test_shards.result }}, update-flow: ${{ needs.update-flow.result }})"
+            echo "CI passed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, m5-tests: ${{ needs.m5-tests.result }}, xcode-cloud-tests: ${{ needs.xcode-cloud-tests.result }}, test_shards: ${{ needs.test_shards.result }}, update-flow: ${{ needs.update-flow.result }})"
           else
-            echo "CI failed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, test_shards: ${{ needs.test_shards.result }}, update-flow: ${{ needs.update-flow.result }})"
+            echo "CI failed (changes: ${{ needs.changes.result }}, classifier-tests: ${{ needs.classifier-tests.result }}, build_release: ${{ needs.build_release.result }}, release_cache_cleanup: ${{ needs.release_cache_cleanup.result }}, m5-tests: ${{ needs.m5-tests.result }}, xcode-cloud-tests: ${{ needs.xcode-cloud-tests.result }}, test_shards: ${{ needs.test_shards.result }}, update-flow: ${{ needs.update-flow.result }})"
             exit 1
           fi

@@ -559,7 +559,7 @@ extension MuesliController {
                 guard enabled else { return nil }
                 guard self.selectedDictationProvider == .local,
                       self.selectedBackend.supportsBufferedLiveTranscription else {
-                    return "Select a local Parakeet, Whisper, or Bodhan model first."
+                    return "Select a supported local dictation model first."
                 }
                 return (availability?.contains(self.selectedBackend) ?? self.selectedBackend.isDownloaded) ? nil : "Download the selected dictation model first."
             })
@@ -873,7 +873,7 @@ extension MuesliController {
                 if value == MeetingLiveCaptionBackend.selectedModelBuffered.rawValue {
                     let selected = self.appState.selectedMeetingTranscriptionBackend
                     return selected.supportsBufferedLiveTranscription && (availability?.contains(selected) ?? selected.isDownloaded)
-                        ? nil : "Select a downloaded Parakeet, Whisper, or Bodhan final meeting model first."
+                        ? nil : "Select a downloaded final meeting model that supports live captions first."
                 }
                 return value == "off" || (availability.map { $0.liveCaptionIDs.contains(value) } ?? (MeetingLiveCaptionBackend(rawValue: value)?.isDownloaded == true)) ? nil : "Download this live transcript model from Models first."
             }) { value in

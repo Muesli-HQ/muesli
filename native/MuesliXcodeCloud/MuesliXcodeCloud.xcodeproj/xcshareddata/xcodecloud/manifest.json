@@ -1,0 +1,9 @@
+{
+  "id" : "c0ca0084-25b7-46c1-9273-aadb168c8d26",
+  "targets" : [
+    {
+      "id" : "cba76658-e6d3-4fa1-9753-b3711d4b4f85",
+      "name" : "MuesliXcodeCloudRunner"
+    }
+  ]
+}

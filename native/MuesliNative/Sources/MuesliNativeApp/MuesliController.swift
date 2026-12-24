@@ -15345,12 +15345,7 @@ public final class MuesliController: NSObject {
         let cohereLanguage = config.resolvedCohereLanguage
         guard let captureApplication = NSWorkspace.shared.frontmostApplication else { return }
         let pendingAudio = BufferedDictationCaptureAudio()
-        let family: AnalyticsValue
-        if BackendOption.parakeetFamily.contains(backend) { family = .parakeet }
-        else if BackendOption.whisperFamily.contains(backend) { family = .whisper }
-        else if BackendOption.bodhanFamily.contains(backend) { family = .bodhan }
-        else if BackendOption.cohereFamily.contains(backend) { family = .cohere }
-        else { family = .unknown }
+        let family = backend.bufferedLiveAnalyticsRoute
         ProductAnalytics.event(.streaming_dictation, .started, fields: [.mode: .buffered, .route: family])
         bufferedCaptureID = id
         dictationAudioSessionManager.onAudioBuffer = { samples in pendingAudio.append(samples) }
@@ -15406,7 +15401,7 @@ public final class MuesliController: NSObject {
             appendOnlyPipeline = BufferedAppendOnlyTextPipelineBox(
                 BufferedAppendOnlyTextPipeline(
                     customWords: config.customWords,
-                    applyFillerFilter: !canRunTranscriptCleanup(option: ppOption),
+                    applyFillerFilter: backend != FluidCatalogModel.speechPro.option && !canRunTranscriptCleanup(option: ppOption),
                     chineseOutputLanguage: outputLanguage
                 )
             )
