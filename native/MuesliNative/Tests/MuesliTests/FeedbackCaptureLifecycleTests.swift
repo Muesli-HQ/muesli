@@ -5,6 +5,7 @@ import Foundation
 import SwiftUI
 import SQLite3
 import Testing
+import VideoToolbox
 import os
 @testable import MuesliCore
 @testable import MuesliNativeApp
@@ -1125,5 +1126,23 @@ struct FeedbackCaptureLifecycleTests {
         #expect(software[AVVideoCodecKey] as? AVVideoCodecType == .h264)
         let softwareSpec = software[AVVideoEncoderSpecificationKey] as? [String: Any]
         #expect(softwareSpec?[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String] as? Bool == false)
+
+        let cache = OSAllocatedUnfairLock<Set<CMVideoCodecType>>(initialState: [])
+        var probes = 0
+        #expect(!ScreenVideoRecorder.cachedHardwareEncoderAvailability(kCMVideoCodecType_HEVC, cache: cache) { _ in
+            probes += 1
+            return false
+        })
+        #expect(probes == 1)
+        #expect(ScreenVideoRecorder.cachedHardwareEncoderAvailability(kCMVideoCodecType_HEVC, cache: cache) { _ in
+            probes += 1
+            return true
+        })
+        #expect(probes == 2)
+        #expect(ScreenVideoRecorder.cachedHardwareEncoderAvailability(kCMVideoCodecType_HEVC, cache: cache) { _ in
+            probes += 1
+            return false
+        })
+        #expect(probes == 2)
     }
 }

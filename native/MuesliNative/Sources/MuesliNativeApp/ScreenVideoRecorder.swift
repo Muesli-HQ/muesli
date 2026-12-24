@@ -345,24 +345,35 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         failure = error; audio.withLock { $0 = nil }
         onFailure?(error.localizedDescription)
     }
-    private static let hardwareEncoderCache = OSAllocatedUnfairLock<[CMVideoCodecType: Bool]>(initialState: [:])
+    private static let hardwareEncoderCache = OSAllocatedUnfairLock<Set<CMVideoCodecType>>(initialState: [])
+
+    static func cachedHardwareEncoderAvailability(
+        _ codec: CMVideoCodecType,
+        cache: OSAllocatedUnfairLock<Set<CMVideoCodecType>>,
+        probe: (CMVideoCodecType) -> Bool
+    ) -> Bool {
+        if cache.withLock({ $0.contains(codec) }) {
+            return true
+        }
+        let available = probe(codec)
+        if available {
+            cache.withLock { $0.insert(codec) }
+        }
+        return available
+    }
 
     static func hasHardwareEncoder(_ codec: CMVideoCodecType) -> Bool {
-        if let cached = hardwareEncoderCache.withLock({ $0[codec] }) {
-            return cached
-        }
-        var list: CFArray?
-        let listed: Bool
-        if VTCopyVideoEncoderList(nil, &list) == noErr, let values = list as? [[String: Any]] {
-            listed = values.contains {
-                ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == codec
-                    && ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? NSNumber)?.boolValue == true
+        cachedHardwareEncoderAvailability(codec, cache: hardwareEncoderCache) { codec in
+            var list: CFArray?
+            guard VTCopyVideoEncoderList(nil, &list) == noErr,
+                  let values = list as? [[String: Any]],
+                  values.contains(where: {
+                      ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == codec
+                          && ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? NSNumber)?.boolValue == true
+                  })
+            else {
+                return false
             }
-        } else {
-            listed = false
-        }
-        let available: Bool
-        if listed {
             var session: VTCompressionSession?
             let spec: CFDictionary = [
                 kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
@@ -379,18 +390,12 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 refcon: nil,
                 compressionSessionOut: &session
             )
-            if createStatus == noErr, let session {
-                let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
-                VTCompressionSessionInvalidate(session)
-                available = prepareStatus == noErr
-            } else {
-                available = false
+            guard createStatus == noErr, let session else {
+                return false
             }
-        } else {
-            available = false
+            defer { VTCompressionSessionInvalidate(session) }
+            return VTCompressionSessionPrepareToEncodeFrames(session) == noErr
         }
-        hardwareEncoderCache.withLock { $0[codec] = available }
-        return available
     }
     static func error(_ message: String) -> NSError {
         NSError(domain: "ScreenRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
