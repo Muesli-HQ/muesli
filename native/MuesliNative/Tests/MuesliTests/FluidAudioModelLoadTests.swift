@@ -354,6 +354,7 @@ struct FluidAudioModelLoadTests {
             (.v2, BackendOption.parakeetEnglish.model),
             (.v3, BackendOption.parakeetMultilingual.model),
             (.redux, BackendOption.parakeetRedux.model),
+            (.v3, BackendOption.phonon25.model),
         ]
         for entry in cases {
             let recorder = PreviewLoadRecorder()

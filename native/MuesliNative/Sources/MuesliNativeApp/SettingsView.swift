@@ -261,7 +261,7 @@ struct SettingsView: View {
         }
         if selected == .selectedModelBuffered {
             guard appState.selectedMeetingTranscriptionBackend.supportsBufferedLiveTranscription else {
-                return "Choose a downloaded Parakeet, Whisper, or Bodhan meeting model to show live captions."
+                return "Choose a downloaded meeting model that supports live captions."
             }
             return "Shows live captions using your meeting model. Wording may change in the saved transcript."
         }

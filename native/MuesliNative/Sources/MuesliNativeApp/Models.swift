@@ -357,7 +357,30 @@ struct BackendOption: Equatable {
 
     /// Buffered previews are deliberately opt-in and independent of native streaming.
     var supportsBufferedLiveTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
+        Self.parakeetFamily.contains(self)
+            || Self.whisperFamily.contains(self)
+            || Self.bodhanFamily.contains(self)
+            || Self.cohereFamily.contains(self)
+            || self == .phonon25
+            || self == .medASR
+            || self == .senseVoiceSmall
+            || self == FluidCatalogModel.unified.option
+            || self == FluidCatalogModel.barkClean.option
+            || self == FluidCatalogModel.speechPro.option
+    }
+
+    var bufferedLiveAnalyticsRoute: AnalyticsValue {
+        if Self.parakeetFamily.contains(self) { return .parakeet }
+        if Self.whisperFamily.contains(self) { return .whisper }
+        if Self.bodhanFamily.contains(self) { return .bodhan }
+        if Self.cohereFamily.contains(self) { return .cohere }
+        if self == .phonon25 { return .phonon }
+        if self == FluidCatalogModel.unified.option { return .nemotron }
+        if self == FluidCatalogModel.barkClean.option { return .bark }
+        if self == FluidCatalogModel.speechPro.option { return .fluid_speech }
+        if self == .medASR { return .medasr }
+        if self == .senseVoiceSmall { return .sensevoice }
+        return .unknown
     }
 
     var supportsDictation: Bool {
