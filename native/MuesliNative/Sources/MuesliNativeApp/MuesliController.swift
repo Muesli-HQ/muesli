@@ -4960,7 +4960,7 @@ public final class MuesliController: NSObject {
         guard meetingFeatureMonitorsAllowed else { return }
         syncCalendarMonitor()
         if shouldRunMeetingFeatureMonitors {
-            startMeetingFeatureMonitors(includeMaraudersMap: false)
+            startMeetingFeatureMonitors(includeMaraudersMap: true)
         }
     }
 
