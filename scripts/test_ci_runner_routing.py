@@ -118,6 +118,7 @@ class RunnerRoutingTests(unittest.TestCase):
             ('community update to opted-in PR', context(labels=['ci:blacksmith'], actor='contributor'), False),
             ('bot update to opted-in PR', context(labels=['ci:blacksmith'], actor='github-actions[bot]'), False),
             ('merge into main', context(event='push', ref='refs/heads/main'), False),
+            ('merge_group without toggle', context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-1'), False),
             ('push cannot spoof an opt-in', context(event='push', labels=['ci:blacksmith'], warm=True), False),
             ('ordinary manual main run', context(event='workflow_dispatch', ref='refs/heads/main'), False),
             ('manual main warm-up', context(event='workflow_dispatch', ref='refs/heads/main', warm=True), True),
@@ -489,6 +490,41 @@ class RunnerRoutingTests(unittest.TestCase):
             self.assertEqual(evaluate_jobs(dispatch_out), (True, True, True))
 
         self.assertIn('UPDATE_FLOW_REQUIRED:', self.job('ci-gate'))
+
+    def test_blacksmith_merge_queue_requires_enabled_toggle_without_m5_and_trusted_ref(self):
+        expressions = re.findall(r'^    runs-on: >-\n((?:      .+\n)+)', self.workflow, re.M)
+        self.assertEqual(len(expressions), WORKFLOWS['ci.yml'])
+        ctx = context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-906-abc')
+        ctx['vars'] = {
+            'BLACKSMITH_MERGE_QUEUE_ENABLED': 'true',
+            'M5_CI_ENABLED': 'true',
+            'M5_MERGE_QUEUE_ENABLED': 'false',
+        }
+        write = self.expression('cache_write_allowed')
+        self.assertFalse(bool(evaluate(write, ctx)))
+        for block in expressions:
+            expression = ' '.join(block.split()).removeprefix('${{').removesuffix('}}').strip()
+            native = 'blacksmith-6vcpu-macos-26' in expression
+            paid = 'blacksmith-6vcpu-macos-26' if native else 'blacksmith-4vcpu-ubuntu-2404'
+            free = 'macos-26' if native else 'ubuntu-latest'
+            self.assertEqual(evaluate(expression, ctx), paid)
+            for path, value in [
+                (('vars', 'BLACKSMITH_MERGE_QUEUE_ENABLED'), 'false'),
+                (('vars', 'BLACKSMITH_MERGE_QUEUE_ENABLED'), None),
+                (('vars', 'M5_MERGE_QUEUE_ENABLED'), 'true'),
+                (('github', 'actor'), 'contributor'),
+                (('github', 'repository'), 'fork/muesli'),
+                (('github', 'ref'), 'refs/heads/gh-readonly-queue/other/pr-1'),
+                (('github', 'ref'), 'refs/heads/main'),
+                (('github', 'event_name'), 'push'),
+            ]:
+                case = deepcopy(ctx)
+                target = case
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.subTest(runner=paid, path=path, value=value):
+                    self.assertEqual(evaluate(expression, case), free)
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)

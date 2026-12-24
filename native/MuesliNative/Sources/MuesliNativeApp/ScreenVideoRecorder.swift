@@ -78,24 +78,53 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         if collection.withLock({ $0.cutoff != nil }) { try? await stream.stopCapture() }
     }
 
-    func prepareWriter(width: Int, height: Int) throws {
+    func prepareWriter(width: Int, height: Int, allowSoftwareFallback: Bool = false) throws {
         let writer = try makeWriter()
-        let codec: AVVideoCodecType = Self.hasHardwareEncoder(kCMVideoCodecType_HEVC) ? .hevc : .h264
-        guard Self.hasHardwareEncoder(codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264) else {
-            throw Self.error("A hardware video encoder is unavailable.")
-        }
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
-            AVVideoEncoderSpecificationKey: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true],
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 2_000_000,
-                AVVideoMaxKeyFrameIntervalKey: 30, AVVideoAllowFrameReorderingKey: false]
-        ])
+        let outputSettings = try Self.videoOutputSettings(
+            width: width,
+            height: height,
+            allowSoftwareFallback: allowSoftwareFallback
+        )
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
         input.expectsMediaDataInRealTime = true
         let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: Self.audioOutputSettings)
         sound.expectsMediaDataInRealTime = true
         guard writer.canAdd(input), writer.canAdd(sound) else { throw Self.error("Cannot prepare the video writer.") }
         writer.add(input); writer.add(sound)
         self.writer = writer; videoInput = input; audioInput = sound
+    }
+
+    static func videoOutputSettings(
+        width: Int,
+        height: Int,
+        allowSoftwareFallback: Bool = false,
+        hardwareAvailable: (CMVideoCodecType) -> Bool = hasHardwareEncoder
+    ) throws -> [String: Any] {
+        let codec: AVVideoCodecType
+        let encoderSpecification: [String: Any]
+        if hardwareAvailable(kCMVideoCodecType_HEVC) {
+            codec = .hevc
+            encoderSpecification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        } else if hardwareAvailable(kCMVideoCodecType_H264) {
+            codec = .h264
+            encoderSpecification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        } else if allowSoftwareFallback {
+            codec = .h264
+            encoderSpecification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
+        } else {
+            throw error("A hardware video encoder is unavailable.")
+        }
+        return [
+            AVVideoCodecKey: codec,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoEncoderSpecificationKey: encoderSpecification,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 2_000_000,
+                AVVideoMaxKeyFrameIntervalKey: 30,
+                AVVideoAllowFrameReorderingKey: false
+            ]
+        ]
     }
 
     /// Feed a synthetic native frame through the production writer queue, without a screen stream.
@@ -316,13 +345,52 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         failure = error; audio.withLock { $0 = nil }
         onFailure?(error.localizedDescription)
     }
+    private static let hardwareEncoderCache = OSAllocatedUnfairLock<[CMVideoCodecType: Bool]>(initialState: [:])
+
     static func hasHardwareEncoder(_ codec: CMVideoCodecType) -> Bool {
-        var list: CFArray?
-        guard VTCopyVideoEncoderList(nil, &list) == noErr, let values = list as? [[String: Any]] else { return false }
-        return values.contains {
-            ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == codec
-                && ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? NSNumber)?.boolValue == true
+        if let cached = hardwareEncoderCache.withLock({ $0[codec] }) {
+            return cached
         }
+        var list: CFArray?
+        let listed: Bool
+        if VTCopyVideoEncoderList(nil, &list) == noErr, let values = list as? [[String: Any]] {
+            listed = values.contains {
+                ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == codec
+                    && ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? NSNumber)?.boolValue == true
+            }
+        } else {
+            listed = false
+        }
+        let available: Bool
+        if listed {
+            var session: VTCompressionSession?
+            let spec: CFDictionary = [
+                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
+            ] as CFDictionary
+            let createStatus = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: 64,
+                height: 64,
+                codecType: codec,
+                encoderSpecification: spec,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &session
+            )
+            if createStatus == noErr, let session {
+                let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+                VTCompressionSessionInvalidate(session)
+                available = prepareStatus == noErr
+            } else {
+                available = false
+            }
+        } else {
+            available = false
+        }
+        hardwareEncoderCache.withLock { $0[codec] = available }
+        return available
     }
     static func error(_ message: String) -> NSError {
         NSError(domain: "ScreenRecording", code: 1, userInfo: [NSLocalizedDescriptionKey: message])

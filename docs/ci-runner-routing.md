@@ -11,6 +11,7 @@ triggering actor (`github.actor`) is `pHequals7`:
 | PR without `ci:blacksmith` | GitHub |
 | Community/bot-triggered update, even with `ci:blacksmith` | GitHub |
 | Push or merge into `main`, regardless of PR label | GitHub |
+| `merge_group` with `BLACKSMITH_MERGE_QUEUE_ENABLED=true`, M5 MQ disabled, triggered by `pHequals7` | Blacksmith |
 | Ordinary manual CI run | GitHub |
 | Explicit manual Blacksmith cache warm-up on `main` by `pHequals7` | Blacksmith |
 | All other workflows and fork-repository runs | GitHub |
@@ -47,7 +48,13 @@ avoid adding 35+ minutes of cold release compilation to every PR iteration;
 required. Self-hosted `self-host` M5 PRs continue to run release compilation on
 every ready PR via `pr-macos.yml`, and `merge_group` batches also run release
 compilation plus all native checks on the private M5 via `merge-queue-macos.yml`
-when both `M5_CI_ENABLED=true` and `M5_MERGE_QUEUE_ENABLED=true` are set.
+when both `M5_CI_ENABLED=true` and `M5_MERGE_QUEUE_ENABLED=true` are set. When
+both GitHub-hosted `macos-26` and the private M5 are unavailable, a maintainer
+can temporarily set the repository variable `BLACKSMITH_MERGE_QUEUE_ENABLED=true`
+(default `false`) to route `pHequals7`-triggered `merge_group` batches on
+`refs/heads/gh-readonly-queue/main/*` to Blacksmith; M5 still takes precedence
+when both M5 variables are `true`, pushes to `main` stay on GitHub, and the
+variable should be reset to `false` once normal runners return.
 
 ## Accelerate a selected PR
 
