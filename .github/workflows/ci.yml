@@ -23,8 +23,10 @@ concurrency:
 permissions:
   contents: read
 
-# Blacksmith is opt-in for labelled PRs triggered by pHequals7, or manual main warming.
-# Pushes (including merges), unlabelled PRs and other actors use GitHub.
+# Blacksmith is opt-in for labelled PRs triggered by pHequals7, manual main
+# warming, or merge_group batches when BLACKSMITH_MERGE_QUEUE_ENABLED=true and
+# M5 merge-queue routing is disabled. Pushes (including merges), unlabelled PRs
+# and other actors use GitHub.
 jobs:
   # Detect which files changed. This gates expensive native CI only; security
   # checks live in security.yml and are intentionally not path-filtered here.
@@ -37,7 +39,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
@@ -148,7 +154,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -211,7 +221,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-6vcpu-macos-26' || 'macos-26' }}
     timeout-minutes: 45
     env:
@@ -370,7 +384,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     concurrency:
@@ -426,7 +444,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-6vcpu-macos-26' || 'macos-26' }}
     timeout-minutes: 100
     env:
@@ -577,7 +599,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
@@ -605,7 +631,11 @@ jobs:
           ((github.event_name == 'pull_request' &&
             contains(github.event.pull_request.labels.*.name, 'ci:blacksmith')) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-            inputs.warm_blacksmith_cache == true)) &&
+            inputs.warm_blacksmith_cache == true) ||
+           (github.event_name == 'merge_group' &&
+            vars.BLACKSMITH_MERGE_QUEUE_ENABLED == 'true' &&
+            !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true') &&
+            startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) &&
           'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     steps:
       # A successful draft gate could otherwise be reused on the same SHA when

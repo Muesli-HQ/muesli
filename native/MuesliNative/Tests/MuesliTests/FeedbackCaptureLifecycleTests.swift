@@ -5,6 +5,7 @@ import Foundation
 import SwiftUI
 import SQLite3
 import Testing
+import VideoToolbox
 import os
 @testable import MuesliCore
 @testable import MuesliNativeApp
@@ -219,7 +220,7 @@ struct FeedbackCaptureLifecycleTests {
 
     /// Synthetic native frames exercise the attempt's actual recorder and finalization.
     nonisolated private static func startVideoFixture(_ recorder: ScreenVideoRecorder, at frame: Int64) async throws {
-        try recorder.prepareWriter(width: 64, height: 64)
+        try recorder.prepareWriter(width: 64, height: 64, allowSoftwareFallback: true)
         var pixel: CVPixelBuffer?
         try #require(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, nil, &pixel) == kCVReturnSuccess)
         let image = try #require(pixel)
@@ -1095,5 +1096,59 @@ struct FeedbackCaptureLifecycleTests {
             await attempt.finishVideo()
             if let id = before?.id { store.release(id: id) }
         }
+    }
+
+    @Test("videoOutputSettings enforces hardware in production and falls back to software H.264 only when allowed")
+    func videoOutputSettingsEncoderFallback() throws {
+        let hevc = try ScreenVideoRecorder.videoOutputSettings(
+            width: 64, height: 64, hardwareAvailable: { $0 == kCMVideoCodecType_HEVC }
+        )
+        #expect(hevc[AVVideoCodecKey] as? AVVideoCodecType == .hevc)
+        let hevcSpec = hevc[AVVideoEncoderSpecificationKey] as? [String: Any]
+        #expect(hevcSpec?[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] as? Bool == true)
+        let hevcCompression = hevc[AVVideoCompressionPropertiesKey] as? [String: Any]
+        #expect(hevcCompression?[AVVideoProfileLevelKey] == nil)
+
+        let h264 = try ScreenVideoRecorder.videoOutputSettings(
+            width: 64, height: 64, hardwareAvailable: { $0 == kCMVideoCodecType_H264 }
+        )
+        #expect(h264[AVVideoCodecKey] as? AVVideoCodecType == .h264)
+        let h264Spec = h264[AVVideoEncoderSpecificationKey] as? [String: Any]
+        #expect(h264Spec?[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] as? Bool == true)
+        let h264Compression = h264[AVVideoCompressionPropertiesKey] as? [String: Any]
+        #expect(h264Compression?[AVVideoProfileLevelKey] == nil)
+
+        #expect(throws: Error.self) {
+            _ = try ScreenVideoRecorder.videoOutputSettings(
+                width: 64, height: 64, allowSoftwareFallback: false, hardwareAvailable: { _ in false }
+            )
+        }
+
+        let software = try ScreenVideoRecorder.videoOutputSettings(
+            width: 64, height: 64, allowSoftwareFallback: true, hardwareAvailable: { _ in false }
+        )
+        #expect(software[AVVideoCodecKey] as? AVVideoCodecType == .h264)
+        let softwareSpec = software[AVVideoEncoderSpecificationKey] as? [String: Any]
+        #expect(softwareSpec?[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String] as? Bool == false)
+        let softwareCompression = software[AVVideoCompressionPropertiesKey] as? [String: Any]
+        #expect(softwareCompression?[AVVideoProfileLevelKey] as? String == AVVideoProfileLevelH264BaselineAutoLevel)
+
+        let cache = OSAllocatedUnfairLock<Set<CMVideoCodecType>>(initialState: [])
+        var probes = 0
+        #expect(!ScreenVideoRecorder.cachedHardwareEncoderAvailability(kCMVideoCodecType_HEVC, cache: cache) { _ in
+            probes += 1
+            return false
+        })
+        #expect(probes == 1)
+        #expect(ScreenVideoRecorder.cachedHardwareEncoderAvailability(kCMVideoCodecType_HEVC, cache: cache) { _ in
+            probes += 1
+            return true
+        })
+        #expect(probes == 2)
+        #expect(ScreenVideoRecorder.cachedHardwareEncoderAvailability(kCMVideoCodecType_HEVC, cache: cache) { _ in
+            probes += 1
+            return false
+        })
+        #expect(probes == 2)
     }
 }

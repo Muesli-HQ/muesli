@@ -44,6 +44,11 @@ not a standard label to add when opening or preparing a PR.
 - Manual Blacksmith cache warming on `main` is also paid. Run it only when
   explicitly authorized and useful for the selected urgent work; never schedule
   it or run it automatically for every PR or merge. It does not replace full CI.
+- `BLACKSMITH_MERGE_QUEUE_ENABLED` (default `false`) is a temporary maintainer
+  opt-in for `pHequals7`-triggered `merge_group` batches on
+  `refs/heads/gh-readonly-queue/main/*` when both hosted `macos-26` and the
+  private M5 are unavailable. M5 takes precedence when `M5_CI_ENABLED=true` and
+  `M5_MERGE_QUEUE_ENABLED=true`. Reset it to `false` once normal runners return.
 
 See [CI runner routing](docs/ci-runner-routing.md) for label commands, the manual
 warm-up option, cancellation behaviour and cache-retention guarantees.
