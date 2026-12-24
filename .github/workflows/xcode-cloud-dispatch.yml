@@ -1,0 +1,50 @@
+name: Dispatch Xcode Cloud tests
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [requested, in_progress]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Public CI run to reconcile
+        required: true
+        type: string
+concurrency:
+  group: xcode-cloud-dispatch-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  dispatch:
+    if: vars.XCODE_CLOUD_CI_ENABLED == 'true' && github.repository == 'Muesli-HQ/muesli' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && github.actor == 'pHequals7') || (github.event.workflow_run.path == '.github/workflows/ci.yml' && (github.event.workflow_run.event == 'pull_request' || (github.event.workflow_run.event == 'merge_group' && vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED == 'true' && !(vars.M5_CI_ENABLED == 'true' && vars.M5_MERGE_QUEUE_ENABLED == 'true'))) && github.event.workflow_run.actor.login == 'pHequals7' && github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    environment: xcode-cloud-dispatch
+    permissions:
+      actions: read
+      pull-requests: read
+      contents: write
+      statuses: write
+    steps:
+      # This workflow runs from the default branch. Never check out PR code here.
+      - name: Check out trusted dispatcher from main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Route the exact merge revision after CI selects Xcode Cloud
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          RUN: ${{ github.event.workflow_run.id || inputs.run_id }}
+          M5_CI_ENABLED: ${{ vars.M5_CI_ENABLED }}
+          M5_MERGE_QUEUE_ENABLED: ${{ vars.M5_MERGE_QUEUE_ENABLED }}
+          XCODE_CLOUD_MERGE_QUEUE_ENABLED: ${{ vars.XCODE_CLOUD_MERGE_QUEUE_ENABLED }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          XCODE_CLOUD_WORKFLOW_ID: ${{ secrets.XCODE_CLOUD_WORKFLOW_ID }}
+          XCODE_CLOUD_REPOSITORY_ID: ${{ secrets.XCODE_CLOUD_REPOSITORY_ID }}
+        run: python3 scripts/xcode_cloud_dispatch.py
