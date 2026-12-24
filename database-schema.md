@@ -193,6 +193,17 @@ Local `AppConfig` JSON stores the Canary source and target language codes in
 Translation requires English on one side. When the field is missing, malformed,
 or unsupported, decoding uses `en-en` and preserves the remaining settings.
 
+### Bodhan loop-retry preferences
+
+Local `AppConfig` JSON stores two meeting-transcription preferences that apply
+when a Bodhan chunk hits the token limit. `bodhan_fallback_language` holds a
+Bodhan language code, or `none` for no retry in another language. It is trimmed
+and lowercased on read; a missing, malformed, unknown or `auto` value decodes
+as `none` and preserves the remaining settings. `bodhan_fallback_script_change`
+is a boolean for the retry in the other output script; a missing or non-boolean
+value decodes as false. Older configurations therefore retry nothing. Both are
+local settings only, not SQLite columns or CloudKit fields.
+
 ### App formatting preferences outside SQLite
 
 `ConfigStore` saves dictation formatting preferences in the local `AppConfig`
