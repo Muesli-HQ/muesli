@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 import sys
@@ -526,6 +528,44 @@ class DispatcherTests(unittest.TestCase):
             client.trigger_build_run(WORKFLOW_ID, REF_ID)
             self.assertIs(req.call_args.kwargs.get("retry_on_error"), False)
 
+    def test_trigger_retry_honors_retry_after_header(self):
+        # _http_json(..., retry_on_error=False) preserves and caps Retry-After on HttpError.
+        for raw_header, expected in (("30", 30.0), ("120", 60.0), ("invalid", None)):
+            with self.subTest(retry_after=raw_header):
+                http_err = urllib.error.HTTPError(
+                    url="https://api.appstoreconnect.apple.com/v1/ciBuildRuns",
+                    code=429,
+                    msg="Too Many Requests",
+                    hdrs={"Retry-After": raw_header},
+                    fp=io.BytesIO(b'{"errors":[]}'),
+                )
+                with patch("urllib.request.urlopen", side_effect=http_err):
+                    with self.assertRaises(xcd.HttpError) as ctx:
+                        xcd._http_json("POST", http_err.url, {}, payload={}, retry_on_error=False)
+                self.assertEqual(ctx.exception.status, 429)
+                self.assertEqual(ctx.exception.retry_after, expected)
+
+        # _trigger_or_attach_build_run sleeps for the preserved Retry-After duration.
+        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
+        canonical_ref = f"refs/heads/{branch}"
+        asc = FakeAscClient(completion="SUCCEEDED")
+        sleeps: list[float] = []
+        calls = 0
+
+        def rate_limited_then_ok(workflow_id, git_ref_id):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise xcd.HttpError(429, "/v1/ciBuildRuns", "rate limited", retry_after=30.0)
+            return {"data": {"id": BUILD_RUN_ID}}
+
+        asc.trigger_build_run = rate_limited_then_ok
+        result = xcd._trigger_or_attach_build_run(
+            asc, WORKFLOW_ID, REF_ID, canonical_ref, MERGE_SHA, sleep_fn=sleeps.append
+        )
+        self.assertEqual(result["id"], BUILD_RUN_ID)
+        self.assertEqual(sleeps, [30.0])
+
     def test_existing_ref_matching_sha_reused_mismatch_fails_closed_without_delete(self):
         branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
         gh_ok = FakeGitHubClient()
@@ -715,6 +755,15 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("contents: write", wf)
         self.assertIn("statuses: write", wf)
         self.assertIn("python3 scripts/xcode_cloud_dispatch.py", wf)
+        timeout_match = re.search(r"^\s+timeout-minutes:\s+(\d+)\s*$", wf, re.M)
+        self.assertIsNotNone(timeout_match)
+        worst_case_minutes = (
+            xcd.QUEUED_JOB_WAIT_POLLS * xcd.JOB_WAIT_INTERVAL_SECONDS
+            + xcd.GIT_REF_SYNC_POLLS * xcd.GIT_REF_SYNC_INTERVAL_SECONDS
+            + xcd.BUILD_POLLS * xcd.BUILD_POLL_INTERVAL_SECONDS
+        ) / 60
+        self.assertGreaterEqual(int(timeout_match.group(1)), 115)
+        self.assertGreater(int(timeout_match.group(1)), worst_case_minutes)
 
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 ./scripts/test_xcode_cloud_dispatch.py", ci)

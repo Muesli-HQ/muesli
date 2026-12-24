@@ -57,13 +57,20 @@ class DispatchError(RuntimeError):
 
 
 class HttpError(RuntimeError):
-    """HTTP response error with parsed status code and body."""
+    """HTTP response error with parsed status code, body, and optional Retry-After."""
 
-    def __init__(self, status: int, url: str, body: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        url: str,
+        body: str,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(f"HTTP {status} for {url}: {body[:500]}")
         self.status = status
         self.url = url
         self.body = body
+        self.retry_after = retry_after
 
 
 def _b64url(data: bytes) -> str:
@@ -179,7 +186,7 @@ def sign_asc_jwt(
     return token, expires_at
 
 
-def _retry_after_seconds(headers: Any, default_delay: float) -> float:
+def _parse_retry_after(headers: Any) -> float | None:
     raw = headers.get("Retry-After") if headers is not None else None
     if raw:
         try:
@@ -188,7 +195,12 @@ def _retry_after_seconds(headers: Any, default_delay: float) -> float:
                 return min(delay, 60.0)
         except ValueError:
             pass
-    return default_delay
+    return None
+
+
+def _retry_after_seconds(headers: Any, default_delay: float) -> float:
+    parsed = _parse_retry_after(headers)
+    return parsed if parsed is not None else default_delay
 
 
 def _http_json(
@@ -215,11 +227,12 @@ def _http_json(
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
+            retry_after = _parse_retry_after(exc.headers)
             if exc.code in TRANSIENT_HTTP_STATUSES and attempt + 1 < attempts:
-                delay = _retry_after_seconds(exc.headers, float(2 ** attempt))
+                delay = retry_after if retry_after is not None else float(2 ** attempt)
                 sleep_fn(delay)
                 continue
-            raise HttpError(exc.code, url, body) from exc
+            raise HttpError(exc.code, url, body, retry_after=retry_after) from exc
         except urllib.error.URLError as exc:
             if attempt + 1 < attempts:
                 sleep_fn(float(2 ** attempt))
@@ -598,7 +611,12 @@ def _trigger_or_attach_build_run(
                 if existing is not None:
                     return existing
                 raise
-            sleep_fn(float(2 ** attempt))
+            delay = (
+                exc.retry_after
+                if isinstance(exc, HttpError) and exc.retry_after is not None
+                else float(2 ** attempt)
+            )
+            sleep_fn(delay)
             existing_runs = asc.list_workflow_build_runs(workflow_id)
             existing = _find_existing_build_run(existing_runs, canonical_ref, merge_sha)
             if existing is not None:
