@@ -33,11 +33,15 @@ GH_BASE_URL = "https://api.github.com"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RUN_ID_RE = re.compile(r"^[0-9]+$")
 QUEUE_BRANCH_RE = re.compile(r"^gh-readonly-queue/main/[A-Za-z0-9._/-]+$")
+VERIFY_STEP_RE = re.compile(r"^Verify merge ([0-9a-f]{40})(?: \((release|debug)\))?$")
+TRANSIENT_HTTP_STATUSES = (429, 500, 502, 503, 504)
 
 JOB_WAIT_POLLS = 40
+QUEUED_JOB_WAIT_POLLS = 120
 JOB_WAIT_INTERVAL_SECONDS = 10
 GIT_REF_SYNC_POLLS = 36
 GIT_REF_SYNC_INTERVAL_SECONDS = 5
+TRIGGER_RETRY_ATTEMPTS = 3
 BUILD_POLLS = 264
 BUILD_POLL_INTERVAL_SECONDS = 20
 CANCEL_CHECK_EVERY = 3
@@ -193,13 +197,15 @@ def _http_json(
     headers: dict[str, str],
     payload: dict[str, Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    retry_on_error: bool = True,
 ) -> dict[str, Any] | list[Any] | None:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = dict(headers)
     if data is not None:
         req_headers["Content-Type"] = "application/json"
 
-    for attempt in range(HTTP_RETRY_ATTEMPTS):
+    attempts = HTTP_RETRY_ATTEMPTS if retry_on_error else 1
+    for attempt in range(attempts):
         request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
@@ -209,13 +215,13 @@ def _http_json(
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < HTTP_RETRY_ATTEMPTS:
+            if exc.code in TRANSIENT_HTTP_STATUSES and attempt + 1 < attempts:
                 delay = _retry_after_seconds(exc.headers, float(2 ** attempt))
                 sleep_fn(delay)
                 continue
             raise HttpError(exc.code, url, body) from exc
         except urllib.error.URLError as exc:
-            if attempt + 1 < HTTP_RETRY_ATTEMPTS:
+            if attempt + 1 < attempts:
                 sleep_fn(float(2 ** attempt))
                 continue
             raise DispatchError(f"Network error calling {url}: {exc}") from exc
@@ -346,6 +352,7 @@ class AscClient:
         method: str,
         path_or_url: str,
         payload: dict[str, Any] | None = None,
+        retry_on_error: bool = True,
     ) -> Any:
         url = (
             path_or_url
@@ -357,7 +364,9 @@ class AscClient:
             "Accept": "application/json",
             "User-Agent": "muesli-xcode-cloud-dispatch",
         }
-        return _http_json(method, url, headers, payload, self._sleep)
+        return _http_json(
+            method, url, headers, payload, self._sleep, retry_on_error=retry_on_error
+        )
 
     def get_workflow_repository_id(self, workflow_id: str) -> str:
         data = self._request("GET", f"/v1/ciWorkflows/{workflow_id}/repository")
@@ -406,7 +415,8 @@ class AscClient:
                 },
             }
         }
-        return self._request("POST", "/v1/ciBuildRuns", payload=payload) or {}
+        # Never blindly retry POST /v1/ciBuildRuns; caller checks existing runs first.
+        return self._request("POST", "/v1/ciBuildRuns", payload=payload, retry_on_error=False) or {}
 
     def get_build_run(self, build_run_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/ciBuildRuns/{build_run_id}") or {}
@@ -527,6 +537,13 @@ def _is_waiting_job_completed(gh: GitHubClient, run_id: str, attempt: int) -> bo
     return status == "completed"
 
 
+def _find_job_status(jobs: list[dict[str, Any]], name: str) -> str | None:
+    for job in jobs:
+        if job.get("name") == name:
+            return str(job.get("status") or "")
+    return None
+
+
 def _ensure_ephemeral_branch(gh: GitHubClient, branch: str, canonical_ref: str, sha: str) -> bool:
     """Create the ephemeral branch at sha, or verify an existing one matches sha."""
     try:
@@ -541,6 +558,52 @@ def _ensure_ephemeral_branch(gh: GitHubClient, branch: str, canonical_ref: str, 
                 f"Ref {canonical_ref} already exists at {existing_sha}, expected {sha}"
             ) from exc
         return True
+
+
+def _claim_existing_ephemeral_branch(gh: GitHubClient, branch: str, merge_sha: str) -> bool:
+    """Verify an existing ephemeral branch still matches merge_sha so cleanup can delete it."""
+    try:
+        existing_sha = gh.get_ref_sha(f"heads/{branch}")
+    except HttpError as exc:
+        if exc.status == 404:
+            return False
+        raise
+    if existing_sha != merge_sha:
+        raise DispatchError(
+            f"Ref refs/heads/{branch} already exists at {existing_sha}, expected {merge_sha}"
+        )
+    return True
+
+
+def _trigger_or_attach_build_run(
+    asc: AscClient,
+    workflow_id: str,
+    git_ref_id: str,
+    canonical_ref: str,
+    merge_sha: str,
+    sleep_fn: Callable[[float], None],
+) -> dict[str, Any]:
+    """Trigger a build run once; after transient errors check existing runs before retrying."""
+    for attempt in range(TRIGGER_RETRY_ATTEMPTS):
+        try:
+            triggered = asc.trigger_build_run(workflow_id, git_ref_id)
+            return triggered.get("data") or {}
+        except (HttpError, DispatchError) as exc:
+            if isinstance(exc, HttpError) and exc.status not in TRANSIENT_HTTP_STATUSES:
+                raise
+            if attempt + 1 >= TRIGGER_RETRY_ATTEMPTS:
+                # One final check in case Apple accepted the last POST before responding with an error.
+                existing_runs = asc.list_workflow_build_runs(workflow_id)
+                existing = _find_existing_build_run(existing_runs, canonical_ref, merge_sha)
+                if existing is not None:
+                    return existing
+                raise
+            sleep_fn(float(2 ** attempt))
+            existing_runs = asc.list_workflow_build_runs(workflow_id)
+            existing = _find_existing_build_run(existing_runs, canonical_ref, merge_sha)
+            if existing is not None:
+                return existing
+    raise DispatchError(f"Exhausted trigger retries for {canonical_ref}")
 
 
 def _validate_run_eligibility(
@@ -623,23 +686,45 @@ def dispatch(
     # Wait for the public waiting job to become active with its Verify merge step.
     job_status = ""
     revision_step = ""
-    for _ in range(JOB_WAIT_POLLS):
+    waiting_job_seen = False
+    changes_completed_polls = 0
+    poll_index = 0
+    while poll_index < (QUEUED_JOB_WAIT_POLLS if waiting_job_seen else JOB_WAIT_POLLS):
         jobs = gh.list_attempt_jobs(config.run_id, attempt)
         found = _find_waiting_job(jobs)
         if found is not None:
+            waiting_job_seen = True
             job_status, revision_step = found
             if job_status == "completed":
                 return 0
-            if job_status == "in_progress" and revision_step.startswith("Verify merge "):
+            if job_status == "in_progress" and VERIFY_STEP_RE.match(revision_step):
                 break
+        else:
+            changes_status = _find_job_status(jobs, "changes")
+            if changes_status == "completed":
+                changes_completed_polls += 1
+                if changes_completed_polls >= 2:
+                    return 0
+            else:
+                run_state = gh.get_run(config.run_id)
+                if str(run_state.get("status") or "") == "completed":
+                    return 0
+        poll_index += 1
         sleep_fn(JOB_WAIT_INTERVAL_SECONDS)
 
-    if job_status != "in_progress" or not revision_step.startswith("Verify merge "):
+    step_match = VERIFY_STEP_RE.match(revision_step) if job_status == "in_progress" else None
+    if step_match is None:
+        if waiting_job_seen:
+            raise DispatchError("Timed out waiting for Xcode Cloud waiting job to start")
         return 0
 
-    merge_sha = revision_step.removeprefix("Verify merge ").strip()
-    if not SHA_RE.match(merge_sha):
-        raise DispatchError(f"Invalid merge SHA in waiting job step: {merge_sha!r}")
+    merge_sha = step_match.group(1)
+    step_mode = step_match.group(2)
+    if event == "pull_request":
+        if step_mode == "release":
+            mode = "pr-release"
+        elif step_mode == "debug":
+            mode = "pr"
 
     attempt_url = f"{config.server_url}/{config.repo}/actions/runs/{config.run_id}/attempts/{attempt}"
 
@@ -669,7 +754,7 @@ def dispatch(
             post_status("failure", "Pull request merge ref is stale")
             return 1
 
-    branch = f"ci/xcode-cloud/{mode}-{config.run_id}-{attempt}"
+    branch = f"ci/xcode-cloud/{mode}-{config.run_id}-{attempt}-{merge_sha}"
     canonical_ref = f"refs/heads/{branch}"
     branch_owned = False
     terminal_posted = False
@@ -707,7 +792,9 @@ def dispatch(
         existing_runs = asc.list_workflow_build_runs(config.workflow_id)
         build_run = _find_existing_build_run(existing_runs, canonical_ref, merge_sha)
 
-        if build_run is None:
+        if build_run is not None:
+            branch_owned = _claim_existing_ephemeral_branch(gh, branch, merge_sha)
+        else:
             branch_owned = _ensure_ephemeral_branch(gh, branch, canonical_ref, merge_sha)
             repository_id = config.repository_id or asc.get_workflow_repository_id(
                 config.workflow_id
@@ -729,8 +816,14 @@ def dispatch(
                     post_status("failure", "Timed out waiting for Xcode Cloud to sync branch ref")
                     terminal_posted = True
                     return 1
-                triggered = asc.trigger_build_run(config.workflow_id, git_ref_id)
-                build_run = triggered.get("data") or {}
+                build_run = _trigger_or_attach_build_run(
+                    asc,
+                    config.workflow_id,
+                    git_ref_id,
+                    canonical_ref,
+                    merge_sha,
+                    sleep_fn,
+                )
 
         build_run_id = str(build_run.get("id") or "")
         if not build_run_id:

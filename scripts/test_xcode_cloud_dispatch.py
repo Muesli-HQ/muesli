@@ -348,18 +348,24 @@ class JwtTests(unittest.TestCase):
 
 class DispatcherTests(unittest.TestCase):
     def test_pr_success_and_failure_match_gate_step(self):
+        expected_branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
         for completion, expected_code, expected_state in (
             ("SUCCEEDED", 0, "success"),
             ("FAILED", 1, "failure"),
         ):
             with self.subTest(completion=completion):
                 gh = FakeGitHubClient(event="pull_request", labels=("ci:xcode-cloud",))
+                gh.jobs_sequence = [[{
+                    "name": WAITING_JOB_NAME,
+                    "status": "in_progress",
+                    "steps": [{"name": f"Verify merge {MERGE_SHA} (debug)"}],
+                }]]
                 asc = FakeAscClient(completion=completion)
                 code = xcd.dispatch(_config(), gh, asc=asc, sleep_fn=lambda _: None)
                 self.assertEqual(code, expected_code)
-                self.assertEqual(gh.created_refs, [(f"refs/heads/ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}", MERGE_SHA)])
+                self.assertEqual(gh.created_refs, [(f"refs/heads/{expected_branch}", MERGE_SHA)])
                 self.assertEqual(asc.triggered, [(WORKFLOW_ID, REF_ID)])
-                self.assertEqual(gh.deleted_refs, [f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"])
+                self.assertEqual(gh.deleted_refs, [expected_branch])
                 self.assertEqual([s["state"] for s in gh.statuses], ["pending", expected_state])
                 for row in gh.statuses:
                     self.assertEqual(row["sha"], MERGE_SHA)
@@ -368,14 +374,21 @@ class DispatcherTests(unittest.TestCase):
                 # GitHub returns newest statuses first.
                 self.assertEqual(_run_gate_step(list(reversed(gh.statuses))), expected_code)
 
-    def test_pr_release_mode_only_when_ready_and_labeled(self):
-        for draft, labels, expected_branch in (
-            (False, ("ci:xcode-cloud", "ci:release-check"), f"ci/xcode-cloud/pr-release-{RUN_ID}-{ATTEMPT}"),
-            (True, ("ci:xcode-cloud", "ci:release-check"), f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"),
-            (False, ("ci:xcode-cloud",), f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"),
+    def test_pr_release_mode_preserves_step_snapshot_on_rerun(self):
+        # Step metadata preserves release/debug choice even if PR labels change before rerun.
+        for draft, labels, step_name, expected_branch in (
+            (False, ("ci:xcode-cloud", "ci:release-check"), f"Verify merge {MERGE_SHA}", f"ci/xcode-cloud/pr-release-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"),
+            (True, ("ci:xcode-cloud", "ci:release-check"), f"Verify merge {MERGE_SHA}", f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"),
+            (False, ("ci:xcode-cloud",), f"Verify merge {MERGE_SHA} (release)", f"ci/xcode-cloud/pr-release-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"),
+            (False, ("ci:xcode-cloud", "ci:release-check"), f"Verify merge {MERGE_SHA} (debug)", f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"),
         ):
-            with self.subTest(draft=draft, labels=labels):
+            with self.subTest(draft=draft, labels=labels, step_name=step_name):
                 gh = FakeGitHubClient(event="pull_request", labels=labels, draft=draft)
+                gh.jobs_sequence = [[{
+                    "name": WAITING_JOB_NAME,
+                    "status": "in_progress",
+                    "steps": [{"name": step_name}],
+                }]]
                 asc = FakeAscClient(completion="SUCCEEDED")
                 self.assertEqual(xcd.dispatch(_config(), gh, asc=asc, sleep_fn=lambda _: None), 0)
                 self.assertEqual(gh.created_refs, [(f"refs/heads/{expected_branch}", MERGE_SHA)])
@@ -383,10 +396,15 @@ class DispatcherTests(unittest.TestCase):
 
     def test_merge_group_dispatch_and_gate_parity(self):
         gh = FakeGitHubClient(event="merge_group")
+        gh.jobs_sequence = [[{
+            "name": WAITING_JOB_NAME,
+            "status": "in_progress",
+            "steps": [{"name": f"Verify merge {MERGE_SHA} (release)"}],
+        }]]
         asc = FakeAscClient(completion="SUCCEEDED")
         code = xcd.dispatch(_config(), gh, asc=asc, sleep_fn=lambda _: None)
         self.assertEqual(code, 0)
-        expected_branch = f"ci/xcode-cloud/mq-{RUN_ID}-{ATTEMPT}"
+        expected_branch = f"ci/xcode-cloud/mq-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
         self.assertEqual(gh.created_refs, [(f"refs/heads/{expected_branch}", MERGE_SHA)])
         self.assertEqual(gh.deleted_refs, [expected_branch])
         self.assertEqual([s["state"] for s in gh.statuses], ["pending", "success"])
@@ -401,11 +419,24 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(asc.triggered, [])
         self.assertEqual(gh.statuses, [])
 
-    def test_reattaches_to_existing_build_run_without_retriggering(self):
-        canonical_ref = f"refs/heads/ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"
-        gh = FakeGitHubClient()
-        asc = FakeAscClient(completion="SUCCEEDED")
-        asc.existing_runs_payload = {
+    def test_missing_waiting_job_exits_after_changes_completes_and_queued_job_fails_loudly(self):
+        # Docs-only / other-runner run: changes completed, no xcode-cloud-tests job.
+        gh_skipped = FakeGitHubClient()
+        gh_skipped.jobs_sequence = [[{"name": "changes", "status": "completed", "steps": []}]]
+        self.assertEqual(xcd.dispatch(_config(), gh_skipped, asc=FakeAscClient(), sleep_fn=lambda _: None), 0)
+        self.assertEqual(gh_skipped.created_refs, [])
+        self.assertEqual(gh_skipped.statuses, [])
+
+        # Queued waiting job that never starts must fail loudly rather than return 0.
+        gh_queued = FakeGitHubClient()
+        gh_queued.jobs_sequence = [[{"name": WAITING_JOB_NAME, "status": "queued", "steps": []}]]
+        with patch.object(xcd, "QUEUED_JOB_WAIT_POLLS", 3), self.assertRaises(xcd.DispatchError):
+            xcd.dispatch(_config(), gh_queued, asc=FakeAscClient(), sleep_fn=lambda _: None)
+
+    def test_reattaches_to_existing_build_run_and_cleans_up_verified_branch(self):
+        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
+        canonical_ref = f"refs/heads/{branch}"
+        existing_payload = {
             "data": [
                 {
                     "id": BUILD_RUN_ID,
@@ -423,13 +454,80 @@ class DispatcherTests(unittest.TestCase):
                 }
             ],
         }
+
+        # Matching ref exists -> reattach and delete in finally.
+        gh = FakeGitHubClient()
+        gh.refs[f"heads/{branch}"] = MERGE_SHA
+        asc = FakeAscClient(completion="SUCCEEDED")
+        asc.existing_runs_payload = existing_payload
         self.assertEqual(xcd.dispatch(_config(), gh, asc=asc, sleep_fn=lambda _: None), 0)
         self.assertEqual(asc.triggered, [])
         self.assertEqual(gh.created_refs, [])
+        self.assertEqual(gh.deleted_refs, [branch])
         self.assertEqual([s["state"] for s in gh.statuses], ["pending", "success"])
 
+        # Already deleted (404) -> reattach succeeds without calling delete.
+        gh_gone = FakeGitHubClient()
+        asc_gone = FakeAscClient(completion="SUCCEEDED")
+        asc_gone.existing_runs_payload = existing_payload
+        self.assertEqual(xcd.dispatch(_config(), gh_gone, asc=asc_gone, sleep_fn=lambda _: None), 0)
+        self.assertEqual(gh_gone.deleted_refs, [])
+
+        # Mismatched ref -> fail closed without deleting.
+        gh_bad = FakeGitHubClient()
+        gh_bad.refs[f"heads/{branch}"] = OTHER_SHA
+        asc_bad = FakeAscClient(completion="SUCCEEDED")
+        asc_bad.existing_runs_payload = existing_payload
+        self.assertEqual(xcd.dispatch(_config(), gh_bad, asc=asc_bad, sleep_fn=lambda _: None), 1)
+        self.assertEqual(gh_bad.deleted_refs, [])
+        self.assertEqual(gh_bad.statuses[-1]["state"], "failure")
+
+    def test_trigger_post_transient_error_checks_existing_runs_before_retrying(self):
+        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
+        canonical_ref = f"refs/heads/{branch}"
+        gh = FakeGitHubClient()
+        asc = FakeAscClient(completion="SUCCEEDED")
+        existing_after_post = {
+            "data": [
+                {
+                    "id": BUILD_RUN_ID,
+                    "attributes": {"sourceCommit": {"commitSha": MERGE_SHA}},
+                    "relationships": {
+                        "sourceBranchOrTag": {"data": {"type": "scmGitReferences", "id": REF_ID}}
+                    },
+                }
+            ],
+            "included": [
+                {
+                    "type": "scmGitReferences",
+                    "id": REF_ID,
+                    "attributes": {"canonicalName": canonical_ref},
+                }
+            ],
+        }
+        post_calls = []
+
+        def flaky_trigger(workflow_id, git_ref_id):
+            post_calls.append((workflow_id, git_ref_id))
+            # Apple accepted the request, then returned a 502 gateway error.
+            asc.existing_runs_payload = existing_after_post
+            raise xcd.HttpError(502, "/v1/ciBuildRuns", "Bad Gateway")
+
+        asc.trigger_build_run = flaky_trigger
+        code = xcd.dispatch(_config(), gh, asc=asc, sleep_fn=lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(gh.deleted_refs, [branch])
+        self.assertEqual([s["state"] for s in gh.statuses], ["pending", "success"])
+
+        # Also assert AscClient.trigger_build_run disables _http_json auto-retries.
+        client = xcd.AscClient("K", "I", "P", signer=lambda *a, **k: ("tok", 9_999_999_999))
+        with patch.object(client, "_request", return_value={"data": {"id": BUILD_RUN_ID}}) as req:
+            client.trigger_build_run(WORKFLOW_ID, REF_ID)
+            self.assertIs(req.call_args.kwargs.get("retry_on_error"), False)
+
     def test_existing_ref_matching_sha_reused_mismatch_fails_closed_without_delete(self):
-        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"
+        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
         gh_ok = FakeGitHubClient()
         gh_ok.create_ref_error = xcd.HttpError(422, "refs", "Reference already exists")
         gh_ok.refs[f"heads/{branch}"] = MERGE_SHA
@@ -446,6 +544,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(gh_bad.statuses[-1]["state"], "failure")
 
     def test_paginated_git_references_and_delayed_sync(self):
+        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
         client = xcd.AscClient("K", "I", "P", signer=lambda *a, **k: ("tok", 9_999_999_999))
         pages = [
             {
@@ -462,7 +561,7 @@ class DispatcherTests(unittest.TestCase):
                     {
                         "id": REF_ID,
                         "attributes": {
-                            "canonicalName": f"refs/heads/ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}",
+                            "canonicalName": f"refs/heads/{branch}",
                             "isDeleted": False,
                         },
                     }
@@ -472,9 +571,7 @@ class DispatcherTests(unittest.TestCase):
         ]
         with patch.object(client, "_request", side_effect=pages) as req:
             self.assertEqual(
-                client.find_git_reference_id(
-                    REPO_ID, f"refs/heads/ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"
-                ),
+                client.find_git_reference_id(REPO_ID, f"refs/heads/{branch}"),
                 REF_ID,
             )
             self.assertEqual(req.call_count, 2)
@@ -542,12 +639,20 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(gh_stale_mq.created_refs, [])
 
     def test_commit_mismatch_missing_secrets_errors_and_external_cancel_cleanup(self):
+        branch = f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}-{MERGE_SHA}"
+        # Omitted sourceCommit on SHA-tagged branch build succeeds (runner verifies HEAD).
+        gh_no_src = FakeGitHubClient()
+        asc_no_src = FakeAscClient(completion="SUCCEEDED", source_commit="")
+        self.assertEqual(xcd.dispatch(_config(), gh_no_src, asc=asc_no_src, sleep_fn=lambda _: None), 0)
+        self.assertEqual(gh_no_src.statuses[-1]["state"], "success")
+        self.assertEqual(gh_no_src.deleted_refs, [branch])
+
         # Xcode Cloud sourceCommit mismatch fails and cleans up branch.
         gh = FakeGitHubClient()
         asc = FakeAscClient(completion="SUCCEEDED", source_commit=OTHER_SHA)
         self.assertEqual(xcd.dispatch(_config(), gh, asc=asc, sleep_fn=lambda _: None), 1)
         self.assertEqual(gh.statuses[-1]["state"], "failure")
-        self.assertEqual(gh.deleted_refs, [f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"])
+        self.assertEqual(gh.deleted_refs, [branch])
 
         # Missing ASC secrets posts failure without creating branch.
         gh_missing = FakeGitHubClient()
@@ -560,7 +665,7 @@ class DispatcherTests(unittest.TestCase):
             gh_err = FakeGitHubClient()
             asc_err = FakeAscClient(completion=bad_status)
             self.assertEqual(xcd.dispatch(_config(), gh_err, asc=asc_err, sleep_fn=lambda _: None), 1)
-            self.assertEqual(gh_err.deleted_refs, [f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"])
+            self.assertEqual(gh_err.deleted_refs, [branch])
             self.assertEqual(gh_err.statuses[-1]["state"], "failure")
 
         # Poll timeout cleans up branch and posts failure.
@@ -576,7 +681,7 @@ class DispatcherTests(unittest.TestCase):
         ]
         with patch.object(xcd, "BUILD_POLLS", 2):
             self.assertEqual(xcd.dispatch(_config(), gh_to, asc=asc_to, sleep_fn=lambda _: None), 1)
-        self.assertEqual(gh_to.deleted_refs, [f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"])
+        self.assertEqual(gh_to.deleted_refs, [branch])
         self.assertEqual(gh_to.statuses[-1]["state"], "failure")
 
         # External cancellation stops polling, cleans up branch, and does not overwrite terminal status.
@@ -596,7 +701,7 @@ class DispatcherTests(unittest.TestCase):
         ]
         with patch.object(xcd, "BUILD_POLLS", 6), patch.object(xcd, "CANCEL_CHECK_EVERY", 2):
             self.assertEqual(xcd.dispatch(_config(), gh_cancel, asc=asc_cancel, sleep_fn=lambda _: None), 0)
-        self.assertEqual(gh_cancel.deleted_refs, [f"ci/xcode-cloud/pr-{RUN_ID}-{ATTEMPT}"])
+        self.assertEqual(gh_cancel.deleted_refs, [branch])
         self.assertEqual([s["state"] for s in gh_cancel.statuses], ["pending"])
 
 

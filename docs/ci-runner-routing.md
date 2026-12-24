@@ -241,15 +241,18 @@ A maintainer can add `ci:xcode-cloud` to their own same-repository PR (when
 Xcode Cloud macOS compute (included free compute hours with the Apple Developer
 Program) instead of waiting for GitHub-hosted `macos-26` runners.
 
-#### Precedence
+#### Precedence & eligibility
 
 - **Pull requests:** `ci:blacksmith` (explicit paid override) > `self-host`
   (when `M5_CI_ENABLED=true`) > `ci:xcode-cloud` (when
-  `XCODE_CLOUD_CI_ENABLED=true`) > GitHub-hosted `macos-26`.
+  `XCODE_CLOUD_CI_ENABLED=true`) > GitHub-hosted `macos-26`. PR routing requires
+  `pHequals7` as the PR author, actor, and triggering actor (and a same-repo PR
+  targeting `main`); another maintainer's labelled PR uses hosted CI.
 - **Merge Queue (`merge_group`):** private M5 (`M5_CI_ENABLED=true` and
   `M5_MERGE_QUEUE_ENABLED=true`) > Xcode Cloud (`XCODE_CLOUD_CI_ENABLED=true`
   and `XCODE_CLOUD_MERGE_QUEUE_ENABLED=true`) > Blacksmith
-  (`BLACKSMITH_MERGE_QUEUE_ENABLED=true`) > GitHub-hosted `macos-26`.
+  (`BLACKSMITH_MERGE_QUEUE_ENABLED=true`) > GitHub-hosted `macos-26`. Merge
+  Queue routing requires `pHequals7` as both actor and triggering actor.
 - **Pushes to `main`:** remain on GitHub-hosted runners so hosted release
   caches stay warm.
 
@@ -277,11 +280,25 @@ Program) instead of waiting for GitHub-hosted `macos-26` runners.
 - After validating the waiting job (`macOS build and tests (Xcode Cloud)`),
   actor, repository, label/toggle eligibility, and merge commit ownership/freshness,
   the dispatcher pushes an ephemeral branch
-  `ci/xcode-cloud/<mode>-<run_id>-<attempt>` pointing at the exact merge SHA,
+  `ci/xcode-cloud/<mode>-<run_id>-<attempt>-<merge_sha>` pointing at the exact
+  merge SHA (so `scripts/run_ci_xcode_cloud.sh` verifies `HEAD` against the
+  requested commit independently of Apple's optional `sourceCommit` field),
   waits for App Store Connect to sync that `scmGitReference`, triggers
-  `POST /v1/ciBuildRuns`, polls until completion (refreshing ES256 JWTs before
-  expiry), posts **Xcode Cloud runner result** on the merge commit with the
-  attempt URL, and always deletes the ephemeral branch in a `finally` block.
+  `POST /v1/ciBuildRuns` (checking existing runs before retrying transient POST
+  errors), polls until completion (refreshing ES256 JWTs before expiry), posts
+  **Xcode Cloud runner result** on the merge commit with the attempt URL, and
+  always deletes the ephemeral branch in a `finally` block (including on
+  reattachment when the ref still matches `merge_sha`).
+- Apple's public App Store Connect API (`v1/ciBuildRuns`) does not expose a
+  cancel endpoint. If a public PR run is superseded/cancelled, the dispatcher
+  stops polling and deletes the ephemeral branch; cancel any obsolete
+  in-progress cloud build manually in Xcode or App Store Connect if needed.
+- If a dispatcher crashes or branch deletion logs a warning, list and clean up
+  abandoned ephemeral branches after confirming no matching CI run is active:
+  ```bash
+  git ls-remote --heads origin 'ci/xcode-cloud/*'
+  git push origin --delete ci/xcode-cloud/<abandoned-branch>
+  ```
 - `scripts/test_xcode_cloud_dispatch.py` and `scripts/test_run_ci_xcode_cloud.sh`
   verify JWT signing/refresh, eligibility/precedence, stale-ref rejection,
   idempotency, cleanup, and producer/gate status matching offline.

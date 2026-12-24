@@ -609,7 +609,7 @@ jobs:
     permissions:
       statuses: read
     steps:
-      - name: Verify merge ${{ github.sha }}
+      - name: Verify merge ${{ github.sha }} (${{ needs.changes.outputs.release_check == 'true' && 'release' || 'debug' }})
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

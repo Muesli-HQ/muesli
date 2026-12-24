@@ -24,11 +24,30 @@ else
   esac
 fi
 
-if [[ -n "${CI_COMMIT:-}" && "${MUESLI_XC_SKIP_COMMIT_CHECK:-0}" != "1" ]]; then
-  actual_commit="$(git rev-parse HEAD)"
-  if [[ "$actual_commit" != "$CI_COMMIT" ]]; then
-    echo "Commit mismatch: expected CI_COMMIT=${CI_COMMIT}, got HEAD=${actual_commit}" >&2
+BRANCH_EXPECTED_COMMIT=""
+if [[ "${CI_BRANCH:-}" == ci/xcode-cloud/* ]]; then
+  if [[ "$CI_BRANCH" =~ ^ci/xcode-cloud/(pr|pr-release|mq)-[0-9]+-[0-9]+-([0-9a-f]{40})$ ]]; then
+    BRANCH_EXPECTED_COMMIT="${BASH_REMATCH[2]}"
+  else
+    echo "Malformed Xcode Cloud CI branch name (expected trailing 40-char SHA): ${CI_BRANCH}" >&2
     exit 1
+  fi
+fi
+
+if [[ "${MUESLI_XC_SKIP_COMMIT_CHECK:-0}" != "1" ]]; then
+  if [[ -n "$BRANCH_EXPECTED_COMMIT" ]]; then
+    actual_commit="$(git rev-parse HEAD)"
+    if [[ "$actual_commit" != "$BRANCH_EXPECTED_COMMIT" ]]; then
+      echo "Commit mismatch: expected branch SHA=${BRANCH_EXPECTED_COMMIT}, got HEAD=${actual_commit}" >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "${CI_COMMIT:-}" ]]; then
+    actual_commit="${actual_commit:-$(git rev-parse HEAD)}"
+    if [[ "$actual_commit" != "$CI_COMMIT" ]]; then
+      echo "Commit mismatch: expected CI_COMMIT=${CI_COMMIT}, got HEAD=${actual_commit}" >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -60,7 +79,7 @@ echo "=== Verifying packaged CLI bundle ==="
 MUESLI_SWIFTPM_BUILD_SYSTEM=native ./scripts/test_packaged_cli.sh
 
 echo "=== Testing AIElementsSwift and verifying generated icons ==="
-swift test --package-path native/AIElementsSwift
+swift test --package-path native/AIElementsSwift --scratch-path "${SCRATCH_ROOT}/ai-elements"
 python3 native/AIElementsSwift/Scripts/generate_icons.py
 git diff --exit-code -- native/AIElementsSwift/Sources/AIElementsSwift/AIIcon.swift
 
