@@ -311,7 +311,10 @@ Program) instead of waiting for GitHub-hosted `macos-26` runners.
 2. Complete the one-time GitHub ↔ Xcode Cloud onboarding in Xcode: open
    `native/MuesliXcodeCloud/MuesliXcodeCloud.xcodeproj`, open **Report Navigator → Cloud → Get Started**,
    select the `MuesliXcodeCloudRunner` framework product, and grant the Xcode
-   Cloud GitHub App access to `Muesli-HQ/muesli`.
+   Cloud GitHub App access to `Muesli-HQ/muesli`. Xcode creates
+   `native/MuesliXcodeCloud/MuesliXcodeCloud.xcodeproj/xcshareddata/xcodecloud/manifest.json`
+   (`productType: XCODE_CLOUD_PRODUCT`); commit that file so Xcode and Xcode
+   Cloud recognize the product (never commit `xcuserdata/`).
 3. Discover the product, repository, macOS, and Xcode IDs with `asc`
    (verified IDs for Muesli's toolchain: `macOsVersion`
    `c538a952-ac84-4277-bea4-b9dab48bb96c` for `macOS Tahoe 26.5.1` (`25F80`) and
@@ -335,6 +338,12 @@ Program) instead of waiting for GitHub-hosted `macos-26` runners.
          "tagStartCondition": null,
          "pullRequestStartCondition": null,
          "scheduledStartCondition": null,
+         "manualBranchStartCondition": {
+           "source": {
+             "isAllMatch": true,
+             "patterns": []
+           }
+         },
          "actions": [
            {
              "name": "Run Muesli CI",
