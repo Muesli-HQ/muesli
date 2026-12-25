@@ -357,7 +357,30 @@ struct BackendOption: Equatable {
 
     /// Buffered previews are deliberately opt-in and independent of native streaming.
     var supportsBufferedLiveTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
+        Self.parakeetFamily.contains(self)
+            || Self.whisperFamily.contains(self)
+            || Self.bodhanFamily.contains(self)
+            || Self.cohereFamily.contains(self)
+            || self == .phonon25
+            || self == .medASR
+            || self == .senseVoiceSmall
+            || self == FluidCatalogModel.unified.option
+            || self == FluidCatalogModel.barkClean.option
+            || self == FluidCatalogModel.speechPro.option
+    }
+
+    var bufferedLiveAnalyticsRoute: AnalyticsValue {
+        if Self.parakeetFamily.contains(self) { return .parakeet }
+        if Self.whisperFamily.contains(self) { return .whisper }
+        if Self.bodhanFamily.contains(self) { return .bodhan }
+        if Self.cohereFamily.contains(self) { return .cohere }
+        if self == .phonon25 { return .phonon }
+        if self == FluidCatalogModel.unified.option { return .nemotron }
+        if self == FluidCatalogModel.barkClean.option { return .bark }
+        if self == FluidCatalogModel.speechPro.option { return .fluid_speech }
+        if self == .medASR { return .medasr }
+        if self == .senseVoiceSmall { return .sensevoice }
+        return .unknown
     }
 
     var supportsDictation: Bool {
@@ -2527,6 +2550,13 @@ struct AppConfig: Codable, Equatable {
     var scheduledMeetingNotificationLeadTime: ScheduledMeetingNotificationLeadTime = .atStart
     var meetingJoinDefaultAction: MeetingJoinDefaultAction = .fallback
     var showMeetingDetectionNotification: Bool = true
+    /// Deferred until the user selects Meetings during onboarding or later opens the
+    /// Meetings surface (or starts/enables a meeting feature). `nil` defaults to `true`
+    /// so existing configurations without this key keep prior behavior.
+    var meetingMonitoringActivated: Bool? = nil
+    var isMeetingMonitoringActivated: Bool {
+        meetingMonitoringActivated ?? true
+    }
     var meetingAutoStopEnabled: Bool = false
     var mutedMeetingDetectionAppBundleIDs: [String] = []
     var meetingRecordingSavePolicy: MeetingRecordingSavePolicy = .never
@@ -2766,6 +2796,7 @@ struct AppConfig: Codable, Equatable {
         case scheduledMeetingNotificationLeadTime = "scheduled_meeting_notification_lead_time"
         case meetingJoinDefaultAction = "meeting_join_default_action"
         case showMeetingDetectionNotification = "show_meeting_detection_notification"
+        case meetingMonitoringActivated = "meeting_monitoring_activated"
         case meetingAutoStopEnabled = "meeting_auto_stop_enabled"
         case mutedMeetingDetectionAppBundleIDs = "muted_meeting_detection_app_bundle_ids"
         case meetingRecordingSavePolicy = "meeting_recording_save_policy"
@@ -3032,6 +3063,7 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(MeetingJoinDefaultAction.self, forKey: .meetingJoinDefaultAction))
             ?? defaults.meetingJoinDefaultAction
         showMeetingDetectionNotification = decodedShowMeetingDetectionNotification ?? defaults.showMeetingDetectionNotification
+        meetingMonitoringActivated = try? c.decodeIfPresent(Bool.self, forKey: .meetingMonitoringActivated)
         let legacyAutoStop = try? decoder.container(keyedBy: LegacyAutoStopCodingKey.self)
             .decode(Bool.self, forKey: .zoomMeetingAutoStopEnabled)
         meetingAutoStopEnabled = (try? c.decode(Bool.self, forKey: .meetingAutoStopEnabled))

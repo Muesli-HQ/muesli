@@ -44,9 +44,20 @@ not a standard label to add when opening or preparing a PR.
 - Manual Blacksmith cache warming on `main` is also paid. Run it only when
   explicitly authorized and useful for the selected urgent work; never schedule
   it or run it automatically for every PR or merge. It does not replace full CI.
+- `BLACKSMITH_MERGE_QUEUE_ENABLED` (default `false`) is a temporary maintainer
+  opt-in for `pHequals7`-triggered `merge_group` batches on
+  `refs/heads/gh-readonly-queue/main/*` when hosted `macos-26`, the private M5,
+  and Xcode Cloud merge-queue routing are unavailable. Reset it to `false` once
+  normal runners return.
+- `ci:xcode-cloud` opts maintainer same-repo PRs into Xcode Cloud when
+  `XCODE_CLOUD_CI_ENABLED=true`, and `XCODE_CLOUD_MERGE_QUEUE_ENABLED=true`
+  routes `pHequals7`-triggered `merge_group` batches to Xcode Cloud when M5
+  Merge Queue routing is disabled. Precedence is `ci:blacksmith` > `self-host`
+  (when `M5_CI_ENABLED=true`) > `ci:xcode-cloud` > GitHub-hosted for PRs, and
+  M5 > Xcode Cloud > Blacksmith > GitHub-hosted for `merge_group`.
 
 See [CI runner routing](docs/ci-runner-routing.md) for label commands, the manual
-warm-up option, cancellation behaviour and cache-retention guarantees.
+warm-up option, Xcode Cloud setup, cancellation behaviour and cache-retention guarantees.
 
 ## Build Artifacts and Worktrees
 

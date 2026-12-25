@@ -18,6 +18,7 @@ WORKFLOWS = {
     'claude-code-review.yml': 2,
     'claude.yml': 1,
     'update-download-link.yml': 1,
+    'xcode-cloud-dispatch.yml': 1,
 }
 
 
@@ -118,6 +119,7 @@ class RunnerRoutingTests(unittest.TestCase):
             ('community update to opted-in PR', context(labels=['ci:blacksmith'], actor='contributor'), False),
             ('bot update to opted-in PR', context(labels=['ci:blacksmith'], actor='github-actions[bot]'), False),
             ('merge into main', context(event='push', ref='refs/heads/main'), False),
+            ('merge_group without toggle', context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-1'), False),
             ('push cannot spoof an opt-in', context(event='push', labels=['ci:blacksmith'], warm=True), False),
             ('ordinary manual main run', context(event='workflow_dispatch', ref='refs/heads/main'), False),
             ('manual main warm-up', context(event='workflow_dispatch', ref='refs/heads/main', warm=True), True),
@@ -183,9 +185,9 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertEqual(normal, 'ci-refs/pull/698/merge')
         gate_name = re.search(r'^    name: (.+)$', self.job('ci-gate'), re.M)[1]
         for action in ('labeled', 'unlabeled', 'synchronize'):
-            for label in ('ci:blacksmith', 'self-host', 'ci:release-check', 'bug'):
+            for label in ('ci:blacksmith', 'self-host', 'ci:xcode-cloud', 'ci:release-check', 'bug'):
                 ctx = context(action=action, changed_label=label)
-                relevant = action == 'synchronize' or label in ('ci:blacksmith', 'self-host', 'ci:release-check')
+                relevant = action == 'synchronize' or label in ('ci:blacksmith', 'self-host', 'ci:xcode-cloud', 'ci:release-check')
                 for job in ('changes', 'classifier-tests', 'ci-gate'):
                     condition = re.search(r'^    if: >-\n((?:      .+\n)+)', self.job(job), re.M)[1]
                     self.assertEqual(bool(evaluate(' '.join(condition.split()), ctx)), relevant)
@@ -268,6 +270,95 @@ class RunnerRoutingTests(unittest.TestCase):
         self.assertFalse(evaluate(build_if, docs_ctx))
         self.assertFalse(evaluate(test_if, docs_ctx))
 
+    def test_xcode_cloud_requires_enabled_trusted_same_repo_pr(self):
+        ctx = context(labels=['ci:xcode-cloud'])
+        ctx['vars'] = {'XCODE_CLOUD_CI_ENABLED': 'true', 'M5_CI_ENABLED': 'true'}
+        ctx['github']['triggering_actor'] = 'pHequals7'
+        ctx['github']['event']['pull_request']['head'] = {'repo': {'full_name': 'Muesli-HQ/muesli'}}
+        expression = self.expression('xcode_cloud')
+        self.assertTrue(evaluate(expression, ctx))
+        for path, value in [
+            (('vars', 'XCODE_CLOUD_CI_ENABLED'), 'false'),
+            (('github', 'event_name'), 'push'),
+            (('github', 'actor'), 'contributor'),
+            (('github', 'triggering_actor'), 'contributor'),
+            (('github', 'event', 'pull_request', 'user', 'login'), 'contributor'),
+            (('github', 'event', 'pull_request', 'head', 'repo', 'full_name'), 'fork/muesli'),
+            (('github', 'event', 'pull_request', 'labels'), []),
+            (('github', 'event', 'pull_request', 'labels'), [{'name': 'ci:xcode-cloud'}, {'name': 'ci:blacksmith'}]),
+            (('github', 'event', 'pull_request', 'labels'), [{'name': 'ci:xcode-cloud'}, {'name': 'self-host'}]),
+        ]:
+            case = deepcopy(ctx)
+            target = case
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            self.assertFalse(evaluate(expression, case), path)
+
+        # When M5 is disabled, self-host + ci:xcode-cloud routes to Xcode Cloud.
+        fallback = deepcopy(ctx)
+        fallback['vars']['M5_CI_ENABLED'] = 'false'
+        fallback['github']['event']['pull_request']['labels'] = [{'name': 'ci:xcode-cloud'}, {'name': 'self-host'}]
+        self.assertTrue(evaluate(expression, fallback))
+        self.assertFalse(evaluate(self.expression('self_host'), fallback))
+
+    def test_xcode_cloud_merge_queue_requires_enabled_toggle_and_trusted_ref(self):
+        ctx = context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-906-abc')
+        ctx['vars'] = {
+            'XCODE_CLOUD_CI_ENABLED': 'true',
+            'XCODE_CLOUD_MERGE_QUEUE_ENABLED': 'true',
+            'M5_CI_ENABLED': 'true',
+            'M5_MERGE_QUEUE_ENABLED': 'false',
+        }
+        ctx['github']['triggering_actor'] = 'pHequals7'
+        expression = self.expression('xcode_cloud')
+        self.assertTrue(evaluate(expression, ctx))
+        for path, value in [
+            (('vars', 'XCODE_CLOUD_MERGE_QUEUE_ENABLED'), 'false'),
+            (('vars', 'XCODE_CLOUD_MERGE_QUEUE_ENABLED'), None),
+            (('vars', 'XCODE_CLOUD_CI_ENABLED'), 'false'),
+            (('vars', 'M5_MERGE_QUEUE_ENABLED'), 'true'),
+            (('github', 'event_name'), 'push'),
+            (('github', 'ref'), 'refs/heads/gh-readonly-queue/other/pr-1'),
+            (('github', 'ref'), 'refs/heads/main'),
+            (('github', 'actor'), 'contributor'),
+            (('github', 'triggering_actor'), 'contributor'),
+            (('github', 'repository'), 'fork/muesli'),
+        ]:
+            case = deepcopy(ctx)
+            target = case
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            self.assertFalse(evaluate(expression, case), path)
+
+        def parse_if(job_name):
+            job = self.job(job_name)
+            multiline = re.search(r'^    if: >-\n((?:      .+\n)+)', job, re.M)
+            if multiline:
+                return ' '.join(multiline[1].split())
+            return re.search(r'^    if: (.+)$', job, re.M)[1]
+
+        xc_if = parse_if('xcode-cloud-tests')
+        m5_if = parse_if('m5-tests')
+        build_if = parse_if('build_release')
+        test_if = parse_if('test_shards')
+        native_ctx = {'needs': {'changes': {'outputs': {
+            'self_host': 'false', 'xcode_cloud': 'true', 'native_or_packaging': 'true',
+            'release_check': 'true', 'warm_blacksmith_cache': 'false',
+        }}}}
+        docs_ctx = {'needs': {'changes': {'outputs': {
+            'self_host': 'false', 'xcode_cloud': 'true', 'native_or_packaging': 'false',
+            'release_check': 'true', 'warm_blacksmith_cache': 'false',
+        }}}}
+        self.assertTrue(evaluate(xc_if, native_ctx))
+        self.assertFalse(evaluate(m5_if, native_ctx))
+        self.assertFalse(evaluate(build_if, native_ctx))
+        self.assertFalse(evaluate(test_if, native_ctx))
+        self.assertFalse(evaluate(xc_if, docs_ctx))
+        self.assertFalse(evaluate(build_if, docs_ctx))
+        self.assertFalse(evaluate(test_if, docs_ctx))
+
     def test_hosted_prs_consolidate_macos_checks_and_gate_release_builds(self):
         self.assertIn('  merge_group:\n    types: [checks_requested]\n', self.workflow)
         release_check = self.expression('release_check')
@@ -302,16 +393,18 @@ class RunnerRoutingTests(unittest.TestCase):
 
         build_if = ' '.join(re.search(r'^    if: >-\n((?:      .+\n)+)', self.job('build_release'), re.M)[1].split())
         for self_host in ('true', 'false'):
-            for release_flag in ('true', 'false'):
-                ctx = {'needs': {'changes': {'outputs': {
-                    'self_host': self_host,
-                    'native_or_packaging': 'true',
-                    'release_check': release_flag,
-                }}}}
-                self.assertEqual(
-                    bool(evaluate(build_if, ctx)),
-                    self_host == 'false' and release_flag == 'true',
-                )
+            for xcode_cloud in ('true', 'false'):
+                for release_flag in ('true', 'false'):
+                    ctx = {'needs': {'changes': {'outputs': {
+                        'self_host': self_host,
+                        'xcode_cloud': xcode_cloud,
+                        'native_or_packaging': 'true',
+                        'release_check': release_flag,
+                    }}}}
+                    self.assertEqual(
+                        bool(evaluate(build_if, ctx)),
+                        self_host == 'false' and xcode_cloud == 'false' and release_flag == 'true',
+                    )
 
         gate = self.job('ci-gate')
         self.assertIn('RELEASE_REQUIRED:', gate)
@@ -489,6 +582,48 @@ class RunnerRoutingTests(unittest.TestCase):
             self.assertEqual(evaluate_jobs(dispatch_out), (True, True, True))
 
         self.assertIn('UPDATE_FLOW_REQUIRED:', self.job('ci-gate'))
+
+    def test_blacksmith_merge_queue_requires_enabled_toggle_without_m5_and_trusted_ref(self):
+        expressions = re.findall(r'^    runs-on: >-\n((?:      .+\n)+)', self.workflow, re.M)
+        self.assertEqual(len(expressions), WORKFLOWS['ci.yml'])
+        ctx = context(event='merge_group', ref='refs/heads/gh-readonly-queue/main/pr-906-abc')
+        ctx['vars'] = {
+            'BLACKSMITH_MERGE_QUEUE_ENABLED': 'true',
+            'M5_CI_ENABLED': 'true',
+            'M5_MERGE_QUEUE_ENABLED': 'false',
+            'XCODE_CLOUD_CI_ENABLED': 'true',
+            'XCODE_CLOUD_MERGE_QUEUE_ENABLED': 'false',
+        }
+        write = self.expression('cache_write_allowed')
+        self.assertFalse(bool(evaluate(write, ctx)))
+        for block in expressions:
+            expression = ' '.join(block.split()).removeprefix('${{').removesuffix('}}').strip()
+            native = 'blacksmith-6vcpu-macos-26' in expression
+            paid = 'blacksmith-6vcpu-macos-26' if native else 'blacksmith-4vcpu-ubuntu-2404'
+            free = 'macos-26' if native else 'ubuntu-latest'
+            self.assertEqual(evaluate(expression, ctx), paid)
+            xc_disabled = deepcopy(ctx)
+            xc_disabled['vars']['XCODE_CLOUD_CI_ENABLED'] = 'false'
+            xc_disabled['vars']['XCODE_CLOUD_MERGE_QUEUE_ENABLED'] = 'true'
+            self.assertEqual(evaluate(expression, xc_disabled), paid)
+            for path, value in [
+                (('vars', 'BLACKSMITH_MERGE_QUEUE_ENABLED'), 'false'),
+                (('vars', 'BLACKSMITH_MERGE_QUEUE_ENABLED'), None),
+                (('vars', 'M5_MERGE_QUEUE_ENABLED'), 'true'),
+                (('vars', 'XCODE_CLOUD_MERGE_QUEUE_ENABLED'), 'true'),
+                (('github', 'actor'), 'contributor'),
+                (('github', 'repository'), 'fork/muesli'),
+                (('github', 'ref'), 'refs/heads/gh-readonly-queue/other/pr-1'),
+                (('github', 'ref'), 'refs/heads/main'),
+                (('github', 'event_name'), 'push'),
+            ]:
+                case = deepcopy(ctx)
+                target = case
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.subTest(runner=paid, path=path, value=value):
+                    self.assertEqual(evaluate(expression, case), free)
 
     def test_regression_suite_is_registered(self):
         self.assertIn('run: python3 ./scripts/test_ci_runner_routing.py', self.workflow)

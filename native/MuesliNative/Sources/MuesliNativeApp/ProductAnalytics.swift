@@ -15,6 +15,7 @@ enum AnalyticsField: String, Sendable {
 }
 enum AnalyticsValue: String, Sendable {
     case buffered, native_stream, parakeet, whisper, bodhan, cohere
+    case phonon, nemotron, bark, fluid_speech, medasr, sensevoice
     case capture, transcription, generation, delivery, storage, setup, permission, download, load
     case hold, toggle, rewrite, question, settings, desktop, manual, live, imported, postprocess
     case yes, no, unknown, success, failed, blocked, cancelled, partial, discarded

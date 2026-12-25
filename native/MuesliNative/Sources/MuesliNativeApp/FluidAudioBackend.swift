@@ -179,6 +179,52 @@ actor FluidAudioTranscriber {
         return Self.speechResult(result, modelID: modelID)
     }
 
+    static let minimumPreviewSamples = ASRConstants.minimumRequiredSamples(forSampleRate: 16_000)
+
+    static func previewInputSamples(for samples: [Float]) -> [Float] {
+        guard !samples.isEmpty, samples.count < minimumPreviewSamples else { return samples }
+        return samples + [Float](repeating: 0, count: minimumPreviewSamples - samples.count)
+    }
+
+    static func clampedPreviewWords(
+        _ words: [BufferedTranscriptionWord],
+        sampleCount: Int,
+        sampleRate: Double = 16_000
+    ) -> [BufferedTranscriptionWord] {
+        let clipDuration = sampleRate.isFinite && sampleRate > 0
+            ? max(0, Double(max(0, sampleCount)) / sampleRate)
+            : 0
+        var previousStart = 0.0
+        return words.map { word in
+            let rawStart = word.start.isFinite ? word.start : previousStart
+            let rawEnd = word.end.isFinite ? word.end : rawStart
+            let start = min(clipDuration, max(previousStart, rawStart))
+            let end = min(clipDuration, max(start, rawEnd))
+            previousStart = start
+            return BufferedTranscriptionWord(
+                text: word.text,
+                start: start,
+                end: end,
+                confidence: word.confidence
+            )
+        }
+    }
+
+    static func previewDecodeWindow(
+        from raw: ASRResult,
+        modelID: String,
+        originalSampleCount: Int,
+        requiresWordTimings: Bool
+    ) throws -> BufferedTranscriptionWindow {
+        let result = speechResult(raw, modelID: modelID)
+        guard requiresWordTimings else { return .init(text: result.text, words: []) }
+        let built = FluidAudioBufferedWordTimings.build(from: result.tokenTimings ?? [])
+        let words = originalSampleCount < minimumPreviewSamples
+            ? clampedPreviewWords(built, sampleCount: originalSampleCount)
+            : built
+        return try previewWindow(text: result.text, words: words)
+    }
+
     func transcribePreview(
         samples: [Float], language: String? = nil, expectedVersion: AsrModelVersion = .v3,
         expectedModelID: String? = nil, requiresWordTimings: Bool = true
@@ -191,24 +237,31 @@ actor FluidAudioTranscriber {
         let modelID = expectedModelID ?? FluidAudioModel.modelID(for: expectedVersion)
         try await loadModels(modelID: modelID, allowDownload: false)
         guard let asrManager else { throw TranscriberError.notLoaded }
+        guard !samples.isEmpty else { return .init(text: "", words: []) }
         var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
-        let raw = try await asrManager.transcribe(samples, decoderState: &decoderState,
+        let raw = try await asrManager.transcribe(Self.previewInputSamples(for: samples), decoderState: &decoderState,
                                                     language: language.flatMap(Language.init(rawValue:)))
         try Task.checkCancellation()
-        let result = Self.speechResult(raw, modelID: modelID)
-        guard requiresWordTimings else { return .init(text: result.text, words: []) }
-        let words = FluidAudioBufferedWordTimings.build(from: result.tokenTimings ?? [])
-        return try Self.previewWindow(text: result.text, words: words)
+        return try Self.previewDecodeWindow(
+            from: raw,
+            modelID: modelID,
+            originalSampleCount: samples.count,
+            requiresWordTimings: requiresWordTimings
+        )
     }
 
     static func speechResult(_ result: ASRResult, modelID: String?) -> ASRResult {
         guard let timings = result.tokenTimings, let modelID else { return result }
-        let multilingual = [BackendOption.parakeetMultilingual.model, BackendOption.parakeetRedux.model,
-                            BackendOption.phonon25.model].contains(modelID)
+        let v3Controls = [
+            BackendOption.parakeetMultilingual.model,
+            BackendOption.parakeetRedux.model,
+            BackendOption.phonon25.model,
+            FluidCatalogModel.barkClean.rawValue,
+        ].contains(modelID)
         let speech = timings.filter { token in
             let id = token.tokenId
             if id == 0 { return false }
-            return !multilingual || !((1...233).contains(id) || (244...273).contains(id))
+            return !v3Controls || !((1...233).contains(id) || (244...273).contains(id))
         }
         guard speech.count != timings.count else { return result }
         let text = speech.map(\.token).joined().replacingOccurrences(of: "▁", with: " ")

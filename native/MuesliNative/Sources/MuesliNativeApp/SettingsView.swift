@@ -167,6 +167,7 @@ struct SettingsView: View {
     @State private var hasCheckedSystemAudioPermission = false
     @State private var isCheckingSystemAudioPermission = false
     @State private var calendarPermission = CalendarPermissionState()
+    @State private var browserAutomationPermission = BrowserAutomationPermissionState()
     @State private var calendarSourcesRefresh = CalendarSourceRefreshState()
     @State private var isShowingICloudSyncReconnectConfirmation = false
     @State private var isShowingICloudSyncResetConfirmation = false
@@ -261,7 +262,7 @@ struct SettingsView: View {
         }
         if selected == .selectedModelBuffered {
             guard appState.selectedMeetingTranscriptionBackend.supportsBufferedLiveTranscription else {
-                return "Choose a downloaded Parakeet, Whisper, or Bodhan meeting model to show live captions."
+                return "Choose a downloaded meeting model that supports live captions."
             }
             return "Shows live captions using your meeting model. Wording may change in the saved transcript."
         }
@@ -505,6 +506,9 @@ struct SettingsView: View {
                 }
                 appState.selectedSettingsPane = pane
                 calendarPermission.refresh()
+                if pane == .general {
+                    browserAutomationPermission.refresh()
+                }
                 if pane == .dictation || pane == .meetings {
                     loadCachedAudioInputDevices()
                 }
@@ -3532,6 +3536,16 @@ struct SettingsView: View {
                     .padding(.bottom, MuesliTheme.spacing4)
             }
             Divider().background(MuesliTheme.surfaceBorder)
+            permissionStatusRow(
+                "Browser Meeting Monitor",
+                description: browserAutomationPermission.hasChecked ? browserAutomationPermission.snapshot.description : nil,
+                granted: browserAutomationPermission.snapshot.granted,
+                action: requestBrowserAutomationPermission,
+                pane: "Privacy_Automation",
+                isBusy: browserAutomationPermission.requesting || !browserAutomationPermission.hasChecked,
+                actionTitle: browserAutomationPermission.snapshot.actionTitle
+            )
+            Divider().background(MuesliTheme.surfaceBorder)
             SettingsRow(label: "", description: "Already enabled access in System Settings? Restart muesli to apply permission changes.") {
                 compactActionButton("Restart muesli…") {
                     controller.confirmPermissionRestart()
@@ -3544,13 +3558,14 @@ struct SettingsView: View {
     @ViewBuilder
     private func permissionStatusRow(
         _ name: String,
+        description: String? = nil,
         granted: Bool,
         action: @escaping () -> Void,
         pane: String,
         isBusy: Bool = false,
         actionTitle: String = "Grant"
     ) -> some View {
-        settingsCompactRow(name) {
+        settingsCompactRow(name, description: description) {
             HStack(spacing: MuesliTheme.spacing8) {
                 permissionStatusControl(granted: granted, actionTitle: actionTitle, isBusy: isBusy, action: action)
                 Button {
@@ -3633,6 +3648,12 @@ struct SettingsView: View {
         }
     }
 
+    private func requestBrowserAutomationPermission() {
+        Task { @MainActor in
+            await browserAutomationPermission.requestAccess()
+        }
+    }
+
     @ViewBuilder
     private func screenContextControl() -> some View {
         if accessibilityGranted {
@@ -3692,10 +3713,12 @@ struct SettingsView: View {
 
     private func stopPermissionMonitoring() {
         controller.endInteractionPermissionMonitoring(clientID: permissionMonitoringClientID)
+        browserAutomationPermission.cancelRefresh()
     }
 
     private func refreshPermissionStatuses(for reason: SettingsPermissionRefreshReason) {
         calendarPermission.refresh()
+        browserAutomationPermission.refresh()
         if reason.refreshesLaunchAtLogin {
             controller.refreshLaunchAtLoginState()
         }

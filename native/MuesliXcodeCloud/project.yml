@@ -1,0 +1,30 @@
+name: MuesliXcodeCloud
+options:
+  deploymentTarget:
+    macOS: "14.2"
+  xcodeVersion: "15.0"
+  projectFormat: xcode14_0
+
+targets:
+  MuesliXcodeCloudRunner:
+    type: framework
+    platform: macOS
+    sources:
+      - Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muesli.xcodecloud.runner
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        MACOSX_DEPLOYMENT_TARGET: "14.2"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        SKIP_INSTALL: YES
+
+schemes:
+  MuesliXcodeCloudRunner:
+    build:
+      targets:
+        MuesliXcodeCloudRunner: all

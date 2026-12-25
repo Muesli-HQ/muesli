@@ -271,7 +271,32 @@ actor TranscriptionCoordinator {
     ) throws -> BufferedTranscriptionSession {
         guard backend.supportsBufferedLiveTranscription else {
             throw NSError(domain: "MuesliBufferedTranscription", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported Parakeet, WhisperKit, Bodhan, or Cohere model."])
+                userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported local transcription model."])
+        }
+        if let entry = FluidCatalogModel(rawValue: backend.model) {
+            return BufferedTranscriptionSession(decode: { samples in
+                try await self.transcribeBufferedFluidCatalog(
+                    samples: samples, entry: entry, requiresWordTimings: true
+                )
+            }, decodeWithoutTimings: { samples in
+                try await self.transcribeBufferedFluidCatalog(
+                    samples: samples, entry: entry, requiresWordTimings: false
+                ).text
+            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
+        }
+        if backend.backend == "medasr" {
+            let transcriber = medASRTranscriber
+            return BufferedTranscriptionSession(decode: { samples in
+                try await transcriber.transcribePreview(samples: samples, requiresWordTimings: true)
+            }, decodeWithoutTimings: { samples in
+                try await transcriber.transcribePreview(samples: samples, requiresWordTimings: false).text
+            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
+        }
+        if backend.backend == "sensevoice" {
+            let transcriber = senseVoiceTranscriber
+            return BufferedTranscriptionSession(decodeWithoutTimings: { samples in
+                try await transcriber.transcribePreview(samples: samples)
+            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "cohere" {
             let model = CohereTranscribeModel.resolved(backend.model)
@@ -324,16 +349,17 @@ actor TranscriptionCoordinator {
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         let transcriber = fluidTranscriber
-        let version = FluidAudioModel.version(for: backend.model)
+        let expectedModelID = backend.model
+        let version = FluidAudioModel.version(for: expectedModelID)
         return BufferedTranscriptionSession(decode: { samples in
             try await transcriber.transcribePreview(
                 samples: samples, language: parakeetLanguage == .auto ? nil : parakeetLanguage.rawValue,
-                expectedVersion: version
+                expectedVersion: version, expectedModelID: expectedModelID
             )
         }, decodeWithoutTimings: { samples in
             try await transcriber.transcribePreview(
                 samples: samples, language: parakeetLanguage == .auto ? nil : parakeetLanguage.rawValue,
-                expectedVersion: version, requiresWordTimings: false
+                expectedVersion: version, expectedModelID: expectedModelID, requiresWordTimings: false
             ).text
         }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
     }
@@ -416,6 +442,37 @@ actor TranscriptionCoordinator {
                     qwen: config.resolvedQwen3AsrLanguage, cohere: config.resolvedCohereLanguage,
                     nemotron: config.resolvedNemotron35Language),
                 enablePostProcessor: false, customWords: quillCustomWords(config)).text
+        }
+    }
+
+    private func transcribeBufferedFluidCatalog(
+        samples: [Float],
+        entry: FluidCatalogModel,
+        requiresWordTimings: Bool
+    ) async throws -> BufferedTranscriptionWindow {
+        guard #available(macOS 15, *) else {
+            throw NSError(domain: "MuesliBufferedTranscription", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "\(entry.option.label) requires macOS 15 or later."])
+        }
+        try Task.checkCancellation()
+        if muesliProASRLoaded {
+            await unloadMuesliProASR()
+        }
+        return try await withModelReservation(for: "fluid-catalog") {
+            if self.fluidCatalogRuntime?.entry != entry {
+                self.fluidCatalogRuntime = nil
+                self.fluidCatalogRuntime = try await ManagedASRModelDownloader.loadValidated(
+                    entry.plan, allowDownload: false
+                ) { directory in
+                    try await FluidCatalogRuntime(entry, directory: directory)
+                }
+            }
+            guard let runtime = self.fluidCatalogRuntime,
+                  runtime.entry == entry,
+                  let decodePreview = runtime.decodePreview else {
+                throw CocoaError(.featureUnsupported)
+            }
+            return try await decodePreview(samples, requiresWordTimings)
         }
     }
 
@@ -1204,14 +1261,52 @@ actor TranscriptionCoordinator {
             return
         }
         if let entry = FluidCatalogModel(rawValue: backend.model) {
+            var loadedFreshly = false
             if fluidCatalogRuntime?.entry != entry {
                 fluidCatalogRuntime = nil
                 guard #available(macOS 15, *) else { throw CocoaError(.featureUnsupported) }
                 fluidCatalogRuntime = try await ManagedASRModelDownloader.loadValidated(
                     entry.plan, progress: progress, progressSnapshot: progressSnapshot
                 ) { directory in
-                    try await FluidCatalogRuntime(entry, directory: directory)
+                    let loading = ModelDownloadProgress.preparing(
+                        modelID: entry.plan.modelID,
+                        message: "Loading \(entry.option.label)..."
+                    )
+                    progress?(0.95, loading.message)
+                    progressSnapshot?(loading)
+                    return try await FluidCatalogRuntime(entry, directory: directory)
                 }
+                loadedFreshly = true
+            }
+            if warmup, let runtime = fluidCatalogRuntime, runtime.entry == entry, !runtime.hasCompletedWarmup {
+                if runtime.supportsWarmup {
+                    let warming = ModelDownloadProgress.preparing(
+                        modelID: entry.plan.modelID,
+                        message: "Warming up \(entry.option.label)..."
+                    )
+                    progress?(0.98, warming.message)
+                    progressSnapshot?(warming)
+                    fputs("[muesli-native] \(entry.option.label) warmup: running silent audio for graph compilation...\n", stderr)
+                }
+                do {
+                    try await runtime.warmup()
+                    if runtime.supportsWarmup {
+                        fputs("[muesli-native] \(entry.option.label) warmup complete\n", stderr)
+                    }
+                } catch {
+                    if loadedFreshly, self.fluidCatalogRuntime === runtime {
+                        self.fluidCatalogRuntime = nil
+                    }
+                    throw error
+                }
+            }
+            if loadedFreshly || warmup {
+                let ready = ModelDownloadProgress.preparing(
+                    modelID: entry.plan.modelID,
+                    message: "Model ready"
+                ).replacing(phase: .ready, message: "Model ready")
+                progress?(1.0, nil)
+                progressSnapshot?(ready)
             }
             return
         }
@@ -1225,6 +1320,7 @@ actor TranscriptionCoordinator {
             )
         case "parakeet-unified":
             try await parakeetUnifiedTranscriber.loadModels(
+                warmup: warmup,
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )

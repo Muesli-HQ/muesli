@@ -559,7 +559,7 @@ extension MuesliController {
                 guard enabled else { return nil }
                 guard self.selectedDictationProvider == .local,
                       self.selectedBackend.supportsBufferedLiveTranscription else {
-                    return "Select a local Parakeet, Whisper, or Bodhan model first."
+                    return "Select a supported local dictation model first."
                 }
                 return (availability?.contains(self.selectedBackend) ?? self.selectedBackend.isDownloaded) ? nil : "Download the selected dictation model first."
             })
@@ -813,12 +813,27 @@ extension MuesliController {
         toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting transcripts and notes", \.useVocabularyInMeetingTranscripts)
         toggle("meeting_hover_transcript", "Show meeting transcript on hover", \.showMeetingTranscriptOnIndicatorHover)
         menu("live_transcript_order", "Live transcript order", LiveTranscriptOrder.allCases, \.liveTranscriptOrder, title: { $0 == .newestFirst ? "Newest first" : "Oldest first" })
-        toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings)
+        toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings, apply: { enabled in
+            self.updateConfig {
+                $0.autoRecordMeetings = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("auto_export_meetings", "Auto-export meetings", \.autoExportMarkdownEnabled)
-        toggle("meeting_reminders", "Scheduled meeting notifications", \.showScheduledMeetingNotifications)
+        toggle("meeting_reminders", "Scheduled meeting notifications", \.showScheduledMeetingNotifications, apply: { enabled in
+            self.updateConfig {
+                $0.showScheduledMeetingNotifications = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("calendar_meeting_links_only", "Only show events with a meeting link", \.calendarMeetingLinksOnly,
                apply: updateCalendarMeetingLinkFilter)
-        toggle("meeting_detection", "Detected meeting notifications", \.showMeetingDetectionNotification)
+        toggle("meeting_detection", "Detected meeting notifications", \.showMeetingDetectionNotification, apply: { enabled in
+            self.updateConfig {
+                $0.showMeetingDetectionNotification = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("meeting_auto_stop", "Stop recording when a meeting ends", \.meetingAutoStopEnabled,
                apply: setMeetingAutoStopEnabled)
         toggle("meeting_hook", "Post-meeting hook", \.meetingHookEnabled)
@@ -859,7 +874,7 @@ extension MuesliController {
                 if value == MeetingLiveCaptionBackend.selectedModelBuffered.rawValue {
                     let selected = self.appState.selectedMeetingTranscriptionBackend
                     return selected.supportsBufferedLiveTranscription && (availability?.contains(selected) ?? selected.isDownloaded)
-                        ? nil : "Select a downloaded Parakeet, Whisper, or Bodhan final meeting model first."
+                        ? nil : "Select a downloaded final meeting model that supports live captions first."
                 }
                 return value == "off" || (availability.map { $0.liveCaptionIDs.contains(value) } ?? (MeetingLiveCaptionBackend(rawValue: value)?.isDownloaded == true)) ? nil : "Download this live transcript model from Models first."
             }) { value in

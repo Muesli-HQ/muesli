@@ -433,7 +433,7 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key>
   <string>$APP_DISPLAY_NAME records microphone audio for dictation, meetings, and Vidshot narration.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>$APP_DISPLAY_NAME checks your browser's active tab to identify meeting links.</string>
+  <string>$APP_DISPLAY_NAME checks the active tab URL to detect calls like Google Meet so it can offer to take meeting notes. It never browses or changes tabs unless you explicitly ask it to.</string>
   <key>NSInputMonitoringUsageDescription</key>
   <string>$APP_DISPLAY_NAME monitors keyboard events to trigger push-to-talk dictation.</string>
   <key>NSAudioCaptureUsageDescription</key>

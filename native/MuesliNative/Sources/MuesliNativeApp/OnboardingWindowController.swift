@@ -114,6 +114,11 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window = nil
     }
 
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+        controller.onboardingWindowDidClose()
+    }
+
     private func buildWindow() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),

@@ -579,6 +579,9 @@ struct DashboardRootView: View {
             GlobalSearchPanel(controller: controller, appState: appState)
         }
         .onChange(of: appState.selectedTab) { _, tab in
+            if tab == .meetings {
+                controller.activateMeetingMonitoringIfNeeded()
+            }
             if appState.activeFeatureTour == nil, let feature = NewFeature.sidebar(tab) {
                 NewFeatureDiscovery.shared.markUsed(feature)
             }
