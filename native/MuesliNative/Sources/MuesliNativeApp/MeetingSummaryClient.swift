@@ -791,7 +791,8 @@ enum MeetingSummaryClient {
                 visualContext: visualContext,
                 callScreenOCR: callScreenOCR,
                 identifySpeakers: identifySpeakers,
-                previousMeetingNotes: previousMeetingNotes
+                previousMeetingNotes: previousMeetingNotes,
+                isScreenContextAllowed: isScreenContextAllowed
             )
             return generatedNotes
         }
@@ -807,7 +808,8 @@ enum MeetingSummaryClient {
                 visualContext: visualContext,
                 callScreenOCR: callScreenOCR,
                 identifySpeakers: identifySpeakers,
-                previousMeetingNotes: previousMeetingNotes
+                previousMeetingNotes: previousMeetingNotes,
+                isScreenContextAllowed: isScreenContextAllowed
             )
             return generatedNotes
         }
@@ -1361,7 +1363,7 @@ enum MeetingSummaryClient {
         }
     }
 
-    private static func summarizeWithOllama(
+    static func summarizeWithOllama(
         transcript: String,
         meetingTitle: String,
         existingNotes: String?,
@@ -1372,7 +1374,11 @@ enum MeetingSummaryClient {
         visualContext: String? = nil,
         callScreenOCR: String? = nil,
         identifySpeakers: Bool = false,
-        previousMeetingNotes: String? = nil
+        previousMeetingNotes: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil,
+        send: (URLRequest) async throws -> (Data, URLResponse) = { request in
+            try await URLSession.shared.data(for: request)
+        }
     ) async throws -> String {
         let baseURLString = config.ollamaURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseURL: URL
@@ -1389,17 +1395,18 @@ enum MeetingSummaryClient {
         let configuredModel = config.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = configuredModel.isEmpty ? defaultOllamaModel : configuredModel
         let instructions = summaryInstructions(for: template, existingNotes: existingNotes, manualNotes: manualNotes, previousMeetingNotes: previousMeetingNotes, identifySpeakers: identifySpeakers)
-        let userPrompt = summaryUserPrompt(
-            transcript: transcript,
-            meetingTitle: meetingTitle,
-            existingNotes: existingNotes,
-            manualNotes: manualNotes,
-            participantNames: participantNames,
-            visualContext: visualContext,
-            callScreenOCR: callScreenOCR,
-            previousMeetingNotes: previousMeetingNotes
-        )
         func makeRequest(includeThinking: Bool) -> URLRequest {
+            let allowScreenContext = isScreenContextAllowed?() ?? true
+            let userPrompt = summaryUserPrompt(
+                transcript: transcript,
+                meetingTitle: meetingTitle,
+                existingNotes: existingNotes,
+                manualNotes: manualNotes,
+                participantNames: participantNames,
+                visualContext: allowScreenContext ? visualContext : nil,
+                callScreenOCR: allowScreenContext ? callScreenOCR : nil,
+                previousMeetingNotes: previousMeetingNotes
+            )
             var body: [String: Any] = [
                 "model": model,
                 "messages": [
@@ -1425,11 +1432,11 @@ enum MeetingSummaryClient {
         }
 
         do {
-            var (data, response) = try await URLSession.shared.data(for: makeRequest(includeThinking: true))
+            var (data, response) = try await send(makeRequest(includeThinking: true))
             if let http = response as? HTTPURLResponse,
                ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data) {
                 try Task.checkCancellation()
-                (data, response) = try await URLSession.shared.data(for: makeRequest(includeThinking: false))
+                (data, response) = try await send(makeRequest(includeThinking: false))
             }
             try validateHTTPResponse(response, data: data, backend: "Ollama")
             guard
@@ -1460,7 +1467,8 @@ enum MeetingSummaryClient {
         visualContext: String? = nil,
         callScreenOCR: String? = nil,
         identifySpeakers: Bool = false,
-        previousMeetingNotes: String? = nil
+        previousMeetingNotes: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         guard let requestURL = resolveLMStudioURL(config: config) else {
             throw MeetingSummaryError.backendFailed(backend: "LM Studio", statusCode: nil, message: "Invalid LM Studio URL: \(config.lmStudioURL)")
@@ -1489,7 +1497,8 @@ enum MeetingSummaryClient {
             callScreenOCR: callScreenOCR,
             identifySpeakers: identifySpeakers,
             previousMeetingNotes: previousMeetingNotes,
-            timeout: lmStudioSummaryTimeout
+            timeout: lmStudioSummaryTimeout,
+            isScreenContextAllowed: isScreenContextAllowed
         )
     }
 
@@ -1569,7 +1578,8 @@ enum MeetingSummaryClient {
                 identifySpeakers: identifySpeakers,
                 previousMeetingNotes: previousMeetingNotes,
                 timeout: customLLMSummaryTimeout,
-                extraHeaders: extraHeaders
+                extraHeaders: extraHeaders,
+                isScreenContextAllowed: isScreenContextAllowed
             )
         case .anthropic:
             return try await summarizeWithAnthropicMessages(
@@ -1627,7 +1637,7 @@ enum MeetingSummaryClient {
         )
     }
 
-    private static func summarizeWithChatCompletions(
+    static func summarizeWithChatCompletions(
         backend: String,
         requestURL: URL,
         apiKey: String,
@@ -1644,24 +1654,29 @@ enum MeetingSummaryClient {
         identifySpeakers: Bool = false,
         previousMeetingNotes: String?,
         timeout: TimeInterval,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil,
+        send: (URLRequest) async throws -> (Data, URLResponse) = { request in
+            try await URLSession.shared.data(for: request)
+        }
     ) async throws -> String {
         let instructions = summaryInstructions(for: template, existingNotes: existingNotes, manualNotes: manualNotes, previousMeetingNotes: previousMeetingNotes, identifySpeakers: identifySpeakers)
-        let userPrompt = summaryUserPrompt(
-            transcript: transcript,
-            meetingTitle: meetingTitle,
-            existingNotes: existingNotes,
-            manualNotes: manualNotes,
-            participantNames: participantNames,
-            visualContext: visualContext,
-            callScreenOCR: callScreenOCR,
-            previousMeetingNotes: previousMeetingNotes
-        )
         let isOpenAI = requestURL.host?.contains("openai.com") == true
         let lmStudioEffort = backend == "LM Studio"
             ? ReasoningEffortPolicy.lmStudio.apiValue(for: model, preferred: config.meetingSummaryReasoningEffort)
             : nil
         func makeRequest(reasoningEffort: String?) throws -> URLRequest {
+            let allowScreenContext = isScreenContextAllowed?() ?? true
+            let userPrompt = summaryUserPrompt(
+                transcript: transcript,
+                meetingTitle: meetingTitle,
+                existingNotes: existingNotes,
+                manualNotes: manualNotes,
+                participantNames: participantNames,
+                visualContext: allowScreenContext ? visualContext : nil,
+                callScreenOCR: allowScreenContext ? callScreenOCR : nil,
+                previousMeetingNotes: previousMeetingNotes
+            )
             var body: [String: Any] = [
                 "model": model,
                 "messages": [
@@ -1691,12 +1706,12 @@ enum MeetingSummaryClient {
         }
 
         do {
-            var (data, response) = try await URLSession.shared.data(for: try makeRequest(reasoningEffort: lmStudioEffort))
+            var (data, response) = try await send(try makeRequest(reasoningEffort: lmStudioEffort))
             if lmStudioEffort != nil,
                let http = response as? HTTPURLResponse,
                ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data) {
                 try Task.checkCancellation()
-                (data, response) = try await URLSession.shared.data(for: try makeRequest(reasoningEffort: nil))
+                (data, response) = try await send(try makeRequest(reasoningEffort: nil))
             }
             try validateHTTPResponse(response, data: data, backend: backend)
             guard

@@ -4,7 +4,12 @@ import MuesliCore
 /// Reuses credentials and wire adapters, with an ephemeral Quill-specific config snapshot.
 /// No meeting settings or provider selections are mutated.
 enum QuillAssistantClient {
-    static func generate(_ request: QuillAssistantRequest, config: AppConfig, model: String) async throws -> QuillAssistantAction {
+    static func generate(
+        _ request: QuillAssistantRequest,
+        config: AppConfig,
+        model: String,
+        client: MeetingTextGenerationClient = MeetingTextGenerationClient()
+    ) async throws -> QuillAssistantAction {
         let backend = TranscriptCleanupBackendOption.resolved(config.quilBackend)
         guard let llm = backend.llmBackend else { throw QuilTransformationError.unsupportedModel }
         var providerConfig = config
@@ -12,7 +17,6 @@ enum QuillAssistantClient {
         providerConfig.meetingSummaryBackend = llm.backend
         providerConfig[keyPath: provider.modelKeyPath] = model
         providerConfig.meetingSummaryReasoningEffort = config.transcriptCleanupReasoningEffort
-        let client = MeetingTextGenerationClient()
         let prompt = try request.prompt()
         let base = MeetingTextGenerationRequest(system: QuillAssistantRequest.system, user: prompt,
             config: providerConfig, maxOutputTokens: request.hostedMaximumOutputTokens)
@@ -49,8 +53,7 @@ enum QuillAssistantClient {
             if provider != .ollama { body["parallel_tool_calls"] = false; body["tool_choice"] = "auto" }
         }
         wire.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (responseData, response) = try await client.load(wire)
-        try Task.checkCancellation()
+        let (responseData, response) = try await client.loadWithLocalThinkingFallback(wire, provider: provider)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw TranscriptCleanupError.backendFailed("Quill's provider rejected the tool request. Check the selected model's tool support and connection.")
         }

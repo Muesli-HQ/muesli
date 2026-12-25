@@ -84,7 +84,13 @@ public enum ReasoningEffortPolicy: String {
         guard statusCode == 400 else { return false }
         let message = extractedErrorText(from: data).lowercased()
         return message.contains("does not support thinking")
-            || (message.contains("think") && (message.contains("unknown") || message.contains("unsupported") || message.contains("invalid")))
+            || (message.contains("think") && (
+                message.contains("not supported")
+                || message.contains("unknown")
+                || message.contains("unsupported")
+                || message.contains("invalid")
+            ))
+            || (message.contains("chatrequest.think") && message.contains("cannot unmarshal"))
     }
 
     public static func isUnsupportedReasoningEffortError(statusCode: Int, data: Data) -> Bool {

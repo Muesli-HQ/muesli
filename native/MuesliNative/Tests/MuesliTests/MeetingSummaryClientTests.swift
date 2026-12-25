@@ -2451,4 +2451,111 @@ struct MeetingSummaryClientTests {
         #expect(!sentPrompt.contains("<call_screen_ocr>"))
     }
 
+    @Test("local summary compatibility retry rechecks screen-context consent before resending")
+    func localSummaryCompatibilityRetryRechecksScreenContextConsent() async throws {
+        var config = AppConfig()
+        config.ollamaModel = "qwen3:8b"
+        config.lmStudioModel = "qwen3-8b"
+        config.meetingSummaryReasoningEffort = .medium
+
+        // Ollama compatibility retry
+        let ollamaConsent = OSAllocatedUnfairLock(initialState: true)
+        let ollamaAttempts = OSAllocatedUnfairLock<[(think: String?, prompt: String)]>(initialState: [])
+        let ollamaNotes = try await MeetingSummaryClient.summarizeWithOllama(
+            transcript: "Team agreed on launch scope.",
+            meetingTitle: "Launch Sync",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: config,
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "Confidential Screen Slide",
+            callScreenOCR: "[10:00:00] Confidential Call OCR",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            isScreenContextAllowed: { ollamaConsent.withLock { $0 } },
+            send: { request in
+                let requestBody = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                let userPrompt = try #require(messages.last?["content"])
+                let thinkValue = payload["think"].map { "\($0)" }
+                let count = ollamaAttempts.withLock { attempts -> Int in
+                    attempts.append((think: thinkValue, prompt: userPrompt))
+                    return attempts.count
+                }
+                if count == 1 {
+                    ollamaConsent.withLock { $0 = false }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"error":"think value \"medium\" is not supported for this model"}"#.utf8), response)
+                }
+                let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let body = try JSONSerialization.data(withJSONObject: ["message": ["content": "## Summary\n- Agreed on launch scope."]])
+                return (body, response)
+            }
+        )
+        #expect(ollamaNotes == "## Summary\n- Agreed on launch scope.")
+        let recordedOllama = ollamaAttempts.withLock { $0 }
+        #expect(recordedOllama.count == 2)
+        #expect(recordedOllama[0].think == "medium")
+        #expect(recordedOllama[0].prompt.contains("Confidential Screen Slide"))
+        #expect(recordedOllama[1].think == nil)
+        #expect(recordedOllama[1].prompt.contains("Team agreed on launch scope."))
+        #expect(!recordedOllama[1].prompt.contains("Confidential Screen Slide"))
+        #expect(!recordedOllama[1].prompt.contains("Confidential Call OCR"))
+        #expect(!recordedOllama[1].prompt.contains("<call_screen_ocr>"))
+
+        // LM Studio compatibility retry
+        let lmConsent = OSAllocatedUnfairLock(initialState: true)
+        let lmAttempts = OSAllocatedUnfairLock<[(effort: String?, prompt: String)]>(initialState: [])
+        let lmURL = try #require(URL(string: "http://localhost:1234/v1/chat/completions"))
+        let lmNotes = try await MeetingSummaryClient.summarizeWithChatCompletions(
+            backend: "LM Studio",
+            requestURL: lmURL,
+            apiKey: "",
+            model: "qwen3-8b",
+            transcript: "Team agreed on launch scope.",
+            meetingTitle: "Launch Sync",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: config,
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "Confidential Screen Slide",
+            callScreenOCR: "[10:00:00] Confidential Call OCR",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            timeout: 300,
+            isScreenContextAllowed: { lmConsent.withLock { $0 } },
+            send: { request in
+                let requestBody = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                let userPrompt = try #require(messages.last?["content"])
+                let count = lmAttempts.withLock { attempts -> Int in
+                    attempts.append((effort: payload["reasoning_effort"] as? String, prompt: userPrompt))
+                    return attempts.count
+                }
+                if count == 1 {
+                    lmConsent.withLock { $0 = false }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#.utf8), response)
+                }
+                let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let body = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": "## Summary\n- Agreed on launch scope."]]]])
+                return (body, response)
+            }
+        )
+        #expect(lmNotes == "## Summary\n- Agreed on launch scope.")
+        let recordedLM = lmAttempts.withLock { $0 }
+        #expect(recordedLM.count == 2)
+        #expect(recordedLM[0].effort == "medium")
+        #expect(recordedLM[0].prompt.contains("Confidential Screen Slide"))
+        #expect(recordedLM[1].effort == nil)
+        #expect(recordedLM[1].prompt.contains("Team agreed on launch scope."))
+        #expect(!recordedLM[1].prompt.contains("Confidential Screen Slide"))
+        #expect(!recordedLM[1].prompt.contains("Confidential Call OCR"))
+        #expect(!recordedLM[1].prompt.contains("<call_screen_ocr>"))
+    }
+
 }

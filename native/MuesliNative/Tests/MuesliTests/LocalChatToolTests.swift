@@ -257,6 +257,73 @@ struct LocalChatToolTests {
         #expect(result.text == "synthetic final answer")
         #expect(result.calls.isEmpty)
     }
+
+    @Test(arguments: ["ollama", "lmstudio"])
+    func nativeLocalToolCallsRetryOnceWithoutUnsupportedThinkingField(backend: String) async throws {
+        var c = config(backend)
+        c.meetingSummaryReasoningEffort = .medium
+        let wire: LocalChatCapabilities.Wire = backend == "ollama" ? .ollama : .openAI
+        let key = backend == "ollama" ? "think" : "reasoning_effort"
+        let endpoint = try LocalChatToolTransport.endpoint(c)
+
+        var client = MeetingTextGenerationClient()
+        client.localChatCapabilities = .init(
+            wire: wire,
+            provider: backend,
+            model: "synthetic-model",
+            endpoint: endpoint,
+            nativeTools: true,
+            contextTokens: nil,
+            template: URLRequest(url: endpoint),
+            configuration: c
+        )
+
+        actor Recorder {
+            var payloads: [Data] = []
+            func record(_ data: Data) -> Int {
+                payloads.append(data)
+                return payloads.count
+            }
+        }
+
+        let recorder = Recorder()
+        client.load = { req in
+            let attempt = await recorder.record(try #require(req.httpBody))
+            if attempt == 1 {
+                if backend == "ollama" {
+                    return try response(req, ["error": "think value \"medium\" is not supported for this model"], status: 400)
+                }
+                return try response(req, ["error": ["message": "Unsupported parameter: reasoning_effort"]], status: 400)
+            }
+            if wire == .ollama {
+                return try response(req, ["done": true, "done_reason": "stop", "message": ["role": "assistant", "content": "retried answer"]])
+            }
+            return try response(req, ["choices": [["finish_reason": "stop", "message": ["role": "assistant", "content": "retried answer"]]]])
+        }
+
+        let result = try await client.generateNative(request(c, items: initial, tools: true))
+        #expect(result.text == "retried answer")
+        let recorded = try await recorder.payloads.map { try #require(JSONSerialization.jsonObject(with: $0) as? [String: Any]) }
+        #expect(recorded.count == 2)
+        #expect(recorded[0][key] as? String == "medium")
+        #expect(recorded[1][key] == nil)
+        #expect((recorded[0]["tools"] as? [[String: Any]])?.count == (recorded[1]["tools"] as? [[String: Any]])?.count)
+        #expect((recorded[1]["tools"] as? [[String: Any]])?.isEmpty == false)
+
+        // Verify a second HTTP 400 fails cleanly without looping.
+        let failingRecorder = Recorder()
+        client.load = { req in
+            _ = await failingRecorder.record(try #require(req.httpBody))
+            if backend == "ollama" {
+                return try response(req, ["error": "think value \"medium\" is not supported for this model"], status: 400)
+            }
+            return try response(req, ["error": ["message": "Unsupported parameter: reasoning_effort"]], status: 400)
+        }
+        await #expect(throws: MeetingTextGenerationError.self) {
+            _ = try await client.generateNative(request(c, items: initial, tools: true))
+        }
+        #expect(await failingRecorder.payloads.count == 2)
+    }
 }
 
 private actor LocalToolFixture {

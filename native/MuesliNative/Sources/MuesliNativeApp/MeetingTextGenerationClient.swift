@@ -149,20 +149,8 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
             return try await ChatGPTResponsesClient.streamNative(request, urlRequest: urlRequest)
         }
         urlRequest.httpBody = try ChatFileReader.requestData(MeetingNativeToolTransport.requestBody(request, stream: false))
-        var (data, response) = try await load(urlRequest)
+        let (data, response) = try await load(urlRequest)
         try Task.checkCancellation()
-        if let http = response as? HTTPURLResponse,
-           (provider == .ollama && ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data))
-            || (provider == .lmStudio && ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data)),
-           let rawBody = urlRequest.httpBody,
-           var retryBody = try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any] {
-            let key = provider == .ollama ? "think" : "reasoning_effort"
-            if retryBody.removeValue(forKey: key) != nil {
-                urlRequest.httpBody = try ChatFileReader.requestData(retryBody)
-                (data, response) = try await load(urlRequest)
-                try Task.checkCancellation()
-            }
-        }
         guard let http = response as? HTTPURLResponse else { throw MeetingTextGenerationError.emptyResponse }
         guard (200..<300).contains(http.statusCode) else { throw MeetingTextGenerationError.failed(http.statusCode) }
         return try MeetingNativeToolTransport.parseResponse(data, maximumArgumentBytes: request.maximumArgumentBytes)
@@ -209,20 +197,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
             body["stream"] = MeetingSummaryOutputPolicy.anthropicRequiresStreaming(outputLimit: limit)
             urlRequest.httpBody = try ChatFileReader.requestData(body)
         }
-        var (data, response) = try await load(urlRequest)
-        try Task.checkCancellation()
-        if let http = response as? HTTPURLResponse,
-           (provider == .ollama && ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data))
-            || (provider == .lmStudio && ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data)),
-           let rawBody = urlRequest.httpBody,
-           var retryBody = try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any] {
-            let key = provider == .ollama ? "think" : "reasoning_effort"
-            if retryBody.removeValue(forKey: key) != nil {
-                urlRequest.httpBody = try ChatFileReader.requestData(retryBody)
-                (data, response) = try await load(urlRequest)
-                try Task.checkCancellation()
-            }
-        }
+        let (data, response) = try await loadWithLocalThinkingFallback(urlRequest, provider: provider)
         guard let http = response as? HTTPURLResponse else { throw MeetingTextGenerationError.emptyResponse }
         guard (200..<300).contains(http.statusCode) else { throw MeetingTextGenerationError.failed(http.statusCode) }
         if anthropicSummary {
@@ -247,6 +222,28 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
 
     func generateConversationTitle(_ request: MeetingTextGenerationRequest) async throws -> String? {
         try await generate(request)
+    }
+
+    func loadWithLocalThinkingFallback(
+        _ request: URLRequest,
+        provider: MeetingSummaryBackendOption
+    ) async throws -> (Data, URLResponse) {
+        var wire = request
+        var (data, response) = try await load(wire)
+        try Task.checkCancellation()
+        if let http = response as? HTTPURLResponse,
+           (provider == .ollama && ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data))
+            || (provider == .lmStudio && ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data)),
+           let rawBody = wire.httpBody,
+           var retryBody = try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any] {
+            let key = provider == .ollama ? "think" : "reasoning_effort"
+            if retryBody.removeValue(forKey: key) != nil {
+                wire.httpBody = try ChatFileReader.requestData(retryBody)
+                (data, response) = try await load(wire)
+                try Task.checkCancellation()
+            }
+        }
+        return (data, response)
     }
 
     static func model(_ config: AppConfig) -> String {
