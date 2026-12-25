@@ -444,9 +444,6 @@ public final class BodhanMetalEngine {
         let stepsPerBatch = max(1, batchSize)
         while statePtr.pointee.done == 0 {
             if Task<Never, Never>.isCancelled { throw CancellationError() }
-            if detectLoops, let loop = BodhanTokenLoopDetector.detect(in: tokens) {
-                return DecodeOutput(tokens: tokens, endedWithEOS: false, loopDetection: loop)
-            }
             let remaining = maxTokens - Int(statePtr.pointee.out_count)
             if remaining <= 0 { break }
             let batchCount = min(stepsPerBatch, remaining)
@@ -465,13 +462,30 @@ public final class BodhanMetalEngine {
             if let err = cb.error {
                 throw BodhanMetalError.commandBufferFailed(err.localizedDescription)
             }
+            let previousCount = tokens.count
             drainNewTokens()
+            if detectLoops,
+               let hit = BodhanTokenLoopDetector.detectFirst(in: tokens, startingAtLength: previousCount + 1) {
+                return DecodeOutput(
+                    tokens: Array(tokens.prefix(hit.prefixLength)),
+                    endedWithEOS: false,
+                    loopDetection: hit.detection
+                )
+            }
         }
 
+        let previousCount = tokens.count
         drainNewTokens()
+        if detectLoops,
+           let hit = BodhanTokenLoopDetector.detectFirst(in: tokens, startingAtLength: previousCount + 1) {
+            return DecodeOutput(
+                tokens: Array(tokens.prefix(hit.prefixLength)),
+                endedWithEOS: false,
+                loopDetection: hit.detection
+            )
+        }
         let endedWithEOS = (Int(statePtr.pointee.token_id) == eosID)
-        let loop = (!endedWithEOS && detectLoops) ? BodhanTokenLoopDetector.detect(in: tokens) : nil
-        return DecodeOutput(tokens: tokens, endedWithEOS: endedWithEOS, loopDetection: loop)
+        return DecodeOutput(tokens: tokens, endedWithEOS: endedWithEOS, loopDetection: nil)
     }
 
     /// Retry-only single-step decode that applies `BodhanTokenLoopDetector`'s n-gram ban

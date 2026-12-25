@@ -603,6 +603,71 @@ struct MeetingRecordingTranscriberTests {
         #expect(skipped4.withLock { $0 } == 0)
     }
 
+    @Test("Bodhan replay propagates partial loss once per window without double counting or false cross-window dedup")
+    func bodhanReplayPartialLossPropagation() async throws {
+        let url = try recording(seconds: 25)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // 1. Window 2 returns salvaged partial text -> counted once (processed=3, skipped=1), onSkippedWindow called once,
+        // and repeated opening word in window 3 is NOT deduplicated against partial window 2.
+        let coordinator1 = TranscriptionCoordinator()
+        let call1 = OSAllocatedUnfairLock(initialState: 0)
+        let skipped1 = OSAllocatedUnfairLock<[(Double, Double)]>(initialState: [])
+        let stats1 = OSAllocatedUnfairLock<RecordedAudioReplayStats?>(initialState: nil)
+        await coordinator1.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            let n = call1.withLock { $0 += 1; return $0 }
+            if n == 2 {
+                return SpeechTranscriptionResult(text: "partial repeat", segments: [], hasPartialLoss: true)
+            }
+            if n == 3 {
+                return SpeechTranscriptionResult(text: "repeat continues", segments: [])
+            }
+            return SpeechTranscriptionResult(text: "opening line", segments: [])
+        })
+        let result1 = try await coordinator1.transcribeRecordedAudio(
+            at: url, backend: .bodhanFlex,
+            onSkippedWindow: { start, end in skipped1.withLock { $0.append((start, end)) } },
+            onReplayStats: { stats in stats1.withLock { $0 = stats } }
+        )
+        #expect(result1.hasPartialLoss)
+        #expect(result1.text == "Opening line Partial repeat Repeat continues")
+        #expect(skipped1.withLock { $0.count } == 1)
+        #expect(stats1.withLock { $0 } == RecordedAudioReplayStats(processedWindows: 3, skippedWindows: 1))
+
+        // 2. All windows return empty partial loss -> throws tokenLimitError with processed=3, skipped=3
+        let coordinator2 = TranscriptionCoordinator()
+        let stats2 = OSAllocatedUnfairLock<RecordedAudioReplayStats?>(initialState: nil)
+        await coordinator2.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            SpeechTranscriptionResult(text: "", segments: [], hasPartialLoss: true)
+        })
+        do {
+            _ = try await coordinator2.transcribeRecordedAudio(
+                at: url, backend: .bodhanFlex,
+                onReplayStats: { stats in stats2.withLock { $0 = stats } }
+            )
+            Issue.record("Expected tokenLimitError")
+        } catch {
+            #expect(BodhanDecodingPolicy.isTokenLimitError(error))
+        }
+        #expect(stats2.withLock { $0 } == RecordedAudioReplayStats(processedWindows: 3, skippedWindows: 3))
+    }
+
+    @Test("usesBodhanAutoLIDPrior enables rolling prior when Core falls back from Flex-only languages")
+    func bodhanAutoLIDPriorCoreFallback() {
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanCore, language: .haryanvi))
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanCoreInt8, language: .haryanvi))
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanCore, language: .chhattisgarhi))
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanCoreInt8, language: .chhattisgarhi))
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanCore, language: .automatic))
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanFlex, language: .automatic))
+        #expect(TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanFlexInt8, language: .automatic))
+
+        #expect(!TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanFlex, language: .haryanvi))
+        #expect(!TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanFlexInt8, language: .chhattisgarhi))
+        #expect(!TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .bodhanCore, language: .hindi))
+        #expect(!TranscriptionCoordinator.usesBodhanAutoLIDPrior(backend: .whisperSmall, language: .automatic))
+    }
+
     @Test("exceedsHighSkipRatio requires at least 3 skips and strictly more than 30%")
     func highSkipRatioThresholds() {
         #expect(!MeetingRecordingTranscriber.exceedsHighSkipRatio(skippedWindows: 0, processedWindows: 1))

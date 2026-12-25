@@ -27,7 +27,7 @@ struct FillerWordFilter {
     /// records directly so repeated spellings cannot swap timestamps during cleanup.
     static func cleanMeetingWords(_ result: SpeechTranscriptionResult) -> SpeechTranscriptionResult {
         guard !result.segments.isEmpty, result.segments.allSatisfy({ $0.isCompleteWord }) else {
-            return .init(text: apply(result.text), segments: result.segments)
+            return .init(text: apply(result.text), segments: result.segments, hasPartialLoss: result.hasPartialLoss)
         }
         // Mirror the artifact filter’s spacing for standalone punctuation while
         // keeping each displayed word anchored to its spoken onset.
@@ -42,7 +42,7 @@ struct FillerWordFilter {
         // Whole-transcript artifact filtering can remove a multi-word cue that
         // survives per-segment filtering. In that case only window timing is known.
         guard words.map(\.text).joined(separator: " ") == result.text else {
-            return .init(text: apply(result.text), segments: [])
+            return .init(text: apply(result.text), segments: [], hasPartialLoss: result.hasPartialLoss)
         }
 
         var retained: [SpeechSegment] = []
@@ -73,7 +73,7 @@ struct FillerWordFilter {
             }
             index += 1
         }
-        return .init(text: retained.map(\.text).joined(separator: " "), segments: retained)
+        return .init(text: retained.map(\.text).joined(separator: " "), segments: retained, hasPartialLoss: result.hasPartialLoss)
     }
 
     /// Remove filler words from transcribed text.

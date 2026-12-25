@@ -206,6 +206,42 @@ struct BodhanMetalDecoderTests {
         #expect(detected == .init(loopStartIndex: prefix.count, period: 3, repeats: 6))
     }
 
+    @Test func loopDetectorExtendsLoopStartBackwardThroughPartialTrailingCycle() {
+        let cycle = Array(0..<10)
+        // 4 full cycles + 9 tokens of a 5th cycle = 49 tokens starting at index 0
+        let incompleteFromZero = Array(repeating: cycle, count: 4).flatMap { $0 } + Array(cycle.prefix(9))
+        #expect(incompleteFromZero.count == 49)
+        let detectedAtZero = BodhanTokenLoopDetector.detect(in: incompleteFromZero)
+        #expect(detectedAtZero == .init(loopStartIndex: 0, period: 10, repeats: 4))
+        #expect(detectedAtZero.flatMap { BodhanTokenLoopDetector.salvageablePrefix(from: incompleteFromZero, detection: $0) } == nil)
+
+        // 12 clean tokens followed by the same 4.9-cycle loop
+        let cleanPrefix = Array(100..<112)
+        let withPrefix = cleanPrefix + incompleteFromZero
+        let detectedWithPrefix = BodhanTokenLoopDetector.detect(in: withPrefix)
+        #expect(detectedWithPrefix == .init(loopStartIndex: 12, period: 10, repeats: 4))
+        #expect(detectedWithPrefix.flatMap { BodhanTokenLoopDetector.salvageablePrefix(from: withPrefix, detection: $0) } == cleanPrefix)
+    }
+
+    @Test func detectFirstCatchesLoopEmbeddedBeforeTrailingBatchTokens() {
+        // 10 consecutive repeats of 55 trigger at length 10, followed by stray tokens simulating EOS/drift in the same batch
+        let batch = Array(repeating: 55, count: 10) + [77, 88, 99]
+        let hit = BodhanTokenLoopDetector.detectFirst(in: batch, startingAtLength: 1)
+        #expect(hit?.prefixLength == 10)
+        #expect(hit?.detection == .init(loopStartIndex: 0, period: 1, repeats: 10))
+
+        // Clean sequence returns nil
+        let clean = Array(100..<130)
+        #expect(BodhanTokenLoopDetector.detectFirst(in: clean, startingAtLength: 1) == nil)
+
+        // Starting past the loop trigger (e.g., already-clean previous batch ends at 12) returns nil when tail breaks the loop
+        #expect(BodhanTokenLoopDetector.detectFirst(in: batch, startingAtLength: 12) == nil)
+
+        // Arbitrary ArraySlice detection respects slice startIndex
+        let slice = ([1, 2, 3, 4] + batch.prefix(10))[4...]
+        #expect(BodhanTokenLoopDetector.detect(in: slice) == .init(loopStartIndex: 0, period: 1, repeats: 10))
+    }
+
     @Test func salvageablePrefixRespectsMinimumLength() {
         let loop = Array(repeating: 55, count: 10)
         let atZero = BodhanTokenLoopDetector.Detection(loopStartIndex: 0, period: 1, repeats: 10)

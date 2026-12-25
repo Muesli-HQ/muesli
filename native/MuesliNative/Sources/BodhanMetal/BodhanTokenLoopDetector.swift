@@ -26,7 +26,12 @@ public enum BodhanTokenLoopDetector {
     /// - period 2–4: ≥ 6 consecutive cycles and ≥ 16 repeated tokens
     /// - period 5–24: ≥ 4 consecutive cycles and ≥ 20 repeated tokens
     public static func detect(in tokens: [Int]) -> Detection? {
+        detect(in: tokens[...])
+    }
+
+    public static func detect(in tokens: ArraySlice<Int>) -> Detection? {
         let count = tokens.count
+        let base = tokens.startIndex
         guard count >= 10 else { return nil }
 
         for period in 1...24 {
@@ -50,7 +55,7 @@ public enum BodhanTokenLoopDetector {
                 let candidateStart = anchorStart - repeats * period
                 var matches = true
                 for offset in 0..<period {
-                    if tokens[candidateStart + offset] != tokens[anchorStart + offset] {
+                    if tokens[base + candidateStart + offset] != tokens[base + anchorStart + offset] {
                         matches = false
                         break
                     }
@@ -61,11 +66,33 @@ public enum BodhanTokenLoopDetector {
 
             let repeatedTokens = repeats * period
             if repeats >= minRepeats && repeatedTokens >= minTokens {
+                var loopStart = count - repeatedTokens
+                while loopStart > 0 && tokens[base + loopStart - 1] == tokens[base + loopStart - 1 + period] {
+                    loopStart -= 1
+                }
                 return Detection(
-                    loopStartIndex: count - repeatedTokens,
+                    loopStartIndex: loopStart,
                     period: period,
                     repeats: repeats
                 )
+            }
+        }
+        return nil
+    }
+
+    /// Scans prefixes of `tokens` from `max(10, minLength)` through `tokens.count`
+    /// and returns the earliest prefix length where a repetition loop triggers.
+    /// Used by batched decoders to match step-by-step detection even when EOS or
+    /// a stray token follows the loop inside the same batch.
+    public static func detectFirst(
+        in tokens: [Int],
+        startingAtLength minLength: Int = 10
+    ) -> (prefixLength: Int, detection: Detection)? {
+        let start = max(10, minLength)
+        guard start <= tokens.count else { return nil }
+        for length in start...tokens.count {
+            if let detection = detect(in: tokens[..<length]) {
+                return (length, detection)
             }
         }
         return nil

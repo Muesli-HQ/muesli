@@ -20,12 +20,20 @@ struct SpeechTranscriptionResult: Sendable {
     let segments: [SpeechSegment]
     let bodhanMeasurement: BodhanWBCSMeasurement?
     let words: [SpeechSegment]?
+    let hasPartialLoss: Bool
 
-    init(text: String, segments: [SpeechSegment], bodhanMeasurement: BodhanWBCSMeasurement? = nil, words: [SpeechSegment]? = nil) {
+    init(
+        text: String,
+        segments: [SpeechSegment],
+        bodhanMeasurement: BodhanWBCSMeasurement? = nil,
+        words: [SpeechSegment]? = nil,
+        hasPartialLoss: Bool = false
+    ) {
         self.text = text
         self.segments = segments
         self.bodhanMeasurement = bodhanMeasurement
         self.words = words
+        self.hasPartialLoss = hasPartialLoss
     }
 }
 
@@ -49,8 +57,13 @@ extension SpeechTranscriptionResult {
                 return SpeechSegment(start: segment.start, end: segment.end, text: text, isCompleteWord: segment.isCompleteWord)
             }
         }
-        return Self(text: ChineseTranscriptionOutput.apply(text, language: language),
-                    segments: convert(segments), bodhanMeasurement: bodhanMeasurement, words: words.map(convert))
+        return Self(
+            text: ChineseTranscriptionOutput.apply(text, language: language),
+            segments: convert(segments),
+            bodhanMeasurement: bodhanMeasurement,
+            words: words.map(convert),
+            hasPartialLoss: hasPartialLoss
+        )
     }
 }
 
@@ -1856,6 +1869,11 @@ actor TranscriptionCoordinator {
         ))
     }
 
+    static func usesBodhanAutoLIDPrior(backend: BackendOption, language: BodhanLanguage) -> Bool {
+        backend.backend == BackendOption.bodhanFlex.backend
+            && language.supported(for: backend.model) == .automatic
+    }
+
     /// Imports and retained recordings share bounded replay; live capture keeps
     /// its own chunking, repair and noise-cancellation path.
     func transcribeRecordedAudio(
@@ -1882,7 +1900,7 @@ actor TranscriptionCoordinator {
             nemotron: language
         )
         let isBodhan = backend.backend == BackendOption.bodhanFlex.backend
-        let usesAutoLIDPrior = isBodhan && bodhanLanguage == .automatic
+        let usesAutoLIDPrior = Self.usesBodhanAutoLIDPrior(backend: backend, language: bodhanLanguage)
         let replayPrior = OSAllocatedUnfairLock<[String: Float]?>(initialState: nil)
         let windowCounts = OSAllocatedUnfairLock(initialState: RecordedAudioReplayStats(processedWindows: 0, skippedWindows: 0))
         let lidScoreCallback: (@Sendable ([String: Float]) -> Void)?
@@ -1921,7 +1939,8 @@ actor TranscriptionCoordinator {
                     parakeetLanguage: parakeetLanguage,
                     appleSpeechLanguage: appleSpeechLanguage
                 )
-                if !chunkResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !chunkResult.hasPartialLoss,
+                   !chunkResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     windowCounts.withLock { current in
                         current = RecordedAudioReplayStats(
                             processedWindows: current.processedWindows + 1,
@@ -1942,6 +1961,16 @@ actor TranscriptionCoordinator {
                 }
                 await onSkippedWindow(start, end)
                 return true
+            },
+            onPartialWindow: { start, end in
+                fputs("[muesli-native] Bodhan returned partial transcript at \(String(format: "%.1f", start))–\(String(format: "%.1f", end))s; counting window as affected\n", stderr)
+                windowCounts.withLock { current in
+                    current = RecordedAudioReplayStats(
+                        processedWindows: current.processedWindows + 1,
+                        skippedWindows: current.skippedWindows + 1
+                    )
+                }
+                await onSkippedWindow(start, end)
             },
             progress: progress
         )
@@ -2120,7 +2149,7 @@ actor TranscriptionCoordinator {
             ? TranscriptionEngineArtifactsFilter.applyPreservingLayout(result.text)
             : TranscriptionEngineArtifactsFilter.apply(result.text)
         let segments = filtered.isEmpty ? [] : TranscriptionEngineArtifactsFilter.apply(to: result.segments, preservingLayout: preservingLayout)
-        return SpeechTranscriptionResult(text: filtered, segments: segments)
+        return SpeechTranscriptionResult(text: filtered, segments: segments, hasPartialLoss: result.hasPartialLoss)
     }
 
     private func postProcessDictationIfNeeded(
@@ -2697,7 +2726,8 @@ actor TranscriptionCoordinator {
             return SpeechTranscriptionResult(
                 text: text,
                 segments: text.isEmpty ? [] : [SpeechSegment(start: 0, end: 0, text: text)],
-                bodhanMeasurement: measurement
+                bodhanMeasurement: measurement,
+                hasPartialLoss: result.hadPartialLoss
             )
         } else {
             throw NSError(domain: "Muesli", code: 1, userInfo: [

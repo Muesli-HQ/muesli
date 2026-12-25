@@ -8,6 +8,22 @@ struct BodhanTranscription: Sendable {
     let text: String
     let processingTime: Double
     let languageSamples: [BodhanLanguageSample]
+    let hadPartialLoss: Bool
+    let skippedChunkCount: Int
+
+    init(
+        text: String,
+        processingTime: Double,
+        languageSamples: [BodhanLanguageSample],
+        hadPartialLoss: Bool = false,
+        skippedChunkCount: Int = 0
+    ) {
+        self.text = text
+        self.processingTime = processingTime
+        self.languageSamples = languageSamples
+        self.hadPartialLoss = hadPartialLoss
+        self.skippedChunkCount = skippedChunkCount
+    }
 }
 
 /// Session-owned metadata; disjoint preview samples advance one shared audio clock.
@@ -200,18 +216,20 @@ enum BodhanLoopRecoveryRunner {
         }
 
         let tokensBeforeAbort = pass1.tokens.count
+        var anyLoopDetected = (pass1.loopDetection != nil)
 
         // Step A: Auto-LID runner-up retry (reusing cross-KV).
         if explicitLanguage == nil {
             for candidate in BodhanLanguageRanking.recoveryLanguages(afterFailed: primary, ranked: rankedLIDCandidates, maxRetries: 2) {
                 if Task<Never, Never>.isCancelled { throw CancellationError() }
                 let retry = try decodeGreedy(candidate)
+                if retry.loopDetection != nil { anyLoopDetected = true }
                 if retry.endedWithEOS && retry.loopDetection == nil && hasNonEmptyText(retry.tokens) {
                     return ResolvedDecode(
                         tokens: retry.tokens,
                         language: candidate,
                         endedWithEOS: true,
-                        loopDetected: true,
+                        loopDetected: anyLoopDetected,
                         recoveryStage: .lidRunnerUp,
                         tokensBeforeAbort: tokensBeforeAbort
                     )
@@ -230,12 +248,13 @@ enum BodhanLoopRecoveryRunner {
             guardedLanguage = primary
         }
         let guarded = try decodeGuarded(guardedLanguage)
+        if guarded.loopDetection != nil { anyLoopDetected = true }
         if guarded.endedWithEOS && guarded.loopDetection == nil && hasNonEmptyText(guarded.tokens) {
             return ResolvedDecode(
                 tokens: guarded.tokens,
                 language: guardedLanguage,
                 endedWithEOS: true,
-                loopDetected: true,
+                loopDetected: anyLoopDetected,
                 recoveryStage: .repetitionGuard,
                 tokensBeforeAbort: tokensBeforeAbort
             )
@@ -397,22 +416,58 @@ enum BodhanTranscriptMerger {
                 mergedWords.append(contentsOf: words)
                 continue
             }
-
-            let existing = mergedWords.map(normalizeMergeToken)
-            let incoming = words.map(normalizeMergeToken)
-            let maxOverlap = min(existing.count, incoming.count, 16)
-            var overlap = 0
-            if maxOverlap > 0 {
-                for count in stride(from: maxOverlap, through: 1, by: -1) {
-                    if Array(existing.suffix(count)) == Array(incoming.prefix(count)) {
-                        overlap = count
-                        break
-                    }
-                }
-            }
+            let overlap = overlapLength(existingWords: mergedWords, incomingWords: words)
             mergedWords.append(contentsOf: words.dropFirst(overlap))
         }
-        return mergedWords.joined(separator: " ")
+        return formatMerged(mergedWords)
+    }
+
+    /// Merges timed transcript pieces, deduplicating shared boundary words only
+    /// when adjacent non-empty pieces actually overlap in audio time. Skipped
+    /// chunks, dropped bisected halves, and silent pieces break the overlap boundary.
+    static func mergeTimedTranscripts(
+        _ pieces: [(text: String, startSeconds: Double, endSeconds: Double)]
+    ) -> String {
+        var mergedWords: [String] = []
+        var previousEnd: Double?
+        for piece in pieces {
+            let words = piece.text.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard !words.isEmpty else {
+                previousEnd = nil
+                continue
+            }
+            guard !mergedWords.isEmpty else {
+                mergedWords.append(contentsOf: words)
+                previousEnd = piece.endSeconds
+                continue
+            }
+            let overlap: Int
+            if let prevEnd = previousEnd, piece.startSeconds < prevEnd {
+                overlap = overlapLength(existingWords: mergedWords, incomingWords: words)
+            } else {
+                overlap = 0
+            }
+            mergedWords.append(contentsOf: words.dropFirst(overlap))
+            previousEnd = piece.endSeconds
+        }
+        return formatMerged(mergedWords)
+    }
+
+    private static func overlapLength(existingWords: [String], incomingWords: [String]) -> Int {
+        let existing = existingWords.map(normalizeMergeToken)
+        let incoming = incomingWords.map(normalizeMergeToken)
+        let maxOverlap = min(existing.count, incoming.count, 16)
+        guard maxOverlap > 0 else { return 0 }
+        for count in stride(from: maxOverlap, through: 1, by: -1) {
+            if Array(existing.suffix(count)) == Array(incoming.prefix(count)) {
+                return count
+            }
+        }
+        return 0
+    }
+
+    private static func formatMerged(_ words: [String]) -> String {
+        words.joined(separator: " ")
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -595,9 +650,10 @@ actor BodhanTranscriber {
 
         var rollingPrior = languagePrior
         let isMultiChunk = samples.count > 28 * 16000
-        var transcripts: [String] = []
+        var timedPieces: [(text: String, startSeconds: Double, endSeconds: Double)] = []
         var languageSamples: [BodhanLanguageSample] = []
         var skippedChunks = 0
+        var hadPartialLoss = false
 
         func decodeChunk(
             slice: ArraySlice<Float>,
@@ -618,6 +674,9 @@ actor BodhanTranscriber {
                     rollingPrior = BodhanLanguageRanking.mergePrior(existing: rollingPrior, newScores: scores)
                     onLIDScores?(scores)
                 }
+                if !result.endedWithEOS || result.recoveryStage == BodhanRecoveryStage.prefixSalvage.rawValue {
+                    hadPartialLoss = true
+                }
                 BodhanLogging.logVerbose("Bodhan language=\(result.language), tokens=\(result.tokens), stage=\(result.recoveryStage), encoder=\(result.encoderSeconds)s, decode=\(result.decodeSeconds)s")
                 let sample = BodhanLanguageSample(
                     startSeconds: Double(startSample) / 16000,
@@ -635,17 +694,25 @@ actor BodhanTranscriber {
                 let firstSlice = slice[slice.startIndex..<(slice.startIndex + firstEnd)]
                 let secondSlice = slice[(slice.startIndex + secondStart)..<slice.endIndex]
                 var recovered: [(text: String, sample: BodhanLanguageSample)] = []
+                var droppedHalf = false
                 do {
                     recovered.append(contentsOf: try decodeChunk(slice: firstSlice, startSample: startSample, allowBisect: false))
                 } catch let halfError where BodhanDecodingPolicy.isTokenLimitError(halfError) {
+                    droppedHalf = true
+                    hadPartialLoss = true
                     fputs("[muesli-native] Bodhan bisected first half hit token limit at \(String(format: "%.1f", Double(startSample) / 16000))s; dropping half\n", stderr)
                 }
                 do {
                     recovered.append(contentsOf: try decodeChunk(slice: secondSlice, startSample: startSample + secondStart, allowBisect: false))
                 } catch let halfError where BodhanDecodingPolicy.isTokenLimitError(halfError) {
+                    droppedHalf = true
+                    hadPartialLoss = true
                     fputs("[muesli-native] Bodhan bisected second half hit token limit at \(String(format: "%.1f", Double(startSample + secondStart) / 16000))s; dropping half\n", stderr)
                 }
-                if recovered.isEmpty {
+                let hasNonEmptyRecovered = recovered.contains {
+                    !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                if recovered.isEmpty || (droppedHalf && !hasNonEmptyRecovered) {
                     throw BodhanDecodingPolicy.tokenLimitError
                 }
                 return recovered
@@ -659,24 +726,27 @@ actor BodhanTranscriber {
             do {
                 let pieces = try decodeChunk(slice: samples[offset..<end], startSample: offset, allowBisect: true)
                 for piece in pieces {
-                    transcripts.append(piece.text)
+                    timedPieces.append((piece.text, piece.sample.startSeconds, piece.sample.endSeconds))
                     languageSamples.append(piece.sample)
                 }
             } catch let error where isMultiChunk && BodhanDecodingPolicy.isTokenLimitError(error) {
                 skippedChunks += 1
+                hadPartialLoss = true
                 fputs("[muesli-native] Bodhan skipped looping chunk at \(String(format: "%.1f", Double(offset) / 16000))–\(String(format: "%.1f", Double(end) / 16000))s\n", stderr)
             }
             if end == samples.count { break }
             offset += 27 * 16000
         }
-        let merged = BodhanTranscriptMerger.mergeOverlappingTranscripts(transcripts)
+        let merged = BodhanTranscriptMerger.mergeTimedTranscripts(timedPieces)
         if skippedChunks > 0, merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw BodhanDecodingPolicy.tokenLimitError
         }
         return BodhanTranscription(
             text: merged,
             processingTime: CFAbsoluteTimeGetCurrent() - start,
-            languageSamples: languageSamples
+            languageSamples: languageSamples,
+            hadPartialLoss: hadPartialLoss,
+            skippedChunkCount: skippedChunks
         )
     }
 

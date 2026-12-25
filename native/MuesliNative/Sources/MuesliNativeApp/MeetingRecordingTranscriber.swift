@@ -249,6 +249,7 @@ actor MeetingRecordingTranscriber {
         outputLanguage: String? = nil,
         infer: @Sendable (URL) async throws -> SpeechTranscriptionResult,
         skipWindow: @Sendable (_ error: Error, _ start: Double, _ end: Double) async -> Bool = { _, _, _ in false },
+        onPartialWindow: @Sendable (_ start: Double, _ end: Double) async -> Void = { _, _ in },
         progress: @Sendable (Double, String) async -> Void
     ) async throws -> SpeechTranscriptionResult {
         let reader = try RecordingAudioWindowReader(
@@ -261,6 +262,7 @@ actor MeetingRecordingTranscriber {
         var transcript = ""
         var previousWindowText = ""
         var segments: [SpeechSegment] = []
+        var anyPartialLoss = false
         while let window = try reader.next() {
             let result: SpeechTranscriptionResult
             do {
@@ -268,7 +270,12 @@ actor MeetingRecordingTranscriber {
             } catch {
                 guard !(error is CancellationError), !Task.isCancelled,
                       await skipWindow(error, window.start, window.end) else { throw error }
+                anyPartialLoss = true
                 result = SpeechTranscriptionResult(text: "", segments: [])
+            }
+            if result.hasPartialLoss {
+                anyPartialLoss = true
+                await onPartialWindow(window.start, window.end)
             }
             try Task.checkCancellation()
             let addition = Self.removingOverlap(
@@ -276,9 +283,9 @@ actor MeetingRecordingTranscriber {
                 next: result.text,
                 outputLanguage: outputLanguage
             )
-            // A silent window breaks the shared-word boundary. Never match text
-            // from an earlier, non-overlapping speech region.
-            previousWindowText = String(result.text.suffix(400))
+            // A silent or partially lost window breaks the shared-word boundary.
+            // Never match text from an earlier, non-overlapping speech region.
+            previousWindowText = result.hasPartialLoss ? "" : String(result.text.suffix(400))
             if !addition.isEmpty {
                 let joinsHanRun = Self.isChineseOutput(outputLanguage)
                     && ChineseTranscriptionOutput.joinsHanBoundary(previous: transcript, next: addition)
@@ -294,7 +301,7 @@ actor MeetingRecordingTranscriber {
             let preview = String(transcript.suffix(2_000))
             await progress(window.fraction, ChineseTranscriptionOutput.apply(preview, language: outputLanguage))
         }
-        return SpeechTranscriptionResult(text: transcript, segments: segments)
+        return SpeechTranscriptionResult(text: transcript, segments: segments, hasPartialLoss: anyPartialLoss)
             .convertingChineseOutput(language: outputLanguage)
     }
 

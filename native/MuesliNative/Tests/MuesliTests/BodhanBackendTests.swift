@@ -420,6 +420,122 @@ struct BodhanBackendTests {
             )
             Issue.record("Expected CancellationError from retry")
         } catch is CancellationError {}
+
+        // Token-cap recovery with no loop detection reports loopDetected == false
+        let capRecoveredLID = try BodhanLoopRecoveryRunner.run(
+            policy: .batch, explicitLanguage: nil, rankedLIDCandidates: ["hi", "mr"],
+            decodeGreedy: { lang in
+                if lang == "hi" {
+                    return .init(tokens: [1, 2, 3], endedWithEOS: false, loopDetection: nil)
+                }
+                return .init(tokens: [10, 11], endedWithEOS: true, loopDetection: nil)
+            },
+            decodeGuarded: { _ in Issue.record("Should not reach guarded"); return .init(tokens: [], endedWithEOS: false, loopDetection: nil) },
+            hasNonEmptyText: { !$0.isEmpty }
+        )
+        #expect(capRecoveredLID.recoveryStage == .lidRunnerUp)
+        #expect(!capRecoveredLID.loopDetected)
+
+        let capRecoveredGuarded = try BodhanLoopRecoveryRunner.run(
+            policy: .batch, explicitLanguage: "hi", rankedLIDCandidates: ["hi"],
+            decodeGreedy: { _ in .init(tokens: [1, 2, 3], endedWithEOS: false, loopDetection: nil) },
+            decodeGuarded: { _ in .init(tokens: [10, 11], endedWithEOS: true, loopDetection: nil) },
+            hasNonEmptyText: { !$0.isEmpty }
+        )
+        #expect(capRecoveredGuarded.recoveryStage == .repetitionGuard)
+        #expect(!capRecoveredGuarded.loopDetected)
+
+        // Loop detected during Step A retry propagates loopDetected == true into Step B success
+        let retryLoopThenGuarded = try BodhanLoopRecoveryRunner.run(
+            policy: .batch, explicitLanguage: nil, rankedLIDCandidates: ["hi", "mr"],
+            decodeGreedy: { lang in
+                if lang == "hi" {
+                    return .init(tokens: [1, 2, 3], endedWithEOS: false, loopDetection: nil)
+                }
+                return .init(tokens: tailLoopTokens, endedWithEOS: false, loopDetection: loopDetection)
+            },
+            decodeGuarded: { _ in .init(tokens: [10, 11], endedWithEOS: true, loopDetection: nil) },
+            hasNonEmptyText: { !$0.isEmpty }
+        )
+        #expect(retryLoopThenGuarded.recoveryStage == .repetitionGuard)
+        #expect(retryLoopThenGuarded.loopDetected)
+    }
+
+    @Test("mergeTimedTranscripts deduplicates overlaps only and preserves repeated words across gaps")
+    func mergeTimedTranscriptsRespectsAudioGaps() {
+        // Overlapping chunks deduplicate shared boundary words
+        let overlapped = BodhanTranscriptMerger.mergeTimedTranscripts([
+            (text: "hello world shared words", startSeconds: 0, endSeconds: 28),
+            (text: "shared words next sentence", startSeconds: 27, endSeconds: 55),
+        ])
+        #expect(overlapped == "hello world shared words next sentence")
+
+        // Non-overlapping chunks (e.g. skipped middle chunk) do NOT deduplicate matching words
+        let gapped = BodhanTranscriptMerger.mergeTimedTranscripts([
+            (text: "we said yes ok", startSeconds: 0, endSeconds: 28),
+            (text: "yes ok then we left", startSeconds: 54, endSeconds: 82),
+        ])
+        #expect(gapped == "we said yes ok yes ok then we left")
+
+        // Dropped bisected second half breaks overlap with following chunk
+        let afterDroppedHalf = BodhanTranscriptMerger.mergeTimedTranscripts([
+            (text: "first half done", startSeconds: 0, endSeconds: 14.5),
+            (text: "done with next chunk", startSeconds: 27, endSeconds: 55),
+        ])
+        #expect(afterDroppedHalf == "first half done done with next chunk")
+
+        // Empty/silent piece breaks the overlap boundary even when next piece overlaps its nominal range
+        let acrossSilence = BodhanTranscriptMerger.mergeTimedTranscripts([
+            (text: "echo phrase", startSeconds: 0, endSeconds: 15),
+            (text: "   ", startSeconds: 14, endSeconds: 28),
+            (text: "echo phrase continues", startSeconds: 27, endSeconds: 40),
+        ])
+        #expect(acrossSilence == "echo phrase echo phrase continues")
+    }
+
+    @Test("transcriber reports partial loss for dropped bisected half, prefix salvage, and skipped chunks without cross-gap dedup")
+    func transcriberPartialLossAccounting() async throws {
+        guard #available(macOS 15, *) else { return }
+
+        // 1. Bisection drops second half -> hadPartialLoss == true, skippedChunkCount == 0, no dedup across gap
+        let wav1 = try makeSyntheticWAV(segments: [(seconds: 14, amplitude: 0.1), (seconds: 14, amplitude: 0.2), (seconds: 27, amplitude: 0.3)])
+        defer { try? FileManager.default.removeItem(at: wav1) }
+        let stub1 = StubBodhanRuntime { samples in
+            let mid = samples[samples.count / 2]
+            if mid < 0.25 {
+                if samples.count > 20 * 16_000 { throw BodhanDecodingPolicy.tokenLimitError }
+                // First half [0, 14.5] has mid at 7.25s (0.1); second half [13.5, 28] has mid at 20.75s (0.2)
+                if mid < 0.15 { return makeStubResult(text: "kept half hello") }
+                throw BodhanDecodingPolicy.tokenLimitError
+            }
+            return makeStubResult(text: "hello next chunk")
+        }
+        let res1 = try await BodhanTranscriber(runtimeLoader: { _, _, _ in stub1 })
+            .transcribe(wavURL: wav1, modelID: BodhanModel.flex.rawValue, language: .hindi, outputMode: .mixed)
+        #expect(res1.hadPartialLoss)
+        #expect(res1.skippedChunkCount == 0)
+        #expect(res1.text == "kept half hello hello next chunk")
+
+        // 2. prefix_salvage result sets hadPartialLoss == true even without throwing
+        let wav2 = try makeSyntheticWAV(segments: [(seconds: 5, amplitude: 0.1)])
+        defer { try? FileManager.default.removeItem(at: wav2) }
+        let stub2 = StubBodhanRuntime { _ in
+            makeStubResult(text: "salvaged prefix", endedWithEOS: false, recoveryStage: BodhanRecoveryStage.prefixSalvage.rawValue)
+        }
+        let res2 = try await BodhanTranscriber(runtimeLoader: { _, _, _ in stub2 })
+            .transcribe(wavURL: wav2, modelID: BodhanModel.flex.rawValue, language: .hindi, outputMode: .mixed)
+        #expect(res2.hadPartialLoss)
+        #expect(res2.skippedChunkCount == 0)
+        #expect(res2.text == "salvaged prefix")
+
+        // 3. Clean recovery (lid_runner_up with endedWithEOS == true) keeps hadPartialLoss == false
+        let stub3 = StubBodhanRuntime { _ in
+            makeStubResult(text: "clean recovery", endedWithEOS: true, recoveryStage: BodhanRecoveryStage.lidRunnerUp.rawValue)
+        }
+        let res3 = try await BodhanTranscriber(runtimeLoader: { _, _, _ in stub3 })
+            .transcribe(wavURL: wav2, modelID: BodhanModel.flex.rawValue, language: .hindi, outputMode: .mixed)
+        #expect(!res3.hadPartialLoss)
+        #expect(res3.skippedChunkCount == 0)
     }
 
     @Test("transcriber bisects a looping 28s chunk into overlapping halves and recovers both")
@@ -455,6 +571,8 @@ struct BodhanBackendTests {
         let result = try await transcriber.transcribe(wavURL: wavURL, modelID: BodhanModel.flex.rawValue, language: .hindi, outputMode: .mixed)
 
         #expect(result.text == "second chunk tail chunk")
+        #expect(result.hadPartialLoss)
+        #expect(result.skippedChunkCount == 1)
     }
 
     @Test("transcriber throws token limit when every chunk in a multi-chunk recording fails")
@@ -507,9 +625,15 @@ struct BodhanBackendTests {
 }
 
 @available(macOS 15, *)
-private func makeStubResult(text: String, language: String = "hi") -> BodhanCoreML.Result {
+private func makeStubResult(
+    text: String,
+    language: String = "hi",
+    endedWithEOS: Bool = true,
+    recoveryStage: String = BodhanRecoveryStage.none.rawValue
+) -> BodhanCoreML.Result {
     BodhanCoreML.Result(
-        text: text, language: language, tokens: 4, endedWithEOS: true,
+        recoveryStage: recoveryStage,
+        text: text, language: language, tokens: 4, endedWithEOS: endedWithEOS,
         frontendSeconds: 0, encoderSeconds: 0, crossSeconds: 0,
         decodeSeconds: 0, predictionSeconds: 0, selectionSeconds: 0,
         encoderPolicy: "gpu"
