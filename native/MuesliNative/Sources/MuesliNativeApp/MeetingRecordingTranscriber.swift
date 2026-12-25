@@ -229,6 +229,13 @@ final class RecordedAudioDiarizationSession {
 actor MeetingRecordingTranscriber {
     static let windowSeconds: Double = 5
     static let overlapSeconds: Double = 0.4
+    static let bodhanWindowSeconds: Double = 12
+    static let bodhanOverlapSeconds: Double = 0.8
+
+    static func exceedsHighSkipRatio(skippedWindows: Int, processedWindows: Int) -> Bool {
+        skippedWindows >= 3 && Double(skippedWindows) / Double(max(1, processedWindows)) > 0.30
+    }
+
     private static let overlapTokenExpression = try! NSRegularExpression(pattern: #"\p{Han}|[\p{L}\p{N}&&[^\p{Han}]]+|[^\s]"#)
     private static let hanCharacterExpression = try? NSRegularExpression(pattern: #"\p{Han}"#)
     private static let kanaHangulExpression = try? NSRegularExpression(pattern: #"[\p{Hiragana}\p{Katakana}\p{Hangul}]"#)
@@ -236,17 +243,33 @@ actor MeetingRecordingTranscriber {
     func transcribe(
         url: URL,
         preserveWordTimes: Bool = false,
+        windowSeconds: Double? = nil,
+        overlapSeconds: Double? = nil,
+        quietCuts: Bool = false,
         outputLanguage: String? = nil,
         infer: @Sendable (URL) async throws -> SpeechTranscriptionResult,
+        skipWindow: @Sendable (_ error: Error, _ start: Double, _ end: Double) async -> Bool = { _, _, _ in false },
         progress: @Sendable (Double, String) async -> Void
     ) async throws -> SpeechTranscriptionResult {
-        let reader = try RecordingAudioWindowReader(url: url, seconds: preserveWordTimes ? 60 : Self.windowSeconds, overlapSeconds: Self.overlapSeconds)
+        let reader = try RecordingAudioWindowReader(
+            url: url,
+            seconds: windowSeconds ?? (preserveWordTimes ? 60 : Self.windowSeconds),
+            overlapSeconds: overlapSeconds ?? Self.overlapSeconds,
+            quietCuts: quietCuts
+        )
         defer { reader.close() }
         var transcript = ""
         var previousWindowText = ""
         var segments: [SpeechSegment] = []
         while let window = try reader.next() {
-            let result = try await infer(window.url)
+            let result: SpeechTranscriptionResult
+            do {
+                result = try await infer(window.url)
+            } catch {
+                guard !(error is CancellationError), !Task.isCancelled,
+                      await skipWindow(error, window.start, window.end) else { throw error }
+                result = SpeechTranscriptionResult(text: "", segments: [])
+            }
             try Task.checkCancellation()
             let addition = Self.removingOverlap(
                 previous: previousWindowText,
@@ -367,6 +390,16 @@ struct MeetingRetranscriptionProgress: Equatable {
     var message: String = "Preparing model…"
     var warning: String?
     var isRunning: Bool { phase == .preparing || phase == .transcribing || phase == .diarizing || phase == .summarizing }
+
+    static func skippedSegmentsNotice(_ skippedWindows: Int) -> String? {
+        guard skippedWindows > 0 else { return nil }
+        return "Skipped \(skippedWindows) short segment\(skippedWindows == 1 ? "" : "s") the model could not transcribe."
+    }
+
+    static func warning(diarization: String?, skippedWindows: Int) -> String? {
+        let notices = [diarization, skippedSegmentsNotice(skippedWindows)].compactMap { $0 }
+        return notices.isEmpty ? nil : notices.joined(separator: " ")
+    }
 }
 
 enum RecordedTranscriptDiarization {

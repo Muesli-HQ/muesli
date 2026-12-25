@@ -1,6 +1,12 @@
 import FluidAudio
 import Foundation
 import MuesliCore
+import os
+
+struct RecordedAudioReplayStats: Equatable, Sendable {
+    let processedWindows: Int
+    let skippedWindows: Int
+}
 
 struct SpeechSegment: Sendable {
     let start: Double
@@ -1863,6 +1869,8 @@ actor TranscriptionCoordinator {
         nemotronLanguage: Nemotron35Language? = nil,
         parakeetLanguage: ParakeetLanguage = ParakeetLanguage.defaultLanguage,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        onSkippedWindow: @escaping @Sendable (_ start: Double, _ end: Double) async -> Void = { _, _ in },
+        onReplayStats: (@Sendable (RecordedAudioReplayStats) -> Void)? = nil,
         progress: @escaping @Sendable (Double, String) async -> Void = { _, _ in }
     ) async throws -> SpeechTranscriptionResult {
         let language = nemotronLanguage ?? nemotron35Language
@@ -1873,23 +1881,75 @@ actor TranscriptionCoordinator {
             cohere: cohereLanguage,
             nemotron: language
         )
+        let isBodhan = backend.backend == BackendOption.bodhanFlex.backend
+        let usesAutoLIDPrior = isBodhan && bodhanLanguage == .automatic
+        let replayPrior = OSAllocatedUnfairLock<[String: Float]?>(initialState: nil)
+        let windowCounts = OSAllocatedUnfairLock(initialState: RecordedAudioReplayStats(processedWindows: 0, skippedWindows: 0))
+        let lidScoreCallback: (@Sendable ([String: Float]) -> Void)?
+        if usesAutoLIDPrior {
+            lidScoreCallback = { (scores: [String: Float]) in
+                replayPrior.withLock { (current: inout [String: Float]?) in
+                    current = BodhanLanguageRanking.mergePrior(existing: current, newScores: scores)
+                }
+            }
+        } else {
+            lidScoreCallback = nil
+        }
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .postprocess],
             model: .catalog(provider: backend.backend, model: backend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
-        let result = try await MeetingRecordingTranscriber().transcribe(url: url, preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend), outputLanguage: outputLanguage, infer: { chunk in
-            try await self.transcribeMeetingChunk(
-                at: chunk,
-                backend: backend,
-                cohereLanguage: cohereLanguage,
-                bodhanLanguage: bodhanLanguage,
-                bodhanOutputMode: bodhanOutputMode,
-                whisperLanguage: whisperLanguage,
-                qwen3AsrLanguage: qwen3AsrLanguage,
-                nemotronLanguage: language,
-                parakeetLanguage: parakeetLanguage,
-                appleSpeechLanguage: appleSpeechLanguage
-            )
-        }, progress: progress)
+        let result = try await MeetingRecordingTranscriber().transcribe(
+            url: url,
+            preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend),
+            windowSeconds: isBodhan ? MeetingRecordingTranscriber.bodhanWindowSeconds : nil,
+            overlapSeconds: isBodhan ? MeetingRecordingTranscriber.bodhanOverlapSeconds : nil,
+            quietCuts: isBodhan,
+            outputLanguage: outputLanguage,
+            infer: { chunk in
+                let prior = usesAutoLIDPrior ? replayPrior.withLock { $0 } : nil
+                let chunkResult = try await self.transcribeMeetingChunk(
+                    at: chunk,
+                    backend: backend,
+                    cohereLanguage: cohereLanguage,
+                    bodhanLanguage: bodhanLanguage,
+                    bodhanOutputMode: bodhanOutputMode,
+                    bodhanLanguagePrior: prior,
+                    onBodhanLIDScores: lidScoreCallback,
+                    whisperLanguage: whisperLanguage,
+                    qwen3AsrLanguage: qwen3AsrLanguage,
+                    nemotronLanguage: language,
+                    parakeetLanguage: parakeetLanguage,
+                    appleSpeechLanguage: appleSpeechLanguage
+                )
+                if !chunkResult.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    windowCounts.withLock { current in
+                        current = RecordedAudioReplayStats(
+                            processedWindows: current.processedWindows + 1,
+                            skippedWindows: current.skippedWindows
+                        )
+                    }
+                }
+                return chunkResult
+            },
+            skipWindow: { error, start, end in
+                guard BodhanDecodingPolicy.isTokenLimitError(error) else { return false }
+                fputs("[muesli-native] Bodhan repeated itself at \(String(format: "%.1f", start))–\(String(format: "%.1f", end))s; skipping this window\n", stderr)
+                windowCounts.withLock { current in
+                    current = RecordedAudioReplayStats(
+                        processedWindows: current.processedWindows + 1,
+                        skippedWindows: current.skippedWindows + 1
+                    )
+                }
+                await onSkippedWindow(start, end)
+                return true
+            },
+            progress: progress
+        )
+        let stats = windowCounts.withLock { $0 }
+        onReplayStats?(stats)
+        if stats.skippedWindows > 0, result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw BodhanDecodingPolicy.tokenLimitError
+        }
         analytics.finish(.success)
         return result
     }
@@ -1900,6 +1960,8 @@ actor TranscriptionCoordinator {
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
+        bodhanLanguagePrior: [String: Float]? = nil,
+        onBodhanLIDScores: (@Sendable ([String: Float]) -> Void)? = nil,
         whisperLanguage: WhisperKitLanguage = WhisperKitLanguage.defaultLanguage,
         qwen3AsrLanguage: Qwen3AsrLanguage = .defaultLanguage,
         nemotronLanguage: Nemotron35Language? = nil,
@@ -1927,6 +1989,8 @@ actor TranscriptionCoordinator {
             cohereLanguage: cohereLanguage,
             bodhanLanguage: bodhanLanguage,
             bodhanOutputMode: bodhanOutputMode,
+            bodhanLanguagePrior: bodhanLanguagePrior,
+            onBodhanLIDScores: onBodhanLIDScores,
             whisperLanguage: whisperLanguage,
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
@@ -2347,6 +2411,8 @@ actor TranscriptionCoordinator {
         cohereLanguage: CohereTranscribeLanguage,
         bodhanLanguage: BodhanLanguage,
         bodhanOutputMode: BodhanOutputMode,
+        bodhanLanguagePrior: [String: Float]? = nil,
+        onBodhanLIDScores: (@Sendable ([String: Float]) -> Void)? = nil,
         whisperLanguage: WhisperKitLanguage,
         qwen3AsrLanguage: Qwen3AsrLanguage,
         parakeetLanguage: ParakeetLanguage,
@@ -2370,6 +2436,7 @@ actor TranscriptionCoordinator {
             #endif
             return try await self.routePrepared(url: url, backend: backend, canaryPair: canaryPair, cohereLanguage: cohereLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
+                bodhanLanguagePrior: bodhanLanguagePrior, onBodhanLIDScores: onBodhanLIDScores,
                 whisperLanguage: whisperLanguage, qwen3AsrLanguage: qwen3AsrLanguage,
                 parakeetLanguage: parakeetLanguage, appleSpeechLanguage: appleSpeechLanguage,
                 nemotronPromptId: nemotronPromptId, wordTiming: wordTiming, convertChineseOutput: convertChineseOutput)
@@ -2385,6 +2452,8 @@ actor TranscriptionCoordinator {
         cohereLanguage: CohereTranscribeLanguage,
         bodhanLanguage: BodhanLanguage,
         bodhanOutputMode: BodhanOutputMode,
+        bodhanLanguagePrior: [String: Float]? = nil,
+        onBodhanLIDScores: (@Sendable ([String: Float]) -> Void)? = nil,
         whisperLanguage: WhisperKitLanguage,
         qwen3AsrLanguage: Qwen3AsrLanguage,
         parakeetLanguage: ParakeetLanguage,
@@ -2429,7 +2498,14 @@ actor TranscriptionCoordinator {
                 convertChineseOutput: convertChineseOutput
             )
         case "bodhan":
-            return try await transcribeWithBodhan(url: url, modelID: backend.model, language: bodhanLanguage, outputMode: bodhanOutputMode)
+            return try await transcribeWithBodhan(
+                url: url,
+                modelID: backend.model,
+                language: bodhanLanguage,
+                outputMode: bodhanOutputMode,
+                languagePrior: bodhanLanguagePrior,
+                onLIDScores: onBodhanLIDScores
+            )
         case "sensevoice":
             return try await transcribeWithSenseVoice(url: url)
         case "gemma4-litert":
@@ -2597,11 +2673,20 @@ actor TranscriptionCoordinator {
         url: URL,
         modelID: String,
         language: BodhanLanguage,
-        outputMode: BodhanOutputMode
+        outputMode: BodhanOutputMode,
+        languagePrior: [String: Float]? = nil,
+        onLIDScores: (@Sendable ([String: Float]) -> Void)? = nil
     ) async throws -> SpeechTranscriptionResult {
         if #available(macOS 15, *) {
             BodhanLogging.logVerbose("transcribing with Bodhan (\(language.rawValue)): \(url.lastPathComponent)")
-            let result = try await bodhanTranscriber.transcribe(wavURL: url, modelID: modelID, language: language, outputMode: outputMode)
+            let result = try await bodhanTranscriber.transcribe(
+                wavURL: url,
+                modelID: modelID,
+                language: language,
+                outputMode: outputMode,
+                languagePrior: languagePrior,
+                onLIDScores: onLIDScores
+            )
             BodhanLogging.logVerbose("Bodhan result chars=\(result.text.count), processingTime=\(String(format: "%.3f", result.processingTime))s")
             let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let canMeasureSwitches = outputMode.supportsWordsBeforeCodeSwitch(modelID: modelID)

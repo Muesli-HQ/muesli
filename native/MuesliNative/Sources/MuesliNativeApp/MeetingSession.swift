@@ -2260,23 +2260,34 @@ final class MeetingSession {
                     )
                     defer { try? FileManager.default.removeItem(at: segmentURL) }
 
-                    let result = try await transcriptionCoordinator.transcribeMeeting(
-                        at: segmentURL,
-                        backend: currentBackend(),
-                        cohereLanguage: config.resolvedCohereLanguage,
-                        bodhanLanguage: config.resolvedBodhanLanguage,
-                        bodhanOutputMode: config.resolvedBodhanOutputMode,
-                        whisperLanguage: config.resolvedWhisperLanguage,
-                        qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
-                        nemotronLanguage: config.resolvedNemotron35Language,
-                        parakeetLanguage: config.resolvedParakeetLanguage,
-                        appleSpeechLanguage: config.resolvedAppleSpeechLanguage
-                    )
-                    repairedSegments.append(contentsOf: normalizeSystemTranscription(
-                        result: result,
-                        startTime: speechSegment.startTime,
-                        endTime: speechSegment.endTime
-                    ))
+                    do {
+                        let result = try await transcriptionCoordinator.transcribeMeeting(
+                            at: segmentURL,
+                            backend: currentBackend(),
+                            cohereLanguage: config.resolvedCohereLanguage,
+                            bodhanLanguage: config.resolvedBodhanLanguage,
+                            bodhanOutputMode: config.resolvedBodhanOutputMode,
+                            whisperLanguage: config.resolvedWhisperLanguage,
+                            qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
+                            nemotronLanguage: config.resolvedNemotron35Language,
+                            parakeetLanguage: config.resolvedParakeetLanguage,
+                            appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+                        )
+                        repairedSegments.append(contentsOf: normalizeSystemTranscription(
+                            result: result,
+                            startTime: speechSegment.startTime,
+                            endTime: speechSegment.endTime
+                        ))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let error where BodhanDecodingPolicy.isTokenLimitError(error) {
+                        try Task.checkCancellation()
+                        fputs("[meeting] system repair skipped looping Bodhan slice (\(String(format: "%.1f", speechSegment.startTime))–\(String(format: "%.1f", speechSegment.endTime))s)\n", stderr)
+                        continue
+                    } catch {
+                        try Task.checkCancellation()
+                        throw error
+                    }
                 }
                 return repairedSegments.isEmpty ? .none : .append(repairedSegments)
             }

@@ -152,4 +152,157 @@ struct BodhanMetalDecoderTests {
         ))
         #expect(exactMatches == clips.count)
     }
+
+    // MARK: - BodhanTokenLoopDetector
+
+    @Test func loopDetectorThresholdsByPeriod() {
+        // period 1: 9 returns nil, 10 detects
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: 42, count: 9)) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: 42, count: 10))
+                == .init(loopStartIndex: 0, period: 1, repeats: 10))
+
+        // period 2: 5 cycles (10 tokens) returns nil, 8 cycles (16 tokens) detects
+        let p2 = [10, 11]
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p2, count: 5).flatMap { $0 }) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p2, count: 8).flatMap { $0 })
+                == .init(loopStartIndex: 0, period: 2, repeats: 8))
+
+        // period 3: 5 cycles (15 tokens) returns nil, 6 cycles (18 tokens) detects
+        let p3 = [10, 11, 12]
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p3, count: 5).flatMap { $0 }) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p3, count: 6).flatMap { $0 })
+                == .init(loopStartIndex: 0, period: 3, repeats: 6))
+
+        // period 4: 5 cycles (20 tokens) returns nil, 6 cycles (24 tokens) detects
+        let p4 = [10, 11, 12, 13]
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p4, count: 5).flatMap { $0 }) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p4, count: 6).flatMap { $0 })
+                == .init(loopStartIndex: 0, period: 4, repeats: 6))
+
+        // period 5: 3 cycles (15 tokens) returns nil, 4 cycles (20 tokens) detects
+        let p5 = [10, 11, 12, 13, 14]
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p5, count: 3).flatMap { $0 }) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p5, count: 4).flatMap { $0 })
+                == .init(loopStartIndex: 0, period: 5, repeats: 4))
+
+        // period 24: 3 cycles (72 tokens) returns nil, 4 cycles (96 tokens) detects
+        let p24 = Array(100..<124)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p24, count: 3).flatMap { $0 }) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: Array(repeating: p24, count: 4).flatMap { $0 })
+                == .init(loopStartIndex: 0, period: 24, repeats: 4))
+    }
+
+    @Test func loopDetectorAllowsLegitimateReduplication() {
+        #expect(BodhanTokenLoopDetector.detect(in: [10, 10]) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: [10, 11, 10, 11]) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: [10, 10, 10]) == nil)
+        #expect(BodhanTokenLoopDetector.detect(in: [10, 11, 12, 10, 11, 12, 10, 11, 12]) == nil)
+    }
+
+    @Test func loopDetectorReportsExactLoopStartIndexWithPrefix() {
+        let prefix = [100, 101, 102, 103, 104, 105, 106, 107, 108]
+        let loop = Array(repeating: [20, 21, 22], count: 6).flatMap { $0 }
+        let detected = BodhanTokenLoopDetector.detect(in: prefix + loop)
+        #expect(detected == .init(loopStartIndex: prefix.count, period: 3, repeats: 6))
+    }
+
+    @Test func salvageablePrefixRespectsMinimumLength() {
+        let loop = Array(repeating: 55, count: 10)
+        let atZero = BodhanTokenLoopDetector.Detection(loopStartIndex: 0, period: 1, repeats: 10)
+        #expect(BodhanTokenLoopDetector.salvageablePrefix(from: loop, detection: atZero) == nil)
+
+        let shortPrefix = Array(100..<107) // 7 tokens
+        let shortDetection = BodhanTokenLoopDetector.Detection(loopStartIndex: shortPrefix.count, period: 1, repeats: 10)
+        #expect(BodhanTokenLoopDetector.salvageablePrefix(from: shortPrefix + loop, detection: shortDetection) == nil)
+
+        let validPrefix = Array(100..<108) // 8 tokens
+        let validDetection = BodhanTokenLoopDetector.Detection(loopStartIndex: validPrefix.count, period: 1, repeats: 10)
+        #expect(BodhanTokenLoopDetector.salvageablePrefix(from: validPrefix + loop, detection: validDetection) == validPrefix)
+
+        let longerPrefix = Array(200..<215)
+        let longerDetection = BodhanTokenLoopDetector.Detection(loopStartIndex: longerPrefix.count, period: 1, repeats: 10)
+        #expect(BodhanTokenLoopDetector.salvageablePrefix(from: longerPrefix + loop, detection: longerDetection) == longerPrefix)
+    }
+
+    @Test func bannedNextTokensBlocksFourthRepeatAndThirdCycle() {
+        // Period 1: 2 identical allowed, 3 identical bans token
+        #expect(BodhanTokenLoopDetector.bannedNextTokens(for: [50, 50]).isEmpty)
+        #expect(BodhanTokenLoopDetector.bannedNextTokens(for: [50, 50, 50]) == [50])
+
+        // Periods 2...8: 2 complete cycles do not ban; 2 cycles + (p - 1) bans the p-th token
+        for period in 2...8 {
+            let cycle = Array(10..<(10 + period))
+            let twoCycles = cycle + cycle
+            #expect(!BodhanTokenLoopDetector.bannedNextTokens(for: twoCycles).contains(cycle.last!))
+
+            let almostThirdCycle = twoCycles + Array(cycle.dropLast())
+            #expect(BodhanTokenLoopDetector.bannedNextTokens(for: almostThirdCycle).contains(cycle.last!))
+        }
+    }
+
+    @Test func selectGuardedNextTokenSkipsBannedAppliesPenaltyAndExemptsEOS() {
+        let eosID = 3
+        let vocab = 32
+
+        // Skips banned token (10 appears 3 times consecutively) and picks next highest logit (11)
+        var logits = [Float](repeating: -10.0, count: vocab)
+        logits[10] = 9.0
+        logits[11] = 4.0
+        #expect(BodhanTokenLoopDetector.selectGuardedNextToken(
+            logits: logits, generatedTokens: [10, 10, 10], eosID: eosID, specialCount: 8
+        ) == 11)
+
+        // Never bans or penalizes EOS even with 4 occurrences and 3 trailing EOS tokens
+        var eosLogits = [Float](repeating: -10.0, count: vocab)
+        eosLogits[eosID] = 5.0
+        eosLogits[11] = 4.5
+        #expect(BodhanTokenLoopDetector.selectGuardedNextToken(
+            logits: eosLogits, generatedTokens: [eosID, eosID, eosID, eosID], eosID: eosID, specialCount: 8
+        ) == eosID)
+
+        // Positive logit penalty (1.25): 5.0 / 1.25 = 4.0 < 4.5 -> picks 11
+        let repeatedHistory = [10, 20, 10, 21, 10, 22, 10, 23]
+        var posLogits = [Float](repeating: -10.0, count: vocab)
+        posLogits[10] = 5.0
+        posLogits[11] = 4.5
+        #expect(BodhanTokenLoopDetector.selectGuardedNextToken(
+            logits: posLogits, generatedTokens: repeatedHistory, eosID: eosID, specialCount: 8
+        ) == 11)
+
+        // Negative logit penalty (1.25): -4.0 * 1.25 = -5.0 < -4.5 -> picks 11
+        var negLogits = [Float](repeating: -10.0, count: vocab)
+        negLogits[10] = -4.0
+        negLogits[11] = -4.5
+        #expect(BodhanTokenLoopDetector.selectGuardedNextToken(
+            logits: negLogits, generatedTokens: repeatedHistory, eosID: eosID, specialCount: 8
+        ) == 11)
+
+        // UnsafePointer<Float> overload
+        let floatPtrChoice = posLogits.withUnsafeBufferPointer { buffer in
+            BodhanTokenLoopDetector.selectGuardedNextToken(
+                logits: buffer.baseAddress!, count: buffer.count,
+                generatedTokens: repeatedHistory, eosID: eosID, specialCount: 8
+            )
+        }
+        #expect(floatPtrChoice == 11)
+
+        // UnsafePointer<Float16> overload (both positive penalty and EOS exemption)
+        let f16Pos = posLogits.map { Float16($0) }
+        let f16Choice = f16Pos.withUnsafeBufferPointer { buffer in
+            BodhanTokenLoopDetector.selectGuardedNextToken(
+                logits: buffer.baseAddress!, count: buffer.count,
+                generatedTokens: repeatedHistory, eosID: eosID, specialCount: 8
+            )
+        }
+        #expect(f16Choice == 11)
+
+        let f16EOS = eosLogits.map { Float16($0) }
+        let f16EOSChoice = f16EOS.withUnsafeBufferPointer { buffer in
+            BodhanTokenLoopDetector.selectGuardedNextToken(
+                logits: buffer.baseAddress!, count: buffer.count,
+                generatedTokens: [eosID, eosID, eosID, eosID], eosID: eosID, specialCount: 8
+            )
+        }
+        #expect(f16EOSChoice == eosID)
+    }
 }

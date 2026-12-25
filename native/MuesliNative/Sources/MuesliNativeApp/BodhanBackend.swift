@@ -1,6 +1,8 @@
+import BodhanMetal
 import Foundation
 import FluidAudio
 import MuesliCore
+import os
 
 struct BodhanTranscription: Sendable {
     let text: String
@@ -40,15 +42,232 @@ final class BodhanPreviewMetadata: @unchecked Sendable {
 enum BodhanDecodingPolicy {
     case batch, preview
 
+    static let tokenLimitErrorCode = 6
+    static var tokenLimitError: NSError {
+        NSError(domain: "BodhanASR", code: tokenLimitErrorCode,
+                userInfo: [NSLocalizedDescriptionKey: "Bodhan reached its token limit. Try a shorter recording."])
+    }
+
+    static func isTokenLimitError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "BodhanASR" && nsError.code == tokenLimitErrorCode
+    }
+
     func tokenLimit(outputMode: BodhanOutputMode) -> Int {
         self == .preview ? min(64, outputMode.maximumGeneratedTokens) : outputMode.maximumGeneratedTokens
     }
 
+    func tokenLimit(outputMode: BodhanOutputMode, audioSeconds: Double) -> Int {
+        guard self == .batch else { return tokenLimit(outputMode: outputMode) }
+        guard audioSeconds.isFinite, audioSeconds > 0 else { return outputMode.maximumGeneratedTokens }
+        let cap = outputMode == .romanized
+            ? max(96, Int(ceil(audioSeconds * 24.0)) + 48)
+            : max(64, Int(ceil(audioSeconds * 16.0)) + 32)
+        return min(outputMode.maximumGeneratedTokens, cap)
+    }
+
     func validateCompletion(endedWithEOS: Bool) throws {
         if self == .batch && !endedWithEOS {
-            throw NSError(domain: "BodhanASR", code: 6,
-                          userInfo: [NSLocalizedDescriptionKey: "Bodhan reached its token limit. Try a shorter recording."])
+            throw Self.tokenLimitError
         }
+    }
+}
+
+enum BodhanRecoveryStage: String, Codable, Sendable {
+    case none
+    case lidRunnerUp = "lid_runner_up"
+    case repetitionGuard = "rep_guard"
+    case prefixSalvage = "prefix_salvage"
+    case failed
+}
+
+enum BodhanLanguageRanking {
+    static let weakSinkLanguages: Set<String> = ["bgc", "bhb"]
+    static let weakConfusableLanguages: Set<String> = ["bgc", "bhb", "hne", "bho"]
+
+    /// Converts raw language-ID logits into a softly weighted, clamped log-prior so
+    /// cross-window history stabilizes ambiguous clips without overriding genuine
+    /// high-confidence language switches.
+    static func normalizedLogPrior(from scores: [String: Float], weight: Float = 0.35) -> [String: Float] {
+        guard !scores.isEmpty, let maxScore = scores.values.max(), maxScore.isFinite else { return [:] }
+        var expSum: Double = 0
+        for value in scores.values where value.isFinite {
+            expSum += exp(Double(value - maxScore))
+        }
+        guard expSum > 0, expSum.isFinite else { return [:] }
+        let logZ = Double(maxScore) + log(expSum)
+        var prior: [String: Float] = [:]
+        prior.reserveCapacity(scores.count)
+        for (code, value) in scores {
+            guard value.isFinite else { continue }
+            let weighted = Float(Double(value) - logZ) * weight
+            prior[code] = min(0.0, max(-3.0, weighted))
+        }
+        return prior
+    }
+
+    static func mergePrior(
+        existing: [String: Float]?,
+        newScores: [String: Float],
+        alpha: Float = 0.4,
+        weight: Float = 0.35
+    ) -> [String: Float] {
+        let fresh = normalizedLogPrior(from: newScores, weight: weight)
+        guard let existing, !existing.isEmpty else { return fresh }
+        guard !fresh.isEmpty else { return existing }
+        let clampedAlpha = min(1.0, max(0.0, alpha))
+        var merged: [String: Float] = [:]
+        let keys = Set(existing.keys).union(fresh.keys)
+        merged.reserveCapacity(keys.count)
+        for key in keys {
+            let oldValue = existing[key] ?? fresh[key] ?? 0
+            let newValue = fresh[key] ?? oldValue
+            let blended = (1.0 - clampedAlpha) * oldValue + clampedAlpha * newValue
+            merged[key] = min(0.0, max(-3.0, blended))
+        }
+        return merged
+    }
+
+    static func rankedCandidates(scores: [String: Float], prior: [String: Float]? = nil) -> [String] {
+        scores.keys.sorted { lhs, rhs in
+            let leftScore = (scores[lhs] ?? -.infinity) + (prior?[lhs] ?? 0)
+            let rightScore = (scores[rhs] ?? -.infinity) + (prior?[rhs] ?? 0)
+            if leftScore != rightScore { return leftScore > rightScore }
+            return lhs < rhs
+        }
+    }
+
+    /// Selects up to `maxRetries` runner-up languages after `failed` looped.
+    /// Non-weak candidates from the top 6 are ordered ahead of known sink dialects
+    /// so retries escape confusable-dialect loops first.
+    static func recoveryLanguages(afterFailed failed: String, ranked: [String], maxRetries: Int = 2) -> [String] {
+        guard maxRetries > 0 else { return [] }
+        let top = ranked.prefix(6).filter { $0 != failed }
+        let strong = top.filter { !weakConfusableLanguages.contains($0) }
+        let weak = top.filter { weakConfusableLanguages.contains($0) }
+        return Array((strong + weak).prefix(maxRetries))
+    }
+}
+
+enum BodhanLoopRecoveryRunner {
+    struct AttemptOutcome {
+        let tokens: [Int]
+        let endedWithEOS: Bool
+        let loopDetection: BodhanTokenLoopDetector.Detection?
+    }
+
+    struct ResolvedDecode {
+        let tokens: [Int]
+        let language: String
+        let endedWithEOS: Bool
+        let loopDetected: Bool
+        let recoveryStage: BodhanRecoveryStage
+        let tokensBeforeAbort: Int
+    }
+
+    static func run(
+        policy: BodhanDecodingPolicy,
+        explicitLanguage: String?,
+        rankedLIDCandidates: [String],
+        decodeGreedy: (String) throws -> AttemptOutcome,
+        decodeGuarded: (String) throws -> AttemptOutcome,
+        hasNonEmptyText: ([Int]) -> Bool
+    ) throws -> ResolvedDecode {
+        guard let primary = explicitLanguage ?? rankedLIDCandidates.first else {
+            throw NSError(domain: "BodhanASR", code: 7, userInfo: [NSLocalizedDescriptionKey: "Missing language prompt."])
+        }
+
+        let pass1 = try decodeGreedy(primary)
+        if policy == .preview {
+            return ResolvedDecode(
+                tokens: pass1.tokens,
+                language: primary,
+                endedWithEOS: pass1.endedWithEOS,
+                loopDetected: pass1.loopDetection != nil,
+                recoveryStage: .none,
+                tokensBeforeAbort: 0
+            )
+        }
+        if pass1.endedWithEOS && pass1.loopDetection == nil {
+            return ResolvedDecode(
+                tokens: pass1.tokens,
+                language: primary,
+                endedWithEOS: true,
+                loopDetected: false,
+                recoveryStage: .none,
+                tokensBeforeAbort: 0
+            )
+        }
+
+        let tokensBeforeAbort = pass1.tokens.count
+
+        // Step A: Auto-LID runner-up retry (reusing cross-KV).
+        if explicitLanguage == nil {
+            for candidate in BodhanLanguageRanking.recoveryLanguages(afterFailed: primary, ranked: rankedLIDCandidates, maxRetries: 2) {
+                if Task<Never, Never>.isCancelled { throw CancellationError() }
+                let retry = try decodeGreedy(candidate)
+                if retry.endedWithEOS && retry.loopDetection == nil && hasNonEmptyText(retry.tokens) {
+                    return ResolvedDecode(
+                        tokens: retry.tokens,
+                        language: candidate,
+                        endedWithEOS: true,
+                        loopDetected: true,
+                        recoveryStage: .lidRunnerUp,
+                        tokensBeforeAbort: tokensBeforeAbort
+                    )
+                }
+            }
+        }
+
+        // Step B: Repetition-guarded decode in the same output script (reusing cross-KV).
+        if Task<Never, Never>.isCancelled { throw CancellationError() }
+        let guardedLanguage: String
+        if explicitLanguage == nil,
+           BodhanLanguageRanking.weakSinkLanguages.contains(primary),
+           let nonSink = rankedLIDCandidates.first(where: { !BodhanLanguageRanking.weakSinkLanguages.contains($0) }) {
+            guardedLanguage = nonSink
+        } else {
+            guardedLanguage = primary
+        }
+        let guarded = try decodeGuarded(guardedLanguage)
+        if guarded.endedWithEOS && guarded.loopDetection == nil && hasNonEmptyText(guarded.tokens) {
+            return ResolvedDecode(
+                tokens: guarded.tokens,
+                language: guardedLanguage,
+                endedWithEOS: true,
+                loopDetected: true,
+                recoveryStage: .repetitionGuard,
+                tokensBeforeAbort: tokensBeforeAbort
+            )
+        }
+
+        // Step C: Clean prefix salvage for tail loops.
+        if let detection = pass1.loopDetection,
+           let prefix = BodhanTokenLoopDetector.salvageablePrefix(from: pass1.tokens, detection: detection),
+           hasNonEmptyText(prefix) {
+            return ResolvedDecode(
+                tokens: prefix,
+                language: primary,
+                endedWithEOS: false,
+                loopDetected: true,
+                recoveryStage: .prefixSalvage,
+                tokensBeforeAbort: tokensBeforeAbort
+            )
+        }
+        if let detection = guarded.loopDetection,
+           let prefix = BodhanTokenLoopDetector.salvageablePrefix(from: guarded.tokens, detection: detection),
+           hasNonEmptyText(prefix) {
+            return ResolvedDecode(
+                tokens: prefix,
+                language: guardedLanguage,
+                endedWithEOS: false,
+                loopDetected: true,
+                recoveryStage: .prefixSalvage,
+                tokensBeforeAbort: tokensBeforeAbort
+            )
+        }
+
+        throw BodhanDecodingPolicy.tokenLimitError
     }
 }
 
@@ -209,11 +428,16 @@ enum BodhanTranscriptMerger {
 protocol BodhanRuntime: AnyObject {
     func warmup(outputMode: BodhanOutputMode) async throws
     func transcribe(samples: [Float], language: String?, outputMode: BodhanOutputMode) throws -> BodhanCoreML.Result
+    func transcribe(samples: [Float], language: String?, outputMode: BodhanOutputMode, languagePrior: [String: Float]?) throws -> BodhanCoreML.Result
     func transcribePreview(samples: [Float], language: String?, outputMode: BodhanOutputMode) throws -> BodhanCoreML.Result
 }
 
 @available(macOS 15, *)
 extension BodhanRuntime {
+    func transcribe(samples: [Float], language: String?, outputMode: BodhanOutputMode, languagePrior: [String: Float]?) throws -> BodhanCoreML.Result {
+        try transcribe(samples: samples, language: language, outputMode: outputMode)
+    }
+
     func transcribePreview(samples: [Float], language: String?, outputMode: BodhanOutputMode) throws -> BodhanCoreML.Result {
         try transcribe(samples: samples, language: language, outputMode: outputMode)
     }
@@ -356,37 +580,101 @@ actor BodhanTranscriber {
     }
 
     func transcribe(wavURL: URL, modelID: String = BodhanModel.flex.rawValue,
-                    language: BodhanLanguage = .defaultLanguage, outputMode: BodhanOutputMode = .mixed) async throws -> BodhanTranscription {
+                    language: BodhanLanguage = .defaultLanguage, outputMode: BodhanOutputMode = .mixed,
+                    languagePrior: [String: Float]? = nil,
+                    onLIDScores: (@Sendable ([String: Float]) -> Void)? = nil) async throws -> BodhanTranscription {
         try await prepare(modelID: modelID)
         guard let runtime, let model else { throw CancellationError() }
         let language = language.supported(for: modelID)
+        let effectiveMode = outputMode.supported(for: modelID)
         let start = CFAbsoluteTimeGetCurrent()
         let samples = try AudioConverter().resampleAudioFile(wavURL)
         guard !samples.isEmpty else {
             return BodhanTranscription(text: "", processingTime: CFAbsoluteTimeGetCurrent() - start, languageSamples: [])
         }
+
+        var rollingPrior = languagePrior
+        let isMultiChunk = samples.count > 28 * 16000
         var transcripts: [String] = []
         var languageSamples: [BodhanLanguageSample] = []
+        var skippedChunks = 0
+
+        func decodeChunk(
+            slice: ArraySlice<Float>,
+            startSample: Int,
+            allowBisect: Bool
+        ) throws -> [(text: String, sample: BodhanLanguageSample)] {
+            try Task.checkCancellation()
+            let endSample = startSample + slice.count
+            do {
+                let result = try runtime.transcribe(
+                    samples: Array(slice),
+                    language: language == .automatic ? nil : language.rawValue,
+                    outputMode: effectiveMode,
+                    languagePrior: language == .automatic ? rollingPrior : nil
+                )
+                recordBodhanTiming(result, modelID: modelID, audioSeconds: Double(slice.count) / 16000)
+                if language == .automatic, let scores = result.lidScores {
+                    rollingPrior = BodhanLanguageRanking.mergePrior(existing: rollingPrior, newScores: scores)
+                    onLIDScores?(scores)
+                }
+                BodhanLogging.logVerbose("Bodhan language=\(result.language), tokens=\(result.tokens), stage=\(result.recoveryStage), encoder=\(result.encoderSeconds)s, decode=\(result.decodeSeconds)s")
+                let sample = BodhanLanguageSample(
+                    startSeconds: Double(startSample) / 16000,
+                    endSeconds: Double(endSample) / 16000,
+                    languageCode: result.language,
+                    wasAutoDetected: language == .automatic
+                )
+                return [(result.text, sample)]
+            } catch let error where BodhanDecodingPolicy.isTokenLimitError(error) {
+                guard allowBisect, slice.count > 10 * 16000 else { throw error }
+                let mid = slice.count / 2
+                let halfOverlap = 8000 // 0.5s each side -> 1.0s total overlap
+                let firstEnd = min(slice.count, mid + halfOverlap)
+                let secondStart = max(0, mid - halfOverlap)
+                let firstSlice = slice[slice.startIndex..<(slice.startIndex + firstEnd)]
+                let secondSlice = slice[(slice.startIndex + secondStart)..<slice.endIndex]
+                var recovered: [(text: String, sample: BodhanLanguageSample)] = []
+                do {
+                    recovered.append(contentsOf: try decodeChunk(slice: firstSlice, startSample: startSample, allowBisect: false))
+                } catch let halfError where BodhanDecodingPolicy.isTokenLimitError(halfError) {
+                    fputs("[muesli-native] Bodhan bisected first half hit token limit at \(String(format: "%.1f", Double(startSample) / 16000))s; dropping half\n", stderr)
+                }
+                do {
+                    recovered.append(contentsOf: try decodeChunk(slice: secondSlice, startSample: startSample + secondStart, allowBisect: false))
+                } catch let halfError where BodhanDecodingPolicy.isTokenLimitError(halfError) {
+                    fputs("[muesli-native] Bodhan bisected second half hit token limit at \(String(format: "%.1f", Double(startSample + secondStart) / 16000))s; dropping half\n", stderr)
+                }
+                if recovered.isEmpty {
+                    throw BodhanDecodingPolicy.tokenLimitError
+                }
+                return recovered
+            }
+        }
+
         var offset = 0
         while offset < samples.count {
             try Task.checkCancellation()
             let end = min(offset + 28 * 16000, samples.count)
-            let result = try runtime.transcribe(samples: Array(samples[offset..<end]),
-                language: language == .automatic ? nil : language.rawValue, outputMode: outputMode.supported(for: modelID))
-            transcripts.append(result.text)
-            languageSamples.append(BodhanLanguageSample(
-                startSeconds: Double(offset) / 16000,
-                endSeconds: Double(end) / 16000,
-                languageCode: result.language,
-                wasAutoDetected: language == .automatic
-            ))
-            recordBodhanTiming(result, modelID: modelID, audioSeconds: Double(end - offset) / 16000)
-            BodhanLogging.logVerbose("Bodhan language=\(result.language), tokens=\(result.tokens), encoder=\(result.encoderSeconds)s, decode=\(result.decodeSeconds)s")
+            do {
+                let pieces = try decodeChunk(slice: samples[offset..<end], startSample: offset, allowBisect: true)
+                for piece in pieces {
+                    transcripts.append(piece.text)
+                    languageSamples.append(piece.sample)
+                }
+            } catch let error where isMultiChunk && BodhanDecodingPolicy.isTokenLimitError(error) {
+                skippedChunks += 1
+                fputs("[muesli-native] Bodhan skipped looping chunk at \(String(format: "%.1f", Double(offset) / 16000))–\(String(format: "%.1f", Double(end) / 16000))s\n", stderr)
+            }
             if end == samples.count { break }
             offset += 27 * 16000
         }
+        let merged = BodhanTranscriptMerger.mergeOverlappingTranscripts(transcripts)
+        if skippedChunks > 0, merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw BodhanDecodingPolicy.tokenLimitError
+        }
         return BodhanTranscription(
-            text: BodhanTranscriptMerger.mergeOverlappingTranscripts(transcripts),
+            text: merged,
             processingTime: CFAbsoluteTimeGetCurrent() - start,
             languageSamples: languageSamples
         )
@@ -410,6 +698,10 @@ actor BodhanTranscriber {
             "timestamp": ISO8601DateFormatter().string(from: Date()), "model": modelID,
             "audioSeconds": audioSeconds, "tokens": result.tokens, "language": result.language,
             "endedWithEOS": result.endedWithEOS,
+            "loopDetected": result.loopDetected,
+            "recoveryStage": result.recoveryStage,
+            "tokensBeforeAbort": result.tokensBeforeAbort,
+            "lidTop2": result.lidTopCandidates,
             "decoderRuntime": result.decoderRuntime,
             "encoderAsset": result.encoderAsset, "decoderWeightPrecision": result.decoderWeightPrecision,
             "encoderPolicy": result.encoderPolicy, "decoderAsset": (result.decoderRuntime == "mlx" || result.decoderRuntime == "metal") ? "decoder.safetensors" : (ProcessInfo.processInfo.environment["MUESLI_BODHAN_DECODER_ASSET"] ?? "decoder"),
