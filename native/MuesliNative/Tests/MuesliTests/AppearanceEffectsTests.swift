@@ -9,22 +9,59 @@ struct SoundControllerTests {
     @Test("playDictationStart with enabled=false does not throw")
     func playStartDisabled() {
         // NSSound.play() is a no-op in the test runner (no audio device required)
-        SoundController.playDictationStart(enabled: false)
+        SoundController.playDictationStart(enabled: false, sound: .tink)
     }
 
     @Test("playDictationInsert with enabled=false does not throw")
     func playInsertDisabled() {
-        SoundController.playDictationInsert(enabled: false)
+        SoundController.playDictationInsert(enabled: false, sound: .purr)
     }
 
     @Test("playDictationStart with enabled=true does not throw")
     func playStartEnabled() {
-        SoundController.playDictationStart(enabled: true)
+        SoundController.playDictationStart(enabled: true, sound: .tink)
     }
 
     @Test("playDictationInsert with enabled=true does not throw")
     func playInsertEnabled() {
-        SoundController.playDictationInsert(enabled: true)
+        SoundController.playDictationInsert(enabled: true, sound: .purr)
+    }
+
+    @Test("every dictation sound resolves to an existing file")
+    func everySoundResolvesToAFile() throws {
+        for sound in DictationSound.allCases {
+            guard let lifecycleSound = sound.lifecycleSound else { continue }
+            let url = try #require(SoundController.soundURL(for: lifecycleSound), "\(sound)")
+            #expect(FileManager.default.fileExists(atPath: url.path), "\(sound)")
+        }
+    }
+
+    @Test("launch prewarms every dictation sound")
+    func prewarmCoversEverySound() {
+        let prewarmed = Set(SoundController.prewarmedSounds)
+        for sound in DictationSound.allCases {
+            guard let lifecycleSound = sound.lifecycleSound else { continue }
+            #expect(prewarmed.contains(lifecycleSound), "\(sound)")
+        }
+        #expect(prewarmed.contains(.system("Glass")))
+        #expect(SoundController.prewarmedSounds.count == prewarmed.count)
+    }
+
+    @Test("disabled cues and None play nothing without crashing")
+    func disabledAndNoneSoundsPlayNothing() {
+        // Enabled cues really play, so stay quiet: every sound disabled, and None enabled.
+        for sound in DictationSound.allCases {
+            SoundController.playDictationStart(enabled: false, sound: sound)
+            SoundController.playDictationInsert(enabled: false, sound: sound)
+        }
+        SoundController.playDictationStart(enabled: true, sound: .none)
+        SoundController.playDictationInsert(enabled: true, sound: .none)
+    }
+
+    @Test("a missing bundled sound resolves to nothing and plays nothing")
+    func missingBundledSoundIsSilent() {
+        #expect(SoundController.soundURL(for: .bundled("does-not-exist")) == nil)
+        SoundController.play(.bundled("does-not-exist"))
     }
 
     @Test("Quill lifecycle sounds are distinct bundled assets")
