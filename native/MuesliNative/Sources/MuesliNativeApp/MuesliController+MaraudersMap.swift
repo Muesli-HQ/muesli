@@ -22,6 +22,7 @@ extension MuesliController {
 
     func startMaraudersMapMonitoring() {
         guard config.maraudersMapUnlocked else { return }
+        guard maraudersMapCountdown == nil else { return }
 
         let countdown = MaraudersMapCountdownController()
         self.maraudersMapCountdown = countdown

@@ -176,6 +176,91 @@ struct MeetingMonitoringModePolicyTests {
         }
     }
 
+    @Test("meeting monitoring stays off after non-Meetings onboarding until explicitly activated")
+    func meetingMonitoringActivationPolicyGatesNonMeetingsOnboarding() {
+        #expect(!MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+            useCase: .dictation,
+            existingActivation: nil
+        ))
+        #expect(!MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+            useCase: .voiceNotes,
+            existingActivation: nil
+        ))
+        #expect(!MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+            useCase: .timeTurner,
+            existingActivation: nil
+        ))
+        #expect(MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+            useCase: .meetings,
+            existingActivation: nil
+        ))
+        #expect(MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+            useCase: .everything,
+            existingActivation: nil
+        ))
+        // Re-running onboarding preserves prior activation for existing users.
+        #expect(MeetingMonitoringActivationPolicy.initialActivationAfterOnboarding(
+            useCase: .dictation,
+            existingActivation: true
+        ))
+
+        // While onboarding is open (monitorsAllowed == false), meeting detection stays off.
+        #expect(!MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+            monitorsAllowed: false,
+            isMeetingMonitoringActivated: true,
+            showMeetingDetectionNotification: true,
+            autoRecordMeetings: true,
+            isAutoStopArmed: true
+        ))
+
+        // After non-Meetings onboarding, meeting monitors stay off even though notification defaults are true.
+        #expect(!MeetingMonitoringActivationPolicy.shouldRunMeetingFeatureMonitors(
+            isMeetingMonitoringActivated: false,
+            showMeetingDetectionNotification: true,
+            showScheduledMeetingNotifications: true,
+            autoRecordMeetings: false
+        ))
+        #expect(!MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+            monitorsAllowed: true,
+            isMeetingMonitoringActivated: false,
+            showMeetingDetectionNotification: true,
+            autoRecordMeetings: false,
+            isAutoStopArmed: false
+        ))
+
+        // Once activated (e.g. navigating to Meetings), detection runs when enabled and still respects opt-out.
+        #expect(MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+            monitorsAllowed: true,
+            isMeetingMonitoringActivated: true,
+            showMeetingDetectionNotification: true,
+            autoRecordMeetings: false,
+            isAutoStopArmed: false
+        ))
+        #expect(!MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+            monitorsAllowed: true,
+            isMeetingMonitoringActivated: true,
+            showMeetingDetectionNotification: false,
+            autoRecordMeetings: false,
+            isAutoStopArmed: false
+        ))
+        // Active auto-stop continues to run while recording a meeting.
+        #expect(MeetingMonitoringActivationPolicy.shouldRunMeetingDetectionMonitor(
+            monitorsAllowed: true,
+            isMeetingMonitoringActivated: false,
+            showMeetingDetectionNotification: false,
+            autoRecordMeetings: false,
+            isAutoStopArmed: true
+        ))
+
+        // Calendar reminder/auto-record dispatch requires meeting activation even if calendar monitor runs for menu bar.
+        #expect(!MeetingMonitoringActivationPolicy.shouldDispatchCalendarNotifications(
+            isMeetingMonitoringActivated: false
+        ))
+        #expect(MeetingMonitoringActivationPolicy.shouldDispatchCalendarNotifications(
+            isMeetingMonitoringActivated: true
+        ))
+    }
+
 }
 
 @Suite("Audio attribution isolation")

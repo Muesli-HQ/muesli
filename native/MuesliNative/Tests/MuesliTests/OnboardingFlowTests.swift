@@ -1111,4 +1111,19 @@ struct OnboardingFlowTests {
         monitor.stop()
     }
 
+    @Test("AppConfig meeting_monitoring_activated defaults to active for legacy configs and round-trips false")
+    func appConfigMeetingMonitoringActivatedBackwardCompatibleDecoding() throws {
+        let legacyJSON = Data("{}".utf8)
+        let legacy = try JSONDecoder().decode(AppConfig.self, from: legacyJSON)
+        #expect(legacy.meetingMonitoringActivated == nil)
+        #expect(legacy.isMeetingMonitoringActivated == true)
+
+        var deferred = AppConfig()
+        deferred.meetingMonitoringActivated = false
+        let encoded = try JSONEncoder().encode(deferred)
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: encoded)
+        #expect(decoded.meetingMonitoringActivated == false)
+        #expect(decoded.isMeetingMonitoringActivated == false)
+    }
+
 }

@@ -238,6 +238,7 @@ import json, os, pathlib
 p = pathlib.Path('$DEV_SUPPORT_DIR/config.json')
 c = json.loads(p.read_text())
 c['has_completed_onboarding'] = False
+c.pop('meeting_monitoring_activated', None)
 mode = p.stat().st_mode & 0o777
 p.write_text(json.dumps(c, indent=2) + '\n')
 os.chmod(p, mode)

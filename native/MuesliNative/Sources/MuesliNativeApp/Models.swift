@@ -2550,6 +2550,13 @@ struct AppConfig: Codable, Equatable {
     var scheduledMeetingNotificationLeadTime: ScheduledMeetingNotificationLeadTime = .atStart
     var meetingJoinDefaultAction: MeetingJoinDefaultAction = .fallback
     var showMeetingDetectionNotification: Bool = true
+    /// Deferred until the user selects Meetings during onboarding or later opens the
+    /// Meetings surface (or starts/enables a meeting feature). `nil` defaults to `true`
+    /// so existing configurations without this key keep prior behavior.
+    var meetingMonitoringActivated: Bool? = nil
+    var isMeetingMonitoringActivated: Bool {
+        meetingMonitoringActivated ?? true
+    }
     var meetingAutoStopEnabled: Bool = false
     var mutedMeetingDetectionAppBundleIDs: [String] = []
     var meetingRecordingSavePolicy: MeetingRecordingSavePolicy = .never
@@ -2788,6 +2795,7 @@ struct AppConfig: Codable, Equatable {
         case scheduledMeetingNotificationLeadTime = "scheduled_meeting_notification_lead_time"
         case meetingJoinDefaultAction = "meeting_join_default_action"
         case showMeetingDetectionNotification = "show_meeting_detection_notification"
+        case meetingMonitoringActivated = "meeting_monitoring_activated"
         case meetingAutoStopEnabled = "meeting_auto_stop_enabled"
         case mutedMeetingDetectionAppBundleIDs = "muted_meeting_detection_app_bundle_ids"
         case meetingRecordingSavePolicy = "meeting_recording_save_policy"
@@ -3053,6 +3061,7 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(MeetingJoinDefaultAction.self, forKey: .meetingJoinDefaultAction))
             ?? defaults.meetingJoinDefaultAction
         showMeetingDetectionNotification = decodedShowMeetingDetectionNotification ?? defaults.showMeetingDetectionNotification
+        meetingMonitoringActivated = try? c.decodeIfPresent(Bool.self, forKey: .meetingMonitoringActivated)
         let legacyAutoStop = try? decoder.container(keyedBy: LegacyAutoStopCodingKey.self)
             .decode(Bool.self, forKey: .zoomMeetingAutoStopEnabled)
         meetingAutoStopEnabled = (try? c.decode(Bool.self, forKey: .meetingAutoStopEnabled))
