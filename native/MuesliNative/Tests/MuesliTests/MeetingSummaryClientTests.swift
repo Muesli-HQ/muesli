@@ -678,6 +678,316 @@ struct MeetingSummaryClientTests {
         #expect(body["reasoning"] == nil)
     }
 
+    @Test("Ollama transcript cleanup sends boolean think=false by default and effort strings when selected")
+    func ollamaTranscriptCleanupThinkFlag() throws {
+        let disabledBody = TranscriptCleanupClient.ollamaRequestBody(
+            systemPrompt: "Clean the transcript.",
+            userPrompt: "hello world",
+            model: "qwen4:35b-a3b",
+            maxOutputTokens: 256,
+            reasoningEffort: nil,
+            defaultLocalEffort: .off
+        )
+        let disabledJSON = try String(decoding: JSONSerialization.data(withJSONObject: disabledBody), as: UTF8.self)
+        #expect(disabledJSON.contains("\"think\":false"))
+
+        let highBody = TranscriptCleanupClient.ollamaRequestBody(
+            systemPrompt: "Clean the transcript.",
+            userPrompt: "hello world",
+            model: "qwen4:35b-a3b",
+            maxOutputTokens: 256,
+            reasoningEffort: .high,
+            defaultLocalEffort: .off
+        )
+        #expect(highBody["think"] as? String == "high")
+
+        let omittedBody = TranscriptCleanupClient.ollamaRequestBody(
+            systemPrompt: "Clean the transcript.",
+            userPrompt: "hello world",
+            model: "qwen4:35b-a3b",
+            maxOutputTokens: 256,
+            reasoningEffort: .high,
+            defaultLocalEffort: .off,
+            includeThinking: false
+        )
+        #expect(omittedBody["think"] == nil)
+    }
+
+    @Test("Ollama transcript cleanup defaults to think=false, honors effort preference, and retries once on legacy 400")
+    func ollamaTranscriptCleanupEndToEndAndFallback() async throws {
+        let lock = NSLock()
+        var recordedBodies: [[String: Any]] = []
+
+        var config = AppConfig()
+        config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.ollama).backend
+        config.postProcessorOllamaModel = "qwen4:35b-a3b"
+        config.ollamaURL = "http://localhost:11434"
+        config.transcriptCleanupReasoningEffort = nil
+
+        let cleaned = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let payload = Data(#"{"message":{"content":"Hello world."}}"#.utf8)
+                return (payload, response)
+            }
+        )
+        #expect(cleaned.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["think"] as? Bool == false)
+
+        // Setting cleanup thinking to High sends `"think": "high"`.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .high
+        _ = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"message":{"content":"Hello world."}}"#.utf8), response)
+            }
+        )
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["think"] as? String == "high")
+
+        // Non-thinking Ollama model or older server returning HTTP 400 retries once without `think`.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .low
+        let retried = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                let attempt = lock.withLock { () -> Int in
+                    recordedBodies.append(json)
+                    return recordedBodies.count
+                }
+                if attempt == 1 {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"\"llama3.2\" does not support thinking"}"#.utf8), response)
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"message":{"content":"Hello world."}}"#.utf8), response)
+            }
+        )
+        #expect(retried.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 2)
+        #expect(recordedBodies[0]["think"] as? String == "low")
+        #expect(recordedBodies[1]["think"] == nil)
+
+        // Unrelated HTTP 400 errors must not retry.
+        recordedBodies.removeAll()
+        await #expect(throws: TranscriptCleanupError.self) {
+            _ = try await TranscriptCleanupClient.clean(
+                text: "um hello world",
+                systemPrompt: "Clean the transcript.",
+                appContext: nil,
+                backend: .hosted(.ollama),
+                config: config,
+                send: { request in
+                    let json = try #require(
+                        request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    )
+                    lock.withLock { recordedBodies.append(json) }
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"invalid model name"}"#.utf8), response)
+                }
+            )
+        }
+        #expect(recordedBodies.count == 1)
+    }
+
+    @Test("LM Studio transcript cleanup defaults to reasoning_effort=none, honors effort preference, retries on 400, and keeps OpenRouter untouched")
+    func lmStudioTranscriptCleanupReasoningEffortAndFallback() async throws {
+        let lock = NSLock()
+        var recordedBodies: [[String: Any]] = []
+
+        var config = AppConfig()
+        config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.lmStudio).backend
+        config.postProcessorLMStudioModel = "qwen/qwen4-35b-a3b"
+        config.lmStudioURL = "http://localhost:1234"
+        config.transcriptCleanupReasoningEffort = nil
+
+        let cleaned = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.lmStudio),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let payload = Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8)
+                return (payload, response)
+            }
+        )
+        #expect(cleaned.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["reasoning_effort"] as? String == "none")
+
+        // Setting cleanup thinking to High sends `"reasoning_effort": "high"`.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .high
+        _ = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.lmStudio),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8), response)
+            }
+        )
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["reasoning_effort"] as? String == "high")
+
+        // Older LM Studio server rejecting `reasoning_effort` with HTTP 400 retries once without it.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .off
+        let retried = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.lmStudio),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                let attempt = lock.withLock { () -> Int in
+                    recordedBodies.append(json)
+                    return recordedBodies.count
+                }
+                if attempt == 1 {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#.utf8), response)
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8), response)
+            }
+        )
+        #expect(retried.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 2)
+        #expect(recordedBodies[0]["reasoning_effort"] as? String == "none")
+        #expect(recordedBodies[1]["reasoning_effort"] == nil)
+
+        // OpenRouter must not receive `reasoning_effort` from the local effort policy.
+        recordedBodies.removeAll()
+        config.openRouterAPIKey = "sk-or-test"
+        config.postProcessorOpenRouterModel = "openrouter/free"
+        _ = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.openRouter),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8), response)
+            }
+        )
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["reasoning_effort"] == nil)
+    }
+
+    @Test("MeetingTextGenerationClient forwards Ollama think and LM Studio reasoning_effort and retries on 400")
+    func meetingTextGenerationLocalThinking() async throws {
+        var ollamaConfig = AppConfig()
+        ollamaConfig.meetingSummaryBackend = MeetingSummaryBackendOption.ollama.backend
+        ollamaConfig.ollamaURL = "http://localhost:11434"
+        ollamaConfig.ollamaModel = "qwen4:35b-a3b"
+        ollamaConfig.meetingSummaryReasoningEffort = nil
+
+        let defaultOllamaReq = try MeetingTextGenerationClient.makeRequest(
+            .init(system: "Sys", user: "Hi", config: ollamaConfig),
+            credential: ""
+        )
+        let defaultOllamaBody = try #require(defaultOllamaReq.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(defaultOllamaBody["think"] as? String == "medium")
+
+        ollamaConfig.meetingSummaryReasoningEffort = .off
+        let offOllamaReq = try MeetingTextGenerationClient.makeRequest(
+            .init(system: "Sys", user: "Hi", config: ollamaConfig),
+            credential: ""
+        )
+        let offOllamaBody = try #require(offOllamaReq.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(offOllamaBody["think"] as? Bool == false)
+
+        // Verify generate() retries once without `think` on HTTP 400 for non-thinking Ollama models.
+        let lock = NSLock()
+        var attempts: [[String: Any]] = []
+        let ollamaClient = MeetingTextGenerationClient(
+            credentialResolver: { _ in "" },
+            load: { request in
+                let json = try #require(request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                let count = lock.withLock { () -> Int in
+                    attempts.append(json)
+                    return attempts.count
+                }
+                if count == 1 {
+                    return (
+                        Data(#"{"error":"\"llama3.2\" does not support thinking"}"#.utf8),
+                        HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    )
+                }
+                return (
+                    Data(#"{"message":{"content":"Summary answer"}}"#.utf8),
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+        )
+        let answer = try await ollamaClient.generate(.init(system: "Sys", user: "Hi", config: ollamaConfig))
+        #expect(answer == "Summary answer")
+        #expect(attempts.count == 2)
+        #expect(attempts[0]["think"] as? Bool == false)
+        #expect(attempts[1]["think"] == nil)
+
+        var lmStudioConfig = AppConfig()
+        lmStudioConfig.meetingSummaryBackend = MeetingSummaryBackendOption.lmStudio.backend
+        lmStudioConfig.lmStudioURL = "http://localhost:1234"
+        lmStudioConfig.lmStudioModel = "qwen/qwen4-35b-a3b"
+        lmStudioConfig.meetingSummaryReasoningEffort = .off
+
+        let lmReq = try MeetingTextGenerationClient.makeRequest(
+            .init(system: "Sys", user: "Hi", config: lmStudioConfig),
+            credential: ""
+        )
+        let lmBody = try #require(lmReq.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(lmBody["reasoning_effort"] as? String == "none")
+    }
+
     @Test("ChatGPT Codex requests forward explicit output budgets")
     func chatGPTCodexRequestForwardsOutputBudget() {
         let body = ChatGPTResponsesClient.requestBody(

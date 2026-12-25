@@ -984,7 +984,8 @@ extension MuesliController {
             _ id: String, _ label: String,
             policy: @escaping (AppConfig) -> ReasoningEffortPolicy?,
             model: @escaping (AppConfig) -> String,
-            key: WritableKeyPath<AppConfig, ReasoningEffort?>
+            key: WritableKeyPath<AppConfig, ReasoningEffort?>,
+            defaultEffortOverride: @escaping (AppConfig) -> ReasoningEffort? = { _ in nil }
         ) {
             func choices(_ config: AppConfig) -> [ReasoningEffort] {
                 policy(config)?.selectableEfforts(for: model(config)) ?? []
@@ -992,7 +993,13 @@ extension MuesliController {
             let efforts = choices(config)
             guard !efforts.isEmpty else { return }
             add(id, label, efforts.map { .init(id: $0.rawValue, label: $0.label) },
-                read: { policy($0)?.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
+                read: {
+                    policy($0)?.resolvedEffort(
+                        for: model($0),
+                        preferred: $0[keyPath: key],
+                        defaultEffortOverride: defaultEffortOverride($0)
+                    )?.rawValue ?? ""
+                },
                 presentation: .discreteSlider,
                 unavailable: { value in
                     choices(self.config).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
@@ -1002,6 +1009,8 @@ extension MuesliController {
             switch backend {
             case LLMBackendOption.openAI.backend: return .openAI
             case LLMBackendOption.chatGPT.backend: return .chatGPT
+            case LLMBackendOption.ollama.backend: return .ollama
+            case LLMBackendOption.lmStudio.backend: return .lmStudio
             default: return nil
             }
         }
@@ -1009,7 +1018,10 @@ extension MuesliController {
             model: ComputerUsePlannerClient.plannerModel(for:), key: \.computerUseReasoningEffort)
         thinking("cleanup_thinking", "Transcript cleanup thinking", policy: { settingsPolicy($0.postProcessorBackend) },
             model: { TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0) },
-            key: \.transcriptCleanupReasoningEffort)
+            key: \.transcriptCleanupReasoningEffort,
+            defaultEffortOverride: {
+                [LLMBackendOption.ollama.backend, LLMBackendOption.lmStudio.backend].contains($0.postProcessorBackend) ? .off : nil
+            })
         thinking("summary_thinking", "Meeting summary thinking", policy: { settingsPolicy($0.meetingSummaryBackend) },
             model: MeetingTextGenerationClient.model, key: \.meetingSummaryReasoningEffort)
         let summaryLimits = Set(MeetingSummaryOutputPolicy.presets + [config.meetingSummaryMaxOutputTokens].compactMap { $0 }).sorted()

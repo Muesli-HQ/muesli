@@ -1776,6 +1776,10 @@ struct SettingsView: View {
                     placeholder: TranscriptCleanupClient.defaultModel(for: backend)
                 ) { controller.updatePostProcessorModel($0, for: backend) }
             }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Thinking", controlWidth: meetingControlWidth) {
+                settingsControl("cleanup_thinking")
+            }
         case .some(.lmStudio):
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow("LM Studio URL", controlWidth: meetingControlWidth) {
@@ -1792,6 +1796,10 @@ struct SettingsView: View {
                     currentModel: appState.config.postProcessorLMStudioModel,
                     placeholder: "Loaded LM Studio model"
                 ) { controller.updatePostProcessorModel($0, for: backend) }
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("Thinking", controlWidth: meetingControlWidth) {
+                settingsControl("cleanup_thinking")
             }
         case .some(.customLLM):
             customLLMSettingsRows(model: appState.config.postProcessorCustomLLMModel) {
@@ -2031,6 +2039,10 @@ struct SettingsView: View {
                         placeholder: "qwen3.5"
                     ) { val in controller.updateConfig { $0.ollamaModel = val } }
                 }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("Thinking", controlWidth: meetingControlWidth) {
+                    settingsControl("summary_thinking")
+                }
             } else if appState.selectedMeetingSummaryBackend == .lmStudio {
                 settingsRow("LM Studio URL", controlWidth: meetingControlWidth) {
                     PastableTextField(
@@ -2046,6 +2058,10 @@ struct SettingsView: View {
                         currentModel: appState.config.lmStudioModel,
                         placeholder: "Select a loaded LM Studio model"
                     ) { val in controller.updateConfig { $0.lmStudioModel = val } }
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("Thinking", controlWidth: meetingControlWidth) {
+                    settingsControl("summary_thinking")
                 }
             } else if appState.selectedMeetingSummaryBackend == .customLLM {
                 customLLMSettingsRows(model: appState.config.customLLMModel) {

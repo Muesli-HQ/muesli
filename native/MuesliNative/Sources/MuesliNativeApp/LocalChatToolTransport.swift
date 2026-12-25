@@ -235,9 +235,22 @@ enum LocalChatToolTransport {
             var options = ["num_predict": limit]
             if let context = capabilities.contextTokens { options["num_ctx"] = context }
             body["options"] = options
+            if let think = ReasoningEffortPolicy.ollama.ollamaThinkValue(
+                for: capabilities.model,
+                preferred: capabilities.configuration.meetingSummaryReasoningEffort
+            ) {
+                body["think"] = think
+            }
         } else {
             body["max_tokens"] = limit
             if request.allowTools { body["tool_choice"] = "auto" }
+            if capabilities.provider == MeetingSummaryBackendOption.lmStudio.backend,
+               let effort = ReasoningEffortPolicy.lmStudio.apiValue(
+                   for: capabilities.model,
+                   preferred: capabilities.configuration.meetingSummaryReasoningEffort
+               ) {
+                body["reasoning_effort"] = effort
+            }
         }
         return body
     }
