@@ -131,10 +131,19 @@ final class DictationAudioSessionManager: @unchecked Sendable {
     private let routingController: DictationAudioRouting
     private let queue: DispatchQueue
     private let eventQueue: DispatchQueue
+    private let startCueDuckingScheduler: DictationStartupWatchdog.Scheduler
 
     private var stateStorage: DictationAudioSessionState = .idle
     private var routeSnapshot: RouteSnapshot
     private var duckingEnabledForSession = false
+    /// A mute that waits for the dictation start cue, so the cue is heard.
+    private var deferredDucking: (generation: Int, sessionID: UUID?, cueReleased: Bool)?
+    private var deferredDuckingGeneration = 0
+    /// Advances when a take takes over system audio, so an older take's late
+    /// restore cannot resume media the newer take has paused. The lock also
+    /// orders that pause against a late resume from the ducking queue.
+    private var audioControlsGeneration = 0
+    private let audioOwnershipLock = NSLock()
     private var externalSessionActive = false
     private var routeRefreshGeneration = 0
     private var activeRecorderRunID: UUID?
@@ -174,8 +183,12 @@ final class DictationAudioSessionManager: @unchecked Sendable {
         startupOwner: DictationStartupOwner = .dictation,
         startupWarningDelay: TimeInterval? = DictationStartupWatchdog.defaultWarningDelay,
         startupScheduler: DictationStartupWatchdog.Scheduler? = nil,
-        startupTelemetry: ((DictationStartupReport) -> Void)? = nil
+        startupTelemetry: ((DictationStartupReport) -> Void)? = nil,
+        startCueDuckingScheduler: DictationStartupWatchdog.Scheduler? = nil
     ) {
+        self.startCueDuckingScheduler = startCueDuckingScheduler ?? { delay, work in
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: work)
+        }
         self.startupWatchdog = startupWarningDelay.map {
             DictationStartupWatchdog(warningDelay: $0, owner: startupOwner, schedule: startupScheduler)
         }
@@ -279,7 +292,8 @@ final class DictationAudioSessionManager: @unchecked Sendable {
 
     @discardableResult
     func beginRecording(mode: String, duckingEnabled: Bool, mediaPauseEnabled: Bool,
-                        captureInterval: (() -> Void)? = nil) -> UUID {
+                        captureInterval: (() -> Void)? = nil,
+                        deferDuckingForStartCue: Bool = false) -> UUID {
         let admission = ensureSession()
         let sessionID = admission.id
         if admission.isRetiring {
@@ -339,8 +353,11 @@ final class DictationAudioSessionManager: @unchecked Sendable {
                 self.routeSnapshot = self.makeRouteSnapshot(refreshInput: true)
             }
             self.startupWatchdog?.phase(.audioControls, session: sessionID, context: self.startupContext())
-            self.beginSessionAudioControls(duckingEnabled: duckingEnabled, mediaPauseEnabled: mediaPauseEnabled)
-            self.duckingController.ensureCurrentDefaultDucked()
+            self.beginSessionAudioControls(
+                duckingEnabled: duckingEnabled,
+                mediaPauseEnabled: mediaPauseEnabled,
+                deferral: deferDuckingForStartCue ? .untilStartCue(sessionID) : nil
+            )
             self.startupWatchdog?.phase(.configuringRecorder, session: sessionID)
             let recorderInputDeviceID = self.recorderInputDeviceID(for: self.routeSnapshot)
             self.inputObserver?.start(sessionID: sessionID, preferredInputDeviceID: recorderInputDeviceID) { [weak self] error in
@@ -374,15 +391,50 @@ final class DictationAudioSessionManager: @unchecked Sendable {
         return sessionID
     }
 
-    func beginExternalSession(source: String, duckingEnabled: Bool, mediaPauseEnabled: Bool) {
+    func beginExternalSession(source: String, duckingEnabled: Bool, mediaPauseEnabled: Bool,
+                              duckingDelay: TimeInterval? = nil) {
         setExternalSessionHint(true)
         queue.async { [self] in
             self.cancelPendingRouteRefreshLocked()
             self.externalSessionActive = true
             self.routeSnapshot = self.makeRouteSnapshot(refreshInput: true)
             self.emitLatency("external_begin:\(source)")
-            self.beginSessionAudioControls(duckingEnabled: duckingEnabled, mediaPauseEnabled: mediaPauseEnabled)
-            self.duckingController.ensureCurrentDefaultDucked()
+            self.beginSessionAudioControls(
+                duckingEnabled: duckingEnabled,
+                mediaPauseEnabled: mediaPauseEnabled,
+                deferral: duckingDelay.map { .fixedDelay($0) }
+            )
+        }
+    }
+
+    /// Longest wait for the start cue before muting anyway. Real dictations
+    /// request the cue 139 ms (median) and at most 447 ms after recording
+    /// begins, so 0.6 s only ends a wait whose cue will not come.
+    static let startCueDuckingDeadline: TimeInterval = 0.6
+    /// Longest the mute waits once the cue has played: long enough for the
+    /// cue's audible attack, short enough that system audio is cut quickly.
+    static let maxStartCueDuckingDelay: TimeInterval = 0.3
+
+    /// How long to hold the mute so a start cue of `duration` is heard.
+    /// An unknown or invalid length uses the maximum.
+    static func duckingDelay(forStartCueDuration duration: TimeInterval?) -> TimeInterval {
+        guard let duration, duration.isFinite, duration > 0 else { return maxStartCueDuckingDelay }
+        return min(duration, maxStartCueDuckingDelay)
+    }
+
+    /// Reports that the start cue of `sessionID` has played (or will not):
+    /// the deferred mute begins `delay` seconds later. Ignored once the
+    /// session has ended or its mute has begun.
+    func releaseDeferredDucking(sessionID: UUID, after delay: TimeInterval) {
+        queue.async { [self] in
+            guard var pending = self.deferredDucking, pending.sessionID == sessionID, !pending.cueReleased else { return }
+            pending.cueReleased = true
+            self.deferredDucking = pending
+            guard delay > 0 else {
+                self.beginDeferredDuckingLocked(generation: pending.generation, reason: "start_cue")
+                return
+            }
+            self.scheduleDeferredDuckingLocked(generation: pending.generation, after: delay, reason: "start_cue")
         }
     }
 
@@ -627,29 +679,102 @@ final class DictationAudioSessionManager: @unchecked Sendable {
         route.preferredInputDeviceID
     }
 
-    private func beginSessionAudioControls(duckingEnabled: Bool, mediaPauseEnabled: Bool) {
-        mediaPlaybackController.beginDictationMediaPause(
-            enabled: mediaPauseEnabled,
-            routeKind: routeSnapshot.routeKind
-        )
-        beginDuckingIfNeeded(duckingEnabled: duckingEnabled)
+    private enum DuckingDeferral {
+        /// Wait for `releaseDeferredDucking`, or the deadline.
+        case untilStartCue(UUID)
+        /// The cue has already played; wait for its length.
+        case fixedDelay(TimeInterval)
     }
 
-    private func beginDuckingIfNeeded(duckingEnabled: Bool) {
+    private func beginSessionAudioControls(duckingEnabled: Bool, mediaPauseEnabled: Bool,
+                                           deferral: DuckingDeferral? = nil) {
+        // Take ownership before pausing media, even when the mute waits for
+        // the start cue: a pending restore of an older take is now stale.
+        audioOwnershipLock.withLock {
+            audioControlsGeneration += 1
+            mediaPlaybackController.beginDictationMediaPause(
+                enabled: mediaPauseEnabled,
+                routeKind: routeSnapshot.routeKind
+            )
+        }
+        beginDuckingIfNeeded(duckingEnabled: duckingEnabled, deferral: deferral)
+    }
+
+    /// Resumes media after a ducking restore, unless a newer take has since
+    /// paused it: that take resumes it when it ends.
+    private func restoreMediaPause(ifOwnedBy generation: Int) {
+        let owned = audioOwnershipLock.withLock {
+            guard audioControlsGeneration == generation else { return false }
+            mediaPlaybackController.restoreDictationMediaPause()
+            return true
+        }
+        if !owned { emitLatency("media_restore_skipped:newer_take") }
+    }
+
+    private func beginDuckingIfNeeded(duckingEnabled: Bool, deferral: DuckingDeferral?) {
+        cancelDeferredDuckingLocked()
         duckingEnabledForSession = duckingEnabled && routeSnapshot.shouldDuck
-        emitLatency(duckingEnabledForSession ? "duck_begin" : "duck_skip")
-        duckingController.beginDictationDucking(enabled: duckingEnabledForSession)
+        guard duckingEnabledForSession, let deferral else {
+            emitLatency(duckingEnabledForSession ? "duck_begin" : "duck_skip")
+            duckingController.beginDictationDucking(enabled: duckingEnabledForSession)
+            duckingController.ensureCurrentDefaultDucked()
+            return
+        }
+        // Muting now would silence the start cue, so the mute waits for it.
+        deferredDuckingGeneration += 1
+        let generation = deferredDuckingGeneration
+        switch deferral {
+        case .untilStartCue(let sessionID):
+            deferredDucking = (generation, sessionID, false)
+            emitLatency("duck_deferred:start_cue")
+            scheduleDeferredDuckingLocked(generation: generation, after: Self.startCueDuckingDeadline, reason: "deadline")
+        case .fixedDelay(let delay):
+            deferredDucking = (generation, nil, true)
+            emitLatency("duck_deferred:start_cue_played")
+            scheduleDeferredDuckingLocked(generation: generation, after: delay, reason: "start_cue")
+        }
+    }
+
+    private func scheduleDeferredDuckingLocked(generation: Int, after delay: TimeInterval, reason: String) {
+        startCueDuckingScheduler(delay) { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                // The deadline covers only a cue that never played; once it
+                // has, the cue's own timer begins the mute.
+                if reason == "deadline", self.deferredDucking?.cueReleased == true { return }
+                self.beginDeferredDuckingLocked(generation: generation, reason: reason)
+            }
+        }
+    }
+
+    private func beginDeferredDuckingLocked(generation: Int, reason: String) {
+        guard let pending = deferredDucking, pending.generation == generation else { return }
+        deferredDucking = nil
+        guard duckingEnabledForSession else { return }
+        emitLatency("duck_begin")
+        emitLatency("duck_deferred_end:\(reason)")
+        duckingController.beginDictationDucking(enabled: true)
+        duckingController.ensureCurrentDefaultDucked()
+    }
+
+    /// Drops a mute that has not begun, so nothing mutes after the session ends.
+    private func cancelDeferredDuckingLocked() {
+        guard deferredDucking != nil else { return }
+        deferredDucking = nil
+        deferredDuckingGeneration += 1
     }
 
     private func restoreSessionAudioState(completion: (() -> Void)? = nil) {
+        cancelDeferredDuckingLocked()
         let shouldWaitForDuckingRestore = duckingEnabledForSession
         duckingEnabledForSession = false
         if !shouldWaitForDuckingRestore {
             mediaPlaybackController.restoreDictationMediaPause()
         }
+        let generation = audioOwnershipLock.withLock { audioControlsGeneration }
         duckingController.restoreDictationDucking { [self] in
             if shouldWaitForDuckingRestore {
-                self.mediaPlaybackController.restoreDictationMediaPause()
+                self.restoreMediaPause(ifOwnedBy: generation)
             }
             completion?()
         }

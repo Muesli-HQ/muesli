@@ -8,6 +8,7 @@ import AVFAudio
 enum SoundController {
     static func prewarmLifecycleSounds() {
         SystemSoundPlayer.prewarm(names: ["Tink", "Purr", "Glass"])
+        _ = dictationStartCueDuckingDelay
         let quillSounds = ["quill-activate", "quill-release"].compactMap { name in
             bundledLifecycleSoundURL(named: name).map { (name, $0) }
         }
@@ -18,6 +19,11 @@ enum SoundController {
         guard enabled else { return }
         SystemSoundPlayer.play(named: "Tink")
     }
+
+    /// How long system audio stays unmuted after the start cue, so the cue is heard.
+    static let dictationStartCueDuckingDelay = DictationAudioSessionManager.duckingDelay(
+        forStartCueDuration: NSSound(named: "Tink")?.duration
+    )
 
     static func playDictationInsert(enabled: Bool) {
         guard enabled else { return }
