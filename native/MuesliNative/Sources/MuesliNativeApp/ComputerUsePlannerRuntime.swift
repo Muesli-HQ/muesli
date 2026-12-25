@@ -28,6 +28,8 @@ final class ComputerUsePlannerRuntime {
     typealias PlanHandler = (ComputerUsePlannerRequest) async throws -> ComputerUsePlannerResponse
     typealias ExecuteHandler = @MainActor (ComputerUseToolCall, ComputerUseElementRegistry) async -> ComputerUseExecutionResult
 
+    typealias SettleHandler = @MainActor (ComputerUseToolCall) async -> Void
+
     var onEvent: (@MainActor (ComputerUseTraceEvent) -> Void)?
     var onObservedApplication: (@MainActor (String, String) -> Void)?
 
@@ -44,6 +46,8 @@ final class ComputerUsePlannerRuntime {
     private let execute: ExecuteHandler
     private let maxPlannerRetries = 1
     private let maxUnchangedObservationLoops = 4
+    private let maxConsecutiveToolFailures = 3
+    private let settle: SettleHandler
 
     init(
         config: AppConfig,
@@ -61,8 +65,12 @@ final class ComputerUsePlannerRuntime {
             )
         },
         plan: PlanHandler? = nil,
-        execute: ExecuteHandler? = nil
+        execute: ExecuteHandler? = nil,
+        settle: @escaping SettleHandler = { call in
+            try? await Task.sleep(for: ComputerUsePlannerRuntime.settleDelay(for: call))
+        }
     ) {
+        self.settle = settle
         let writer = writingCoordinator ?? TranscriptionCoordinator()
         self.prepareEdit = prepareEdit ?? { call, registry in
             try await ComputerUseTextEditing.prepare(call, registry: registry, config: config, coordinator: writer)
@@ -78,6 +86,46 @@ final class ComputerUsePlannerRuntime {
         }
         self.execute = execute ?? { toolCall, registry in
             await ComputerUseToolExecutor.execute(toolCall, registry: registry, pasteShortcut: config.pasteShortcut)
+        }
+    }
+
+    /// Runs an exact one-step command without a model. nil means the planner should
+    /// handle it, including when the direct attempt failed.
+    func runQuickCommand(_ command: String) async -> ComputerUsePlannerRuntimeResult? {
+        guard config.enableComputerUsePlanner, let call = ComputerUseQuickCommand.parse(command) else { return nil }
+        let traceLog = ComputerUseTraceEventLog(onEvent: onEvent)
+        traceLog.append(traceEvent(kind: "transcript", title: "Command", body: command, status: nil, step: nil))
+        traceLog.append(traceEvent(kind: "tool_call", title: "Executing", body: "\(call.summary) (no model needed)", status: "executing", step: 1))
+        onStatus(statusTitle(for: call))
+        let result = await execute(call, registry)
+        traceLog.append(ComputerUseTraceEvent(
+            kind: "tool_result", title: "Tool result", body: result.message,
+            compactSummary: ComputerUseTraceFormatter.compactSummary(for: call.tool, status: result.status),
+            status: "\(result.status)", step: 1
+        ))
+        if Task.isCancelled || result.status == .cancelled {
+            return cancelledResult(traceEvents: traceLog.events, step: 1)
+        }
+        guard result.status == .executed else { return nil }
+        onStatus("Done")
+        traceLog.append(traceEvent(kind: "finish", title: "Final output", body: result.message, status: "done", step: 1))
+        return .init(status: .done, message: result.message, traceEvents: traceLog.events)
+    }
+
+    /// Time for the target app to react before the next screenshot. Without it the
+    /// planner is shown the screen from before its own action.
+    nonisolated static func settleDelay(for call: ComputerUseToolCall) -> Duration {
+        switch call.tool {
+        case .navigateURL, .navigateActiveBrowserTab:
+            return .milliseconds(900)
+        case .pressKey, .hotkey:
+            return ["return", "enter"].contains(call.key?.lowercased() ?? "") ? .milliseconds(700) : .milliseconds(150)
+        case .click, .clickElement, .clickPoint, .performSecondaryAction, .activateBrowserTab, .openNewBrowserTab:
+            return .milliseconds(300)
+        case .scroll, .drag, .setValue, .launchApp:
+            return .milliseconds(150)
+        default:
+            return .zero
         }
     }
 
@@ -100,6 +148,7 @@ final class ComputerUsePlannerRuntime {
         var unchangedActionCounts: [String: Int] = [:]
         var unchangedObservationCounts: [String: Int] = [:]
         var invalidToolCallRepairCount = 0
+        var consecutiveToolFailures = 0
         let maxInvalidToolCallRepairs = 2
         // V1 keeps foreground activation, but state is scoped to a target app.
         // Later Codex-style work should replace this with background key-window tracking,
@@ -247,6 +296,11 @@ final class ComputerUsePlannerRuntime {
                         observation: beforeObservation,
                         delta: nil
                     ))
+                    consecutiveToolFailures += 1
+                    if consecutiveToolFailures < maxConsecutiveToolFailures {
+                        traceLog.append(traceEvent(kind: "fallback", title: "Trying another way", body: outcomeMessage, status: "fallback", step: step))
+                        continue
+                    }
                     traceLog.append(traceEvent(kind: "failed", title: "Failed", body: result.message, status: "failed", step: step))
                     return .init(status: .failed, message: result.message, traceEvents: traceLog.events)
                 }
@@ -323,11 +377,14 @@ final class ComputerUsePlannerRuntime {
 
                 switch result.status {
                 case .executed:
+                    consecutiveToolFailures = 0
                     if let resultTitle = resultStatusTitle(for: toolCall, result: result) {
                         onStatus(resultTitle)
                     }
                     var delta: ComputerUseStateDelta?
                     if toolCall.isMutating {
+                        await settle(toolCall)
+                        if Task.isCancelled { return cancelledResult(traceEvents: traceLog.events, step: step) }
                         onStatus("Observing screen")
                         observation = observe(registry, true, currentTarget)
                         traceLog.append(observationEvent(observation, step: step))
@@ -370,7 +427,11 @@ final class ComputerUsePlannerRuntime {
                     traceLog.append(traceEvent(kind: "confirm", title: "Confirmation required", body: result.message, status: "confirm", step: step))
                     return .init(status: .needsConfirmation, message: result.message, traceEvents: traceLog.events)
                 case .unsupported, .failed:
-                    if let fallbackMessage = recoverableFallbackMessage(for: toolCall, result: result) {
+                    consecutiveToolFailures += 1
+                    // A failed edit_text must not be retried against another target or model.
+                    if toolCall.tool != .editText, consecutiveToolFailures < maxConsecutiveToolFailures {
+                        let fallbackMessage = recoverableFallbackMessage(for: toolCall, result: result)
+                            ?? "\(result.message). Use the refreshed state and choose a different tool or target."
                         priorResults.append(outcome(
                             step: step,
                             toolCall: toolCall,
@@ -566,8 +627,8 @@ final class ComputerUsePlannerRuntime {
         }
         let count = (counts[key] ?? 0) + 1
         counts[key] = count
-        guard count >= 2 else { return nil }
-        return "CUA stopped repeated \(toolCall.summary) after two unchanged attempts: no relevant UI change was observed. Choose a different strategy after running get_app_state."
+        guard count >= 3 else { return nil }
+        return "CUA stopped repeated \(toolCall.summary) after three unchanged attempts: no relevant UI change was observed. Choose a different strategy after running get_app_state."
     }
 
     private func repeatedActionKey(_ toolCall: ComputerUseToolCall) -> String {

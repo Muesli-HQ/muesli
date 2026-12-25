@@ -14149,7 +14149,9 @@ public final class MuesliController: NSObject {
 
         let result: ComputerUsePlannerRuntimeResult
         computerUseSettingsTaskID = taskID
-        let settingsResult = await ComputerUseSettings.run(
+        let quickResult = await runtime.runQuickCommand(transcript)
+        guard computerUseCommandTaskID == taskID else { return }
+        let settingsResult = quickResult != nil ? nil : await ComputerUseSettings.run(
             command: transcript, settings: settingsDefinitions(),
             config: { self.config }, persistedConfig: {
                 try JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: self.configStore.configPath()))
@@ -14172,7 +14174,9 @@ public final class MuesliController: NSObject {
             })
         if computerUseSettingsTaskID == taskID { computerUseSettingsTaskID = nil }
         guard computerUseCommandTaskID == taskID else { return }
-        if let settingsResult {
+        if let quickResult {
+            result = quickResult
+        } else if let settingsResult {
             result = settingsResult
         } else if requestDesktopComputerUseScreenAccess() {
             result = await runtime.run(command: transcript)
