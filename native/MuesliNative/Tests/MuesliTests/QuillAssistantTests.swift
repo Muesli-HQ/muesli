@@ -263,4 +263,75 @@ struct QuillAssistantTests {
         conversation.reset()
         #expect(conversation.turns.isEmpty)
     }
+
+    @Test(arguments: [MeetingSummaryBackendOption.ollama, .lmStudio])
+    func quillLocalProvidersRetryOnceWithoutUnsupportedThinkingField(provider: MeetingSummaryBackendOption) async throws {
+        var config = AppConfig()
+        config.quilBackend = provider.backend
+        config.transcriptCleanupReasoningEffort = .medium
+        let key = provider == .ollama ? "think" : "reasoning_effort"
+
+        actor Recorder {
+            var payloads: [Data] = []
+            func record(_ data: Data) -> Int {
+                payloads.append(data)
+                return payloads.count
+            }
+        }
+
+        let recorder = Recorder()
+        let client = MeetingTextGenerationClient(
+            credentialResolver: { _ in "" },
+            load: { wire in
+                let attempt = await recorder.record(try #require(wire.httpBody))
+                if attempt == 1 {
+                    let errorBody: [String: Any] = provider == .ollama
+                        ? ["error": "think value \"medium\" is not supported for this model"]
+                        : ["error": ["message": "Unsupported parameter: reasoning_effort"]]
+                    return (
+                        try JSONSerialization.data(withJSONObject: errorBody),
+                        HTTPURLResponse(url: wire.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    )
+                }
+                let okBody: [String: Any] = provider == .ollama
+                    ? ["done": true, "message": ["role": "assistant", "tool_calls": [["function": ["name": "reply", "arguments": ["text": "Retried Quill answer"]]]]]]
+                    : ["choices": [["finish_reason": "tool_calls", "message": ["role": "assistant", "tool_calls": [["id": "call_1", "type": "function", "function": ["name": "reply", "arguments": #"{"text":"Retried Quill answer"}"#]]]]]]]
+                return (
+                    try JSONSerialization.data(withJSONObject: okBody),
+                    HTTPURLResponse(url: wire.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+        )
+
+        let action = try await QuillAssistantClient.generate(request(target: nil), config: config, model: "qwen3:8b", client: client)
+        #expect(action == .reply("Retried Quill answer"))
+        let recorded = try await recorder.payloads.map { try #require(JSONSerialization.jsonObject(with: $0) as? [String: Any]) }
+        #expect(recorded.count == 2)
+        #expect(recorded[0][key] as? String == "medium")
+        #expect(recorded[1][key] == nil)
+        #expect((recorded[1]["tools"] as? [[String: Any]])?.count == 1)
+        if provider == .lmStudio {
+            #expect(recorded[1]["tool_choice"] as? String == "auto")
+            #expect(recorded[1]["parallel_tool_calls"] as? Bool == false)
+        }
+
+        let failingRecorder = Recorder()
+        let failingClient = MeetingTextGenerationClient(
+            credentialResolver: { _ in "" },
+            load: { wire in
+                _ = await failingRecorder.record(try #require(wire.httpBody))
+                let errorBody: [String: Any] = provider == .ollama
+                    ? ["error": "think value \"medium\" is not supported for this model"]
+                    : ["error": ["message": "Unsupported parameter: reasoning_effort"]]
+                return (
+                    try JSONSerialization.data(withJSONObject: errorBody),
+                    HTTPURLResponse(url: wire.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                )
+            }
+        )
+        await #expect(throws: TranscriptCleanupError.self) {
+            _ = try await QuillAssistantClient.generate(request(target: nil), config: config, model: "qwen3:8b", client: failingClient)
+        }
+        #expect(await failingRecorder.payloads.count == 2)
+    }
 }

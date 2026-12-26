@@ -1255,6 +1255,7 @@ struct SummaryModelPreset {
     // Verified model metadata; see docs/meeting-chat-architecture.md.
     static let openAIModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.3-astra", label: "GPT-6.3 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
@@ -1266,6 +1267,7 @@ struct SummaryModelPreset {
 
     static let chatGPTModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: "gpt-6.3-astra", label: "GPT-6.3 Astra", contextWindowTokens: 272_000),
         SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 272_000),
         SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 500_000),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 500_000),
@@ -1298,6 +1300,7 @@ struct SummaryModelPreset {
     static let chatGPTTranscriptCleanupModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna (default)"),
         SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol"),
+        SummaryModelPreset(id: "gpt-6.3-astra", label: "GPT-6.3 Astra"),
         SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra"),
         SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),

@@ -138,7 +138,8 @@ enum TranscriptCleanupClient {
         systemPrompt: String,
         appContext: String?,
         backend: TranscriptCleanupBackendOption,
-        config: AppConfig
+        config: AppConfig,
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
     ) async throws -> TranscriptCleanupResult {
         let model = configuredModel(for: backend, config: config)
         let userPrompt = Qwen3PostProcessorConfig.formatInput(
@@ -155,7 +156,9 @@ enum TranscriptCleanupClient {
             config: config,
             maxOutputTokens: backend.llmBackend == .anthropic ? AnthropicModelPolicy.cleanupMaxOutputTokens : nil,
             reasoningEffort: config.transcriptCleanupReasoningEffort,
-            logCategory: "postproc"
+            defaultLocalEffort: .off,
+            logCategory: "postproc",
+            send: send
         )
 
         let cleaned = cleanOutput(raw)
@@ -177,7 +180,9 @@ enum TranscriptCleanupClient {
         config: AppConfig,
         maxOutputTokens: Int? = nil,
         reasoningEffort: ReasoningEffort? = nil,
-        logCategory: String = "generation"
+        defaultLocalEffort: ReasoningEffort? = nil,
+        logCategory: String = "generation",
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
     ) async throws -> String {
         guard let llmBackend = backend.llmBackend else {
             throw TranscriptCleanupError.missingConfiguration("Local generation is handled on device.")
@@ -237,14 +242,29 @@ enum TranscriptCleanupClient {
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 model: model,
-                maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens
+                maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens,
+                send: send
             )
         case .ollama:
-            return try await cleanWithOllama(systemPrompt: systemPrompt, userPrompt: userPrompt, model: model, config: config, maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens)
+            return try await cleanWithOllama(
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                model: model,
+                config: config,
+                maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens,
+                reasoningEffort: reasoningEffort,
+                defaultLocalEffort: defaultLocalEffort,
+                send: send
+            )
         case .lmStudio:
             guard let requestURL = MeetingSummaryClient.resolveLMStudioURL(config: cleanupConfig(config, model: model)) else {
                 throw TranscriptCleanupError.missingConfiguration("Invalid LM Studio URL: \(config.lmStudioURL)")
             }
+            let effort = ReasoningEffortPolicy.lmStudio.apiValue(
+                for: model,
+                preferred: reasoningEffort,
+                defaultEffortOverride: defaultLocalEffort
+            )
             return try await cleanWithChatCompletions(
                 backend: "LM Studio",
                 requestURL: requestURL,
@@ -252,7 +272,9 @@ enum TranscriptCleanupClient {
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 model: model,
-                maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens
+                maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens,
+                reasoningEffort: effort,
+                send: send
             )
         case .customLLM:
             let format = CustomLLMFormat(rawValue: config.customLLMFormat) ?? .openAI
@@ -292,7 +314,8 @@ enum TranscriptCleanupClient {
                     userPrompt: userPrompt,
                     model: configuredModel,
                     maxOutputTokens: maxOutputTokens ?? defaultMaxOutputTokens,
-                    extraHeaders: extraHeaders
+                    extraHeaders: extraHeaders,
+                    send: send
                 )
             case .anthropic:
                 return try await cleanWithAnthropic(
@@ -414,19 +437,16 @@ enum TranscriptCleanupClient {
         return body
     }
 
-    private static func cleanWithOllama(
+    static func ollamaRequestBody(
         systemPrompt: String,
         userPrompt: String,
         model: String,
-        config: AppConfig,
-        maxOutputTokens: Int = defaultMaxOutputTokens
-    ) async throws -> String {
-        let baseURL = resolveConfiguredOllamaURL(config: config)
-        guard let baseURL else {
-            throw TranscriptCleanupError.missingConfiguration("Invalid Ollama URL: \(config.ollamaURL)")
-        }
-        let chatURL = baseURL.appendingPathComponent("api/chat")
-        let body: [String: Any] = [
+        maxOutputTokens: Int = defaultMaxOutputTokens,
+        reasoningEffort: ReasoningEffort? = nil,
+        defaultLocalEffort: ReasoningEffort? = .off,
+        includeThinking: Bool = true
+    ) -> [String: Any] {
+        var body: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": systemPrompt],
@@ -435,13 +455,56 @@ enum TranscriptCleanupClient {
             "stream": false,
             "options": ["num_predict": maxOutputTokens],
         ]
-        var request = URLRequest(url: chatURL)
-        request.timeoutInterval = requestTimeout
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        if includeThinking,
+           let think = ReasoningEffortPolicy.ollama.ollamaThinkValue(
+               for: model,
+               preferred: reasoningEffort,
+               defaultEffortOverride: defaultLocalEffort
+           ) {
+            body["think"] = think
+        }
+        return body
+    }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+    private static func cleanWithOllama(
+        systemPrompt: String,
+        userPrompt: String,
+        model: String,
+        config: AppConfig,
+        maxOutputTokens: Int = defaultMaxOutputTokens,
+        reasoningEffort: ReasoningEffort? = nil,
+        defaultLocalEffort: ReasoningEffort? = nil,
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
+    ) async throws -> String {
+        let baseURL = resolveConfiguredOllamaURL(config: config)
+        guard let baseURL else {
+            throw TranscriptCleanupError.missingConfiguration("Invalid Ollama URL: \(config.ollamaURL)")
+        }
+        let chatURL = baseURL.appendingPathComponent("api/chat")
+        func makeRequest(includeThinking: Bool) throws -> URLRequest {
+            let body = ollamaRequestBody(
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                model: model,
+                maxOutputTokens: maxOutputTokens,
+                reasoningEffort: reasoningEffort,
+                defaultLocalEffort: defaultLocalEffort,
+                includeThinking: includeThinking
+            )
+            var request = URLRequest(url: chatURL)
+            request.timeoutInterval = requestTimeout
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return request
+        }
+
+        var (data, response) = try await send(try makeRequest(includeThinking: true))
+        if let http = response as? HTTPURLResponse,
+           ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data) {
+            try Task.checkCancellation()
+            (data, response) = try await send(try makeRequest(includeThinking: false))
+        }
         try validateHTTPResponse(response, data: data, backend: "Ollama")
         guard
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -499,16 +562,14 @@ enum TranscriptCleanupClient {
         }
     }
 
-    private static func cleanWithChatCompletions(
-        backend: String,
+    static func chatCompletionsRequestBody(
         requestURL: URL,
-        apiKey: String,
         systemPrompt: String,
         userPrompt: String,
         model: String,
         maxOutputTokens: Int = defaultMaxOutputTokens,
-        extraHeaders: [String: String] = [:]
-    ) async throws -> String {
+        reasoningEffort: String? = nil
+    ) -> [String: Any] {
         var body: [String: Any] = [
             "model": model,
             "messages": [
@@ -518,20 +579,55 @@ enum TranscriptCleanupClient {
         ]
         let tokenKey = requestURL.host?.contains("openai.com") == true ? "max_completion_tokens" : "max_tokens"
         body[tokenKey] = maxOutputTokens
-        var request = URLRequest(url: requestURL)
-        request.timeoutInterval = requestTimeout
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedKey.isEmpty {
-            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            body["reasoning_effort"] = reasoningEffort
         }
-        for (name, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return body
+    }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+    private static func cleanWithChatCompletions(
+        backend: String,
+        requestURL: URL,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        model: String,
+        maxOutputTokens: Int = defaultMaxOutputTokens,
+        reasoningEffort: String? = nil,
+        extraHeaders: [String: String] = [:],
+        send: @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
+    ) async throws -> String {
+        func makeRequest(reasoningEffort: String?) throws -> URLRequest {
+            let body = chatCompletionsRequestBody(
+                requestURL: requestURL,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                model: model,
+                maxOutputTokens: maxOutputTokens,
+                reasoningEffort: reasoningEffort
+            )
+            var request = URLRequest(url: requestURL)
+            request.timeoutInterval = requestTimeout
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            }
+            for (name, value) in extraHeaders {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return request
+        }
+
+        var (data, response) = try await send(try makeRequest(reasoningEffort: reasoningEffort))
+        if reasoningEffort != nil,
+           let http = response as? HTTPURLResponse,
+           ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data) {
+            try Task.checkCancellation()
+            (data, response) = try await send(try makeRequest(reasoningEffort: nil))
+        }
         try validateHTTPResponse(response, data: data, backend: backend)
         guard
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -644,6 +740,9 @@ enum TranscriptCleanupClient {
     private static func extractErrorMessage(from data: Data) -> String? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
+        }
+        if let error = json["error"] as? String, !error.isEmpty {
+            return error
         }
         if let error = json["error"] as? [String: Any] {
             if let message = error["message"] as? String, !message.isEmpty { return message }

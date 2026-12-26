@@ -1683,6 +1683,7 @@ enum CLISummaryClient {
             return try await ollamaSummary(
                 url: baseURL.appendingPathComponent("api/chat"),
                 model: config.ollamaModel.isEmpty ? "qwen3.5" : config.ollamaModel,
+                reasoningEffort: config.meetingSummaryReasoningEffort,
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens
@@ -1699,6 +1700,10 @@ enum CLISummaryClient {
                 url: url,
                 apiKey: "",
                 model: config.lmStudioModel,
+                reasoningEffort: ReasoningEffortPolicy.lmStudio.apiValue(
+                    for: config.lmStudioModel,
+                    preferred: config.meetingSummaryReasoningEffort
+                ),
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens
@@ -1829,6 +1834,7 @@ enum CLISummaryClient {
         url: URL,
         apiKey: String,
         model: String,
+        reasoningEffort: String? = nil,
         transcript: String,
         title: String,
         maxOutputTokens: Int?,
@@ -1844,12 +1850,16 @@ enum CLISummaryClient {
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(maxOutputTokens) {
             body[url.host == "api.openai.com" ? "max_completion_tokens" : "max_tokens"] = limit
         }
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            body["reasoning_effort"] = reasoningEffort
+        }
         let data = try await postJSON(
             url: url,
             apiKey: apiKey,
             body: body,
             backend: backend,
-            extraHeaders: extraHeaders
+            extraHeaders: extraHeaders,
+            retryWithoutKeyOn400: reasoningEffort != nil ? ("reasoning_effort", ReasoningEffortPolicy.isUnsupportedReasoningEffortError) : nil
         )
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let text = extractChatCompletionsText(from: json),
@@ -1859,8 +1869,15 @@ enum CLISummaryClient {
         return text
     }
 
-    private static func ollamaSummary(url: URL, model: String, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
-        let body: [String: Any] = [
+    private static func ollamaSummary(
+        url: URL,
+        model: String,
+        reasoningEffort: ReasoningEffort?,
+        transcript: String,
+        title: String,
+        maxOutputTokens: Int?
+    ) async throws -> String {
+        var body: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": systemPrompt()],
@@ -1869,7 +1886,16 @@ enum CLISummaryClient {
             "stream": false,
             "options": ["num_predict": MeetingSummaryOutputPolicy.normalizedLimit(maxOutputTokens) ?? -1],
         ]
-        let data = try await postJSON(url: url, apiKey: "", body: body, backend: "Ollama")
+        if let think = ReasoningEffortPolicy.ollama.ollamaThinkValue(for: model, preferred: reasoningEffort) {
+            body["think"] = think
+        }
+        let data = try await postJSON(
+            url: url,
+            apiKey: "",
+            body: body,
+            backend: "Ollama",
+            retryWithoutKeyOn400: body["think"] != nil ? ("think", ReasoningEffortPolicy.isUnsupportedOllamaThinkError) : nil
+        )
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let message = json["message"] as? [String: Any],
               let text = message["content"] as? String,
@@ -1927,20 +1953,41 @@ enum CLISummaryClient {
         apiKey: String,
         body: [String: Any],
         backend: String,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        retryWithoutKeyOn400: (key: String, shouldRetry: (Int, Data) -> Bool)? = nil
     ) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 300
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        func makeRequest(_ payload: [String: Any]) throws -> URLRequest {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 300
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            for (name, value) in extraHeaders {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            return request
         }
-        for (name, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: name)
+
+        if let retry = retryWithoutKeyOn400 {
+            let (data, response) = try await URLSession.shared.data(for: try makeRequest(body))
+            if let http = response as? HTTPURLResponse, retry.shouldRetry(http.statusCode, data) {
+                var fallbackBody = body
+                fallbackBody.removeValue(forKey: retry.key)
+                return try await send(request: try makeRequest(fallbackBody), backend: backend)
+            }
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                let message = extractErrorMessage(from: data)
+                    ?? String(data: data, encoding: .utf8)
+                    ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+                throw CLISummaryError.backendFailed("\(backend) summary failed with HTTP \(http.statusCode): \(String(message.prefix(500)))")
+            }
+            return data
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return try await send(request: request, backend: backend)
+
+        return try await send(request: try makeRequest(body), backend: backend)
     }
 
     private static func send(request: URLRequest, backend: String) async throws -> Data {

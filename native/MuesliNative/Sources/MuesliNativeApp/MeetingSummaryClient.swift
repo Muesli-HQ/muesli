@@ -791,7 +791,8 @@ enum MeetingSummaryClient {
                 visualContext: visualContext,
                 callScreenOCR: callScreenOCR,
                 identifySpeakers: identifySpeakers,
-                previousMeetingNotes: previousMeetingNotes
+                previousMeetingNotes: previousMeetingNotes,
+                isScreenContextAllowed: isScreenContextAllowed
             )
             return generatedNotes
         }
@@ -807,7 +808,8 @@ enum MeetingSummaryClient {
                 visualContext: visualContext,
                 callScreenOCR: callScreenOCR,
                 identifySpeakers: identifySpeakers,
-                previousMeetingNotes: previousMeetingNotes
+                previousMeetingNotes: previousMeetingNotes,
+                isScreenContextAllowed: isScreenContextAllowed
             )
             return generatedNotes
         }
@@ -1361,7 +1363,7 @@ enum MeetingSummaryClient {
         }
     }
 
-    private static func summarizeWithOllama(
+    static func summarizeWithOllama(
         transcript: String,
         meetingTitle: String,
         existingNotes: String?,
@@ -1372,7 +1374,11 @@ enum MeetingSummaryClient {
         visualContext: String? = nil,
         callScreenOCR: String? = nil,
         identifySpeakers: Bool = false,
-        previousMeetingNotes: String? = nil
+        previousMeetingNotes: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil,
+        send: (URLRequest) async throws -> (Data, URLResponse) = { request in
+            try await URLSession.shared.data(for: request)
+        }
     ) async throws -> String {
         let baseURLString = config.ollamaURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseURL: URL
@@ -1389,34 +1395,49 @@ enum MeetingSummaryClient {
         let configuredModel = config.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = configuredModel.isEmpty ? defaultOllamaModel : configuredModel
         let instructions = summaryInstructions(for: template, existingNotes: existingNotes, manualNotes: manualNotes, previousMeetingNotes: previousMeetingNotes, identifySpeakers: identifySpeakers)
-        let userPrompt = summaryUserPrompt(
-            transcript: transcript,
-            meetingTitle: meetingTitle,
-            existingNotes: existingNotes,
-            manualNotes: manualNotes,
-            participantNames: participantNames,
-            visualContext: visualContext,
-            callScreenOCR: callScreenOCR,
-            previousMeetingNotes: previousMeetingNotes
-        )
-        let body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "system", "content": instructions],
-                ["role": "user", "content": userPrompt],
-            ],
-            "stream": false,
-            "options": ["num_predict": MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) ?? -1],
-        ]
-
-        var request = URLRequest(url: chatURL)
-        request.timeoutInterval = ollamaSummaryTimeout
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        func makeRequest(includeThinking: Bool) -> URLRequest {
+            let allowScreenContext = isScreenContextAllowed?() ?? true
+            let userPrompt = summaryUserPrompt(
+                transcript: transcript,
+                meetingTitle: meetingTitle,
+                existingNotes: existingNotes,
+                manualNotes: manualNotes,
+                participantNames: participantNames,
+                visualContext: allowScreenContext ? visualContext : nil,
+                callScreenOCR: allowScreenContext ? callScreenOCR : nil,
+                previousMeetingNotes: previousMeetingNotes
+            )
+            var body: [String: Any] = [
+                "model": model,
+                "messages": [
+                    ["role": "system", "content": instructions],
+                    ["role": "user", "content": userPrompt],
+                ],
+                "stream": false,
+                "options": ["num_predict": MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) ?? -1],
+            ]
+            if includeThinking,
+               let think = ReasoningEffortPolicy.ollama.ollamaThinkValue(
+                   for: model,
+                   preferred: config.meetingSummaryReasoningEffort
+               ) {
+                body["think"] = think
+            }
+            var request = URLRequest(url: chatURL)
+            request.timeoutInterval = ollamaSummaryTimeout
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            return request
+        }
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            var (data, response) = try await send(makeRequest(includeThinking: true))
+            if let http = response as? HTTPURLResponse,
+               ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data) {
+                try Task.checkCancellation()
+                (data, response) = try await send(makeRequest(includeThinking: false))
+            }
             try validateHTTPResponse(response, data: data, backend: "Ollama")
             guard
                 let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1446,7 +1467,8 @@ enum MeetingSummaryClient {
         visualContext: String? = nil,
         callScreenOCR: String? = nil,
         identifySpeakers: Bool = false,
-        previousMeetingNotes: String? = nil
+        previousMeetingNotes: String? = nil,
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         guard let requestURL = resolveLMStudioURL(config: config) else {
             throw MeetingSummaryError.backendFailed(backend: "LM Studio", statusCode: nil, message: "Invalid LM Studio URL: \(config.lmStudioURL)")
@@ -1475,7 +1497,8 @@ enum MeetingSummaryClient {
             callScreenOCR: callScreenOCR,
             identifySpeakers: identifySpeakers,
             previousMeetingNotes: previousMeetingNotes,
-            timeout: lmStudioSummaryTimeout
+            timeout: lmStudioSummaryTimeout,
+            isScreenContextAllowed: isScreenContextAllowed
         )
     }
 
@@ -1555,7 +1578,8 @@ enum MeetingSummaryClient {
                 identifySpeakers: identifySpeakers,
                 previousMeetingNotes: previousMeetingNotes,
                 timeout: customLLMSummaryTimeout,
-                extraHeaders: extraHeaders
+                extraHeaders: extraHeaders,
+                isScreenContextAllowed: isScreenContextAllowed
             )
         case .anthropic:
             return try await summarizeWithAnthropicMessages(
@@ -1613,7 +1637,7 @@ enum MeetingSummaryClient {
         )
     }
 
-    private static func summarizeWithChatCompletions(
+    static func summarizeWithChatCompletions(
         backend: String,
         requestURL: URL,
         apiKey: String,
@@ -1630,45 +1654,65 @@ enum MeetingSummaryClient {
         identifySpeakers: Bool = false,
         previousMeetingNotes: String?,
         timeout: TimeInterval,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        isScreenContextAllowed: (@Sendable () -> Bool)? = nil,
+        send: (URLRequest) async throws -> (Data, URLResponse) = { request in
+            try await URLSession.shared.data(for: request)
+        }
     ) async throws -> String {
         let instructions = summaryInstructions(for: template, existingNotes: existingNotes, manualNotes: manualNotes, previousMeetingNotes: previousMeetingNotes, identifySpeakers: identifySpeakers)
-        let userPrompt = summaryUserPrompt(
-            transcript: transcript,
-            meetingTitle: meetingTitle,
-            existingNotes: existingNotes,
-            manualNotes: manualNotes,
-            participantNames: participantNames,
-            visualContext: visualContext,
-            callScreenOCR: callScreenOCR,
-            previousMeetingNotes: previousMeetingNotes
-        )
         let isOpenAI = requestURL.host?.contains("openai.com") == true
-        var body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "system", "content": instructions],
-                ["role": "user", "content": userPrompt],
-            ],
-        ]
-        if let limit = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) {
-            body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = limit
-        }
+        let lmStudioEffort = backend == "LM Studio"
+            ? ReasoningEffortPolicy.lmStudio.apiValue(for: model, preferred: config.meetingSummaryReasoningEffort)
+            : nil
+        func makeRequest(reasoningEffort: String?) throws -> URLRequest {
+            let allowScreenContext = isScreenContextAllowed?() ?? true
+            let userPrompt = summaryUserPrompt(
+                transcript: transcript,
+                meetingTitle: meetingTitle,
+                existingNotes: existingNotes,
+                manualNotes: manualNotes,
+                participantNames: participantNames,
+                visualContext: allowScreenContext ? visualContext : nil,
+                callScreenOCR: allowScreenContext ? callScreenOCR : nil,
+                previousMeetingNotes: previousMeetingNotes
+            )
+            var body: [String: Any] = [
+                "model": model,
+                "messages": [
+                    ["role": "system", "content": instructions],
+                    ["role": "user", "content": userPrompt],
+                ],
+            ]
+            if let limit = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens) {
+                body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = limit
+            }
+            if let reasoningEffort, !reasoningEffort.isEmpty {
+                body["reasoning_effort"] = reasoningEffort
+            }
 
-        var request = URLRequest(url: requestURL)
-        request.timeoutInterval = timeout
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            var request = URLRequest(url: requestURL)
+            request.timeoutInterval = timeout
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            for (name, value) in extraHeaders {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return request
         }
-        for (name, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            var (data, response) = try await send(try makeRequest(reasoningEffort: lmStudioEffort))
+            if lmStudioEffort != nil,
+               let http = response as? HTTPURLResponse,
+               ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data) {
+                try Task.checkCancellation()
+                (data, response) = try await send(try makeRequest(reasoningEffort: nil))
+            }
             try validateHTTPResponse(response, data: data, backend: backend)
             guard
                 let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2250,41 +2294,52 @@ enum MeetingSummaryClient {
         url: URL, apiKey: String, model: String,
         systemPrompt: String, userPrompt: String,
         maxTokens: Int?, reasoningEffort: ReasoningEffort? = nil,
+        lmStudioReasoningEffort: String? = nil,
         extraHeaders: [String: String], timeout: TimeInterval? = nil,
         customLLM: Bool = false
     ) async -> String? {
         let isOpenAI = url.host?.contains("openai.com") == true
-        var body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userPrompt],
-            ],
-        ]
-        if let maxTokens {
-            // OpenAI newer models require max_completion_tokens; OpenRouter uses max_tokens
-            body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = maxTokens
-        }
-        if isOpenAI, let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
-            body["reasoning_effort"] = effort
-        }
+        func makeRequest(includeLMStudioReasoning: Bool) -> URLRequest {
+            var body: [String: Any] = [
+                "model": model,
+                "messages": [
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": userPrompt],
+                ],
+            ]
+            if let maxTokens {
+                // OpenAI newer models require max_completion_tokens; OpenRouter uses max_tokens
+                body[isOpenAI ? "max_completion_tokens" : "max_tokens"] = maxTokens
+            }
+            if isOpenAI, let effort = ReasoningEffortPolicy.openAI.apiValue(for: model, preferred: reasoningEffort) {
+                body["reasoning_effort"] = effort
+            } else if includeLMStudioReasoning, let lmStudioReasoningEffort, !lmStudioReasoningEffort.isEmpty {
+                body["reasoning_effort"] = lmStudioReasoningEffort
+            }
 
-        var request = URLRequest(url: url)
-        if let timeout {
-            request.timeoutInterval = timeout
+            var request = URLRequest(url: url)
+            if let timeout {
+                request.timeoutInterval = timeout
+            }
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            for (key, value) in extraHeaders {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            return request
         }
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        for (key, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            var (data, response) = try await URLSession.shared.data(for: makeRequest(includeLMStudioReasoning: true))
+            if lmStudioReasoningEffort != nil,
+               let http = response as? HTTPURLResponse,
+               ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data) {
+                (data, response) = try await URLSession.shared.data(for: makeRequest(includeLMStudioReasoning: false))
+            }
             if customLLM,
                let httpResponse = response as? HTTPURLResponse,
                !(200..<300).contains(httpResponse.statusCode) {
@@ -2395,6 +2450,7 @@ enum MeetingSummaryClient {
             systemPrompt: titleInstructions,
             userPrompt: transcript,
             maxTokens: 100,
+            lmStudioReasoningEffort: ReasoningEffort.off.rawValue,
             extraHeaders: [:],
             timeout: lmStudioTitleTimeout
         )
@@ -2496,24 +2552,33 @@ enum MeetingSummaryClient {
         let configuredModel = config.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = configuredModel.isEmpty ? defaultOllamaModel : configuredModel
 
-        let body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "system", "content": titleInstructions],
-                ["role": "user", "content": transcript],
-            ],
-            "options": ["num_predict": 100],
-            "stream": false,
-        ]
-
-        var request = URLRequest(url: chatURL)
-        request.timeoutInterval = ollamaTitleTimeout
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        func makeRequest(includeThink: Bool) -> URLRequest {
+            var body: [String: Any] = [
+                "model": model,
+                "messages": [
+                    ["role": "system", "content": titleInstructions],
+                    ["role": "user", "content": transcript],
+                ],
+                "options": ["num_predict": 100],
+                "stream": false,
+            ]
+            if includeThink {
+                body["think"] = false
+            }
+            var request = URLRequest(url: chatURL)
+            request.timeoutInterval = ollamaTitleTimeout
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            return request
+        }
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            var (data, response) = try await URLSession.shared.data(for: makeRequest(includeThink: true))
+            if let http = response as? HTTPURLResponse,
+               ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data) {
+                (data, response) = try await URLSession.shared.data(for: makeRequest(includeThink: false))
+            }
             try validateHTTPResponse(response, data: data, backend: "Ollama")
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let message = json["message"] as? [String: Any],
