@@ -106,12 +106,12 @@ struct RecordingUXTests {
     }
 
     @MainActor
-    @Test("Live tab preserves the native viewport while updates wait", arguments: [360.0, 720.0])
-    func liveTranscriptViewport(width: Double) async throws {
+    @Test("Live tab keeps the reader's viewport while captions arrive", arguments: [360.0, 720.0], [true, false])
+    func liveTranscriptViewport(width: Double, newestFirst: Bool) async throws {
         let transcript = (0..<60).map { "[00:\($0)] You: Caption \($0) with enough text to wrap on a narrow window." }.joined(separator: "\n")
         let input = TranscriptTestInput(transcript: transcript)
         let presentation = LiveTranscriptPresentationModel()
-        let host = NSHostingView(rootView: TranscriptTestView(input: input, presentation: presentation))
+        let host = NSHostingView(rootView: TranscriptTestView(input: input, presentation: presentation, newestFirst: newestFirst))
         let window = NSWindow(contentRect: NSRect(x: 120, y: 120, width: width, height: 400),
             styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -128,6 +128,8 @@ struct RecordingUXTests {
         }
         try await settle()
         let scroll = try #require(findScroll(host))
+        func atBottom() -> Bool { scroll.contentView.bounds.maxY >= (scroll.documentView?.frame.height ?? 0) - 24 }
+        #expect(newestFirst || atBottom())
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle()
@@ -140,10 +142,11 @@ struct RecordingUXTests {
         try await settle()
         #expect(abs(scroll.contentView.bounds.origin.y - before.y) < 1)
         // LazyVStack can refine its estimated height as wrapped rows are measured.
-        // The reader should keep the same captions and scroll position.
-        #expect(presentation.transcript == transcript)
-        #expect(presentation.partialYou.isEmpty)
-        scroll.contentView.scroll(to: .zero)
+        // The reader should keep the same captions and scroll position; oldest first adds new ones below.
+        #expect(presentation.transcript == (newestFirst ? transcript : expanded))
+        #expect(presentation.partialYou == (newestFirst ? "" : input.partial))
+        let bottom = (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: newestFirst ? 0 : bottom))
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle()
         let deadline = ContinuousClock.now + .seconds(5)
@@ -152,7 +155,28 @@ struct RecordingUXTests {
         }
         #expect(presentation.transcript == expanded)
         #expect(presentation.partialYou == input.partial)
-        #expect(abs(scroll.contentView.bounds.origin.y) < 1)
+        #expect(newestFirst ? abs(scroll.contentView.bounds.origin.y) < 1 : atBottom())
+        guard !newestFirst else { return }
+        // Resizing isn't scrolling away: the newest line stays in view and the next one follows.
+        for size in [NSSize(width: width, height: 400), NSSize(width: 300, height: 250)] {
+            window.setContentSize(size)
+            try await settle()
+            #expect(atBottom())
+            input.transcript += "\n[01:02] You: One more caption."
+            try await settle()
+            #expect(presentation.transcript == input.transcript)
+            #expect(atBottom())
+        }
+        // Even a small, slow scroll up leaves, and the next caption doesn't pull the reader back.
+        for _ in 0..<10 {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY - 1))
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let reading = scroll.contentView.bounds.minY
+        input.transcript += "\n[01:03] You: Later caption."
+        try await settle()
+        #expect(presentation.transcript == input.transcript)
+        #expect(abs(scroll.contentView.bounds.minY - reading) < 1)
     }
 
     @MainActor
@@ -213,7 +237,8 @@ private final class TranscriptTestInput: ObservableObject {
 private struct TranscriptTestView: View {
     @ObservedObject var input: TranscriptTestInput
     let presentation: LiveTranscriptPresentationModel
+    var newestFirst = true
     var body: some View {
-        LiveTranscriptView(transcript: input.transcript, partialYou: input.partial, presentation: presentation)
+        LiveTranscriptView(transcript: input.transcript, partialYou: input.partial, newestFirst: newestFirst, presentation: presentation)
     }
 }

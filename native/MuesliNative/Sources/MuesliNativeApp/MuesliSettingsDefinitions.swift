@@ -812,6 +812,7 @@ extension MuesliController {
 
         toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting transcripts and notes", \.useVocabularyInMeetingTranscripts)
         toggle("meeting_hover_transcript", "Show meeting transcript on hover", \.showMeetingTranscriptOnIndicatorHover)
+        menu("live_transcript_order", "Live transcript order", LiveTranscriptOrder.allCases, \.liveTranscriptOrder, title: { $0 == .newestFirst ? "Newest first" : "Oldest first" })
         toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings, apply: { enabled in
             self.updateConfig {
                 $0.autoRecordMeetings = enabled

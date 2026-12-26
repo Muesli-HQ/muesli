@@ -719,6 +719,16 @@ struct ComputerUseSettingsTests {
         }
     }
 
+    @Test func liveTranscriptOrderSettingPersists() async throws {
+        try await withShortcutSettings { controller, config in
+            let definition = try #require(controller.settingsDefinitions().first { $0.id == "live_transcript_order" })
+            #expect(definition.choices.map(\.id) == ["newest_first", "oldest_first"])
+            #expect(definition.choices.map(\.label) == ["Newest first", "Oldest first"])
+            try await controller.applySetting("live_transcript_order", value: "oldest_first")
+            #expect(config.load().liveTranscriptOrder == .oldestFirst)
+        }
+    }
+
     final class Harness {
         var config = AppConfig()
         var saved = AppConfig()
