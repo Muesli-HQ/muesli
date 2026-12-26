@@ -371,14 +371,35 @@ public final class BodhanMetalEngine {
         return out
     }
 
+    public struct DecodeOutput: Equatable, Sendable {
+        public let tokens: [Int]
+        public let endedWithEOS: Bool
+        public let loopDetection: BodhanTokenLoopDetector.Detection?
+    }
+
     /// Runs prompt prefill followed by batched greedy autoregressive decoding on GPU.
     public func decode(prompt: [Int], encLen: Int, eosID: Int, maxTokens: Int, batchSize: Int = 16) throws -> (tokens: [Int], endedWithEOS: Bool) {
+        let output = try decodeChecked(prompt: prompt, encLen: encLen, eosID: eosID, maxTokens: maxTokens, batchSize: batchSize, detectLoops: false)
+        return (output.tokens, output.endedWithEOS)
+    }
+
+    /// Runs prompt prefill followed by batched greedy autoregressive decoding on GPU,
+    /// optionally aborting early between batches when a repeating suffix loop is detected.
+    public func decodeChecked(
+        prompt: [Int],
+        encLen: Int,
+        eosID: Int,
+        maxTokens: Int,
+        batchSize: Int = 16,
+        detectLoops: Bool = true
+    ) throws -> DecodeOutput {
         guard !prompt.isEmpty, prompt.count + maxTokens <= Self.maxPos else {
             throw BodhanMetalError.invalidInput("Prompt (\(prompt.count)) + maxTokens (\(maxTokens)) exceeds \(Self.maxPos)")
         }
-        guard maxTokens > 0 else { return ([], false) }
+        guard maxTokens > 0 else { return DecodeOutput(tokens: [], endedWithEOS: false, loopDetection: nil) }
 
         let statePtr = stateBuf.contents().assumingMemoryBound(to: DecState.self)
+        let tokPtr = outTokensBuf.contents().assumingMemoryBound(to: Int32.self)
         statePtr.pointee = DecState(
             token_id: 0,
             pos: Int32(prompt.count - 1),
@@ -387,6 +408,18 @@ public final class BodhanMetalEngine {
             out_count: 0,
             max_tokens: Int32(maxTokens)
         )
+
+        var tokens: [Int] = []
+        tokens.reserveCapacity(maxTokens)
+
+        func drainNewTokens() {
+            let currentCount = Int(statePtr.pointee.out_count)
+            if currentCount > tokens.count {
+                for i in tokens.count..<currentCount {
+                    tokens.append(Int(tokPtr[i]))
+                }
+            }
+        }
 
         // 1. Prompt prefill + first generated token in one command buffer.
         guard let prefillCB = queue.makeCommandBuffer(),
@@ -405,6 +438,7 @@ public final class BodhanMetalEngine {
         if let err = prefillCB.error {
             throw BodhanMetalError.commandBufferFailed(err.localizedDescription)
         }
+        drainNewTokens()
 
         // 2. Autoregressive decode in batches of `batchSize` steps per command buffer.
         let stepsPerBatch = max(1, batchSize)
@@ -428,17 +462,120 @@ public final class BodhanMetalEngine {
             if let err = cb.error {
                 throw BodhanMetalError.commandBufferFailed(err.localizedDescription)
             }
+            let previousCount = tokens.count
+            drainNewTokens()
+            if detectLoops,
+               let hit = BodhanTokenLoopDetector.detectFirst(in: tokens, startingAtLength: previousCount + 1) {
+                return DecodeOutput(
+                    tokens: Array(tokens.prefix(hit.prefixLength)),
+                    endedWithEOS: false,
+                    loopDetection: hit.detection
+                )
+            }
         }
 
-        let count = Int(statePtr.pointee.out_count)
-        let endedWithEOS = (Int(statePtr.pointee.token_id) == eosID)
-        let tokPtr = outTokensBuf.contents().assumingMemoryBound(to: Int32.self)
-        var tokens: [Int] = []
-        tokens.reserveCapacity(count)
-        for i in 0..<count {
-            tokens.append(Int(tokPtr[i]))
+        let previousCount = tokens.count
+        drainNewTokens()
+        if detectLoops,
+           let hit = BodhanTokenLoopDetector.detectFirst(in: tokens, startingAtLength: previousCount + 1) {
+            return DecodeOutput(
+                tokens: Array(tokens.prefix(hit.prefixLength)),
+                endedWithEOS: false,
+                loopDetection: hit.detection
+            )
         }
-        return (tokens, endedWithEOS)
+        let endedWithEOS = (Int(statePtr.pointee.token_id) == eosID)
+        return DecodeOutput(tokens: tokens, endedWithEOS: endedWithEOS, loopDetection: nil)
+    }
+
+    /// Retry-only single-step decode that applies `BodhanTokenLoopDetector`'s n-gram ban
+    /// and mild repetition penalty on CPU while reusing the already-prepared cross-KV cache.
+    public func decodeWithRepetitionGuard(
+        prompt: [Int],
+        encLen: Int,
+        eosID: Int,
+        specialCount: Int,
+        maxTokens: Int
+    ) throws -> DecodeOutput {
+        guard !prompt.isEmpty, prompt.count + maxTokens <= Self.maxPos else {
+            throw BodhanMetalError.invalidInput("Prompt (\(prompt.count)) + maxTokens (\(maxTokens)) exceeds \(Self.maxPos)")
+        }
+        guard maxTokens > 0 else { return DecodeOutput(tokens: [], endedWithEOS: false, loopDetection: nil) }
+
+        let statePtr = stateBuf.contents().assumingMemoryBound(to: DecState.self)
+        statePtr.pointee = DecState(
+            token_id: 0,
+            pos: Int32(prompt.count - 1),
+            done: 0,
+            eos_id: Int32(eosID),
+            out_count: 0,
+            max_tokens: Int32(maxTokens)
+        )
+
+        guard let prefillCB = queue.makeCommandBuffer(),
+              let prefillEnc = prefillCB.makeComputeCommandEncoder() else {
+            throw BodhanMetalError.commandBufferFailed("Failed to create prefill command encoder")
+        }
+        for (idx, tok) in prompt.enumerated() {
+            let isLast = (idx == prompt.count - 1)
+            encodeDecoderStep(prefillEnc, encLen: encLen, overrideToken: Int32(tok), overridePos: Int32(idx),
+                              computeLogits: isLast, runArgmax: false)
+        }
+        prefillEnc.endEncoding()
+        prefillCB.commit()
+        prefillCB.waitUntilCompleted()
+        if let err = prefillCB.error {
+            throw BodhanMetalError.commandBufferFailed(err.localizedDescription)
+        }
+
+        let logitsPtr = logitsBuf.contents().assumingMemoryBound(to: Float16.self)
+        var tokens: [Int] = []
+        tokens.reserveCapacity(maxTokens)
+        var nextTok = BodhanTokenLoopDetector.selectGuardedNextToken(
+            logits: logitsPtr,
+            count: Self.vocabSize,
+            generatedTokens: tokens,
+            eosID: eosID,
+            specialCount: specialCount
+        )
+
+        for step in 0..<maxTokens {
+            if Task<Never, Never>.isCancelled { throw CancellationError() }
+            if nextTok == eosID {
+                return DecodeOutput(tokens: tokens, endedWithEOS: true, loopDetection: nil)
+            }
+            tokens.append(nextTok)
+            if let loop = BodhanTokenLoopDetector.detect(in: tokens) {
+                return DecodeOutput(tokens: tokens, endedWithEOS: false, loopDetection: loop)
+            }
+            if tokens.count >= maxTokens { break }
+
+            guard let cb = queue.makeCommandBuffer(),
+                  let enc = cb.makeComputeCommandEncoder() else {
+                throw BodhanMetalError.commandBufferFailed("Failed to create guarded decode command encoder")
+            }
+            encodeDecoderStep(enc, encLen: encLen, overrideToken: Int32(nextTok), overridePos: Int32(prompt.count + step),
+                              computeLogits: true, runArgmax: false)
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let err = cb.error {
+                throw BodhanMetalError.commandBufferFailed(err.localizedDescription)
+            }
+            nextTok = BodhanTokenLoopDetector.selectGuardedNextToken(
+                logits: logitsPtr,
+                count: Self.vocabSize,
+                generatedTokens: tokens,
+                eosID: eosID,
+                specialCount: specialCount
+            )
+        }
+
+        return DecodeOutput(
+            tokens: tokens,
+            endedWithEOS: false,
+            loopDetection: BodhanTokenLoopDetector.detect(in: tokens)
+        )
     }
 
     // MARK: - Command Encoding Helpers

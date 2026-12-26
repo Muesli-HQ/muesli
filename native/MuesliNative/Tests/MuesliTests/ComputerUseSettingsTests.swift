@@ -695,6 +695,27 @@ struct ComputerUseSettingsTests {
             #expect(definition.choices.map(\.id) == ["shift", "option", "control", "fn"])
             try await controller.applySetting("feedback_capture_draw_modifier", value: "option")
             #expect(config.load().feedbackCaptureDrawModifier == .option)
+
+            for backend in [LLMBackendOption.ollama.backend, LLMBackendOption.lmStudio.backend] {
+                controller.updateConfig {
+                    $0.postProcessorBackend = backend
+                    $0.meetingSummaryBackend = backend
+                    $0.transcriptCleanupReasoningEffort = nil
+                    $0.meetingSummaryReasoningEffort = nil
+                }
+                let defs = controller.settingsDefinitions()
+                let cleanupThinking = try #require(defs.first { $0.id == "cleanup_thinking" })
+                #expect(cleanupThinking.choices.map(\.id) == ["none", "low", "medium", "high"])
+                #expect(cleanupThinking.snapshot(config: controller.config).current == "none")
+                try await controller.applySetting("cleanup_thinking", value: "high")
+                #expect(config.load().transcriptCleanupReasoningEffort == .high)
+
+                let summaryThinking = try #require(defs.first { $0.id == "summary_thinking" })
+                #expect(summaryThinking.choices.map(\.id) == ["none", "low", "medium", "high"])
+                #expect(summaryThinking.snapshot(config: controller.config).current == "medium")
+                try await controller.applySetting("summary_thinking", value: "none")
+                #expect(config.load().meetingSummaryReasoningEffort == .off)
+            }
         }
     }
 

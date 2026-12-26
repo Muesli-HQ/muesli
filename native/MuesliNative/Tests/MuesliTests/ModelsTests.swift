@@ -1241,6 +1241,7 @@ struct SummaryModelPresetTests {
         #expect(presets.first?.id == "gpt-6-luna")
         #expect(presets.first?.label.contains("default") == true)
         #expect(Set(presets.map(\.id)) == Set([
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-terra",
@@ -1257,7 +1258,7 @@ struct SummaryModelPresetTests {
 
     @Test("Current GPT presets expose provider-specific context and supported reasoning")
     func currentGPTModelCapabilities() throws {
-        for (id, accountContext) in [("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.1-terra", 500_000)] {
+        for (id, accountContext) in [("gpt-6.3-astra", 272_000), ("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.1-terra", 500_000)] {
             let api = try #require(SummaryModelPreset.openAIModels.first { $0.id == id })
             #expect(api.contextWindowTokens == 1_050_000)
             #expect(api.maximumInputTokens == 922_000)
@@ -1369,6 +1370,28 @@ struct SummaryModelPresetTests {
         )
         #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-5.4-mini", preferred: .max) == "none")
         #expect(ReasoningEffortPolicy.openAI.apiValue(for: "gpt-6-astra", preferred: .off) == "high")
+
+        for policy in [ReasoningEffortPolicy.ollama, .lmStudio] {
+            #expect(policy.selectableEfforts(for: "qwen4:35b-a3b") == [.off, .low, .medium, .high])
+            #expect(policy.resolvedEffort(for: "qwen4:35b-a3b", preferred: nil) == .medium)
+            #expect(policy.resolvedEffort(for: "qwen4:35b-a3b", preferred: nil, defaultEffortOverride: .off) == .off)
+            #expect(policy.resolvedEffort(for: "qwen4:35b-a3b", preferred: .high, defaultEffortOverride: .off) == .high)
+            #expect(policy.resolvedEffort(for: "qwen4:35b-a3b", preferred: .xhigh, defaultEffortOverride: .off) == .off)
+        }
+        #expect(ReasoningEffortPolicy.ollama.ollamaThinkValue(for: "qwen4:35b-a3b", preferred: .off) as? Bool == false)
+        #expect(ReasoningEffortPolicy.ollama.ollamaThinkValue(for: "qwen4:35b-a3b", preferred: nil, defaultEffortOverride: .off) as? Bool == false)
+        #expect(ReasoningEffortPolicy.ollama.ollamaThinkValue(for: "qwen4:35b-a3b", preferred: nil) as? String == "medium")
+        #expect(ReasoningEffortPolicy.ollama.ollamaThinkValue(for: "qwen4:35b-a3b", preferred: .high) as? String == "high")
+        #expect(ReasoningEffortPolicy.lmStudio.apiValue(for: "qwen/qwen4-35b-a3b", preferred: .off) == "none")
+        #expect(ReasoningEffortPolicy.lmStudio.apiValue(for: "qwen/qwen4-35b-a3b", preferred: nil) == "medium")
+        #expect(ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: 400, data: Data(#"{"error":"\"llama3.2\" does not support thinking"}"#.utf8)))
+        #expect(ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: 400, data: Data(#"{"error":"think value \"medium\" is not supported for this model"}"#.utf8)))
+        #expect(ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: 400, data: Data(#"{"error":"json: cannot unmarshal string into Go struct field ChatRequest.think of type bool"}"#.utf8)))
+        #expect(!ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: 500, data: Data(#"{"error":"think value \"medium\" is not supported for this model"}"#.utf8)))
+        #expect(!ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: 400, data: Data(#"{"error":"invalid request body"}"#.utf8)))
+        #expect(!ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: 400, data: Data(#"{"error":"model not found"}"#.utf8)))
+        #expect(ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: 400, data: Data(#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#.utf8)))
+        #expect(!ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: 500, data: Data(#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#.utf8)))
     }
 
     @Test("model menu includes custom configured model")
