@@ -293,6 +293,55 @@ struct AudioFileImportControllerTests {
         #expect(result.contains("Test transcript"))
     }
 
+    // MARK: - Completion Alert Tests
+
+    @Test("completionAlert reports failures and skipped-segment gaps accurately")
+    func completionAlerts() {
+        #expect(AudioFileImportController.completionAlert(
+            failureMessage: nil, selectedCount: 2, importedCount: 2,
+            skipped: [("a.m4a", 0), ("b.m4a", 0)]
+        ) == nil)
+
+        #expect(AudioFileImportController.completionAlert(
+            failureMessage: nil, selectedCount: 0, importedCount: 0, skipped: []
+        ) == nil)
+
+        let singleGap = AudioFileImportController.completionAlert(
+            failureMessage: nil, selectedCount: 1, importedCount: 1,
+            skipped: [("meeting.m4a", 1)]
+        )
+        #expect(singleGap?.title == "Import Finished With Gaps")
+        #expect(singleGap?.message == "Skipped 1 short segment the model could not transcribe.")
+
+        let mixedBatch = AudioFileImportController.completionAlert(
+            failureMessage: nil, selectedCount: 3, importedCount: 3,
+            skipped: [("clean.wav", 0), ("one.m4a", 1), ("two.mp3", 3)]
+        )
+        #expect(mixedBatch?.title == "Import Finished With Gaps")
+        #expect(mixedBatch?.message == "one.m4a: Skipped 1 short segment the model could not transcribe.\ntwo.mp3: Skipped 3 short segments the model could not transcribe.")
+
+        let partialMulti = AudioFileImportController.completionAlert(
+            failureMessage: "bad.mp3 failed", selectedCount: 3, importedCount: 2,
+            skipped: [("ok.m4a", 0), ("gappy.m4a", 2)]
+        )
+        #expect(partialMulti?.title == "Some Files Couldn’t Be Imported")
+        #expect(partialMulti?.message == "bad.mp3 failed\n\ngappy.m4a: Skipped 2 short segments the model could not transcribe.")
+
+        let partialSingleImported = AudioFileImportController.completionAlert(
+            failureMessage: "bad.mp3 failed", selectedCount: 2, importedCount: 1,
+            skipped: [("only.wav", 1)]
+        )
+        #expect(partialSingleImported?.title == "Some Files Couldn’t Be Imported")
+        #expect(partialSingleImported?.message == "bad.mp3 failed\n\nonly.wav: Skipped 1 short segment the model could not transcribe.")
+
+        let allFailed = AudioFileImportController.completionAlert(
+            failureMessage: "Everything failed", selectedCount: 2, importedCount: 0,
+            skipped: []
+        )
+        #expect(allFailed?.title == "Import Failed")
+        #expect(allFailed?.message == "Everything failed")
+    }
+
     // MARK: - Helpers
 
     /// Creates a test audio file with a sine wave tone.

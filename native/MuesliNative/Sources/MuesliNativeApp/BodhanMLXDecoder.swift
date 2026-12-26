@@ -1,4 +1,5 @@
 import Accelerate
+import BodhanMetal
 import Foundation
 import CoreML
 import MLX
@@ -94,7 +95,9 @@ final class BodhanMLXDecoder {
         return (linear(norm(x,"final_layer_norm"),"lm_head"),next)
     }
     func generate(acoustic: MLMultiArray, length: Int, tokenizer: BodhanCoreML.Tokenizer,
-                  language: String?, outputMode: BodhanOutputMode, policy: BodhanDecodingPolicy = .batch, frontendSeconds: Double, encoderSeconds: Double,
+                  language: String?, outputMode: BodhanOutputMode, policy: BodhanDecodingPolicy = .batch,
+                  audioSeconds: Double = 0, languagePrior: [String: Float]? = nil,
+                  frontendSeconds: Double, encoderSeconds: Double,
                   encoderPolicy: String) throws -> BodhanCoreML.Result {
         try tokenizer.validate()
         let crossStart = Date()
@@ -131,38 +134,106 @@ final class BodhanMLXDecoder {
         let start = Date()
         let decodeTrace = BodhanProfiling.begin("MLXDecode")
         defer { BodhanProfiling.end("MLXDecode", decodeTrace) }
-        var chosen = language
-        if chosen == nil {
-            let (logits,_) = step(try tokenizer.automaticPrefix(),0,cross,nil)
-            let scores = logits[0,2]; eval(scores)
-            chosen = tokenizer.prompts.keys.sorted().max { scores[tokenizer.prompts[$0]![3]].item(Float.self) < scores[tokenizer.prompts[$1]![3]].item(Float.self) }
+        let lidScores: [String: Float]?
+        let ranked: [String]
+        if let language {
+            lidScores = nil
+            ranked = [language]
+        } else {
+            let (logits, _) = step(try tokenizer.automaticPrefix(), 0, cross, nil)
+            let scores = logits[0, 2]; eval(scores)
+            var map: [String: Float] = [:]
+            map.reserveCapacity(tokenizer.prompts.count)
+            for (code, promptTokens) in tokenizer.prompts {
+                map[code] = scores[promptTokens[3]].item(Float.self)
+            }
+            lidScores = map
+            ranked = BodhanLanguageRanking.rankedCandidates(scores: map, prior: languagePrior)
         }
-        guard let chosen else {
-            throw NSError(domain:"BodhanASR",code:7,userInfo:[NSLocalizedDescriptionKey:"Missing language prompt."])
-        }
-        let prompt = try tokenizer.prompt(language: chosen, mode: outputMode)
-        var ids = prompt, position = 0, tokens: [Int] = []
-        var cache: [KV]? = nil
-        var ended = false
+        let maxTokens = policy.tokenLimit(outputMode: outputMode, audioSeconds: audioSeconds)
         // MLX weights retain 1024 position rows and the KV cache grows dynamically.
         // The 10-token romanized prompt plus 512 generated tokens fits this table;
         // the diagnostic CoreML export has a separate fixed 512-position cache.
-        for _ in 0..<policy.tokenLimit(outputMode: outputMode) {
-            if Task<Never,Never>.isCancelled { throw CancellationError() }
-            let (logits,nextCache) = BodhanProfiling.measure("MLXStepGraph") { step(ids,position,cross,cache) }
-            let next = argMax(logits[0,ids.count-1],axis:-1)
-            BodhanProfiling.measure("MLXStepEvaluate") { eval([next] + nextCache.flatMap { [$0.0,$0.1] }) }
-            let token = next.item(Int.self)
-            cache = nextCache; position += ids.count
-            if token == tokenizer.eos_id { ended = true; break }
-            tokens.append(token); ids = [token]
-        }
-        try policy.validateCompletion(endedWithEOS: ended)
+        let resolved = try BodhanLoopRecoveryRunner.run(
+            policy: policy,
+            explicitLanguage: language,
+            rankedLIDCandidates: ranked,
+            decodeGreedy: { code in
+                let prompt = try tokenizer.prompt(language: code, mode: outputMode)
+                var ids = prompt, position = 0, tokens: [Int] = []
+                var cache: [KV]? = nil
+                var ended = false
+                for _ in 0..<maxTokens {
+                    if Task<Never, Never>.isCancelled { throw CancellationError() }
+                    let (logits, nextCache) = BodhanProfiling.measure("MLXStepGraph") { step(ids, position, cross, cache) }
+                    let next = argMax(logits[0, ids.count - 1], axis: -1)
+                    BodhanProfiling.measure("MLXStepEvaluate") { eval([next] + nextCache.flatMap { [$0.0, $0.1] }) }
+                    let token = next.item(Int.self)
+                    cache = nextCache; position += ids.count
+                    if token == tokenizer.eos_id { ended = true; break }
+                    tokens.append(token); ids = [token]
+                    if policy == .batch, let loop = BodhanTokenLoopDetector.detect(in: tokens) {
+                        return .init(tokens: tokens, endedWithEOS: false, loopDetection: loop)
+                    }
+                }
+                return .init(
+                    tokens: tokens,
+                    endedWithEOS: ended,
+                    loopDetection: (!ended && policy == .batch) ? BodhanTokenLoopDetector.detect(in: tokens) : nil
+                )
+            },
+            decodeGuarded: { code in
+                let prompt = try tokenizer.prompt(language: code, mode: outputMode)
+                var ids = prompt, position = 0, tokens: [Int] = []
+                var cache: [KV]? = nil
+                var ended = false
+                for _ in 0..<maxTokens {
+                    if Task<Never, Never>.isCancelled { throw CancellationError() }
+                    let (logits, nextCache) = BodhanProfiling.measure("MLXStepGraph") { step(ids, position, cross, cache) }
+                    let row = logits[0, ids.count - 1].asType(.float32)
+                    BodhanProfiling.measure("MLXStepEvaluate") { eval([row] + nextCache.flatMap { [$0.0, $0.1] }) }
+                    let values = row.asArray(Float.self)
+                    let token = BodhanTokenLoopDetector.selectGuardedNextToken(
+                        logits: values,
+                        generatedTokens: tokens,
+                        eosID: tokenizer.eos_id,
+                        specialCount: tokenizer.special_count
+                    )
+                    cache = nextCache; position += ids.count
+                    if token == tokenizer.eos_id { ended = true; break }
+                    tokens.append(token); ids = [token]
+                    if let loop = BodhanTokenLoopDetector.detect(in: tokens) {
+                        return .init(tokens: tokens, endedWithEOS: false, loopDetection: loop)
+                    }
+                }
+                return .init(
+                    tokens: tokens,
+                    endedWithEOS: ended,
+                    loopDetection: !ended ? BodhanTokenLoopDetector.detect(in: tokens) : nil
+                )
+            },
+            hasNonEmptyText: { !tokenizer.renderText(from: $0).isEmpty }
+        )
         let seconds = Date().timeIntervalSince(start)
-        let text = tokens.filter { $0 >= tokenizer.special_count }.map { tokenizer.pieces[$0] }.joined().replacingOccurrences(of:"▁",with:" ").trimmingCharacters(in:.whitespacesAndNewlines)
-        var result = BodhanCoreML.Result(text:text,language:chosen,tokens:tokens.count,endedWithEOS:ended,frontendSeconds:frontendSeconds,
-                     encoderSeconds:encoderSeconds,crossSeconds:crossSeconds,decodeSeconds:seconds,
-                     predictionSeconds:seconds,selectionSeconds:0,encoderPolicy:encoderPolicy)
+        let text = tokenizer.renderText(from: resolved.tokens)
+        var result = BodhanCoreML.Result(
+            loopDetected: resolved.loopDetected,
+            recoveryStage: resolved.recoveryStage.rawValue,
+            tokensBeforeAbort: resolved.tokensBeforeAbort,
+            lidTopCandidates: Array(ranked.prefix(2)),
+            lidScores: lidScores,
+            text: text,
+            language: resolved.language,
+            tokens: resolved.tokens.count,
+            endedWithEOS: resolved.endedWithEOS,
+            frontendSeconds: frontendSeconds,
+            encoderSeconds: encoderSeconds,
+            crossSeconds: crossSeconds,
+            decodeSeconds: seconds,
+            predictionSeconds: seconds,
+            selectionSeconds: 0,
+            encoderPolicy: encoderPolicy
+        )
         result.decoderWeightPrecision = weightPrecision
         result.transferSeconds = transferSeconds
         return result

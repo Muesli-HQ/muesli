@@ -39,6 +39,8 @@ final class BodhanMetalDecoder {
         language: String?,
         outputMode: BodhanOutputMode,
         policy: BodhanDecodingPolicy = .batch,
+        audioSeconds: Double = 0,
+        languagePrior: [String: Float]? = nil,
         frontendSeconds: Double,
         encoderSeconds: Double,
         encoderPolicy: String
@@ -104,36 +106,66 @@ final class BodhanMetalDecoder {
         let decodeTrace = BodhanProfiling.begin("MetalDecode")
         defer { BodhanProfiling.end("MetalDecode", decodeTrace) }
 
-        var chosen = language
-        if chosen == nil {
+        let lidScores: [String: Float]?
+        let ranked: [String]
+        if let language {
+            lidScores = nil
+            ranked = [language]
+        } else {
             let prefix = try tokenizer.automaticPrefix()
             let scores = try engine.prefixLogits(prefix: prefix, encLen: length)
-            chosen = tokenizer.prompts.keys.sorted().max {
-                scores[tokenizer.prompts[$0]![3]] < scores[tokenizer.prompts[$1]![3]]
+            var map: [String: Float] = [:]
+            map.reserveCapacity(tokenizer.prompts.count)
+            for (code, promptTokens) in tokenizer.prompts {
+                map[code] = scores[promptTokens[3]]
             }
-        }
-        guard let chosen else {
-            throw NSError(domain: "BodhanASR", code: 7, userInfo: [NSLocalizedDescriptionKey: "Missing language prompt."])
+            lidScores = map
+            ranked = BodhanLanguageRanking.rankedCandidates(scores: map, prior: languagePrior)
         }
 
-        let prompt = try tokenizer.prompt(language: chosen, mode: outputMode)
-        let maxTokens = policy.tokenLimit(outputMode: outputMode)
-        let (tokens, ended) = try engine.decode(prompt: prompt, encLen: length, eosID: tokenizer.eos_id, maxTokens: maxTokens)
-        try policy.validateCompletion(endedWithEOS: ended)
+        let maxTokens = policy.tokenLimit(outputMode: outputMode, audioSeconds: audioSeconds)
+        let resolved = try BodhanLoopRecoveryRunner.run(
+            policy: policy,
+            explicitLanguage: language,
+            rankedLIDCandidates: ranked,
+            decodeGreedy: { code in
+                let prompt = try tokenizer.prompt(language: code, mode: outputMode)
+                let out = try engine.decodeChecked(
+                    prompt: prompt,
+                    encLen: length,
+                    eosID: tokenizer.eos_id,
+                    maxTokens: maxTokens,
+                    detectLoops: policy == .batch
+                )
+                return .init(tokens: out.tokens, endedWithEOS: out.endedWithEOS, loopDetection: out.loopDetection)
+            },
+            decodeGuarded: { code in
+                let prompt = try tokenizer.prompt(language: code, mode: outputMode)
+                let out = try engine.decodeWithRepetitionGuard(
+                    prompt: prompt,
+                    encLen: length,
+                    eosID: tokenizer.eos_id,
+                    specialCount: tokenizer.special_count,
+                    maxTokens: maxTokens
+                )
+                return .init(tokens: out.tokens, endedWithEOS: out.endedWithEOS, loopDetection: out.loopDetection)
+            },
+            hasNonEmptyText: { !tokenizer.renderText(from: $0).isEmpty }
+        )
 
         let seconds = Date().timeIntervalSince(decodeStart)
-        let text = tokens
-            .filter { $0 >= tokenizer.special_count }
-            .map { tokenizer.pieces[$0] }
-            .joined()
-            .replacingOccurrences(of: "▁", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = tokenizer.renderText(from: resolved.tokens)
 
         var result = BodhanCoreML.Result(
+            loopDetected: resolved.loopDetected,
+            recoveryStage: resolved.recoveryStage.rawValue,
+            tokensBeforeAbort: resolved.tokensBeforeAbort,
+            lidTopCandidates: Array(ranked.prefix(2)),
+            lidScores: lidScores,
             text: text,
-            language: chosen,
-            tokens: tokens.count,
-            endedWithEOS: ended,
+            language: resolved.language,
+            tokens: resolved.tokens.count,
+            endedWithEOS: resolved.endedWithEOS,
             frontendSeconds: frontendSeconds,
             encoderSeconds: encoderSeconds,
             crossSeconds: crossSeconds,
