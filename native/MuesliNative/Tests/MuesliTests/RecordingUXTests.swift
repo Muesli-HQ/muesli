@@ -85,6 +85,33 @@ struct RecordingUXTests {
         #expect(!follow.hasPendingUpdates)
     }
 
+    @Test("oldest-first follow pauses on scroll up, stays paused across resizes, and resumes on scroll down")
+    func oldestFirstFollowPreservesPauseAcrossResize() {
+        var follow = LiveTranscriptFollowState()
+        #expect(follow.isFollowing)
+        // Scrolling up off the bottom pauses following even within 24 pt.
+        _ = follow.updateTop(-10, move: .up)
+        #expect(!follow.isFollowing)
+        _ = follow.receiveUpdate(holdingSnapshot: false)
+        #expect(follow.hasPendingUpdates)
+        // Window or content resizes within the 24 pt band must NOT resume following.
+        for bottom in [CGFloat(-10), -5, 0] {
+            let refresh = follow.updateTop(bottom, move: .unchanged)
+            #expect(!refresh)
+            #expect(!follow.isFollowing)
+            #expect(follow.hasPendingUpdates)
+        }
+        // Scrolling down but still outside 24 pt stays paused.
+        let farDown = follow.updateTop(-40, move: .down)
+        #expect(!farDown)
+        #expect(!follow.isFollowing)
+        // Scrolling down within 24 pt resumes following and clears pending updates.
+        let resumed = follow.updateTop(-10, move: .down)
+        #expect(resumed)
+        #expect(follow.isFollowing)
+        #expect(!follow.hasPendingUpdates)
+    }
+
     @MainActor
     @Test("recording buttons keep readable single-line labels under narrow proposals",
           arguments: [CGFloat(20), 40, 100, 300], [false, true])
@@ -167,12 +194,16 @@ struct RecordingUXTests {
             #expect(presentation.transcript == input.transcript)
             #expect(atBottom())
         }
-        // Even a small, slow scroll up leaves, and the next caption doesn't pull the reader back.
+        // Even a small, slow scroll up leaves, and neither resizing within 24 pt nor a new caption pulls the reader back.
         for _ in 0..<10 {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY - 1))
             try await Task.sleep(for: .milliseconds(5))
         }
+        try await settle()
         let reading = scroll.contentView.bounds.minY
+        window.setContentSize(NSSize(width: 300, height: 255))
+        try await settle()
+        #expect(abs(scroll.contentView.bounds.minY - reading) < 1)
         input.transcript += "\n[01:03] You: Later caption."
         try await settle()
         #expect(presentation.transcript == input.transcript)
@@ -237,7 +268,7 @@ private final class TranscriptTestInput: ObservableObject {
 private struct TranscriptTestView: View {
     @ObservedObject var input: TranscriptTestInput
     let presentation: LiveTranscriptPresentationModel
-    var newestFirst = true
+    var newestFirst = false
     var body: some View {
         LiveTranscriptView(transcript: input.transcript, partialYou: input.partial, newestFirst: newestFirst, presentation: presentation)
     }

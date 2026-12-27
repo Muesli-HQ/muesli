@@ -2179,15 +2179,16 @@ struct AppConfigTests {
         #expect(json["live_transcript_order"] != nil)
     }
 
-    @Test("live transcript order defaults to newest first and reads only known values")
+    @Test("live transcript order defaults to oldest first and reads only known values")
     func liveTranscriptOrderCoding() throws {
         var config = AppConfig()
-        #expect(config.liveTranscriptOrder == .newestFirst)
-        config.liveTranscriptOrder = .oldestFirst
-        #expect(try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config)).liveTranscriptOrder == .oldestFirst)
-        for (json, expected) in [("{}", LiveTranscriptOrder.newestFirst),
+        #expect(config.liveTranscriptOrder == .oldestFirst)
+        config.liveTranscriptOrder = .newestFirst
+        #expect(try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config)).liveTranscriptOrder == .newestFirst)
+        for (json, expected) in [("{}", LiveTranscriptOrder.oldestFirst),
+                                 (#"{"live_transcript_order":"newest_first"}"#, .newestFirst),
                                  (#"{"live_transcript_order":"oldest_first"}"#, .oldestFirst),
-                                 (#"{"live_transcript_order":"sideways"}"#, .newestFirst)] {
+                                 (#"{"live_transcript_order":"sideways"}"#, .oldestFirst)] {
             #expect(try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8)).liveTranscriptOrder == expected)
         }
     }

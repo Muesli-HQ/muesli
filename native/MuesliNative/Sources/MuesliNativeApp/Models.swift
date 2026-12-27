@@ -2733,7 +2733,7 @@ struct AppConfig: Codable, Equatable {
     /// Reveals a compact live transcript beside the meeting waveform while the
     /// pointer is over either floating surface.
     var showMeetingTranscriptOnIndicatorHover: Bool = true
-    var liveTranscriptOrder: LiveTranscriptOrder = .newestFirst
+    var liveTranscriptOrder: LiveTranscriptOrder = .oldestFirst
     var meetingHookEnabled: Bool = false
     var meetingHookPath: String = ""
     var meetingHookTimeoutSeconds: Int = 30

@@ -213,17 +213,23 @@ struct LiveTranscriptFeedView: View {
 
 /// Order of the meeting's Live tab. The hover transcript is always oldest first.
 enum LiveTranscriptOrder: String, Codable, CaseIterable {
-    case newestFirst = "newest_first"
     case oldestFirst = "oldest_first"
+    case newestFirst = "newest_first"
+}
+
+enum LiveTranscriptScrollMove: Equatable {
+    case up
+    case down
+    case unchanged
 }
 
 struct LiveTranscriptView: View {
     let transcript: String
-    /// Provisional streaming tails render above committed captions and remain
-    /// outside the durable transcript until their chunk is committed.
+    /// Provisional streaming tails render at the newest end of committed captions
+    /// and remain outside the durable transcript until their chunk is committed.
     var partialYou: String = ""
     var partialOthers: String = ""
-    var newestFirst = true
+    var newestFirst = false
     @State var presentation = LiveTranscriptPresentationModel()
     @State private var didCopy = false
     @State private var follow = LiveTranscriptFollowState()
@@ -266,9 +272,9 @@ struct LiveTranscriptView: View {
                         Color.clear.frame(height: 1).id(bottomID)
                     }
                     .background {
-                        LiveTranscriptScrollObserver { top, bottom, scrolledUp in
+                        LiveTranscriptScrollObserver { top, bottom, move in
                             var next = follow
-                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom, scrolledUp: newestFirst ? nil : scrolledUp)
+                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom, move: newestFirst ? nil : move)
                             // Catch up on return, or when a resize moved the end out of view.
                             let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -24)
                             if next != follow { follow = next }
@@ -348,7 +354,7 @@ private struct LiveTranscriptInput: Equatable {
 /// reliably update when the native scroll view moves its content.
 private struct LiveTranscriptScrollObserver: NSViewRepresentable {
     /// Offsets past the top and bottom edges: 0 at the edge, negative when scrolled away.
-    var onScroll: (_ top: CGFloat, _ bottom: CGFloat, _ scrolledUp: Bool) -> Void
+    var onScroll: (_ top: CGFloat, _ bottom: CGFloat, _ move: LiveTranscriptScrollMove) -> Void
 
     func makeNSView(context: Context) -> ObserverView { ObserverView() }
     func updateNSView(_ view: ObserverView, context: Context) {
@@ -357,7 +363,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
     }
 
     final class ObserverView: NSView {
-        var onScroll: ((CGFloat, CGFloat, Bool) -> Void)?
+        var onScroll: ((CGFloat, CGFloat, LiveTranscriptScrollMove) -> Void)?
         private var last = NSRect.zero
         private weak var clip: NSClipView?
         private var observation: NSObjectProtocol?
@@ -371,7 +377,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             if let observation { NotificationCenter.default.removeObserver(observation) }
             observation = nil
             clip = next
-            last = .zero
+            last = next?.bounds ?? .zero
             guard let next else { return }
             next.postsBoundsChangedNotifications = true
             observation = NotificationCenter.default.addObserver(
@@ -387,12 +393,24 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             // Read now: the lazy feed can revise its estimated height before delivery.
             let bounds = clip.bounds, bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
             // A resize moves the origin too, and SwiftUI rounds it by under half a point.
-            let movedUp = bounds.size == last.size && bounds.minY <= last.minY - 0.5
+            let move: LiveTranscriptScrollMove
+            if bounds.size == last.size {
+                if bounds.minY <= last.minY - 0.5 {
+                    move = .up
+                } else if bounds.minY >= last.minY + 0.5 {
+                    move = .down
+                } else {
+                    move = .unchanged
+                }
+            } else {
+                move = .unchanged
+            }
             last = bounds
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.clip === clip else { return }
-                self.onScroll?(-bounds.minY, bottom, movedUp && clip.bounds.size == bounds.size)
+                let deliveredMove = clip.bounds.size == bounds.size ? move : .unchanged
+                self.onScroll?(-bounds.minY, bottom, deliveredMove)
             }
         }
 
@@ -409,10 +427,22 @@ struct LiveTranscriptFollowState: Equatable {
     private(set) var hasPendingUpdates = false
 
     /// `minY`: offset past the newest line's edge (the top in newest first, the bottom in oldest first).
-    /// `scrolledUp` (oldest first only): any scroll up leaves; a content or window size change alone doesn't.
-    mutating func updateTop(_ minY: CGFloat, scrolledUp: Bool? = nil) -> Bool {
+    /// `move` (oldest first only): scrolling up leaves; only scrolling back down within 24 pt resumes;
+    /// content or window size changes (`.unchanged`) preserve the current following state.
+    mutating func updateTop(_ minY: CGFloat, move: LiveTranscriptScrollMove? = nil) -> Bool {
         let nearLatest = minY >= -24
-        isFollowing = scrolledUp.map { minY >= -1 || !$0 && (isFollowing || nearLatest) } ?? nearLatest
+        if let move {
+            switch move {
+            case .up:
+                isFollowing = minY >= -1
+            case .down:
+                isFollowing = isFollowing || nearLatest
+            case .unchanged:
+                break
+            }
+        } else {
+            isFollowing = nearLatest
+        }
         guard isFollowing, hasPendingUpdates else { return false }
         hasPendingUpdates = false
         return true
