@@ -581,6 +581,16 @@ public final class MuesliController: NSObject {
         nativeGemmaReadinessInvalidated: { [weak self] in
             self?.nativeRecordingGate.invalidate()
             self?.indicator.hideLoading()
+        },
+        speechModelRoles: { [weak self] in
+            guard let self else { return nil }
+            return SpeechModelRoles(config: self.config, dictation: self.selectedBackend,
+                isDictationHosted: self.selectedDictationProvider.isHosted,
+                meeting: self.selectedMeetingTranscriptionBackend,
+                // Live text keeps the model it started with, whatever is selected now.
+                active: [self.dictationTestBackend, self.meetingCapture?.session.currentBackend(),
+                         self.meetingCapture?.session.captionBackend(), self.bufferedDictationContext?.backend,
+                         self.isNemotron35Streaming ? .nemotron35Multilingual : nil].compactMap { $0 })
         }
     )
     private let feedbackCaptureHotkeyMonitor: HotkeyMonitor
@@ -4473,6 +4483,8 @@ public final class MuesliController: NSObject {
         Task { [weak self] in
             guard let self else { return }
             await self.configureTranscriptCleanupForRuntime(option: ppOption)
+            // Turning cleanup off or choosing another source may leave a model that nothing uses.
+            await self.transcriptionCoordinator.releaseIdleEngines(settingsChanged: true)
             guard !self.isInteractiveAudioActivityInProgress, !self.isMeetingRecording() else { return }
             _ = self.ensureNativeModelsReady()
         }

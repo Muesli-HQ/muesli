@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import MuesliCore
 
@@ -45,11 +44,7 @@ struct ManagedCleanupModel: Sendable {
                   (attrs[.size] as? NSNumber)?.int64Value == file.expectedByteCount else {
                 throw NSError(domain: "ManagedCleanupModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid size or file type: \(file.relativePath)"])
             }
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            var hash = SHA256()
-            while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { hash.update(data: data) }
-            guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == file.sha256 else {
+            guard try FileSHA256.hexDigest(of: url) == file.sha256 else {
                 throw NSError(domain: "ManagedCleanupModel", code: 2, userInfo: [NSLocalizedDescriptionKey: "SHA-256 mismatch: \(file.relativePath)"])
             }
         }
