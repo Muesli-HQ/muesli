@@ -8,6 +8,21 @@ struct RunningApplicationState {
 
 @MainActor
 final class RunningApplicationStore {
+    /// Apps without a process ID can all report -1. Skip ambiguous owners too,
+    /// so a duplicate PID can't bypass a bundle ID exclusion.
+    nonisolated static func windowOwnersByPID<Value>(_ entries: [(pid_t, Value)]) -> [pid_t: Value] {
+        var owners: [pid_t: Value] = [:]
+        var seen: Set<pid_t> = []
+        for (pid, owner) in entries where pid > 0 {
+            if seen.insert(pid).inserted {
+                owners[pid] = owner
+            } else {
+                owners.removeValue(forKey: pid)
+            }
+        }
+        return owners
+    }
+
     var onChanged: ((MeetingDetectionTrigger) -> Void)?
 
     private var observers: [NSObjectProtocol] = []

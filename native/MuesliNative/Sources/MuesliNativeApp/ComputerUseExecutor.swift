@@ -205,8 +205,8 @@ enum ComputerUseToolExecutor {
     }
 
     private static func windowInfos(appBundleID: String) -> [ComputerUseWindowInfo] {
-        let appByPID: [pid_t: NSRunningApplication] = Dictionary(
-            uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }
+        let appByPID = RunningApplicationStore.windowOwnersByPID(
+            NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }
         )
         let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] ?? []
         return windowList.compactMap { window in
