@@ -108,6 +108,8 @@ case "${shard}" in
       CustomWordDictionaryTests
       BodhanBackendTests
       BodhanArtifactValidationTests
+      ModelChecksumMemoryTests
+      SpeechEngineMemoryTests
       BodhanLifecycleTests
       BodhanMetalDecoderTests
       DictationBackendPreparationTests

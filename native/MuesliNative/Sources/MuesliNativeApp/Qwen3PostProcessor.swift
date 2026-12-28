@@ -744,6 +744,11 @@ actor Qwen3PostProcessor {
         )
     }
 
+    /// Drops loaded engines. Requests keep the one they hold, and a load in progress still finishes.
+    func releaseLoadedModels() {
+        managers.removeAll()
+    }
+
     func shutdown() {
         managers.removeAll()
         for task in loadTasks.values {

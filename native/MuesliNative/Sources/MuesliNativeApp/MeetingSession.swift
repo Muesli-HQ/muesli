@@ -689,7 +689,7 @@ final class MeetingSession {
         meetingMicRecorder.preferredInputDeviceID = deviceID
     }
 
-    private func currentBackend() -> BackendOption {
+    func currentBackend() -> BackendOption {
         backendLock.withLock { $0 }
     }
 

@@ -361,10 +361,13 @@ actor TranscriptionCoordinator {
         }
         if backend == .parakeetUnified {
             let transcriber = parakeetUnifiedTranscriber
+            // Memory pressure may have released the model since it was prepared.
             return BufferedTranscriptionSession(decode: { samples in
-                try await transcriber.transcribePreview(samples: samples)
+                try await transcriber.loadModels(localOnly: true)
+                return try await transcriber.transcribePreview(samples: samples)
             }, decodeWithoutTimings: { samples in
-                try await transcriber.transcribePreview(samples: samples, requiresWordTimings: false).text
+                try await transcriber.loadModels(localOnly: true)
+                return try await transcriber.transcribePreview(samples: samples, requiresWordTimings: false).text
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         let transcriber = fluidTranscriber
@@ -474,9 +477,11 @@ actor TranscriptionCoordinator {
                 userInfo: [NSLocalizedDescriptionKey: "\(entry.option.label) requires macOS 15 or later."])
         }
         try Task.checkCancellation()
-        if muesliProASRLoaded {
+        if speechModelRoles == nil, muesliProASRLoaded {
             await unloadMuesliProASR()
         }
+        beginUse(of: "fluid-catalog")
+        defer { endUse(of: "fluid-catalog") }
         return try await withModelReservation(for: "fluid-catalog") {
             if self.fluidCatalogRuntime?.entry != entry {
                 self.fluidCatalogRuntime = nil
@@ -567,6 +572,15 @@ actor TranscriptionCoordinator {
 
     private var activeBackend: String?
     private let nativeGemmaReadinessInvalidated: @MainActor @Sendable () -> Void
+    /// Nil without an app around the coordinator (CLI, benchmarks): only Muesli Pro and the Fluid catalog
+    /// then make room for each other.
+    private let speechModelRoles: (@MainActor @Sendable () -> SpeechModelRoles?)?
+    private let memoryPressureMonitor: MemoryPressureMonitor?
+    private var memoryPressure = MemoryPressure.normal
+    /// Engines that may hold a loaded model, with the end of their last use.
+    private var engineLastUse: [String: ContinuousClock.Instant] = [:]
+    private var enginesInUse: [String: Int] = [:]
+    private var idleReleaseTask: Task<Void, Never>?
 
     init(
         foregroundActivity: @escaping @MainActor @Sendable () -> Bool = { false },
@@ -581,6 +595,7 @@ actor TranscriptionCoordinator {
         diarizerLoadOperationTimeout: Duration = TranscriptionCoordinator.defaultDiarizerLoadOperationTimeout,
         diarizerDiagnostics: DiarizerPreloadDiagnostics = DiarizerPreloadDiagnostics(),
         nativeGemmaReadinessInvalidated: @escaping @MainActor @Sendable () -> Void = {},
+        speechModelRoles: (@MainActor @Sendable () -> SpeechModelRoles?)? = nil,
         fluidAudioTranscriberFactory: @escaping @Sendable () -> FluidAudioTranscriber = { FluidAudioTranscriber() },
         parakeetUnifiedTranscriberFactory: @escaping @Sendable () -> ParakeetUnifiedTranscriber = { ParakeetUnifiedTranscriber() },
         libraryModelPreparation: ModelLibraryPreparation = .shared,
@@ -610,6 +625,11 @@ actor TranscriptionCoordinator {
         self.diarizerLoadOperationTimeout = diarizerLoadOperationTimeout
         self.diarizerDiagnostics = diarizerDiagnostics
         self.nativeGemmaReadinessInvalidated = nativeGemmaReadinessInvalidated
+        self.speechModelRoles = speechModelRoles
+        memoryPressureMonitor = speechModelRoles == nil ? nil : MemoryPressureMonitor()
+        memoryPressureMonitor?.start { [weak self] pressure in
+            Task { await self?.memoryPressureChanged(to: pressure) }
+        }
     }
 
     private var _nemotron35Transcriber: Any?
@@ -637,6 +657,8 @@ actor TranscriptionCoordinator {
     ) async throws -> Nemotron35StreamingTranscriber {
         let transcriber = nemotron35Transcriber
         await transcriber.setPromptId((language ?? nemotron35Language).promptId)
+        beginUse(of: "nemotron35")
+        defer { endUse(of: "nemotron35") }
         try await transcriber.loadModels(progress: progress, progressSnapshot: progressSnapshot)
         return transcriber
     }
@@ -817,6 +839,9 @@ actor TranscriptionCoordinator {
             throw ParakeetUnifiedTranscriber.TranscriberError.notLoaded
         }
         try Task.checkCancellation()
+        let engine = previewOnly ? SpeechModelRoles.quillPreviewEngine : "parakeet-unified"
+        beginUse(of: engine)
+        defer { endUse(of: engine) }
         try await transcriber.loadModels(localOnly: true)
         try Task.checkCancellation()
         let result = try await transcriber.transcribe(wavURL: url)
@@ -950,6 +975,8 @@ actor TranscriptionCoordinator {
                 inputFormat: .configurable,
                 maxTokenCount: Qwen3PostProcessorConfig.quilMaxContextTokens
             )
+            beginUse(of: SpeechModelRoles.localCleanupEngine)
+            defer { endUse(of: SpeechModelRoles.localCleanupEngine) }
             return try await qwen3PostProcessor.generate(userPrompt, configuration: configuration)
         case .gemma4LiteRT:
             guard #available(macOS 15, *) else { throw QuilTransformationError.unsupportedModel }
@@ -1217,13 +1244,18 @@ actor TranscriptionCoordinator {
             try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
             try Task.checkCancellation()
         }
-        if !preserveActiveDictationModels {
+        if speechModelRoles != nil {
+            // The roles keep the dictation model through a meeting preload; anything no role needs makes room.
+            await releaseIdleEngines(before: backend)
+        } else if !preserveActiveDictationModels {
             await releaseOtherExclusiveASRModels(before: backend)
         }
         let prepare = {
             try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage,
                 progress: progress, progressSnapshot: progressSnapshot, warmup: !ManagedASRModelDownloader.localOnly)
         }
+        beginUse(of: backend.speechEngine)
+        defer { endUse(of: backend.speechEngine) }
         try await withModelReservation(for: backend.backend, prepare)
 
         await preloadPostProcessorIfNeeded(enabled: enablePostProcessor, transcriptionBackend: backend)
@@ -1231,7 +1263,10 @@ actor TranscriptionCoordinator {
     }
 
     private func withModelReservation<T>(for backend: String, _ operation: () async throws -> T) async throws -> T {
-        if backend == "apple-speech" || backend == "gemma4-litert" || backend == "nemotron35" { return try await operation() }
+        if ["apple-speech", "gemma4-litert", "nemotron35", SpeechModelRoles.quillPreviewEngine,
+            SpeechModelRoles.localCleanupEngine].contains(backend) {
+            return try await operation()
+        }
         let gate = modelUseGates[backend] ?? modelUseGates["fluidaudio"]!
         return try await gate.withReservation(onWait: testingASROnWait, operation)
     }
@@ -1250,7 +1285,136 @@ actor TranscriptionCoordinator {
         testingASRPreparation = prepare
         testingASRInference = infer
     }
+    var testingLoadedEngines: Set<String> { Set(engineLastUse.keys) }
+    func testingAgeEngines(by idle: Duration) { engineLastUse = engineLastUse.mapValues { $0 - idle } }
     #endif
+
+    // MARK: - Releasing speech engines
+
+    static let releasableEngines = [
+        MuesliProASRModel.backendID, "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "sensevoice",
+        "nemotron35", "qwen", "cohere", "bodhan", SpeechModelRoles.quillPreviewEngine, "medasr",
+        SpeechModelRoles.localCleanupEngine,
+    ]
+
+    /// Keeps the engine loaded until the matching `endUse`. Uses can overlap and nest.
+    private func beginUse(of engine: String) {
+        enginesInUse[engine, default: 0] += 1
+        noteUse(of: engine)
+    }
+
+    private func endUse(of engine: String) {
+        let remaining = enginesInUse[engine, default: 1] - 1
+        enginesInUse[engine] = remaining > 0 ? remaining : nil
+        noteUse(of: engine)
+        scheduleIdleRelease()
+    }
+
+    private func noteUse(of engine: String) {
+        if Self.releasableEngines.contains(engine) { engineLastUse[engine] = .now }
+    }
+
+    /// One check a while after an engine was used, repeated only while there may be something left to release.
+    private func scheduleIdleRelease(after delay: Duration = SpeechEngineReleasePolicy.oneOffIdleTime) {
+        guard speechModelRoles != nil, idleReleaseTask == nil else { return }
+        idleReleaseTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            await self?.runScheduledIdleRelease()
+        }
+    }
+
+    private func runScheduledIdleRelease() async {
+        idleReleaseTask = nil
+        await releaseIdleEngines()
+    }
+
+    func memoryPressureChanged(to pressure: MemoryPressure) async {
+        memoryPressure = pressure
+        guard pressure != .normal else { return }
+        fputs("[muesli-native] memory pressure: \(pressure)\n", stderr)
+        await releaseIdleEngines()
+    }
+
+    /// `next` is the model about to load, if that is why this runs. After a settings change, models
+    /// nothing needs any more go at once.
+    /// Never call this while holding a model reservation: it waits for those of other engines.
+    func releaseIdleEngines(before next: BackendOption? = nil, settingsChanged: Bool = false) async {
+        guard let roles = await speechModelRoles?() else { return }
+        let isForegroundActive = await foregroundActivity()
+        var idleTimes = engineLastUse.mapValues { ContinuousClock.now - $0 }
+        if #available(macOS 15, *) {
+            // Cleanup, Quill and chat share these engines, so only the engines know when they were last used.
+            for model in [Gemma4LiteRTModel.e2b, .e4b, .muesliCleanupV2] {
+                idleTimes[model.speechEngine] = await GemmaNativeAudioTranscriber.shared(for: model).idleTime
+            }
+        }
+        var nextCheck: Duration? = memoryPressure == .critical ? SpeechEngineReleasePolicy.oneOffIdleTime : nil
+        var releasedSelected = false
+        for (engine, idle) in idleTimes where engine != next?.speechEngine {
+            let role = roles.role(of: engine)
+            if SpeechEngineReleasePolicy.shouldRelease(
+                role, inUse: enginesInUse[engine] != nil, idle: idle, pressure: memoryPressure,
+                isSwitchingModel: next != nil || settingsChanged, isBusy: isForegroundActive || !enginesInUse.isEmpty
+            ), await releaseEngine(engine, idleFor: idle) {
+                fputs("[muesli-native] released \(role) speech engine \(engine) after \(idle.components.seconds)s idle, memory pressure \(memoryPressure)\n", stderr)
+                if role == .selected { releasedSelected = true }
+            }
+            if role == .unneeded, engineLastUse[engine] != nil {
+                // Look again as soon as this one has settled, not a whole interval later.
+                let remaining = max(.seconds(1), SpeechEngineReleasePolicy.oneOffIdleTime - idle)
+                nextCheck = min(nextCheck ?? remaining, remaining)
+            }
+        }
+        // A cached "ready" must not admit a recording to a model that is gone.
+        if releasedSelected { await nativeGemmaReadinessInvalidated() }
+        if let nextCheck { scheduleIdleRelease(after: nextCheck) }
+    }
+
+    /// False if something used the engine since the caller measured `idle`.
+    private func releaseEngine(_ engine: String, idleFor idle: Duration) async -> Bool {
+        if #available(macOS 15, *), let model = Gemma4LiteRTModel.allCases.first(where: { $0.speechEngine == engine }) {
+            return await GemmaNativeAudioTranscriber.shared(for: model).shutdownIfIdle()
+        }
+        return (try? await withModelReservation(for: engine) {
+            guard enginesInUse[engine] == nil, let lastUse = engineLastUse[engine],
+                  ContinuousClock.now - lastUse >= idle else { return false }
+            engineLastUse[engine] = nil
+            await shutdownEngine(engine)
+            return true
+        }) ?? false
+    }
+
+    /// Callers hold the engine's reservation.
+    private func shutdownEngine(_ engine: String) async {
+        switch engine {
+        case MuesliProASRModel.backendID:
+            await MuesliProASR.unload()
+            muesliProASRLoaded = false
+        case "fluid-catalog":
+            let usedMLX = fluidCatalogRuntime?.entry == .speechPro
+            fluidCatalogRuntime = nil
+            if usedMLX { AutoTypeEngine.releaseCachedMemory() }
+        case "fluidaudio": await fluidTranscriber.shutdown()
+        case "parakeet-unified": await parakeetUnifiedTranscriber.shutdown()
+        case SpeechModelRoles.quillPreviewEngine: await quillPreviewTranscriber.shutdown()
+        case "whisper": await whisperTranscriber.shutdown()
+        case "sensevoice": await senseVoiceTranscriber.shutdown()
+        case "medasr": await medASRTranscriber.shutdown()
+        case "nemotron35": await unloadNemotron35Transcriber()
+        default:
+            guard #available(macOS 15, *) else { return }
+            if engine == "qwen", let transcriber = _qwen3Transcriber as? Qwen3AsrTranscriber {
+                await transcriber.shutdown()
+            } else if engine == "cohere", let transcriber = _cohereTranscriber as? CohereTranscribeTranscriber {
+                await transcriber.shutdown()
+            } else if engine == SpeechModelRoles.localCleanupEngine, let postProcessor = _qwen3PostProcessor as? Qwen3PostProcessor {
+                await postProcessor.releaseLoadedModels()
+            } else if engine == "bodhan", let transcriber = _bodhanTranscriber as? BodhanTranscriber {
+                await transcriber.shutdown()
+                AutoTypeEngine.releaseCachedMemory()
+            }
+        }
+    }
 
     private func releaseOtherExclusiveASRModels(before backend: BackendOption) async {
         if muesliProASRLoaded && !backend.isMuesliProASR {
@@ -1329,7 +1493,7 @@ actor TranscriptionCoordinator {
             }
             return
         }
-        if fluidCatalogRuntime != nil { await releaseFluidCatalogModel() }
+        if speechModelRoles == nil, fluidCatalogRuntime != nil { await releaseFluidCatalogModel() }
         switch backend.backend {
         case "fluidaudio":
             try await fluidTranscriber.loadModels(
@@ -1654,6 +1818,8 @@ actor TranscriptionCoordinator {
         try Task.checkCancellation()
         await configurePostProcessor(backend: .local, option: option,
                                      systemPrompt: config.postProcessorSystemPrompt, config: config)
+        beginUse(of: SpeechModelRoles.localCleanupEngine)
+        defer { endUse(of: SpeechModelRoles.localCleanupEngine) }
         try await qwen3PostProcessor.prepare()
         try Task.checkCancellation()
     }
@@ -1669,6 +1835,8 @@ actor TranscriptionCoordinator {
         do {
             switch postProcessorBackend {
             case .local:
+                beginUse(of: SpeechModelRoles.localCleanupEngine)
+                defer { endUse(of: SpeechModelRoles.localCleanupEngine) }
                 try await qwen3PostProcessor.prepare()
             case .gemma4LiteRT:
                 let model = Gemma4LiteRTModel.resolved(postProcessorModelId)
@@ -1727,6 +1895,8 @@ actor TranscriptionCoordinator {
             defer { TranscriptCleanupDebugLogger.timing("dictation_processing_total", since: totalStart) }
             if let entry = MuesliProASRModel(rawValue: backend.model) {
                 let keyTerms = MuesliProASR.extractKeyTerms(from: customWords)
+                beginUse(of: backend.speechEngine)
+                defer { endUse(of: backend.speechEngine) }
                 let text = try await withModelReservation(for: backend.backend) {
                     self.muesliProASRLoaded = true
                     return try await MuesliProASR.transcribe(
@@ -1793,7 +1963,8 @@ actor TranscriptionCoordinator {
         appContext: String? = nil,
         timingRequestID: String? = nil
     ) async -> SpeechTranscriptionResult {
-        await TranscriptCleanupDebugLogger.$requestID.withValue(
+        noteUse(of: backend.speechEngine) // A live transcript reaches this without another decode.
+        return await TranscriptCleanupDebugLogger.$requestID.withValue(
             timingRequestID ?? TranscriptCleanupDebugLogger.requestID ?? UUID().uuidString
         ) {
             // WBCS describes the original Bodhan transcription of spoken words.
@@ -1916,6 +2087,9 @@ actor TranscriptionCoordinator {
         let analytics = AnalyticsAttempt(.meeting_transcription, fields: [.source: .postprocess],
             model: .catalog(provider: backend.backend, model: backend.model))
         defer { analytics.finish(Task.isCancelled ? .cancelled : .failed) }
+        // Held across all windows, so nothing releases the engine between them.
+        beginUse(of: backend.speechEngine)
+        defer { endUse(of: backend.speechEngine) }
         let result = try await MeetingRecordingTranscriber().transcribe(
             url: url,
             preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend),
@@ -2074,20 +2248,9 @@ actor TranscriptionCoordinator {
     }
 
     func shutdown() async {
-        await unloadMuesliProASR()
-        await releaseFluidCatalogModel()
-        _ = try? await withModelReservation(for: "fluidaudio") { await fluidTranscriber.shutdown() }
-        _ = try? await withModelReservation(for: "parakeet-unified") { await parakeetUnifiedTranscriber.shutdown() }
-        _ = try? await withModelReservation(for: "whisper") { await whisperTranscriber.shutdown() }
-        _ = try? await withModelReservation(for: "sensevoice") { await senseVoiceTranscriber.shutdown() }
-        if #available(macOS 15, *) {
-            await unloadNemotron35Transcriber()
-            _ = try? await withModelReservation(for: "qwen") { await qwen3Transcriber.shutdown() }
-            _ = try? await withModelReservation(for: "cohere") { await cohereTranscriber.shutdown() }
-            _ = try? await withModelReservation(for: "bodhan") { await bodhanTranscriber.shutdown() }
+        for engine in Self.releasableEngines {
+            _ = try? await withModelReservation(for: engine) { await shutdownEngine(engine) }
         }
-        await quillPreviewTranscriber.shutdown()
-        _ = try? await withModelReservation(for: "medasr") { await medASRTranscriber.shutdown() }
         if #available(macOS 15, *) {
             await unloadGemma4LiteRTTranscriber()
         }
@@ -2204,6 +2367,8 @@ actor TranscriptionCoordinator {
             // Trigger heuristics were removed; the only remaining heuristic here preserves deletion-cue empty output.
             Qwen3PostProcessorLogging.logVerbose("Qwen3 post-processor forced by toggle")
             let start = CFAbsoluteTimeGetCurrent()
+            beginUse(of: SpeechModelRoles.localCleanupEngine)
+            defer { endUse(of: SpeechModelRoles.localCleanupEngine) }
             let cleanup = try await qwen3PostProcessor.processResult(
                 result.text,
                 appContext: appContext,
@@ -2470,7 +2635,9 @@ actor TranscriptionCoordinator {
                 parakeetLanguage: parakeetLanguage, appleSpeechLanguage: appleSpeechLanguage,
                 nemotronPromptId: nemotronPromptId, wordTiming: wordTiming, convertChineseOutput: convertChineseOutput)
         }
-        await releaseOtherExclusiveASRModels(before: backend)
+        if speechModelRoles == nil { await releaseOtherExclusiveASRModels(before: backend) }
+        beginUse(of: backend.speechEngine)
+        defer { endUse(of: backend.speechEngine) }
         return try await withModelReservation(for: backend.backend, infer)
     }
 

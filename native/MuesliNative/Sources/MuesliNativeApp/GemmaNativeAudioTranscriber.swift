@@ -138,12 +138,16 @@ actor GemmaNativeAudioTranscriber {
     // Each request has a different shape, so they are rarely reused; return them
     // when an operation ends. Engines that never began loading a model skip this.
     private var usedMLX = false
+    private var lastUsed = ContinuousClock.now
+    /// How long the loaded model has gone unused; nil while it is in use or nothing is loaded.
+    var idleTime: Duration? { busy || loaded == nil ? nil : ContinuousClock.now - lastUsed }
     private func acquire() async {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         else { busy = true }
     }
     private func release() {
         if usedMLX { Memory.clearCache(); usedMLX = loaded != nil }
+        lastUsed = .now
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
     func markUsedMLXForTesting() { usedMLX = true }
@@ -154,6 +158,12 @@ actor GemmaNativeAudioTranscriber {
         warmedAudio = false; warmedText = false
         drafter = nil
         vad = nil
+    }
+    /// False if the engine is in use, which leaves its model loaded.
+    func shutdownIfIdle() async -> Bool {
+        guard !busy else { return false }
+        await shutdown()
+        return true
     }
     func prepare(model: Gemma4LiteRTModel) async throws {
         await acquire(); defer { release() }

@@ -55,7 +55,11 @@ public struct GemmaAudioParity {
     public static func sha256(_ url: URL) throws -> String {
         let f = try FileHandle(forReadingFrom: url); defer { try? f.close() }
         var hash = SHA256()
-        while let data = try f.read(upToCount: 4*1024*1024), !data.isEmpty { hash.update(data: data) }
+        while try autoreleasepool(invoking: {
+            guard let data = try f.read(upToCount: 4*1024*1024), !data.isEmpty else { return false }
+            hash.update(data: data)
+            return true
+        }) {}
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
     public static func verify(_ url: URL, sha256 expected: String) throws {
