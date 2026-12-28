@@ -570,6 +570,8 @@ public final class MuesliController: NSObject {
     private let meetingHookDispatcher: MeetingHookDispatching
     private let meetingMarkdownAutoExporter: MeetingMarkdownAutoExporting
     private let launchAtLoginCoordinator: LaunchAtLoginCoordinator
+    private(set) var launchAtLoginCheck: Task<Void, Never>?
+    private var launchAtLoginRevision: UInt = 0
     private(set) lazy var transcriptionCoordinator = TranscriptionCoordinator(
         foregroundActivity: { [weak self] in
             guard let self else { return false }
@@ -1194,7 +1196,8 @@ public final class MuesliController: NSObject {
     private var meetingStartMeetingID: Int64? { meetingStartAttempt?.id }
     private var importTask: Task<Void, Never>?
     private var importFileID: UUID?
-    private var meetingListRevision: UInt = 0
+    var meetingListRevision: UInt = 0
+    var history = HistoryRefreshState()
     /// Prior transcript captured when resuming a finished meeting, keyed by meeting id.
     /// Present only while a resume is in flight; consumed at stop to merge old + new
     /// transcript, and cleared on success or restored-on-failure.
@@ -2016,7 +2019,8 @@ public final class MuesliController: NSObject {
     var timeTurnerRecapDatabaseURL: URL { dictationStore.resolvedDatabaseURL }
 
     func meeting(id: Int64) -> MeetingRecord? {
-        if let row = appState.meetingRows.first(where: { $0.id == id }) {
+        // Rows trail a write until its refresh lands, so never hand out a stale record.
+        if let row = appState.meetingRows.first(where: { $0.id == id }), history.isCurrent {
             return row
         }
         return try? dictationStore.meeting(id: id)
@@ -2082,8 +2086,8 @@ public final class MuesliController: NSObject {
     }
 
     private func refreshICloudBridgeDeviceState() {
-        appState.iCloudBridgeRemoteDeviceName = MuesliBridgeDeviceIdentity.remoteDeviceDisplayName
-        appState.iCloudBridgeRemoteDevicePlatform = MuesliBridgeDeviceIdentity.remoteDevicePlatform
+        appState.publish(\.iCloudBridgeRemoteDeviceName, MuesliBridgeDeviceIdentity.remoteDeviceDisplayName)
+        appState.publish(\.iCloudBridgeRemoteDevicePlatform, MuesliBridgeDeviceIdentity.remoteDevicePlatform)
     }
 
     private func refreshMobileHistoryEvidence() {
@@ -2209,93 +2213,66 @@ public final class MuesliController: NSObject {
         }
     }
 
-    private func publishMeetingList(
+    func publishMeetingList(
         _ rows: [MeetingRecord],
         counts: (total: Int, byFolder: [Int64: Int], directByFolder: [Int64: Int])
     ) {
         meetingListRevision &+= 1
         appState.meetingRows = rows
-        appState.totalMeetingCount = counts.total
-        appState.meetingCountsByFolder = counts.byFolder
-        appState.directMeetingCountsByFolder = counts.directByFolder
+        appState.publish(\.totalMeetingCount, counts.total)
+        appState.publish(\.meetingCountsByFolder, counts.byFolder)
+        appState.publish(\.directMeetingCountsByFolder, counts.directByFolder)
     }
 
+    /// Runtime state and the open meeting are current on return. History rows follow from a
+    /// background read, so read them from `history.task` onward or look a record up by ID.
     func syncAppState() {
         refreshICloudBridgeDeviceState()
         if hasStarted && !hasCheckedMobileHistory { refreshMobileHistoryEvidence() }
         appState.clearUnavailableDeviceOriginFilters()
         storedMeetingChatCoordinator?.refreshForSourceChanges()
-        let timelineRows = (try? dictationStore.timelineEntries(
-            limit: appState.timelinePageSize,
-            offset: 0,
-            fromDate: appState.timelineFromDate,
-            toDate: appState.timelineToDate,
-            origin: appState.timelineOriginFilter,
-            targetApplication: appState.timelineApplicationFilter
-        )) ?? []
-        appState.timelineRows = timelineRows
-        appState.hasMoreTimelineEntries = timelineRows.count >= appState.timelinePageSize
-        let rows = (try? dictationStore.recentDictations(
-            limit: appState.dictationPageSize,
-            offset: 0,
-            fromDate: appState.dictationFromDate,
-            toDate: appState.dictationToDate,
-            origin: appState.dictationOriginFilter,
-            targetApplication: appState.dictationApplicationFilter
-        )) ?? []
-        appState.dictationRows = rows
-        appState.hasMoreDictations = rows.count >= appState.dictationPageSize
-        appState.dictationTargetApplications = (try? dictationStore.dictationTargetApplications()) ?? []
-        appState.timelineTargetApplications = (try? dictationStore.timelineTargetApplications()) ?? []
-        let meetings = (try? dictationStore.recentMeetings(
-            limit: 200,
-            folderID: appState.selectedFolderID,
-            origin: appState.meetingOriginFilter
-        )) ?? []
-        let counts = (try? dictationStore.meetingCounts(origin: appState.meetingOriginFilter))
-            ?? (total: 0, byFolder: [:], directByFolder: [:])
-        publishMeetingList(meetings, counts: counts)
-        if let selectedMeetingID = appState.selectedMeetingID {
-            appState.selectedMeetingRecord = appState.meetingRows.first(where: { $0.id == selectedMeetingID })
-                ?? meeting(id: selectedMeetingID)
-        } else {
-            appState.selectedMeetingRecord = nil
-        }
-        let allFolders = (try? dictationStore.listFolders()) ?? []
-        if config.folderOrder.isEmpty && !allFolders.isEmpty {
-            updateConfig { $0.folderOrder = allFolders.map(\.id) }
-        }
-        let order = config.folderOrder
-        // Sort folders into a depth-first tree order so children appear beneath parents.
-        appState.folders = Self.treeOrderedFolders(allFolders, order: order)
+        refreshHistory()
+        publishSelectedMeeting()
         refreshHistoryStats()
-        appState.selectedBackend = selectedBackend
-        appState.dictationProvider = selectedDictationProvider
-        appState.selectedMeetingTranscriptionBackend = selectedMeetingTranscriptionBackend
-        appState.selectedMeetingSummaryBackend = selectedMeetingSummaryBackend
-        appState.selectedPostProcessorBackend = selectedPostProcessorBackend
-        appState.activePostProcessor = PostProcessorOption.resolve(id: config.activePostProcessorId)
+        publishRuntimeState()
+    }
+
+    /// Config, recording and account state. Reads no history, so it stays synchronous.
+    func publishRuntimeState() {
+        appState.publish(\.selectedBackend, selectedBackend)
+        appState.publish(\.dictationProvider, selectedDictationProvider)
+        appState.publish(\.selectedMeetingTranscriptionBackend, selectedMeetingTranscriptionBackend)
+        appState.publish(\.selectedMeetingSummaryBackend, selectedMeetingSummaryBackend)
+        appState.publish(\.selectedPostProcessorBackend, selectedPostProcessorBackend)
+        appState.publish(\.activePostProcessor, PostProcessorOption.resolve(id: config.activePostProcessorId))
         publishConfig()
         if hasStarted { configureRecapClock() }
         visualMemory.configureAmbient(config, audioFallbackActive: isMeetingRecording() && !config.useCoreAudioTap)
-        appState.isMeetingRecording = isMeetingRecording()
-        appState.isMeetingRecordingPaused = isMeetingRecordingPaused()
-        appState.isMeetingStarting = isStartingMeetingRecording
-        appState.meetingStartStatus = meetingStartStatus
-        appState.activeMeetingAudioWarning = activeMeetingAudioWarning
-        appState.completedMeetingAudioWarning = completedMeetingAudioWarning
-        appState.isReconnectingMeetingSystemAudio = isReconnectingMeetingSystemAudio
+        appState.publish(\.isMeetingRecording, isMeetingRecording())
+        appState.publish(\.isMeetingRecordingPaused, isMeetingRecordingPaused())
+        appState.publish(\.isMeetingStarting, isStartingMeetingRecording)
+        appState.publish(\.meetingStartStatus, meetingStartStatus)
+        appState.publish(\.activeMeetingAudioWarning, activeMeetingAudioWarning)
+        appState.publish(\.completedMeetingAudioWarning, completedMeetingAudioWarning)
+        appState.publish(\.isReconnectingMeetingSystemAudio, isReconnectingMeetingSystemAudio)
         indicator.setMeetingRecordingPaused(appState.isMeetingRecordingPaused, config: config)
-        appState.isChatGPTAuthenticated = chatGPTAuth.isAuthenticated
-        appState.isOpenRouterAuthenticated = openRouterAuth.isAuthenticated
-        appState.isOpenRouterEnvironmentManaged = openRouterAuth.hasEnvironmentCredential
-        appState.hasStoredOpenRouterCredential = openRouterAuth.hasStoredCredential
+        publishProviderAuthentication()
         refreshICloudBridgeStateForConfig()
         // Keep appState in sync with persisted hidden event IDs
         let persisted = Set(config.hiddenCalendarEventIDs)
         if appState.hiddenCalendarEventIDs != persisted {
             appState.hiddenCalendarEventIDs = persisted
         }
+    }
+
+    private func publishProviderAuthentication() {
+        appState.publish(\.isChatGPTAuthenticated, chatGPTAuth.isAuthenticated)
+        // The stored credential is a Keychain read, so ask for it once.
+        let environmentManaged = openRouterAuth.hasEnvironmentCredential
+        let stored = openRouterAuth.hasStoredCredential
+        appState.publish(\.isOpenRouterAuthenticated, environmentManaged || stored)
+        appState.publish(\.isOpenRouterEnvironmentManaged, environmentManaged)
+        appState.publish(\.hasStoredOpenRouterCredential, stored)
     }
 
     func recoverStaleLiveMeetings() {
@@ -2653,16 +2630,13 @@ public final class MuesliController: NSObject {
         historyWindowController?.updateBackendLabel()
         applyAppThemeAppearance()
         refreshIndicatorVisibility()
-        appState.selectedBackend = selectedBackend
-        appState.dictationProvider = selectedDictationProvider
-        appState.selectedMeetingTranscriptionBackend = selectedMeetingTranscriptionBackend
-        appState.selectedMeetingSummaryBackend = selectedMeetingSummaryBackend
-        appState.selectedPostProcessorBackend = selectedPostProcessorBackend
+        appState.publish(\.selectedBackend, selectedBackend)
+        appState.publish(\.dictationProvider, selectedDictationProvider)
+        appState.publish(\.selectedMeetingTranscriptionBackend, selectedMeetingTranscriptionBackend)
+        appState.publish(\.selectedMeetingSummaryBackend, selectedMeetingSummaryBackend)
+        appState.publish(\.selectedPostProcessorBackend, selectedPostProcessorBackend)
         publishConfig()
-        appState.isChatGPTAuthenticated = chatGPTAuth.isAuthenticated
-        appState.isOpenRouterAuthenticated = openRouterAuth.isAuthenticated
-        appState.isOpenRouterEnvironmentManaged = openRouterAuth.hasEnvironmentCredential
-        appState.hasStoredOpenRouterCredential = openRouterAuth.hasStoredCredential
+        publishProviderAuthentication()
         syncCalendarMonitor()
         syncMeetingDetectionMonitor()
         updateMeetingNotificationVisibility()
@@ -2958,6 +2932,8 @@ public final class MuesliController: NSObject {
                     self.updateConfig(iCloudDisableCompletionStatus: completionStatus) {
                         $0.iCloudSyncEnabled = false
                     }
+                    // Without a companion device its origin filters are cleared.
+                    self.syncAppState()
                     self.appState.iCloudSyncStatus = completionStatus
                     self.appState.iCloudBridgeState = .notConfigured
                     self.appState.iCloudBridgeMessage = nil
@@ -3532,11 +3508,11 @@ public final class MuesliController: NSObject {
 
     private func refreshICloudBridgeStateForConfig() {
         if appState.isICloudBridgeActivationPending {
-            appState.iCloudBridgeState = .checkingICloud
+            appState.publish(\.iCloudBridgeState, .checkingICloud)
             return
         }
         if appState.isICloudSyncInProgress {
-            appState.iCloudBridgeState = .syncing
+            appState.publish(\.iCloudBridgeState, .syncing)
             return
         }
         if appState.iCloudBridgeState == .needsReconnection
@@ -3544,21 +3520,21 @@ public final class MuesliController: NSObject {
             return
         }
         if !config.iCloudSyncEnabled {
-            appState.iCloudBridgeState = .notConfigured
-            appState.iCloudBridgeMessage = nil
+            appState.publish(\.iCloudBridgeState, .notConfigured)
+            appState.publish(\.iCloudBridgeMessage, nil)
             return
         }
         if !MuesliICloudSyncEngine.hasRequiredEntitlement {
-            appState.iCloudBridgeState = .notConfigured
-            appState.iCloudBridgeMessage = nil
+            appState.publish(\.iCloudBridgeState, .notConfigured)
+            appState.publish(\.iCloudBridgeMessage, nil)
             return
         }
         switch appState.iCloudBridgeState {
         case .needsICloud, .needsReconnection, .needsAccountReplacement, .error:
             return
         case .notConfigured, .checkingICloud, .syncing, .active:
-            appState.iCloudBridgeState = .active
-            appState.iCloudBridgeMessage = nil
+            appState.publish(\.iCloudBridgeState, .active)
+            appState.publish(\.iCloudBridgeMessage, nil)
         }
     }
 
@@ -3635,6 +3611,7 @@ public final class MuesliController: NSObject {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginRevision &+= 1
         let result = launchAtLoginCoordinator.setEnabled(enabled, config: config)
         if let error = result.error {
             fputs("[launch-at-login] failed to set enabled=\(enabled): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
@@ -3651,22 +3628,33 @@ public final class MuesliController: NSObject {
     }
 
     func refreshLaunchAtLoginState() {
-        let result = launchAtLoginCoordinator.refreshStatus(config: config)
-        appState.launchAtLoginRegistrationState = result.registrationState
-        let refreshed = result.config
-        guard refreshed.launchAtLogin != config.launchAtLogin else { return }
-        updateConfig { $0.launchAtLogin = refreshed.launchAtLogin }
+        checkLaunchAtLogin { $0.refreshStatus(config: $1, state: $2) }
     }
 
-    private func syncLaunchAtLoginConfigWithSystem() {
-        let result = launchAtLoginCoordinator.reconcileOnStartup(config: config)
-        if let error = result.error {
-            fputs("[launch-at-login] failed to apply saved launch-at-login setting: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+    func syncLaunchAtLoginConfigWithSystem() {
+        checkLaunchAtLogin { $0.reconcileOnStartup(config: $1, state: $2) }
+    }
+
+    /// The status query verifies the app's signature, so it runs off the main thread. Checks apply in
+    /// request order, and a toggle made while one is in flight wins over what it found.
+    private func checkLaunchAtLogin(
+        _ resolve: @escaping (LaunchAtLoginCoordinator, AppConfig, LaunchAtLoginRegistrationState) -> LaunchAtLoginUpdateResult
+    ) {
+        let previous = launchAtLoginCheck
+        let coordinator = launchAtLoginCoordinator
+        launchAtLoginCheck = Task { [weak self] in
+            await previous?.value
+            guard let revision = self?.launchAtLoginRevision else { return }
+            let state = await Task.detached(priority: .utility) { coordinator.manager.registrationState }.value
+            guard let self, !isShuttingDown, revision == launchAtLoginRevision else { return }
+            let result = resolve(coordinator, config, state)
+            if let error = result.error {
+                fputs("[launch-at-login] failed to apply saved launch-at-login setting: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+            }
+            appState.publish(\.launchAtLoginRegistrationState, result.registrationState)
+            guard result.config.launchAtLogin != config.launchAtLogin else { return }
+            updateConfig { $0.launchAtLogin = result.config.launchAtLogin }
         }
-        appState.launchAtLoginRegistrationState = result.registrationState
-        let reconciled = result.config
-        guard reconciled.launchAtLogin != config.launchAtLogin else { return }
-        updateConfig { $0.launchAtLogin = reconciled.launchAtLogin }
     }
 
     func refreshHealthAIModelTerms() async {
@@ -6570,7 +6558,7 @@ public final class MuesliController: NSObject {
     }
 
     func presentHistoryWindow(whenReady readyAction: (() -> Void)? = nil) {
-        DispatchQueue.main.async { [weak self] in
+        afterFirstHistoryLoad { [weak self] in
             self?.historyWindowController?.show(whenReady: readyAction)
         }
     }
@@ -6589,7 +6577,7 @@ public final class MuesliController: NSObject {
             activateMeetingMonitoringIfNeeded()
         }
         syncAppState()
-        DispatchQueue.main.async { [weak self] in
+        afterFirstHistoryLoad { [weak self] in
             self?.historyWindowController?.show(presentation: presentation)
         }
     }
@@ -6932,7 +6920,7 @@ public final class MuesliController: NSObject {
         appState.selectedTab = .meetings
         appState.meetingDetailReturnDestination = .meetings
         appState.selectedMeetingID = id
-        appState.selectedMeetingRecord = meeting(id: id)
+        publishSelectedMeeting()
         appState.meetingsNavigationState = .document(id)
     }
 
@@ -6940,7 +6928,7 @@ public final class MuesliController: NSObject {
         appState.selectedTab = .timeline
         appState.meetingDetailReturnDestination = .timeline
         appState.selectedMeetingID = id
-        appState.selectedMeetingRecord = meeting(id: id)
+        publishSelectedMeeting()
         appState.meetingsNavigationState = .document(id)
     }
 
@@ -8388,35 +8376,41 @@ public final class MuesliController: NSObject {
     @discardableResult
     func createFolder(name: String) -> Int64? {
         let id = try? dictationStore.createFolder(name: name)
+        publishFolders()
         syncAppState()
         return id
     }
 
     func renameFolder(id: Int64, name: String) {
         try? dictationStore.renameFolder(id: id, name: name)
+        publishFolders()
         syncAppState()
     }
 
     func reorderFolders(ids: [Int64]) {
         updateConfig { $0.folderOrder = ids }
+        publishFolders()
         syncAppState()
     }
 
     @discardableResult
     func createSubfolder(name: String, parentID: Int64) -> Int64? {
         let id = try? dictationStore.createFolder(name: name, parentID: parentID)
+        publishFolders()
         syncAppState()
         return id
     }
 
     func moveFolder(id: Int64, toParent newParentID: Int64?) {
         try? dictationStore.moveFolder(id: id, toParent: newParentID)
+        publishFolders()
         syncAppState()
     }
 
     func createFolderAndMoveMeeting(name: String, meetingID: Int64) {
         guard let folderID = try? dictationStore.createFolder(name: name) else { return }
         try? dictationStore.moveMeeting(id: meetingID, toFolder: folderID)
+        publishFolders()
         syncAppState()
     }
 
@@ -8425,6 +8419,7 @@ public final class MuesliController: NSObject {
         if appState.selectedFolderID == id {
             appState.selectedFolderID = nil
         }
+        publishFolders()
         syncAppState()
     }
 
@@ -8479,21 +8474,6 @@ public final class MuesliController: NSObject {
         syncAppState()
     }
 
-    func loadMoreDictations() {
-        guard appState.hasMoreDictations else { return }
-        let offset = appState.dictationRows.count
-        let more = (try? dictationStore.recentDictations(
-            limit: appState.dictationPageSize,
-            offset: offset,
-            fromDate: appState.dictationFromDate,
-            toDate: appState.dictationToDate,
-            origin: appState.dictationOriginFilter,
-            targetApplication: appState.dictationApplicationFilter
-        )) ?? []
-        appState.dictationRows.append(contentsOf: more)
-        appState.hasMoreDictations = more.count >= appState.dictationPageSize
-    }
-
     private func refreshVidshotTimeline() {
         vidshotTimelineRequest &+= 1
         let request = vidshotTimelineRequest
@@ -8528,21 +8508,6 @@ public final class MuesliController: NSObject {
         } onCancel: { query.cancel() }
     }
 
-    func loadMoreTimelineEntries() {
-        guard appState.hasMoreTimelineEntries else { return }
-        let offset = appState.timelineRows.count
-        let more = (try? dictationStore.timelineEntries(
-            limit: appState.timelinePageSize,
-            offset: offset,
-            fromDate: appState.timelineFromDate,
-            toDate: appState.timelineToDate,
-            origin: appState.timelineOriginFilter,
-            targetApplication: appState.timelineApplicationFilter
-        )) ?? []
-        appState.timelineRows.append(contentsOf: more)
-        appState.hasMoreTimelineEntries = more.count >= appState.timelinePageSize
-    }
-
     func filterTimeline(dateFilter: HistoryDateFilter) {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -8550,22 +8515,22 @@ public final class MuesliController: NSObject {
         appState.timelineFromDate = dateFilter.fromDate().map { formatter.string(from: $0) }
         appState.timelineToDate = nil
         appState.timelineScrollAnchor = nil
+        history.scrollsTimelineToNewest = true
         syncAppState()
-        appState.timelineScrollAnchor = appState.timelineRows.first?.id
     }
 
     func filterTimeline(origin: RecordOriginFilter) {
         appState.timelineOriginFilter = origin
         appState.timelineScrollAnchor = nil
+        history.scrollsTimelineToNewest = true
         syncAppState()
-        appState.timelineScrollAnchor = appState.timelineRows.first?.id
     }
 
     func filterTimeline(application: DictationTargetApplication?) {
         appState.timelineApplicationFilter = application
         appState.timelineScrollAnchor = nil
+        history.scrollsTimelineToNewest = true
         syncAppState()
-        appState.timelineScrollAnchor = appState.timelineRows.first?.id
     }
 
     func filterDictations(from: Date?, to: Date?) {
@@ -8608,12 +8573,15 @@ public final class MuesliController: NSObject {
     }
 
     func deleteAutoTypeSession(id: Int64) {
-        try? dictationStore.deleteAutoTypeSession(id: id)
+        if (try? dictationStore.deleteAutoTypeSession(id: id)) != nil { removeTimelineRow(id: "cotypist:\(id)") }
         syncAppState()
     }
 
     func deleteDictation(id: Int64) {
-        try? dictationStore.deleteDictation(id: id)
+        if (try? dictationStore.deleteDictation(id: id)) != nil {
+            removeTimelineRow(id: "dictation:\(id)")
+            appState.dictationRows.removeAll { $0.id == id }
+        }
         if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
         scheduleICloudSyncAfterLocalChange()
         syncAppState()
@@ -8631,6 +8599,8 @@ public final class MuesliController: NSObject {
                 try deleteSavedMeetingRecording(at: savedRecordingPath)
             }
             try dictationStore.deleteMeeting(id: id)
+            removeTimelineRow(id: "meeting:\(id)")
+            appState.meetingRows.removeAll { $0.id == id }
             if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
             cleanupOrphanedMeetingWaveformCacheFiles()
             scheduleICloudSyncAfterLocalChange()
@@ -9421,6 +9391,8 @@ public final class MuesliController: NSObject {
         let isCancelled = Task.isCancelled
         guard item.number < item.total || isCancelled else { return }
         let fileID = importFileID
+        // A refresh already reading may predate this save; let it land before comparing revisions.
+        await history.task?.value
         let revision = meetingListRevision
         let folderID = appState.selectedFolderID
         let origin = appState.meetingOriginFilter
@@ -12019,20 +11991,22 @@ public final class MuesliController: NSObject {
         }
     }
 
-    private func cleanupTemporaryDirectory(named directoryName: String, logDescription: String) {
+    /// Lists the leftovers now and deletes only those in the background, so files from a recording
+    /// started after launch are never touched.
+    @discardableResult
+    func cleanupTemporaryDirectory(named directoryName: String, logDescription: String) -> Task<Void, Never>? {
         let directoryURL = FileManager.default.temporaryDirectory.appendingPathComponent(directoryName)
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: nil
-        ) else {
-            return
+        ), !files.isEmpty else {
+            return nil
         }
 
-        for file in files {
-            try? FileManager.default.removeItem(at: file)
-        }
-
-        if !files.isEmpty {
+        return Task.detached(priority: .utility) {
+            for file in files {
+                try? FileManager.default.removeItem(at: file)
+            }
             fputs("[muesli-native] cleaned up \(files.count) \(logDescription)\n", stderr)
         }
     }
