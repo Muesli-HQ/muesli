@@ -754,7 +754,7 @@ public struct MeetingParticipantSuggestion: Identifiable, Codable, Sendable, Equ
     }
 }
 
-public struct MeetingFolder: Identifiable, Codable, Sendable {
+public struct MeetingFolder: Identifiable, Codable, Equatable, Sendable {
     public let id: Int64
     public var name: String
     public let parentID: Int64?

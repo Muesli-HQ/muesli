@@ -1021,6 +1021,16 @@ actor TranscriptionCoordinator {
         }
     }
 
+    /// The GPU slows down within seconds of its last use, including while the user is
+    /// still speaking, so warming at key-down is too early. Call this at release: it runs
+    /// while the recorder drains its last buffers. Only Cohere's Metal engine supports it.
+    @discardableResult
+    func warmUpLoadedASR(backend: BackendOption) async -> Bool {
+        guard #available(macOS 15, *), backend.backend == "cohere",
+              let transcriber = _cohereTranscriber as? CohereTranscribeTranscriber else { return false }
+        return await transcriber.keepWarmIfLoaded(model: CohereTranscribeModel.resolved(backend.model))
+    }
+
     @available(macOS 15, *)
     private var cohereTranscriber: CohereTranscribeTranscriber {
         if _cohereTranscriber == nil {

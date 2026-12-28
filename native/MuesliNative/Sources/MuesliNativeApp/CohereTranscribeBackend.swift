@@ -1411,10 +1411,14 @@ actor CohereTranscribeTranscriber {
             }
         }
 
-        func keepWarm() throws {
+        /// Returns whether the engine supports this; MLX does not.
+        func keepWarm() throws -> Bool {
             switch self {
-            case .metal(let e): try e.keepWarm()
-            case .mlx: break
+            case .metal(let e):
+                try e.keepWarm()
+                return true
+            case .mlx:
+                return false
             }
         }
 
@@ -1459,7 +1463,7 @@ actor CohereTranscribeTranscriber {
         #if arch(arm64)
         if let engine, engine.model == model {
             if warmup {
-                try? engine.keepWarm()
+                _ = try? engine.keepWarm()
             }
             return
         }
@@ -1560,6 +1564,19 @@ actor CohereTranscribeTranscriber {
         )
         #else
         throw TranscriberError.unsupportedHardware
+        #endif
+    }
+
+    /// Brings the GPU back up to speed before a transcription that is about to start.
+    /// Never loads a model. Returns whether the warm-up ran: false if the model is not loaded,
+    /// its engine does not support this, or the pass failed.
+    @discardableResult
+    func keepWarmIfLoaded(model: CohereTranscribeModel) -> Bool {
+        #if arch(arm64)
+        guard let engine, engine.model == model else { return false }
+        return (try? engine.keepWarm()) ?? false
+        #else
+        return false
         #endif
     }
 

@@ -86,6 +86,41 @@ thin_macho_to_bundle_arch() {
   mv "$tmp" "$binary"
 }
 
+macho_uuids() {
+  xcrun dwarfdump --uuid "$1" 2>/dev/null | awk '{print $2}' | sort
+}
+
+# Keep a dSYM whose UUID matches the shipped binary, then strip with the given
+# flags. A mismatch fails the build, because only the dSYM can add what was
+# stripped back to a crash report.
+# Archives are named by UUID: rebuilding a version, or a failed build, never
+# removes the symbols of a binary that may already be on someone's Mac.
+archive_symbols_and_strip() {
+  local built="$1" staged="$2" strip_flags="$3" prebuilt_dsym="${4:-}"
+  local name uuids partial dsym
+  name="$(basename "$staged")"
+  uuids="$(macho_uuids "$staged")"
+  dsym="$DSYM_DIR/$name-${uuids//$'\n'/_}.dSYM"
+  partial="$DSYM_DIR/.partial-$name.dSYM"
+
+  mkdir -p "$DSYM_DIR"
+  rm -rf "${partial:?}"
+  if [[ -n "$prebuilt_dsym" && -d "$prebuilt_dsym" ]]; then
+    ditto "$prebuilt_dsym" "$partial"
+  else
+    xcrun dsymutil "$built" -o "$partial"
+  fi
+
+  if [[ -z "$uuids" || "$uuids" != "$(macho_uuids "$partial")" ]]; then
+    rm -rf "${partial:?}"
+    echo "ERROR: debug symbols for $name are missing or do not match; refusing to strip." >&2
+    exit 1
+  fi
+  rm -rf "${dsym:?}"
+  mv "$partial" "$dsym"
+  xcrun strip "$strip_flags" "$staged"
+}
+
 if [[ -n "$TELEMETRYDECK_APP_ID" && ! "$TELEMETRYDECK_APP_ID" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
   echo "Invalid MUESLI_TELEMETRYDECK_APP_ID: expected a UUID." >&2
   exit 2
@@ -215,6 +250,17 @@ cp "$APP_BIN" "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME"
 chmod +x "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME"
 cp "$CLI_BIN" "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY"
 chmod +x "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY"
+
+if [[ "$BUILD_CONFIG" == "release" ]]; then
+  DSYM_DIR="${MUESLI_DSYM_DIR:-$DIST_DIR/dSYMs/$APP_NAME-$APP_BUNDLE_VERSION}"
+  APP_DSYM=""
+  [[ "$USE_XCODE_BUILD" == "1" ]] && APP_DSYM="$XCODE_APP_DIR.dSYM"
+  # The app keeps its function names, so users can read their own crash reports.
+  # The CLI drops them, which saves about 100 MB.
+  archive_symbols_and_strip "$APP_BIN" "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME" -S "$APP_DSYM"
+  archive_symbols_and_strip "$CLI_BIN" "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY" -rSTx
+  echo "Stripped release binaries. Debug symbols: $DSYM_DIR"
+fi
 
 # In xcodebuild mode, frameworks/dylibs come from $XCODE_APP_DIR/Contents/Frameworks
 # below instead — $BIN_DIR is SwiftPM's shared scratch path and may hold stale

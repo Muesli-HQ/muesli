@@ -16,7 +16,7 @@ enum LaunchAtLoginRegistrationState: Equatable {
     }
 }
 
-protocol LaunchAtLoginManaging {
+protocol LaunchAtLoginManaging: Sendable {
     var registrationState: LaunchAtLoginRegistrationState { get }
     func setEnabled(_ enabled: Bool) throws
     func openSystemSettingsLoginItems()
@@ -31,17 +31,17 @@ struct LaunchAtLoginUpdateResult {
 struct LaunchAtLoginCoordinator {
     let manager: LaunchAtLoginManaging
 
-    func reconcileOnStartup(config: AppConfig) -> LaunchAtLoginUpdateResult {
-        if config.launchAtLogin, !manager.registrationState.isRequested {
+    /// Callers pass in the queried `state` because reading it is slow; query it off the main thread.
+    func reconcileOnStartup(config: AppConfig, state: LaunchAtLoginRegistrationState) -> LaunchAtLoginUpdateResult {
+        if config.launchAtLogin, !state.isRequested {
             return setEnabled(true, config: config)
         }
 
-        return refreshStatus(config: config)
+        return refreshStatus(config: config, state: state)
     }
 
-    func refreshStatus(config: AppConfig) -> LaunchAtLoginUpdateResult {
+    func refreshStatus(config: AppConfig, state: LaunchAtLoginRegistrationState) -> LaunchAtLoginUpdateResult {
         var updated = config
-        let state = manager.registrationState
         updated.launchAtLogin = state.isRequested
         return LaunchAtLoginUpdateResult(config: updated, registrationState: state, error: nil)
     }
