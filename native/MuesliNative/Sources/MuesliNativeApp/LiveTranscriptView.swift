@@ -241,6 +241,38 @@ enum LiveTranscriptScrollMove: Equatable {
     }
 }
 
+struct LiveTranscriptScrollTracker: Equatable {
+    private(set) var lastBounds = NSRect.zero
+    private(set) var lastBottom: CGFloat = 0
+
+    mutating func reset(bounds: NSRect, bottom: CGFloat) {
+        lastBounds = bounds
+        lastBottom = bottom
+    }
+
+    /// Accumulate sub-0.5 pt scroll steps against the prior baseline while rebasing on
+    /// classified moves, window resizes, and document-height changes.
+    mutating func record(bounds: NSRect, bottom: CGFloat) -> LiveTranscriptScrollMove {
+        let move = LiveTranscriptScrollMove.classify(
+            previousBounds: lastBounds,
+            previousBottom: lastBottom,
+            currentBounds: bounds,
+            currentBottom: bottom
+        )
+        let isSubThresholdOriginStep =
+            move == .unchanged
+            && bounds.size == lastBounds.size
+            && bounds.minY != lastBounds.minY
+            && abs(bounds.minY - lastBounds.minY) < 0.5
+            && abs(bottom - lastBottom) < 0.5
+        if !isSubThresholdOriginStep {
+            lastBounds = bounds
+            lastBottom = bottom
+        }
+        return move
+    }
+}
+
 struct LiveTranscriptView: View {
     let transcript: String
     /// Provisional streaming tails render at the newest end of committed captions
@@ -251,6 +283,7 @@ struct LiveTranscriptView: View {
     @State var presentation = LiveTranscriptPresentationModel()
     @State private var didCopy = false
     @State private var follow = LiveTranscriptFollowState()
+    @State private var jumpGeneration = 0
     private let topID = "liveTranscriptTop"
     private let bottomID = "liveTranscriptEnd"
 
@@ -354,12 +387,14 @@ struct LiveTranscriptView: View {
     }
 
     private func jumpToLatest(_ proxy: ScrollViewProxy) {
+        jumpGeneration += 1
+        let generation = jumpGeneration
         follow.showLatest()
         refreshPresentation()
         guard !newestFirst else { return proxy.scrollTo(topID, anchor: .top) }
         // Wait for the refreshed rows to lay out; unanimated so the observer sees no midway offset.
         DispatchQueue.main.async {
-            guard follow.isFollowing, !newestFirst else { return }
+            guard follow.isFollowing, jumpGeneration == generation else { return }
             proxy.scrollTo(bottomID, anchor: .bottom)
         }
     }
@@ -385,8 +420,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
 
     final class ObserverView: NSView {
         var onScroll: ((CGFloat, CGFloat, LiveTranscriptScrollMove) -> Void)?
-        private var lastBounds = NSRect.zero
-        private var lastBottom: CGFloat = 0
+        private var tracker = LiveTranscriptScrollTracker()
         private weak var clip: NSClipView?
         private weak var document: NSView?
         private var observation: NSObjectProtocol?
@@ -407,8 +441,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
                 observation = nil
                 clip = next
                 let bounds = next?.bounds ?? .zero
-                lastBounds = bounds
-                lastBottom = bounds.maxY - (nextDocument?.frame.height ?? 0)
+                tracker.reset(bounds: bounds, bottom: bounds.maxY - (nextDocument?.frame.height ?? 0))
                 if let next {
                     next.postsBoundsChangedNotifications = true
                     observation = NotificationCenter.default.addObserver(
@@ -443,14 +476,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             // Read now: the lazy feed can revise its estimated height before delivery.
             let bounds = clip.bounds
             let bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
-            let move = LiveTranscriptScrollMove.classify(
-                previousBounds: lastBounds,
-                previousBottom: lastBottom,
-                currentBounds: bounds,
-                currentBottom: bottom
-            )
-            lastBounds = bounds
-            lastBottom = bottom
+            let move = tracker.record(bounds: bounds, bottom: bottom)
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.clip === clip else { return }

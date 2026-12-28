@@ -142,6 +142,50 @@ struct RecordingUXTests {
         ) == .down)
     }
 
+    @Test("scroll tracker accumulates sub-threshold upward steps and rebases on document shrink")
+    func scrollTrackerSubThresholdAccumulationAndDocShrink() {
+        var tracker = LiveTranscriptScrollTracker()
+        let base = NSRect(x: 0, y: 100, width: 300, height: 250)
+        tracker.reset(bounds: base, bottom: 0)
+
+        // Repeated 0.4 pt upward steps accumulate against the prior baseline and trigger .up.
+        var follow = LiveTranscriptFollowState()
+        var y: CGFloat = 100
+        var bottom: CGFloat = 0
+        for _ in 0..<4 {
+            y -= 0.4
+            bottom -= 0.4
+            let move = tracker.record(bounds: NSRect(x: 0, y: y, width: 300, height: 250), bottom: bottom)
+            _ = follow.updateTop(bottom, move: move)
+        }
+        #expect(!follow.isFollowing)
+
+        // Document-only shrink (same origin, bottom moves closer to 0) rebases bottom so a subsequent
+        // real upward scroll still triggers .up.
+        tracker.reset(bounds: base, bottom: -30)
+        let shrinkMove = tracker.record(bounds: base, bottom: -5)
+        #expect(shrinkMove == .unchanged)
+        let scrollUpAfterShrink = tracker.record(
+            bounds: NSRect(x: 0, y: 98, width: 300, height: 250),
+            bottom: -7
+        )
+        #expect(scrollUpAfterShrink == .up)
+
+        // Bottom-shrink clamp (origin drops 20 pt while bottom stays 0) rebases so a subsequent
+        // caption growth at the new origin does not falsely classify as .up.
+        tracker.reset(bounds: base, bottom: 0)
+        let clampMove = tracker.record(
+            bounds: NSRect(x: 0, y: 80, width: 300, height: 250),
+            bottom: 0
+        )
+        #expect(clampMove == .unchanged)
+        let captionGrowthMove = tracker.record(
+            bounds: NSRect(x: 0, y: 80, width: 300, height: 250),
+            bottom: -24
+        )
+        #expect(captionGrowthMove == .unchanged)
+    }
+
     @MainActor
     @Test("recording buttons keep readable single-line labels under narrow proposals",
           arguments: [CGFloat(20), 40, 100, 300], [false, true])
