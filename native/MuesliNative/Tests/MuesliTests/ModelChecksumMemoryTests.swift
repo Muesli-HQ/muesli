@@ -30,6 +30,7 @@ struct ModelChecksumMemoryTests {
         let sha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
 
         let sampler = FootprintSampler()
+        defer { _ = sampler.stop() }
         switch site {
         case .cleanupModel:
             let model = ManagedCleanupModel("test/model", "pinned", [("model.bin", bytes, sha256)])

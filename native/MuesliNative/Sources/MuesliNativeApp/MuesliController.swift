@@ -585,8 +585,9 @@ public final class MuesliController: NSObject {
             return SpeechModelRoles(config: self.config, dictation: self.selectedBackend,
                 isDictationHosted: self.selectedDictationProvider.isHosted,
                 meeting: self.selectedMeetingTranscriptionBackend,
-                // A live Nemotron dictation streams into the loaded model and cannot reload it.
+                // Live text keeps the model it started with, whatever is selected now.
                 active: [self.dictationTestBackend, self.meetingCapture?.session.currentBackend(),
+                         self.meetingCapture?.session.captionBackend(), self.bufferedDictationContext?.backend,
                          self.isNemotron35Streaming ? .nemotron35Multilingual : nil].compactMap { $0 })
         }
     )

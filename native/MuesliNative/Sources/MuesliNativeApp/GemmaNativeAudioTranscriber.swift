@@ -139,8 +139,8 @@ actor GemmaNativeAudioTranscriber {
     // when an operation ends. Engines that never began loading a model skip this.
     private var usedMLX = false
     private var lastUsed = ContinuousClock.now
-    /// How long the loaded model has gone unused; nil while it is in use or nothing is loaded.
-    var idleTime: Duration? { busy || loaded == nil ? nil : ContinuousClock.now - lastUsed }
+    /// How long the loaded model has gone unused, zero while it is in use; nil if nothing is loaded.
+    var idleTime: Duration? { loaded == nil ? nil : busy ? .zero : ContinuousClock.now - lastUsed }
     private func acquire() async {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         else { busy = true }
@@ -159,9 +159,9 @@ actor GemmaNativeAudioTranscriber {
         drafter = nil
         vad = nil
     }
-    /// False if the engine is in use, which leaves its model loaded.
-    func shutdownIfIdle() async -> Bool {
-        guard !busy else { return false }
+    /// False if the engine is in use or was used since the caller measured `idle`, which leaves its model loaded.
+    func shutdownIfIdle(for idle: Duration) async -> Bool {
+        guard !busy, ContinuousClock.now - lastUsed >= idle else { return false }
         await shutdown()
         return true
     }

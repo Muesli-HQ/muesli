@@ -354,6 +354,7 @@ final class MeetingSession {
     private struct PartialSessionsStorage {
         var mic: MeetingStreamingPartialSession?
         var system: MeetingStreamingPartialSession?
+        var backend: BackendOption?
         var isShutDown = false
     }
     private let partialSessionsStorage = OSAllocatedUnfairLock(initialState: PartialSessionsStorage())
@@ -953,6 +954,7 @@ final class MeetingSession {
                     guard !s.isShutDown else { return false }
                     s.mic = mic
                     s.system = system
+                    if backend == .selectedModelBuffered { s.backend = selectedBackend }
                     return true
                 }
                 guard installed else {
@@ -965,6 +967,11 @@ final class MeetingSession {
                 fputs("[meeting-partials] \(backend.label) setup failed: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             }
         }
+    }
+
+    /// The meeting model live captions started with. They keep it if the meeting switches to another.
+    func captionBackend() -> BackendOption? {
+        partialSessionsStorage.withLock { $0.backend }
     }
 
     private func micPartialSession() -> MeetingStreamingPartialSession? {
@@ -1072,6 +1079,7 @@ final class MeetingSession {
             let taken = (s.mic, s.system)
             s.mic = nil
             s.system = nil
+            s.backend = nil
             s.isShutDown = true
             return taken
         }
@@ -1115,8 +1123,8 @@ final class MeetingSession {
         chunkRotationQueue.async(execute: DispatchWorkItem(block: operation))
     }
 
-    func testingInstallMicPartial(_ session: MeetingStreamingPartialSession) {
-        partialSessionsStorage.withLock { $0.mic = session }
+    func testingInstallMicPartial(_ session: MeetingStreamingPartialSession, backend: BackendOption? = nil) {
+        partialSessionsStorage.withLock { $0.mic = session; $0.backend = backend }
     }
 
     /// The in-progress mic diarization track, while capture is running.

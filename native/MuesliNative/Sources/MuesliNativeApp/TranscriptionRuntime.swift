@@ -1373,7 +1373,7 @@ actor TranscriptionCoordinator {
     /// False if something used the engine since the caller measured `idle`.
     private func releaseEngine(_ engine: String, idleFor idle: Duration) async -> Bool {
         if #available(macOS 15, *), let model = Gemma4LiteRTModel.allCases.first(where: { $0.speechEngine == engine }) {
-            return await GemmaNativeAudioTranscriber.shared(for: model).shutdownIfIdle()
+            return await GemmaNativeAudioTranscriber.shared(for: model).shutdownIfIdle(for: idle)
         }
         return (try? await withModelReservation(for: engine) {
             guard enginesInUse[engine] == nil, let lastUse = engineLastUse[engine],

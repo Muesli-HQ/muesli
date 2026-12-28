@@ -56,6 +56,10 @@ struct SpeechEngineMemoryTests {
         #expect(role { $0.enableQuilMode = true; $0.quilBackend = gemma; $0.quilModel = e4b.repoID } == .selected)
         #expect(role { $0.meetingSummaryBackend = "gemma_mlx"; $0.gemmaChatModel = e4b.nativeChatModelID } == .selected)
         #expect(role { $0.computerUsePlannerModel = "local:gemma4-litert:" + e4b.repoID } == .selected)
+        #expect(role {
+            $0.computerUsePlannerModel = "local:gemma4-litert:" + e4b.repoID
+            $0.enableComputerUsePlanner = false
+        } == .unneeded)
     }
 
     @Test("The local cleanup model is needed only while something uses it")

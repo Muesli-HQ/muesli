@@ -43,7 +43,8 @@ struct SpeechModelRoles: Equatable, Sendable {
            let model = Gemma4LiteRTModel.generalPurpose.first(where: { $0.nativeChatModelID == config.gemmaChatModel }) {
             selected.insert(model.speechEngine)
         }
-        if let model = Gemma4LiteRTModel.generalPurpose.first(where: { config.computerUsePlannerModel.hasSuffix($0.repoID) }) {
+        if config.enableComputerUsePlanner,
+           let model = Gemma4LiteRTModel.generalPurpose.first(where: { config.computerUsePlannerModel.hasSuffix($0.repoID) }) {
             selected.insert(model.speechEngine)
         }
     }
