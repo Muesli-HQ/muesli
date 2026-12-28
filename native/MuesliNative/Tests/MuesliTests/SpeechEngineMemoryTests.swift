@@ -1,5 +1,6 @@
 import FluidAudio
 import Foundation
+import MuesliCore
 import os
 import Testing
 @testable import MuesliNativeApp
@@ -74,6 +75,11 @@ struct SpeechEngineMemoryTests {
         #expect(role { $0.postProcessorBackend = TranscriptCleanupBackendOption.gemma4LiteRT.backend } == .unneeded)
         #expect(role(pro) == .unneeded, "Muesli Pro cleans up its own text")
         #expect(role(pro, hosted: true) == .selected, "Hosted transcripts still need cleanup")
+        #expect(role {
+            $0.enablePostProcessor = false
+            $0.enableQuilMode = true
+            $0.quilBackend = TranscriptCleanupBackendOption.local.backend
+        } == .selected, "Quill can write with it while dictation cleanup is off")
         #expect(TranscriptionCoordinator.releasableEngines.contains(SpeechModelRoles.localCleanupEngine))
     }
 
@@ -171,6 +177,33 @@ struct SpeechEngineMemoryTests {
 
         await app.coordinator.releaseIdleEngines()
         #expect(!app.engines.isUnifiedLoaded)
+    }
+
+    @available(macOS 15, *)
+    @MainActor
+    @Test("Switching models during a live Nemotron dictation keeps Nemotron until the dictation ends")
+    func liveDictationKeepsModel() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try database.migrateIfNeeded()
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: database, configStore: makeTestConfigStore(supportDirectory: directory))
+        #expect(controller.selectedBackend != .nemotron35Multilingual, "The settings already name another model")
+        let coordinator = controller.transcriptionCoordinator
+        await coordinator.testingInstallNemotron(Nemotron35StreamingTranscriber(
+            modelLoader: { _, _ in .init(revision: nil, tokenizer: [:]) { _, _, _ in [] } }, revision: { nil }))
+
+        let dictation = controller.startStreamingFormattingForTesting(bundleID: nil)
+        _ = try await coordinator.getLoadedNemotron35Transcriber()
+        await coordinator.releaseIdleEngines(before: controller.selectedBackend)
+        #expect(await coordinator.testingLoadedEngines.contains("nemotron35"))
+
+        controller.finishStreamingFormattingForTesting("", sessionID: dictation)
+        await coordinator.releaseIdleEngines(before: controller.selectedBackend)
+        #expect(await !coordinator.testingLoadedEngines.contains("nemotron35"))
     }
 
     @Test("A long recording keeps its one-off model between windows")

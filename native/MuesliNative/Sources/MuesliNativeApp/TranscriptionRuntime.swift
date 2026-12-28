@@ -1358,9 +1358,9 @@ actor TranscriptionCoordinator {
             ), await releaseEngine(engine, idleFor: idle) {
                 fputs("[muesli-native] released \(role) speech engine \(engine) after \(idle.components.seconds)s idle, memory pressure \(memoryPressure)\n", stderr)
                 if role == .selected { releasedSelected = true }
-            }
-            if role == .unneeded, engineLastUse[engine] != nil {
+            } else if role == .unneeded, enginesInUse[engine] == nil {
                 // Look again as soon as this one has settled, not a whole interval later.
+                // The end of a use schedules its own check.
                 let remaining = max(.seconds(1), SpeechEngineReleasePolicy.oneOffIdleTime - idle)
                 nextCheck = min(nextCheck ?? remaining, remaining)
             }

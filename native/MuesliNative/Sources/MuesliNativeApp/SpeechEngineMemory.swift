@@ -13,7 +13,7 @@ struct SpeechModelRoles: Equatable, Sendable {
     /// Only steps in when a hosted model fails or a preview is wanted.
     private(set) var fallback: Set<String> = []
 
-    /// `active` holds models a running meeting or the onboarding test uses, whatever the settings say now.
+    /// `active` holds models a running meeting, live dictation or the onboarding test uses, whatever the settings say now.
     init(config: AppConfig, dictation: BackendOption, isDictationHosted: Bool,
          meeting: BackendOption, active: [BackendOption] = []) {
         selected = Set(active.map(\.speechEngine))
@@ -35,6 +35,9 @@ struct SpeechModelRoles: Equatable, Sendable {
         if config.enableQuilMode, config.quilBackend == gemma {
             selected.insert(Gemma4LiteRTModel.resolved(config.quilModel).speechEngine)
             fallback.insert(Self.quillPreviewEngine)
+        }
+        if config.enableQuilMode, config.quilBackend == TranscriptCleanupBackendOption.local.backend {
+            selected.insert(Self.localCleanupEngine)
         }
         if MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend) == .gemmaMLX,
            let model = Gemma4LiteRTModel.generalPurpose.first(where: { $0.nativeChatModelID == config.gemmaChatModel }) {
