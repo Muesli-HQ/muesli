@@ -16196,6 +16196,18 @@ public final class MuesliController: NSObject {
             : nil
         pendingDictationStopStartedAt = startedAt
         dictationAudioSessionManager.stop()
+        warmUpASRForRelease()
+    }
+
+    private func warmUpASRForRelease() {
+        // Hosted dictation has no local model, and live preview already keeps it warm.
+        guard hostedDictationSession == nil, bufferedDictationContext == nil else { return }
+        let backend = isDictationTestMode ? (dictationTestBackend ?? selectedBackend) : selectedBackend
+        let trace = currentDictationLatencyTrace
+        Task { [weak self, transcriptionCoordinator] in
+            guard await transcriptionCoordinator.warmUpLoadedASR(backend: backend), let trace else { return }
+            self?.markDictationLatency("asr_warmed", trace: trace)
+        }
     }
 
     private func cancelDictationAudioSessionForMeetingRecordingIfNeeded() {

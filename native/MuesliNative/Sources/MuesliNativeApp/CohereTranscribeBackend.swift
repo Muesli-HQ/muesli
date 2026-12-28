@@ -1563,6 +1563,19 @@ actor CohereTranscribeTranscriber {
         #endif
     }
 
+    /// Brings the GPU back up to speed before a transcription that is about to start.
+    /// Never loads a model. Returns whether the matching engine was loaded.
+    @discardableResult
+    func keepWarmIfLoaded(model: CohereTranscribeModel) -> Bool {
+        #if arch(arm64)
+        guard let engine, engine.model == model else { return false }
+        try? engine.keepWarm()
+        return true
+        #else
+        return false
+        #endif
+    }
+
     func shutdown() {
         #if arch(arm64)
         engine = nil
