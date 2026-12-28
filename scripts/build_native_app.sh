@@ -90,13 +90,13 @@ macho_uuids() {
   xcrun dwarfdump --uuid "$1" 2>/dev/null | awk '{print $2}' | sort
 }
 
-# Release binaries carry about 200 MB of symbols that users never need. Keep a
-# dSYM whose UUID matches the shipped binary, then strip. Without the dSYM a
-# user's crash report has no function names, so a mismatch fails the build.
+# Keep a dSYM whose UUID matches the shipped binary, then strip with the given
+# flags. A mismatch fails the build, because only the dSYM can add what was
+# stripped back to a crash report.
 # Archives are named by UUID: rebuilding a version, or a failed build, never
 # removes the symbols of a binary that may already be on someone's Mac.
 archive_symbols_and_strip() {
-  local built="$1" staged="$2" prebuilt_dsym="${3:-}"
+  local built="$1" staged="$2" strip_flags="$3" prebuilt_dsym="${4:-}"
   local name uuids partial dsym
   name="$(basename "$staged")"
   uuids="$(macho_uuids "$staged")"
@@ -118,7 +118,7 @@ archive_symbols_and_strip() {
   fi
   rm -rf "${dsym:?}"
   mv "$partial" "$dsym"
-  xcrun strip -rSTx "$staged"
+  xcrun strip "$strip_flags" "$staged"
 }
 
 if [[ -n "$TELEMETRYDECK_APP_ID" && ! "$TELEMETRYDECK_APP_ID" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
@@ -255,8 +255,10 @@ if [[ "$BUILD_CONFIG" == "release" ]]; then
   DSYM_DIR="${MUESLI_DSYM_DIR:-$DIST_DIR/dSYMs/$APP_NAME-$APP_BUNDLE_VERSION}"
   APP_DSYM=""
   [[ "$USE_XCODE_BUILD" == "1" ]] && APP_DSYM="$XCODE_APP_DIR.dSYM"
-  archive_symbols_and_strip "$APP_BIN" "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME" "$APP_DSYM"
-  archive_symbols_and_strip "$CLI_BIN" "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY"
+  # The app keeps its function names, so users can read their own crash reports.
+  # The CLI drops them, which saves about 100 MB.
+  archive_symbols_and_strip "$APP_BIN" "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME" -S "$APP_DSYM"
+  archive_symbols_and_strip "$CLI_BIN" "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY" -rSTx
   echo "Stripped release binaries. Debug symbols: $DSYM_DIR"
 fi
 
