@@ -147,7 +147,7 @@ final class RecentHistoryWindowController: NSObject, NSWindowDelegate {
     }
 
     func updateBackendLabel() {
-        controller.syncAppState()
+        controller.publishRuntimeState()
     }
 
     func windowWillClose(_ notification: Notification) {

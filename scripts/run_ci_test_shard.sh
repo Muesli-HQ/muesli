@@ -108,6 +108,8 @@ case "${shard}" in
       CustomWordDictionaryTests
       BodhanBackendTests
       BodhanArtifactValidationTests
+      ModelChecksumMemoryTests
+      SpeechEngineMemoryTests
       BodhanLifecycleTests
       BodhanMetalDecoderTests
       DictationBackendPreparationTests
@@ -126,6 +128,8 @@ case "${shard}" in
       # Mirror deadlines and fixture handshakes need a responsive runner. The
       # suite still starts concurrent transfers within individual test cases.
       ModelDownloadCoordinatorTests
+      # Holds a status query open while the main actor changes the setting.
+      LaunchAtLoginCheckTests
       # Settings planner deadline tests also need predictable main-actor scheduling.
       ComputerUseSettingsTests
       NotchIndicatorTests
@@ -351,6 +355,7 @@ case "${shard}" in
       MeetingChatSourceGroupingTests
       ClaudeCodeSummarizerTests
       MeetingsNavigationTests
+      HistoryRefreshTests
       MeetingTranscriptionSelectionObservationTests
       MeetingBrowserLogicTests
       MeetingNotesInlineMarkdownTests

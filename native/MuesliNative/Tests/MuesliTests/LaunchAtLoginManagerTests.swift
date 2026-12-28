@@ -11,7 +11,7 @@ struct LaunchAtLoginManagerTests {
         let manager = FakeLaunchAtLoginManager(registrationState: .enabled)
         let coordinator = LaunchAtLoginCoordinator(manager: manager)
 
-        let result = coordinator.reconcileOnStartup(config: config)
+        let result = coordinator.reconcileOnStartup(config: config, state: manager.registrationState)
 
         #expect(result.error == nil)
         #expect(result.config.launchAtLogin)
@@ -25,7 +25,7 @@ struct LaunchAtLoginManagerTests {
         let manager = FakeLaunchAtLoginManager(registrationState: .disabled)
         let coordinator = LaunchAtLoginCoordinator(manager: manager)
 
-        let result = coordinator.reconcileOnStartup(config: config)
+        let result = coordinator.reconcileOnStartup(config: config, state: manager.registrationState)
 
         #expect(result.error == nil)
         #expect(result.config.launchAtLogin)
@@ -84,7 +84,7 @@ struct LaunchAtLoginManagerTests {
         let manager = FakeLaunchAtLoginManager(registrationState: .requiresApproval)
         let coordinator = LaunchAtLoginCoordinator(manager: manager)
 
-        let result = coordinator.reconcileOnStartup(config: config)
+        let result = coordinator.reconcileOnStartup(config: config, state: manager.registrationState)
 
         #expect(result.error == nil)
         #expect(result.registrationState == .requiresApproval)
@@ -99,7 +99,7 @@ struct LaunchAtLoginManagerTests {
         let manager = FakeLaunchAtLoginManager(registrationState: .enabled)
         let coordinator = LaunchAtLoginCoordinator(manager: manager)
 
-        let result = coordinator.refreshStatus(config: config)
+        let result = coordinator.refreshStatus(config: config, state: manager.registrationState)
 
         #expect(result.error == nil)
         #expect(result.registrationState == .enabled)
@@ -114,7 +114,7 @@ struct LaunchAtLoginManagerTests {
         let manager = FakeLaunchAtLoginManager(registrationState: .disabled)
         let coordinator = LaunchAtLoginCoordinator(manager: manager)
 
-        let result = coordinator.refreshStatus(config: config)
+        let result = coordinator.refreshStatus(config: config, state: manager.registrationState)
 
         #expect(result.error == nil)
         #expect(result.registrationState == .disabled)
@@ -137,7 +137,7 @@ private enum TestLaunchAtLoginError: Error {
     case denied
 }
 
-private final class FakeLaunchAtLoginManager: LaunchAtLoginManaging {
+private final class FakeLaunchAtLoginManager: LaunchAtLoginManaging, @unchecked Sendable {
     var registrationState: LaunchAtLoginRegistrationState
     var requests: [Bool] = []
     var errorToThrow: Error?
@@ -158,5 +158,121 @@ private final class FakeLaunchAtLoginManager: LaunchAtLoginManaging {
 
     func openSystemSettingsLoginItems() {
         openedSettings = true
+    }
+}
+
+/// Answers status queries off the main thread, holding the first until released.
+private final class SlowLaunchAtLoginManager: LaunchAtLoginManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private let release = DispatchSemaphore(value: 0)
+    private var state: LaunchAtLoginRegistrationState
+    private var requested: [Bool] = []
+    private var queries = 0
+    private var queriedOnMain = false
+
+    init(state: LaunchAtLoginRegistrationState) { self.state = state }
+
+    var requests: [Bool] { lock.withLock { requested } }
+    var firstQueryStarted: Bool { lock.withLock { queries > 0 } }
+    var firstQueryWasOnMain: Bool { lock.withLock { queriedOnMain } }
+    func releaseFirstQuery() { release.signal() }
+
+    var registrationState: LaunchAtLoginRegistrationState {
+        let (isFirst, observed) = lock.withLock {
+            queries += 1
+            if queries == 1 { queriedOnMain = Thread.isMainThread }
+            return (queries == 1, state)
+        }
+        // Bounded so a failed test cannot keep a pool thread for the rest of the run.
+        if isFirst, !Thread.isMainThread { _ = release.wait(timeout: .now() + 180) }
+        return observed
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        lock.withLock {
+            requested.append(enabled)
+            state = enabled ? .enabled : .disabled
+        }
+    }
+
+    func openSystemSettingsLoginItems() {}
+}
+
+@MainActor
+@Suite("Launch at login checks", .serialized)
+struct LaunchAtLoginCheckTests {
+    private func makeController(_ manager: SlowLaunchAtLoginManager, launchAtLogin: Bool) -> MuesliController {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-login-\(UUID().uuidString)", isDirectory: true)
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.launchAtLogin = launchAtLogin
+        configStore.save(config)
+        return MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            configStore: configStore, launchAtLoginManager: manager)
+    }
+
+    private func waitForQuery(_ manager: SlowLaunchAtLoginManager) async throws {
+        let deadline = ContinuousClock.now + .seconds(120)
+        while !manager.firstQueryStarted {
+            try #require(ContinuousClock.now < deadline, "the status query never started")
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    @Test("a check queries off the main thread and applies the status")
+    func appliesExternalChange() async throws {
+        let manager = SlowLaunchAtLoginManager(state: .enabled)
+        let controller = makeController(manager, launchAtLogin: false)
+        controller.refreshLaunchAtLoginState()
+        try await waitForQuery(manager)
+        #expect(!manager.firstQueryWasOnMain)
+        #expect(!controller.config.launchAtLogin)
+        manager.releaseFirstQuery()
+        await controller.launchAtLoginCheck?.value
+        #expect(controller.config.launchAtLogin)
+        #expect(controller.appState.launchAtLoginRegistrationState == .enabled)
+        #expect(manager.requests.isEmpty)
+    }
+
+    @Test("turning the setting off during the startup check does not register it again")
+    func toggleOffWinsOverStartupCheck() async throws {
+        let manager = SlowLaunchAtLoginManager(state: .disabled)
+        let controller = makeController(manager, launchAtLogin: true)
+        controller.syncLaunchAtLoginConfigWithSystem()
+        try await waitForQuery(manager)
+        controller.setLaunchAtLogin(false)
+        manager.releaseFirstQuery()
+        await controller.launchAtLoginCheck?.value
+        #expect(manager.requests == [false])
+        #expect(!controller.config.launchAtLogin)
+        #expect(controller.appState.launchAtLoginRegistrationState == .disabled)
+    }
+
+    @Test("turning the setting on during a check is not undone by the older status")
+    func toggleOnWinsOverRefresh() async throws {
+        let manager = SlowLaunchAtLoginManager(state: .disabled)
+        let controller = makeController(manager, launchAtLogin: false)
+        controller.refreshLaunchAtLoginState()
+        try await waitForQuery(manager)
+        controller.setLaunchAtLogin(true)
+        manager.releaseFirstQuery()
+        await controller.launchAtLoginCheck?.value
+        #expect(controller.config.launchAtLogin)
+        #expect(controller.appState.launchAtLoginRegistrationState == .enabled)
+    }
+
+    @Test("a refresh during the startup check cannot discard the saved setting")
+    func refreshWaitsForStartupCheck() async throws {
+        let manager = SlowLaunchAtLoginManager(state: .disabled)
+        let controller = makeController(manager, launchAtLogin: true)
+        controller.syncLaunchAtLoginConfigWithSystem()
+        controller.refreshLaunchAtLoginState()
+        try await waitForQuery(manager)
+        manager.releaseFirstQuery()
+        await controller.launchAtLoginCheck?.value
+        #expect(manager.requests == [true])
+        #expect(controller.config.launchAtLogin)
     }
 }

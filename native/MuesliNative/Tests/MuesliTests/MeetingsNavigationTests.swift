@@ -182,6 +182,7 @@ struct MeetingsNavigationTests {
         let controller = makeController(dictationStore: store)
         let state = controller.appState
         controller.syncAppState()
+        await controller.history.task?.value
         let revision = state.timelineHistoryRevision
         let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 1)
 
@@ -217,6 +218,7 @@ struct MeetingsNavigationTests {
         let child = try store.createFolder(name: "Calls", parentID: folder)
         let controller = makeController(dictationStore: store)
         controller.showMeetingsHome(folderID: folder)
+        await controller.history.task?.value
         let state = controller.appState
         let revision = state.timelineHistoryRevision
         let id = try insertMeeting(in: store, title: "Project call", savedRecordingPath: nil)
@@ -262,6 +264,7 @@ struct MeetingsNavigationTests {
                 startedAt: Date(), endedAt: Date()
             )
             controller.refreshUI()
+            await controller.history.task?.value
             await controller.historyStatsTask?.value
             #expect(counter.count == expectedCount)
             #expect(controller.appState.dictationRows.contains { $0.id == id })
@@ -271,6 +274,7 @@ struct MeetingsNavigationTests {
         // Standalone reload callers must still refresh history themselves.
         if let history {
             history.reload()
+            await controller.history.task?.value
             await controller.historyStatsTask?.value
             #expect(counter.count == 3)
         }
@@ -664,10 +668,12 @@ struct MeetingsNavigationTests {
         let controller = makeController(dictationStore: store)
         controller.appState.timelinePageSize = 1
         controller.syncAppState()
+        await controller.history.task?.value
         let firstID = controller.appState.timelineRows.first?.id
         let revision = controller.appState.timelineHistoryRevision
         #expect(try await controller.searchTimeline(text: "needle", activity: "All activity", limit: 50).count == 1)
         controller.deleteDictation(id: oldID)
+        await controller.history.task?.value
         #expect(controller.appState.timelineRows.first?.id == firstID)
         #expect(controller.appState.timelineHistoryRevision != revision)
         #expect(try await controller.searchTimeline(text: "needle", activity: "All activity", limit: 50).isEmpty)
@@ -692,30 +698,36 @@ struct MeetingsNavigationTests {
         let controller = makeController(dictationStore: store)
         controller.appState.timelinePageSize = 2
         controller.syncAppState()
+        await controller.history.task?.value
 
         #expect(controller.appState.timelineRows.count == 2)
         #expect(controller.appState.hasMoreTimelineEntries)
         controller.loadMoreTimelineEntries()
+        await controller.history.timelinePageTask?.value
         #expect(controller.appState.timelineRows.count == 3)
         #expect(!controller.appState.hasMoreTimelineEntries)
 
         controller.appState.timelineScrollAnchor = controller.appState.timelineRows.last?.id
         controller.appState.hasMobileOriginHistory = true
         controller.filterTimeline(origin: .thisMac)
+        await controller.history.task?.value
         #expect(controller.appState.timelineRows.count == 2)
         #expect(controller.appState.timelineScrollAnchor == controller.appState.timelineRows.first?.id)
 
         controller.filterTimeline(dateFilter: .last2Days)
+        await controller.history.task?.value
         #expect(controller.appState.timelineDateFilter == .last2Days)
         #expect(controller.appState.timelineScrollAnchor == controller.appState.timelineRows.first?.id)
 
         controller.filterTimeline(dateFilter: .all)
         controller.filterTimeline(application: notes)
+        await controller.history.task?.value
         #expect(controller.appState.timelineApplicationFilter == notes)
         #expect(controller.appState.timelineRows.count == 1)
         #expect(controller.appState.timelineScrollAnchor == controller.appState.timelineRows.first?.id)
 
         controller.filterDictations(application: notes)
+        await controller.history.task?.value
         await controller.historyStatsTask?.value
         #expect(controller.appState.dictationApplicationFilter == notes)
         #expect(controller.appState.dictationRows.count == 1)

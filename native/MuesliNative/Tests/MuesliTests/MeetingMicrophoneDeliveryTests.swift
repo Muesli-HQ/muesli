@@ -67,6 +67,39 @@ struct MeetingMicrophoneDeliveryTests {
         await replacement.testingWaitForDiscard()
     }
 
+    @MainActor
+    @Test("Live captions keep their model loaded after the meeting switches to another")
+    func captionsKeepTheirModel() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let controller = MuesliController(runtime: runtime, dictationStore: store,
+                                         configStore: makeTestConfigStore(supportDirectory: directory))
+        let coordinator = controller.transcriptionCoordinator
+        let captions = BackendOption.senseVoiceSmall
+        let session = MeetingSession(title: "Synthetic meeting", calendarEventID: nil, backend: captions,
+            runtime: runtime, config: controller.config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: coordinator, systemAudioCapture: ContractSystemAudio(),
+            aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor()))
+        controller.testingInstallMeetingCapture(session)
+        session.testingInstallMicPartial(MeetingStreamingPartialSession(engine: ExclusionPartialEngine(), label: "You"),
+                                         backend: captions)
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in .init(text: "", segments: []) })
+        _ = try await coordinator.transcribeMeeting(at: URL(fileURLWithPath: "/meeting.wav"), backend: captions)
+
+        session.updateBackend(.parakeetEnglish)
+        await coordinator.releaseIdleEngines(before: .parakeetEnglish)
+        #expect(await coordinator.testingLoadedEngines.contains(captions.speechEngine))
+
+        session.stopStreamingPartials()
+        await coordinator.releaseIdleEngines(before: .parakeetEnglish)
+        #expect(await !coordinator.testingLoadedEngines.contains(captions.speechEngine))
+        controller.testingInstallMeetingCapture(nil)
+    }
+
     @Test("ordinary dictation output and capture boundaries preserve meeting PCM",
           arguments: [false, true], ["hold", "toggle", "cancel", "failure", "paused", "meeting-stop", "tap", "shortcut", "delayed-stop", "delayed-cancel", "finish-release", "finish-cancel", "nemotron-hold", "nemotron-preparing-cancel", "nemotron-preparing-finish", "nemotron-preparing-restart", "warmup-failure", "meeting-discard", "pending-release", "pending-shortcut", "ready", "optional-failure", "preparation-failure", "stale-ready", "activity-ready"])
     @MainActor

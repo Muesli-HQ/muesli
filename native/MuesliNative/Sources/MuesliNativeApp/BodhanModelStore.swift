@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import MuesliCore
 
 enum BodhanModel: String, CaseIterable, Sendable {
@@ -77,14 +76,7 @@ enum BodhanModel: String, CaseIterable, Sendable {
                         invalid.append(artifact.path)
                         continue
                     }
-                    let handle = try FileHandle(forReadingFrom: url)
-                    defer { try? handle.close() }
-                    var hasher = SHA256()
-                    while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
-                        try Task.checkCancellation()
-                        hasher.update(data: chunk)
-                    }
-                    let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                    let digest = try FileSHA256.hexDigest(of: url, beforeChunk: Task.checkCancellation)
                     if digest.caseInsensitiveCompare(artifact.sha256) != .orderedSame { invalid.append(artifact.path) }
                 } catch is CancellationError {
                     throw CancellationError()

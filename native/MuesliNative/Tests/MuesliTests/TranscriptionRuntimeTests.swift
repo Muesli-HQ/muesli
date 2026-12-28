@@ -250,6 +250,18 @@ struct TranscriptionCoordinatorTests {
         #expect(await trace.prepared.isEmpty)
     }
 
+    @Test("warming at release never loads a model")
+    func releaseWarmupNeverLoads() async {
+        let coordinator = TranscriptionCoordinator(), trace = RequestedModelTrace()
+        await coordinator.testingInstallASR(prepare: { await trace.prepare($0.model) }, infer: { _, _ in .init(text: "", segments: []) })
+        #expect(await !coordinator.warmUpLoadedASR(backend: .parakeetEnglish))
+        #expect(await !coordinator.warmUpLoadedASR(backend: .cohereTranscribeNano))
+        if #available(macOS 15, *) {
+            #expect(await !CohereTranscribeTranscriber().keepWarmIfLoaded(model: .nano))
+        }
+        #expect(await trace.prepared.isEmpty)
+    }
+
     @Test("requested models retain ownership while independent backends progress",
           arguments: ["same-whisper", "different-whisper", "gemma-meeting", "gemma-dictation", "whisper-parakeet", "parakeet-whisper", "whisper-apple", "apple-whisper", "cancelled-whisper"])
     func concurrentRequestedModels(scenario: String) async throws {
