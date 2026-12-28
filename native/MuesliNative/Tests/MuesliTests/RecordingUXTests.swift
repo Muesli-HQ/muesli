@@ -112,6 +112,36 @@ struct RecordingUXTests {
         #expect(!follow.hasPendingUpdates)
     }
 
+    @Test("scroll move classifier separates user scroll from resize, jitter, and bottom-shrink clamps")
+    func scrollMoveClassifier() {
+        let base = NSRect(x: 0, y: 100, width: 300, height: 250)
+        // User scrolls up: both origin.y and bottom decrease by >= 0.5 pt.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: 0,
+            currentBounds: NSRect(x: 0, y: 99, width: 300, height: 250), currentBottom: -1
+        ) == .up)
+        // LazyVStack shrinks document height while clamped at bottom: origin.y drops, bottom stays 0.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: 0,
+            currentBounds: NSRect(x: 0, y: 80, width: 300, height: 250), currentBottom: 0
+        ) == .unchanged)
+        // Sub-0.5 pt SwiftUI rounding jitter is ignored.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: 0,
+            currentBounds: NSRect(x: 0, y: 99.6, width: 300, height: 250), currentBottom: -0.4
+        ) == .unchanged)
+        // Window resize is always unchanged even if origin moves.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: -10,
+            currentBounds: NSRect(x: 0, y: 95, width: 300, height: 255), currentBottom: -5
+        ) == .unchanged)
+        // User scrolls down by >= 0.5 pt.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: -20,
+            currentBounds: NSRect(x: 0, y: 110, width: 300, height: 250), currentBottom: -10
+        ) == .down)
+    }
+
     @MainActor
     @Test("recording buttons keep readable single-line labels under narrow proposals",
           arguments: [CGFloat(20), 40, 100, 300], [false, true])
@@ -156,7 +186,18 @@ struct RecordingUXTests {
         try await settle()
         let scroll = try #require(findScroll(host))
         func atBottom() -> Bool { scroll.contentView.bounds.maxY >= (scroll.documentView?.frame.height ?? 0) - 24 }
-        #expect(newestFirst || atBottom())
+        func waitForBottom() async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !atBottom() && ContinuousClock.now < deadline {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return atBottom()
+        }
+        if !newestFirst {
+            let landedAtBottom = try await waitForBottom()
+            #expect(landedAtBottom)
+        }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle()
@@ -182,17 +223,23 @@ struct RecordingUXTests {
         }
         #expect(presentation.transcript == expanded)
         #expect(presentation.partialYou == input.partial)
-        #expect(newestFirst ? abs(scroll.contentView.bounds.origin.y) < 1 : atBottom())
-        guard !newestFirst else { return }
+        if newestFirst {
+            #expect(abs(scroll.contentView.bounds.origin.y) < 1)
+            return
+        }
+        let returnedToBottom = try await waitForBottom()
+        #expect(returnedToBottom)
         // Resizing isn't scrolling away: the newest line stays in view and the next one follows.
         for size in [NSSize(width: width, height: 400), NSSize(width: 300, height: 250)] {
             window.setContentSize(size)
             try await settle()
-            #expect(atBottom())
+            let resizedAtBottom = try await waitForBottom()
+            #expect(resizedAtBottom)
             input.transcript += "\n[01:02] You: One more caption."
             try await settle()
             #expect(presentation.transcript == input.transcript)
-            #expect(atBottom())
+            let followedCaption = try await waitForBottom()
+            #expect(followedCaption)
         }
         // Even a small, slow scroll up leaves, and neither resizing within 24 pt nor a new caption pulls the reader back.
         for _ in 0..<10 {

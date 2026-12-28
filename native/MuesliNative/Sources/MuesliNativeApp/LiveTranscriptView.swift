@@ -221,6 +221,24 @@ enum LiveTranscriptScrollMove: Equatable {
     case up
     case down
     case unchanged
+
+    /// Classify a clip-view change while filtering out window resizes, sub-0.5 pt
+    /// SwiftUI rounding jitter, and LazyVStack height-shrink clamps at the bottom.
+    static func classify(
+        previousBounds: NSRect,
+        previousBottom: CGFloat,
+        currentBounds: NSRect,
+        currentBottom: CGFloat
+    ) -> LiveTranscriptScrollMove {
+        guard currentBounds.size == previousBounds.size else { return .unchanged }
+        if currentBounds.minY <= previousBounds.minY - 0.5 && currentBottom <= previousBottom - 0.5 {
+            return .up
+        }
+        if currentBounds.minY >= previousBounds.minY + 0.5 {
+            return .down
+        }
+        return .unchanged
+    }
 }
 
 struct LiveTranscriptView: View {
@@ -275,8 +293,8 @@ struct LiveTranscriptView: View {
                         LiveTranscriptScrollObserver { top, bottom, move in
                             var next = follow
                             let shouldRefresh = next.updateTop(newestFirst ? top : bottom, move: newestFirst ? nil : move)
-                            // Catch up on return, or when a resize moved the end out of view.
-                            let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -24)
+                            // Catch up on return, or when a resize/layout pass moved the end out of view.
+                            let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -4)
                             if next != follow { follow = next }
                             if catchUp { jumpToLatest(proxy) } else if shouldRefresh { refreshPresentation() }
                         }
@@ -340,7 +358,10 @@ struct LiveTranscriptView: View {
         refreshPresentation()
         guard !newestFirst else { return proxy.scrollTo(topID, anchor: .top) }
         // Wait for the refreshed rows to lay out; unanimated so the observer sees no midway offset.
-        DispatchQueue.main.async { proxy.scrollTo(bottomID, anchor: .bottom) }
+        DispatchQueue.main.async {
+            guard follow.isFollowing, !newestFirst else { return }
+            proxy.scrollTo(bottomID, anchor: .bottom)
+        }
     }
 }
 
@@ -364,48 +385,72 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
 
     final class ObserverView: NSView {
         var onScroll: ((CGFloat, CGFloat, LiveTranscriptScrollMove) -> Void)?
-        private var last = NSRect.zero
+        private var lastBounds = NSRect.zero
+        private var lastBottom: CGFloat = 0
         private weak var clip: NSClipView?
+        private weak var document: NSView?
         private var observation: NSObjectProtocol?
+        private var documentObservation: NSObjectProtocol?
 
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach() }
         override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach() }
 
         func attach() {
             let next = window == nil ? nil : enclosingScrollView?.contentView
-            guard next !== clip else { return }
-            if let observation { NotificationCenter.default.removeObserver(observation) }
-            observation = nil
-            clip = next
-            last = next?.bounds ?? .zero
-            guard let next else { return }
-            next.postsBoundsChangedNotifications = true
-            observation = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification, object: next, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.report() }
+            let nextDocument = next?.documentView
+            let clipChanged = next !== clip
+            let documentChanged = nextDocument !== document
+            guard clipChanged || documentChanged else { return }
+
+            if clipChanged {
+                if let observation { NotificationCenter.default.removeObserver(observation) }
+                observation = nil
+                clip = next
+                let bounds = next?.bounds ?? .zero
+                lastBounds = bounds
+                lastBottom = bounds.maxY - (nextDocument?.frame.height ?? 0)
+                if let next {
+                    next.postsBoundsChangedNotifications = true
+                    observation = NotificationCenter.default.addObserver(
+                        forName: NSView.boundsDidChangeNotification, object: next, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.report() }
+                    }
+                }
             }
-            report()
+
+            if documentChanged {
+                if let documentObservation { NotificationCenter.default.removeObserver(documentObservation) }
+                documentObservation = nil
+                document = nextDocument
+                if let nextDocument {
+                    nextDocument.postsFrameChangedNotifications = true
+                    documentObservation = NotificationCenter.default.addObserver(
+                        forName: NSView.frameDidChangeNotification, object: nextDocument, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.report() }
+                    }
+                }
+            }
+
+            if clip != nil {
+                report()
+            }
         }
 
         private func report() {
             guard let clip else { return }
             // Read now: the lazy feed can revise its estimated height before delivery.
-            let bounds = clip.bounds, bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
-            // A resize moves the origin too, and SwiftUI rounds it by under half a point.
-            let move: LiveTranscriptScrollMove
-            if bounds.size == last.size {
-                if bounds.minY <= last.minY - 0.5 {
-                    move = .up
-                } else if bounds.minY >= last.minY + 0.5 {
-                    move = .down
-                } else {
-                    move = .unchanged
-                }
-            } else {
-                move = .unchanged
-            }
-            last = bounds
+            let bounds = clip.bounds
+            let bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
+            let move = LiveTranscriptScrollMove.classify(
+                previousBounds: lastBounds,
+                previousBottom: lastBottom,
+                currentBounds: bounds,
+                currentBottom: bottom
+            )
+            lastBounds = bounds
+            lastBottom = bottom
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.clip === clip else { return }
@@ -416,6 +461,7 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
 
         deinit {
             if let observation { NotificationCenter.default.removeObserver(observation) }
+            if let documentObservation { NotificationCenter.default.removeObserver(documentObservation) }
         }
     }
 }
