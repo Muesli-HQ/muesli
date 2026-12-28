@@ -93,24 +93,31 @@ macho_uuids() {
 # Release binaries carry about 200 MB of symbols that users never need. Keep a
 # dSYM whose UUID matches the shipped binary, then strip. Without the dSYM a
 # user's crash report has no function names, so a mismatch fails the build.
+# Archives are named by UUID: rebuilding a version, or a failed build, never
+# removes the symbols of a binary that may already be on someone's Mac.
 archive_symbols_and_strip() {
   local built="$1" staged="$2" prebuilt_dsym="${3:-}"
-  local dsym="$DSYM_DIR/$(basename "$staged").dSYM"
+  local name uuids partial dsym
+  name="$(basename "$staged")"
+  uuids="$(macho_uuids "$staged")"
+  dsym="$DSYM_DIR/$name-${uuids//$'\n'/_}.dSYM"
+  partial="$DSYM_DIR/.partial-$name.dSYM"
 
-  rm -rf "${dsym:?}"
   mkdir -p "$DSYM_DIR"
+  rm -rf "${partial:?}"
   if [[ -n "$prebuilt_dsym" && -d "$prebuilt_dsym" ]]; then
-    ditto "$prebuilt_dsym" "$dsym"
+    ditto "$prebuilt_dsym" "$partial"
   else
-    xcrun dsymutil "$built" -o "$dsym"
+    xcrun dsymutil "$built" -o "$partial"
   fi
 
-  local expected
-  expected="$(macho_uuids "$staged")"
-  if [[ -z "$expected" || "$expected" != "$(macho_uuids "$dsym")" ]]; then
-    echo "ERROR: debug symbols for $(basename "$staged") are missing or do not match; refusing to strip." >&2
+  if [[ -z "$uuids" || "$uuids" != "$(macho_uuids "$partial")" ]]; then
+    rm -rf "${partial:?}"
+    echo "ERROR: debug symbols for $name are missing or do not match; refusing to strip." >&2
     exit 1
   fi
+  rm -rf "${dsym:?}"
+  mv "$partial" "$dsym"
   xcrun strip -rSTx "$staged"
 }
 

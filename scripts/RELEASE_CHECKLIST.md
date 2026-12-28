@@ -52,6 +52,7 @@ If launch fails with `No matching profile found`, the embedded profile, bundle I
 - [ ] App installed to `/Applications/Muesli.app`
 - [ ] Keep `dist-native/dSYMs/Muesli-<version>/` somewhere permanent before removing the checkout
   - Release binaries are stripped, so crash reports show function names only with these symbols
+  - Each build adds its own symbols, named by UUID (about 1 GB). Delete only those of builds nobody has installed
 - [ ] Verify signature: `codesign -dvvv /Applications/Muesli.app 2>&1 | grep "Authority"`
   - Must show `Developer ID Application: Pranav Hari Guruvayurappan (58W55QJ567)`
 - [ ] Verify effective entitlements:
