@@ -238,18 +238,46 @@ struct SpeechEngineMemoryTests {
         await app.coordinator.testingAgeEngines(by: SpeechEngineReleasePolicy.selectedIdleTime)
         await app.coordinator.memoryPressureChanged(to: .critical)
         #expect(!app.engines.isUnifiedLoaded)
-        let failed = AsyncStream<Void>.makeStream()
-        let session = try app.coordinator.makeBufferedTranscriptionSession(
-            backend: .parakeetUnified, whisperLanguage: .auto, parakeetLanguage: .auto, onUpdate: { _ in },
-            onFailure: { error in
-                // The stub cannot decode, but it must be the model that fails, not a missing one.
-                #expect(!(error is ParakeetUnifiedTranscriber.TranscriberError))
-                failed.continuation.finish()
-            })
-        session.enqueue([Float](repeating: 0.25, count: 32_000))
-        for await _ in failed.stream {}
-        session.cancel()
+        try await app.previewUnified()
         #expect(app.engines.loads == ["unified", "unified"])
+    }
+
+    @Test("Live text counts as using its model")
+    func previewCountsAsUse() async throws {
+        let app = TestApp(dictation: .parakeetUnified, meeting: .parakeetUnified)
+        try await app.prepare(.parakeetUnified)
+        await app.coordinator.testingAgeEngines(by: SpeechEngineReleasePolicy.selectedIdleTime)
+        try await app.previewUnified()
+        await app.coordinator.memoryPressureChanged(to: .critical)
+        #expect(app.engines.isUnifiedLoaded, "Used a moment ago")
+
+        await app.coordinator.testingAgeEngines(by: SpeechEngineReleasePolicy.selectedIdleTime)
+        await app.coordinator.releaseIdleEngines()
+        #expect(!app.engines.isUnifiedLoaded)
+        try await app.previewUnified()
+        #expect(app.engines.isUnifiedLoaded)
+        app.select(dictation: .phonon25, meeting: .phonon25)
+        try await app.prepare(.phonon25)
+        #expect(!app.engines.isUnifiedLoaded, "A model that live text reloaded still goes on a switch")
+    }
+
+    @Test("A recording that starts during a release keeps the remaining selected models")
+    func recordingStartsDuringRelease() async throws {
+        let engines = Engines()
+        let coordinator = engines.makeCoordinator(roles: {
+            var config = AppConfig()
+            config.onboardingUseCase = OnboardingUseCase.dictationAndMeetings.rawValue
+            return SpeechModelRoles(config: config, dictation: .parakeetUnified, isDictationHosted: false, meeting: .phonon25)
+        }, foregroundActivity: {
+            // Recording starts once the first engine has been released.
+            engines.isUnifiedLoaded != engines.isPhononLoaded
+        })
+        for backend in [BackendOption.parakeetUnified, .phonon25] {
+            try await coordinator.preloadRequired(backend: backend, includeMeetingHelpers: false)
+        }
+        await coordinator.testingAgeEngines(by: SpeechEngineReleasePolicy.selectedIdleTime)
+        await coordinator.memoryPressureChanged(to: .critical)
+        #expect(engines.isUnifiedLoaded != engines.isPhononLoaded)
     }
 
     @Test("A warning keeps selected models; critical frees them only when long idle and nothing records")
@@ -391,6 +419,21 @@ private final class TestApp: Sendable {
     func prepare(_ backend: BackendOption, preserveActiveDictationModels: Bool = false) async throws {
         try await coordinator.preloadRequired(backend: backend, includeMeetingHelpers: false,
             preserveActiveDictationModels: preserveActiveDictationModels)
+    }
+
+    /// Runs one live text decode with Parakeet Unified. The stub cannot decode, but it must be the model that
+    /// fails, not a missing one.
+    func previewUnified() async throws {
+        let failed = AsyncStream<Void>.makeStream()
+        let session = try coordinator.makeBufferedTranscriptionSession(
+            backend: .parakeetUnified, whisperLanguage: .auto, parakeetLanguage: .auto, onUpdate: { _ in },
+            onFailure: { error in
+                #expect(!(error is ParakeetUnifiedTranscriber.TranscriberError))
+                failed.continuation.finish()
+            })
+        session.enqueue([Float](repeating: 0.25, count: 32_000))
+        for await _ in failed.stream {}
+        session.cancel()
     }
 }
 

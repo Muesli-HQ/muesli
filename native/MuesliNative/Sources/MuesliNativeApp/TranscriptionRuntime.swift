@@ -303,30 +303,36 @@ actor TranscriptionCoordinator {
                 ).text
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
+        // The engines decode live text themselves, so count it as a use here.
+        @Sendable func counted<T: Sendable>(
+            _ decode: @escaping @Sendable ([Float]) async throws -> T
+        ) -> @Sendable ([Float]) async throws -> T {
+            { samples in try await self.using(backend.speechEngine) { try await decode(samples) } }
+        }
         if backend.backend == "medasr" {
             let transcriber = medASRTranscriber
-            return BufferedTranscriptionSession(decode: { samples in
+            return BufferedTranscriptionSession(decode: counted { samples in
                 try await transcriber.transcribePreview(samples: samples, requiresWordTimings: true)
-            }, decodeWithoutTimings: { samples in
+            }, decodeWithoutTimings: counted { samples in
                 try await transcriber.transcribePreview(samples: samples, requiresWordTimings: false).text
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "sensevoice" {
             let transcriber = senseVoiceTranscriber
-            return BufferedTranscriptionSession(decodeWithoutTimings: { samples in
+            return BufferedTranscriptionSession(decodeWithoutTimings: counted { samples in
                 try await transcriber.transcribePreview(samples: samples)
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
         }
         if backend.backend == "cohere" {
             let model = CohereTranscribeModel.resolved(backend.model)
-            return BufferedTranscriptionSession(configuration: .cohere, decode: { samples in
+            return BufferedTranscriptionSession(configuration: .cohere, decode: counted { samples in
                 try await self.transcribeBufferedCohere(
                     samples: samples,
                     model: model,
                     language: cohereLanguage,
                     requiresWordTimings: true
                 )
-            }, decodeWithoutTimings: { samples in
+            }, decodeWithoutTimings: counted { samples in
                 try await self.transcribeBufferedCohere(
                     samples: samples,
                     model: model,
@@ -337,7 +343,7 @@ actor TranscriptionCoordinator {
         }
         if backend.backend == "bodhan" {
             let metadata = BodhanPreviewMetadata()
-            return BufferedTranscriptionSession(decodeWithoutTimings: { samples in
+            return BufferedTranscriptionSession(decodeWithoutTimings: counted { samples in
                 try await self.transcribeBufferedBodhan(samples: samples, modelID: backend.model,
                     language: bodhanLanguage, outputMode: bodhanOutputMode,
                     onLanguageSample: { metadata.append($0) })
@@ -348,11 +354,11 @@ actor TranscriptionCoordinator {
         if backend.backend == "whisper" {
             let transcriber = whisperTranscriber
             let expectedModel = backend.model
-            return BufferedTranscriptionSession(configuration: .whisper, decode: { samples in
+            return BufferedTranscriptionSession(configuration: .whisper, decode: counted { samples in
                 try await transcriber.transcribePreview(
                     samples: samples, language: whisperLanguage, expectedModel: expectedModel
                 )
-            }, decodeWithoutTimings: { samples in
+            }, decodeWithoutTimings: counted { samples in
                 try await transcriber.transcribePreview(
                     samples: samples, language: whisperLanguage, expectedModel: expectedModel,
                     requiresWordTimings: false
@@ -362,10 +368,10 @@ actor TranscriptionCoordinator {
         if backend == .parakeetUnified {
             let transcriber = parakeetUnifiedTranscriber
             // Memory pressure may have released the model since it was prepared.
-            return BufferedTranscriptionSession(decode: { samples in
+            return BufferedTranscriptionSession(decode: counted { samples in
                 try await transcriber.loadModels(localOnly: true)
                 return try await transcriber.transcribePreview(samples: samples)
-            }, decodeWithoutTimings: { samples in
+            }, decodeWithoutTimings: counted { samples in
                 try await transcriber.loadModels(localOnly: true)
                 return try await transcriber.transcribePreview(samples: samples, requiresWordTimings: false).text
             }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
@@ -373,12 +379,12 @@ actor TranscriptionCoordinator {
         let transcriber = fluidTranscriber
         let expectedModelID = backend.model
         let version = FluidAudioModel.version(for: expectedModelID)
-        return BufferedTranscriptionSession(decode: { samples in
+        return BufferedTranscriptionSession(decode: counted { samples in
             try await transcriber.transcribePreview(
                 samples: samples, language: parakeetLanguage == .auto ? nil : parakeetLanguage.rawValue,
                 expectedVersion: version, expectedModelID: expectedModelID
             )
-        }, decodeWithoutTimings: { samples in
+        }, decodeWithoutTimings: counted { samples in
             try await transcriber.transcribePreview(
                 samples: samples, language: parakeetLanguage == .auto ? nil : parakeetLanguage.rawValue,
                 expectedVersion: version, expectedModelID: expectedModelID, requiresWordTimings: false
@@ -1310,6 +1316,12 @@ actor TranscriptionCoordinator {
         scheduleIdleRelease()
     }
 
+    private func using<T: Sendable>(_ engine: String, _ operation: @Sendable () async throws -> T) async rethrows -> T {
+        beginUse(of: engine)
+        defer { endUse(of: engine) }
+        return try await operation()
+    }
+
     private func noteUse(of engine: String) {
         if Self.releasableEngines.contains(engine) { engineLastUse[engine] = .now }
     }
@@ -1340,7 +1352,6 @@ actor TranscriptionCoordinator {
     /// Never call this while holding a model reservation: it waits for those of other engines.
     func releaseIdleEngines(before next: BackendOption? = nil, settingsChanged: Bool = false) async {
         guard let roles = await speechModelRoles?() else { return }
-        let isForegroundActive = await foregroundActivity()
         var idleTimes = engineLastUse.mapValues { ContinuousClock.now - $0 }
         if #available(macOS 15, *) {
             // Cleanup, Quill and chat share these engines, so only the engines know when they were last used.
@@ -1352,6 +1363,8 @@ actor TranscriptionCoordinator {
         var releasedSelected = false
         for (engine, idle) in idleTimes where engine != next?.speechEngine {
             let role = roles.role(of: engine)
+            // Asked each time: a recording can start while another engine is being released.
+            let isForegroundActive = await foregroundActivity()
             if SpeechEngineReleasePolicy.shouldRelease(
                 role, inUse: enginesInUse[engine] != nil, idle: idle, pressure: memoryPressure,
                 isSwitchingModel: next != nil || settingsChanged, isBusy: isForegroundActive || !enginesInUse.isEmpty
