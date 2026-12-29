@@ -677,7 +677,8 @@ public final class Engine: ChunkModel {
         let written = prompt.count..<Self.tokensWritten(st, maxLen: maxLen)
         let ids = written.map { Int(tok[$0]) }
         let probs = confidence ? Array(UnsafeBufferPointer(start: beamState!.probsBuf.contents().assumingMemoryBound(to: Float.self), count: maxLen)[written]) : []
-        return (ids, probs, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        let hitCap = ids.count >= maxSteps && ids.last != cfg.eos
+        return (ids, probs, cb, encodedSteps, cpuEncode, hitCap)
     }
 
     /// The prompt and the tokens decoded after it, from the decoder state. A step that ends the text leaves the position
