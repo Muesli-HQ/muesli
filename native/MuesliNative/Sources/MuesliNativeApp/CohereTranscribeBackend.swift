@@ -1351,10 +1351,7 @@ private final class CohereV2MetalEngine {
 
         let rawText: String
         let words: [SpeechSegment]?
-        // CohereMetal's word-level aligner splits on spaces and explicitly rejects "zh" and "ja".
-        // Fall back to untimed transcription for CJK so meetings and timed callers still succeed.
-        let supportsMetalTimestamps = langCode != "zh" && langCode != "ja"
-        if wordTiming && supportsMetalTimestamps {
+        if wordTiming {
             let timed = try engine.transcribe(samples, mode: metalMode, language: langCode, timestamps: true)
             rawText = CohereTranscribeUtils.cleanTranscript(timed.text)
             let mapped = timed.words.map { SpeechSegment(start: $0.start, end: $0.end, text: $0.text) }

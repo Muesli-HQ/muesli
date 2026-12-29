@@ -1,8 +1,7 @@
-// The word timestamp heads (Alignment.swift): the small kernels around their matrix multiplies, which run on the
+// The word timestamp heads (AlignmentHeads.swift): the small kernels around their matrix multiplies, which run on the
 // engine's `gemm` (Kernels.metal). Compiled only when timestamps are first asked for.
 //
-//   - word timestamp (CTC) head: logits = W · h8 per encoder frame (gemm), then each frame's log-sum-exp (align_lse),
-//     so the CPU reads only the classes it aligns.
+//   - word timestamp (CTC) head: gemm on the selected rows of W and the captured h8.
 //   - word boundary head, per spectrogram frame (10 ms), as transformers' CohereAsrV2AlignmentHead:
 //       h = enc_proj(h18)[f / 8] + sub[f % 8] + mel_proj(normalized mel)       (align_expand, align_mel_cols + gemm)
 //       4x: h += pw(gelu(conv_d(groupnorm(h))))                               (align_stats*, align_norm_cols + gemm,
@@ -20,39 +19,6 @@ kernel void align_capture(device const float4 *x [[buffer(0)]],
                           uint i [[thread_position_in_grid]])
 {
     if (i < n4) y[i] = half4(x[i]);
-}
-
-// lse[row] = log(sum(exp(logits[row, :C]))), one threadgroup per row.
-kernel void align_lse(device const float *logits [[buffer(0)]],
-                      device float *lse [[buffer(1)]],
-                      constant int &C [[buffer(2)]],
-                      uint row [[threadgroup_position_in_grid]],
-                      uint tid [[thread_position_in_threadgroup]],
-                      uint tpg [[threads_per_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]])
-{
-    threadgroup float part[32];
-    device const float *r = logits + (ulong)row * C;
-    float m = -INFINITY;
-    for (int c = tid; c < C; c += tpg) m = max(m, r[c]);
-    m = simd_max(m);
-    if (lane == 0) part[sg] = m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint nsg = (tpg + 31) / 32;
-    m = part[0];
-    for (uint g = 1; g < nsg; ++g) m = max(m, part[g]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float s = 0;
-    for (int c = tid; c < C; c += tpg) s += precise::exp(r[c] - m);
-    s = simd_sum(s);
-    if (lane == 0) part[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float total = 0;
-        for (uint g = 0; g < nsg; ++g) total += part[g];
-        lse[row] = m + precise::log(total);
-    }
 }
 
 // h[f, c] = e[f / 8, c] + sub[f % 8, c]: the encoder projection spread over the spectrogram frames (the mel
