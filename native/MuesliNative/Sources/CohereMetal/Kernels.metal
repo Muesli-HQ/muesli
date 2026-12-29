@@ -240,6 +240,10 @@ template [[host_name("gemm_q8_8x64_4")]] kernel void gemm_q8<8, 64, 4>(device co
     device const float *, device void *, constant GemmParams &, device const float *, uint2);
 template [[host_name("gemm_q8_8x128_4")]] kernel void gemm_q8<8, 128, 4>(device const half *, device const int8_t *,
     device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_16x16_1")]] kernel void gemm_q8<16, 16, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
+template [[host_name("gemm_q8_32x16_1")]] kernel void gemm_q8<32, 16, 1>(device const half *, device const int8_t *,
+    device const float *, device void *, constant GemmParams &, device const float *, uint2);
 template [[host_name("gemm_q8_16x32_1")]] kernel void gemm_q8<16, 32, 1>(device const half *, device const int8_t *,
     device const float *, device void *, constant GemmParams &, device const float *, uint2);
 template [[host_name("gemm_q8_16x64_2")]] kernel void gemm_q8<16, 64, 2>(device const half *, device const int8_t *,
@@ -497,26 +501,28 @@ struct NormParams {
     float eps;
 };
 
-kernel void rmsnorm_rows(device const float *x [[buffer(0)]],
-                         device const float *w [[buffer(1)]],
-                         device half *y [[buffer(2)]],
-                         constant NormParams &p [[buffer(3)]],
-                         uint row [[threadgroup_position_in_grid]],
-                         uint tid [[thread_position_in_threadgroup]],
-                         uint tpg [[threads_per_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]])
+// Specialize separately so Nano keeps its three-vector register footprint.
+template <int Vectors>
+kernel void rmsnorm_rows_t(device const float *x [[buffer(0)]],
+                           device const float *w [[buffer(1)]],
+                           device half *y [[buffer(2)]],
+                           constant NormParams &p [[buffer(3)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           uint tpg [[threads_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]])
 {
     const int D4 = p.D >> 2;
     device const float4 *xr4 = (device const float4 *)(x + row * p.D);
     device const float4 *w4 = (device const float4 *)w;
     device half4 *yr4 = (device half4 *)(y + row * p.D);
-    if (tpg == 64 && D4 == 192) {
+    if (tpg == 64 && D4 == 64 * Vectors) {
         threadgroup float part[2];
-        float4 xv[3];
+        float4 xv[Vectors];
         float ss = 0;
         _Pragma("unroll")
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < Vectors; ++i) {
             xv[i] = xr4[tid + 64 * i];
             ss += dot(xv[i], xv[i]);
         }
@@ -525,7 +531,7 @@ kernel void rmsnorm_rows(device const float *x [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float r = rsqrt((part[0] + part[1]) / p.D + p.eps);
         _Pragma("unroll")
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < Vectors; ++i) {
             const int idx = tid + 64 * i;
             yr4[idx] = half4(xv[i] * (r * w4[idx]));
         }
@@ -549,6 +555,11 @@ kernel void rmsnorm_rows(device const float *x [[buffer(0)]],
     const float r = rsqrt(part[0] / p.D + p.eps);
     for (int i = tid; i < D4; i += tpg) yr4[i] = half4(xr4[i] * (r * w4[i]));
 }
+
+template [[host_name("rmsnorm_rows")]] kernel void rmsnorm_rows_t<3>(
+    device const float *, device const float *, device half *, constant NormParams &, uint, uint, uint, uint, uint);
+template [[host_name("rmsnorm_rows1280")]] kernel void rmsnorm_rows_t<5>(
+    device const float *, device const float *, device half *, constant NormParams &, uint, uint, uint, uint, uint);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Matrix-vector products for the decoder: y[v][N] = W[N, K] · x[v][K] for the M (<= NV) rows v of a step, over quantised
@@ -1537,17 +1548,16 @@ kernel void sub_conv0(device const float *mel [[buffer(0)]],
                       device const float *w [[buffer(1)]],
                       device const float *b [[buffer(2)]],
                       device half *y [[buffer(3)]],
-                      constant int2 &dims [[buffer(4)]],  // (T, T1)
+                      constant int2 &dims [[buffer(4)]],  // (T, first T1 row)
                       device const float2 *stats [[buffer(5)]],
                       uint3 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]])
 {
     const int c = tid, f0 = tg.y * 4, t = tg.z;
-    if (t >= dims.y) return;
     threadgroup float patch[3][9];
     if (tid < 27) {
         const int dt = tid / 9, df = tid % 9;
-        const int ti = 2 * t + dt - 1, fi = 2 * f0 + df - 1;
+        const int ti = 2 * (t + dims.y) + dt - 1, fi = 2 * f0 + df - 1;
         patch[dt][df] = (ti >= 0 && ti < dims.x && fi >= 0 && fi < 128)
             ? (mel[ti * 128 + fi] - stats[fi].x) * stats[fi].y : 0.0f;
     }
@@ -1571,12 +1581,12 @@ kernel void sub_conv0(device const float *mel [[buffer(0)]],
 
 // Depthwise 3x3 stride-2 conv (weights [9][256]), no activation (pointwise conv after it applies SiLU).
 // Each thread computes 4 frequency outputs to reuse weights and overlapping input columns.
-// x: half [Ti][Fi][256] -> y: half [To][Fi/2][256]. dims = (Ti, To, Fi).
+// x: half [Ti][Fi][256] -> y: half [To][Fi/2][256]. dims = (Ti, To, Fi, left time padding).
 kernel void sub_dw(device const half *x [[buffer(0)]],
                    device const float *w [[buffer(1)]],
                    device const float *b [[buffer(2)]],
                    device half *y [[buffer(3)]],
-                   constant int3 &dims [[buffer(4)]],
+                   constant int4 &dims [[buffer(4)]],
                    uint3 tg [[threadgroup_position_in_grid]],
                    uint tid [[thread_index_in_threadgroup]])
 {
@@ -1590,7 +1600,7 @@ kernel void sub_dw(device const half *x [[buffer(0)]],
     float acc[4] = { bc, bc, bc, bc };
     _Pragma("unroll")
     for (int dt = 0; dt < 3; ++dt) {
-        const int ti = 2 * t + dt - 1;
+        const int ti = 2 * t + dt - dims.w;
         if (ti < 0 || ti >= Ti) continue;
         float row[9];
         _Pragma("unroll")
@@ -2098,6 +2108,89 @@ kernel void dec_next_margin(device const float *logits [[buffer(0)]],
             if (isWord[i1] != 0 && m < margins[0]) margins[0] = m;
             next = i1;
             finished = i1 == st->eos || pos + 2 >= st->maxLen;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (finished) {
+        if (tid == 0) st->done = 1;
+        if (int(tid) < numIndirect) indirectArgs[tid] = { 0, 0, 0 };
+        return;
+    }
+    ((device float4 *)x)[tid] = float4(((device const half4 *)(E + next * 1024))[tid]);
+    if (tid == 0) st->pos = pos + 1;
+}
+
+// For word confidence: the best token, as dec_next picks it, and its softmax probability over the whole vocabulary,
+// probs[pos + 1] = 1 / sum_i exp(logits[i] - max).
+kernel void dec_next_prob(device const float *logits [[buffer(0)]],
+                          device int *tokens [[buffer(1)]],
+                          device DecState *st [[buffer(2)]],
+                          constant int &vocab [[buffer(3)]],
+                          device const half *E [[buffer(4)]],
+                          device float *x [[buffer(5)]],
+                          device DispatchIndirectArgs *indirectArgs [[buffer(6)]],
+                          constant int &numIndirect [[buffer(7)]],
+                          device float *probs [[buffer(8)]],
+                          uint tid [[thread_position_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (st->done) return;
+    threadgroup float bv[8], sv[8];
+    threadgroup int bi[8];
+    threadgroup float maxVal;
+    threadgroup int next, finished = 0;
+    const int pos = st->pos;
+    float best = -INFINITY;
+    int idx = 0x7FFFFFFF;
+    for (int i = int(tid); i < vocab; i += 256) {
+        const float v = logits[i];
+        if (v > best || (v == best && i < idx)) { best = v; idx = i; }
+    }
+    _Pragma("unroll")
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = simd_shuffle_down(best, off);
+        const int oi = simd_shuffle_down(idx, off);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    if (lane == 0) { bv[sg] = best; bi[sg] = idx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        best = lane < 8 ? bv[lane] : -INFINITY;
+        idx = lane < 8 ? bi[lane] : 0x7FFFFFFF;
+        _Pragma("unroll")
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_down(best, off);
+            const int oi = simd_shuffle_down(idx, off);
+            if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+        }
+        if (lane == 0) {
+            maxVal = best;
+            tokens[pos + 1] = idx;
+            next = idx;
+            finished = idx == st->eos || pos + 2 >= st->maxLen;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m = maxVal;
+    float sumExp = 0.0f;
+    for (int i = int(tid); i < vocab; i += 256) {
+        sumExp += exp(logits[i] - m);
+    }
+    _Pragma("unroll")
+    for (int off = 16; off > 0; off >>= 1) {
+        sumExp += simd_shuffle_down(sumExp, off);
+    }
+    if (lane == 0) sv[sg] = sumExp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = lane < 8 ? sv[lane] : 0.0f;
+        _Pragma("unroll")
+        for (int off = 4; off > 0; off >>= 1) {
+            total += simd_shuffle_down(total, off);
+        }
+        if (lane == 0) {
+            probs[pos + 1] = total > 0.0f ? (1.0f / total) : 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -5,13 +5,14 @@ import Foundation
 /// are force-aligned on the word timestamp head's frames (torchaudio's `forced_align`, ported exactly, ties included),
 /// and a dynamic program then moves each word's start and end to the word boundary head's best 10 ms frames near them.
 enum WordTimes {
-    /// One chunk's words: (text, start frame, end frame) on the spectrogram frames (10 ms), and what went wrong, if
-    /// anything (as transformers' `alignment_error`).
-    static func align(text: String, tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int)
-        -> (words: [(text: String, start: Int, end: Int)], error: String?)
+    /// One chunk's words: (place in `words`, text, start frame, end frame) on the spectrogram frames (10 ms), and what
+    /// went wrong, if anything (as transformers' `alignment_error`).
+    static func align(words: [String], tokenizer: AlignmentTokenizer, heads: AlignmentHeads, T: Int, T3: Int,
+                      scoreCTC: ([Int]) throws -> Void) throws
+        -> (words: [(index: Int, text: String, start: Int, end: Int)], error: String?)
     {
         let cfg = heads.config
-        let words = splitWords(text).map { ($0, tokenizer.labels($0)) }
+        let words = words.map { ($0, tokenizer.labels($0)) }
         let labels = words.flatMap(\.1)
         if labels.isEmpty { return ([], nil) }
         let repeats = zip(labels, labels.dropFirst()).filter { $0 == $1 }.count
@@ -20,35 +21,29 @@ enum WordTimes {
             return ([], "\(T3) frames are too few for \(labels.count) CTC labels with \(repeats) adjacent repeats, even with each frame split in two.")
         }
 
-        // log-probabilities of just the classes aligned (the labels and the blank), per frame
+        // Every path visits each frame once. Subtracting its log-sum-exp would shift every path by the
+        // same amount, and only the path (no absolute CTC score) is used for timestamps or errors.
+        guard tokenizer.blank == cfg.blank else { throw EngineError.badModel("CTC head and tokenizer disagree on blank") }
         var classes = Array(Set(labels)).sorted()
         classes.append(cfg.blank)
+        try scoreCTC(classes)
         let column = Dictionary(uniqueKeysWithValues: classes.enumerated().map { ($1, $0) })
         let nc = classes.count, frames = T3 * split
-        var lp = [Float](repeating: 0, count: frames * nc)
-        let logits = heads.logits.contents().assumingMemoryBound(to: Float.self)
-        let lse = heads.lse.contents().assumingMemoryBound(to: Float.self)
-        for t in 0..<T3 {
-            let row = logits + t * cfg.classes
-            for (j, c) in classes.enumerated() {
-                let v = row[c] - lse[t]
-                for s in 0..<split { lp[(t * split + s) * nc + j] = v }
-            }
-        }
-        let path = forcedAlign(lp, frames: frames, classes: nc, targets: labels.map { column[$0]! }, blank: nc - 1)
+        let logits = UnsafeBufferPointer(start: heads.logits.contents().assumingMemoryBound(to: Float.self), count: T3 * nc)
+        let path = forcedAlign(logits, frames: frames, classes: nc, targets: labels.map { column[$0]! }, blank: nc - 1, split: split)
         let step = cfg.subsampling / split
         var spans = mergeTokens(path, blank: nc - 1).map { ($0.start * step, $0.end * step) }[...]
 
         // each word: its first label's start and its last label's end (words without labels, such as punctuation, are left out)
-        var wordSpans: [(text: String, start: Int, end: Int)] = []
-        for (word, wordLabels) in words where !wordLabels.isEmpty {
+        var wordSpans: [(index: Int, text: String, start: Int, end: Int)] = []
+        for (index, (word, wordLabels)) in words.enumerated() where !wordLabels.isEmpty {
             let first = spans.first!
             spans = spans.dropFirst(wordLabels.count - 1)
-            wordSpans.append((word, first.0, spans.first!.1))
+            wordSpans.append((index, word, first.0, spans.first!.1))
             spans = spans.dropFirst()
         }
         // the head's last frame can pass the end of the audio
-        let ctcTimed = wordSpans.map { ($0.text, $0.start, min($0.end, T)) }
+        let ctcTimed = wordSpans.map { ($0.index, $0.text, $0.start, min($0.end, T)) }
 
         // log-sigmoid scores of a word starting and ending at each spectrogram frame, plus a repeated last position
         // where the last word can end
@@ -68,7 +63,7 @@ enum WordTimes {
                 + "`word_boundary_min_duration_frames=\(cfg.min_duration)` and `word_boundary_window_frames=\(cfg.window)`; "
                 + "the words keep the word timestamp head's times.")
         }
-        return (zip(wordSpans, placed).map { ($0.text, $1.0, $1.1) }, nil)
+        return (zip(wordSpans, placed).map { ($0.index, $0.text, $1.0, $1.1) }, nil)
     }
 
     /// The words to time, as transformers splits the tokenizer's normalized text: at every space (tabs and line breaks
@@ -78,11 +73,33 @@ enum WordTimes {
         text.precomposedStringWithCompatibilityMapping.split(whereSeparator: \.isWhitespace).map(String.init)
     }
 
+    /// Whether a transcript is timed token by token instead of splitting it at spaces, as transformers decides it:
+    /// Chinese and Japanese always, and with "auto" (the model doesn't say which language it heard) a text whose
+    /// letters are mostly Chinese characters or kana.
+    static func isTimedByToken(_ text: String, language: String) -> Bool {
+        guard language == "auto" else { return language == "zh" || language == "ja" }
+        var letters = 0, unspaced = 0
+        for s in text.unicodeScalars {
+            switch s.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: letters += 1
+            default: continue
+            }
+            switch s.value {
+            case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x20000...0x2A6DF, 0x2A700...0x2CEAF, 0xF900...0xFAFF, 0x2F800...0x2FA1F,  // Chinese characters
+                 0x3040...0x30FF, 0x31F0...0x31FF, 0xFF66...0xFF9F: unspaced += 1  // kana
+            default: break
+            }
+        }
+        return 2 * unspaced > letters
+    }
+
     static func logSigmoid(_ x: Double) -> Double { min(x, 0) - log1p(exp(-abs(x))) }
 
-    /// torchaudio's `forced_align` (CPU): the most likely CTC path of `targets` through `lp` [frames, classes] (log
-    /// probabilities), as the class of each frame. Ties go the way torchaudio's go. Needs frames >= labels + repeats.
-    static func forcedAlign(_ lp: [Float], frames T: Int, classes C: Int, targets: [Int], blank: Int) -> [Int] {
+    /// torchaudio's `forced_align` (CPU), ties included. Each row of scores supplies `split` consecutive
+    /// frames without duplicating the matrix. Needs frames >= labels + repeats.
+    static func forcedAlign<Scores: RandomAccessCollection>(_ lp: Scores, frames T: Int, classes C: Int, targets: [Int],
+                                                            blank: Int, split: Int = 1) -> [Int]
+        where Scores.Element == Float, Scores.Index == Int {
         let L = targets.count, S = 2 * L + 1
         var alphas = [[Float]](repeating: [Float](repeating: -.infinity, count: S), count: 2)
         var back = [Int8](repeating: -1, count: T * S)
@@ -91,7 +108,7 @@ enum WordTimes {
         var start = T - (L + R) > 0 ? 0 : 1
         var end = S == 1 ? 1 : 2
         for i in start..<end {
-            alphas[0][i] = lp[i % 2 == 0 ? blank : targets[i / 2]]
+            alphas[0][i] = lp[lp.startIndex + (i % 2 == 0 ? blank : targets[i / 2])]
         }
         for t in 1..<T {
             if T - t <= L + R {
@@ -105,7 +122,7 @@ enum WordTimes {
             var startLoop = start
             let cur = t % 2, prev = 1 - cur
             for j in 0..<S { alphas[cur][j] = -.infinity }
-            let row = t * C
+            let row = lp.startIndex + (t / split) * C
             if start == 0 {
                 alphas[cur][0] = alphas[prev][0] + lp[row + blank]
                 back[t * S] = 0
@@ -285,7 +302,7 @@ final class AlignmentTokenizer {
             .precomposedStringWithCompatibilityMapping
         if text.isEmpty { return [] }
         text = "\u{2581}" + text.replacingOccurrences(of: " ", with: "\u{2581}")
-        return bpe(text).filter { $0 != blank }
+        return encode(text).filter { $0 != blank }
     }
 
     /// `labels` for ASCII, where NFKC changes nothing, folding is lowercasing, and every character that isn't a letter,
@@ -306,12 +323,16 @@ final class AlignmentTokenizer {
         while b.first == 0x20 { b.removeFirst() }
         while b.last == 0x20 { b.removeLast() }
         if b.isEmpty { return [] }
-        return bpe("\u{2581}" + String(decoding: b, as: UTF8.self).replacingOccurrences(of: " ", with: "\u{2581}")).filter { $0 != blank }
+        return encode("\u{2581}" + String(decoding: b, as: UTF8.self).replacingOccurrences(of: " ", with: "\u{2581}")).filter { $0 != blank }
+    }
+
+    private func encode(_ text: String) -> [Int] {
+        Self.bpe(text, vocab: vocab, unk: unk) { merges[UInt64($0) << 32 | UInt64($1)] }
     }
 
     /// Byte-fallback BPE over one string (the tokenizer has no pre-tokenizer): the lowest-ranked adjacent pair is merged
-    /// first, the leftmost among equals, as tokenizers' BPE does.
-    private func bpe(_ text: String) -> [Int] {
+    /// first, the leftmost among equals, as tokenizers' BPE does. `merge`: the rank and id of two ids' merge, if any.
+    static func bpe(_ text: String, vocab: [String: Int], unk: Int?, merge: (Int, Int) -> (rank: Int, id: Int)?) -> [Int] {
         var symbols: [Int] = []
         var pendingUnk = false
         for s in text.unicodeScalars {
@@ -332,7 +353,7 @@ final class AlignmentTokenizer {
         while symbols.count > 1 {
             var best: (rank: Int, pos: Int, id: Int)?
             for i in 0..<(symbols.count - 1) {
-                if let m = merges[UInt64(symbols[i]) << 32 | UInt64(symbols[i + 1])], best == nil || m.rank < best!.rank {
+                if let m = merge(symbols[i], symbols[i + 1]), best == nil || m.rank < best!.rank {
                     best = (m.rank, i, m.id)
                 }
             }

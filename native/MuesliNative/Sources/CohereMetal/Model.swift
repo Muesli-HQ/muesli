@@ -46,6 +46,15 @@ public final class Model {
                 prompts = ["en": flat]
             }
         }
+
+        /// The prompt for a language and mode. The server answers 422 to `.unsupported`.
+        func prompt(_ language: String, _ mode: Engine.Mode) throws -> [Int] {
+            guard let prompt = prompts[language]?[mode.rawValue] else {
+                let supported = prompts.keys.sorted().joined(separator: ", ")
+                throw EngineError.unsupported("unsupported language '\(language)' (this bundle was exported with: \(supported))")
+            }
+            return prompt
+        }
     }
 
     struct Entry: Decodable {
