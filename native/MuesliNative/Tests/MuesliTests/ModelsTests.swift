@@ -2176,6 +2176,21 @@ struct AppConfigTests {
         #expect(json["enable_dictation_ocr_context"] != nil)
         #expect(json["enable_live_streaming_partials"] != nil)
         #expect(json["show_meeting_transcript_on_indicator_hover"] != nil)
+        #expect(json["live_transcript_order"] != nil)
+    }
+
+    @Test("live transcript order defaults to oldest first and reads only known values")
+    func liveTranscriptOrderCoding() throws {
+        var config = AppConfig()
+        #expect(config.liveTranscriptOrder == .oldestFirst)
+        config.liveTranscriptOrder = .newestFirst
+        #expect(try JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(config)).liveTranscriptOrder == .newestFirst)
+        for (json, expected) in [("{}", LiveTranscriptOrder.oldestFirst),
+                                 (#"{"live_transcript_order":"newest_first"}"#, .newestFirst),
+                                 (#"{"live_transcript_order":"oldest_first"}"#, .oldestFirst),
+                                 (#"{"live_transcript_order":"sideways"}"#, .oldestFirst)] {
+            #expect(try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8)).liveTranscriptOrder == expected)
+        }
     }
 
     @Test("decodes screen context flags from snake_case")
