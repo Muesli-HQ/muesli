@@ -64,8 +64,10 @@ struct ModelsView: View {
     @State private var matchingModels: [ModelLanguageSearchResult] = []
     @State private var supportedAppleSpeechLanguages: [AppleSpeechLanguageOption] = []
     @State private var modelToDelete: BackendOption?
+    @State private var selectedMeetingTinyASRModel: String
     @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
+    @State private var selectedTinyASRModel: String
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
@@ -132,8 +134,10 @@ struct ModelsView: View {
 
         let active = appState.selectedBackend
         let meeting = appState.selectedMeetingTranscriptionBackend
+        _selectedMeetingTinyASRModel = State(initialValue: meeting.backend == "tinyasr" ? meeting.model : TinyASRLanguage.auto.modelID)
         _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
+        _selectedTinyASRModel = State(initialValue: active.backend == "tinyasr" ? active.model : TinyASRLanguage.auto.modelID)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
@@ -224,6 +228,7 @@ struct ModelsView: View {
             checkNemotron35Update()
         }
         .onChange(of: appState.selectedMeetingTranscriptionBackend.model) { _, model in
+            if BackendOption.tinyASRFamily.contains(where: { $0.model == model }) { selectedMeetingTinyASRModel = model }
             if BackendOption.nemotronFamily.contains(where: { $0.model == model }) { selectedNemotronModel = model }
         }
         .onChange(of: appState.selectedBackend.model) { _, _ in
@@ -505,6 +510,13 @@ struct ModelsView: View {
             modelCard(option: .phonon25, logo: logoForBackend(.phonon25))
         }
 
+        familyCard(
+            title: "TinyASR",
+            subtitle: "Auto Detect adds 4 MB to the shared 35 MB language pack. Deleting the pack removes all variants.",
+            selection: $selectedTinyASRModel,
+            options: BackendOption.tinyASRFamily
+        )
+
         if BackendOption.medASR.isCompatible() {
             modelCard(option: .medASR, logo: "google-logo")
         }
@@ -632,8 +644,14 @@ struct ModelsView: View {
     private var streamingSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
             let options = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
+            SettingsSectionHeading(title: "Final meeting transcripts")
+            familyCard(
+                title: "TinyASR",
+                subtitle: "Choose the spoken language. Deleting the shared pack removes all three languages for meetings and dictation.",
+                selection: $selectedMeetingTinyASRModel, options: BackendOption.tinyASRFamily,
+                forMeetings: true
+            )
             if !options.isEmpty {
-                SettingsSectionHeading(title: "Final meeting transcripts")
                 familyCard(
                     title: "Nemotron Family",
                     subtitle: "Choose Transcribe Lite for English speaker labels or Unified for multilingual meetings.",
@@ -652,6 +670,19 @@ struct ModelsView: View {
             .padding(.top, MuesliTheme.spacing8)
             .id(FeatureTourTarget.streamingModels.rawValue)
             .featureTourTarget(.streamingModels)
+
+            let meetingModel = appState.selectedMeetingTranscriptionBackend
+            if meetingModel.backend == "tinyasr", meetingModel.isDownloaded {
+                modelCard(
+                    option: meetingModel,
+                    isActive: appState.config.enableLiveStreamingPartials
+                        && appState.config.resolvedMeetingLiveCaptionBackend == .selectedModelBuffered,
+                    onSetActive: {
+                        controller.setSettingFromUI("live_transcript", value: MeetingLiveCaptionBackend.selectedModelBuffered.rawValue)
+                    },
+                    description: "Preview speech with your selected meeting model. The saved transcript is generated from the recording."
+                )
+            }
 
             if BackendOption.systemManaged.contains(.appleSpeechAnalyzer) {
                 let option = BackendOption.appleSpeechAnalyzer
@@ -1445,7 +1476,7 @@ struct ModelsView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(maxWidth: 220, alignment: .leading)
-                .disabled(incompatibilityReason != nil)
+                .disabled(incompatibilityReason != nil || (selectedOption.backend == "tinyasr" && isDownloading))
 
                 Text(selectedOption.sizeLabel)
                     .font(MuesliTheme.caption())
@@ -2509,7 +2540,11 @@ struct ModelsView: View {
                     guard downloadGenerations[option.model] == generation, !Task.isCancelled else { return }
                     withAnimation {
                         downloadingModels.remove(option.model)
-                        downloadedModels.insert(option.model)
+                        if option.backend == "tinyasr" {
+                            downloadedModels.formUnion(BackendOption.tinyASRFamily.filter(\.isDownloaded).map(\.model))
+                        } else {
+                            downloadedModels.insert(option.model)
+                        }
                         downloadProgress.removeValue(forKey: option.model)
                         downloadMessages.removeValue(forKey: option.model)
                         downloadSnapshots.removeValue(forKey: option.model)
@@ -2720,9 +2755,10 @@ struct ModelsView: View {
            appState.config.postProcessorGemmaModel == option.model {
             controller.selectPostProcessorBackend(.local)
         }
-        if appState.selectedBackend == option {
+        let removed = option.backend == "tinyasr" ? BackendOption.tinyASRFamily : [option]
+        if removed.contains(appState.selectedBackend) {
             let fallback = BackendOption.compatibleOptions().first {
-                $0.supportsDictation && $0 != option && downloadedModels.contains($0.model)
+                $0.supportsDictation && !removed.contains($0) && downloadedModels.contains($0.model)
             } ?? (option == .parakeetUnified ? .parakeetMultilingual : .parakeetUnified)
             controller.selectBackend(fallback)
         }
@@ -2738,7 +2774,8 @@ struct ModelsView: View {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
             var tokens: [ManagedASRModelDeletionToken] = []
-            for id in option.managedDownloadIDs {
+            let ids = option.backend == "tinyasr" ? TinyASRLanguage.auto.option.managedDownloadIDs : option.managedDownloadIDs
+            for id in ids {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
             do {
@@ -2752,8 +2789,8 @@ struct ModelsView: View {
                 }
                 try await deleteModelFiles(option)
                 await MainActor.run {
-                    _ = downloadedModels.remove(option.model)
-                    if appState.selectedMeetingTranscriptionBackend == option {
+                    downloadedModels.subtract(removed.map(\.model))
+                    if removed.contains(appState.selectedMeetingTranscriptionBackend) {
                         controller.refreshMeetingTranscriptionSelectionForAvailability()
                     }
                     downloadSnapshots.removeValue(forKey: option.model)
@@ -2784,6 +2821,7 @@ struct ModelsView: View {
             return
         }
         switch option.backend {
+        case "tinyasr": await controller.transcriptionCoordinator.unloadTinyASR()
         case "medasr":
             await controller.transcriptionCoordinator.unloadMedASRTranscriber()
         case "bodhan":
@@ -2816,6 +2854,9 @@ struct ModelsView: View {
             WhisperKitTranscriber.deleteModel(model)
         case "nemotron35":
             try removeItemIfPresent(at: Nemotron35ModelStore.cacheDirectory(fileManager: fm), fileManager: fm)
+        case "tinyasr":
+            try TinyASRBackend.detectorPlan().delete(fileManager: fm)
+            try TinyASRBackend.plan().delete(fileManager: fm)
         case "medasr":
             try MedASRModel.plan().delete(fileManager: fm)
         case "cohere":
@@ -2874,6 +2915,7 @@ struct ModelsView: View {
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }
+        if active.backend == "tinyasr" { selectedTinyASRModel = active.model }
         if BackendOption.whisperFamily.contains(active) {
             selectedWhisperModel = active.model
         }
@@ -2901,6 +2943,7 @@ struct ModelsView: View {
             return ManagedASRModelPlans.parakeetUnified().isAvailableLocally(fileManager: fm)
         case "qwen":
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
+        case "tinyasr": return TinyASRBackend.plans(for: option.model).allSatisfy { $0.isAvailableLocally(fileManager: fm) }
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":

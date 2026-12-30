@@ -125,6 +125,8 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let tinyASRFamily = TinyASRLanguage.allCases.map(\.option)
+
     static let medASR = BackendOption(
         backend: "medasr", model: MedASRModel.id,
         label: "MedASR", sizeLabel: "~212 MB",
@@ -266,12 +268,13 @@ struct BackendOption: Equatable {
             + nemotronFamily
             + standaloneFluidModels
             + [FluidCatalogModel.lfm.option, .phonon25, .medASR]
+            + tinyASRFamily
             + cohereFamily
             + streaming
             + bodhanFamily
             + experimental
         let onboardingDefault: BackendOption = .parakeetUnified
-        let onboarding = onboardingRecommended + onboardingLarger + onboardingOther
+        let onboarding = onboardingRecommended + tinyASRFamily + onboardingLarger + onboardingOther
 
         return Catalog(
             systemManaged: systemManaged,
@@ -362,6 +365,7 @@ struct BackendOption: Equatable {
             || Self.bodhanFamily.contains(self)
             || Self.cohereFamily.contains(self)
             || self == .phonon25
+            || Self.tinyASRFamily.contains(self)
             || self == .medASR
             || self == .senseVoiceSmall
             || self == FluidCatalogModel.unified.option
@@ -378,6 +382,7 @@ struct BackendOption: Equatable {
         if self == FluidCatalogModel.unified.option { return .nemotron }
         if self == FluidCatalogModel.barkClean.option { return .bark }
         if self == FluidCatalogModel.speechPro.option { return .fluid_speech }
+        if Self.tinyASRFamily.contains(self) { return .tinyasr }
         if self == .medASR { return .medasr }
         if self == .senseVoiceSmall { return .sensevoice }
         return .unknown
@@ -401,6 +406,7 @@ struct BackendOption: Equatable {
     }
 
     var managedDownloadIDs: [String] {
+        if backend == "tinyasr" { return TinyASRBackend.plans(for: model).map(\.modelID) }
         if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
         if backend == CohereTranscribeModel.backendID {
             return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
@@ -415,7 +421,7 @@ struct BackendOption: Equatable {
     }
 
     var supportsMeetingTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
+        Self.tinyASRFamily.contains(self) || Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
             || Self.muesliProASRFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
@@ -620,6 +626,7 @@ struct BackendOption: Equatable {
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
         case "nemotron35":
             return Nemotron35ModelStore.isModelDownloaded(fileManager: fm)
+        case "tinyasr": return TinyASRBackend.plans(for: model).allSatisfy { $0.isAvailableLocally(fileManager: fm) }
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":

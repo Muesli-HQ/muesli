@@ -204,7 +204,7 @@ struct BackendOptionTests {
 
     @Test("backend field is one of the known backends")
     func knownBackends() {
-        let known: Set<String> = ["muesli-pro-asr", "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
+        let known: Set<String> = ["muesli-pro-asr", "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "qwen", "nemotron35", "cohere", "medasr", "tinyasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech"]
         for option in BackendOption.all {
             #expect(known.contains(option.backend), "Unknown backend: \(option.backend)")
         }
@@ -699,7 +699,7 @@ struct BackendOptionTests {
         #expect(BackendOption.onboardingRecommended == [.parakeetUnified, .cohereTranscribeNano, .muesliLiteASR])
         #expect(BackendOption.onboardingLarger == [.cohereTranscribe, .muesliProASR])
         #expect(BackendOption.onboardingOther == [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual])
-        let groups = BackendOption.onboardingRecommended + BackendOption.onboardingLarger + BackendOption.onboardingOther
+        let groups = BackendOption.onboardingRecommended + BackendOption.tinyASRFamily + BackendOption.onboardingLarger + BackendOption.onboardingOther
         #expect(BackendOption.onboarding == groups.filter(BackendOption.all.contains))
         #expect(Set(groups.map(\.model)).count == groups.count)
         #expect(BackendOption.onboarding.first == BackendOption.onboardingDefault)

@@ -27,3 +27,13 @@ Parakeet Redux model attribution (optional, downloaded on demand):
     https://creativecommons.org/licenses/by/4.0/
   FluidInference converted the model to Core ML; Muesli uses those converted
   weights without further modification. Attribution is also shown in Models.
+
+TinyASRSwift
+Copyright 2026 Maxim Egorov
+https://github.com/cayde-6/TinyASRSwift (Apache-2.0)
+Includes the TinyASR native runtime from Dmitro Karaush / Telegram
+https://github.com/dkaraush/tinyasr (Apache-2.0).
+Rust runtime notices are in TinyASRSwift/ThirdParty/Rust.
+Optional model downloads from https://huggingface.co/TelegramMessenger/TinyASR
+include the en-ru-uk INT4 pack and TinyLID (Apache-2.0) and Silero VAD
+(https://github.com/snakers4/silero-vad, MIT).

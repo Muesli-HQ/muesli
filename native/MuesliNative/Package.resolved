@@ -198,6 +198,14 @@
       }
     },
     {
+      "identity" : "tinyasrswift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/cayde-6/TinyASRSwift.git",
+      "state" : {
+        "revision" : "c665e394035051a935b36ddd76f7b5655593c194"
+      }
+    },
+    {
       "identity" : "whisperkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/salmonumbrella/WhisperKit.git",

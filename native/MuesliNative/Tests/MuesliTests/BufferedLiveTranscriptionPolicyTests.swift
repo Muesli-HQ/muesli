@@ -246,7 +246,7 @@ struct BufferedLiveTranscriptionPolicyTests {
             BackendOption.parakeetMultilingual, .parakeetEnglish, .parakeetRedux, .parakeetUnified,
             .phonon25, .medASR, .senseVoiceSmall,
             FluidCatalogModel.unified.option, FluidCatalogModel.barkClean.option, FluidCatalogModel.speechPro.option,
-        ] + BackendOption.whisperFamily + BackendOption.bodhanFamily + BackendOption.cohereFamily
+        ] + BackendOption.whisperFamily + BackendOption.bodhanFamily + BackendOption.cohereFamily + BackendOption.tinyASRFamily
         for model in supported {
             #expect(model.supportsBufferedLiveTranscription)
             #expect(!model.isStreamingDictationBackend)
@@ -262,7 +262,7 @@ struct BufferedLiveTranscriptionPolicyTests {
     func coordinatorSessionCreation() throws {
         let coordinator = TranscriptionCoordinator()
         let eligible = BackendOption.all.filter(\.supportsBufferedLiveTranscription)
-        #expect(eligible.count == 22)
+        #expect(eligible.count == 26)
         for model in eligible {
             let session = try coordinator.makeBufferedTranscriptionSession(
                 backend: model,
