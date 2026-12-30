@@ -251,22 +251,22 @@ struct SettingsView: View {
             && downloadedMeetingLiveCaptionBackends.contains(appState.config.resolvedMeetingLiveCaptionBackend)
     }
 
-    private var meetingLiveTranscriptDescription: String {
+    private var meetingLiveTranscriptDescription: String? {
         let selected = appState.config.resolvedMeetingLiveCaptionBackend
         guard appState.config.enableLiveStreamingPartials,
               downloadedMeetingLiveCaptionBackends.contains(selected) else {
-            return "Shows completed transcript segments only."
+            return nil
         }
         if usesUnifiedMeetingTranscript {
-            return "Creates the live and final transcript."
+            return nil
         }
         if selected == .selectedModelBuffered {
             guard appState.selectedMeetingTranscriptionBackend.supportsBufferedLiveTranscription else {
-                return "Choose a downloaded meeting model that supports live captions."
+                return "Selected meeting model does not support live captions."
             }
-            return "Shows live captions using your meeting model. Wording may change in the saved transcript."
+            return "Wording may change in the saved transcript."
         }
-        return "Adds a low-latency preview."
+        return nil
     }
 
     private var selectedMeetingBackendLabel: String {
@@ -354,13 +354,13 @@ struct SettingsView: View {
             && !TranscriptCleanupBackendOption.gemma4LiteRT.isCompatible(with: appState.selectedBackend)
     }
 
-    private var cleanupBackendDescription: String {
+    private var cleanupBackendDescription: String? {
         if appState.selectedPostProcessorBackend.isOnDevice {
             return onDeviceCleanupModels.isEmpty
-                ? "Download a cleanup model from Models to refine dictations on this Mac."
-                : "Refines dictated text on this Mac."
+                ? "Download a cleanup model from Models."
+                : nil
         }
-        return "Sends dictated text to \(appState.selectedPostProcessorBackend.label) and may add latency."
+        return "Sends dictated text to \(appState.selectedPostProcessorBackend.label)."
     }
 
     private var selectedCohereLanguage: CohereTranscribeLanguage {
@@ -696,27 +696,33 @@ struct SettingsView: View {
         return options
     }
 
-    private func screenContextDescription(includesScreenOCR: Bool) -> String {
+    private func screenContextDescription(includesScreenOCR: Bool) -> String? {
         if !accessibilityGranted {
-            return "Grant Accessibility, then toggle again if needed."
-        }
-        if includesScreenOCR, !screenRecordingGranted {
-            return "Adds nearby app text for post-processing. Screen Recording enables OCR context."
+            return "Requires Accessibility access."
         }
         if includesScreenOCR {
-            return "Adds nearby app text and OCR context."
+            return screenRecordingGranted ? nil : "Grant Screen Recording for on-screen speaker matching."
         }
-        return "Adds nearby app text for post-processing."
+        return "Uses nearby text for AI cleanup. Basic cursor capitalization and spacing stay local."
     }
 
-    private var dictationOCRContextDescription: String {
+    private var dictationOCRContextDescription: String? {
         if !appState.config.enableScreenContext {
-            return "Turn on App context first."
+            return "Requires App context."
         }
         if !screenRecordingGranted {
-            return "Grant Screen Recording to add frontmost-window OCR text."
+            return "Requires Screen Recording."
         }
-        return "Adds frontmost-window OCR text. Cloud cleanup may send this text to the selected provider."
+        return appState.selectedPostProcessorBackend.isOnDevice
+            ? nil
+            : "May send window text to \(appState.selectedPostProcessorBackend.label)."
+    }
+
+    private var pasteShortcutDescription: String? {
+        if case .custom = appState.config.pasteShortcut {
+            return "Re-record after changing keyboard layouts."
+        }
+        return nil
     }
 
     private func screenContextRow(_ title: String, includesScreenOCR: Bool = false) -> some View {
@@ -970,9 +976,9 @@ struct SettingsView: View {
                 ? "Setup was interrupted. Continue to pair your device."
                 : "Sync couldn't finish. Try again."
         case .active:
-            guard appState.config.iCloudSyncEnabled else { return "Sync is off." }
+            guard appState.config.iCloudSyncEnabled else { return "Off" }
             if appState.iCloudBridgeCompanionDeviceName != nil {
-                return "Sync is on. Audio stays on this Mac."
+                return "Audio stays on this Mac."
             }
             switch appState.iCloudBridgeCompanionDiscoveryState {
             case .waiting:
@@ -983,7 +989,7 @@ struct SettingsView: View {
                 return "Ready to connect. Audio stays on this Mac."
             }
         case .notConfigured:
-            return "Set up private iCloud text sync."
+            return "Text only; audio stays on this Mac."
         }
     }
 
@@ -1073,8 +1079,7 @@ struct SettingsView: View {
            displayedDictationBackend?.supportsBufferedLiveTranscription == true {
             Divider().background(MuesliTheme.surfaceBorder)
             settingsCompactRow(
-                "Watch text appear during hands-free mode",
-                description: "Preview as you speak; apply enabled cleanup when you stop.",
+                "Live dictation in hands-free mode",
                 newFeature: .liveDictation
             ) {
                 settingsControl("buffered_live_dictation")
@@ -1105,10 +1110,8 @@ struct SettingsView: View {
 
     private var dictationModelDescription: String? {
         var notes: [String] = []
-        if appState.dictationProvider.isHosted {
-            notes.append(displayedDictationBackend == nil
-                ? "Download a non-streaming local model to enable automatic fallback."
-                : "Used automatically if \(appState.dictationProvider.label) transcription fails.")
+        if appState.dictationProvider.isHosted, displayedDictationBackend == nil {
+            notes.append("Download a local model for fallback.")
         }
         if !disabledDictationBackendLabels.isEmpty {
             notes.append("Gemma 4 dictation is unavailable while Gemma 4 is the cleanup backend.")
@@ -1152,7 +1155,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var geminiDictationSettingsRows: some View {
-        settingsRow("API Key", description: "Use a Gemini API key from Google AI Studio.", controlWidth: meetingControlWidth) {
+        settingsRow("API Key", controlWidth: meetingControlWidth) {
             PastableSecureField(
                 text: appState.config.geminiAPIKey,
                 placeholder: "AIza... or AQ...",
@@ -1169,7 +1172,7 @@ struct SettingsView: View {
             settingsControl("gemini_dictation_model")
         }
         Divider().background(MuesliTheme.surfaceBorder)
-        settingsRow("Custom model ID", description: "For Gemini transcription models not in the list.", controlWidth: meetingControlWidth) {
+        settingsRow("Custom model ID", controlWidth: meetingControlWidth) {
             settingsModelTextField(
                 currentModel: appState.config.geminiDictationModel,
                 placeholder: GeminiTranscriptionClient.defaultModel
@@ -1346,7 +1349,6 @@ struct SettingsView: View {
         settingsSection("Transcription") {
             settingsRow(
                 "Microphone",
-                description: "Only affects muesli. Changes apply immediately.",
                 controlWidth: meetingControlWidth
             ) {
                 settingsControl("meeting_microphone")
@@ -1354,15 +1356,13 @@ struct SettingsView: View {
             }
             Divider().background(MuesliTheme.surfaceBorder)
             settingsCompactRow(
-                "Show transcript on hover",
-                description: "Over the recording pill or notch."
+                "Show transcript on indicator hover"
             ) {
                 settingsControl("meeting_hover_transcript")
             }
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow(
                 "Live transcript order",
-                description: "In the meeting's Live tab.",
                 controlWidth: meetingControlWidth
             ) {
                 settingsControl("live_transcript_order")
@@ -1386,7 +1386,7 @@ struct SettingsView: View {
             Divider().background(MuesliTheme.surfaceBorder)
             settingsCompactRow(
                 "Identify in-room speakers",
-                description: "Speaker playback may cause duplicate labels; headphones help."
+                description: "Headphones prevent duplicate labels."
             ) {
                 settingsControl("diarize_microphone")
             }
@@ -1440,7 +1440,7 @@ struct SettingsView: View {
             if appState.dictationProvider == .local && appState.selectedBackend.isMuesliProASR {
                 settingsRow(
                     "Built-in cleanup",
-                    description: "\(appState.selectedBackend.label) transcribes and cleans up dictation in one pass. No separate cleanup model is needed.",
+                    description: "Built into \(appState.selectedBackend.label).",
                     controlWidth: meetingControlWidth
                 ) {
                     Text("Always on")
@@ -1473,7 +1473,7 @@ struct SettingsView: View {
                         settingsRow(
                             "Cleanup model",
                             description: gemmaCleanupIsUnavailable
-                                ? "Gemma 4 is unavailable for cleanup while a Gemma 4 model is selected for dictation."
+                                ? "Unavailable while Gemma 4 is selected for dictation."
                                 : nil,
                             controlWidth: meetingControlWidth
                         ) {
@@ -1498,7 +1498,7 @@ struct SettingsView: View {
         settingsSection("Quill", icon: QuillIcon.image()) {
             settingsCompactRow(
                 "Rewrite selected text",
-                description: "Highlight text to transform it. With no selection, Quill generates and pastes at the cursor."
+                description: "Transforms selection, or writes at cursor."
             ) {
                 optionalShortcutControl(.quil)
             }
@@ -1508,30 +1508,34 @@ struct SettingsView: View {
                 SettingsNote(quilPermissionMessage, tone: .warning)
                     .padding(.bottom, MuesliTheme.spacing4)
             }
-            Group {
+            if appState.config.enableQuilMode {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Play Quill sounds") {
                     settingsControl("quill_sound")
                 }
+            }
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow(
+                "Writing model source",
+                description: appState.config.enableComputerUsePlanner ? "Shared with Computer Use." : nil,
+                controlWidth: meetingControlWidth
+            ) {
+                settingsControl("quill_source")
+            }
+            if selectedQuilBackend.isOnDevice {
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Writing model source", description: "Shared by Quill and Computer Use writing tasks.", controlWidth: meetingControlWidth) {
-                    settingsControl("quill_source")
-                }
-                if selectedQuilBackend.isOnDevice {
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Writing model", controlWidth: meetingControlWidth) {
-                        if quilLocalModels.isEmpty {
-                            compactActionButton("View local models", systemImage: "arrow.right") {
-                                controller.showModels(category: .quill)
-                            }
-                        } else {
-                            settingsControl("quill_local_model")
-                            .frame(height: 24)
+                settingsRow("Writing model", controlWidth: meetingControlWidth) {
+                    if quilLocalModels.isEmpty {
+                        compactActionButton("View local models", systemImage: "arrow.right") {
+                            controller.showModels(category: .quill)
                         }
+                    } else {
+                        settingsControl("quill_local_model")
+                        .frame(height: 24)
                     }
-                } else {
-                    hostedQuilSettings(for: selectedQuilBackend)
                 }
+            } else {
+                hostedQuilSettings(for: selectedQuilBackend)
             }
         }
         .id(FeatureTourTarget.quillSettings.rawValue)
@@ -1625,7 +1629,7 @@ struct SettingsView: View {
         }
     }
 
-    private let anthropicWorkspaceIDDescription = "For keys not scoped to one workspace."
+    private let anthropicWorkspaceIDDescription = "For multi-workspace keys."
 
     private var cohereLanguageMenu: some View {
         settingsControl("cohere_language")
@@ -1854,9 +1858,7 @@ struct SettingsView: View {
     private var fixedCleanupPromptNotice: some View {
         settingsRow(
             "Cleanup prompt",
-            description: appState.selectedPostProcessorBackend == .gemma4LiteRT
-                ? "muesli Pro Cleanup uses its trained cleanup instructions. Custom presets do not apply."
-                : (appState.activePostProcessor.inputFormat.isTrainedV12 ? "This model uses its trained cleanup instructions. Custom presets do not apply." : "S1-mini uses Superwhisper’s built-in normalization instructions."),
+            description: "Fixed for this model.",
             controlWidth: meetingControlWidth
         ) {
             Text("Built in")
@@ -1870,7 +1872,9 @@ struct SettingsView: View {
             settingsRow(
                 "Summary backend",
                 // Ollama, LM Studio and custom endpoints can be on another machine; don't imply local.
-                description: "Summaries may send transcripts, notes, screen context, and participant names to the selected backend.",
+                description: appState.selectedMeetingSummaryBackend == .gemmaMLX
+                    ? nil
+                    : "Sends transcripts, notes, and context to the selected backend.",
                 controlWidth: meetingControlWidth
             ) {
                 VStack(alignment: .trailing, spacing: 4) {
@@ -1934,7 +1938,7 @@ struct SettingsView: View {
                 }
                 keyStatusRow(key: appState.config.openAIAPIKey)
             } else if appState.selectedMeetingSummaryBackend == .anthropic {
-                settingsRow("API Key", description: "Use an Anthropic API key from the Claude Console.", controlWidth: meetingControlWidth) {
+                settingsRow("API Key", controlWidth: meetingControlWidth) {
                     PastableSecureField(
                         text: appState.config.anthropicAPIKey,
                         placeholder: "sk-ant-api...",
@@ -1948,7 +1952,7 @@ struct SettingsView: View {
                     settingsControl("summary_anthropic_model")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Custom model ID", description: "For Claude API models not in the list.", controlWidth: meetingControlWidth) {
+                settingsRow("Custom model ID", controlWidth: meetingControlWidth) {
                     settingsModelTextField(
                         currentModel: appState.config.anthropicModel,
                         placeholder: "Optional model ID"
@@ -1965,7 +1969,7 @@ struct SettingsView: View {
                 }
                 keyStatusRow(key: MeetingSummaryClient.resolvedAnthropicAPIKey(config: appState.config))
             } else if appState.selectedMeetingSummaryBackend == .gemini {
-                settingsRow("API Key", description: "Use a Gemini API key from Google AI Studio.", controlWidth: meetingControlWidth) {
+                settingsRow("API Key", controlWidth: meetingControlWidth) {
                     PastableSecureField(
                         text: appState.config.geminiAPIKey,
                         placeholder: "AIza... or AQ...",
@@ -1982,7 +1986,7 @@ struct SettingsView: View {
                     settingsControl("summary_gemini_model")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Custom model ID", description: "For Gemini API models not in the list.", controlWidth: meetingControlWidth) {
+                settingsRow("Custom model ID", controlWidth: meetingControlWidth) {
                     settingsModelTextField(
                         currentModel: appState.config.geminiModel,
                         placeholder: "Optional model ID"
@@ -2000,21 +2004,21 @@ struct SettingsView: View {
                 }
                 keyStatusRow(key: MeetingSummaryClient.resolvedGeminiAPIKey(config: appState.config))
             } else if appState.selectedMeetingSummaryBackend == .gemmaMLX {
-                settingsRow("Model", description: "Runs entirely on this Mac. Uses downloaded Gemma 4 models and supports meeting and document text.", controlWidth: meetingControlWidth) {
+                settingsRow("Model", controlWidth: meetingControlWidth) {
                     settingsControl("summary_gemma_model")
                 }
             } else if appState.selectedMeetingSummaryBackend == .claudeCode {
-                settingsRow("Account", description: "Uses the Claude Code sign-in on this Mac.", controlWidth: meetingControlWidth) {
+                settingsRow("Account", controlWidth: meetingControlWidth) {
                     claudeCodeAccountControl()
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Model", description: "Uses your Claude Code model preference, or your account's default.", controlWidth: meetingControlWidth) {
+                settingsRow("Model", controlWidth: meetingControlWidth) {
                     claudeCodeModelControl()
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
                 DisclosureGroup(isExpanded: $isShowingClaudeCodeAdvanced) {
                     VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
-                        settingsRow("Custom executable path", description: "Override the Claude Code CLI muesli detected.", controlWidth: meetingControlWidth) {
+                        settingsRow("Custom executable path", controlWidth: meetingControlWidth) {
                             PastableTextField(
                                 text: appState.config.claudeCodeExecutablePath,
                                 placeholder: "Optional path",
@@ -2099,7 +2103,6 @@ struct SettingsView: View {
             DisclosureGroup(isExpanded: $isShowingSummaryFallback) {
                 settingsRow(
                     "Fallback backend",
-                    description: "Used automatically if \(appState.selectedMeetingSummaryBackend.label) fails to generate notes.",
                     controlWidth: meetingControlWidth
                 ) {
                     settingsControl("summary_fallback_backend")
@@ -2115,7 +2118,6 @@ struct SettingsView: View {
                 DisclosureGroup(isExpanded: $isShowingSummaryOutputAdvanced) {
                     settingsRow(
                         "Output token limit",
-                        description: "No added limit lets the model finish naturally. Provider and model limits still apply.",
                         controlWidth: meetingControlWidth
                     ) {
                         settingsControl("summary_output_limit")
@@ -2165,7 +2167,7 @@ struct SettingsView: View {
         Divider().background(MuesliTheme.surfaceBorder)
         settingsRow(
             "API Key Command",
-            description: "Runs shell code with your permissions before each request. Failures use the saved API key.",
+            description: "Runs via /bin/sh with your user permissions before each request.",
             controlWidth: meetingControlWidth
         ) {
             PastableTextField(
@@ -2182,7 +2184,6 @@ struct SettingsView: View {
         Divider().background(MuesliTheme.surfaceBorder)
         settingsRow(
             "Headers",
-            description: "Optional authentication or routing headers.",
             controlWidth: meetingControlWidth
         ) {
             VStack(alignment: .trailing, spacing: MuesliTheme.spacing8) {
@@ -2268,7 +2269,9 @@ struct SettingsView: View {
             settingsSection("Transcription") {
                 settingsRow(
                     "Microphone",
-                    description: "Automatic uses system input, or Mac mic with AirPods."
+                    description: appState.config.dictationInputDeviceUID == nil
+                        ? "Uses system input, or Mac mic with AirPods."
+                        : nil
                 ) {
                     settingsControl("dictation_microphone")
                     .frame(height: 24)
@@ -2276,7 +2279,7 @@ struct SettingsView: View {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow(
                     "Dictionary suggestions",
-                    description: "Suggests words from your corrections. Briefly reads focused app text via Accessibility after dictation."
+                    description: "Reads focused text briefly via Accessibility after dictation."
                 ) {
                     settingsControl("dictionary_suggestions")
                 }
@@ -2284,7 +2287,7 @@ struct SettingsView: View {
 
             settingsSection("Recordings") {
                 settingsCompactRow("Keep long dictation recordings",
-                    description: "Save audio on this Mac for playback and retranscription in history. Deleting a dictation removes its recording.") {
+                    description: "Saved locally for playback and retranscription.") {
                     settingsControl("retain_long_dictation_audio")
                 }
                 if appState.config.retainLongDictationAudio {
@@ -2310,7 +2313,7 @@ struct SettingsView: View {
             settingsSection("Advanced") {
                 settingsRow(
                     "Paste shortcut",
-                    description: "Uses your keyboard layout. Re-record a custom shortcut after changing layouts.",
+                    description: pasteShortcutDescription,
                     controlWidth: meetingControlWidth
                 ) {
                     PasteShortcutControl(controller: controller, appState: appState)
@@ -2387,13 +2390,11 @@ struct SettingsView: View {
             settingsControl("cotypist_length")
         }
         Divider().background(MuesliTheme.surfaceBorder)
-        settingsRow("How often to suggest", description: "Fewer shows only suggestions the model is sure of.") {
+        settingsRow("How often to suggest") {
             settingsControl("cotypist_frequency")
         }
         Divider().background(MuesliTheme.surfaceBorder)
-        settingsCompactRow("Finish half-typed words", description: appState.config.autoTypeCompleteWords
-            ? "Pause inside a word to see the rest of it."
-            : "Off: suggestions appear only after a space or punctuation.") {
+        settingsCompactRow("Finish half-typed words") {
             settingsControl("cotypist_complete_words")
         }
         if appState.config.autoTypeCompleteWords {
@@ -2402,7 +2403,7 @@ struct SettingsView: View {
             }
         }
         Divider().background(MuesliTheme.surfaceBorder)
-        settingsCompactRow("Use on-screen text", description: "Reads the window around the text field. Off while a meeting records.") {
+        settingsCompactRow("Use on-screen text", description: "Reads text around the cursor.") {
             settingsControl("cotypist_screen_context")
         }
         Divider().background(MuesliTheme.surfaceBorder)
@@ -2410,16 +2411,14 @@ struct SettingsView: View {
             .padding(.top, MuesliTheme.spacing4)
     }
 
-    private var autoTypeStatus: String {
+    private var autoTypeStatus: String? {
         switch autoType.state {
-        case .on:
-            "Suggests the next words as you type, in any app."
+        case .on, .off:
+            nil
         case .addingInputSource:
             autoType.suggestsRelogin
                 ? "\(AutoTypeSetup.displayName) isn't listed yet. Log out and back in, then turn this on again."
                 : "Add \(AutoTypeSetup.displayName) in Keyboard settings. It turns on as soon as it's added."
-        case .off:
-            "Local typeahead in every app, running on this Mac."
         }
     }
 
@@ -2469,12 +2468,10 @@ struct SettingsView: View {
         let quiet = appState.config.autoTypeDisabledApps
         let recommended = AutoTypeQuietApps.recommended(excluding: quiet)
         return VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
-            settingsCompactRow("Quiet in these apps", description: "AutoType won't suggest anything in apps you add here.") {
+            settingsCompactRow("Quiet in these apps") {
                 autoTypeAddAppMenu(excluding: quiet)
             }
-            if quiet.isEmpty {
-                autoTypeQuietAppsEmptyState
-            } else {
+            if !quiet.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: MuesliTheme.spacing8)],
                           alignment: .leading, spacing: MuesliTheme.spacing8) {
                     ForEach(quiet, id: \.self) { bundleID in
@@ -2495,28 +2492,6 @@ struct SettingsView: View {
             }
         }
         .padding(.bottom, MuesliTheme.spacing4)
-    }
-
-    private var autoTypeQuietAppsEmptyState: some View {
-        HStack(spacing: MuesliTheme.spacing12) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 18))
-                .foregroundStyle(MuesliTheme.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("On in every app")
-                    .font(MuesliTheme.font(size: 13, weight: .medium))
-                    .foregroundStyle(MuesliTheme.textPrimary)
-                SettingsNote("Add password managers, or apps with their own autocomplete like code editors.")
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(MuesliTheme.spacing12)
-        .background(MuesliTheme.surfacePrimary.opacity(0.4))
-        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
-        .overlay(
-            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
-                .strokeBorder(MuesliTheme.surfaceBorder, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-        )
     }
 
     private func autoTypeQuietAppChip(_ bundleID: String) -> some View {
@@ -2643,12 +2618,14 @@ struct SettingsView: View {
     private var experimentalSettingsPane: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             settingsSection("Vidshot", icon: VidshotIcon.image()) {
-                settingsRow("Enable Vidshot", description: "Record a window or screen region with microphone narration. Captures stay on this Mac.") {
+                settingsRow("Enable Vidshot", description: "Record a window or region with narration. Saved locally.") {
                     optionalShortcutControl(.vidshot)
                 }
-                settingsRow("Draw modifier") { settingsControl("feedback_capture_draw_modifier") }
-                compactActionButton(controller.feedbackCaptureOwnsMicrophone ? "Finish Vidshot" : "Start Vidshot") { controller.toggleFeedbackCapture() }
-                    .disabled(!appState.config.enableFeedbackCapture)
+                if appState.config.enableFeedbackCapture {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Draw modifier") { settingsControl("feedback_capture_draw_modifier") }
+                    compactActionButton(controller.feedbackCaptureOwnsMicrophone ? "Finish Vidshot" : "Start Vidshot") { controller.toggleFeedbackCapture() }
+                }
             }
             settingsSection("MCP connections", icon: MCPConnectionIcon.image) {
                 MCPConnectionsSettings(controller: controller, claudePath: appState.config.claudeCodeExecutablePath)
@@ -2670,57 +2647,59 @@ struct SettingsView: View {
                 settingsCompactRow("Enable planner") {
                     settingsControl("cua_planner")
                 }
-                Divider().background(MuesliTheme.surfaceBorder)
-                let plannerModel = ComputerUsePlannerClient.plannerModel(for: appState.config)
-                let isLocalPlanner = ComputerUseLocalPlanner.isLocal(plannerModel)
-                settingsRow("Planner backend", controlWidth: meetingControlWidth) {
-                    settingsControl("cua_backend")
-                }
-                Divider().background(MuesliTheme.surfaceBorder)
-                if !isLocalPlanner {
-                    settingsRow("Account", controlWidth: meetingControlWidth) {
-                        chatGPTAccountControl(selectMeetingSummaryBackend: false)
+                if appState.config.enableComputerUsePlanner {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    let plannerModel = ComputerUsePlannerClient.plannerModel(for: appState.config)
+                    let isLocalPlanner = ComputerUseLocalPlanner.isLocal(plannerModel)
+                    settingsRow("Planner backend", controlWidth: meetingControlWidth) {
+                        settingsControl("cua_backend")
                     }
                     Divider().background(MuesliTheme.surfaceBorder)
-                }
-                settingsRow(
-                    "Planner model",
-                    description: isLocalPlanner
-                        ? "Planning runs on this Mac. No ChatGPT sign-in is needed."
-                        : (!appState.settingsModelAvailability.localPlannerIDs.isEmpty
+                    if !isLocalPlanner {
+                        settingsRow("Account", controlWidth: meetingControlWidth) {
+                            chatGPTAccountControl(selectMeetingSummaryBackend: false)
+                        }
+                        Divider().background(MuesliTheme.surfaceBorder)
+                    }
+                    settingsRow(
+                        "Planner model",
+                        description: isLocalPlanner
                             ? nil
-                            : "Download Gemma in Models to enable the On-device backend."),
-                    controlWidth: meetingControlWidth
-                ) {
-                    MuesliSettingControl(controller: controller, id: "cua_model",
-                        allowedChoiceIDs: isLocalPlanner
-                            ? appState.settingsModelAvailability.localPlannerIDs
-                            : Set(SummaryModelPreset.computerUsePlannerModels.map(\.id)))
-                }
-                if !isLocalPlanner, !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: plannerModel).isEmpty {
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Thinking", controlWidth: meetingControlWidth) {
-                        settingsControl("cua_thinking")
+                            : (!appState.settingsModelAvailability.localPlannerIDs.isEmpty
+                                ? nil
+                                : "Download Gemma in Models for On-device."),
+                        controlWidth: meetingControlWidth
+                    ) {
+                        MuesliSettingControl(controller: controller, id: "cua_model",
+                            allowedChoiceIDs: isLocalPlanner
+                                ? appState.settingsModelAvailability.localPlannerIDs
+                                : Set(SummaryModelPreset.computerUsePlannerModels.map(\.id)))
                     }
-                }
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow(
-                    "Execution timeout",
-                    description: "Limits desktop observation and actions. Model thinking and time spent answering questions are excluded.",
-                    controlWidth: meetingControlWidth
-                ) {
-                    integerInput(
-                        label: "Computer use execution timeout",
-                        value: Binding(
-                            get: { max(appState.config.computerUseTimeoutSeconds, 1) },
-                            set: { newValue in
-                                controller.updateConfig { $0.computerUseTimeoutSeconds = max(newValue, 1) }
-                            }
-                        ),
-                        range: 1...600,
-                        step: 15,
-                        unit: { $0 == 1 ? "second" : "seconds" }
-                    )
+                    if !isLocalPlanner, !ReasoningEffortPolicy.chatGPT.selectableEfforts(for: plannerModel).isEmpty {
+                        Divider().background(MuesliTheme.surfaceBorder)
+                        settingsRow("Thinking", controlWidth: meetingControlWidth) {
+                            settingsControl("cua_thinking")
+                        }
+                    }
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow(
+                        "Execution timeout",
+                        description: "Excludes model thinking and questions.",
+                        controlWidth: meetingControlWidth
+                    ) {
+                        integerInput(
+                            label: "Computer use execution timeout",
+                            value: Binding(
+                                get: { max(appState.config.computerUseTimeoutSeconds, 1) },
+                                set: { newValue in
+                                    controller.updateConfig { $0.computerUseTimeoutSeconds = max(newValue, 1) }
+                                }
+                            ),
+                            range: 1...600,
+                            step: 15,
+                            unit: { $0 == 1 ? "second" : "seconds" }
+                        )
+                    }
                 }
             }
         }
@@ -2743,7 +2722,7 @@ struct SettingsView: View {
             meetingSummarySettingsSection
 
             settingsSection("Meeting Notes") {
-                settingsCompactRow("Use vocabulary in meeting transcripts and notes", description: "Apply saved spellings and aliases when transcribing or re-transcribing a meeting.") {
+                settingsCompactRow("Use vocabulary in meeting transcripts and notes") {
                     settingsControl("use_vocabulary_in_meeting_notes")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
@@ -2753,7 +2732,6 @@ struct SettingsView: View {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow(
                     "Summary retries",
-                    description: "Retries transient AI failures before saving failed notes.",
                     controlWidth: meetingControlWidth
                 ) {
                     integerInput(
@@ -2785,8 +2763,13 @@ struct SettingsView: View {
                     settingsControl("auto_record_meetings")
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow("Stop recording when a meeting ends", description: "Supports Zoom, Teams, Webex and browser meetings. Checks connectivity with Google when the meeting signal disappears. If the check fails, recording may continue for up to 8 minutes.") {
+                settingsCompactRow("Stop recording when a meeting ends", description: "Zoom, Teams, Webex, and browser calls.") {
                     settingsControl("meeting_auto_stop")
+                }
+                if appState.config.meetingAutoStopEnabled {
+                    settingsDetails("Connectivity check") {
+                        SettingsNote("Checks connectivity with Google when the call signal drops. If the check fails, recording may continue for up to 8 minutes.")
+                    }
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Save meeting recording") {
@@ -2794,10 +2777,7 @@ struct SettingsView: View {
                 }
                 if appState.config.meetingRecordingSavePolicy != .never {
                     Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow(
-                        "Recording format",
-                        description: "M4A is recommended for smaller files. WAV is lossless and uses more storage."
-                    ) {
+                    settingsRow("Recording format") {
                         settingsControl("recording_format")
                     }
                 }
@@ -2824,7 +2804,7 @@ struct SettingsView: View {
             }
 
             settingsSection("Meeting Notifications") {
-                settingsCompactRow("Scheduled meetings", description: "For calendar events with a join link.") {
+                settingsCompactRow("Scheduled meetings", description: "Events with a join link.") {
                     settingsControl("meeting_reminders")
                 }
 
@@ -2838,16 +2818,13 @@ struct SettingsView: View {
 
                 Divider().background(MuesliTheme.surfaceBorder)
 
-                settingsRow("Default action", description: meetingJoinActionDescription) {
+                settingsRow("Default action") {
                     settingsControl("meeting_join_action")
                 }
 
                 Divider().background(MuesliTheme.surfaceBorder)
 
-                settingsCompactRow(
-                    "Auto-detected meetings",
-                    description: "Detects calls from browser, camera, microphone, or app audio activity."
-                ) {
+                settingsCompactRow("Auto-detected meetings") {
                     settingsControl("meeting_detection")
                 }
 
@@ -2876,7 +2853,6 @@ struct SettingsView: View {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow(
                     "Upcoming meetings",
-                    description: "How far ahead to show meetings and check reminders.",
                     controlWidth: meetingControlWidth
                 ) {
                     settingsControl("upcoming_meetings")
@@ -2892,27 +2868,29 @@ struct SettingsView: View {
             settingsSection("Advanced") {
                 settingsCompactRow(
                     "Enable post-meeting hook",
-                    description: "Runs your chosen executable with your user permissions after each completed meeting. It receives the meeting ID and completion time as JSON on stdin."
+                    description: "Runs an executable with your user permissions after each completed meeting."
                 ) {
                     settingsControl("meeting_hook")
                 }
-                settingsDetails("Hook details") {
-                    VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
-                        SettingsNote("muesli runs the file directly, not through a shell, so it must already be runnable on its own. Runs, failures and their stderr are logged to meeting-hook.log in muesli's support folder. The hook is stopped after the timeout.")
-                        Text(verbatim: #"{"schemaVersion":1,"event":"meeting.completed","kind":"meeting","id":42,"completedAt":"2026-01-01T12:00:00Z"}"#)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(MuesliTheme.textSecondary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                if appState.config.meetingHookEnabled {
+                    settingsDetails("Hook details") {
+                        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                            SettingsNote("muesli runs the file directly, not through a shell, so it must already be runnable on its own. Runs, failures and their stderr are logged to meeting-hook.log in muesli's support folder. The hook is stopped after the timeout.")
+                            Text(verbatim: #"{"schemaVersion":1,"event":"meeting.completed","kind":"meeting","id":42,"completedAt":"2026-01-01T12:00:00Z"}"#)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(MuesliTheme.textSecondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                }
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Hook script", controlWidth: meetingControlWidth) {
-                    meetingHookPathPicker
-                }
-                Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow("Timeout", controlWidth: meetingControlWidth) {
-                    meetingHookTimeoutControl
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Hook script", controlWidth: meetingControlWidth) {
+                        meetingHookPathPicker
+                    }
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Timeout", controlWidth: meetingControlWidth) {
+                        meetingHookTimeoutControl
+                    }
                 }
             }
             .padding(.top, MuesliTheme.spacing8)
@@ -2920,12 +2898,6 @@ struct SettingsView: View {
         .onAppear {
             refreshMeetingCalendarSourcesIfNeeded()
         }
-    }
-
-    private var meetingJoinActionDescription: String {
-        appState.config.meetingJoinDefaultAction == .recordOnly
-            ? "Used in notifications and Coming Up."
-            : "Used in notifications and Coming Up. Joining in another browser? Choose Transcribe Only."
     }
 
     private var calendarPermissionControl: some View {
@@ -2947,13 +2919,8 @@ struct SettingsView: View {
                 .disabled(controller.feedbackCaptureOwnsMicrophone)
                 .id(FeatureTourTarget.recordingIndicatorStyle.rawValue)
                 .padding(.bottom, MuesliTheme.spacing8)
-                if appState.config.recordingIndicatorStyle == .notch {
-                    SettingsNote("Shows during recording and processing. Click the logo or status to open muesli. On external displays, it appears at the top center.")
-                } else {
-                    settingsCompactRow(
-                        "Keep visible when idle",
-                        description: "When off, appears only during recording and processing."
-                    ) {
+                if appState.config.recordingIndicatorStyle != .notch {
+                    settingsCompactRow("Keep visible when idle") {
                         settingsControl("show_floating_indicator")
                     }
                     Divider().background(MuesliTheme.surfaceBorder)
@@ -2994,14 +2961,19 @@ struct SettingsView: View {
                 }
                 .id(FeatureTourTarget.calendarMenu.rawValue)
                 .featureTourTarget(.calendarMenu)
-                settingsRow("Meeting label") {
-                    settingsControl("calendar_menu_label")
+                if appState.config.showNextMeetingInMenuBar {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsRow("Meeting label") {
+                        settingsControl("calendar_menu_label")
+                    }
                 }
+                Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Links from the invite") {
                     settingsControl("show_invite_documents")
                 }
                 if appState.config.showInviteDocuments {
-                    settingsRow("Fetch titles from document providers", description: "Opening the menu sends document links to supported providers to look up missing titles.") {
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    settingsCompactRow("Fetch titles from document providers", description: "Sends invite links to providers to look up titles.") {
                         settingsControl("fetch_invite_document_titles")
                     }
                 }
@@ -3562,7 +3534,7 @@ struct SettingsView: View {
                 actionTitle: browserAutomationPermission.snapshot.actionTitle
             )
             Divider().background(MuesliTheme.surfaceBorder)
-            SettingsRow(label: "", description: "Already enabled access in System Settings? Restart muesli to apply permission changes.") {
+            settingsCompactRow("Apply System Settings changes") {
                 compactActionButton("Restart muesli…") {
                     controller.confirmPermissionRestart()
                 }
@@ -3924,7 +3896,7 @@ struct SettingsView: View {
     private var mutedMeetingDetectionAppsControl: some View {
         let muted = Set(appState.config.mutedMeetingDetectionAppBundleIDs)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Don't notify me when a call is detected in these apps:")
+            Text("Mute notifications for")
                 .font(MuesliTheme.body())
                 .foregroundStyle(MuesliTheme.textPrimary)
 
@@ -3993,7 +3965,6 @@ struct SettingsView: View {
     private struct CalendarSourceGroup: Identifiable, Equatable {
         let id: String
         let title: String
-        let subtitle: String
         let items: [CalendarToggleItem]
     }
 
@@ -4016,7 +3987,6 @@ struct SettingsView: View {
             groups.append(CalendarSourceGroup(
                 id: "ek::\(sourceTitle)",
                 title: sourceTitle,
-                subtitle: calendarSourceSubtitle(for: sourceTitle),
                 items: items
             ))
         }
@@ -4031,7 +4001,6 @@ struct SettingsView: View {
                 if sourceGroups.isEmpty {
                     SettingsNote(calendarSourcesRefresh.isLoading ? "Loading calendars…" : "No calendars on this Mac.")
                 } else {
-                    SettingsNote("Choose calendars to show meetings from.")
                     ForEach(sourceGroups) { group in
                         calendarSourceGroupView(group)
                     }
@@ -4065,7 +4034,7 @@ struct SettingsView: View {
                         .foregroundStyle(MuesliTheme.textPrimary)
                         .lineLimit(1)
 
-                    Text("\(group.subtitle) • \(group.items.count) \(group.items.count == 1 ? "calendar" : "calendars")")
+                    Text("\(group.items.count) \(group.items.count == 1 ? "calendar" : "calendars")")
                         .font(MuesliTheme.metadata())
                         .foregroundStyle(MuesliTheme.textSecondary)
                         .lineLimit(1)
@@ -4088,20 +4057,6 @@ struct SettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
         .overlay(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
             .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1))
-    }
-
-    private func calendarSourceSubtitle(for sourceTitle: String) -> String {
-        let normalized = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized == "icloud" {
-            return "iCloud account in macOS Calendar"
-        }
-        if normalized == "subscribed calendars" {
-            return "Subscribed in macOS Calendar"
-        }
-        if normalized == "other" {
-            return "System calendars from macOS"
-        }
-        return "Calendar account in macOS"
     }
 
     private func calendarToggleButton(_ item: CalendarToggleItem) -> some View {

@@ -54,9 +54,6 @@ struct RecordingIndicatorStylePicker: View {
                             Text(style.title).font(MuesliTheme.font(.headline))
                         }
                         .frame(maxWidth: .infinity)
-                        Text(style.description).font(MuesliTheme.font(.caption)).foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 32, alignment: .top)
                     }
                     .padding(12)
                     .background(Color.primary.opacity(0.025))

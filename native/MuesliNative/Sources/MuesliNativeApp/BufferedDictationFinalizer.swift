@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import MuesliCore
 
 /// Recognition reuse is independent of whether the editor accepted live text.
 /// All output still goes through the original target lease and cleanup pipeline.
@@ -18,19 +19,27 @@ enum BufferedDictationFinalizer {
     static func deliver(
         text: String,
         target: LiveDictationTextTarget,
+        customWords: [CustomWord] = [],
         isCurrent: () -> Bool,
         correctionMonitoringEnabled: () -> Bool,
+        onFormatted: (String) -> Void = { _ in },
         onDelivered: (String) -> Void
     ) async throws -> Bool {
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
-        let delivered = await target.finish(
-            text: text + DictationPasteSpacing.trailingSeparator(after: text)
+        let formatted = DictationCursorFormatter.format(
+            text,
+            surrounding: target.initialSurroundingText,
+            customWords: customWords,
+            appendSentenceSpace: true,
+            isFinal: true
         )
+        onFormatted(formatted.contentText)
+        let delivered = await target.finish(text: formatted.insertionText)
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
         if delivered && correctionMonitoringEnabled() {
-            onDelivered(text)
+            onDelivered(formatted.contentText)
         }
         return delivered
     }

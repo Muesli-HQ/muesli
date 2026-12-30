@@ -23,7 +23,7 @@ struct TimeTurnerSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
             section("Time Turner", icon: TimeTurnerIcon.image()) {
-                SettingsRow(label: "Screen history", description: "Searchable snapshots stored on this Mac.", controlWidth: nil) {
+                SettingsRow(label: "Screen history", description: appState.config.timeTurnerEnabled ? nil : "Searchable snapshots stored on this Mac.", controlWidth: nil) {
                     if appState.config.timeTurnerEnabled {
                         MuesliSettingControl(controller: controller, id: "time_turner_enabled")
                     } else {
@@ -39,7 +39,7 @@ struct TimeTurnerSettingsView: View {
                 }
                 if appState.config.timeTurnerEnabled {
                     subsection("Capture")
-                    SettingsRow(label: "Pause on inactivity", description: "Pause after 1 minute without keyboard or mouse input. Resume when you return.", controlWidth: nil) {
+                    SettingsRow(label: "Pause on inactivity", description: "After 1 minute idle.", controlWidth: nil) {
                         MuesliSettingControl(controller: controller, id: "time_turner_pause_on_inactivity")
                     }
                     SettingsRow(label: "Capture") {
@@ -51,8 +51,6 @@ struct TimeTurnerSettingsView: View {
                     SettingsRow(label: "Check screen every") {
                         MuesliSettingControl(controller: controller, id: "time_turner_interval")
                     }
-                    SettingsNote("Saves changed screens only. Automatically resumes after lock or sleep; pauses during meeting screen recording.")
-                        .padding(.top, MuesliTheme.spacing8)
                     subsection("Excluded apps")
                     SettingsRow(label: "App exclusions", controlWidth: nil) {
                         Button("Add app…") { chooseExcludedApp() }
@@ -67,7 +65,7 @@ struct TimeTurnerSettingsView: View {
                         }
                         .padding(.vertical, MuesliTheme.spacing4)
                     }
-                    SettingsNote("Sensitive apps and private windows are skipped where detected. Pause before opening private content.")
+                    SettingsNote("Pause before opening private content.")
                         .padding(.top, MuesliTheme.spacing8)
                     subsection("Excluded websites")
                     SettingsRow(label: "Website", description: "Includes its subdomains.") {
@@ -98,7 +96,7 @@ struct TimeTurnerSettingsView: View {
                         .padding(.vertical, MuesliTheme.spacing4)
                     }
                     if let domainError { SettingsNote(domainError, tone: .warning) }
-                    SettingsNote("Applies to new screenshots and searchable text. Existing history is unchanged.")
+                    SettingsNote("Applies to new captures only.")
                         .padding(.top, MuesliTheme.spacing8)
                     subsection("Storage & retention")
                     SettingsRow(label: "Keep screenshots for") {
