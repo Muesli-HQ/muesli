@@ -181,7 +181,7 @@ enum PasteTargetProbe {
     }
 
     enum ExternalSurroundingTextResult: Equatable, Sendable {
-        case text(CursorSurroundingText, fromOtherApp: Bool)
+        case text(CursorSurroundingText, targetPid: pid_t, fromOtherApp: Bool)
         case ownAppFocused
         case none
     }
@@ -239,10 +239,11 @@ enum PasteTargetProbe {
                       element,
                       subrole: external.subrole.rawValue,
                       deadline: deadline
-                  ) else {
+                  ),
+                  currentSystemWideFocusedPid(deadline: deadline) == pid else {
                 return .none
             }
-            return .text(surrounding, fromOtherApp: true)
+            return .text(surrounding, targetPid: pid, fromOtherApp: true)
         }
 
         guard let frontmostPid else { return .none }
@@ -307,6 +308,7 @@ enum PasteTargetProbe {
         let samePid = systemWidePid.map { $0 == frontmostPid } ?? true
         let kind = combine(frontmost: frontmost.kind, systemWide: systemWide?.kind, samePid: samePid)
         let winner = samePid ? frontmost : (systemWide ?? frontmost)
+        let winnerPid = samePid ? frontmostPid : (systemWidePid ?? frontmostPid)
         guard kind == .text,
               winner.subrole.allowsCursorContextRead,
               let element = winner.element,
@@ -317,7 +319,24 @@ enum PasteTargetProbe {
               ) else {
             return .none
         }
-        return .text(surrounding, fromOtherApp: !samePid)
+        if !samePid {
+            guard currentSystemWideFocusedPid(deadline: deadline) == winnerPid else {
+                return .none
+            }
+        }
+        return .text(surrounding, targetPid: winnerPid, fromOtherApp: !samePid)
+    }
+
+    private static func currentSystemWideFocusedPid(deadline: Date) -> pid_t? {
+        guard let (result, focused) = readSystemWideFocus(deadline: deadline),
+              result == .success,
+              let focused,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(focused as! AXUIElement, &pid) == .success else { return nil }
+        return pid
     }
 
     /// AX requests to our own process would wait on the main thread they are

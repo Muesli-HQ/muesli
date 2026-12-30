@@ -81,8 +81,21 @@ enum DictationCursorContextReader {
 
     @MainActor
     static func readFromOwnTextView(_ textView: NSTextView) -> CursorSurroundingText? {
-        guard textView.isEditable else { return nil }
+        guard textView.isEditable, !isSecureTextView(textView) else { return nil }
         return CursorSurroundingText.from(text: textView.string, selection: textView.selectedRange())
+    }
+
+    @MainActor
+    private static func isSecureTextView(_ textView: NSTextView) -> Bool {
+        // A secure field's field editor reports the secure field as its delegate.
+        if textView.delegate is NSSecureTextField { return true }
+        if textView.superview is NSSecureTextField
+            || textView.enclosingScrollView?.superview is NSSecureTextField {
+            return true
+        }
+        if NSStringFromClass(type(of: textView)).contains("Secure") { return true }
+        if textView.accessibilitySubrole() == .secureTextField { return true }
+        return false
     }
 
     static func readFromAXElement(
@@ -417,11 +430,12 @@ enum DictationCursorFormatter {
     ]
 
     private static let openingAttachChars: Set<Character> = [
-        "(", "[", "{", "“", "‘", "\"", "'", "/", "\\", "-", "—", "–", "@", "#", "$", "€", "£", "¥", "_", "=",
+        "(", "[", "{", "“", "‘", "/", "\\", "-", "—", "–", "@", "#", "$", "€", "£", "¥", "_", "=",
     ]
     private static let closingAttachChars: Set<Character> = [
-        ".", ",", "!", "?", ";", ":", ")", "]", "}", "”", "’", "'", "\"", "…", "。", "、", "，", "！", "？",
+        ".", ",", "!", "?", ";", ":", ")", "]", "}", "”", "’", "…", "。", "、", "，", "！", "？",
     ]
+    private static let apostropheSuffixes: [String] = ["s", "t", "re", "ve", "ll", "d", "m"]
     private static let afterContinuationPunctuation: Set<Character> = [
         ",", ";", ":", ".", "!", "?", ")", "]", "}", "”", "’", "—", "–", "-",
     ]
@@ -659,19 +673,52 @@ enum DictationCursorFormatter {
     private static func leadingSeparator(before: String, nextText: String) -> String {
         guard let beforeLast = before.last, let nextFirst = nextText.first else { return "" }
         if beforeLast.isWhitespace || nextFirst.isWhitespace { return "" }
-        if closingAttachChars.contains(nextFirst) { return "" }
+        if startsWithClosingAttach(nextText) { return "" }
         if matches(unspacedScript, beforeLast) || matches(unspacedScript, nextFirst) { return "" }
         if isBareListMarkerLine(before[...]) { return " " }
-        if openingAttachChars.contains(beforeLast) { return "" }
+        if endsWithOpeningAttach(before) { return "" }
         return " "
     }
 
     private static func trailingSeparator(afterContent content: String, beforeFollowing after: String) -> String {
         guard let contentLast = content.last, let afterFirst = after.first else { return "" }
         if afterFirst.isWhitespace || contentLast.isWhitespace { return "" }
-        if closingAttachChars.contains(afterFirst) || openingAttachChars.contains(contentLast) { return "" }
+        if startsWithClosingAttach(after) || endsWithOpeningAttach(content) { return "" }
         if matches(unspacedScript, contentLast) || matches(unspacedScript, afterFirst) { return "" }
         return " "
+    }
+
+    private static func endsWithOpeningAttach(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        if openingAttachChars.contains(last) { return true }
+        if last == "\"" || last == "'" {
+            guard let prev = text.dropLast().last else { return true }
+            return prev.isWhitespace || openingAttachChars.contains(prev)
+        }
+        return false
+    }
+
+    private static func startsWithClosingAttach(_ text: String) -> Bool {
+        guard let first = text.first else { return false }
+        if closingAttachChars.contains(first) { return true }
+        if first == "\"" {
+            guard let next = text.dropFirst().first else { return true }
+            return next.isWhitespace || closingAttachChars.contains(next)
+        }
+        if first == "'" {
+            let rest = text.dropFirst()
+            guard let next = rest.first else { return true }
+            if next.isWhitespace || closingAttachChars.contains(next) { return true }
+            let lowered = rest.lowercased()
+            for suffix in apostropheSuffixes where lowered.hasPrefix(suffix) {
+                let boundary = rest.index(rest.startIndex, offsetBy: suffix.count)
+                if boundary == rest.endIndex || !(rest[boundary].isLetter || rest[boundary].isNumber) {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
     }
 
     static func leadingWord(in text: String) -> String {
@@ -690,6 +737,26 @@ enum DictationCursorFormatter {
         let lineStart = text.lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
         let currentLine = String(text[lineStart...]).trimmingCharacters(in: .whitespaces)
         return !currentLine.isEmpty && matchesWhole(listPrefix, currentLine)
+    }
+
+    static func hasPendingVocabularyPhrasePrefix(
+        for partialText: String,
+        in customWords: [CustomWord]
+    ) -> Bool {
+        let trimmed = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        for entry in customWords where entry.isEnabled && entry.kind == .vocabulary {
+            let target = entry.targetWord.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard target.count > trimmed.count,
+                  let range = target.range(of: trimmed, options: [.anchored, .caseInsensitive]) else {
+                continue
+            }
+            let nextChar = target[range.upperBound]
+            if !(nextChar.isLetter || nextChar.isNumber) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func matchingVocabularyEntry(atStartOf text: String, in customWords: [CustomWord]) -> String? {

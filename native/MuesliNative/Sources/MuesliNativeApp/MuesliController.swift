@@ -1140,9 +1140,7 @@ public final class MuesliController: NSObject {
     private var capturedDictationCorrectionTargetApp: DictationCorrectionTargetApp?
     private var capturedDictationFormattingRules: [DictationAppFormattingRule] = []
     private var buffersStreamingDictation = false
-    private var capturedStreamingCursorContext: CursorSurroundingText?
-    private var lockedStreamingOpeningAdjustment: DictationCursorFormatter.OpeningAdjustment?
-    private var streamingCursorContextTask: Task<Void, Never>?
+    private let streamingCursorContext = StreamingCursorContextCoordinator()
     #if DEBUG
     var dictationOutputTestHooks: DictationOutputTestHooks?
     var onDeviceCleanupResolverForTesting: ((TranscriptCleanupBackendOption, BackendOption) -> OnDeviceCleanupTarget?)?
@@ -15268,10 +15266,7 @@ public final class MuesliController: NSObject {
         capturedDictationCorrectionTargetApp = nil
         capturedDictationFormattingRules = []
         buffersStreamingDictation = false
-        capturedStreamingCursorContext = nil
-        lockedStreamingOpeningAdjustment = nil
-        streamingCursorContextTask?.cancel()
-        streamingCursorContextTask = nil
+        streamingCursorContext.reset()
     }
 
     private func dictationTargetApp(
@@ -15663,9 +15658,12 @@ public final class MuesliController: NSObject {
         streamingLanguage = config.resolvedNemotron35Language
         previousStreamText = ""
         dictationStartedAt = Date()
-        if currentDictationOutputMode == .paste, !buffersStreamingDictation {
-            capturedStreamingCursorContext = dictationOutputTestHooks?.surroundingText()
-        }
+        streamingCursorContext.setForTesting(
+            sessionID: id,
+            surrounding: (currentDictationOutputMode == .paste && !buffersStreamingDictation)
+                ? dictationOutputTestHooks?.surroundingText()
+                : nil
+        )
         return id
     }
 
@@ -15732,18 +15730,13 @@ public final class MuesliController: NSObject {
             : TranscriptionEngineArtifactsFilter.stableRecognitionPrefix(String(stable)))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var visible = ChineseTranscriptionOutput.apply(recognized, language: streamingLanguage.rawValue)
-        if let surrounding = capturedStreamingCursorContext {
-            if lockedStreamingOpeningAdjustment == nil, !visible.isEmpty {
-                lockedStreamingOpeningAdjustment = DictationCursorFormatter.openingAdjustment(
-                    for: visible,
-                    surrounding: surrounding,
-                    customWords: config.customWords
-                )
-            }
-            if let adjustment = lockedStreamingOpeningAdjustment {
-                visible = DictationCursorFormatter.applyOpeningAdjustment(adjustment, to: visible)
-            }
-        }
+        guard let adjustedVisible = streamingCursorContext.adjustStreamingVisibleText(
+            visible,
+            sessionID: sessionID,
+            isFinal: isFinal,
+            customWords: config.customWords
+        ) else { return }
+        visible = adjustedVisible
         guard visible.hasPrefix(previousStreamText) else { return }
         let delta = String(visible.dropFirst(previousStreamText.count))
         previousStreamText = visible
@@ -16081,7 +16074,23 @@ public final class MuesliController: NSObject {
                 startNemotronStreamingAsync(
                     sessionID: sessionID
                 )
-                captureStreamingCursorContext(sessionID: sessionID)
+                let overrideSurrounding: (() -> CursorSurroundingText?)?
+                #if DEBUG
+                overrideSurrounding = dictationOutputTestHooks.map { hooks in { hooks.surroundingText() } }
+                #else
+                overrideSurrounding = nil
+                #endif
+                streamingCursorContext.beginCapture(
+                    sessionID: sessionID,
+                    enabled: currentDictationOutputMode == .paste && !buffersStreamingDictation && !isDictationTestMode,
+                    isStillActiveAndEmpty: { [weak self] in
+                        guard let self else { return false }
+                        return self.isNemotron35Streaming
+                            && self.nemotron35StreamingSessionID == sessionID
+                            && self.previousStreamText.isEmpty
+                    },
+                    overrideSurrounding: overrideSurrounding
+                )
                 return true
             }
         }
@@ -16096,57 +16105,6 @@ public final class MuesliController: NSObject {
         dictationCaptureSessionID = sessionID
         activeDictationAudioSessionID = sessionID
         return true
-    }
-
-    private func captureStreamingCursorContext(sessionID: UUID) {
-        guard currentDictationOutputMode == .paste, !buffersStreamingDictation, !isDictationTestMode else { return }
-        #if DEBUG
-        if let hooks = dictationOutputTestHooks {
-            capturedStreamingCursorContext = hooks.surroundingText()
-            return
-        }
-        #endif
-        let ownPid = ProcessInfo.processInfo.processIdentifier
-        let frontmostApp = NSWorkspace.shared.frontmostApplication
-        if frontmostApp?.processIdentifier == ownPid, let keyWindow = NSApp.keyWindow {
-            capturedStreamingCursorContext = (keyWindow.firstResponder as? NSTextView)
-                .flatMap { DictationCursorContextReader.readFromOwnTextView($0) }
-            return
-        }
-        guard AXIsProcessTrusted() else { return }
-        let frontmostPid = frontmostApp?.processIdentifier
-        let frontmostBundleID = frontmostApp?.bundleIdentifier
-        streamingCursorContextTask?.cancel()
-        streamingCursorContextTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let result = PasteTargetProbe.probeExternalSurroundingText(
-                frontmostPid: frontmostPid,
-                frontmostBundleID: frontmostBundleID,
-                ownPid: ownPid
-            )
-            await MainActor.run { [weak self] in
-                guard let self,
-                      !Task.isCancelled,
-                      self.isNemotron35Streaming,
-                      self.nemotron35StreamingSessionID == sessionID,
-                      self.previousStreamText.isEmpty,
-                      self.lockedStreamingOpeningAdjustment == nil else {
-                    return
-                }
-                switch result {
-                case .text(let surrounding, let fromOtherApp):
-                    if fromOtherApp || NSWorkspace.shared.frontmostApplication?.processIdentifier == frontmostPid {
-                        self.capturedStreamingCursorContext = surrounding
-                    }
-                case .ownAppFocused:
-                    if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
-                        self.capturedStreamingCursorContext = DictationCursorContextReader.readFromOwnTextView(textView)
-                    }
-                case .none:
-                    break
-                }
-                self.streamingCursorContextTask = nil
-            }
-        }
     }
 
     private func handleToggleStop() {
@@ -16354,8 +16312,6 @@ public final class MuesliController: NSObject {
             return
         }
         if let sessionID { receiveNemotronStreamingPartial(finalText, sessionID: sessionID, isFinal: true) }
-        let lockedCaseAction = lockedStreamingOpeningAdjustment?.caseAction
-        let streamingSurrounding = capturedStreamingCursorContext
         let hadStreamingInsertion = currentDictationOutputMode == .paste
             && !buffersStreamingDictation && !previousStreamText.isEmpty
         isNemotron35Streaming = false
@@ -16367,23 +16323,17 @@ public final class MuesliController: NSObject {
         fputs("[muesli-native] Nemotron streaming stop, got \(finalText.count) chars\n", stderr)
         // Preserve every recovered word; a failed session may end mid-phrase.
         let recognized = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(ChineseTranscriptionOutput.apply(finalText, language: streamingLanguage.rawValue))
-        var cleaned = (recoveredAfterFailure ? recognized : FillerWordFilter.apply(recognized))
+        let shouldCapitalizeSentenceStart = !(hadStreamingInsertion && streamingCursorContext.hasCapturedContext)
+        var cleaned = (recoveredAfterFailure
+            ? recognized
+            : FillerWordFilter.apply(recognized, capitalizeSentenceStart: shouldCapitalizeSentenceStart))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if hadStreamingInsertion, !cleaned.isEmpty {
-            let trimmedRecognized = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
-            if DictationCursorFormatter.leadingWord(in: trimmedRecognized)
-                .caseInsensitiveCompare(DictationCursorFormatter.leadingWord(in: cleaned)) == .orderedSame {
-                if let lockedCaseAction {
-                    cleaned = DictationCursorFormatter.applyCaseAction(lockedCaseAction, to: cleaned)
-                }
-            } else if let streamingSurrounding {
-                let caseAction = DictationCursorFormatter.openingAdjustment(
-                    for: cleaned,
-                    surrounding: streamingSurrounding,
-                    customWords: config.customWords
-                ).caseAction
-                cleaned = DictationCursorFormatter.applyCaseAction(caseAction, to: cleaned)
-            }
+            cleaned = streamingCursorContext.adjustHistoryText(
+                cleaned,
+                recognized: recognized,
+                customWords: config.customWords
+            )
         }
         let shouldPersistTargetApp = DictationAttributionPolicy.shouldPersist(
             isPasteOutput: outputMode == .paste,

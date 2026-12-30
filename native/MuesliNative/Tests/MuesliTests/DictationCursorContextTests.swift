@@ -254,6 +254,57 @@ struct DictationCursorContextTests {
         ).contentText == "wait.")
     }
 
+    @Test("Straight quotes distinguish opening and closing roles for spacing")
+    func straightQuoteSpacing() {
+        // Closing straight double quote receives a leading space.
+        #expect(DictationCursorFormatter.format(
+            "and left.",
+            surrounding: CursorSurroundingText(before: "He said \"yes\"", after: "")
+        ) == CursorFormattedInsertion(contentText: "and left.", insertionText: " and left. "))
+
+        // Opening straight double quote attaches without a space.
+        #expect(DictationCursorFormatter.format(
+            "hello",
+            surrounding: CursorSurroundingText(before: "He said \"", after: "")
+        ) == CursorFormattedInsertion(contentText: "hello", insertionText: "hello"))
+
+        // Closing straight single quote receives a leading space.
+        #expect(DictationCursorFormatter.format(
+            "and left.",
+            surrounding: CursorSurroundingText(before: "He said 'yes'", after: "")
+        ) == CursorFormattedInsertion(contentText: "and left.", insertionText: " and left. "))
+
+        // Opening straight double quote at start of dictated text gets a leading space.
+        #expect(DictationCursorFormatter.format(
+            "\"yes\"",
+            surrounding: CursorSurroundingText(before: "He said", after: "")
+        ) == CursorFormattedInsertion(contentText: "\"yes\"", insertionText: " \"yes\""))
+
+        // Closing straight quote at end of dictated text gets a trailing space.
+        #expect(DictationCursorFormatter.format(
+            "\"yes\"",
+            surrounding: CursorSurroundingText(before: "", after: "and left.")
+        ) == CursorFormattedInsertion(contentText: "\"yes\"", insertionText: "\"yes\" "))
+
+        // Opening straight quote in following text gets a trailing space.
+        #expect(DictationCursorFormatter.format(
+            "He said",
+            surrounding: CursorSurroundingText(before: "", after: "\"yes\"")
+        ) == CursorFormattedInsertion(contentText: "He said", insertionText: "He said "))
+
+        // Closing straight quote in following text attaches without a trailing space.
+        #expect(DictationCursorFormatter.format(
+            "yes",
+            surrounding: CursorSurroundingText(before: "", after: "\" and left.")
+        ) == CursorFormattedInsertion(contentText: "Yes", insertionText: "Yes"))
+
+        // Apostrophe contraction/possessive attaches without a trailing space.
+        #expect(DictationCursorFormatter.format(
+            "John",
+            surrounding: CursorSurroundingText(before: "", after: "'s car")
+        ) == CursorFormattedInsertion(contentText: "John", insertionText: "John"))
+    }
+
     @Test("Multi-word and hyphenated vocabulary entries preserve casing with longest-match precedence")
     func multiWordAndHyphenatedVocabulary() {
         let customWords = [
@@ -394,7 +445,7 @@ struct DictationCursorContextTests {
 
     @Test("Reads surrounding text directly from Muesli's own editable NSTextView")
     @MainActor
-    func readsOwnNSTextView() {
+    func readsOwnNSTextView() throws {
         let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
         textView.string = "picophone is unlocked but the toggle is hidden"
         textView.setSelectedRange(NSRange(location: 26, length: 0))
@@ -407,6 +458,37 @@ struct DictationCursorContextTests {
 
         textView.isEditable = false
         #expect(DictationCursorContextReader.readFromOwnTextView(textView) == nil)
+
+        // Secure field editor delegates back to its NSSecureTextField and must never be read.
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        window.contentView = contentView
+
+        let secureField = NSSecureTextField(frame: NSRect(x: 10, y: 10, width: 200, height: 24))
+        secureField.stringValue = "sk-secret-api-key"
+        contentView.addSubview(secureField)
+        secureField.selectText(nil)
+        let secureEditor = try #require(secureField.currentEditor() as? NSTextView)
+        secureEditor.setSelectedRange(NSRange(location: 3, length: 0))
+        #expect(DictationCursorContextReader.readFromOwnTextView(secureEditor) == nil)
+
+        // Regular text field editor delegates to NSTextField and remains readable.
+        let plainField = NSTextField(frame: NSRect(x: 10, y: 50, width: 200, height: 24))
+        plainField.stringValue = "Hello world"
+        contentView.addSubview(plainField)
+        plainField.selectText(nil)
+        let plainEditor = try #require(plainField.currentEditor() as? NSTextView)
+        plainEditor.setSelectedRange(NSRange(location: 6, length: 0))
+        #expect(DictationCursorContextReader.readFromOwnTextView(plainEditor) ==
+            CursorSurroundingText(before: "Hello ", after: "world"))
     }
 
     // MARK: - End-to-end integration
@@ -584,6 +666,131 @@ struct DictationCursorContextTests {
         // Leading filler stripped before pronoun "I": History preserves "I" instead of lowercasing it.
         let fillerBeforeI = try runSession(surrounding: CursorSurroundingText(before: "I think ", after: ""), text: "Um, I agree.")
         #expect(fillerBeforeI.saved == "I agree.")
+    }
+
+    @Test("Nemotron live streaming defers opening case lock while a multi-word vocabulary prefix is pending")
+    @MainActor
+    func nemotronStreamingDefersVocabularyPhrasePrefix() throws {
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = try #require(NSPasteboard(name: .init("muesli-cursor-vocab-stream-\(UUID())")))
+        defer { board.releaseGlobally() }
+
+        let database = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try database.migrateIfNeeded()
+        let store = makeTestConfigStore(supportDirectory: directory)
+        var config = AppConfig()
+        config.customWords = [CustomWord(word: "muesli pro")]
+        store.save(config)
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: database,
+            configStore: store
+        )
+
+        func run(partials: [String], final: String) throws -> (typedDuringPartials: [String], typedTotal: String, saved: String?) {
+            var typedTotal = ""
+            var partialSnapshots: [String] = []
+            controller.dictationOutputTestHooks = .init(
+                pasteboard: board,
+                targetApplication: { .current },
+                typeText: { typedTotal += $0 },
+                pasteTarget: { .text },
+                surroundingText: { .empty }
+            )
+            let sessionID = controller.startStreamingFormattingForTesting(bundleID: "com.example.editor")
+            for partial in partials {
+                controller.receiveStreamingFormattingForTesting(partial, sessionID: sessionID)
+                partialSnapshots.append(typedTotal)
+            }
+            controller.finishStreamingFormattingForTesting(final, sessionID: sessionID)
+            return (partialSnapshots, typedTotal, try database.recentDictations().first?.rawText)
+        }
+
+        // Prefix "muesli " waits; completing "muesli pro works." keeps lowercase.
+        let matched = try run(partials: ["muesli "], final: "muesli pro works.")
+        #expect(matched.typedDuringPartials == [""])
+        #expect(matched.typedTotal == "muesli pro works.")
+        #expect(matched.saved == "muesli pro works.")
+
+        // Prefix "muesli " waits; diverging to "muesli rocks." capitalizes sentence start.
+        let diverged = try run(partials: ["muesli ", "muesli rocks. "], final: "muesli rocks.")
+        #expect(diverged.typedDuringPartials == ["", "Muesli rocks."])
+        #expect(diverged.typedTotal == "Muesli rocks.")
+        #expect(diverged.saved == "Muesli rocks.")
+
+        // Prefix "muesli " waits; finalizing with just "muesli" capitalizes sentence start.
+        let endedEarly = try run(partials: ["muesli "], final: "muesli")
+        #expect(endedEarly.typedDuringPartials == [""])
+        #expect(endedEarly.typedTotal == "Muesli")
+        #expect(endedEarly.saved == "Muesli")
+    }
+
+    @Test("StreamingCursorContextCoordinator rejects stale nonactivating panel context after focus changes")
+    @MainActor
+    func coordinatorRejectsStaleFromOtherAppResult() async {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let coordinator = StreamingCursorContextCoordinator()
+        let sample = CursorSurroundingText(before: "I think ", after: "")
+
+        // Frontmost app changes while the probe is in flight -> reject even when fromOtherApp is true.
+        var frontmostPid: pid_t = ownPid
+        let session1 = UUID()
+        coordinator.beginCapture(
+            sessionID: session1,
+            enabled: true,
+            isStillActiveAndEmpty: { true },
+            externalProbe: { _, _, _ in
+                .text(sample, targetPid: 999, fromOtherApp: true)
+            },
+            currentFrontmostPid: {
+                let value = frontmostPid
+                frontmostPid = 1234
+                return value
+            },
+            currentFrontmostBundleID: { "com.muesli.app" },
+            hasOwnKeyWindow: { false }
+        )
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(coordinator.currentCapturedContextForTesting == nil)
+
+        // Own app gains a key window while launcher probe is in flight -> reject.
+        var keyWindowVisible = false
+        let session2 = UUID()
+        coordinator.beginCapture(
+            sessionID: session2,
+            enabled: true,
+            isStillActiveAndEmpty: { true },
+            externalProbe: { _, _, _ in
+                .text(sample, targetPid: 999, fromOtherApp: true)
+            },
+            currentFrontmostPid: { ownPid },
+            currentFrontmostBundleID: { "com.muesli.app" },
+            hasOwnKeyWindow: {
+                defer { keyWindowVisible = true }
+                return keyWindowVisible
+            }
+        )
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(coordinator.currentCapturedContextForTesting == nil)
+
+        // Focus remains unchanged with no own key window -> accept.
+        let session3 = UUID()
+        coordinator.beginCapture(
+            sessionID: session3,
+            enabled: true,
+            isStillActiveAndEmpty: { true },
+            externalProbe: { _, _, _ in
+                .text(sample, targetPid: 999, fromOtherApp: true)
+            },
+            currentFrontmostPid: { ownPid },
+            currentFrontmostBundleID: { "com.muesli.app" },
+            hasOwnKeyWindow: { false }
+        )
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(coordinator.currentCapturedContextForTesting == sample)
     }
     #endif
 
