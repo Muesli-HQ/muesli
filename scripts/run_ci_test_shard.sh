@@ -223,6 +223,7 @@ case "${shard}" in
       PasteTargetProbeTests
       DictationPasteSpacingPolicyTests
       DictationPasteSpacingTests
+      DictationCursorContextTests
       DictationAppFormattingTests
       QuillAssistantTests
       QuilTransformationTests

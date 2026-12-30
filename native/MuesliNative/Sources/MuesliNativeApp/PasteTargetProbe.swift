@@ -21,6 +21,11 @@ enum PasteTargetKind: Equatable {
     }
 }
 
+struct PasteTargetSnapshot: Equatable, Sendable {
+    let kind: PasteTargetKind
+    let surroundingText: CursorSurroundingText?
+}
+
 /// Classifies the focused element before a dictation paste. Only a clear
 /// "nothing to type into" answer skips the paste; doubt always pastes.
 enum PasteTargetProbe {
@@ -158,9 +163,20 @@ enum PasteTargetProbe {
 
     @MainActor
     static func probeFrontmost() -> PasteTargetKind {
-        let (kind, role, focus) = readFocus()
-        fputs("[muesli-native] paste_target=\(kind.logName) role=\(role ?? "none") focus=\(focus)\n", stderr)
-        return kind
+        probeFrontmostWithContext().kind
+    }
+
+    @MainActor
+    static func probeFrontmostWithContext() -> PasteTargetSnapshot {
+        let (kind, role, focus, surroundingText) = readFocus()
+        let contextMeta: String
+        if let surroundingText {
+            contextMeta = " before=\(surroundingText.before.count) after=\(surroundingText.after.count)"
+        } else {
+            contextMeta = ""
+        }
+        fputs("[muesli-native] paste_target=\(kind.logName) role=\(role ?? "none") focus=\(focus)\(contextMeta)\n", stderr)
+        return PasteTargetSnapshot(kind: kind, surroundingText: surroundingText)
     }
 
     /// AX requests to our own process would wait on the main thread they are
@@ -168,17 +184,22 @@ enum PasteTargetProbe {
     /// Every external request shares one `axBudget` deadline; a request lost to
     /// it only removes evidence.
     @MainActor
-    private static func readFocus() -> (PasteTargetKind, String?, String) {
+    private static func readFocus() -> (PasteTargetKind, String?, String, CursorSurroundingText?) {
         let ownPid = ProcessInfo.processInfo.processIdentifier
         guard let application = NSWorkspace.shared.frontmostApplication else {
-            return (.unknown, nil, "none")
+            return (.unknown, nil, "none", nil)
         }
         if application.processIdentifier == ownPid {
             if let keyWindow = NSApp.keyWindow {
-                return (classifyOwnAppFirstResponder(keyWindow.firstResponder), nil, "muesli")
+                let responder = keyWindow.firstResponder
+                let kind = classifyOwnAppFirstResponder(responder)
+                let surrounding = kind == .text
+                    ? (responder as? NSTextView).flatMap { DictationCursorContextReader.readFromOwnTextView($0) }
+                    : nil
+                return (kind, nil, "muesli", surrounding)
             }
             guard AXIsProcessTrusted() else {
-                return (.notText, nil, "muesli")
+                return (.notText, nil, "muesli", nil)
             }
             let deadline = Date().addingTimeInterval(axBudget)
             if let (result, focused) = readSystemWideFocus(deadline: deadline) {
@@ -189,16 +210,19 @@ enum PasteTargetProbe {
                         let external = describe(element, deadline: deadline, bundleID: nil, focusedWindow: { nil })
                         let resolved = resolveOwnAppFocus(hasKeyWindow: false, ownResponderKind: .notText,
                                                           externalSystemWide: external.kind)
-                        return (resolved, external.role, "other_app")
+                        let surrounding = resolved == .text
+                            ? DictationCursorContextReader.readFromAXElement(element, subrole: external.subrole)
+                            : nil
+                        return (resolved, external.role, "other_app", surrounding)
                     }
                 } else if result == .noValue {
-                    return (.notText, nil, "muesli")
+                    return (.notText, nil, "muesli", nil)
                 }
             }
-            return (.unknown, nil, "muesli")
+            return (.unknown, nil, "muesli", nil)
         }
         guard AXIsProcessTrusted() else {
-            return (.unknown, nil, "none")
+            return (.unknown, nil, "none", nil)
         }
         let deadline = Date().addingTimeInterval(axBudget)
         let frontmostPid = application.processIdentifier
@@ -214,36 +238,41 @@ enum PasteTargetProbe {
         }
 
         // The keyboard focus first: it can sit in a nonactivating panel of another app.
-        var systemWide: (kind: PasteTargetKind, role: String?)?
+        var systemWide: (kind: PasteTargetKind, role: String?, subrole: String?, element: AXUIElement?)?
         var systemWidePid: pid_t?
         if let systemFocus = readSystemWideFocus(deadline: deadline) {
             let (result, focused) = systemFocus
             if result != .success {
                 systemWide = (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: result,
                                        focusedWindow: result == .noValue ? focusedWindow() : nil,
-                                       frontmostBundleID: application.bundleIdentifier), nil)
+                                       frontmostBundleID: application.bundleIdentifier), nil, nil, nil)
             } else if let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
                 let element = focused as! AXUIElement
                 var pid: pid_t = 0
                 if AXUIElementGetPid(element, &pid) == .success {
                     if pid == ownPid {
-                        return (classifyOwnAppFirstResponder(NSApp.keyWindow?.firstResponder), nil, "muesli")
+                        let responder = NSApp.keyWindow?.firstResponder
+                        let kind = classifyOwnAppFirstResponder(responder)
+                        let surrounding = kind == .text
+                            ? (responder as? NSTextView).flatMap { DictationCursorContextReader.readFromOwnTextView($0) }
+                            : nil
+                        return (kind, nil, "muesli", surrounding)
                     }
                     systemWidePid = pid
                     systemWide = describe(element, deadline: deadline,
                                           bundleID: pid == frontmostPid ? application.bundleIdentifier : nil,
                                           focusedWindow: focusedWindow)
                 } else {
-                    systemWide = (.unknown, nil)
+                    systemWide = (.unknown, nil, nil, nil)
                 }
             } else {
-                systemWide = (.unknown, nil)
+                systemWide = (.unknown, nil, nil, nil)
             }
         }
 
         // The keyboard focus already sits in the frontmost app: it is that app's
         // focused element too, so it is described once.
-        let frontmost: (kind: PasteTargetKind, role: String?)
+        let frontmost: (kind: PasteTargetKind, role: String?, subrole: String?, element: AXUIElement?)
         if systemWidePid == frontmostPid, let systemWide {
             frontmost = systemWide
         } else {
@@ -258,12 +287,19 @@ enum PasteTargetProbe {
             currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier
         )
         if rawKind == .notText, kind == .unknown {
-            return (.unknown, nil, "focus_changed")
+            return (.unknown, nil, "focus_changed", nil)
+        }
+        let winner = samePid ? frontmost : (systemWide ?? frontmost)
+        let surrounding: CursorSurroundingText?
+        if kind == .text, let element = winner.element {
+            surrounding = DictationCursorContextReader.readFromAXElement(element, subrole: winner.subrole)
+        } else {
+            surrounding = nil
         }
         let onDesktop = kind == .notText
             && isFinderDesktop(bundleID: application.bundleIdentifier, focusedWindow: windowAnswer ?? nil)
         let focus = onDesktop ? "desktop" : systemWide == nil ? "unread" : (samePid ? "frontmost" : "other_app")
-        return (kind, samePid ? frontmost.role : systemWide?.role, focus)
+        return (kind, winner.role, focus, surrounding)
     }
 
     /// The system-wide focused element, read with a bounded timeout. Nil when the
@@ -279,16 +315,16 @@ enum PasteTargetProbe {
     }
 
     private static func readApplicationFocus(_ appElement: AXUIElement, bundleID: String?, deadline: Date,
-                                             focusedWindow: () -> Bool?) -> (kind: PasteTargetKind, role: String?) {
-        guard setTimeout(appElement, deadline: deadline) else { return (.unknown, nil) }
+                                             focusedWindow: () -> Bool?) -> (kind: PasteTargetKind, role: String?, subrole: String?, element: AXUIElement?) {
+        guard setTimeout(appElement, deadline: deadline) else { return (.unknown, nil, nil, nil) }
         var focused: CFTypeRef?
         let focusResult = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused)
         guard focusResult == .success else {
             return (classify(role: nil, subrole: nil, selectedRangeSettable: false, focusError: focusResult,
                              focusedWindow: focusResult == .noValue ? focusedWindow() : nil,
-                             frontmostBundleID: bundleID), nil)
+                             frontmostBundleID: bundleID), nil, nil, nil)
         }
-        guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return (.unknown, nil) }
+        guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return (.unknown, nil, nil, nil) }
         return describe(focused as! AXUIElement, deadline: deadline, bundleID: bundleID, focusedWindow: focusedWindow)
     }
 
@@ -306,7 +342,7 @@ enum PasteTargetProbe {
 
     /// `bundleID` is the frontmost app's when the element belongs to it, else nil.
     private static func describe(_ element: AXUIElement, deadline: Date, bundleID: String?,
-                                 focusedWindow: () -> Bool?) -> (kind: PasteTargetKind, role: String?) {
+                                 focusedWindow: () -> Bool?) -> (kind: PasteTargetKind, role: String?, subrole: String?, element: AXUIElement?) {
         let role = string(element, kAXRoleAttribute, deadline: deadline)
         let subrole = string(element, kAXSubroleAttribute, deadline: deadline)
         var settable = DarwinBoolean(false)
@@ -319,7 +355,7 @@ enum PasteTargetProbe {
         // A read lost to the budget only removes evidence, so it can never turn a
         // field into `.notText` unless its role or Finder's desktop already says so.
         return (classify(role: role, subrole: subrole, selectedRangeSettable: rangeSettable, focusError: nil,
-                         focusedWindow: window, frontmostBundleID: bundleID), role)
+                         focusedWindow: window, frontmostBundleID: bundleID), role, subrole, element)
     }
 
     private static func setTimeout(_ element: AXUIElement, deadline: Date) -> Bool {

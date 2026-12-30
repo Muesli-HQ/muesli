@@ -487,6 +487,7 @@ final class LiveDictationTextTarget {
     private(set) var hasAttemptedWrite = false
     private(set) var applicationName: String?
     private(set) var bundleIdentifier: String?
+    private(set) var initialSurroundingText: CursorSurroundingText?
     var isAppendOnly: Bool { access.transport == .appendOnlyCanvas }
     var canvasMode: CanvasSurfaceMode? { access.appendOnlyOperations?.surfaceMode }
 
@@ -507,6 +508,7 @@ final class LiveDictationTextTarget {
             self.readbackTiming = readbackTiming
             expected = Snapshot(text: "", selection: NSRange(location: 0, length: 0))
             ownedRange = NSRange(location: 0, length: 0)
+            initialSurroundingText = nil
             Self.activeTarget = self
             return
         }
@@ -527,6 +529,14 @@ final class LiveDictationTextTarget {
             let matches = evidence.confirmsEmptyValue(snapshot.text)
             if matches { initialEmptyPlaceholderValue = snapshot.text }
             onDiagnostic("capture_placeholder:value_length=\(snapshot.text.utf16.count):placeholder_length=\(evidence.value?.utf16.count ?? -1):character_count=\(evidence.characterCount.map(String.init(describing:)) ?? "unavailable"):verified_empty=\(matches):source=\(evidence.source):structure=\(evidence.structuralStatus)")
+        }
+        if initialEmptyPlaceholderValue != nil || canAcknowledgeEmptyLineSentinelRemoval {
+            initialSurroundingText = .empty
+        } else {
+            initialSurroundingText = CursorSurroundingText.from(
+                text: snapshot.text,
+                selection: snapshot.selection
+            )
         }
         Self.activeTarget = self
     }

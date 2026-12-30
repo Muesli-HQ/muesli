@@ -460,13 +460,13 @@ struct LiveDictationTextTargetTests {
         let delivered = try await BufferedDictationFinalizer.deliver(
             text: "Cleaned words.", target: target, isCurrent: { true },
             correctionMonitoringEnabled: { true }, onDelivered: { text in
-                #expect(editor.text == "Before Cleaned words.  after")
+                #expect(editor.text == "Before cleaned words after")
                 baselines.append(text)
             }
         )
         #expect(delivered)
         #expect(clock.ticks > 0)
-        #expect(baselines == ["Cleaned words."])
+        #expect(baselines == ["cleaned words"])
     }
 
     @Test(arguments: [false, true])

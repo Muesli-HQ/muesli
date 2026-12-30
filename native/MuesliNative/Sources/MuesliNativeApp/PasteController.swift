@@ -143,6 +143,7 @@ enum PasteController {
         text: String,
         appendDictationSentenceSpace: Bool = false,
         prepareTextForTarget: @escaping @MainActor (String, NSRunningApplication?) -> String = { text, _ in text },
+        prepareInsertionForTarget: (@MainActor (String, NSRunningApplication?) -> CursorFormattedInsertion)? = nil,
         onTextPrepared: @escaping @MainActor (String) -> Void = { _ in },
         pasteboard: NSPasteboard = .general,
         shortcut: PasteShortcut = .automatic,
@@ -209,22 +210,40 @@ enum PasteController {
 
             // Apply output preferences to the actual recipient, after model/dictionary
             // processing and before spacing. Never overwrite a newer clipboard owner.
-            let formattedText = prepareTextForTarget(text, targetApplication)
-            if formattedText != text {
-                guard transaction.canDispatch else {
-                    onLifecycleEvent(.clipboardOwnershipLost)
-                    settleFailedDispatch()
-                    return
+            let formattedText: String
+            if let prepareInsertionForTarget {
+                let insertion = prepareInsertionForTarget(text, targetApplication)
+                formattedText = insertion.contentText
+                if insertion.insertionText != pastedText {
+                    guard transaction.canDispatch else {
+                        onLifecycleEvent(.clipboardOwnershipLost)
+                        settleFailedDispatch()
+                        return
+                    }
+                    guard transaction.stage(insertion.insertionText, write: stageText) else {
+                        onLifecycleEvent(.clipboardStageFailed)
+                        settleFailedDispatch()
+                        return
+                    }
                 }
-                let separator = DictationPasteSpacing.trailingSeparator(after: formattedText)
-                let originalSeparator = DictationPasteSpacing.trailingSeparator(after: text)
-                let formattedPaste = appendDictationSentenceSpace
-                    ? formattedText + (separator.isEmpty ? originalSeparator : separator)
-                    : formattedText
-                guard transaction.stage(formattedPaste, write: stageText) else {
-                    onLifecycleEvent(.clipboardStageFailed)
-                    settleFailedDispatch()
-                    return
+            } else {
+                formattedText = prepareTextForTarget(text, targetApplication)
+                if formattedText != text {
+                    guard transaction.canDispatch else {
+                        onLifecycleEvent(.clipboardOwnershipLost)
+                        settleFailedDispatch()
+                        return
+                    }
+                    let separator = DictationPasteSpacing.trailingSeparator(after: formattedText)
+                    let originalSeparator = DictationPasteSpacing.trailingSeparator(after: text)
+                    let formattedPaste = appendDictationSentenceSpace
+                        ? formattedText + (separator.isEmpty ? originalSeparator : separator)
+                        : formattedText
+                    guard transaction.stage(formattedPaste, write: stageText) else {
+                        onLifecycleEvent(.clipboardStageFailed)
+                        settleFailedDispatch()
+                        return
+                    }
                 }
             }
             onTextPrepared(formattedText)

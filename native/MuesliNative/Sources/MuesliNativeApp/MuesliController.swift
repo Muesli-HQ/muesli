@@ -37,6 +37,7 @@ struct DictationOutputTestHooks {
     var dispatchPaste: (PasteShortcut) -> Bool = { _ in true }
     /// Stands in for the focused-element probe; the default pastes as today.
     var pasteTarget: () -> PasteTargetKind = { .text }
+    var surroundingText: () -> CursorSurroundingText? = { nil }
     var monitorCorrections: (String) -> Void = { _ in }
     var warning: (String) -> Void = { _ in }
     /// Receives the text a Copied card would show.
@@ -1139,6 +1140,8 @@ public final class MuesliController: NSObject {
     private var capturedDictationCorrectionTargetApp: DictationCorrectionTargetApp?
     private var capturedDictationFormattingRules: [DictationAppFormattingRule] = []
     private var buffersStreamingDictation = false
+    private var capturedStreamingCursorContext: CursorSurroundingText?
+    private var lockedStreamingOpeningAdjustment: DictationCursorFormatter.OpeningAdjustment?
     #if DEBUG
     var dictationOutputTestHooks: DictationOutputTestHooks?
     var onDeviceCleanupResolverForTesting: ((TranscriptCleanupBackendOption, BackendOption) -> OnDeviceCleanupTarget?)?
@@ -15264,6 +15267,8 @@ public final class MuesliController: NSObject {
         capturedDictationCorrectionTargetApp = nil
         capturedDictationFormattingRules = []
         buffersStreamingDictation = false
+        capturedStreamingCursorContext = nil
+        lockedStreamingOpeningAdjustment = nil
     }
 
     private func dictationTargetApp(
@@ -15413,17 +15418,37 @@ public final class MuesliController: NSObject {
         } else {
             appendOnlyPipeline = nil
         }
+        let customWords = config.customWords
+        var lockedOpeningAdjustment: DictationCursorFormatter.OpeningAdjustment?
         let delivery = BufferedDictationPreviewDelivery(deliver: { update in
+            var committed = update.committedText
+            var tail = update.tail
             if !target.isAppendOnly, backend.supportsWhisperLanguageSelection && whisperLanguage == .chineseTraditional {
                 // Keep contextual glyphs editable until finalization.
-                return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
-                    update.committedText + update.tail, language: whisperLanguage.rawValue))
+                tail = ChineseTranscriptionOutput.apply(committed + tail, language: whisperLanguage.rawValue)
+                committed = ""
+            } else if !target.isAppendOnly, backend.backend == "cohere" && cohereLanguage == .chineseTraditional {
+                tail = ChineseTranscriptionOutput.apply(committed + tail, language: cohereLanguage.rawValue)
+                committed = ""
             }
-            if !target.isAppendOnly, backend.backend == "cohere" && cohereLanguage == .chineseTraditional {
-                return await target.update(committedText: "", tail: ChineseTranscriptionOutput.apply(
-                    update.committedText + update.tail, language: cohereLanguage.rawValue))
+            if !target.isAppendOnly, let surrounding = target.initialSurroundingText {
+                let firstPreview = committed.isEmpty ? tail : committed
+                if lockedOpeningAdjustment == nil, !firstPreview.isEmpty {
+                    lockedOpeningAdjustment = DictationCursorFormatter.openingAdjustment(
+                        for: firstPreview,
+                        surrounding: surrounding,
+                        customWords: customWords
+                    )
+                }
+                if let adjustment = lockedOpeningAdjustment {
+                    if !committed.isEmpty {
+                        committed = DictationCursorFormatter.applyOpeningAdjustment(adjustment, to: committed)
+                    } else if !tail.isEmpty {
+                        tail = DictationCursorFormatter.applyOpeningAdjustment(adjustment, to: tail)
+                    }
+                }
             }
-            return await target.update(committedText: update.committedText, tail: update.tail)
+            return await target.update(committedText: committed, tail: tail)
         }, onResult: { [weak self] update, accepted in
             guard let self else { return }
             self.markDictationLatency("buffered_preview revision=\(update.revision) committed=\(update.committedText.utf16.count) draft=\(update.tail.utf16.count) accepted=\(accepted)", trace: previewTrace)
@@ -15700,7 +15725,19 @@ public final class MuesliController: NSObject {
         let recognized = (isFinal ? TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(String(stable))
             : TranscriptionEngineArtifactsFilter.stableRecognitionPrefix(String(stable)))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = ChineseTranscriptionOutput.apply(recognized, language: streamingLanguage.rawValue)
+        var visible = ChineseTranscriptionOutput.apply(recognized, language: streamingLanguage.rawValue)
+        if let surrounding = capturedStreamingCursorContext {
+            if lockedStreamingOpeningAdjustment == nil, !visible.isEmpty {
+                lockedStreamingOpeningAdjustment = DictationCursorFormatter.openingAdjustment(
+                    for: visible,
+                    surrounding: surrounding,
+                    customWords: config.customWords
+                )
+            }
+            if let adjustment = lockedStreamingOpeningAdjustment {
+                visible = DictationCursorFormatter.applyOpeningAdjustment(adjustment, to: visible)
+            }
+        }
         guard visible.hasPrefix(previousStreamText) else { return }
         let delta = String(visible.dropFirst(previousStreamText.count))
         previousStreamText = visible
@@ -16019,6 +16056,17 @@ public final class MuesliController: NSObject {
                 nemotron35StreamingSessionID = sessionID
                 streamingLanguage = config.resolvedNemotron35Language
                 previousStreamText = ""
+                if currentDictationOutputMode == .paste, !buffersStreamingDictation, !isDictationTestMode {
+                    #if DEBUG
+                    if let hooks = dictationOutputTestHooks {
+                        capturedStreamingCursorContext = hooks.surroundingText()
+                    } else {
+                        capturedStreamingCursorContext = PasteTargetProbe.probeFrontmostWithContext().surroundingText
+                    }
+                    #else
+                    capturedStreamingCursorContext = PasteTargetProbe.probeFrontmostWithContext().surroundingText
+                    #endif
+                }
                 dictationStartedAt = Date()
                 dictationCaptureSessionID = sessionID
                 if let exclusion { meetingDictationExclusions[sessionID] = exclusion }
@@ -16392,8 +16440,9 @@ public final class MuesliController: NSObject {
         var pasteboard = NSPasteboard.general
         var targetProvider: @MainActor () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
         var simulatePaste: (@MainActor (PasteShortcut) -> Bool)?
-        var probePasteTarget: @MainActor () -> PasteTargetKind = { PasteTargetProbe.probeFrontmost() }
+        var probePasteTarget: @MainActor () -> PasteTargetSnapshot = { PasteTargetProbe.probeFrontmostWithContext() }
         var didRetainText = false
+        let customWords = config.customWords
         #if DEBUG
         // Snapshot the hooks just like the session preferences; late completion
         // must not accidentally use another test session's callbacks.
@@ -16402,7 +16451,9 @@ public final class MuesliController: NSObject {
             pasteboard = hooks.pasteboard
             targetProvider = hooks.targetApplication
             simulatePaste = hooks.dispatchPaste
-            probePasteTarget = hooks.pasteTarget
+            probePasteTarget = {
+                PasteTargetSnapshot(kind: hooks.pasteTarget(), surroundingText: hooks.surroundingText())
+            }
         }
         #endif
         let showWarning: @MainActor (String) -> Void = { [weak self] warning in
@@ -16423,7 +16474,8 @@ public final class MuesliController: NSObject {
         // Confirmed non-text targets skip Cmd+V and leave words on the clipboard.
         // Ambiguous (.unknown) targets still dispatch Cmd+V while retaining the
         // dictation on the clipboard and showing the Copied card.
-        let pasteTarget = probePasteTarget()
+        let targetSnapshot = probePasteTarget()
+        let pasteTarget = targetSnapshot.kind
         if pasteTarget == .notText {
             let copied = DictationAppFormattingRule.apply(text, bundleID: targetProvider()?.bundleIdentifier,
                                                           rules: formattingRules)
@@ -16456,8 +16508,20 @@ public final class MuesliController: NSObject {
         }
 
         PasteController.paste(text: text, appendDictationSentenceSpace: true,
-            prepareTextForTarget: { text, app in
-                DictationAppFormattingRule.apply(text, bundleID: app?.bundleIdentifier, rules: formattingRules)
+            prepareInsertionForTarget: { text, app in
+                let bundleID = app?.bundleIdentifier
+                let matchedRule = bundleID.flatMap { id in formattingRules.first(where: { $0.bundleID == id }) }
+                let appFormatted = DictationAppFormattingRule.apply(text, bundleID: bundleID, rules: formattingRules)
+                let forcePreserveCase = matchedRule?.formatting.letterCase == .lowercase
+                return DictationCursorFormatter.format(
+                    appFormatted,
+                    surrounding: targetSnapshot.surroundingText,
+                    customWords: customWords,
+                    appendSentenceSpace: true,
+                    fallbackTrailingSeparatorText: text,
+                    forcePreserveCase: forcePreserveCase,
+                    isFinal: true
+                )
             }, onTextPrepared: { preparedText = $0 }, pasteboard: pasteboard,
             shortcut: config.pasteShortcut,
             targetApplicationProvider: targetProvider,
@@ -16895,6 +16959,7 @@ public final class MuesliController: NSObject {
                     return
                 }
                 let liveDelivered: Bool?
+                var liveDeliveredContentText = text
                 if let liveContext {
                     let deliveryText: String
                     if let pipeline = liveContext.appendOnlyPipeline {
@@ -16909,14 +16974,20 @@ public final class MuesliController: NSObject {
                     } else {
                         deliveryText = text
                     }
-                    liveDelivered = try await BufferedDictationFinalizer.deliver(
+                    let deliveredResult = try await BufferedDictationFinalizer.deliver(
                         text: deliveryText,
                         target: liveContext.target,
+                        customWords: self.config.customWords,
                         isCurrent: { self.isCurrentDictationTranscription(id: transcriptionTaskID) },
                         correctionMonitoringEnabled: {
                             !isAppendOnlyCanvas
                                 && self.config.enableDictionaryCorrectionPrompts
                                 && ContentPrivacy.shared.permits(ContentPrivacy.session)
+                        },
+                        onFormatted: { finalText in
+                            if !isAppendOnlyCanvas {
+                                liveDeliveredContentText = finalText
+                            }
                         },
                         onDelivered: { finalText in
                             self.dictationCorrectionMonitor.start(
@@ -16928,6 +16999,7 @@ public final class MuesliController: NSObject {
                             }
                         }
                     )
+                    liveDelivered = deliveredResult
                     try Task.checkCancellation()
                     guard self.isCurrentDictationTranscription(id: transcriptionTaskID) else { return }
                 } else {
@@ -16950,7 +17022,7 @@ public final class MuesliController: NSObject {
                         // partially mutated the field. Preserve the final in history.
                         self.releaseStandardDictationState()
                         let saved = self.finishStandardDictationBookkeeping(
-                            text: text, duration: duration, appContext: storageContext,
+                            text: delivered ? liveDeliveredContentText : text, duration: duration, appContext: storageContext,
                             startedAt: startedAt, outputMode: outputMode,
                             targetApp: startingTargetApp, backend: completionBackend,
                             bodhanMeasurement: bodhanMeasurement, transcriptionModel: completionModel, recording: recording
