@@ -699,7 +699,7 @@ struct BackendOptionTests {
         #expect(BackendOption.onboardingRecommended == [.parakeetUnified, .cohereTranscribeNano, .muesliLiteASR])
         #expect(BackendOption.onboardingLarger == [.cohereTranscribe, .muesliProASR])
         #expect(BackendOption.onboardingOther == [.parakeetMultilingual, .whisperTiny, .whisperSmall, .nemotron35Multilingual])
-        let groups = BackendOption.onboardingRecommended + BackendOption.onboardingLarger + BackendOption.onboardingOther
+        let groups = BackendOption.onboardingRecommended + BackendOption.tinyASRFamily + BackendOption.onboardingLarger + BackendOption.onboardingOther
         #expect(BackendOption.onboarding == groups.filter(BackendOption.all.contains))
         #expect(Set(groups.map(\.model)).count == groups.count)
         #expect(BackendOption.onboarding.first == BackendOption.onboardingDefault)

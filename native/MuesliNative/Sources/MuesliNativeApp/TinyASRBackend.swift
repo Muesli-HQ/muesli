@@ -19,7 +19,7 @@ enum TinyASRLanguage: String, CaseIterable {
 
     var option: BackendOption {
         BackendOption(backend: "tinyasr", model: modelID, label: "TinyASR · \(name)",
-                      sizeLabel: "~35 MB", description: "Offline \(name) dictation with Telegram’s INT4 model.",
+                      sizeLabel: "~35 MB", description: "Offline \(name) dictation, live captions and meeting transcripts. One download covers English, Russian and Ukrainian.",
                       recommended: false)
     }
 }
@@ -73,11 +73,31 @@ actor TinyASRBackend {
         if model == nil { model = try Self.load(directory: directory) }
     }
 
-    func transcribe(url: URL, modelID: String) throws -> String {
+    private func readyModel(_ modelID: String) throws -> (TinyASR.Model, TinyASRLanguage) {
         try Task.checkCancellation()
         guard let model, let language = TinyASRLanguage.allCases.first(where: { $0.modelID == modelID }) else {
             throw CocoaError(.fileReadUnknown)
         }
+        return (model, language)
+    }
+
+    // Muesli owns the rolling window and overlap. Each snapshot needs an
+    // independent recognizer so overlapping audio is never appended twice.
+    func preview(samples: [Float], modelID: String, timed: Bool) throws -> BufferedTranscriptionWindow {
+        let (model, language) = try readyModel(modelID)
+        let decoder = try model.makeFileRecognizer(language: language.rawValue)
+        let pcm = samples.map { min(1, max(-1, $0)) }
+        let words = try decoder.push(pcm) + decoder.finish()
+        try Task.checkCancellation()
+        let text = Word.render(words)
+        guard timed else { return BufferedTranscriptionWindow(text: text, words: []) }
+        return try .aligned(text: text, words: words.map {
+            BufferedTranscriptionWord(text: $0.text, start: $0.start, end: $0.end)
+        })
+    }
+
+    func transcribe(url: URL, modelID: String) throws -> String {
+        let (model, language) = try readyModel(modelID)
         let words = try model.transcribe(fileURL: url, language: language.rawValue)
         try Task.checkCancellation()
         return Word.render(words)

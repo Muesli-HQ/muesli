@@ -857,6 +857,29 @@ struct OnboardingView: View {
                         modelCard(option: option)
                     }
 
+                    let tinyOptions = models.filter(BackendOption.tinyASRFamily.contains)
+                    if let first = tinyOptions.first {
+                        let current = tinyOptions.contains(selectedBackend) ? selectedBackend : first
+                        HStack {
+                            modelCard(option: current)
+                            Picker("Language", selection: Binding(
+                                get: { current.model },
+                                set: { id in
+                                    if let choice = tinyOptions.first(where: { $0.model == id }) {
+                                        selectedBackend = choice
+                                    }
+                                }
+                            )) {
+                                ForEach(tinyOptions, id: \.model) { option in
+                                    Text(option.inputLanguages.first?.name ?? option.label).tag(option.model)
+                                }
+                            }
+                            .labelsHidden()
+                            .accessibilityLabel("TinyASR language")
+                            .fixedSize()
+                        }
+                    }
+
                     let largerModels = models.filter(BackendOption.onboardingLarger.contains)
                     if !largerModels.isEmpty {
                         Menu {

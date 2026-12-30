@@ -16,7 +16,9 @@ struct TinyASRTests {
             #expect(model.backend.inputLanguages.map(\.id) == [code])
             #expect(model.backend.managedDownloadIDs == [plan.modelID])
             #expect(model.backend.supportsDictation)
-            #expect(!model.backend.supportsMeetingTranscription)
+            #expect(model.backend.supportsMeetingTranscription)
+            #expect(model.backend.supportsBufferedLiveTranscription)
+            #expect(BackendOption.onboarding.contains(model.backend))
         }
     }
 

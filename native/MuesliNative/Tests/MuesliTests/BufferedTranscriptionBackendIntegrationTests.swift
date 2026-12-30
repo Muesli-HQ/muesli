@@ -7,6 +7,33 @@ import WhisperKit
 
 @Suite("Buffered transcription model integration", .serialized)
 struct BufferedTranscriptionBackendIntegrationTests {
+    // Requires the shared pack and en.wav, ru.wav and uk.wav containing speech.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"] != nil))
+    func tinyASRLiveAndRecordedAudio() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"])
+        try #require(TinyASRBackend.plan().isComplete())
+        let coordinator = TranscriptionCoordinator()
+        for language in TinyASRLanguage.allCases {
+            let url = URL(fileURLWithPath: path).appendingPathComponent(language.rawValue + ".wav")
+            let samples = try AudioConverter().resampleAudioFile(url)
+            try await coordinator.preloadRequired(backend: language.option, includeMeetingHelpers: false)
+            let output = BufferedSmokeOutput()
+            let session = try coordinator.makeBufferedTranscriptionSession(
+                backend: language.option, whisperLanguage: .auto, parakeetLanguage: .auto,
+                onUpdate: { output.receive($0) }, onFailure: { output.fail($0) })
+            session.enqueue(samples)
+            for _ in 0..<100 where output.lastText.isEmpty && output.failure == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(!output.lastText.isEmpty)
+            await session.finish()
+            #expect(output.failure == nil)
+            let saved = try await coordinator.transcribeRecordedAudio(at: url, backend: language.option)
+            #expect(!saved.text.isEmpty)
+            #expect(!saved.hasPartialLoss)
+        }
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MUESLI_BUFFERED_PARAKEET_SMOKE"] == "1"
                    && ProcessInfo.processInfo.environment["MUESLI_BUFFERED_SOAK_FIXTURE_DIR"] != nil))
     func parakeetV3ProgressesAcrossMultipleSpeechWindows() async throws {

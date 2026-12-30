@@ -64,6 +64,7 @@ struct ModelsView: View {
     @State private var matchingModels: [ModelLanguageSearchResult] = []
     @State private var supportedAppleSpeechLanguages: [AppleSpeechLanguageOption] = []
     @State private var modelToDelete: BackendOption?
+    @State private var selectedMeetingTinyASRModel: String
     @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
     @State private var selectedTinyASRModel: String
@@ -133,6 +134,7 @@ struct ModelsView: View {
 
         let active = appState.selectedBackend
         let meeting = appState.selectedMeetingTranscriptionBackend
+        _selectedMeetingTinyASRModel = State(initialValue: meeting.backend == "tinyasr" ? meeting.model : TinyASRLanguage.english.modelID)
         _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
         _selectedTinyASRModel = State(initialValue: active.backend == "tinyasr" ? active.model : TinyASRLanguage.english.modelID)
@@ -226,6 +228,7 @@ struct ModelsView: View {
             checkNemotron35Update()
         }
         .onChange(of: appState.selectedMeetingTranscriptionBackend.model) { _, model in
+            if BackendOption.tinyASRFamily.contains(where: { $0.model == model }) { selectedMeetingTinyASRModel = model }
             if BackendOption.nemotronFamily.contains(where: { $0.model == model }) { selectedNemotronModel = model }
         }
         .onChange(of: appState.selectedBackend.model) { _, _ in
@@ -641,8 +644,14 @@ struct ModelsView: View {
     private var streamingSection: some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
             let options = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
+            SettingsSectionHeading(title: "Final meeting transcripts")
+            familyCard(
+                title: "TinyASR",
+                subtitle: "Choose the spoken language. Deleting the shared pack removes all three languages for meetings and dictation.",
+                selection: $selectedMeetingTinyASRModel, options: BackendOption.tinyASRFamily,
+                forMeetings: true
+            )
             if !options.isEmpty {
-                SettingsSectionHeading(title: "Final meeting transcripts")
                 familyCard(
                     title: "Nemotron Family",
                     subtitle: "Choose Transcribe Lite for English speaker labels or Unified for multilingual meetings.",
@@ -661,6 +670,19 @@ struct ModelsView: View {
             .padding(.top, MuesliTheme.spacing8)
             .id(FeatureTourTarget.streamingModels.rawValue)
             .featureTourTarget(.streamingModels)
+
+            let meetingModel = appState.selectedMeetingTranscriptionBackend
+            if meetingModel.backend == "tinyasr", meetingModel.isDownloaded {
+                modelCard(
+                    option: meetingModel,
+                    isActive: appState.config.enableLiveStreamingPartials
+                        && appState.config.resolvedMeetingLiveCaptionBackend == .selectedModelBuffered,
+                    onSetActive: {
+                        controller.setSettingFromUI("live_transcript", value: MeetingLiveCaptionBackend.selectedModelBuffered.rawValue)
+                    },
+                    description: "Preview speech with your selected meeting model. The saved transcript is generated from the recording."
+                )
+            }
 
             if BackendOption.systemManaged.contains(.appleSpeechAnalyzer) {
                 let option = BackendOption.appleSpeechAnalyzer
@@ -2767,7 +2789,7 @@ struct ModelsView: View {
                 try await deleteModelFiles(option)
                 await MainActor.run {
                     downloadedModels.subtract(removed.map(\.model))
-                    if appState.selectedMeetingTranscriptionBackend == option {
+                    if removed.contains(appState.selectedMeetingTranscriptionBackend) {
                         controller.refreshMeetingTranscriptionSelectionForAvailability()
                     }
                     downloadSnapshots.removeValue(forKey: option.model)

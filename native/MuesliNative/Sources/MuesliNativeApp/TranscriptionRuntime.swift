@@ -309,6 +309,14 @@ actor TranscriptionCoordinator {
         ) -> @Sendable ([Float]) async throws -> T {
             { samples in try await self.using(backend.speechEngine) { try await decode(samples) } }
         }
+        if backend.backend == "tinyasr" {
+            let transcriber = tinyASR
+            return BufferedTranscriptionSession(decode: counted { samples in
+                try await transcriber.preview(samples: samples, modelID: backend.model, timed: true)
+            }, decodeWithoutTimings: counted { samples in
+                try await transcriber.preview(samples: samples, modelID: backend.model, timed: false).text
+            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
+        }
         if backend.backend == "medasr" {
             let transcriber = medASRTranscriber
             return BufferedTranscriptionSession(decode: counted { samples in
