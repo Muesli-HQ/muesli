@@ -1100,6 +1100,70 @@ struct Qwen3PostProcessingOutputCleanerTests {
         }
     }
 
+    @Test("rejects catastrophic paragraph truncation on long dictations")
+    func rejectsCatastrophicParagraphTruncation() {
+        let paragraph = """
+        Start the booklet with the captions. Readers who pick up a guide to drawing clouds often want to try something with a pencil before they learn the names of the shapes. A small sketch in the margin can show how to soften an edge without rubbing a hole in the paper. The discussion of light belongs on the facing page because it explains why the brightest part of a cloud can sit beside the darkest shadow. Leave a few blank lines under each sketch so readers can write down what they noticed on their own walk. Actually, change the opening sentence to put the captions first.
+        """
+        #expect(Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "Start the booklet with the captions.",
+            input: paragraph
+        ))
+        #expect(Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "Frida, change the deadline in the first sentence to Wednesday.",
+            input: paragraph
+        ))
+    }
+
+    @Test("truncation guard allows formulas, regexes, explicit retractions, and heavy compression")
+    func truncationGuardAllowsLegitimateShortOutputs() {
+        let longFormulaDictation = String(
+            repeating: "so on the quarterly revenue summary sheet for the finance presentation we want the total cell to calculate ",
+            count: 3
+        ) + "equals sum open paren c four colon c fifteen close paren divided by twelve"
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "=SUM(C4:C15)/12",
+            input: longFormulaDictation
+        ))
+
+        let longRegexDictation = String(
+            repeating: "in the validation filter box match invoice identifiers starting with ",
+            count: 5
+        ) + "capital a through z three times dash four digits dash three digits"
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "^[A-Z]{3}-\\d{4}-\\d{3}$",
+            input: longRegexDictation
+        ))
+
+        let longWithRetraction = String(repeating: "Draft sentence about the budget timeline and team owners. ", count: 8)
+            + "Scratch that, let's meet tomorrow."
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "Let's meet tomorrow.",
+            input: longWithRetraction
+        ))
+
+        let longWithStartOver = String(repeating: "Draft sentence about the launch checklist and owners. ", count: 8)
+            + "Start over. Ship on Friday."
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "Ship on Friday.",
+            input: longWithStartOver
+        ))
+
+        let fillerHeavy = String(repeating: "um uh like basically you know ", count: 10)
+            + "first call Michael second meet with Jason third reach out to James"
+        let compressed = "1. Call Michael.\n2. Meet with Jason.\n3. Reach out to James.\n4. Review the notes together tomorrow morning."
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: compressed,
+            input: fillerHeavy
+        ))
+
+        let mediumSelfCorrection = "I put the exchange rate in the margin cell. No, sorry, I put the exchange rate in the assumptions cell. The margin calculation itself looks fine."
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: "I put the exchange rate in the assumptions cell. The margin calculation itself looks fine.",
+            input: mediumSelfCorrection
+        ))
+    }
+
     @Test("hosted cleanup sanitizer preserves dictated labels and quotes")
     func hostedCleanupSanitizerPreservesLabelsAndQuotes() {
         let raw = """

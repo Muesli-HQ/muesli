@@ -27,10 +27,19 @@ enum Qwen3DeletionCueDetector {
     private static let deletionCues: [String] = [
         "scratch that", "delete that", "forget that", "never mind",
     ]
+    private static let retractionCues: [String] = deletionCues + [
+        "nevermind", "start over", "cancel that", "disregard that",
+        "ignore that", "erase that", "clear that", "drop that", "scrap that",
+    ]
 
     static func containsDeletionCue(_ text: String) -> Bool {
         let lower = text.lowercased()
         return deletionCues.contains { lower.contains($0) }
+    }
+
+    static func containsRetractionCue(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return retractionCues.contains { lower.contains($0) }
     }
 
     // An empty generation supplies no surviving text to verify. Only honor a standalone
@@ -196,6 +205,10 @@ enum Qwen3PostProcessorOutputCleaner {
             return true
         }
 
+        if isSevereTruncation(cleaned: trimmed, input: input) {
+            return true
+        }
+
         let inputLength = max(input.trimmingCharacters(in: .whitespacesAndNewlines).count, 1)
         // Cleanup should usually compress text. Treat expansion as a hallucination signal,
         // with a lower absolute floor for short dictations.
@@ -207,6 +220,33 @@ enum Qwen3PostProcessorOutputCleaner {
             return expansion > 2.5 && trimmed.count > 150
         }
         return expansion > 2.0 && trimmed.count > 200
+    }
+
+    /// Detects catastrophic paragraph collapse (observed on long cross-30s late-edit
+    /// dictations where Qwen 3.5 reduced a ~600-char paragraph to a single 6–10 word
+    /// sentence). Allows explicit retraction cues, formulas/regex/code expressions,
+    /// and legitimate filler/list compression.
+    static func isSevereTruncation(cleaned: String, input: String) -> Bool {
+        let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOutput = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inputLength = trimmedInput.count
+        guard inputLength >= 300,
+              !Qwen3DeletionCueDetector.containsRetractionCue(trimmedInput),
+              !isSymbolicExpression(trimmedOutput) else {
+            return false
+        }
+        let droppedChars = inputLength - trimmedOutput.count
+        let retention = Double(trimmedOutput.count) / Double(inputLength)
+        return retention < 0.25 && droppedChars >= 220
+    }
+
+    private static func isSymbolicExpression(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("=") { return true }
+        let symbols = Set("=\\^$[]{}()<>|/*_:@#~`")
+        let symbolCount = trimmed.reduce(0) { $0 + (symbols.contains($1) ? 1 : 0) }
+        return symbolCount >= 3 && (Double(symbolCount) / Double(trimmed.count)) >= 0.08
     }
 
     /// LLM.swift represents a genuinely empty generation as `...`; S1-mini

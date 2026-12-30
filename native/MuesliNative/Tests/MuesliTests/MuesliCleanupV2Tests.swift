@@ -164,6 +164,19 @@ struct MuesliCleanupV2Tests {
         #expect(!MuesliCleanupV2Prompt.guardResult(input, input: input).didFallback)
     }
 
+    @Test func severeTruncationWithCompletedStopPreservesEntireTranscript() {
+        let input = """
+        Put the sampling note in the summary. One of the reviewers asked how we chose the neighborhoods for the interviews. We have a short answer from the field team and a longer explanation from the analyst. Keep this short answer next to the map so readers can find it without leaving the page. The paragraph about missing responses needs its own heading because it applies to all three tables. I would leave the original footnotes in place until the copy editors check their order against the references. On second thought, put the sampling note in the appendix.
+        """
+        let collapsed = MuesliCleanupV2Prompt.guardResult(
+            "Put the sampling note in the appendix.",
+            input: input,
+            generationCompleted: true
+        )
+        #expect(collapsed.didFallback)
+        #expect(collapsed.text == input)
+    }
+
     @Test func trainingArtifactsAnywherePreserveEntireLongTranscript() {
         let input = String(repeating: "Please review the release notes and send your feedback tomorrow. ", count: 100)
         #expect(!MuesliCleanupV2Prompt.guardResult(input, input: input).didFallback)
