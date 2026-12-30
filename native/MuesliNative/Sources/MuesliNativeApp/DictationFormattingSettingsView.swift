@@ -23,16 +23,10 @@ struct DictationFormattingSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Set a writing style for each app.")
-                .font(MuesliTheme.callout())
-                .foregroundStyle(MuesliTheme.textSecondary)
-
             ForEach(visibleRules) { rule in
                 DisclosureGroup(isExpanded: expansion(for: rule.bundleID)) {
                     VStack(alignment: .leading, spacing: 12) {
                         control("Template", id: "dictation_format_preset_" + rule.bundleID)
-                        Text(templateDescription(rule.formatting))
-                            .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Preview").font(MuesliTheme.metadata()).foregroundStyle(MuesliTheme.textSecondary)
                             Text(rule.formatting.apply(to: DictationFormattingTemplate.previewText))
@@ -45,10 +39,8 @@ struct DictationFormattingSettingsView: View {
 
                         DisclosureGroup("Customize style") {
                             VStack(alignment: .leading, spacing: 12) {
-                                control("Capitalization", id: "dictation_format_case_" + rule.bundleID,
-                                    description: "Lowercase includes names, acronyms and links.")
-                                control("Final period", id: "dictation_format_period_" + rule.bundleID,
-                                    description: "Removing the final period keeps other punctuation.")
+                                control("Capitalization", id: "dictation_format_case_" + rule.bundleID)
+                                control("Final period", id: "dictation_format_period_" + rule.bundleID)
                                 Button("Save as Template…") { templateToSave = rule }
                                     .disabled(rule.formatting == .unchanged)
                             }
@@ -76,13 +68,9 @@ struct DictationFormattingSettingsView: View {
             }
 
             if !suggestions.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Most-used apps")
-                        .font(MuesliTheme.callout())
-                        .foregroundStyle(MuesliTheme.textSecondary)
-                    Text("Based on your last 30 days of dictation.")
-                        .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary)
-                }
+                Text("Most-used apps")
+                    .font(MuesliTheme.callout())
+                    .foregroundStyle(MuesliTheme.textSecondary)
                 ForEach(suggestions) { suggestion in
                     HStack(alignment: .top) {
                         TargetApplicationIconView(appName: suggestion.appName, bundleIdentifier: suggestion.bundleID, size: 28)
@@ -114,9 +102,8 @@ struct DictationFormattingSettingsView: View {
                         .accessibilityLabel("Dismiss suggestion for " + suggestion.appName)
                     }
                 }
-            } else if visibleRules.isEmpty {
-                Text(loadFailed ? "App usage couldn't be loaded. You can still choose any installed app."
-                    : "Choose an app to customize its formatting.")
+            } else if visibleRules.isEmpty && loadFailed {
+                Text("App usage couldn't be loaded.")
                     .font(MuesliTheme.font(.callout)).foregroundStyle(MuesliTheme.textSecondary)
             }
             Button("Add App…") {
@@ -127,8 +114,6 @@ struct DictationFormattingSettingsView: View {
             if !appState.config.dictationFormattingTemplates.isEmpty {
                 DisclosureGroup("My templates (\(appState.config.dictationFormattingTemplates.count))") {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Removing a template keeps the formatting already applied to apps.")
-                            .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
                         ForEach(appState.config.dictationFormattingTemplates) { template in
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -147,11 +132,16 @@ struct DictationFormattingSettingsView: View {
                 }
             }
 
-            Text("Formatting changes capitalization and punctuation, not wording or tone. Browser rules apply to every website.")
-                .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
             if !DictationAppFormattingRule.activeRules(appState.config.dictationAppFormattingRules).isEmpty {
-                Text("Starting dictation in a formatted app delays insertion until you stop, using the receiving app’s rule. Sessions started elsewhere stay live and keep their original formatting, even if you switch apps.")
-                    .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
+                DisclosureGroup("Details") {
+                    VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                        SettingsNote("Applies to capitalization and final period only. Browser rules apply to all sites.")
+                        SettingsNote("Starting dictation in a formatted app inserts text when you stop.")
+                    }
+                    .padding(.top, MuesliTheme.spacing8)
+                }
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
             }
         }
         .task {
@@ -188,15 +178,6 @@ struct DictationFormattingSettingsView: View {
                 }
             }
         )
-    }
-
-    private func templateDescription(_ formatting: DictationAppFormatting) -> String {
-        switch formatting.preset {
-        case "unchanged": "Keep the original formatting. Apps using Original do not need a saved rule."
-        case "lowercase_chat": "Lowercase messages with no final period. Keeps questions, exclamations and ellipses."
-        case "no_final_period": "Keep capitalization and drop the final period for a lighter chat style."
-        default: "Use lowercase while keeping punctuation."
-        }
     }
 
     private func control(_ label: String, id: String, description: String? = nil) -> some View {

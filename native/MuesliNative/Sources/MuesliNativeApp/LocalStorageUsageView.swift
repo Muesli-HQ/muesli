@@ -20,11 +20,8 @@ struct LocalStorageUsageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(usage.map { formatted($0.totalBytes) } ?? "Calculating…")
-                        .font(MuesliTheme.font(size: 26, weight: .semibold, design: .rounded)).monospacedDigit()
-                    Text("muesli data and downloaded models").font(MuesliTheme.font(.caption)).foregroundStyle(.secondary)
-                }
+                Text(usage.map { formatted($0.totalBytes) } ?? "Calculating…")
+                    .font(MuesliTheme.font(size: 26, weight: .semibold, design: .rounded)).monospacedDigit()
                 Spacer()
                 if isScanning { ProgressView().controlSize(.small) }
                 Button { refreshID = UUID() } label: {

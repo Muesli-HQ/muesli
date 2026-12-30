@@ -54,18 +54,29 @@ meeting-chat destination is labeled Chat.
 
 ### Progressive Settings detail
 
+Dependent sub-controls stay hidden while their parent feature toggle is off:
+Vidshot (`Draw modifier` and start/finish action), Computer Use planner options,
+Quill sounds and writing model (kept visible when on-device Computer Use uses
+it), Post-meeting hook script/timeout/details, and menu bar next-meeting
+options (`Meeting label`, invite links, and provider title lookup). The
+meeting auto-stop connectivity note sits inside a collapsed `Connectivity check`
+disclosure while auto-stop is enabled.
+
 Within App Formatting, use sentence-case callout text for “Most-used apps”,
 body text for app names and caption text for usage. Each suggestion has a small
 accessible dismiss action beside Customize. Dismissal persists locally; Add App
-can still select any app. Omit repeated explanations from individual rows.
+can still select any app. Omit repeated explanations, preview captions, and
+permanent footer paragraphs; keep concise formatting and buffering notes in a
+collapsed `Details` disclosure once an active rule exists.
 
-Time Turner shows only its Screen history description and Set up action while
-disabled. Capture, exclusions, storage/retention controls and their status details
-appear once enabled. Hiding these controls does not change saved options or the
-retention lifecycle. The explicit setup flow still explains capture before enablement.
-Website exclusions use the same settings rows: a domain field with an accessible
-Add icon and removable host rows. Host matching includes subdomains. A short note
-distinguishes new capture exclusion from history deletion.
+Time Turner shows its Screen history description and Set up action while
+disabled. Once enabled, Screen history drops its redundant description and
+Capture, exclusions, storage/retention controls and their status details appear
+without extra filler notes. Hiding these controls does not change saved options
+or the retention lifecycle. The explicit setup flow still explains capture
+before enablement. Website exclusions use the same settings rows: a domain
+field with an accessible Add icon and removable host rows. Host matching
+includes subdomains, with a short “Applies to new captures only.” note.
 
 ### Permission recovery
 
@@ -384,7 +395,7 @@ The native implementation owns behavior and token values. Browser specimens illu
 | History rows and expandable previews | `DictationRowView.swift`, `TimelineView.swift`, `MeetingListItemView.swift` |
 | Notes and transcript reading columns | `MeetingNotesView.swift`, `MeetingDetailView.swift` |
 | Accent swatches, account and maintenance actions | `MuesliSettingsOptions.swift`, `SettingsView.swift` |
-| Centered indicator choice captions | `RecordingIndicatorStylePicker.swift` |
+| Preview-only indicator choice cards (descriptions kept as VoiceOver hints) | `RecordingIndicatorStylePicker.swift` |
 | Single-line notch, aligned expansion, and compact computer-use tool responses | `NotchIndicatorController.swift` |
 | Image-only notification close button | `NotificationDismissButton.swift` |
 | Provider marks, sharing, and sync invitation | `ModelsView.swift`, `AboutView.swift`, `IPhoneBridgeCard.swift` |
