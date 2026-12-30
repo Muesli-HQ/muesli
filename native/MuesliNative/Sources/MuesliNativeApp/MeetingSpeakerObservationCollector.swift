@@ -682,8 +682,7 @@ actor MeetingSpeakerObservationCollector {
         }
     }
 
-    /// Reads the topmost on-screen layer-0 non-excluded application PID in front-to-back window order
-    /// without touching `MainActor` / AppKit.
+    /// Reads the topmost on-screen layer-0 non-excluded application PID in front-to-back window order.
     private static func resolveTopNonExcludedWindowPID(excludedBundleIDs: Set<String>) -> pid_t? {
         guard let rawList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -691,10 +690,20 @@ actor MeetingSpeakerObservationCollector {
         ) as? [[String: Any]] else {
             return nil
         }
-        let runningApps = Dictionary(
-            uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier ?? "") }
+        return resolveTopNonExcludedWindowPID(
+            windows: rawList,
+            applications: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier ?? "") },
+            excludedBundleIDs: excludedBundleIDs
         )
-        for info in rawList {
+    }
+
+    static func resolveTopNonExcludedWindowPID(
+        windows: [[String: Any]],
+        applications: [(pid_t, String)],
+        excludedBundleIDs: Set<String>
+    ) -> pid_t? {
+        let runningApps = RunningApplicationStore.windowOwnersByPID(applications)
+        for info in windows {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
             guard layer == 0 else { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],

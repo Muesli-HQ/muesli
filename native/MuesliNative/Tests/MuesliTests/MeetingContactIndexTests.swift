@@ -707,6 +707,37 @@ struct MeetingContactIndexTests {
         #expect(pipelineCandidates.first(where: { $0.displayName == "Bob Smith" })?.source == SpeakerRosterSource.ocrDiscovered)
     }
 
+    @Test("window selection skips apps without a PID and still respects exclusions")
+    func windowSelectionSkipsMissingPIDs() {
+        let pid = MeetingSpeakerObservationCollector.resolveTopNonExcludedWindowPID(
+            windows: [-1, 0, 10, 20, 30, 40].map(windowInfo),
+            applications: [(-1, "a"), (-1, "b"), (0, "c"), (10, ""), (20, "excluded"), (30, "call"), (40, "other")],
+            excludedBundleIDs: ["excluded"]
+        )
+        #expect(pid == 30)
+    }
+
+    @Test("conflicting owners of a positive PID cannot bypass window exclusions")
+    func windowSelectionSkipsAmbiguousPIDs() {
+        let apps: [(pid_t, String)] = [(10, "excluded"), (10, "other"), (20, "call")]
+        for entries in [apps, Array(apps.reversed())] {
+            let pid = MeetingSpeakerObservationCollector.resolveTopNonExcludedWindowPID(
+                windows: [10, 20].map(windowInfo),
+                applications: entries,
+                excludedBundleIDs: ["excluded"]
+            )
+            #expect(pid == 20)
+        }
+    }
+
+    private func windowInfo(_ pid: pid_t) -> [String: Any] {
+        [
+            kCGWindowLayer as String: 0,
+            kCGWindowBounds as String: ["Width": 800.0, "Height": 600.0],
+            kCGWindowOwnerPID as String: NSNumber(value: pid)
+        ]
+    }
+
     @Test("window selector picks browser Google Meet over idle WhatsApp when candidate is nil")
     func windowSelectorPicksBrowserCallOverIdleWhatsApp() {
         let windows = [
