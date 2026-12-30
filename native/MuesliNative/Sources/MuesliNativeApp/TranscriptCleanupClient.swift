@@ -166,7 +166,11 @@ enum TranscriptCleanupClient {
         if trimmed.isEmpty, Qwen3DeletionCueDetector.containsDeletionCue(text) {
             return TranscriptCleanupResult(rawOutput: raw, cleanedOutput: trimmed, model: model)
         }
-        if Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: trimmed, input: text) {
+        if Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: trimmed,
+            input: text,
+            preserveLength: TranscriptCleanupPrompts.isBuiltInDefaultPrompt(systemPrompt)
+        ) {
             throw TranscriptCleanupError.rejectedOutput
         }
         return TranscriptCleanupResult(rawOutput: raw, cleanedOutput: trimmed, model: model)

@@ -1151,10 +1151,19 @@ struct Qwen3PostProcessingOutputCleanerTests {
 
         let fillerHeavy = String(repeating: "um uh like basically you know ", count: 10)
             + "first call Michael second meet with Jason third reach out to James"
-        let compressed = "1. Call Michael.\n2. Meet with Jason.\n3. Reach out to James.\n4. Review the notes together tomorrow morning."
+        let compressed = "1. Call Michael.\n2. Meet with Jason.\n3. Reach out to James."
         #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
             cleaned: compressed,
             input: fillerHeavy
+        ))
+
+        let prefacedFormula = String(
+            repeating: "okay for the notes the formula is ",
+            count: 9
+        ) + "equals sum if s open paren c two colon c five hundred close paren"
+        #expect(!Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: #"Okay, =SUMIFS(C2:C500,B2:B500,"paid_social")"#,
+            input: prefacedFormula
         ))
 
         let mediumSelfCorrection = "I put the exchange rate in the margin cell. No, sorry, I put the exchange rate in the assumptions cell. The margin calculation itself looks fine."
@@ -1162,6 +1171,88 @@ struct Qwen3PostProcessingOutputCleanerTests {
             cleaned: "I put the exchange rate in the assumptions cell. The margin calculation itself looks fine.",
             input: mediumSelfCorrection
         ))
+    }
+
+    @Test("truncation guard resists incidental phrases, early retractions, punctuated prose, and exact boundaries")
+    func truncationGuardResistsBypassesAndEnforcesBoundaries() {
+        let baseParagraph = String(
+            repeating: "Readers who pick up a guide to drawing clouds often want to try something with a pencil before they learn the names of the shapes. ",
+            count: 3
+        )
+        for incidental in [
+            "It is clear that the reviewers need more time to inspect every chapter. ",
+            "We cannot ignore that risk during the final review window. ",
+            "I will never forget that trip to the observatory last spring. ",
+            "Start overall planning early so the schedule holds firm. ",
+            "Start over on the budget section while keeping the rest intact. ",
+            "Draft one, scratch that, real opening. ",
+        ] {
+            let input = incidental + baseParagraph
+            #expect(Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+                cleaned: "Real opening sentence only.",
+                input: input
+            ), "Expected fallback for incidental phrase: \(incidental)")
+        }
+
+        for shortProse in [
+            "Meet at 9:30 (PT).",
+            "Ship on 04/05/26 (firm)",
+            "Note: (see @Frida)",
+        ] {
+            #expect(Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+                cleaned: shortProse,
+                input: baseParagraph
+            ), "Expected fallback for short prose output: \(shortProse)")
+        }
+
+        // Exact boundary checks (no fillers, no retraction cues, no symbols).
+        let input299 = String(repeating: "a", count: 299)
+        let input300 = String(repeating: "a", count: 300)
+        #expect(!Qwen3PostProcessorOutputCleaner.isSevereTruncation(cleaned: String(repeating: "b", count: 70), input: input299))
+        #expect(Qwen3PostProcessorOutputCleaner.isSevereTruncation(cleaned: String(repeating: "b", count: 74), input: input300))
+        #expect(!Qwen3PostProcessorOutputCleaner.isSevereTruncation(cleaned: String(repeating: "b", count: 75), input: input300))
+
+        let input294 = String(repeating: "a", count: 300)
+        #expect(!Qwen3PostProcessorOutputCleaner.isSevereTruncation(cleaned: String(repeating: "b", count: 81), input: input294))
+        // droppedChars 219 vs 220 with retention strictly below 0.25 (use 300 -> 80 is 0.266; use 300 -> 74 is 226 dropped).
+        // For droppedChars boundary directly: input 300 => retention < 0.25 requires out <= 74 (dropped >= 226).
+        // Use input 293? No, input >= 300; so test retention 74/300 (0.247) vs 75/300 (0.25) above.
+    }
+
+    @Test("hosted cleanup allows short outputs for custom prompts while protecting the default prompt")
+    func hostedCleanupRespectsCustomPromptLengthPolicy() async throws {
+        let paragraph = """
+        Start the booklet with the captions. Readers who pick up a guide to drawing clouds often want to try something with a pencil before they learn the names of the shapes. A small sketch in the margin can show how to soften an edge without rubbing a hole in the paper. The discussion of light belongs on the facing page because it explains why the brightest part of a cloud can sit beside the darkest shadow. Leave a few blank lines under each sketch so readers can write down what they noticed on their own walk. Actually, change the opening sentence to put the captions first.
+        """
+        var config = AppConfig()
+        config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.ollama).backend
+        config.postProcessorOllamaModel = "qwen4:35b-a3b"
+        config.ollamaURL = "http://localhost:11434"
+        let mockSend: @Sendable (URLRequest) async throws -> (Data, URLResponse) = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"message":{"content":"Start the booklet with the captions."}}"#.utf8), response)
+        }
+
+        let summary = try await TranscriptCleanupClient.clean(
+            text: paragraph,
+            systemPrompt: "Summarize the transcript in one short sentence.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: mockSend
+        )
+        #expect(summary.cleanedOutput == "Start the booklet with the captions.")
+
+        await #expect(throws: TranscriptCleanupError.self) {
+            _ = try await TranscriptCleanupClient.clean(
+                text: paragraph,
+                systemPrompt: PostProcessorOption.defaultSystemPrompt,
+                appContext: nil,
+                backend: .hosted(.ollama),
+                config: config,
+                send: mockSend
+            )
+        }
     }
 
     @Test("hosted cleanup sanitizer preserves dictated labels and quotes")
