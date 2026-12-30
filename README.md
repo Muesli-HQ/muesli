@@ -173,7 +173,7 @@ For English medical dictation, pair **MedASR** in **Models → Dictation** with 
 | Fluid Speech Pro (Clean) | Dictation in 25 languages with fewer fillers and repetitions | 806 MB |
 | Bark 3.0 Clean | English dictation with fewer fillers and false starts | 447 MB |
 | Canary 1B v2 | Transcription in 25 languages and translation to and from English | 570 MB |
-| [TinyASR](docs/model-language-support.md) | Offline dictation, live captions and meeting transcripts in English, Russian or Ukrainian (shared INT4 pack) | 35 MB |
+| [TinyASR](docs/model-language-support.md) | Offline dictation, live captions and meeting transcripts in English, Russian or Ukrainian (shared INT4 pack) | 35 MB, 39 MB with Auto Detect |
 | MedASR | English medical dictation from Google (HAI-DEF terms) | 212 MB |
 | SenseVoice Small | Multilingual transcription | 240 MB |
 | Qwen3 ASR | Multilingual transcription | 1.3 GB |

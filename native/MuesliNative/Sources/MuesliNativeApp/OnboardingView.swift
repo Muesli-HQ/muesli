@@ -871,7 +871,7 @@ struct OnboardingView: View {
                                 }
                             )) {
                                 ForEach(tinyOptions, id: \.model) { option in
-                                    Text(option.inputLanguages.first?.name ?? option.label).tag(option.model)
+                                    Text(option == TinyASRLanguage.auto.option ? "Auto Detect" : option.inputLanguages.first?.name ?? option.label).tag(option.model)
                                 }
                             }
                             .labelsHidden()

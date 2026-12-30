@@ -262,7 +262,7 @@ struct BufferedLiveTranscriptionPolicyTests {
     func coordinatorSessionCreation() throws {
         let coordinator = TranscriptionCoordinator()
         let eligible = BackendOption.all.filter(\.supportsBufferedLiveTranscription)
-        #expect(eligible.count == 25)
+        #expect(eligible.count == 26)
         for model in eligible {
             let session = try coordinator.makeBufferedTranscriptionSession(
                 backend: model,

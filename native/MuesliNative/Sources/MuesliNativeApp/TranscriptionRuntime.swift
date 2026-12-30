@@ -1217,8 +1217,7 @@ actor TranscriptionCoordinator {
             return
         }
         if backend.backend == "tinyasr", meetingHelperTrigger == .modelLibrary {
-            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
-                TinyASRBackend.plan(), progress: progress, progressSnapshot: progressSnapshot)
+            try await TinyASRBackend.download(modelID: backend.model, progress: progress, progressSnapshot: progressSnapshot)
             return
         }
         if backend.backend == "medasr" { try MedASRLicense.shared.requireAcceptance() }
@@ -1591,9 +1590,8 @@ actor TranscriptionCoordinator {
                 ])
             }
         case "tinyasr":
-            let directory = try await ManagedASRModelDownloader.downloadIfNeeded(
-                TinyASRBackend.plan(), progress: progress, progressSnapshot: progressSnapshot)
-            try await tinyASR.prepare(directory: directory)
+            try await TinyASRBackend.download(modelID: backend.model, progress: progress, progressSnapshot: progressSnapshot)
+            try await tinyASR.prepare(directory: TinyASRBackend.plan().cacheDirectory, modelID: backend.model)
         case "medasr":
             try await medASRTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
         case "cohere":

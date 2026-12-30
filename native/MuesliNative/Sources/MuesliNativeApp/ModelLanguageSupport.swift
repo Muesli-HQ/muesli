@@ -27,7 +27,7 @@ extension BackendOption {
         }
         switch backend {
         case "tinyasr":
-            return TinyASRLanguage.allCases.filter { $0.modelID == model }.map { .init(id: $0.rawValue, name: $0.name) }
+            return TinyASRLanguage.allCases.filter { $0 != .auto && (model == TinyASRLanguage.auto.modelID || $0.modelID == model) }.map { .init(id: $0.rawValue, name: $0.name) }
         case "parakeet-unified", "medasr", "muesli-pro-asr":
             return [.init(id: "en", name: "English")]
         case "fluidaudio":

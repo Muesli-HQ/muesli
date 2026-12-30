@@ -35,5 +35,5 @@ Includes the TinyASR native runtime from Dmitro Karaush / Telegram
 https://github.com/dkaraush/tinyasr (Apache-2.0).
 Rust runtime notices are in TinyASRSwift/ThirdParty/Rust.
 Optional model downloads from https://huggingface.co/TelegramMessenger/TinyASR
-include the en-ru-uk INT4 pack (Apache-2.0) and Silero VAD
+include the en-ru-uk INT4 pack and TinyLID (Apache-2.0) and Silero VAD
 (https://github.com/snakers4/silero-vad, MIT).

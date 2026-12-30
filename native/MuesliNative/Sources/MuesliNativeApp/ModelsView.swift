@@ -134,10 +134,10 @@ struct ModelsView: View {
 
         let active = appState.selectedBackend
         let meeting = appState.selectedMeetingTranscriptionBackend
-        _selectedMeetingTinyASRModel = State(initialValue: meeting.backend == "tinyasr" ? meeting.model : TinyASRLanguage.english.modelID)
+        _selectedMeetingTinyASRModel = State(initialValue: meeting.backend == "tinyasr" ? meeting.model : TinyASRLanguage.auto.modelID)
         _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
-        _selectedTinyASRModel = State(initialValue: active.backend == "tinyasr" ? active.model : TinyASRLanguage.english.modelID)
+        _selectedTinyASRModel = State(initialValue: active.backend == "tinyasr" ? active.model : TinyASRLanguage.auto.modelID)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
@@ -512,7 +512,7 @@ struct ModelsView: View {
 
         familyCard(
             title: "TinyASR",
-            subtitle: "Choose your spoken language. English, Russian and Ukrainian share one 35 MB download. Deleting it removes all three.",
+            subtitle: "Auto Detect adds 4 MB to the shared 35 MB language pack. Deleting the pack removes all variants.",
             selection: $selectedTinyASRModel,
             options: BackendOption.tinyASRFamily
         )
@@ -2541,7 +2541,7 @@ struct ModelsView: View {
                     withAnimation {
                         downloadingModels.remove(option.model)
                         if option.backend == "tinyasr" {
-                            downloadedModels.formUnion(BackendOption.tinyASRFamily.map(\.model))
+                            downloadedModels.formUnion(BackendOption.tinyASRFamily.filter(\.isDownloaded).map(\.model))
                         } else {
                             downloadedModels.insert(option.model)
                         }
@@ -2774,7 +2774,8 @@ struct ModelsView: View {
             var failure: String?
             defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
             var tokens: [ManagedASRModelDeletionToken] = []
-            for id in option.managedDownloadIDs {
+            let ids = option.backend == "tinyasr" ? TinyASRLanguage.auto.option.managedDownloadIDs : option.managedDownloadIDs
+            for id in ids {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
             do {
@@ -2853,7 +2854,9 @@ struct ModelsView: View {
             WhisperKitTranscriber.deleteModel(model)
         case "nemotron35":
             try removeItemIfPresent(at: Nemotron35ModelStore.cacheDirectory(fileManager: fm), fileManager: fm)
-        case "tinyasr": try TinyASRBackend.plan().delete(fileManager: fm)
+        case "tinyasr":
+            try TinyASRBackend.detectorPlan().delete(fileManager: fm)
+            try TinyASRBackend.plan().delete(fileManager: fm)
         case "medasr":
             try MedASRModel.plan().delete(fileManager: fm)
         case "cohere":
@@ -2940,7 +2943,7 @@ struct ModelsView: View {
             return ManagedASRModelPlans.parakeetUnified().isAvailableLocally(fileManager: fm)
         case "qwen":
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
-        case "tinyasr": return TinyASRBackend.plan().isAvailableLocally(fileManager: fm)
+        case "tinyasr": return TinyASRBackend.plans(for: option.model).allSatisfy { $0.isAvailableLocally(fileManager: fm) }
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":

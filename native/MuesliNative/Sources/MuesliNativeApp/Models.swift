@@ -406,7 +406,7 @@ struct BackendOption: Equatable {
     }
 
     var managedDownloadIDs: [String] {
-        if backend == "tinyasr" { return [TinyASRBackend.plan().modelID] }
+        if backend == "tinyasr" { return TinyASRBackend.plans(for: model).map(\.modelID) }
         if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
         if backend == CohereTranscribeModel.backendID {
             return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
@@ -626,7 +626,7 @@ struct BackendOption: Equatable {
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
         case "nemotron35":
             return Nemotron35ModelStore.isModelDownloaded(fileManager: fm)
-        case "tinyasr": return TinyASRBackend.plan().isAvailableLocally(fileManager: fm)
+        case "tinyasr": return TinyASRBackend.plans(for: model).allSatisfy { $0.isAvailableLocally(fileManager: fm) }
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":

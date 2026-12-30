@@ -36,6 +36,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case canary = "canary-1b-v2"
     case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
+    case tinyASRAuto = "tinyasr-auto"
     case tinyASR = "tinyasr"
     case tinyASRRussian = "tinyasr-ru"
     case tinyASRUkrainian = "tinyasr-uk"
@@ -93,7 +94,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .parakeetRedux: return .redux
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .tinyASR, .tinyASRRussian, .tinyASRUkrainian, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+             .appleSpeech, .tinyASRAuto, .tinyASR, .tinyASRRussian, .tinyASRUkrainian, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .whisperTiny, .whisperTinyEnglish,
              .whisperSmall, .whisperSmallEnglish, .whisperMediumEnglish,
@@ -115,7 +116,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .whisperLargeTurbo: return "large-v3-v20240930_626MB"
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .tinyASR, .tinyASRRussian, .tinyASRUkrainian, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+             .appleSpeech, .tinyASRAuto, .tinyASR, .tinyASRRussian, .tinyASRUkrainian, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25, .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .geminiTranscribe1, .gemini35Transcribe, .geminiHelium, .gemini35FlashLite,
              .openAILiveTranscribe, .openAITranscribe, .openRouter:
@@ -757,7 +758,7 @@ struct RoutingAudioTranscriber: AudioTranscribing {
         switch model {
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .tinyASR, .tinyASRRussian, .tinyASRUkrainian, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
+             .appleSpeech, .tinyASRAuto, .tinyASR, .tinyASRRussian, .tinyASRUkrainian, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
             transcriber = native
         case .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25: transcriber = batch
         case .parakeetUnified: transcriber = parakeetUnified

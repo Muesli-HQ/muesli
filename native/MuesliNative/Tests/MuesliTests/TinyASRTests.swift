@@ -10,7 +10,10 @@ struct TinyASRTests {
         #expect(plan.selections.first?.remoteDirectory == "models")
         #expect(plan.selections.first?.includedPaths == ["en-ru-uk.tzf.gz", "silero_vad.onnx.gz"])
         let models: [NativeFileTranscriptionModel] = [.tinyASR, .tinyASRRussian, .tinyASRUkrainian]
-        #expect(models.map(\.backend) == BackendOption.tinyASRFamily)
+        #expect(([NativeFileTranscriptionModel.tinyASRAuto] + models).map(\.backend) == BackendOption.tinyASRFamily)
+        let auto = NativeFileTranscriptionModel.tinyASRAuto.backend
+        #expect(auto.inputLanguages.map(\.id) == ["en", "ru", "uk"])
+        #expect(auto.managedDownloadIDs == [plan.modelID, TinyASRBackend.detectorPlan().modelID])
         for (model, code) in zip(models, ["en", "ru", "uk"]) {
             #expect(model.modelID == "tinyasr-" + code)
             #expect(model.backend.inputLanguages.map(\.id) == [code])
@@ -28,6 +31,6 @@ struct TinyASRTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data("invalid".utf8).write(to: directory.appendingPathComponent("en-ru-uk.tzf.gz"))
         let backend = TinyASRBackend()
-        await #expect(throws: CocoaError.self) { try await backend.prepare(directory: directory) }
+        await #expect(throws: CocoaError.self) { try await backend.prepare(directory: directory, modelID: TinyASRLanguage.english.modelID) }
     }
 }
