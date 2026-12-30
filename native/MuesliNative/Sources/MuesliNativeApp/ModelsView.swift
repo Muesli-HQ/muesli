@@ -64,10 +64,11 @@ struct ModelsView: View {
     @State private var matchingModels: [ModelLanguageSearchResult] = []
     @State private var supportedAppleSpeechLanguages: [AppleSpeechLanguageOption] = []
     @State private var modelToDelete: BackendOption?
-    @State private var selectedMeetingTinyASRModel: String
     @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
-    @State private var selectedTinyASRModel: String
+    @State private var shownTinyASRPackID: String
+    @State private var isTinyASRPackPickerPresented = false
+    @State private var downloadingTinyASRPackID: String?
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
@@ -134,10 +135,9 @@ struct ModelsView: View {
 
         let active = appState.selectedBackend
         let meeting = appState.selectedMeetingTranscriptionBackend
-        _selectedMeetingTinyASRModel = State(initialValue: meeting.backend == "tinyasr" ? meeting.model : TinyASRLanguage.auto.modelID)
         _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
-        _selectedTinyASRModel = State(initialValue: active.backend == "tinyasr" ? active.model : TinyASRLanguage.auto.modelID)
+        _shownTinyASRPackID = State(initialValue: appState.config.resolvedTinyASRPack.id)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
@@ -228,8 +228,22 @@ struct ModelsView: View {
             checkNemotron35Update()
         }
         .onChange(of: appState.selectedMeetingTranscriptionBackend.model) { _, model in
-            if BackendOption.tinyASRFamily.contains(where: { $0.model == model }) { selectedMeetingTinyASRModel = model }
             if BackendOption.nemotronFamily.contains(where: { $0.model == model }) { selectedNemotronModel = model }
+        }
+        .onChange(of: appState.config.tinyASRPack) { _, packID in
+            if shownTinyASRPackID != packID { shownTinyASRPackID = packID }
+        }
+        .sheet(isPresented: $isTinyASRPackPickerPresented) {
+            let shownPack = TinyASRPackCatalog.pack(id: shownTinyASRPackID) ?? appState.config.resolvedTinyASRPack
+            TinyASRPackPickerSheet(
+                selectedPack: shownPack,
+                activePackID: appState.selectedBackend == .tinyASR || appState.selectedMeetingTranscriptionBackend == .tinyASR
+                    ? appState.config.resolvedTinyASRPack.id
+                    : nil,
+                downloadedPackIDs: appState.settingsModelAvailability.downloadedTinyASRPackIDs
+            ) { pack in
+                if shownTinyASRPackID != pack.id { shownTinyASRPackID = pack.id }
+            }
         }
         .onChange(of: appState.selectedBackend.model) { _, _ in
             syncSelectionsFromActiveBackend()
@@ -250,7 +264,9 @@ struct ModelsView: View {
                 modelToDelete = nil
             }
         } message: {
-            Text("The downloaded model files will be removed from this Mac. You can download the model again later.")
+            Text(modelToDelete == .tinyASR
+                 ? "The \"\(shownTinyASRPack.title)\" TinyASR pack will be removed from this Mac. If no other TinyASR packs remain, shared helper files are removed too."
+                 : "The downloaded model files will be removed from this Mac. You can download the model again later.")
         }
         .alert(
             "Delete \"\(postProcModelToDelete?.label ?? "")\"?",
@@ -510,12 +526,9 @@ struct ModelsView: View {
             modelCard(option: .phonon25, logo: logoForBackend(.phonon25))
         }
 
-        familyCard(
-            title: "TinyASR",
-            subtitle: "Auto Detect adds 4 MB to the shared 35 MB language pack. Deleting the pack removes all variants.",
-            selection: $selectedTinyASRModel,
-            options: BackendOption.tinyASRFamily
-        )
+        if BackendOption.tinyASR.isCompatible() {
+            tinyASRModelCard(forMeetings: false)
+        }
 
         if BackendOption.medASR.isCompatible() {
             modelCard(option: .medASR, logo: "google-logo")
@@ -562,15 +575,19 @@ struct ModelsView: View {
                 .foregroundStyle(MuesliTheme.textSecondary)
             ForEach(matchingModels) { result in
                 let option = result.option
-                let blocked = !appState.selectedPostProcessorBackend.isCompatible(with: option)
-                modelCard(
-                    option: option,
-                    logo: logoForBackend(option),
-                    downloadedLabel: blocked ? "Used for Cleanup" : (option.backend == "apple-speech" ? "Available" : "Downloaded"),
-                    activationDisabledReason: blocked
-                        ? "Unavailable while Gemma 4 is selected for cleanup. Choose another cleanup backend first." : nil,
-                    matchingLanguages: result.matchingLanguages
-                )
+                if option == .tinyASR {
+                    tinyASRModelCard(forMeetings: false, matchingLanguages: result.matchingLanguages)
+                } else {
+                    let blocked = !appState.selectedPostProcessorBackend.isCompatible(with: option)
+                    modelCard(
+                        option: option,
+                        logo: logoForBackend(option),
+                        downloadedLabel: blocked ? "Used for Cleanup" : (option.backend == "apple-speech" ? "Available" : "Downloaded"),
+                        activationDisabledReason: blocked
+                            ? "Unavailable while Gemma 4 is selected for cleanup. Choose another cleanup backend first." : nil,
+                        matchingLanguages: result.matchingLanguages
+                    )
+                }
             }
             Text("Matches use documented input languages and dialects. Gemma lists published speech-recognition evaluations.")
                 .font(MuesliTheme.caption())
@@ -645,12 +662,6 @@ struct ModelsView: View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing12) {
             let options = BackendOption.compatibleOptions(BackendOption.nemotronFamily)
             SettingsSectionHeading(title: "Final meeting transcripts")
-            familyCard(
-                title: "TinyASR",
-                subtitle: "Choose the spoken language. Deleting the shared pack removes all three languages for meetings and dictation.",
-                selection: $selectedMeetingTinyASRModel, options: BackendOption.tinyASRFamily,
-                forMeetings: true
-            )
             if !options.isEmpty {
                 familyCard(
                     title: "Nemotron Family",
@@ -658,6 +669,9 @@ struct ModelsView: View {
                     logo: "nvidia-logo", selection: $selectedNemotronModel, options: options,
                     forMeetings: true
                 )
+            }
+            if BackendOption.tinyASR.isCompatible() {
+                tinyASRModelCard(forMeetings: true)
             }
             VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
                 SettingsSectionHeading(title: "Live meetings")
@@ -672,9 +686,10 @@ struct ModelsView: View {
             .featureTourTarget(.streamingModels)
 
             let meetingModel = appState.selectedMeetingTranscriptionBackend
-            if meetingModel.backend == "tinyasr", meetingModel.isDownloaded {
+            if meetingModel == .tinyASR, downloadedModels.contains(meetingModel.model) {
                 modelCard(
                     option: meetingModel,
+                    logo: logoForBackend(meetingModel),
                     isActive: appState.config.enableLiveStreamingPartials
                         && appState.config.resolvedMeetingLiveCaptionBackend == .selectedModelBuffered,
                     onSetActive: {
@@ -990,6 +1005,99 @@ struct ModelsView: View {
         }
     }
 
+    private var shownTinyASRPack: TinyASRPack {
+        TinyASRPackCatalog.pack(id: shownTinyASRPackID) ?? appState.config.resolvedTinyASRPack
+    }
+
+    @ViewBuilder
+    private func tinyASRModelCard(forMeetings: Bool, matchingLanguages: [String] = []) -> some View {
+        let option = BackendOption.tinyASR
+        let pack = shownTinyASRPack
+        let downloadedIDs = appState.settingsModelAvailability.downloadedTinyASRPackIDs
+        let isPackDownloaded = downloadedIDs.contains(pack.id)
+        let isActive = forMeetings
+            ? (appState.selectedMeetingTranscriptionBackend == option && isPackDownloaded && appState.config.resolvedTinyASRPack.id == pack.id)
+            : (appState.selectedBackend == option && isPackDownloaded && appState.config.resolvedTinyASRPack.id == pack.id)
+        let extraCount = downloadedIDs.count
+        let desc = extraCount > 1
+            ? "\(option.description) \(extraCount) packs downloaded."
+            : option.description
+
+        modelCard(
+            option: option,
+            logo: "telegram-logo",
+            isActive: isActive,
+            onSetActive: {
+                controller.selectTinyASRPack(pack)
+                if forMeetings {
+                    controller.setSettingFromUI("meeting_model", value: option.backend + ":" + option.model)
+                } else {
+                    controller.selectBackend(option)
+                }
+            },
+            description: desc,
+            actionTitle: forMeetings ? "Use for meetings" : "Set Active",
+            matchingLanguages: matchingLanguages
+        )
+    }
+
+    @ViewBuilder
+    private func tinyASRControls(isLocked: Bool) -> some View {
+        let pack = shownTinyASRPack
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                Text("Pack")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+                    .frame(width: 64, alignment: .leading)
+
+                Button {
+                    isTinyASRPackPickerPresented = true
+                } label: {
+                    HStack(spacing: MuesliTheme.spacing4) {
+                        Text(pack.title)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .font(MuesliTheme.captionMedium())
+                    .foregroundStyle(MuesliTheme.textPrimary)
+                    .padding(.horizontal, MuesliTheme.spacing8)
+                    .padding(.vertical, 4)
+                    .background(MuesliTheme.surfacePrimary)
+                    .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                            .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isLocked)
+
+                Text(pack.estimatedSizeLabel)
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+            }
+
+            if pack.languageCodes.count > 1 && appState.config.resolvedTinyASRPack.id == pack.id {
+                HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                    Text("Language")
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                        .frame(width: 64, alignment: .leading)
+
+                    let allowed = Set([TinyASRPackCatalog.autoLanguageCode] + pack.languageCodes)
+                    MuesliSettingControl(controller: controller, id: "tinyasr_language", allowedChoiceIDs: allowed)
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 220, alignment: .leading)
+                        .disabled(isLocked)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var muesliProASRCard: some View {
         let variants = BackendOption.compatibleOptions(BackendOption.muesliProASRFamily)
@@ -1273,7 +1381,9 @@ struct ModelsView: View {
 
     private func gemmaCleanupModelCard(_ model: Gemma4LiteRTModel, forQuill: Bool = false) -> some View {
         let option = BackendOption.gemma4LiteRT(model)
-        let isDownloaded = downloadedModels.contains(option.model)
+        let isDownloaded = option == .tinyASR
+            ? appState.settingsModelAvailability.downloadedTinyASRPackIDs.contains(shownTinyASRPack.id)
+            : downloadedModels.contains(option.model)
         let isCompatible = forQuill || TranscriptCleanupBackendOption.gemma4LiteRT
             .isCompatible(with: appState.selectedBackend)
 
@@ -1476,7 +1586,7 @@ struct ModelsView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(maxWidth: 220, alignment: .leading)
-                .disabled(incompatibilityReason != nil || (selectedOption.backend == "tinyasr" && isDownloading))
+                .disabled(incompatibilityReason != nil)
 
                 Text(selectedOption.sizeLabel)
                     .font(MuesliTheme.caption())
@@ -1713,6 +1823,7 @@ struct ModelsView: View {
         case "parakeet-unified": return "nvidia-logo"
         case "whisper": return "openai-logo"
         case "medasr": return "google-logo"
+        case "tinyasr": return "telegram-logo"
         case "cohere": return "cohere-logo"
         case "qwen": return "qwen-logo"
         case "nemotron35": return "nvidia-logo"
@@ -1845,7 +1956,9 @@ struct ModelsView: View {
         matchingLanguages: [String] = []
     ) -> some View {
         let isActive = activeOverride ?? (appState.selectedBackend == option)
-        let isDownloaded = downloadedModels.contains(option.model)
+        let isDownloaded = option == .tinyASR
+            ? appState.settingsModelAvailability.downloadedTinyASRPackIDs.contains(shownTinyASRPack.id)
+            : downloadedModels.contains(option.model)
         let isDownloading = downloadingModels.contains(option.model)
         let progress = downloadProgress[option.model] ?? 0
         let showsDownloadStatus = shouldShowDownloadStatus(for: option.model, isDownloading: isDownloading)
@@ -2111,6 +2224,10 @@ struct ModelsView: View {
                     .pickerStyle(.menu)
                     .frame(maxWidth: 220, alignment: .leading)
                 }
+            }
+
+            if option == .tinyASR {
+                tinyASRControls(isLocked: isDownloading || appState.pendingModelFileOperations[option.model] != nil || incompatibilityReason != nil)
             }
 
             if option.backend == BackendOption.nemotron35Multilingual.backend {
@@ -2461,6 +2578,10 @@ struct ModelsView: View {
         downloadGenerations[option.model] = generation
 
         let startTime = Date()
+        let tinyASRPackSnapshot = shownTinyASRPack
+        if option == .tinyASR {
+            downloadingTinyASRPackID = tinyASRPackSnapshot.id
+        }
         let task = Task {
             // Refresh once after files settle, including cancellation/failure races.
             // The controller coalesces requests and scans off the main actor.
@@ -2470,7 +2591,8 @@ struct ModelsView: View {
                     backend: option,
                     includeMeetingHelpers: false,
                     meetingHelperTrigger: .modelLibrary,
-                    appleSpeechLanguage: appState.config.resolvedAppleSpeechLanguage
+                    appleSpeechLanguage: appState.config.resolvedAppleSpeechLanguage,
+                    tinyASRPack: tinyASRPackSnapshot
                 ) { progress, message in
                     DispatchQueue.main.async {
                         guard downloadGenerations[option.model] == generation else { return }
@@ -2491,6 +2613,7 @@ struct ModelsView: View {
                         guard downloadGenerations[option.model] == generation else { return }
                         withAnimation {
                             downloadingModels.remove(option.model)
+                            if option == .tinyASR { downloadingTinyASRPackID = nil }
                             downloadProgress.removeValue(forKey: option.model)
                             downloadMessages[option.model] = "Paused — select Download to resume"
                             if let snapshot = downloadSnapshots[option.model] {
@@ -2505,7 +2628,10 @@ struct ModelsView: View {
                     }
                     return
                 }
-                guard isModelDownloaded(option, fm: FileManager.default) else {
+                let installedAfterDownload = option == .tinyASR
+                    ? TinyASRBackend.isPackInstalled(tinyASRPackSnapshot)
+                    : isModelDownloaded(option, fm: FileManager.default)
+                guard installedAfterDownload else {
                     throw NSError(
                         domain: "MuesliModelDownload",
                         code: 1,
@@ -2517,6 +2643,7 @@ struct ModelsView: View {
                         guard downloadGenerations[option.model] == generation else { return }
                         withAnimation {
                             downloadingModels.remove(option.model)
+                            if option == .tinyASR { downloadingTinyASRPackID = nil }
                             downloadProgress.removeValue(forKey: option.model)
                             downloadMessages[option.model] = "Paused — select Download to resume"
                             if let snapshot = downloadSnapshots[option.model] {
@@ -2540,10 +2667,10 @@ struct ModelsView: View {
                     guard downloadGenerations[option.model] == generation, !Task.isCancelled else { return }
                     withAnimation {
                         downloadingModels.remove(option.model)
-                        if option.backend == "tinyasr" {
-                            downloadedModels.formUnion(BackendOption.tinyASRFamily.filter(\.isDownloaded).map(\.model))
-                        } else {
-                            downloadedModels.insert(option.model)
+                        downloadedModels.insert(option.model)
+                        if option == .tinyASR {
+                            downloadingTinyASRPackID = nil
+                            appState.settingsModelAvailability.downloadedTinyASRPackIDs.insert(tinyASRPackSnapshot.id)
                         }
                         downloadProgress.removeValue(forKey: option.model)
                         downloadMessages.removeValue(forKey: option.model)
@@ -2558,6 +2685,7 @@ struct ModelsView: View {
                     withAnimation {
                         guard downloadGenerations[option.model] == generation else { return }
                         downloadingModels.remove(option.model)
+                        if option == .tinyASR { downloadingTinyASRPackID = nil }
                         downloadProgress.removeValue(forKey: option.model)
                         if isCancelled {
                             if let snapshot = downloadSnapshots[option.model] {
@@ -2620,8 +2748,15 @@ struct ModelsView: View {
     }
 
     private func cancelDownload(_ option: BackendOption) {
+        let tinyASRPackID = option == .tinyASR ? (downloadingTinyASRPackID ?? shownTinyASRPack.id) : nil
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
-            await option.cancelManagedDownloads()
+            if let tinyASRPackID, let pack = TinyASRPackCatalog.pack(id: tinyASRPackID) {
+                for id in TinyASRBackend.downloadIDs(for: pack) {
+                    await ManagedASRModelDownloader.cancelAndWait(modelID: id)
+                }
+            } else {
+                await option.cancelManagedDownloads()
+            }
         } completion: {
             controller.refreshSettingsModelAvailability(force: true)
         }
@@ -2755,12 +2890,21 @@ struct ModelsView: View {
            appState.config.postProcessorGemmaModel == option.model {
             controller.selectPostProcessorBackend(.local)
         }
-        let removed = option.backend == "tinyasr" ? BackendOption.tinyASRFamily : [option]
-        if removed.contains(appState.selectedBackend) {
-            let fallback = BackendOption.compatibleOptions().first {
-                $0.supportsDictation && !removed.contains($0) && downloadedModels.contains($0.model)
-            } ?? (option == .parakeetUnified ? .parakeetMultilingual : .parakeetUnified)
-            controller.selectBackend(fallback)
+        let packToDelete = option == .tinyASR ? shownTinyASRPack : nil
+        let remainingTinyASRPackIDs: Set<String>
+        if let packToDelete {
+            remainingTinyASRPackIDs = appState.settingsModelAvailability.downloadedTinyASRPackIDs.subtracting([packToDelete.id])
+        } else {
+            remainingTinyASRPackIDs = []
+        }
+        let removingLastTinyASRPack = option == .tinyASR && remainingTinyASRPackIDs.isEmpty
+        if option != .tinyASR || removingLastTinyASRPack {
+            if appState.selectedBackend == option {
+                let fallback = BackendOption.compatibleOptions().first {
+                    $0.supportsDictation && $0 != option && downloadedModels.contains($0.model)
+                } ?? (option == .parakeetUnified ? .parakeetMultilingual : .parakeetUnified)
+                controller.selectBackend(fallback)
+            }
         }
         let task = downloadTasks[option.model]
         task?.cancel()
@@ -2772,9 +2916,12 @@ struct ModelsView: View {
         // part of the model after the deletion has completed.
         Task {
             var failure: String?
-            defer { controller.endModelFileOperation(mutation, modelID: option.model, failure: failure) }
+            defer {
+                controller.endModelFileOperation(mutation, modelID: option.model, failure: failure)
+                controller.refreshSettingsModelAvailability(force: true)
+            }
             var tokens: [ManagedASRModelDeletionToken] = []
-            let ids = option.backend == "tinyasr" ? TinyASRLanguage.auto.option.managedDownloadIDs : option.managedDownloadIDs
+            let ids = packToDelete.map { TinyASRBackend.downloadIDs(for: $0) } ?? option.managedDownloadIDs
             for id in ids {
                 tokens.append(await ManagedASRModelDownloader.beginDeletion(modelID: id))
             }
@@ -2787,15 +2934,40 @@ struct ModelsView: View {
                     for token in tokens { await ManagedASRModelDownloader.endDeletion(token) }
                     return
                 }
-                try await deleteModelFiles(option)
-                await MainActor.run {
-                    downloadedModels.subtract(removed.map(\.model))
-                    if removed.contains(appState.selectedMeetingTranscriptionBackend) {
-                        controller.refreshMeetingTranscriptionSelectionForAvailability()
+                if let packToDelete {
+                    await controller.transcriptionCoordinator.unloadTinyASR()
+                    let remainingAfterDelete = try await Task.detached(priority: .userInitiated) {
+                        try TinyASRBackend.deletePack(packToDelete)
+                        return TinyASRBackend.installedPackIDs()
+                    }.value
+                    await MainActor.run {
+                        appState.settingsModelAvailability.downloadedTinyASRPackIDs.remove(packToDelete.id)
+                        if remainingAfterDelete.isEmpty {
+                            downloadedModels.remove(option.model)
+                            if appState.selectedMeetingTranscriptionBackend == option {
+                                controller.refreshMeetingTranscriptionSelectionForAvailability()
+                            }
+                        } else if appState.config.tinyASRPack == packToDelete.id,
+                                  let nextID = remainingAfterDelete.sorted().first,
+                                  let nextPack = TinyASRPackCatalog.pack(id: nextID) {
+                            if shownTinyASRPackID != nextPack.id { shownTinyASRPackID = nextPack.id }
+                            controller.selectTinyASRPack(nextPack)
+                        }
+                        downloadSnapshots.removeValue(forKey: option.model)
+                        downloadMessages.removeValue(forKey: option.model)
+                        downloadGenerations.removeValue(forKey: option.model)
                     }
-                    downloadSnapshots.removeValue(forKey: option.model)
-                    downloadMessages.removeValue(forKey: option.model)
-                    downloadGenerations.removeValue(forKey: option.model)
+                } else {
+                    try await deleteModelFiles(option)
+                    await MainActor.run {
+                        downloadedModels.remove(option.model)
+                        if appState.selectedMeetingTranscriptionBackend == option {
+                            controller.refreshMeetingTranscriptionSelectionForAvailability()
+                        }
+                        downloadSnapshots.removeValue(forKey: option.model)
+                        downloadMessages.removeValue(forKey: option.model)
+                        downloadGenerations.removeValue(forKey: option.model)
+                    }
                 }
             } catch {
                 fputs("[muesli-native] model delete failed for \(option.backend)/\(option.model): \(error)\n", stderr)
@@ -2855,8 +3027,7 @@ struct ModelsView: View {
         case "nemotron35":
             try removeItemIfPresent(at: Nemotron35ModelStore.cacheDirectory(fileManager: fm), fileManager: fm)
         case "tinyasr":
-            try TinyASRBackend.detectorPlan().delete(fileManager: fm)
-            try TinyASRBackend.plan().delete(fileManager: fm)
+            try TinyASRBackend.deleteAll(fileManager: fm)
         case "medasr":
             try MedASRModel.plan().delete(fileManager: fm)
         case "cohere":
@@ -2915,7 +3086,10 @@ struct ModelsView: View {
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }
-        if active.backend == "tinyasr" { selectedTinyASRModel = active.model }
+        if active == .tinyASR {
+            let activePackID = appState.config.resolvedTinyASRPack.id
+            if shownTinyASRPackID != activePackID { shownTinyASRPackID = activePackID }
+        }
         if BackendOption.whisperFamily.contains(active) {
             selectedWhisperModel = active.model
         }
@@ -2943,7 +3117,7 @@ struct ModelsView: View {
             return ManagedASRModelPlans.parakeetUnified().isAvailableLocally(fileManager: fm)
         case "qwen":
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
-        case "tinyasr": return TinyASRBackend.plans(for: option.model).allSatisfy { $0.isAvailableLocally(fileManager: fm) }
+        case "tinyasr": return TinyASRBackend.hasAnyInstalledPack(fileManager: fm)
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":

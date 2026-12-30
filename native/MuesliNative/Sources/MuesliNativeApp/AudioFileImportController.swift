@@ -210,7 +210,8 @@ enum AudioFileImportController {
                 enablePostProcessor: false,
                 includeMeetingHelpers: true,
                 meetingHelperTrigger: .audioImport,
-                appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+                appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+                tinyASRPack: config.resolvedTinyASRPack
             )
             await onModelPreloaded?(preloadKey)
         }
@@ -223,6 +224,8 @@ enum AudioFileImportController {
             at: wavURL,
             backend: backend,
             cohereLanguage: config.resolvedCohereLanguage,
+            tinyASRPack: config.resolvedTinyASRPack,
+            tinyASRLanguage: config.resolvedTinyASRLanguage,
             bodhanLanguage: config.resolvedBodhanLanguage,
             bodhanOutputMode: config.resolvedBodhanOutputMode,
             whisperLanguage: config.resolvedWhisperLanguage,

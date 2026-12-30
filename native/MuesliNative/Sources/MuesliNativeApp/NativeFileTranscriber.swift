@@ -14,10 +14,7 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
     case canary = "canary-1b-v2"
     case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
-    case tinyASRAuto = "tinyasr-auto"
     case tinyASR = "tinyasr"
-    case tinyASRRussian = "tinyasr-ru"
-    case tinyASRUkrainian = "tinyasr-uk"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
     case cohereNano = "cohere-transcribe-nano"
@@ -39,10 +36,7 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
         case .canary: FluidCatalogModel.canary.option
         case .lfmAudio: FluidCatalogModel.lfm.option
         case .appleSpeech: .appleSpeechAnalyzer
-        case .tinyASRAuto: TinyASRLanguage.auto.option
-        case .tinyASR: TinyASRLanguage.english.option
-        case .tinyASRRussian: TinyASRLanguage.russian.option
-        case .tinyASRUkrainian: TinyASRLanguage.ukrainian.option
+        case .tinyASR: .tinyASR
         case .medASR: .medASR
         case .cohere: .cohereTranscribe
         case .cohereNano: .cohereTranscribeNano
@@ -56,6 +50,13 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
     }
 
     public static func supportsCanaryPair(_ value: String) -> Bool { CanaryLanguagePair.parse(value) != nil }
+
+    public static func supportsTinyASRPack(_ value: String) -> Bool { TinyASRPackCatalog.pack(id: value) != nil }
+
+    public static func supportsTinyASRLanguage(_ value: String, inPack packID: String?) -> Bool {
+        let pack = packID.flatMap { TinyASRPackCatalog.pack(id: $0) } ?? TinyASRPackCatalog.defaultPack
+        return value == TinyASRPackCatalog.autoLanguageCode || pack.languageCodes.contains(value)
+    }
 
     public var modelID: String { backend.model }
 
@@ -92,7 +93,9 @@ public enum NativeFileTranscriber {
         medASRLicense: MedASRLicense = .shared,
         canaryPair: String = "en-en",
         diarize: Bool = false,
-        language: String? = nil
+        language: String? = nil,
+        tinyASRPack: String? = nil,
+        tinyASRLanguage: String? = nil
     ) async throws -> String {
         try Task.checkCancellation()
         if let reason = model.unavailabilityReason() {
@@ -149,11 +152,36 @@ public enum NativeFileTranscriber {
             // SpeechAnalyzer streams the file directly; don't impose the small
             // replay windows required by fixed-context transcription engines.
             return try await transcriber.transcribe(wavURL: wavURL, requestedLocale: locale).text
-        case .tinyASRAuto, .tinyASR, .tinyASRRussian, .tinyASRUkrainian:
-            try await TinyASRBackend.download(modelID: model.modelID, progress: report)
+        case .tinyASR:
+            let resolvedPack: TinyASRPack
+            if let tinyASRPack {
+                guard let matched = TinyASRPackCatalog.pack(id: tinyASRPack) else {
+                    throw NativeFileTranscriptionError.unavailable("Unknown TinyASR pack: \(tinyASRPack)")
+                }
+                resolvedPack = matched
+            } else {
+                resolvedPack = TinyASRPackCatalog.defaultPack
+            }
+            if let tinyASRLanguage,
+               tinyASRLanguage != TinyASRPackCatalog.autoLanguageCode,
+               !resolvedPack.languageCodes.contains(tinyASRLanguage) {
+                throw NativeFileTranscriptionError.unavailable(
+                    "TinyASR pack '\(resolvedPack.id)' does not support language '\(tinyASRLanguage)'."
+                )
+            }
             let transcriber = TinyASRBackend()
-            try await transcriber.prepare(directory: TinyASRBackend.plan().cacheDirectory, modelID: model.modelID)
-            return try await transcriber.transcribe(url: wavURL, modelID: model.modelID)
+            do {
+                try await transcriber.prepare(pack: resolvedPack, allowDownload: true, progress: report)
+                try Task.checkCancellation()
+                let result = try await transcriber.transcribe(
+                    url: wavURL, pack: resolvedPack, language: tinyASRLanguage
+                )
+                await transcriber.shutdown()
+                return result.text
+            } catch {
+                await transcriber.shutdown()
+                throw error
+            }
         case .medASR:
             let transcriber = MedASRTranscriber(license: medASRLicense)
             do {

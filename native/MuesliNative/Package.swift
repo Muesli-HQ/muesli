@@ -26,7 +26,7 @@ let package = Package(
         .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.33.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
         .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
-        .package(url: "https://github.com/cayde-6/TinyASRSwift.git", revision: "c665e394035051a935b36ddd76f7b5655593c194"),
+        .package(path: "../TinyASR"),
         // Fork owner: salmonumbrella; Muesli maintainers own the pin and review fork-only
         // changes against argmaxinc/WhisperKit before advancing its exact revision.
         .package(url: "https://github.com/salmonumbrella/WhisperKit.git", revision: "b0495d85f2e2cdc5b86ce58b0d1b814f01f2c0ca"), // Producer-owned local-only model/tokenizer loading.
@@ -77,7 +77,7 @@ let package = Package(
                 .product(name: "Hub", package: "swift-transformers"),
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 "MuesliLLM",
-                .product(name: "TinyASR", package: "TinyASRSwift"),
+                .product(name: "TinyASR", package: "TinyASR"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "TelemetryDeck", package: "SwiftSDK"),
@@ -205,7 +205,7 @@ let package = Package(
                     path: "Tests/GemmaAudioEvaluationTests"),
         .testTarget(
             name: "MuesliTests",
-            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "BodhanMetal", "PromptLookupDecoding", "Qwen35Metal", "LFM3Metal", "AudioGraphExceptionBridge", "ObjCExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
+            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "TinyASR", "BodhanMetal", "PromptLookupDecoding", "Qwen35Metal", "LFM3Metal", "AudioGraphExceptionBridge", "ObjCExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
             path: "Tests/MuesliTests",
             sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "PromptLookupDecodingTests.swift", "Qwen35MetalTests.swift", "LFM3MetalTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "BodhanMetalDecoderTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
             linkerSettings: [

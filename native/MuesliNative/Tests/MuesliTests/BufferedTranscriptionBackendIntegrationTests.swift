@@ -14,23 +14,27 @@ struct BufferedTranscriptionBackendIntegrationTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"] != nil
-                   && TinyASRBackend.detectorPlan().isComplete()))
+                   && TinyASRBackend.isPackInstalled(TinyASRPackCatalog.defaultPack)))
     func tinyASRAutoDetectMatchesManualLanguage() async throws {
         try await verifyTinyASR(auto: true)
     }
 
     private func verifyTinyASR(auto: Bool) async throws {
         let path = try #require(ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"])
-        try #require(TinyASRBackend.plan().isComplete())
+        let pack = TinyASRPackCatalog.defaultPack
+        try #require(TinyASRBackend.isPackInstalled(pack))
         let coordinator = TranscriptionCoordinator()
-        for language in TinyASRLanguage.allCases where language != .auto {
-            let url = URL(fileURLWithPath: path).appendingPathComponent(language.rawValue + ".wav")
+        for code in ["en", "ru", "uk"] {
+            let url = URL(fileURLWithPath: path).appendingPathComponent(code + ".wav")
             let samples = try AudioConverter().resampleAudioFile(url)
-            let selected = auto ? TinyASRLanguage.auto.option : language.option
-            try await coordinator.preloadRequired(backend: selected, includeMeetingHelpers: false)
+            let language: String? = auto ? nil : code
+            try await coordinator.preloadRequired(
+                backend: .tinyASR, includeMeetingHelpers: false, tinyASRPack: pack
+            )
             let output = BufferedSmokeOutput()
             let session = try coordinator.makeBufferedTranscriptionSession(
-                backend: selected, whisperLanguage: .auto, parakeetLanguage: .auto,
+                backend: .tinyASR, whisperLanguage: .auto, parakeetLanguage: .auto,
+                tinyASRPack: pack, tinyASRLanguage: language,
                 onUpdate: { output.receive($0) }, onFailure: { output.fail($0) })
             session.enqueue(samples)
             for _ in 0..<100 where output.lastText.isEmpty && output.failure == nil {
@@ -39,11 +43,15 @@ struct BufferedTranscriptionBackendIntegrationTests {
             #expect(!output.lastText.isEmpty)
             await session.finish()
             #expect(output.failure == nil)
-            let saved = try await coordinator.transcribeRecordedAudio(at: url, backend: selected)
+            let saved = try await coordinator.transcribeRecordedAudio(
+                at: url, backend: .tinyASR, tinyASRPack: pack, tinyASRLanguage: language
+            )
             #expect(!saved.text.isEmpty)
             #expect(!saved.hasPartialLoss)
             if auto {
-                let manual = try await coordinator.transcribeRecordedAudio(at: url, backend: language.option)
+                let manual = try await coordinator.transcribeRecordedAudio(
+                    at: url, backend: .tinyASR, tinyASRPack: pack, tinyASRLanguage: code
+                )
                 #expect(saved.text == manual.text)
             }
         }

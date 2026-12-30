@@ -1,191 +1,446 @@
-import CTinyASR
 import CryptoKit
 import Foundation
 import MuesliCore
 import TinyASR
-import zlib
-
-enum TinyASRLanguage: String, CaseIterable {
-    case auto, english = "en", russian = "ru", ukrainian = "uk"
-
-    var name: String {
-        switch self {
-        case .auto: "Auto Detect"
-        case .english: "English"
-        case .russian: "Russian"
-        case .ukrainian: "Ukrainian"
-        }
-    }
-
-    var modelID: String { "tinyasr-" + rawValue }
-
-    var option: BackendOption {
-        BackendOption(backend: "tinyasr", model: modelID, label: "TinyASR · \(name)",
-                      sizeLabel: self == .auto ? "~39 MB" : "~35 MB",
-                      description: self == .auto
-                        ? "Automatically identify English, Russian or Ukrainian on device with TinyLID."
-                        : "Offline \(name) dictation, live captions and meeting transcripts. One download covers English, Russian and Ukrainian.",
-                      recommended: false)
-    }
-}
 
 actor TinyASRBackend {
-    private var detector: TinyLanguageDetector?
-    private var model: TinyASR.Model?
-    private static let pack = "en-ru-uk.tzf"
-    private static let vad = "silero_vad.onnx"
+    struct UnpackedFile: Codable, Equatable, Sendable {
+        let name: String
+        let size: Int64
+        let sha256: String
+    }
 
-    static func plan() -> ManagedASRModelPlan {
-        let files = [pack, vad].map { $0 + ".gz" }
+    struct UnpackedManifest: Codable, Equatable, Sendable {
+        let revision: String
+        let files: [UnpackedFile]
+    }
+
+    static let unpackedReceiptName = ".muesli-tinyasr-unpacked.json"
+    private static let managedCompletionMarkerName = ".muesli-managed-model-complete.json"
+
+    private var runtime: TinyASRRuntime?
+    private var loadedPackID: String?
+
+    static func rootDirectory() -> URL {
+        ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent("tinyasr", isDirectory: true)
+    }
+
+    static func sharedDirectory() -> URL {
+        rootDirectory().appendingPathComponent("shared", isDirectory: true)
+    }
+
+    static func packDirectory(for pack: TinyASRPack) -> URL {
+        rootDirectory()
+            .appendingPathComponent("packs", isDirectory: true)
+            .appendingPathComponent(pack.id, isDirectory: true)
+    }
+
+    static func sharedPlan() -> ManagedASRModelPlan {
+        let files = Set(TinyASRPackCatalog.sharedCompressedFiles)
         return ManagedASRModelPlan(
-            modelID: "tinyasr-en-ru-uk", repository: "TelegramMessenger/TinyASR",
-            revision: "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
-            cacheDirectory: ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent("tinyasr-en-ru-uk"),
-            selections: [.init(remoteDirectory: "models", includedPaths: Set(files), recursive: false)],
-            requiredArtifactAlternatives: files.map { [$0] }
+            modelID: "tinyasr-shared",
+            repository: TinyASRPackCatalog.repository,
+            revision: TinyASRPackCatalog.revision,
+            cacheDirectory: sharedDirectory(),
+            selections: [.init(remoteDirectory: TinyASRPackCatalog.remoteSubPath, includedPaths: files, recursive: false)],
+            requiredArtifactAlternatives: files.sorted().map { [$0] }
         )
     }
 
-    static func detectorPlan() -> ManagedASRModelPlan {
-        let file = "tinylid.bin.gz"
+    static func packPlan(for pack: TinyASRPack) -> ManagedASRModelPlan {
+        let file = pack.compressedModelFileName
         return ManagedASRModelPlan(
-            modelID: "tinyasr-lid", repository: plan().repository, revision: plan().revision,
-            cacheDirectory: ManagedASRModelPlans.fluidAudioModelsRoot().appendingPathComponent("tinyasr-lid"),
-            selections: [.init(remoteDirectory: "models", includedPaths: [file], recursive: false)],
+            modelID: "tinyasr-pack-\(pack.id)",
+            repository: TinyASRPackCatalog.repository,
+            revision: TinyASRPackCatalog.revision,
+            cacheDirectory: packDirectory(for: pack),
+            selections: [.init(remoteDirectory: TinyASRPackCatalog.remoteSubPath, includedPaths: [file], recursive: false)],
             requiredArtifactAlternatives: [[file]]
         )
     }
 
-    static func plans(for modelID: String) -> [ManagedASRModelPlan] {
-        modelID == TinyASRLanguage.auto.modelID ? [plan(), detectorPlan()] : [plan()]
+    static func downloadIDs(for pack: TinyASRPack) -> [String] {
+        [sharedPlan().modelID, packPlan(for: pack).modelID]
     }
 
-    static func download(modelID: String, progress: ((Double, String?) -> Void)?,
-                         progressSnapshot: ModelDownloadProgressHandler? = nil) async throws {
-        for asset in plans(for: modelID) {
-            try Task.checkCancellation()
-            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
-                asset, progress: progress, progressSnapshot: progressSnapshot)
+    static func resolveLanguageOverride(_ code: String?, for pack: TinyASRPack) -> String? {
+        guard let trimmed = code?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != TinyASRPackCatalog.autoLanguageCode,
+              pack.languageCodes.contains(trimmed) else {
+            return nil
         }
+        return trimmed
     }
 
-    static func extract(_ name: String, from directory: URL, size: Int, digest: String) throws -> Data {
-        try Task.checkCancellation()
-        let source = directory.appendingPathComponent(name + ".gz")
-        guard let file = gzopen(source.path, "rb") else { throw CocoaError(.fileReadUnknown) }
-        defer { gzclose(file) }
-        var data = Data(count: size)
-        let count = data.withUnsafeMutableBytes { gzread(file, $0.baseAddress, UInt32(size)) }
-        guard count == size, gzgetc(file) == -1, gzeof(file) != 0,
-              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest
-        else { throw CocoaError(.fileReadCorruptFile) }
-        return data
-    }
-
-    // Keep only compressed assets in the managed cache. The runtime reads both
-    // files during initialization, so concurrent CLI and app loads can stage independently.
-    static func load(directory: URL) throws -> TinyASR.Model {
-        let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: staging) }
-
-        let asrURL = staging.appendingPathComponent(pack)
-        let vadURL = staging.appendingPathComponent(vad)
-        try extract(pack, from: directory, size: 38_257_705,
-            digest: "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69").write(to: asrURL)
-        try extract(vad, from: directory, size: 2_204_103,
-            digest: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31").write(to: vadURL)
-        return try TinyASR.Model(asrURL: asrURL, vadURL: vadURL, threads: 4)
-    }
-
-    func prepare(directory: URL, modelID: String) throws {
-        if model == nil { model = try Self.load(directory: directory) }
-        if modelID == TinyASRLanguage.auto.modelID, detector == nil {
-            let data = try Self.extract("tinylid.bin", from: Self.detectorPlan().cacheDirectory, size: 4_443_098,
-                digest: "fd4535843d26625a3267b5ca269e145007c62188da718672930bb409653e64bc")
-            let vad = try Self.extract(Self.vad, from: directory, size: 2_204_103,
-                digest: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31")
-            detector = try TinyLanguageDetector(data: data, vad: vad)
+    static func isInstalled(
+        in directory: URL,
+        expectedFiles: [String],
+        revision: String = TinyASRPackCatalog.revision,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard let manifest = readReceipt(in: directory, fileManager: fileManager),
+              manifest.revision == revision else {
+            return false
         }
-    }
-
-    private func readyModel(_ modelID: String) throws -> (TinyASR.Model, TinyASRLanguage) {
-        try Task.checkCancellation()
-        guard let model, let language = TinyASRLanguage.allCases.first(where: { $0.modelID == modelID }) else {
-            throw CocoaError(.fileReadUnknown)
-        }
-        return (model, language)
-    }
-
-    // Muesli owns the rolling window and overlap. Each snapshot needs an
-    // independent recognizer so overlapping audio is never appended twice.
-    func preview(samples: [Float], modelID: String, timed: Bool) throws -> BufferedTranscriptionWindow {
-        let (model, language) = try readyModel(modelID)
-        let pcm = samples.map { min(1, max(-1, $0)) }
-        let code = language == .auto ? try detect(pcm) : language.rawValue
-        guard let code else { return .init(text: "", words: []) }
-        let decoder = try model.makeFileRecognizer(language: code)
-        let words = try decoder.push(pcm) + decoder.finish()
-        try Task.checkCancellation()
-        let text = Word.render(words)
-        guard timed else { return BufferedTranscriptionWindow(text: text, words: []) }
-        return try .aligned(text: text, words: words.map {
-            BufferedTranscriptionWord(text: $0.text, start: $0.start, end: $0.end)
-        })
-    }
-
-    func transcribe(url: URL, modelID: String) throws -> String {
-        let (model, language) = try readyModel(modelID)
-        var code = language.rawValue
-        if language == .auto {
-            let reader = try DiarizationPCMWindowReader(url: url)
-            var detected: String?
-            while detected == nil, let window = try reader.next() {
-                try Task.checkCancellation()
-                detected = try detect(window.samples)
+        let byName = Dictionary(uniqueKeysWithValues: manifest.files.map { ($0.name, $0) })
+        return expectedFiles.allSatisfy { name in
+            guard let record = byName[name], record.size > 0, !record.sha256.isEmpty else {
+                return false
             }
-            guard let detected else { return "" }
-            code = detected
+            let url = directory.appendingPathComponent(name)
+            guard fileManager.fileExists(atPath: url.path),
+                  let size = (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value else {
+                return false
+            }
+            return size == record.size
         }
-        let words = try model.transcribe(fileURL: url, language: code)
-        try Task.checkCancellation()
-        return Word.render(words)
     }
 
-    private func detect(_ samples: [Float]) throws -> String? {
-        guard let detector else { throw CocoaError(.fileReadUnknown) }
-        return try detector.detect(samples)
+    static func isSharedInstalled(fileManager: FileManager = .default) -> Bool {
+        isInstalled(
+            in: sharedDirectory(),
+            expectedFiles: TinyASRPackCatalog.sharedInstalledFiles,
+            fileManager: fileManager
+        )
+    }
+
+    static func isPackInstalled(_ pack: TinyASRPack, fileManager: FileManager = .default) -> Bool {
+        isSharedInstalled(fileManager: fileManager)
+            && isInstalled(
+                in: packDirectory(for: pack),
+                expectedFiles: [pack.modelFileName],
+                fileManager: fileManager
+            )
+    }
+
+    static func installedPackIDs(fileManager: FileManager = .default) -> Set<String> {
+        guard isSharedInstalled(fileManager: fileManager) else { return [] }
+        var result = Set<String>()
+        for pack in TinyASRPackCatalog.allPacks {
+            if isInstalled(in: packDirectory(for: pack), expectedFiles: [pack.modelFileName], fileManager: fileManager) {
+                result.insert(pack.id)
+            }
+        }
+        return result
+    }
+
+    static func hasAnyInstalledPack(fileManager: FileManager = .default) -> Bool {
+        !installedPackIDs(fileManager: fileManager).isEmpty
+    }
+
+    /// Streams each `<name>.gz` file in `directory` into `<name>`, writes an atomic
+    /// SHA-256 receipt (`.muesli-tinyasr-unpacked.json`), and removes the `.gz` sources.
+    /// Safe to re-run after an interrupted unpack where some `.gz` files were already deleted.
+    @discardableResult
+    static func unpackArtifacts(
+        in directory: URL,
+        expectedFiles: [String],
+        revision: String = TinyASRPackCatalog.revision,
+        fileManager: FileManager = .default
+    ) throws -> UnpackedManifest {
+        try Task.checkCancellation()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        var records: [UnpackedFile] = []
+        var gzToRemove: [URL] = []
+
+        for name in expectedFiles {
+            try Task.checkCancellation()
+            let gzURL = directory.appendingPathComponent(name + ".gz")
+            let plainURL = directory.appendingPathComponent(name)
+            if fileManager.fileExists(atPath: gzURL.path) {
+                let tempURL = directory.appendingPathComponent(".unpack-\(name)-\(UUID().uuidString).tmp")
+                defer { try? fileManager.removeItem(at: tempURL) }
+                let result = try TinyASRGzip.decompressFile(at: gzURL, to: tempURL)
+                try Task.checkCancellation()
+                if fileManager.fileExists(atPath: plainURL.path) {
+                    try fileManager.removeItem(at: plainURL)
+                }
+                try fileManager.moveItem(at: tempURL, to: plainURL)
+                records.append(UnpackedFile(name: name, size: result.bytesWritten, sha256: result.sha256))
+                gzToRemove.append(gzURL)
+            } else if fileManager.fileExists(atPath: plainURL.path) {
+                let result = try hashFile(at: plainURL)
+                guard result.bytesWritten > 0 else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                records.append(UnpackedFile(name: name, size: result.bytesWritten, sha256: result.sha256))
+            } else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+        }
+
+        let manifest = UnpackedManifest(revision: revision, files: records)
+        let data = try JSONEncoder().encode(manifest)
+        try data.write(to: directory.appendingPathComponent(unpackedReceiptName), options: .atomic)
+
+        for gzURL in gzToRemove {
+            try? fileManager.removeItem(at: gzURL)
+        }
+        try? fileManager.removeItem(at: directory.appendingPathComponent(managedCompletionMarkerName))
+        return manifest
+    }
+
+    /// Recomputes SHA-256 of every unpacked file in `directory` and verifies against its receipt.
+    static func verifyUnpackedIntegrity(
+        in directory: URL,
+        expectedFiles: [String],
+        revision: String = TinyASRPackCatalog.revision,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard let manifest = readReceipt(in: directory, fileManager: fileManager),
+              manifest.revision == revision else {
+            return false
+        }
+        let byName = Dictionary(uniqueKeysWithValues: manifest.files.map { ($0.name, $0) })
+        return expectedFiles.allSatisfy { name in
+            guard let record = byName[name], record.size > 0, !record.sha256.isEmpty else {
+                return false
+            }
+            let url = directory.appendingPathComponent(name)
+            guard let actual = try? hashFile(at: url) else { return false }
+            return actual.bytesWritten == record.size && actual.sha256 == record.sha256
+        }
+    }
+
+    static func download(
+        pack: TinyASRPack,
+        progress: ((Double, String?) -> Void)? = nil,
+        progressSnapshot: ModelDownloadProgressHandler? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        if !isSharedInstalled() {
+            let shared = sharedPlan()
+            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
+                shared, progress: progress, progressSnapshot: progressSnapshot
+            )
+            try Task.checkCancellation()
+            try unpackArtifacts(in: shared.cacheDirectory, expectedFiles: TinyASRPackCatalog.sharedInstalledFiles)
+        }
+
+        try Task.checkCancellation()
+        if !isInstalled(in: packDirectory(for: pack), expectedFiles: [pack.modelFileName]) {
+            let plan = packPlan(for: pack)
+            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
+                plan, progress: progress, progressSnapshot: progressSnapshot
+            )
+            try Task.checkCancellation()
+            try unpackArtifacts(in: plan.cacheDirectory, expectedFiles: [pack.modelFileName])
+        }
+    }
+
+    static func deletePack(_ pack: TinyASRPack, fileManager: FileManager = .default) throws {
+        let dir = packDirectory(for: pack)
+        if fileManager.fileExists(atPath: dir.path) {
+            try fileManager.removeItem(at: dir)
+        }
+        let remaining = installedPackIDs(fileManager: fileManager)
+        if remaining.isEmpty {
+            let shared = sharedDirectory()
+            if fileManager.fileExists(atPath: shared.path) {
+                try fileManager.removeItem(at: shared)
+            }
+            let packsDir = rootDirectory().appendingPathComponent("packs", isDirectory: true)
+            if let contents = try? fileManager.contentsOfDirectory(atPath: packsDir.path), contents.isEmpty {
+                try? fileManager.removeItem(at: packsDir)
+            }
+            if let rootContents = try? fileManager.contentsOfDirectory(atPath: rootDirectory().path), rootContents.isEmpty {
+                try? fileManager.removeItem(at: rootDirectory())
+            }
+        }
+    }
+
+    static func deleteAll(fileManager: FileManager = .default) throws {
+        let root = rootDirectory()
+        guard fileManager.fileExists(atPath: root.path) else { return }
+        try fileManager.removeItem(at: root)
+    }
+
+    /// Loads `pack` from verified local files. When `allowDownload` is true, missing or
+    /// corrupted caches are deleted and re-downloaded once automatically.
+    func prepare(
+        pack: TinyASRPack,
+        allowDownload: Bool = true,
+        progress: ((Double, String?) -> Void)? = nil,
+        progressSnapshot: ModelDownloadProgressHandler? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        if runtime != nil, loadedPackID == pack.id { return }
+
+        let canDownload = allowDownload && !ManagedASRModelDownloader.localOnly
+        if canDownload {
+            try await Self.download(pack: pack, progress: progress, progressSnapshot: progressSnapshot)
+        }
+
+        do {
+            try loadVerifiedRuntime(for: pack)
+        } catch {
+            guard canDownload, !(error is CancellationError) else { throw error }
+            try Task.checkCancellation()
+            // Repair corrupt unpacked artifacts once and retry load.
+            await repairCorruptArtifacts(for: pack)
+            try await Self.download(pack: pack, progress: progress, progressSnapshot: progressSnapshot)
+            try loadVerifiedRuntime(for: pack)
+        }
+    }
+
+    func preview(
+        samples: [Float],
+        pack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        language: String? = nil,
+        customWords: [CustomWord] = [],
+        timed: Bool
+    ) async throws -> BufferedTranscriptionWindow {
+        try Task.checkCancellation()
+        if runtime == nil || loadedPackID != pack.id {
+            try await prepare(pack: pack, allowDownload: false)
+        }
+        guard let runtime else { throw CocoaError(.fileReadUnknown) }
+
+        let pcm = samples.map { min(1, max(-1, $0)) }
+        let override = Self.resolveLanguageOverride(language, for: pack)
+        let context = TinyASRContextBuilder.context(from: customWords)
+        let result = try runtime.transcribeFile(
+            samples: pcm,
+            language: override,
+            context: context,
+            isCancelled: { Task.isCancelled }
+        )
+        try Task.checkCancellation()
+        guard timed else {
+            return BufferedTranscriptionWindow(text: result.text, words: [])
+        }
+        return try .aligned(
+            text: result.text,
+            words: result.words.map {
+                BufferedTranscriptionWord(text: $0.text, start: $0.start, end: $0.end)
+            }
+        )
+    }
+
+    func transcribe(
+        url: URL,
+        pack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        language: String? = nil,
+        customWords: [CustomWord] = []
+    ) async throws -> SpeechTranscriptionResult {
+        try Task.checkCancellation()
+        if runtime == nil || loadedPackID != pack.id {
+            try await prepare(pack: pack, allowDownload: false)
+        }
+        guard let runtime else { throw CocoaError(.fileReadUnknown) }
+
+        let reader = try DiarizationPCMWindowReader(url: url)
+        let override = Self.resolveLanguageOverride(language, for: pack)
+        let context = TinyASRContextBuilder.context(from: customWords)
+        let transcription = try runtime.transcribeChunks(
+            language: override,
+            context: context,
+            isCancelled: { Task.isCancelled },
+            nextChunk: { try reader.next()?.samples }
+        )
+        try Task.checkCancellation()
+
+        let text = transcription.text
+        let words = Self.speechWordSegments(from: transcription.words)
+        let segments: [SpeechSegment]
+        if text.isEmpty {
+            segments = []
+        } else if let first = transcription.words.first, let last = transcription.words.last {
+            segments = [SpeechSegment(start: first.start, end: max(first.end, last.end), text: text)]
+        } else {
+            segments = [SpeechSegment(start: 0, end: 0, text: text)]
+        }
+        return SpeechTranscriptionResult(text: text, segments: segments, words: words)
     }
 
     func shutdown() {
-        model = nil
-        detector = nil
+        runtime = nil
+        loadedPackID = nil
     }
-}
 
-private final class TinyLanguageDetector {
-    private let handle: OpaquePointer
+    /// Converts TinyASR word tokens into `SpeechSegment` word timings, preserving leading
+    /// whitespace boundaries so meeting speaker attribution keeps words cleanly separated.
+    static func speechWordSegments(from words: [TinyASRWord]) -> [SpeechSegment] {
+        var result: [SpeechSegment] = []
+        result.reserveCapacity(words.count)
+        var previousEndedWithNewline = true
+        for word in words {
+            if word.text == "\n" || word.text == "\n\n" {
+                previousEndedWithNewline = true
+                continue
+            }
+            let needsLeadingSpace = !result.isEmpty && !word.join && !previousEndedWithNewline
+            let tokenText = needsLeadingSpace ? " " + word.text : word.text
+            result.append(SpeechSegment(start: word.start, end: word.end, text: tokenText, isCompleteWord: true))
+            previousEndedWithNewline = word.text.hasSuffix("\n")
+        }
+        return result
+    }
 
-    init(data: Data, vad: Data) throws {
-        guard let model = data.withUnsafeBytes({ tinylid_load($0.bindMemory(to: UInt8.self).baseAddress, $0.count) })
-        else { throw CocoaError(.fileReadCorruptFile) }
-        guard vad.withUnsafeBytes({ tinylid_set_vad(model, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }) == 0 else {
-            tinylid_free(model)
+    private func loadVerifiedRuntime(for pack: TinyASRPack) throws {
+        let sharedDir = Self.sharedDirectory()
+        let packDir = Self.packDirectory(for: pack)
+        guard Self.verifyUnpackedIntegrity(in: sharedDir, expectedFiles: TinyASRPackCatalog.sharedInstalledFiles),
+              Self.verifyUnpackedIntegrity(in: packDir, expectedFiles: [pack.modelFileName]) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        tinylid_set_threads(model, 4)
-        handle = model
+
+        let asrURL = packDir.appendingPathComponent(pack.modelFileName)
+        let vadURL = sharedDir.appendingPathComponent(TinyASRPackCatalog.vadFileName)
+        let paraURL = sharedDir.appendingPathComponent(TinyASRPackCatalog.paraFileName)
+        let lidURL = sharedDir.appendingPathComponent(TinyASRPackCatalog.lidFileName)
+        let loaded = try TinyASRRuntime(asrURL: asrURL, vadURL: vadURL, paraURL: paraURL, lidURL: lidURL)
+        runtime = loaded
+        loadedPackID = pack.id
     }
 
-    deinit { tinylid_free(handle) }
+    private func repairCorruptArtifacts(for pack: TinyASRPack) async {
+        shutdown()
+        let sharedCorrupt = !Self.verifyUnpackedIntegrity(
+            in: Self.sharedDirectory(), expectedFiles: TinyASRPackCatalog.sharedInstalledFiles
+        )
+        let packCorrupt = !Self.verifyUnpackedIntegrity(
+            in: Self.packDirectory(for: pack), expectedFiles: [pack.modelFileName]
+        )
+        // If integrity passed for both but TinyASRRuntime still failed to load, clear both.
+        let clearShared = sharedCorrupt || !packCorrupt
+        let clearPack = packCorrupt || !sharedCorrupt
 
-    func detect(_ samples: [Float]) throws -> String? {
-        guard !samples.isEmpty else { return nil }
-        var code = [CChar](repeating: 0, count: 32)
-        switch tinylid_detect(handle, samples, samples.count, "en,ru,uk", &code, code.count, nil) {
-        case 0: return nil
-        case 1: return String(cString: code)
-        default: throw CocoaError(.fileReadCorruptFile)
+        if clearShared {
+            let plan = Self.sharedPlan()
+            let token = await ManagedASRModelDownloader.beginDeletion(modelID: plan.modelID)
+            try? plan.delete()
+            await ManagedASRModelDownloader.endDeletion(token)
         }
+        if clearPack {
+            let plan = Self.packPlan(for: pack)
+            let token = await ManagedASRModelDownloader.beginDeletion(modelID: plan.modelID)
+            try? plan.delete()
+            await ManagedASRModelDownloader.endDeletion(token)
+        }
+    }
+
+    private static func readReceipt(in directory: URL, fileManager: FileManager) -> UnpackedManifest? {
+        let url = directory.appendingPathComponent(unpackedReceiptName)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(UnpackedManifest.self, from: data)
+    }
+
+    private static func hashFile(at url: URL) throws -> TinyASRGzipResult {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var total: Int64 = 0
+        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+            hasher.update(data: chunk)
+            total += Int64(chunk.count)
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return TinyASRGzipResult(bytesWritten: total, sha256: digest)
     }
 }

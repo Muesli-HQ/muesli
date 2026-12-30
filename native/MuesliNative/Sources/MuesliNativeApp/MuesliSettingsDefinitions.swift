@@ -739,6 +739,32 @@ extension MuesliController {
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },
             read: { $0.resolvedAppleSpeechLanguage }) { self.selectAppleSpeechLanguage($0) }
         textMenu("cohere_language", "Cohere language", CohereTranscribeLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.cohereLanguage)
+        add("tinyasr_pack", "TinyASR language pack",
+            TinyASRPackCatalog.allPacks.map { .init(id: $0.id, label: $0.title) },
+            read: { $0.resolvedTinyASRPack.id }) { value in
+            if let pack = TinyASRPackCatalog.pack(id: value) {
+                self.selectTinyASRPack(pack)
+            }
+        }
+        add("tinyasr_language", "TinyASR language",
+            {
+                var seen = Set<String>()
+                var choices = [Choice(id: TinyASRPackCatalog.autoLanguageCode, label: "Auto Detect")]
+                for pack in TinyASRPackCatalog.allPacks {
+                    for code in pack.languageCodes where seen.insert(code).inserted {
+                        choices.append(.init(id: code, label: TinyASRLanguageCodeDisplay.label(for: code)))
+                    }
+                }
+                return choices
+            }(),
+            read: { $0.tinyASRLanguage }) { value in
+            self.updateConfig { cfg in
+                let pack = cfg.resolvedTinyASRPack
+                if value == TinyASRPackCatalog.autoLanguageCode || pack.languageCodes.contains(value) {
+                    cfg.tinyASRLanguage = value
+                }
+            }
+        }
         add("whisper_language", "Whisper language", WhisperKitLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.whisperLanguage }, voiceUnavailable: { value in
                 guard value == WhisperKitLanguage.cantonese.rawValue else { return nil }

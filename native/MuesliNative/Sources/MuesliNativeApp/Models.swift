@@ -125,7 +125,14 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
-    static let tinyASRFamily = TinyASRLanguage.allCases.map(\.option)
+    static let tinyASR = BackendOption(
+        backend: "tinyasr",
+        model: "tinyasr",
+        label: "TinyASR",
+        sizeLabel: "~35–44 MB",
+        description: "Fast, ultra-compact on-device INT4 speech recognition across 75 languages in 38 regional packs, with automatic language detection, punctuation, and live previews.",
+        recommended: false
+    )
 
     static let medASR = BackendOption(
         backend: "medasr", model: MedASRModel.id,
@@ -267,14 +274,13 @@ struct BackendOption: Equatable {
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [FluidCatalogModel.lfm.option, .phonon25, .medASR]
-            + tinyASRFamily
+            + [FluidCatalogModel.lfm.option, .phonon25, .tinyASR, .medASR]
             + cohereFamily
             + streaming
             + bodhanFamily
             + experimental
         let onboardingDefault: BackendOption = .parakeetUnified
-        let onboarding = onboardingRecommended + tinyASRFamily + onboardingLarger + onboardingOther
+        let onboarding = onboardingRecommended + onboardingLarger + onboardingOther
 
         return Catalog(
             systemManaged: systemManaged,
@@ -365,7 +371,7 @@ struct BackendOption: Equatable {
             || Self.bodhanFamily.contains(self)
             || Self.cohereFamily.contains(self)
             || self == .phonon25
-            || Self.tinyASRFamily.contains(self)
+            || self == .tinyASR
             || self == .medASR
             || self == .senseVoiceSmall
             || self == FluidCatalogModel.unified.option
@@ -382,7 +388,7 @@ struct BackendOption: Equatable {
         if self == FluidCatalogModel.unified.option { return .nemotron }
         if self == FluidCatalogModel.barkClean.option { return .bark }
         if self == FluidCatalogModel.speechPro.option { return .fluid_speech }
-        if Self.tinyASRFamily.contains(self) { return .tinyasr }
+        if self == .tinyASR { return .tinyasr }
         if self == .medASR { return .medasr }
         if self == .senseVoiceSmall { return .sensevoice }
         return .unknown
@@ -406,7 +412,7 @@ struct BackendOption: Equatable {
     }
 
     var managedDownloadIDs: [String] {
-        if backend == "tinyasr" { return TinyASRBackend.plans(for: model).map(\.modelID) }
+        if backend == "tinyasr" { return [TinyASRBackend.sharedPlan().modelID] }
         if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
         if backend == CohereTranscribeModel.backendID {
             return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
@@ -421,7 +427,7 @@ struct BackendOption: Equatable {
     }
 
     var supportsMeetingTranscription: Bool {
-        Self.tinyASRFamily.contains(self) || Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
+        self == .tinyASR || Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
             || Self.muesliProASRFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
@@ -626,7 +632,7 @@ struct BackendOption: Equatable {
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
         case "nemotron35":
             return Nemotron35ModelStore.isModelDownloaded(fileManager: fm)
-        case "tinyasr": return TinyASRBackend.plans(for: model).allSatisfy { $0.isAvailableLocally(fileManager: fm) }
+        case "tinyasr": return TinyASRBackend.hasAnyInstalledPack(fileManager: fm)
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":
@@ -2535,6 +2541,8 @@ struct AppConfig: Codable, Equatable {
     var dictationInputDeviceUID: String? = nil
     var meetingInputDeviceUID: String? = nil
     var cohereLanguage: String = CohereTranscribeLanguage.defaultLanguage.rawValue
+    var tinyASRPack: String = TinyASRPackCatalog.defaultPackID
+    var tinyASRLanguage: String = TinyASRPackCatalog.autoLanguageCode
     var bodhanOutputMode: String = BodhanOutputMode.mixed.rawValue
     var bodhanLanguage: String = BodhanLanguage.defaultLanguage.rawValue
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
@@ -2783,6 +2791,8 @@ struct AppConfig: Codable, Equatable {
         case dictationInputDeviceUID = "dictation_input_device_uid"
         case meetingInputDeviceUID = "meeting_input_device_uid"
         case cohereLanguage = "cohere_language"
+        case tinyASRPack = "tinyasr_pack"
+        case tinyASRLanguage = "tinyasr_language"
         // Retained wire key for existing language preferences and synced configs.
         case bodhanOutputMode = "bodhan_output_mode"
         case bodhanLanguage = "indic_asr_language"
@@ -3028,6 +3038,27 @@ struct AppConfig: Codable, Equatable {
         dictationInputDeviceUID = try? c.decode(String.self, forKey: .dictationInputDeviceUID)
         meetingInputDeviceUID = try? c.decode(String.self, forKey: .meetingInputDeviceUID)
         cohereLanguage = CohereTranscribeLanguage.resolvedCode(try? c.decode(String.self, forKey: .cohereLanguage))
+        let decodedTinyASRPack = try? c.decode(String.self, forKey: .tinyASRPack)
+        tinyASRPack = (decodedTinyASRPack.flatMap { TinyASRPackCatalog.pack(id: $0)?.id }) ?? defaults.tinyASRPack
+        let decodedTinyASRLanguage = try? c.decode(String.self, forKey: .tinyASRLanguage)
+        if let code = decodedTinyASRLanguage,
+           code == TinyASRPackCatalog.autoLanguageCode || (TinyASRPackCatalog.pack(id: tinyASRPack)?.languageCodes.contains(code) == true) {
+            tinyASRLanguage = code
+        } else {
+            tinyASRLanguage = defaults.tinyASRLanguage
+        }
+        if sttBackend == "tinyasr" {
+            let legacy = sttModel
+            sttModel = BackendOption.tinyASR.model
+            if decodedTinyASRLanguage == nil {
+                switch legacy {
+                case "tinyasr-en": tinyASRLanguage = "en"
+                case "tinyasr-ru": tinyASRLanguage = "ru"
+                case "tinyasr-uk": tinyASRLanguage = "uk"
+                default: break
+                }
+            }
+        }
         bodhanOutputMode = BodhanOutputMode.resolved(try? c.decode(String.self, forKey: .bodhanOutputMode)).rawValue
         bodhanLanguage = BodhanLanguage.resolvedCode(try? c.decode(String.self, forKey: .bodhanLanguage))
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
@@ -3040,6 +3071,18 @@ struct AppConfig: Codable, Equatable {
         appleSpeechLanguage = AppleSpeechLanguageOption.normalize(try? c.decode(String.self, forKey: .appleSpeechLanguage))
         meetingTranscriptionBackend = (try? c.decode(String.self, forKey: .meetingTranscriptionBackend)) ?? sttBackend
         meetingTranscriptionModel = (try? c.decode(String.self, forKey: .meetingTranscriptionModel)) ?? sttModel
+        if meetingTranscriptionBackend == "tinyasr" {
+            let legacy = meetingTranscriptionModel
+            meetingTranscriptionModel = BackendOption.tinyASR.model
+            if decodedTinyASRLanguage == nil {
+                switch legacy {
+                case "tinyasr-en": tinyASRLanguage = "en"
+                case "tinyasr-ru": tinyASRLanguage = "ru"
+                case "tinyasr-uk": tinyASRLanguage = "uk"
+                default: break
+                }
+            }
+        }
         if let migrated = BackendOption.resolve(backend: sttBackend, model: sttModel) {
             sttBackend = migrated.backend; sttModel = migrated.model
         }
@@ -3366,6 +3409,14 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedCohereLanguage: CohereTranscribeLanguage {
         CohereTranscribeLanguage.resolved(cohereLanguage)
+    }
+
+    var resolvedTinyASRPack: TinyASRPack {
+        TinyASRPackCatalog.pack(id: tinyASRPack) ?? TinyASRPackCatalog.defaultPack
+    }
+
+    var resolvedTinyASRLanguage: String? {
+        TinyASRBackend.resolveLanguageOverride(tinyASRLanguage, for: resolvedTinyASRPack)
     }
 
     var resolvedDictationProvider: DictationProvider {

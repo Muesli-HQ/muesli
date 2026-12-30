@@ -1082,6 +1082,13 @@ struct SettingsView: View {
             .id(FeatureTourTarget.liveDictation.rawValue)
             .featureTourTarget(.liveDictation)
         }
+        if displayedDictationBackend?.backend == BackendOption.tinyASR.backend,
+           appState.config.resolvedTinyASRPack.languageCodes.count > 1 {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow("TinyASR language", controlWidth: meetingControlWidth) {
+                tinyASRLanguageMenu
+            }
+        }
         if displayedDictationBackend?.backend == BackendOption.cohereTranscribe.backend {
             Divider().background(MuesliTheme.surfaceBorder)
             settingsRow("Cohere language", controlWidth: meetingControlWidth) {
@@ -1415,6 +1422,12 @@ struct SettingsView: View {
                             .foregroundStyle(MuesliTheme.textSecondary)
                     }
                 }
+            } else if appState.selectedMeetingTranscriptionBackend.backend == BackendOption.tinyASR.backend,
+                      appState.config.resolvedTinyASRPack.languageCodes.count > 1 {
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsRow("TinyASR language", controlWidth: meetingControlWidth) {
+                    tinyASRLanguageMenu
+                }
             } else if appState.selectedMeetingTranscriptionBackend.backend == BackendOption.cohereTranscribe.backend {
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsRow("Cohere language", controlWidth: meetingControlWidth) {
@@ -1626,6 +1639,11 @@ struct SettingsView: View {
     }
 
     private let anthropicWorkspaceIDDescription = "For keys not scoped to one workspace."
+
+    private var tinyASRLanguageMenu: some View {
+        let codes = Set([TinyASRPackCatalog.autoLanguageCode] + appState.config.resolvedTinyASRPack.languageCodes)
+        return MuesliSettingControl(controller: controller, id: "tinyasr_language", allowedChoiceIDs: codes)
+    }
 
     private var cohereLanguageMenu: some View {
         settingsControl("cohere_language")
