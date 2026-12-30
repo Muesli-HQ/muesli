@@ -62,6 +62,7 @@ sources. The catalog below covers every current dictation model family.
 - [Parakeet Unified](https://huggingface.co/FluidInference/parakeet-unified-en-0.6b-coreml): English.
 - [Parakeet v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2): English.
 - [Whisper Tiny/Small/Medium .en](https://github.com/openai/whisper#available-models-and-languages): English.
+- [Telegram TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) uses a single 35 MB download for English, Russian and Ukrainian, including Silero VAD. Choose the spoken language in Models → Dictation before recording. For files, use `muesli-cli transcribe recording.wav --model tinyasr` for English, `tinyasr-ru` for Russian or `tinyasr-uk` for Ukrainian. The first run downloads the pack. Subsequent runs work offline. Removing any variant deletes the shared pack. Live captions and meeting transcription are unavailable for this model.
 - [MedASR](https://huggingface.co/google/medasr): English; training is English-only, primarily US speakers.
 
 ### Parakeet v3, Redux and Phonon-2.5 — 25 languages

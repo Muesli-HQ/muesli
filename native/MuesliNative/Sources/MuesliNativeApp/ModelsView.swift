@@ -66,6 +66,7 @@ struct ModelsView: View {
     @State private var modelToDelete: BackendOption?
     @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
+    @State private var selectedTinyASRModel: String
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
@@ -134,6 +135,7 @@ struct ModelsView: View {
         let meeting = appState.selectedMeetingTranscriptionBackend
         _selectedNemotronModel = State(initialValue: BackendOption.nemotronFamily.contains(meeting) ? meeting.model : FluidCatalogModel.lite.rawValue)
         _selectedParakeetModel = State(initialValue: BackendOption.parakeetFamily.contains(active) ? active.model : BackendOption.parakeetUnified.model)
+        _selectedTinyASRModel = State(initialValue: active.backend == "tinyasr" ? active.model : TinyASRLanguage.english.modelID)
         _selectedWhisperModel = State(initialValue: BackendOption.whisperFamily.contains(active) ? active.model : BackendOption.whisperSmall.model)
         let bodhan = BodhanModel(rawValue: active.model)
         _selectedBodhanCoreModel = State(initialValue: bodhan?.isCore == true ? active.model : BodhanModel.coreInt8.rawValue)
@@ -504,6 +506,13 @@ struct ModelsView: View {
         if BackendOption.phonon25.isCompatible() {
             modelCard(option: .phonon25, logo: logoForBackend(.phonon25))
         }
+
+        familyCard(
+            title: "TinyASR",
+            subtitle: "Choose your spoken language. English, Russian and Ukrainian share one 35 MB download. Deleting it removes all three.",
+            selection: $selectedTinyASRModel,
+            options: BackendOption.tinyASRFamily
+        )
 
         if BackendOption.medASR.isCompatible() {
             modelCard(option: .medASR, logo: "google-logo")
@@ -1445,7 +1454,7 @@ struct ModelsView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(maxWidth: 220, alignment: .leading)
-                .disabled(incompatibilityReason != nil)
+                .disabled(incompatibilityReason != nil || (selectedOption.backend == "tinyasr" && isDownloading))
 
                 Text(selectedOption.sizeLabel)
                     .font(MuesliTheme.caption())
@@ -2509,7 +2518,11 @@ struct ModelsView: View {
                     guard downloadGenerations[option.model] == generation, !Task.isCancelled else { return }
                     withAnimation {
                         downloadingModels.remove(option.model)
-                        downloadedModels.insert(option.model)
+                        if option.backend == "tinyasr" {
+                            downloadedModels.formUnion(BackendOption.tinyASRFamily.map(\.model))
+                        } else {
+                            downloadedModels.insert(option.model)
+                        }
                         downloadProgress.removeValue(forKey: option.model)
                         downloadMessages.removeValue(forKey: option.model)
                         downloadSnapshots.removeValue(forKey: option.model)
@@ -2720,9 +2733,10 @@ struct ModelsView: View {
            appState.config.postProcessorGemmaModel == option.model {
             controller.selectPostProcessorBackend(.local)
         }
-        if appState.selectedBackend == option {
+        let removed = option.backend == "tinyasr" ? BackendOption.tinyASRFamily : [option]
+        if removed.contains(appState.selectedBackend) {
             let fallback = BackendOption.compatibleOptions().first {
-                $0.supportsDictation && $0 != option && downloadedModels.contains($0.model)
+                $0.supportsDictation && !removed.contains($0) && downloadedModels.contains($0.model)
             } ?? (option == .parakeetUnified ? .parakeetMultilingual : .parakeetUnified)
             controller.selectBackend(fallback)
         }
@@ -2752,7 +2766,7 @@ struct ModelsView: View {
                 }
                 try await deleteModelFiles(option)
                 await MainActor.run {
-                    _ = downloadedModels.remove(option.model)
+                    downloadedModels.subtract(removed.map(\.model))
                     if appState.selectedMeetingTranscriptionBackend == option {
                         controller.refreshMeetingTranscriptionSelectionForAvailability()
                     }
@@ -2784,6 +2798,7 @@ struct ModelsView: View {
             return
         }
         switch option.backend {
+        case "tinyasr": await controller.transcriptionCoordinator.unloadTinyASR()
         case "medasr":
             await controller.transcriptionCoordinator.unloadMedASRTranscriber()
         case "bodhan":
@@ -2816,6 +2831,7 @@ struct ModelsView: View {
             WhisperKitTranscriber.deleteModel(model)
         case "nemotron35":
             try removeItemIfPresent(at: Nemotron35ModelStore.cacheDirectory(fileManager: fm), fileManager: fm)
+        case "tinyasr": try TinyASRBackend.plan().delete(fileManager: fm)
         case "medasr":
             try MedASRModel.plan().delete(fileManager: fm)
         case "cohere":
@@ -2874,6 +2890,7 @@ struct ModelsView: View {
         if BackendOption.parakeetFamily.contains(active) {
             selectedParakeetModel = active.model
         }
+        if active.backend == "tinyasr" { selectedTinyASRModel = active.model }
         if BackendOption.whisperFamily.contains(active) {
             selectedWhisperModel = active.model
         }
@@ -2901,6 +2918,7 @@ struct ModelsView: View {
             return ManagedASRModelPlans.parakeetUnified().isAvailableLocally(fileManager: fm)
         case "qwen":
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
+        case "tinyasr": return TinyASRBackend.plan().isAvailableLocally(fileManager: fm)
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":

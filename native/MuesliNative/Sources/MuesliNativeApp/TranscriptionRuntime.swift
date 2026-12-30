@@ -255,7 +255,7 @@ actor TranscriptionCoordinator {
     private static let defaultDiarizerLoadOperationTimeout: Duration = .seconds(300)
 
     static let explicitlyRoutedBackendIdentifiers: Set<String> = [
-        "muesli-pro-asr", "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
+        "muesli-pro-asr", "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "tinyasr", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
     ]
 
     nonisolated let inferenceGate = InferenceGate()
@@ -545,6 +545,7 @@ actor TranscriptionCoordinator {
     private var _appleSpeechTranscriber: Any?
     private let appleSpeechLifecycle = AppleSpeechUseLifecycle()
     private let senseVoiceTranscriber = SenseVoiceTranscriber()
+    private let tinyASR = TinyASRBackend()
     private let medASRTranscriber = MedASRTranscriber()
     private var vadManager: VadManager?
     private var diarizerManager: DiarizerManager?
@@ -562,7 +563,7 @@ actor TranscriptionCoordinator {
     private let modelUseGates = [
         "muesli-pro-asr": InferenceGate(), "whisper": InferenceGate(), "fluidaudio": InferenceGate(), "parakeet-unified": InferenceGate(),
         "qwen": InferenceGate(), "sensevoice": InferenceGate(), "bodhan": InferenceGate(),
-        "cohere": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
+        "cohere": InferenceGate(), "tinyasr": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
     ]
     private var muesliProASRLoaded = false
     func unloadMuesliProASR() async {
@@ -1207,6 +1208,11 @@ actor TranscriptionCoordinator {
             try Task.checkCancellation()
             return
         }
+        if backend.backend == "tinyasr", meetingHelperTrigger == .modelLibrary {
+            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
+                TinyASRBackend.plan(), progress: progress, progressSnapshot: progressSnapshot)
+            return
+        }
         if backend.backend == "medasr" { try MedASRLicense.shared.requireAcceptance() }
         if backend.backend == "medasr", meetingHelperTrigger == .modelLibrary {
             try await libraryModelPreparation.run {
@@ -1309,7 +1315,7 @@ actor TranscriptionCoordinator {
 
     static let releasableEngines = [
         MuesliProASRModel.backendID, "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "sensevoice",
-        "nemotron35", "qwen", "cohere", "bodhan", SpeechModelRoles.quillPreviewEngine, "medasr",
+        "nemotron35", "qwen", "cohere", "bodhan", SpeechModelRoles.quillPreviewEngine, "tinyasr", "medasr",
         SpeechModelRoles.localCleanupEngine,
     ]
 
@@ -1422,6 +1428,7 @@ actor TranscriptionCoordinator {
         case SpeechModelRoles.quillPreviewEngine: await quillPreviewTranscriber.shutdown()
         case "whisper": await whisperTranscriber.shutdown()
         case "sensevoice": await senseVoiceTranscriber.shutdown()
+        case "tinyasr": await tinyASR.shutdown()
         case "medasr": await medASRTranscriber.shutdown()
         case "nemotron35": await unloadNemotron35Transcriber()
         default:
@@ -1575,6 +1582,10 @@ actor TranscriptionCoordinator {
                     NSLocalizedDescriptionKey: "Qwen3 ASR requires macOS 15 or later.",
                 ])
             }
+        case "tinyasr":
+            let directory = try await ManagedASRModelDownloader.downloadIfNeeded(
+                TinyASRBackend.plan(), progress: progress, progressSnapshot: progressSnapshot)
+            try await tinyASR.prepare(directory: directory)
         case "medasr":
             try await medASRTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
         case "cohere":
@@ -2705,6 +2716,9 @@ actor TranscriptionCoordinator {
             return try await transcribeWithParakeetUnified(url: url)
         case "qwen":
             return try await transcribeWithQwen3(url: url, language: qwen3AsrLanguage)
+        case "tinyasr":
+            let text = try await tinyASR.transcribe(url: url, modelID: backend.model)
+            return SpeechTranscriptionResult(text: text, segments: [])
         case "medasr":
             let result = try await medASRTranscriber.transcribe(wavURL: url)
             return SpeechTranscriptionResult(text: result.text, segments: [])
@@ -2809,6 +2823,8 @@ actor TranscriptionCoordinator {
             ])
         }
     }
+
+    func unloadTinyASR() async { await tinyASR.shutdown() }
 
     func unloadMedASRTranscriber() async {
         await medASRTranscriber.shutdown()

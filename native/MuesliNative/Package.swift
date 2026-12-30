@@ -26,6 +26,7 @@ let package = Package(
         .package(url: "https://github.com/ml-explore/mlx-swift.git", exact: "0.33.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
         .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5"),
+        .package(url: "https://github.com/cayde-6/TinyASRSwift.git", revision: "c665e394035051a935b36ddd76f7b5655593c194"),
         // Fork owner: salmonumbrella; Muesli maintainers own the pin and review fork-only
         // changes against argmaxinc/WhisperKit before advancing its exact revision.
         .package(url: "https://github.com/salmonumbrella/WhisperKit.git", revision: "b0495d85f2e2cdc5b86ce58b0d1b814f01f2c0ca"), // Producer-owned local-only model/tokenizer loading.
@@ -76,6 +77,7 @@ let package = Package(
                 .product(name: "Hub", package: "swift-transformers"),
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 "MuesliLLM",
+                .product(name: "TinyASR", package: "TinyASRSwift"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "TelemetryDeck", package: "SwiftSDK"),

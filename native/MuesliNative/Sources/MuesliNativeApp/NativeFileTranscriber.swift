@@ -14,6 +14,9 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
     case canary = "canary-1b-v2"
     case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
+    case tinyASR = "tinyasr"
+    case tinyASRRussian = "tinyasr-ru"
+    case tinyASRUkrainian = "tinyasr-uk"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
     case cohereNano = "cohere-transcribe-nano"
@@ -35,6 +38,9 @@ public enum NativeFileTranscriptionModel: String, CaseIterable, Sendable {
         case .canary: FluidCatalogModel.canary.option
         case .lfmAudio: FluidCatalogModel.lfm.option
         case .appleSpeech: .appleSpeechAnalyzer
+        case .tinyASR: TinyASRLanguage.english.option
+        case .tinyASRRussian: TinyASRLanguage.russian.option
+        case .tinyASRUkrainian: TinyASRLanguage.ukrainian.option
         case .medASR: .medASR
         case .cohere: .cohereTranscribe
         case .cohereNano: .cohereTranscribeNano
@@ -141,6 +147,11 @@ public enum NativeFileTranscriber {
             // SpeechAnalyzer streams the file directly; don't impose the small
             // replay windows required by fixed-context transcription engines.
             return try await transcriber.transcribe(wavURL: wavURL, requestedLocale: locale).text
+        case .tinyASR, .tinyASRRussian, .tinyASRUkrainian:
+            let directory = try await ManagedASRModelDownloader.downloadIfNeeded(TinyASRBackend.plan(), progress: report)
+            let transcriber = TinyASRBackend()
+            try await transcriber.prepare(directory: directory)
+            return try await transcriber.transcribe(url: wavURL, modelID: model.modelID)
         case .medASR:
             let transcriber = MedASRTranscriber(license: medASRLicense)
             do {
