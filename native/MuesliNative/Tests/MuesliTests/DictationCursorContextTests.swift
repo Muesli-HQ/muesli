@@ -254,6 +254,115 @@ struct DictationCursorContextTests {
         ).contentText == "wait.")
     }
 
+    @Test("Multi-word and hyphenated vocabulary entries preserve casing with longest-match precedence")
+    func multiWordAndHyphenatedVocabulary() {
+        let customWords = [
+            CustomWord(word: "muesli"),
+            CustomWord(word: "Muesli Pro"),
+            CustomWord(word: "muesli works"),
+            CustomWord(word: "my-brand"),
+            CustomWord(word: "Acme Studio"),
+            CustomWord(word: "Co-Op"),
+        ]
+
+        // Sentence start: multi-word lowercase phrase stays lowercase.
+        #expect(DictationCursorFormatter.format(
+            "muesli works great.",
+            surrounding: .empty,
+            customWords: customWords
+        ).contentText == "muesli works great.")
+
+        // Sentence start: hyphenated lowercase entry stays lowercase.
+        #expect(DictationCursorFormatter.format(
+            "my-brand is launching.",
+            surrounding: .empty,
+            customWords: customWords
+        ).contentText == "my-brand is launching.")
+
+        // Mid-sentence: multi-word capitalized entry beats shorter lowercase "muesli".
+        #expect(DictationCursorFormatter.format(
+            "Muesli Pro is ready.",
+            surrounding: CursorSurroundingText(before: "I think ", after: ""),
+            customWords: customWords,
+            properNounDetector: StubProperNounDetector(preserved: [])
+        ).contentText == "Muesli Pro is ready.")
+
+        // Mid-sentence: multi-word capitalized phrase stays capitalized.
+        #expect(DictationCursorFormatter.format(
+            "Acme Studio shipped it.",
+            surrounding: CursorSurroundingText(before: "I heard ", after: ""),
+            customWords: customWords,
+            properNounDetector: StubProperNounDetector(preserved: [])
+        ).contentText == "Acme Studio shipped it.")
+
+        // Mid-sentence: hyphenated capitalized entry stays capitalized.
+        #expect(DictationCursorFormatter.format(
+            "Co-Op opened today.",
+            surrounding: CursorSurroundingText(before: "We saw ", after: ""),
+            customWords: customWords,
+            properNounDetector: StubProperNounDetector(preserved: [])
+        ).contentText == "Co-Op opened today.")
+
+        // Word-boundary check: "my-branding" must not match "my-brand".
+        #expect(DictationCursorFormatter.format(
+            "my-branding is ready.",
+            surrounding: .empty,
+            customWords: customWords
+        ).contentText == "My-branding is ready.")
+    }
+
+    @Test("Bare list markers insert a leading space while mid-word hyphens attach")
+    func bareListMarkersVsHyphens() {
+        for marker in ["-", "  -", "First\n-", "—", "–", "1."] {
+            let formatted = DictationCursorFormatter.format(
+                "buy milk.",
+                surrounding: CursorSurroundingText(before: marker, after: "")
+            )
+            #expect(formatted == CursorFormattedInsertion(contentText: "Buy milk.", insertionText: " Buy milk. "),
+                    "Marker '\(marker)' should capitalize and insert a leading space")
+        }
+
+        // Mid-word hyphens and em-dashes still attach without a space.
+        #expect(DictationCursorFormatter.format(
+            "known",
+            surrounding: CursorSurroundingText(before: "well-", after: "")
+        ) == CursorFormattedInsertion(contentText: "known", insertionText: "known"))
+
+        #expect(DictationCursorFormatter.format(
+            "bar",
+            surrounding: CursorSurroundingText(before: "foo—", after: "")
+        ) == CursorFormattedInsertion(contentText: "bar", insertionText: "bar"))
+    }
+
+    @Test("Time and corporate abbreviations keep trailing period before continuation text")
+    func preservesAbbreviationPeriods() {
+        for utterance in ["meet at 5 p.m.", "starts at 8 a.m.", "joined Acme Inc.", "shipped by Widget Corp.", "built by Foo Ltd."] {
+            let formatted = DictationCursorFormatter.format(
+                utterance,
+                surrounding: CursorSurroundingText(before: "We will ", after: " tomorrow.")
+            )
+            #expect(formatted.contentText == utterance, "Expected abbreviation period to stay in '\(utterance)'")
+        }
+
+        // Ordinary clause period still strips.
+        #expect(DictationCursorFormatter.format(
+            "Meet at five.",
+            surrounding: CursorSurroundingText(before: "We will ", after: " tomorrow.")
+        ).contentText == "meet at five")
+    }
+
+    @Test("Long utterance mid-sentence formatting still lowercases ordinary words cleanly")
+    @MainActor
+    func longUtteranceBoundedAnalysis() {
+        let padding = String(repeating: "extra context words ", count: 260) // >5,000 chars
+        let utterance = "Unable to reproduce the issue when " + padding + "it runs."
+        let formatted = DictationCursorFormatter.format(
+            utterance,
+            surrounding: CursorSurroundingText(before: String(repeating: "preamble ", count: 30), after: "")
+        )
+        #expect(formatted.contentText.hasPrefix("unable to reproduce"))
+    }
+
     @Test("Force-preserve case keeps app lowercase rules while applying cursor spacing")
     func forcePreserveCaseWithAppRule() {
         let formatted = DictationCursorFormatter.format(
@@ -353,6 +462,128 @@ struct DictationCursorContextTests {
         #expect(pasted == " unable to find developer mode")
         #expect(try database.recentDictations().first?.rawText == "unable to find developer mode")
         #expect(board.string(forType: .string) == "original clipboard")
+    }
+
+    @Test("Standard paste reads fresh cursor context at dispatch rather than stale pre-dispatch context")
+    @MainActor
+    func endToEndFreshCursorContextAtDispatch() async throws {
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = try #require(NSPasteboard(name: .init("muesli-cursor-fresh-\(UUID())")))
+        defer { board.releaseGlobally() }
+
+        let database = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try database.migrateIfNeeded()
+        let store = makeTestConfigStore(supportDirectory: directory)
+        store.save(AppConfig())
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: database,
+            configStore: store
+        )
+
+        var currentContext: CursorSurroundingText? = CursorSurroundingText(before: "First sentence. ", after: "")
+        var targetLookupCount = 0
+        var pasted = ""
+        controller.dictationOutputTestHooks = .init(
+            pasteboard: board,
+            targetApplication: {
+                targetLookupCount += 1
+                // Focus moved to a mid-sentence field before the queued paste turn runs.
+                currentContext = CursorSurroundingText(before: "I think ", after: " right now.")
+                return .current
+            },
+            dispatchPaste: { _ in
+                pasted = board.string(forType: .string) ?? ""
+                return true
+            },
+            pasteTarget: { .text },
+            surroundingText: { currentContext }
+        )
+
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("This works.")
+        }
+
+        #expect(targetLookupCount >= 1)
+        #expect(pasted == "this works")
+        #expect(try database.recentDictations().first?.rawText == "this works")
+
+        // Confirmed .notText targets must never read surrounding text.
+        var surroundingReadsForNotText = 0
+        controller.dictationOutputTestHooks = .init(
+            pasteboard: board,
+            targetApplication: { .current },
+            dispatchPaste: { _ in true },
+            pasteTarget: { .notText },
+            surroundingText: {
+                surroundingReadsForNotText += 1
+                return CursorSurroundingText(before: "should not read ", after: "")
+            }
+        )
+        await withCheckedContinuation { continuation in
+            controller.dictationOutputTestHooks?.settled = { continuation.resume() }
+            controller.finishStandardFormattingForTesting("Skipped paste.")
+        }
+        #expect(surroundingReadsForNotText == 0)
+    }
+
+    @Test("Nemotron live streaming keeps History capitalization aligned without boundary spaces")
+    @MainActor
+    func nemotronStreamingHistoryParity() throws {
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = try #require(NSPasteboard(name: .init("muesli-cursor-stream-\(UUID())")))
+        defer { board.releaseGlobally() }
+
+        let database = DictationStore(databaseURL: directory.appendingPathComponent("muesli.db"))
+        try database.migrateIfNeeded()
+        let store = makeTestConfigStore(supportDirectory: directory)
+        store.save(AppConfig())
+        let controller = MuesliController(
+            runtime: RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            dictationStore: database,
+            configStore: store
+        )
+
+        func runSession(surrounding: CursorSurroundingText, text: String) throws -> (typed: String, saved: String?) {
+            var typed = ""
+            controller.dictationOutputTestHooks = .init(
+                pasteboard: board,
+                targetApplication: { .current },
+                typeText: { typed += $0 },
+                pasteTarget: { .text },
+                surroundingText: { surrounding }
+            )
+            let sessionID = controller.startStreamingFormattingForTesting(bundleID: "com.example.editor")
+            controller.receiveStreamingFormattingForTesting(text, sessionID: sessionID)
+            controller.finishStreamingFormattingForTesting(text, sessionID: sessionID)
+            return (typed, try database.recentDictations().first?.rawText)
+        }
+
+        // Mid-sentence with trailing space: lowercases both live insertion and History.
+        let spacedMid = try runSession(surrounding: CursorSurroundingText(before: "I think ", after: ""), text: "This works.")
+        #expect(spacedMid.typed == "this works.")
+        #expect(spacedMid.saved == "this works.")
+
+        // Mid-sentence without trailing space: inserts leading space, saves content without it.
+        let unspacedMid = try runSession(surrounding: CursorSurroundingText(before: "I think", after: ""), text: "This works.")
+        #expect(unspacedMid.typed == " this works.")
+        #expect(unspacedMid.saved == "this works.")
+
+        // Sentence start lowercase: capitalizes both live insertion and History.
+        let sentenceStart = try runSession(surrounding: .empty, text: "hello.")
+        #expect(sentenceStart.typed == "Hello.")
+        #expect(sentenceStart.saved == "Hello.")
+
+        // Leading filler stripped before pronoun "I": History preserves "I" instead of lowercasing it.
+        let fillerBeforeI = try runSession(surrounding: CursorSurroundingText(before: "I think ", after: ""), text: "Um, I agree.")
+        #expect(fillerBeforeI.saved == "I agree.")
     }
     #endif
 

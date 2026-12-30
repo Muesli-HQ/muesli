@@ -56,10 +56,11 @@ meeting-chat destination is labeled Chat.
 
 Dependent sub-controls stay hidden while their parent feature toggle is off:
 Vidshot (`Draw modifier` and start/finish action), Computer Use planner options,
-Quill sounds and writing model (kept visible when on-device Computer Use uses
-it), Post-meeting hook script/timeout/details, and menu bar next-meeting
-options (`Meeting label`, invite links, and provider title lookup). The
-meeting auto-stop connectivity note sits inside a collapsed `Connectivity check`
+Quill sounds (writing model source and model/provider controls stay visible for
+setup and Computer Use), Post-meeting hook script/timeout/details, and menu bar
+`Meeting label`. `Links from the invite` stays visible independently, hiding
+`Fetch titles from document providers` while invite links are off. The meeting
+auto-stop connectivity note sits inside a collapsed `Connectivity check`
 disclosure while auto-stop is enabled.
 
 Within App Formatting, use sentence-case callout text for “Most-used apps”,
@@ -71,12 +72,13 @@ collapsed `Details` disclosure once an active rule exists.
 
 Time Turner shows its Screen history description and Set up action while
 disabled. Once enabled, Screen history drops its redundant description and
-Capture, exclusions, storage/retention controls and their status details appear
-without extra filler notes. Hiding these controls does not change saved options
-or the retention lifecycle. The explicit setup flow still explains capture
-before enablement. Website exclusions use the same settings rows: a domain
-field with an accessible Add icon and removable host rows. Host matching
-includes subdomains, with a short “Applies to new captures only.” note.
+Capture, exclusions (keeping the concise “Pause before opening private content.”
+warning), storage/retention controls and their status details appear without
+extra filler notes. Hiding these controls does not change saved options or the
+retention lifecycle. The explicit setup flow still explains capture before
+enablement. Website exclusions use the same settings rows: a domain field with
+an accessible Add icon and removable host rows. Host matching includes
+subdomains, with a short “Applies to new captures only.” note.
 
 ### Permission recovery
 

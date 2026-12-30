@@ -703,7 +703,7 @@ struct SettingsView: View {
         if includesScreenOCR {
             return screenRecordingGranted ? nil : "Grant Screen Recording for on-screen speaker matching."
         }
-        return "Uses nearby text for cleanup."
+        return "Uses nearby text for AI cleanup. Basic cursor capitalization and spacing stay local."
     }
 
     private var dictationOCRContextDescription: String? {
@@ -1495,10 +1495,7 @@ struct SettingsView: View {
     }
 
     private var quilSettingsSection: some View {
-        let showsWritingModel = appState.config.enableQuilMode
-            || (appState.config.enableComputerUsePlanner
-                && ComputerUseLocalPlanner.isLocal(ComputerUsePlannerClient.plannerModel(for: appState.config)))
-        return settingsSection("Quill", icon: QuillIcon.image()) {
+        settingsSection("Quill", icon: QuillIcon.image()) {
             settingsCompactRow(
                 "Rewrite selected text",
                 description: "Transforms selection, or writes at cursor."
@@ -1517,30 +1514,28 @@ struct SettingsView: View {
                     settingsControl("quill_sound")
                 }
             }
-            if showsWritingModel {
+            Divider().background(MuesliTheme.surfaceBorder)
+            settingsRow(
+                "Writing model source",
+                description: appState.config.enableComputerUsePlanner ? "Shared with Computer Use." : nil,
+                controlWidth: meetingControlWidth
+            ) {
+                settingsControl("quill_source")
+            }
+            if selectedQuilBackend.isOnDevice {
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsRow(
-                    "Writing model source",
-                    description: appState.config.enableComputerUsePlanner ? "Shared with Computer Use." : nil,
-                    controlWidth: meetingControlWidth
-                ) {
-                    settingsControl("quill_source")
-                }
-                if selectedQuilBackend.isOnDevice {
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Writing model", controlWidth: meetingControlWidth) {
-                        if quilLocalModels.isEmpty {
-                            compactActionButton("View local models", systemImage: "arrow.right") {
-                                controller.showModels(category: .quill)
-                            }
-                        } else {
-                            settingsControl("quill_local_model")
-                            .frame(height: 24)
+                settingsRow("Writing model", controlWidth: meetingControlWidth) {
+                    if quilLocalModels.isEmpty {
+                        compactActionButton("View local models", systemImage: "arrow.right") {
+                            controller.showModels(category: .quill)
                         }
+                    } else {
+                        settingsControl("quill_local_model")
+                        .frame(height: 24)
                     }
-                } else {
-                    hostedQuilSettings(for: selectedQuilBackend)
                 }
+            } else {
+                hostedQuilSettings(for: selectedQuilBackend)
             }
         }
         .id(FeatureTourTarget.quillSettings.rawValue)
@@ -2172,7 +2167,7 @@ struct SettingsView: View {
         Divider().background(MuesliTheme.surfaceBorder)
         settingsRow(
             "API Key Command",
-            description: "Runs via /bin/sh before each request.",
+            description: "Runs via /bin/sh with your user permissions before each request.",
             controlWidth: meetingControlWidth
         ) {
             PastableTextField(
@@ -2873,7 +2868,7 @@ struct SettingsView: View {
             settingsSection("Advanced") {
                 settingsCompactRow(
                     "Enable post-meeting hook",
-                    description: "Runs an executable after each completed meeting."
+                    description: "Runs an executable with your user permissions after each completed meeting."
                 ) {
                     settingsControl("meeting_hook")
                 }
@@ -2971,15 +2966,15 @@ struct SettingsView: View {
                     settingsRow("Meeting label") {
                         settingsControl("calendar_menu_label")
                     }
+                }
+                Divider().background(MuesliTheme.surfaceBorder)
+                settingsCompactRow("Links from the invite") {
+                    settingsControl("show_invite_documents")
+                }
+                if appState.config.showInviteDocuments {
                     Divider().background(MuesliTheme.surfaceBorder)
-                    settingsCompactRow("Links from the invite") {
-                        settingsControl("show_invite_documents")
-                    }
-                    if appState.config.showInviteDocuments {
-                        Divider().background(MuesliTheme.surfaceBorder)
-                        settingsCompactRow("Fetch titles from document providers", description: "Sends invite links to providers to look up titles.") {
-                            settingsControl("fetch_invite_document_titles")
-                        }
+                    settingsCompactRow("Fetch titles from document providers", description: "Sends invite links to providers to look up titles.") {
+                        settingsControl("fetch_invite_document_titles")
                     }
                 }
             }

@@ -91,8 +91,21 @@ enum DictationCursorContextReader {
         budget: TimeInterval = 0.035,
         windowLength: Int = CursorSurroundingText.defaultWindowUTF16Length
     ) -> CursorSurroundingText? {
+        readFromAXElement(
+            element,
+            subrole: subrole,
+            deadline: Date().addingTimeInterval(budget),
+            windowLength: windowLength
+        )
+    }
+
+    static func readFromAXElement(
+        _ element: AXUIElement,
+        subrole: String?,
+        deadline: Date,
+        windowLength: Int = CursorSurroundingText.defaultWindowUTF16Length
+    ) -> CursorSurroundingText? {
         guard subrole != (kAXSecureTextFieldSubrole as String) else { return nil }
-        let deadline = Date().addingTimeInterval(budget)
 
         guard let selection = readSelectedRange(element, deadline: deadline),
               selection.location >= 0,
@@ -157,8 +170,8 @@ enum DictationCursorContextReader {
             return CursorSurroundingText(before: before, after: after)
         }
 
-        // Fallback: read full value only for small documents.
-        if let charCount, charCount > maxFallbackValueUTF16Length {
+        // Fallback: read full value only when character count is known to be small.
+        guard let charCount, charCount <= maxFallbackValueUTF16Length else {
             return nil
         }
         guard let value = readString(element, attribute: kAXValueAttribute as String, deadline: deadline),
@@ -288,8 +301,9 @@ struct NaturalLanguageProperNounDetector: ProperNounDetecting {
         // Using a neutral lowercase preposition prevents NLTagger from treating
         // index 0 as a sentence start and preserves multi-word brand/place names
         // (e.g. "Apple Watch", "Google Docs") regardless of the preceding clause.
+        let utterancePrefix = Self.boundedOpeningPrefix(of: utterance, maxCharacters: 160)
         let probePrefix = "for "
-        let probe = probePrefix + utterance
+        let probe = probePrefix + utterancePrefix
         let tagger = NLTagger(tagSchemes: [.nameType, .lexicalClass, .language])
         tagger.string = probe
         let utteranceStart = probe.index(probe.startIndex, offsetBy: probePrefix.count)
@@ -299,7 +313,8 @@ struct NaturalLanguageProperNounDetector: ProperNounDetecting {
         }
         // Only treat capitalized nouns as German when the full surrounding context is
         // confidently German; short two-word probes like "for Unable" can misidentify as German.
-        let languageSample = precedingText.isEmpty ? utterance : "\(precedingText) \(utterance)"
+        let precedingSuffix = Self.boundedTrailingSuffix(of: precedingText, maxCharacters: 128)
+        let languageSample = precedingSuffix.isEmpty ? utterancePrefix : "\(precedingSuffix) \(utterancePrefix)"
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(languageSample)
         let hypotheses = recognizer.languageHypotheses(withMaximum: 1)
@@ -341,6 +356,26 @@ struct NaturalLanguageProperNounDetector: ProperNounDetecting {
 
         return false
     }
+
+    private static func boundedOpeningPrefix(of text: String, maxCharacters: Int) -> String {
+        guard text.count > maxCharacters else { return text }
+        let cutoff = text.index(text.startIndex, offsetBy: maxCharacters)
+        let slice = text[..<cutoff]
+        if let lastSpace = slice.lastIndex(where: \.isWhitespace) {
+            return String(slice[..<lastSpace])
+        }
+        return String(slice)
+    }
+
+    private static func boundedTrailingSuffix(of text: String, maxCharacters: Int) -> String {
+        guard text.count > maxCharacters else { return text }
+        let start = text.index(text.endIndex, offsetBy: -maxCharacters)
+        let slice = text[start...]
+        if let firstSpace = slice.firstIndex(where: \.isWhitespace) {
+            return String(slice[slice.index(after: firstSpace)...])
+        }
+        return String(slice)
+    }
 }
 
 struct CursorFormattedInsertion: Equatable, Sendable {
@@ -377,7 +412,8 @@ enum DictationCursorFormatter {
     private static let listPrefix = try! NSRegularExpression(pattern: #"^(?:[-*•–—]|\d+[.)])$"#)
     private static let midSentenceAbbreviations: Set<String> = ["e.g.", "i.e.", "vs.", "etc."]
     private static let trailingPeriodAbbreviations: Set<String> = [
-        "u.s.", "u.k.", "e.g.", "i.e.", "vs.", "etc.", "dr.", "mr.", "mrs.", "ms.", "prof.", "jr.", "sr.",
+        "u.s.", "u.s.a.", "u.k.", "e.g.", "i.e.", "vs.", "etc.", "dr.", "mr.", "mrs.", "ms.", "prof.", "jr.", "sr.",
+        "a.m.", "p.m.", "ph.d.", "inc.", "ltd.", "corp.",
     ]
 
     private static let openingAttachChars: Set<Character> = [
@@ -399,9 +435,7 @@ enum DictationCursorFormatter {
         if last.isNewline { return .startOfSentence }
 
         // Check whether the current line before the cursor is just a list bullet / number.
-        let lineStart = trimmed.lastIndex(where: \.isNewline).map { trimmed.index(after: $0) } ?? trimmed.startIndex
-        let currentLine = String(trimmed[lineStart...]).trimmingCharacters(in: .whitespaces)
-        if !currentLine.isEmpty && matchesWhole(listPrefix, currentLine) {
+        if isBareListMarkerLine(trimmed) {
             return .startOfSentence
         }
 
@@ -562,7 +596,7 @@ enum DictationCursorFormatter {
                     return .unchanged
                 }
             }
-            if let canonical = matchingVocabularyWord(for: word, in: customWords),
+            if let canonical = matchingVocabularyEntry(atStartOf: text, in: customWords),
                canonical.first?.isUppercase == true {
                 return .unchanged
             }
@@ -584,7 +618,7 @@ enum DictationCursorFormatter {
             if lowered.hasPrefix("http://") || lowered.hasPrefix("https://") || lowered.hasPrefix("www.") {
                 return .unchanged
             }
-            if let canonical = matchingVocabularyWord(for: word, in: customWords),
+            if let canonical = matchingVocabularyEntry(atStartOf: text, in: customWords),
                canonical.first?.isLowercase == true {
                 return .unchanged
             }
@@ -592,7 +626,7 @@ enum DictationCursorFormatter {
         }
     }
 
-    private static func applyCaseAction(_ action: CaseAction, to text: String) -> String {
+    static func applyCaseAction(_ action: CaseAction, to text: String) -> String {
         guard let first = text.first else { return text }
         switch action {
         case .unchanged:
@@ -625,8 +659,10 @@ enum DictationCursorFormatter {
     private static func leadingSeparator(before: String, nextText: String) -> String {
         guard let beforeLast = before.last, let nextFirst = nextText.first else { return "" }
         if beforeLast.isWhitespace || nextFirst.isWhitespace { return "" }
-        if openingAttachChars.contains(beforeLast) || closingAttachChars.contains(nextFirst) { return "" }
+        if closingAttachChars.contains(nextFirst) { return "" }
         if matches(unspacedScript, beforeLast) || matches(unspacedScript, nextFirst) { return "" }
+        if isBareListMarkerLine(before[...]) { return " " }
+        if openingAttachChars.contains(beforeLast) { return "" }
         return " "
     }
 
@@ -638,7 +674,7 @@ enum DictationCursorFormatter {
         return " "
     }
 
-    private static func leadingWord(in text: String) -> String {
+    static func leadingWord(in text: String) -> String {
         var result = ""
         for ch in text {
             if ch.isLetter || ch.isNumber || ch == "'" || ch == "\u{2019}" {
@@ -650,14 +686,28 @@ enum DictationCursorFormatter {
         return result
     }
 
-    private static func matchingVocabularyWord(for word: String, in customWords: [CustomWord]) -> String? {
+    private static func isBareListMarkerLine(_ text: Substring) -> Bool {
+        let lineStart = text.lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
+        let currentLine = String(text[lineStart...]).trimmingCharacters(in: .whitespaces)
+        return !currentLine.isEmpty && matchesWhole(listPrefix, currentLine)
+    }
+
+    private static func matchingVocabularyEntry(atStartOf text: String, in customWords: [CustomWord]) -> String? {
+        var best: String?
         for entry in customWords where entry.isEnabled && entry.kind == .vocabulary {
             let target = entry.targetWord.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !target.isEmpty, target.caseInsensitiveCompare(word) == .orderedSame {
-                return target
+            guard !target.isEmpty,
+                  let range = text.range(of: target, options: [.anchored, .caseInsensitive]) else {
+                continue
+            }
+            let atWordBoundary = range.upperBound == text.endIndex
+                || !(text[range.upperBound].isLetter || text[range.upperBound].isNumber)
+            guard atWordBoundary else { continue }
+            if best == nil || target.count > best!.count {
+                best = target
             }
         }
-        return nil
+        return best
     }
 
     private static func lastToken(in text: Substring) -> String? {

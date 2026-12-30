@@ -65,6 +65,8 @@ struct TimeTurnerSettingsView: View {
                         }
                         .padding(.vertical, MuesliTheme.spacing4)
                     }
+                    SettingsNote("Pause before opening private content.")
+                        .padding(.top, MuesliTheme.spacing8)
                     subsection("Excluded websites")
                     SettingsRow(label: "Website", description: "Includes its subdomains.") {
                         HStack(spacing: MuesliTheme.spacing8) {

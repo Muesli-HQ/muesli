@@ -278,4 +278,12 @@ struct PasteTargetProbeTests {
         #expect(PasteTargetProbe.resolveOwnAppFocus(hasKeyWindow: false, ownResponderKind: .notText,
                                                     externalSystemWide: nil) == .unknown)
     }
+
+    @Test("SubroleRead fails closed for cursor context reads when subrole is secure or unavailable")
+    func subroleReadAllowsCursorContextOnlyWhenVerifiedSafe() {
+        #expect(PasteTargetProbe.SubroleRead.absent.allowsCursorContextRead)
+        #expect(PasteTargetProbe.SubroleRead.value(kAXSearchFieldSubrole as String).allowsCursorContextRead)
+        #expect(!PasteTargetProbe.SubroleRead.value(kAXSecureTextFieldSubrole as String).allowsCursorContextRead)
+        #expect(!PasteTargetProbe.SubroleRead.unavailable.allowsCursorContextRead)
+    }
 }
