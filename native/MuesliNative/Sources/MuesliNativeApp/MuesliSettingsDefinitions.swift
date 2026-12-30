@@ -739,9 +739,24 @@ extension MuesliController {
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },
             read: { $0.resolvedAppleSpeechLanguage }) { self.selectAppleSpeechLanguage($0) }
         textMenu("cohere_language", "Cohere language", CohereTranscribeLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.cohereLanguage)
+        let tinyASRTargets = [MuesliSettingActivation.Target(id: "dictation_model", label: "Dictation"),
+                              .init(id: "meeting_model", label: "Meetings")]
+        let tinyASRChoiceID = backendID(.tinyASR)
+        let tinyASRActivation = MuesliSettingActivation(
+            label: "TinyASR",
+            targets: tinyASRTargets,
+            compatibleChoices: { _ in [tinyASRChoiceID] },
+            unavailable: { _ in
+                let models = self.voiceTranscriptionModels().filter { $0.backend == "tinyasr" }
+                return !models.isEmpty
+                    ? nil
+                    : "TinyASR is not active. Choose where to activate it, or save the preference for later."
+            }
+        )
         add("tinyasr_pack", "TinyASR language pack",
             TinyASRPackCatalog.allPacks.map { .init(id: $0.id, label: $0.title) },
-            read: { $0.resolvedTinyASRPack.id }) { value in
+            read: { $0.resolvedTinyASRPack.id },
+            activation: tinyASRActivation) { value in
             if let pack = TinyASRPackCatalog.pack(id: value) {
                 self.selectTinyASRPack(pack)
             }
@@ -757,7 +772,15 @@ extension MuesliController {
                 }
                 return choices
             }(),
-            read: { $0.tinyASRLanguage }) { value in
+            read: { $0.tinyASRLanguage },
+            activation: tinyASRActivation,
+            unavailable: { value in
+                guard value != TinyASRPackCatalog.autoLanguageCode else { return nil }
+                let pack = self.config.resolvedTinyASRPack
+                return pack.languageCodes.contains(value)
+                    ? nil
+                    : "This language is not in the selected TinyASR pack (\(pack.title)). Choose a compatible TinyASR pack first."
+            }) { value in
             self.updateConfig { cfg in
                 let pack = cfg.resolvedTinyASRPack
                 if value == TinyASRPackCatalog.autoLanguageCode || pack.languageCodes.contains(value) {

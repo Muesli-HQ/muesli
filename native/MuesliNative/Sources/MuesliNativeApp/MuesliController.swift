@@ -1705,6 +1705,7 @@ public final class MuesliController: NSObject {
                         enablePostProcessor: false,
                         includeMeetingHelpers: false,
                         appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                        tinyASRPack: self.config.resolvedTinyASRPack,
                         preserveActiveDictationModels: true
                     )
                 }
@@ -4231,6 +4232,7 @@ public final class MuesliController: NSObject {
                 enablePostProcessor: false,
                 includeMeetingHelpers: true,
                 appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                tinyASRPack: self.config.resolvedTinyASRPack,
                 preserveActiveDictationModels: true
             )
             await MainActor.run {
@@ -4265,19 +4267,6 @@ public final class MuesliController: NSObject {
         updateConfig {
             $0.bodhanLanguage = language.rawValue
         }
-    }
-
-    func selectTinyASRPack(_ pack: TinyASRPack) {
-        updateConfig {
-            if $0.tinyASRPack != pack.id {
-                $0.tinyASRPack = pack.id
-            }
-            if $0.tinyASRLanguage != TinyASRPackCatalog.autoLanguageCode,
-               !pack.languageCodes.contains($0.tinyASRLanguage) {
-                $0.tinyASRLanguage = TinyASRPackCatalog.autoLanguageCode
-            }
-        }
-        refreshSettingsModelAvailability(force: true)
     }
 
     func selectWhisperLanguage(_ language: WhisperKitLanguage) {
@@ -6371,6 +6360,7 @@ public final class MuesliController: NSObject {
             includeMeetingHelpers: onboardingUseCase.includesMeetings,
             meetingHelperTrigger: .onboarding,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+            tinyASRPack: config.resolvedTinyASRPack,
             progress: { value, status in
                 if wasDownloaded,
                    value < 0.85,
@@ -9779,7 +9769,8 @@ public final class MuesliController: NSObject {
             enablePostProcessor: false,
             includeMeetingHelpers: true,
             meetingHelperTrigger: .meetingStart,
-            appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+            appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+            tinyASRPack: config.resolvedTinyASRPack
         )
         try Task.checkCancellation()
         try checkMeetingStartStillCurrent(owner)
@@ -14447,8 +14438,9 @@ public final class MuesliController: NSObject {
         let quill: Gemma4LiteRTModel? = config.enableQuilMode && config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.quilModel) : nil
         // Cloud ASR does not require a local recognizer to be loaded.
+        let tinyASRSuffix = selectedBackend == .tinyASR ? ":\(config.resolvedTinyASRPack.id)" : ""
         let localASRKey = forQuill && !selectedDictationProvider.isHosted && !directQuill && selectedBackend.backend != "gemma4-litert"
-            ? "quill-asr:\(selectedBackend.backend):\(selectedBackend.model):\(config.resolvedAppleSpeechLanguage)" : nil
+            ? "quill-asr:\(selectedBackend.backend):\(selectedBackend.model):\(config.resolvedAppleSpeechLanguage)\(tinyASRSuffix)" : nil
         let localCleanup = LocalCleanupPreparationPolicy.option(
             enabled: externalCleanup && selectedPostProcessorBackend == .local,
             forQuill: forQuill, isHosted: selectedDictationProvider.isHosted,
@@ -14468,6 +14460,7 @@ public final class MuesliController: NSObject {
         if plan.isEmpty { indicator.hideLoading(restoreIdlePresentation: !forQuill) }
         let localBackend = selectedBackend
         let appleSpeechLanguage = config.resolvedAppleSpeechLanguage
+        let tinyASRPack = config.resolvedTinyASRPack
         let cleanupOption = cachedCleanupOption()
         let cleanupConfig = config
         let activity = indicator.activityRevision
@@ -14483,7 +14476,8 @@ public final class MuesliController: NSObject {
             if plan.additionalPreparationKey != nil {
                 try await self.transcriptionCoordinator.preloadRequired(
                     backend: localBackend, enablePostProcessor: false, includeMeetingHelpers: false,
-                    appleSpeechLanguage: appleSpeechLanguage)
+                    appleSpeechLanguage: appleSpeechLanguage,
+                    tinyASRPack: tinyASRPack)
                 try Task.checkCancellation()
             }
             if plan.localCleanupKey != nil, let cleanupOption {

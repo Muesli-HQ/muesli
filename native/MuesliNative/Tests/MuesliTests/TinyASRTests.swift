@@ -104,8 +104,103 @@ struct TinyASRTests {
         #expect(abs(prob - 0.94) < 0.001)
 
         let segments = TinyASRBackend.speechWordSegments(from: committed)
-        #expect(segments.map(\.text) == ["Hello,", " world.", "Next"])
+        #expect(segments.map(\.text) == ["Hello,", "world.", "Next"])
         #expect(segments.allSatisfy { $0.isCompleteWord })
+        #expect(segments.map(\.text).joined(separator: " ") == "Hello, world. Next")
+
+        let cjkSegments = TinyASRBackend.speechWordSegments(from: open + tail)
+        #expect(cjkSegments.map(\.text) == ["你好！"])
+        #expect(cjkSegments.allSatisfy { $0.isCompleteWord })
+
+        let meetingInput = SpeechTranscriptionResult(
+            text: segments.map(\.text).joined(separator: " "),
+            segments: segments,
+            words: segments
+        )
+        let cleanedMeeting = FillerWordFilter.cleanMeetingWords(meetingInput)
+        #expect(cleanedMeeting.segments.count == 3)
+        #expect(cleanedMeeting.segments.allSatisfy { $0.isCompleteWord })
+        let timed = MeetingRecordingTranscriber.timedWords(for: cleanedMeeting.text, in: cleanedMeeting.segments, offset: 10.0)
+        #expect(timed?.count == 3)
+        #expect(timed?.first?.start == 10.10)
+        #expect(timed?.last?.end == 11.50)
+    }
+
+    @Test func englishIncludedInRegionalPacksWithoutChangingDefaultRecommendation() {
+        for packID in ["en-es-it-pt", "uz", "en-km"] {
+            let pack = TinyASRPackCatalog.pack(id: packID)
+            #expect(pack != nil)
+            #expect(pack?.languageCodes.contains("en") == true)
+            #expect(pack?.languageNames.contains("English") == true)
+            #expect(NativeFileTranscriptionModel.supportsTinyASRLanguage("en", inPack: packID))
+        }
+        #expect(TinyASRPackCatalog.recommendedPack(for: ["en-US"]).id == "en-ru-uk")
+    }
+
+    @Test func customWordRuntimeDictionaryPreservesDisabledState() {
+        var disabled = CustomWord(word: "SkipMe", kind: .vocabulary)
+        disabled.isEnabled = false
+        let enabled = CustomWord(word: "KeepMe", kind: .vocabulary)
+
+        let disabledDict = disabled.runtimeDictionary
+        let enabledDict = enabled.runtimeDictionary
+        #expect((disabledDict["is_enabled"] as? Bool) == false)
+        #expect((enabledDict["is_enabled"] as? Bool) == true)
+    }
+
+    @Test func gzipDecompressRespectsTaskCancellation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tinyasr-gzip-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let src = tempDir.appendingPathComponent("sample.gz")
+        let dst = tempDir.appendingPathComponent("sample.bin")
+        try gzipCompress(Data(repeating: 0x41, count: 4_096)).write(to: src)
+
+        let cancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try TinyASRGzip.decompressFile(at: src, to: dst)
+        }
+        do {
+            _ = try await cancelledTask.value
+            Issue.record("Expected CancellationError from cancelled decompressFile")
+        } catch is CancellationError {
+            #expect(!FileManager.default.fileExists(atPath: dst.path))
+        }
+    }
+
+    @MainActor
+    @Test func tinyASRSettingsDeclareActivationAndValidateLanguageAgainstPack() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tinyasr-settings-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = DictationStore(databaseURL: root.appendingPathComponent("test.db"))
+        try database.migrateIfNeeded()
+        let config = makeTestConfigStore(supportDirectory: root)
+        config.save(AppConfig())
+        let runtime = RuntimePaths(repoRoot: root, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let controller = MuesliController(
+            runtime: runtime,
+            dictationStore: database,
+            configStore: config
+        )
+
+        let definitions = controller.settingsDefinitions()
+        let packSetting = try #require(definitions.first { $0.id == "tinyasr_pack" })
+        let languageSetting = try #require(definitions.first { $0.id == "tinyasr_language" })
+
+        #expect(packSetting.activation != nil)
+        #expect(languageSetting.activation != nil)
+        #expect(packSetting.activation?.compatibleChoices("zh") == [BackendOption.tinyASR.backend + ":" + BackendOption.tinyASR.model])
+
+        controller.selectTinyASRPack(TinyASRPackCatalog.pack(id: "zh")!)
+        let snapshot = languageSetting.snapshot(config: controller.config, source: .manualUI)
+        #expect(snapshot.unavailable["auto"] == nil)
+        #expect(snapshot.unavailable["zh-Hans"] == nil)
+        #expect(snapshot.unavailable["ja"] != nil)
     }
 
     @Test func unpackArtifactsWritesVerifiedReceiptHandlesRecoveryAndDetectsCorruption() throws {

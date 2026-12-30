@@ -4,6 +4,71 @@ import MuesliCore
 import TinyASR
 
 actor TinyASRBackend {
+    private actor InstallLock {
+        private var lockedKeys: Set<String> = []
+        private var waiters: [String: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)]] = [:]
+        private var cancelledWaiters: Set<UUID> = []
+
+        func withLock<T>(key: String, operation: () async throws -> T) async throws -> T {
+            try await acquire(key: key)
+            defer { release(key: key) }
+            try Task.checkCancellation()
+            return try await operation()
+        }
+
+        private func acquire(key: String) async throws {
+            try Task.checkCancellation()
+            if !lockedKeys.contains(key) {
+                lockedKeys.insert(key)
+                return
+            }
+            let waiterID = UUID()
+            defer { cancelledWaiters.remove(waiterID) }
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    enqueueWaiter(key: key, id: waiterID, continuation: continuation)
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(key: key, id: waiterID) }
+            }
+        }
+
+        private func enqueueWaiter(key: String, id: UUID, continuation: CheckedContinuation<Void, any Error>) {
+            if cancelledWaiters.remove(id) != nil || Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if !lockedKeys.contains(key) {
+                lockedKeys.insert(key)
+                continuation.resume()
+            } else {
+                waiters[key, default: []].append((id: id, continuation: continuation))
+            }
+        }
+
+        private func cancelWaiter(key: String, id: UUID) {
+            guard var queue = waiters[key], let index = queue.firstIndex(where: { $0.id == id }) else {
+                cancelledWaiters.insert(id)
+                return
+            }
+            let waiter = queue.remove(at: index)
+            waiters[key] = queue.isEmpty ? nil : queue
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+
+        private func release(key: String) {
+            if var queue = waiters[key], !queue.isEmpty {
+                let next = queue.removeFirst()
+                waiters[key] = queue.isEmpty ? nil : queue
+                next.continuation.resume()
+            } else {
+                lockedKeys.remove(key)
+            }
+        }
+    }
+
+    private static let installLock = InstallLock()
+
     struct UnpackedFile: Codable, Equatable, Sendable {
         let name: String
         let size: Int64
@@ -129,6 +194,17 @@ actor TinyASRBackend {
         !installedPackIDs(fileManager: fileManager).isEmpty
     }
 
+    static func resolvedInstalledPack(
+        preferred: TinyASRPack,
+        fileManager: FileManager = .default
+    ) -> TinyASRPack {
+        let installed = installedPackIDs(fileManager: fileManager)
+        if installed.contains(preferred.id) {
+            return preferred
+        }
+        return TinyASRPackCatalog.allPacks.first { installed.contains($0.id) } ?? preferred
+    }
+
     /// Streams each `<name>.gz` file in `directory` into `<name>`, writes an atomic
     /// SHA-256 receipt (`.muesli-tinyasr-unpacked.json`), and removes the `.gz` sources.
     /// Safe to re-run after an interrupted unpack where some `.gz` files were already deleted.
@@ -210,23 +286,55 @@ actor TinyASRBackend {
         progressSnapshot: ModelDownloadProgressHandler? = nil
     ) async throws {
         try Task.checkCancellation()
-        if !isSharedInstalled() {
-            let shared = sharedPlan()
-            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
-                shared, progress: progress, progressSnapshot: progressSnapshot
-            )
-            try Task.checkCancellation()
-            try unpackArtifacts(in: shared.cacheDirectory, expectedFiles: TinyASRPackCatalog.sharedInstalledFiles)
-        }
+        try await ensureArtifactInstalled(
+            plan: sharedPlan(),
+            expectedFiles: TinyASRPackCatalog.sharedInstalledFiles,
+            progress: progress,
+            progressSnapshot: progressSnapshot
+        )
 
         try Task.checkCancellation()
-        if !isInstalled(in: packDirectory(for: pack), expectedFiles: [pack.modelFileName]) {
-            let plan = packPlan(for: pack)
+        try await ensureArtifactInstalled(
+            plan: packPlan(for: pack),
+            expectedFiles: [pack.modelFileName],
+            progress: progress,
+            progressSnapshot: progressSnapshot
+        )
+    }
+
+    /// Serializes download, streaming gunzip, and receipt writing per `plan.modelID` so
+    /// concurrent callers cannot race on unpack/delete. If unpacking a `.gz` archive fails
+    /// with a non-cancellation error, removes the cache under the deletion guard and retries once.
+    private static func ensureArtifactInstalled(
+        plan: ManagedASRModelPlan,
+        expectedFiles: [String],
+        progress: ((Double, String?) -> Void)?,
+        progressSnapshot: ModelDownloadProgressHandler?
+    ) async throws {
+        try await installLock.withLock(key: plan.modelID) {
+            try Task.checkCancellation()
+            if isInstalled(in: plan.cacheDirectory, expectedFiles: expectedFiles) {
+                return
+            }
             _ = try await ManagedASRModelDownloader.downloadIfNeeded(
                 plan, progress: progress, progressSnapshot: progressSnapshot
             )
             try Task.checkCancellation()
-            try unpackArtifacts(in: plan.cacheDirectory, expectedFiles: [pack.modelFileName])
+            do {
+                try unpackArtifacts(in: plan.cacheDirectory, expectedFiles: expectedFiles)
+            } catch {
+                guard !(error is CancellationError) else { throw error }
+                try Task.checkCancellation()
+                let token = await ManagedASRModelDownloader.beginDeletion(modelID: plan.modelID)
+                try? plan.delete()
+                await ManagedASRModelDownloader.endDeletion(token)
+                try Task.checkCancellation()
+                _ = try await ManagedASRModelDownloader.downloadIfNeeded(
+                    plan, progress: progress, progressSnapshot: progressSnapshot
+                )
+                try Task.checkCancellation()
+                try unpackArtifacts(in: plan.cacheDirectory, expectedFiles: expectedFiles)
+            }
         }
     }
 
@@ -323,7 +431,8 @@ actor TinyASRBackend {
         url: URL,
         pack: TinyASRPack = TinyASRPackCatalog.defaultPack,
         language: String? = nil,
-        customWords: [CustomWord] = []
+        customWords: [CustomWord] = [],
+        wordTiming: Bool = false
     ) async throws -> SpeechTranscriptionResult {
         try Task.checkCancellation()
         if runtime == nil || loadedPackID != pack.id {
@@ -342,13 +451,17 @@ actor TinyASRBackend {
         )
         try Task.checkCancellation()
 
-        let text = transcription.text
         let words = Self.speechWordSegments(from: transcription.words)
+        if wordTiming && !words.isEmpty {
+            let text = words.map(\.text).joined(separator: " ")
+            return SpeechTranscriptionResult(text: text, segments: words, words: words)
+        }
+        let text = transcription.text
         let segments: [SpeechSegment]
         if text.isEmpty {
             segments = []
-        } else if let first = transcription.words.first, let last = transcription.words.last {
-            segments = [SpeechSegment(start: first.start, end: max(first.end, last.end), text: text)]
+        } else if !words.isEmpty {
+            segments = words
         } else {
             segments = [SpeechSegment(start: 0, end: 0, text: text)]
         }
@@ -360,8 +473,9 @@ actor TinyASRBackend {
         loadedPackID = nil
     }
 
-    /// Converts TinyASR word tokens into `SpeechSegment` word timings, preserving leading
-    /// whitespace boundaries so meeting speaker attribution keeps words cleanly separated.
+    /// Converts TinyASR word tokens into complete-word `SpeechSegment` records with no leading
+    /// whitespace, merging `join` tokens (punctuation/subwords/CJK joins) onto the preceding word
+    /// so `words.map(\.text).joined(separator: " ")` matches meeting cleanup contracts.
     static func speechWordSegments(from words: [TinyASRWord]) -> [SpeechSegment] {
         var result: [SpeechSegment] = []
         result.reserveCapacity(words.count)
@@ -371,9 +485,28 @@ actor TinyASRBackend {
                 previousEndedWithNewline = true
                 continue
             }
-            let needsLeadingSpace = !result.isEmpty && !word.join && !previousEndedWithNewline
-            let tokenText = needsLeadingSpace ? " " + word.text : word.text
-            result.append(SpeechSegment(start: word.start, end: word.end, text: tokenText, isCompleteWord: true))
+            let trimmed = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                if word.text.hasSuffix("\n") {
+                    previousEndedWithNewline = true
+                }
+                continue
+            }
+            if word.join, !previousEndedWithNewline, let last = result.popLast() {
+                result.append(SpeechSegment(
+                    start: last.start,
+                    end: max(last.end, word.end),
+                    text: last.text + trimmed,
+                    isCompleteWord: true
+                ))
+            } else {
+                result.append(SpeechSegment(
+                    start: word.start,
+                    end: max(word.start, word.end),
+                    text: trimmed,
+                    isCompleteWord: true
+                ))
+            }
             previousEndedWithNewline = word.text.hasSuffix("\n")
         }
         return result

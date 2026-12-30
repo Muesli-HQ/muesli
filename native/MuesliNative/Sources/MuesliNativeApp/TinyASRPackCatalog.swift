@@ -103,9 +103,9 @@ enum TinyASRPackCatalog {
         ),
         TinyASRPack(
             id: "en-es-it-pt",
-            title: "Spanish, Italian, Portuguese",
-            languageCodes: ["es", "it", "pt"],
-            languageNames: ["Spanish", "Italian", "Portuguese"],
+            title: "English, Spanish, Italian, Portuguese",
+            languageCodes: ["en", "es", "it", "pt"],
+            languageNames: ["English", "Spanish", "Italian", "Portuguese"],
             modelSizeMB: 32.2
         ),
         TinyASRPack(
@@ -279,8 +279,8 @@ enum TinyASRPackCatalog {
         TinyASRPack(
             id: "uz",
             title: "Uzbek",
-            languageCodes: ["uz-Latn", "uz-Latin-Russian", "uz-Cyrl"],
-            languageNames: ["Uzbek (Latin)", "Uzbek (Mixed)", "Uzbek (Cyrillic)"],
+            languageCodes: ["en", "uz-Latn", "uz-Latin-Russian", "uz-Cyrl"],
+            languageNames: ["English", "Uzbek (Latin)", "Uzbek (Mixed)", "Uzbek (Cyrillic)"],
             modelSizeMB: 34.2
         ),
         TinyASRPack(
@@ -334,9 +334,9 @@ enum TinyASRPackCatalog {
         ),
         TinyASRPack(
             id: "en-km",
-            title: "Khmer",
-            languageCodes: ["km"],
-            languageNames: ["Khmer"],
+            title: "English, Khmer",
+            languageCodes: ["en", "km"],
+            languageNames: ["English", "Khmer"],
             modelSizeMB: 30.1
         ),
         TinyASRPack(

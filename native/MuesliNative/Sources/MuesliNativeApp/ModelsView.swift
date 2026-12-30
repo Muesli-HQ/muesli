@@ -68,7 +68,6 @@ struct ModelsView: View {
     @State private var selectedParakeetModel: String
     @State private var shownTinyASRPackID: String
     @State private var isTinyASRPackPickerPresented = false
-    @State private var downloadingTinyASRPackID: String?
     @State private var selectedWhisperModel: String
     @State private var selectedBodhanCoreModel: String
     @State private var selectedBodhanFlexModel: String
@@ -687,6 +686,7 @@ struct ModelsView: View {
 
             let meetingModel = appState.selectedMeetingTranscriptionBackend
             if meetingModel == .tinyASR, downloadedModels.contains(meetingModel.model) {
+                let activePack = appState.config.resolvedTinyASRPack
                 modelCard(
                     option: meetingModel,
                     logo: logoForBackend(meetingModel),
@@ -695,7 +695,9 @@ struct ModelsView: View {
                     onSetActive: {
                         controller.setSettingFromUI("live_transcript", value: MeetingLiveCaptionBackend.selectedModelBuffered.rawValue)
                     },
-                    description: "Preview speech with your selected meeting model. The saved transcript is generated from the recording."
+                    description: "Preview speech with your selected meeting model (\(activePack.title)). The saved transcript is generated from the recording.",
+                    tinyASRPackOverride: activePack,
+                    showsTinyASRControls: false
                 )
             }
 
@@ -1028,11 +1030,8 @@ struct ModelsView: View {
             logo: "telegram-logo",
             isActive: isActive,
             onSetActive: {
-                controller.selectTinyASRPack(pack)
-                if forMeetings {
-                    controller.setSettingFromUI("meeting_model", value: option.backend + ":" + option.model)
-                } else {
-                    controller.selectBackend(option)
+                Task { @MainActor in
+                    await controller.activateTinyASR(pack: pack, forMeetings: forMeetings)
                 }
             },
             description: desc,
@@ -1953,11 +1952,14 @@ struct ModelsView: View {
         downloadedLabel: String = "Downloaded",
         actionTitle: String = "Set Active",
         activationDisabledReason: String? = nil,
-        matchingLanguages: [String] = []
+        matchingLanguages: [String] = [],
+        tinyASRPackOverride: TinyASRPack? = nil,
+        showsTinyASRControls: Bool = true
     ) -> some View {
         let isActive = activeOverride ?? (appState.selectedBackend == option)
+        let effectiveTinyASRPack = tinyASRPackOverride ?? shownTinyASRPack
         let isDownloaded = option == .tinyASR
-            ? appState.settingsModelAvailability.downloadedTinyASRPackIDs.contains(shownTinyASRPack.id)
+            ? appState.settingsModelAvailability.downloadedTinyASRPackIDs.contains(effectiveTinyASRPack.id)
             : downloadedModels.contains(option.model)
         let isDownloading = downloadingModels.contains(option.model)
         let progress = downloadProgress[option.model] ?? 0
@@ -2226,7 +2228,7 @@ struct ModelsView: View {
                 }
             }
 
-            if option == .tinyASR {
+            if option == .tinyASR && showsTinyASRControls {
                 tinyASRControls(isLocked: isDownloading || appState.pendingModelFileOperations[option.model] != nil || incompatibilityReason != nil)
             }
 
@@ -2580,7 +2582,7 @@ struct ModelsView: View {
         let startTime = Date()
         let tinyASRPackSnapshot = shownTinyASRPack
         if option == .tinyASR {
-            downloadingTinyASRPackID = tinyASRPackSnapshot.id
+            appState.modelLibrary.downloadingTinyASRPackID = tinyASRPackSnapshot.id
         }
         let task = Task {
             // Refresh once after files settle, including cancellation/failure races.
@@ -2613,7 +2615,7 @@ struct ModelsView: View {
                         guard downloadGenerations[option.model] == generation else { return }
                         withAnimation {
                             downloadingModels.remove(option.model)
-                            if option == .tinyASR { downloadingTinyASRPackID = nil }
+                            if option == .tinyASR { appState.modelLibrary.downloadingTinyASRPackID = nil }
                             downloadProgress.removeValue(forKey: option.model)
                             downloadMessages[option.model] = "Paused — select Download to resume"
                             if let snapshot = downloadSnapshots[option.model] {
@@ -2643,7 +2645,7 @@ struct ModelsView: View {
                         guard downloadGenerations[option.model] == generation else { return }
                         withAnimation {
                             downloadingModels.remove(option.model)
-                            if option == .tinyASR { downloadingTinyASRPackID = nil }
+                            if option == .tinyASR { appState.modelLibrary.downloadingTinyASRPackID = nil }
                             downloadProgress.removeValue(forKey: option.model)
                             downloadMessages[option.model] = "Paused — select Download to resume"
                             if let snapshot = downloadSnapshots[option.model] {
@@ -2669,7 +2671,7 @@ struct ModelsView: View {
                         downloadingModels.remove(option.model)
                         downloadedModels.insert(option.model)
                         if option == .tinyASR {
-                            downloadingTinyASRPackID = nil
+                            appState.modelLibrary.downloadingTinyASRPackID = nil
                             appState.settingsModelAvailability.downloadedTinyASRPackIDs.insert(tinyASRPackSnapshot.id)
                         }
                         downloadProgress.removeValue(forKey: option.model)
@@ -2685,7 +2687,7 @@ struct ModelsView: View {
                     withAnimation {
                         guard downloadGenerations[option.model] == generation else { return }
                         downloadingModels.remove(option.model)
-                        if option == .tinyASR { downloadingTinyASRPackID = nil }
+                        if option == .tinyASR { appState.modelLibrary.downloadingTinyASRPackID = nil }
                         downloadProgress.removeValue(forKey: option.model)
                         if isCancelled {
                             if let snapshot = downloadSnapshots[option.model] {
@@ -2748,7 +2750,7 @@ struct ModelsView: View {
     }
 
     private func cancelDownload(_ option: BackendOption) {
-        let tinyASRPackID = option == .tinyASR ? (downloadingTinyASRPackID ?? shownTinyASRPack.id) : nil
+        let tinyASRPackID = option == .tinyASR ? (appState.modelLibrary.downloadingTinyASRPackID ?? shownTinyASRPack.id) : nil
         appState.modelLibrary.pauseDownload(option.model, kind: .backend) {
             if let tinyASRPackID, let pack = TinyASRPackCatalog.pack(id: tinyASRPackID) {
                 for id in TinyASRBackend.downloadIDs(for: pack) {

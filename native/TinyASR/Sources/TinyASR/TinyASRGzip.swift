@@ -56,6 +56,7 @@ public enum TinyASRGzip {
         var reachedStreamEnd = false
 
         while !reachedStreamEnd {
+            try Task.checkCancellation()
             guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
                 throw TinyASRError.gzipFailed("Unexpected end of gzip stream in \(sourceURL.lastPathComponent)")
             }

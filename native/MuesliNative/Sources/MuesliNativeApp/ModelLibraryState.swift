@@ -38,6 +38,7 @@ final class ModelLibraryState {
     var downloadGenerations: [String: UUID] = [:]
     var downloadedModels: Set<String> = []
     var downloadTasks: [String: Task<Void, Never>] = [:]
+    var downloadingTinyASRPackID: String?
     var isLiveCaptionModelDownloaded = false
     var isDownloadingLiveCaptionModel = false
     var isCancellingLiveCaptionModelDownload = false
@@ -77,6 +78,9 @@ final class ModelLibraryState {
             }
             if kind == .backend {
                 downloadingModels.remove(modelID)
+                if modelID == BackendOption.tinyASR.model {
+                    downloadingTinyASRPackID = nil
+                }
                 downloadProgress.removeValue(forKey: modelID)
                 downloadTasks.removeValue(forKey: modelID)
             } else {

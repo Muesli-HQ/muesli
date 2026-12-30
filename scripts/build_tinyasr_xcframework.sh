@@ -41,8 +41,10 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C panic=abort" \
 RAW_LIB="target/aarch64-apple-darwin/release/libtinyasr.a"
 
 echo "Verifying zero eh_personality symbols in raw archive..."
-if nm "$RAW_LIB" 2>/dev/null | grep -q "eh_personality"; then
+EH_SYMBOLS="$(nm "$RAW_LIB" 2>/dev/null | grep "eh_personality" || true)"
+if [[ -n "$EH_SYMBOLS" ]]; then
   echo "ERROR: eh_personality still present in $RAW_LIB" >&2
+  echo "$EH_SYMBOLS" >&2
   exit 1
 fi
 
@@ -70,8 +72,9 @@ if [[ -n "$LEAKED" ]]; then
   exit 1
 fi
 
+EXPORTED_SYMBOLS="$(nm -gU "$WORK_DIR/libtinyasr.a" | awk '$2 ~ /^[TDBSC]$/ { print $3 }')"
 for required in _tinyasr_version _tinyasr_load_file _tinylid_load; do
-  if ! nm -gU "$WORK_DIR/libtinyasr.a" | awk '$2 ~ /^[TDBSC]$/ { print $3 }' | grep -qx "$required"; then
+  if ! printf '%s\n' "$EXPORTED_SYMBOLS" | grep -qx "$required"; then
     echo "ERROR: Required symbol $required missing from libtinyasr.a" >&2
     exit 1
   fi

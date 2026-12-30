@@ -12,5 +12,6 @@ Swift wrapper and prebuilt symbol-isolated static XCFramework for [dkaraush/tiny
 
 ```bash
 rustup target add aarch64-apple-darwin
+rustup component add rust-src
 ./scripts/build_tinyasr_xcframework.sh
 ```

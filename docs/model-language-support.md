@@ -62,8 +62,11 @@ sources. The catalog below covers every current dictation model family.
 - [Parakeet Unified](https://huggingface.co/FluidInference/parakeet-unified-en-0.6b-coreml): English.
 - [Parakeet v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2): English.
 - [Whisper Tiny/Small/Medium .en](https://github.com/openai/whisper#available-models-and-languages): English.
-- [Telegram TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) offers 38 regional INT4 packs covering 75 languages and script variants (with optional on-device TinyLID auto-detection, TinyPar paragraph formatting, and Silero VAD downloaded once as ~6.5 MB of shared helpers). Choose a pack in **Models → Dictation** or **Models → Meetings**, or search any supported language to find it. Choose **Live meetings → TinyASR** to preview captions with the selected meeting model. For files, use `muesli-cli transcribe recording.wav --model tinyasr [--tinyasr-pack <id>] [--tinyasr-language <code|auto>]`. The first run downloads the selected pack and shared helpers; subsequent runs work offline.
 - [MedASR](https://huggingface.co/google/medasr): English; training is English-only, primarily US speakers.
+
+### Telegram TinyASR — 38 regional packs (75 languages and script variants)
+
+- [Telegram TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) offers 38 regional INT4 packs covering 75 languages and script variants (with optional on-device TinyLID auto-detection, TinyPar paragraph formatting, and Silero VAD downloaded once as ~6.5 MB of shared helpers). Choose a pack in **Models → Dictation** or **Models → Meetings**, or search any supported language to find it. Choose **Live meetings → TinyASR** to preview captions with the selected meeting model. For files, use `muesli-cli transcribe recording.wav --model tinyasr [--tinyasr-pack <id>] [--tinyasr-language <code|auto>]`. The first run downloads the selected pack and shared helpers; subsequent runs work offline.
 
 ### Parakeet v3, Redux and Phonon-2.5 — 25 languages
 

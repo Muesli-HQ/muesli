@@ -202,8 +202,14 @@ public final class TinyASRRuntime: @unchecked Sendable {
         candidates: [String]? = nil,
         fallback: String? = nil
     ) -> TinyASRLanguageDetection {
-        let allowed = (candidates?.isEmpty == false ? candidates! : languages)
-        let defaultCode = fallback.flatMap { resolvedLanguageCode($0) } ?? preferredLanguage()
+        let requested = (candidates?.isEmpty == false ? candidates! : languages)
+        let resolvedAllowed = requested.compactMap { resolvedLanguageCode($0) }
+        let allowed = resolvedAllowed.isEmpty ? languages : resolvedAllowed
+        let fallbackInAllowed = fallback.flatMap { code -> String? in
+            guard let resolved = resolvedLanguageCode(code), allowed.contains(resolved) else { return nil }
+            return resolved
+        }
+        let defaultCode = fallbackInAllowed ?? Self.preferredLanguage(from: allowed, preferredLocales: Locale.preferredLanguages)
 
         guard allowed.count > 1,
               Self.distinctSpokenLanguageKeys(in: allowed).count > 1,
@@ -345,6 +351,7 @@ public final class TinyASRRuntime: @unchecked Sendable {
         }
 
         if needsLID {
+            var lastDetection: TinyASRLanguageDetection?
             while resolvedLang == nil, let rawChunk = try nextChunk() {
                 if isCancelled?() == true { throw CancellationError() }
                 guard !rawChunk.isEmpty else { continue }
@@ -352,6 +359,7 @@ public final class TinyASRRuntime: @unchecked Sendable {
                 openingBuffer.append(contentsOf: clamped)
                 openingSamples += clamped.count
                 let detection = detectLanguage(samples: openingBuffer, fallback: preferredLanguage())
+                lastDetection = detection
                 if detection.didDetectSpeech && detection.probability >= 0.65 {
                     resolvedLang = detection.code
                     break
@@ -363,6 +371,9 @@ public final class TinyASRRuntime: @unchecked Sendable {
             }
             if openingBuffer.isEmpty && resolvedLang == nil {
                 return TinyASRTranscription(text: "", words: [], language: preferredLanguage())
+            }
+            if resolvedLang == nil {
+                resolvedLang = (lastDetection?.didDetectSpeech == true) ? lastDetection!.code : preferredLanguage()
             }
         }
 
