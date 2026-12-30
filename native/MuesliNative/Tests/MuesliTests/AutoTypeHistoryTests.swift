@@ -113,9 +113,10 @@ struct AutoTypeHistoryTests {
         var db: OpaquePointer?
         sqlite3_open(url.path, &db)
         // As an older build wrote it: an untaken suggestion with its app.
+        let recentTimestamp = ISO8601DateFormatter().string(from: Date())
         let inserted = sqlite3_exec(db, """
             INSERT INTO cotypist_suggestions (timestamp, target_app_name, target_app_bundle_id, trigger, suggestion_text, outcome, context_source)
-            VALUES ('2026-10-01T00:00:00Z', 'Signal', 'org.whispersystems.signal-desktop', 'boundary', 'later', 'ignored',
+            VALUES ('\(recentTimestamp)', 'Signal', 'org.whispersystems.signal-desktop', 'boundary', 'later', 'ignored',
                     'keystrokes(ax=true front=org.whispersystems.signal-desktop text=0)')
             """, nil, nil, nil)
         sqlite3_close(db)
@@ -133,6 +134,7 @@ struct AutoTypeHistoryTests {
             apps.append(String(cString: sqlite3_column_text(statement, 1)))
         }
         #expect(apps == ["com.apple.NotesNotes", ""])
+        try #require(sources.count == 2)
         #expect(!sources[1].contains("signal"))
     }
 
