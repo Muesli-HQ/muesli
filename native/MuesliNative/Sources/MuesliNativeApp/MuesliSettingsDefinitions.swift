@@ -58,6 +58,47 @@ extension MuesliController {
             readPersisted: { UserDefaults.standard.bool(forKey: ContentPrivacy.preferenceKey) ? "on" : "off" })
     }
 
+    func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+        if let updater {
+            updater.automaticallyDownloadsUpdates = enabled
+            appState.automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
+        } else {
+            UserDefaults.standard.set(enabled, forKey: SparkleUpdatePreferences.automaticDownloadsKey)
+            appState.automaticallyDownloadsUpdates = SparkleUpdatePreferences.automaticallyDownloadsUpdates()
+        }
+    }
+
+    func automaticUpdateDownloadsDefinition() -> MuesliSetting {
+        MuesliSetting(
+            id: "automatically_download_updates",
+            label: "Automatically download updates",
+            choices: [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { _ in
+                _ = self.appState.automaticallyDownloadsUpdates
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            },
+            unavailable: { _ in
+                if SparkleUpdatePreferences.isAutomaticDownloadsManaged() {
+                    return "Managed by your organization's configuration profile."
+                }
+                if let updater = self.updater, !updater.allowsAutomaticUpdates {
+                    return "Automatic update downloads are disabled for this build."
+                }
+                return nil
+            },
+            apply: { self.setAutomaticallyDownloadsUpdates($0 == "on") },
+            readPersisted: {
+                if let updater = self.updater {
+                    return updater.automaticallyDownloadsUpdates ? "on" : "off"
+                }
+                return SparkleUpdatePreferences.automaticallyDownloadsUpdates() ? "on" : "off"
+            }
+        )
+    }
+
     func setAnonymousAnalyticsDisabled(_ disabled: Bool) {
         MuesliTelemetry.setDisabled(disabled)
         appState.anonymousAnalyticsDisabled = UserDefaults.standard.bool(forKey: TelemetryPrivacyGate.disabledKey)
@@ -184,6 +225,9 @@ extension MuesliController {
         }
         presets("cleanup_anthropic_model", "Anthropic cleanup model", SummaryModelPreset.anthropicModels, \.postProcessorAnthropicModel) {
             self.updatePostProcessorModel($0, for: .hosted(.anthropic))
+        }
+        presets("cleanup_gemini_model", "Gemini cleanup model", SummaryModelPreset.geminiModels, \.postProcessorGeminiModel) {
+            self.updatePostProcessorModel($0, for: .hosted(.gemini))
         }
         presets("cleanup_openrouter_model", "OpenRouter cleanup model", SummaryModelPreset.openRouterModels, \.postProcessorOpenRouterModel) {
             self.updatePostProcessorModel($0, for: .hosted(.openRouter))
@@ -402,12 +446,18 @@ extension MuesliController {
 
         toggle("launch_at_login", "Launch at login", \.launchAtLogin, apply: setLaunchAtLogin)
         toggle("open_dashboard", "Open dashboard on launch", \.openDashboardOnLaunch)
+        settings.append(automaticUpdateDownloadsDefinition())
         settings.append(appearanceDefinition())
         toggle("sound", "Sound effects", \.soundEnabled)
         menu("dictation_start_sound", "Dictation start sound", DictationSound.allCases, \.dictationStartSound, title: \.title)
         menu("dictation_stop_sound", "Dictation stop sound", DictationSound.allCases, \.dictationStopSound, title: \.title)
         toggle("quill_sound", "Quill sounds", \.quilSoundEnabled)
-        toggle("pause_media", "Pause media during dictation", \.pauseMediaDuringDictation)
+        add("pause_media", "Pause media during dictation", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+            read: { $0.pauseMediaDuringDictation ? "on" : "off" },
+            requestPermission: self.showPermissionsSettings,
+            voiceUnavailable: { self.pauseMediaVoicePrerequisite(value: $0) }) { value in
+            self.updateConfig { $0.pauseMediaDuringDictation = value == "on" }
+        }
         toggle("mute_audio", "Mute system audio during dictation", \.muteSystemAudioDuringDictation)
         toggle("show_hotkey_menu", "Show shortcut in menu bar", \.showHotkeyInMenuBar)
         toggle("show_next_meeting", "Show next meeting in menu bar", \.showNextMeetingInMenuBar)
@@ -511,7 +561,7 @@ extension MuesliController {
                 guard enabled else { return nil }
                 guard self.selectedDictationProvider == .local,
                       self.selectedBackend.supportsBufferedLiveTranscription else {
-                    return "Select a local Parakeet, Whisper, or Bodhan model first."
+                    return "Select a supported local dictation model first."
                 }
                 return (availability?.contains(self.selectedBackend) ?? self.selectedBackend.isDownloaded) ? nil : "Download the selected dictation model first."
             })
@@ -666,6 +716,8 @@ extension MuesliController {
         }
         presets("openai_dictation_model", "OpenAI dictation model", OpenAITranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.openaiDictationModel,
                 apply: selectOpenAIDictationModel)
+        presets("gemini_dictation_model", "Gemini dictation model", GeminiTranscriptionClient.modelPresets.map { SummaryModelPreset(id: $0, label: $0) }, \.geminiDictationModel,
+                apply: selectGeminiDictationModel)
         var pairs = [Choice(id: "en-en", label: "English transcription")]
         for language in CanaryLanguage.allCases where language != .english {
             let code = language.rawValue
@@ -689,6 +741,55 @@ extension MuesliController {
         add("apple_speech_language", "Apple Speech language", appState.settingsAppleSpeechLanguages.map { .init(id: $0.id, label: $0.label) },
             read: { $0.resolvedAppleSpeechLanguage }) { self.selectAppleSpeechLanguage($0) }
         textMenu("cohere_language", "Cohere language", CohereTranscribeLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) }, \.cohereLanguage)
+        let tinyASRTargets = [MuesliSettingActivation.Target(id: "dictation_model", label: "Dictation"),
+                              .init(id: "meeting_model", label: "Meetings")]
+        let tinyASRChoiceID = backendID(.tinyASR)
+        let tinyASRActivation = MuesliSettingActivation(
+            label: "TinyASR",
+            targets: tinyASRTargets,
+            compatibleChoices: { _ in [tinyASRChoiceID] },
+            unavailable: { _ in
+                let models = self.voiceTranscriptionModels().filter { $0.backend == "tinyasr" }
+                return !models.isEmpty
+                    ? nil
+                    : "TinyASR is not active. Choose where to activate it, or save the preference for later."
+            }
+        )
+        add("tinyasr_pack", "TinyASR language pack",
+            TinyASRPackCatalog.allPacks.map { .init(id: $0.id, label: $0.title) },
+            read: { $0.resolvedTinyASRPack.id },
+            activation: tinyASRActivation) { value in
+            if let pack = TinyASRPackCatalog.pack(id: value) {
+                self.selectTinyASRPack(pack)
+            }
+        }
+        add("tinyasr_language", "TinyASR language",
+            {
+                var seen = Set<String>()
+                var choices = [Choice(id: TinyASRPackCatalog.autoLanguageCode, label: "Auto Detect")]
+                for pack in TinyASRPackCatalog.allPacks {
+                    for code in pack.languageCodes where seen.insert(code).inserted {
+                        choices.append(.init(id: code, label: TinyASRLanguageCodeDisplay.label(for: code)))
+                    }
+                }
+                return choices
+            }(),
+            read: { $0.tinyASRLanguage },
+            activation: tinyASRActivation,
+            unavailable: { value in
+                guard value != TinyASRPackCatalog.autoLanguageCode else { return nil }
+                let pack = self.config.resolvedTinyASRPack
+                return pack.languageCodes.contains(value)
+                    ? nil
+                    : "This language is not in the selected TinyASR pack (\(pack.title)). Choose a compatible TinyASR pack first."
+            }) { value in
+            self.updateConfig { cfg in
+                let pack = cfg.resolvedTinyASRPack
+                if value == TinyASRPackCatalog.autoLanguageCode || pack.languageCodes.contains(value) {
+                    cfg.tinyASRLanguage = value
+                }
+            }
+        }
         add("whisper_language", "Whisper language", WhisperKitLanguage.allCases.map { .init(id: $0.rawValue, label: $0.label) },
             read: { $0.whisperLanguage }, voiceUnavailable: { value in
                 guard value == WhisperKitLanguage.cantonese.rawValue else { return nil }
@@ -762,12 +863,28 @@ extension MuesliController {
 
         toggle("use_vocabulary_in_meeting_notes", "Use vocabulary in meeting transcripts and notes", \.useVocabularyInMeetingTranscripts)
         toggle("meeting_hover_transcript", "Show meeting transcript on hover", \.showMeetingTranscriptOnIndicatorHover)
-        toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings)
+        menu("live_transcript_order", "Live transcript order", LiveTranscriptOrder.allCases, \.liveTranscriptOrder, title: { $0 == .newestFirst ? "Newest first" : "Oldest first" })
+        toggle("auto_record_meetings", "Auto-record calendar meetings", \.autoRecordMeetings, apply: { enabled in
+            self.updateConfig {
+                $0.autoRecordMeetings = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("auto_export_meetings", "Auto-export meetings", \.autoExportMarkdownEnabled)
-        toggle("meeting_reminders", "Scheduled meeting notifications", \.showScheduledMeetingNotifications)
+        toggle("meeting_reminders", "Scheduled meeting notifications", \.showScheduledMeetingNotifications, apply: { enabled in
+            self.updateConfig {
+                $0.showScheduledMeetingNotifications = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("calendar_meeting_links_only", "Only show events with a meeting link", \.calendarMeetingLinksOnly,
                apply: updateCalendarMeetingLinkFilter)
-        toggle("meeting_detection", "Detected meeting notifications", \.showMeetingDetectionNotification)
+        toggle("meeting_detection", "Detected meeting notifications", \.showMeetingDetectionNotification, apply: { enabled in
+            self.updateConfig {
+                $0.showMeetingDetectionNotification = enabled
+                if enabled { $0.meetingMonitoringActivated = true }
+            }
+        })
         toggle("meeting_auto_stop", "Stop recording when a meeting ends", \.meetingAutoStopEnabled,
                apply: setMeetingAutoStopEnabled)
         toggle("meeting_hook", "Post-meeting hook", \.meetingHookEnabled)
@@ -808,7 +925,7 @@ extension MuesliController {
                 if value == MeetingLiveCaptionBackend.selectedModelBuffered.rawValue {
                     let selected = self.appState.selectedMeetingTranscriptionBackend
                     return selected.supportsBufferedLiveTranscription && (availability?.contains(selected) ?? selected.isDownloaded)
-                        ? nil : "Select a downloaded Parakeet, Whisper, or Bodhan final meeting model first."
+                        ? nil : "Select a downloaded final meeting model that supports live captions first."
                 }
                 return value == "off" || (availability.map { $0.liveCaptionIDs.contains(value) } ?? (MeetingLiveCaptionBackend(rawValue: value)?.isDownloaded == true)) ? nil : "Download this live transcript model from Models first."
             }) { value in
@@ -830,6 +947,36 @@ extension MuesliController {
             }) { value in
             if let option = MeetingSummaryBackendOption.all.first(where: { $0.backend == value }) { self.selectMeetingSummaryBackend(option) }
         }
+        let configuredFallbackSummary = MeetingSummaryBackendOption.resolvedFallback(
+            config.meetingSummaryFallbackBackend,
+            excluding: appState.selectedMeetingSummaryBackend
+        )
+        let fallbackSummaryChoices = [Choice(id: "", label: "None")]
+            + MeetingSummaryBackendOption.selectable(
+                config: config,
+                selected: configuredFallbackSummary ?? appState.selectedMeetingSummaryBackend,
+                claudeCodeAvailable: availability?.claudeCodeAvailable
+            ).map { Choice(id: $0.backend, label: $0.label) }
+        add("summary_fallback_backend", "Fallback meeting summary backend", fallbackSummaryChoices,
+            read: {
+                let primary = MeetingSummaryBackendOption.resolved($0.meetingSummaryBackend)
+                return MeetingSummaryBackendOption.resolvedFallback($0.meetingSummaryFallbackBackend, excluding: primary)?.backend ?? ""
+            },
+            unavailable: { value in
+                guard !value.isEmpty else { return nil }
+                if value == self.config.meetingSummaryBackend {
+                    return "Already selected as the primary meeting summary backend."
+                }
+                if value == MeetingSummaryBackendOption.gemmaMLX.backend {
+                    if #available(macOS 15, *) { return nil }
+                    return "On-device Gemma chat requires macOS 15 or later."
+                }
+                return nil
+            }) { value in
+            self.updateConfig {
+                $0.meetingSummaryFallbackBackend = value == $0.meetingSummaryBackend ? "" : value
+            }
+        }
         add("summary_gemma_model", "On-device Gemma chat and summary model",
             Gemma4LiteRTModel.generalPurpose.map { Choice(id: $0.nativeChatModelID, label: $0.label) },
             read: { $0.gemmaChatModel }, unavailable: { value in
@@ -840,6 +987,7 @@ extension MuesliController {
         presets("summary_chatgpt_model", "ChatGPT meeting summary model", SummaryModelPreset.chatGPTModels, \.chatGPTModel)
         presets("summary_openai_model", "OpenAI meeting summary model", SummaryModelPreset.openAIModels, \.openAIModel)
         presets("summary_anthropic_model", "Anthropic meeting summary model", SummaryModelPreset.anthropicModels, \.anthropicModel)
+        presets("summary_gemini_model", "Gemini meeting summary model", SummaryModelPreset.geminiModels, \.geminiModel)
         let configuredClaudeModel = config.claudeCodeModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let claudeModels = SummaryModelPreset.claudeCodeModels
         let claudeChoices = [Choice(id: "", label: "Follow Claude Code settings")]
@@ -903,7 +1051,8 @@ extension MuesliController {
             _ id: String, _ label: String,
             policy: @escaping (AppConfig) -> ReasoningEffortPolicy?,
             model: @escaping (AppConfig) -> String,
-            key: WritableKeyPath<AppConfig, ReasoningEffort?>
+            key: WritableKeyPath<AppConfig, ReasoningEffort?>,
+            defaultEffortOverride: @escaping (AppConfig) -> ReasoningEffort? = { _ in nil }
         ) {
             func choices(_ config: AppConfig) -> [ReasoningEffort] {
                 policy(config)?.selectableEfforts(for: model(config)) ?? []
@@ -911,7 +1060,13 @@ extension MuesliController {
             let efforts = choices(config)
             guard !efforts.isEmpty else { return }
             add(id, label, efforts.map { .init(id: $0.rawValue, label: $0.label) },
-                read: { policy($0)?.resolvedEffort(for: model($0), preferred: $0[keyPath: key])?.rawValue ?? "" },
+                read: {
+                    policy($0)?.resolvedEffort(
+                        for: model($0),
+                        preferred: $0[keyPath: key],
+                        defaultEffortOverride: defaultEffortOverride($0)
+                    )?.rawValue ?? ""
+                },
                 presentation: .discreteSlider,
                 unavailable: { value in
                     choices(self.config).contains(where: { $0.rawValue == value }) ? nil : "This thinking level is unavailable for the selected model."
@@ -921,6 +1076,8 @@ extension MuesliController {
             switch backend {
             case LLMBackendOption.openAI.backend: return .openAI
             case LLMBackendOption.chatGPT.backend: return .chatGPT
+            case LLMBackendOption.ollama.backend: return .ollama
+            case LLMBackendOption.lmStudio.backend: return .lmStudio
             default: return nil
             }
         }
@@ -928,7 +1085,10 @@ extension MuesliController {
             model: ComputerUsePlannerClient.plannerModel(for:), key: \.computerUseReasoningEffort)
         thinking("cleanup_thinking", "Transcript cleanup thinking", policy: { settingsPolicy($0.postProcessorBackend) },
             model: { TranscriptCleanupClient.configuredModel(for: .resolved($0.postProcessorBackend), config: $0) },
-            key: \.transcriptCleanupReasoningEffort)
+            key: \.transcriptCleanupReasoningEffort,
+            defaultEffortOverride: {
+                [LLMBackendOption.ollama.backend, LLMBackendOption.lmStudio.backend].contains($0.postProcessorBackend) ? .off : nil
+            })
         thinking("summary_thinking", "Meeting summary thinking", policy: { settingsPolicy($0.meetingSummaryBackend) },
             model: MeetingTextGenerationClient.model, key: \.meetingSummaryReasoningEffort)
         let summaryLimits = Set(MeetingSummaryOutputPolicy.presets + [config.meetingSummaryMaxOutputTokens].compactMap { $0 }).sorted()

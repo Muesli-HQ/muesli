@@ -1,5 +1,6 @@
 import AVFoundation
 import ApplicationServices
+import CoreAudio
 import SwiftUI
 import MuesliCore
 
@@ -56,7 +57,27 @@ struct OnboardingView: View {
     @State private var isDictationTesting = false
     @State private var isDictationTestMonitorActive = false
     @State private var dictationTestResult: String?
+    @State private var dictationTestDraft = ""
     @State private var dictationTestError: String?
+    @State private var micMonitor = OnboardingMicLevelMonitor()
+    @State private var audioInputDevices: [AudioInputDeviceInfo] = []
+
+    // External app migration
+    @State private var detectedExternalApps: [DetectedExternalApp] = []
+    @State private var hasPotentialExternalApps: Bool
+    @State private var hasLoadedExternalAppPayloads = false
+    @State private var hasScannedExternalApps = false
+    @State private var externalAppScanTask: Task<Void, Never>?
+    @State private var externalAppImportStates: [ExternalDictationAppKind: ExternalAppImportState] = [:]
+    @State private var externalAppImportTasks: [ExternalDictationAppKind: Task<Void, Never>] = [:]
+    @State private var externalAppImportAllTask: Task<Void, Never>?
+    @State private var expandedExternalApps: Set<ExternalDictationAppKind> = []
+    @State private var externalAppImportSelections: [ExternalDictationAppKind: ExternalAppImportSelection] = [:]
+    @State private var externalShortcutResolution = ExternalShortcutConflictResolver.Resolution(
+        defaultSelections: [:],
+        conflictsByApp: [:]
+    )
+    @State private var isPresentingGranolaImport = false
     @State private var isModelStillDownloading = false
     @State private var modelReadyBackend: BackendOption?
     @State private var modelDownloadBackend: BackendOption?
@@ -83,12 +104,26 @@ struct OnboardingView: View {
         return NSApplication.shared.applicationIconImage
     }()
 
+    private var hasDetectedExternalApps: Bool {
+        hasLoadedExternalAppPayloads ? !detectedExternalApps.isEmpty : hasPotentialExternalApps
+    }
+
+    private var currentPermissionAdvanceAction: OnboardingFlow.PermissionAdvanceAction {
+        OnboardingFlow.permissionAdvanceAction(
+            for: selectedUseCase,
+            currentStepIndex: currentStepIndex,
+            orderedStepCount: orderedSteps.count,
+            hasCompletedPermissionsStep: hasCompletedPermissionsStep,
+            hadPushToTalkPermissionsAtLaunch: controller.hadPushToTalkPermissionsAtLaunch(for: selectedUseCase)
+        )
+    }
+
     private var orderedSteps: [Int] {
-        OnboardingFlow.orderedSteps(for: selectedUseCase)
+        OnboardingFlow.orderedSteps(for: selectedUseCase, includeImportApps: hasDetectedExternalApps)
     }
 
     private var currentStepIndex: Int {
-        OnboardingFlow.stepIndex(currentStep, for: selectedUseCase)
+        OnboardingFlow.stepIndex(currentStep, for: selectedUseCase, includeImportApps: hasDetectedExternalApps)
     }
 
     private var totalSteps: Int {
@@ -144,9 +179,10 @@ struct OnboardingView: View {
             initialBackend: initialBackend,
             resolvedBackend: sanitizedInitialBackend
         )
-        let effectiveInitialStep = OnboardingFlow.normalizedStep(modelGatedInitialStep, for: initialUseCase)
+        let effectiveInitialStep = OnboardingFlow.initialNormalizedStep(modelGatedInitialStep, for: initialUseCase)
 
         _currentStep = State(initialValue: effectiveInitialStep)
+        _hasPotentialExternalApps = State(initialValue: effectiveInitialStep == OnboardingFlow.Step.importApps.rawValue)
         _hasCompletedPermissionsStep = State(initialValue: OnboardingFlow.hasCompletedPermissionsStep(
             resumingAt: effectiveInitialStep
         ))
@@ -175,6 +211,11 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if shouldShowModelDownloadIndicator && currentStep != Self.dictationTestStep {
+                modelDownloadBanner
+                Divider().background(MuesliTheme.surfaceBorder)
+            }
+
             Group {
                 switch currentStep {
                 case 0: welcomeStep
@@ -184,6 +225,7 @@ struct OnboardingView: View {
                 case 4: dictationTestStep
                 case 5: meetingSummaryStep
                 case 6: calendarAccessStep
+                case 7: importAppsStep
                 default: EmptyView()
                 }
             }
@@ -208,6 +250,7 @@ struct OnboardingView: View {
                         skipButton("Back") {
                             goToPreviousStep()
                         }
+                        .disabled(isAnyExternalAppImportInProgress)
                     }
 
                     primaryButton
@@ -217,20 +260,27 @@ struct OnboardingView: View {
             .padding(.vertical, MuesliTheme.spacing16)
         }
         .background(MuesliTheme.backgroundBase)
-        .preferredColorScheme(.dark)
         .onAppear {
             if analytics == nil { analytics = AnalyticsAttempt(.onboarding) }
             saveProgress(atStep: currentStep)
+            scanExternalAppsIfNeeded()
         }
-        .onDisappear { analytics?.finish(controller.appState.config.hasCompletedOnboarding ? .success : .cancelled); analytics = nil }
+        .onDisappear {
+            micMonitor.stop()
+            cancelExternalAppMigrationTasks()
+            analytics?.finish(controller.appState.config.hasCompletedOnboarding ? .success : .cancelled)
+            analytics = nil
+        }
         .onChange(of: currentStep) { previous, step in
-            if step > previous {
+            let prevIndex = OnboardingFlow.stepIndex(previous, for: selectedUseCase, includeImportApps: hasDetectedExternalApps)
+            let nextIndex = OnboardingFlow.stepIndex(step, for: selectedUseCase, includeImportApps: hasDetectedExternalApps)
+            if nextIndex > prevIndex {
                 let stage: AnalyticsValue
                 switch OnboardingFlow.Step(rawValue: previous) {
                 case .welcome: stage = .welcome
                 case .model: stage = .models
                 case .permissions, .calendarAccess: stage = .permission
-                case .hotkey: stage = .setup
+                case .hotkey, .importApps: stage = .setup
                 case .dictationTest: stage = .capture
                 case .meetingSummary: stage = .generation
                 case nil: stage = .unknown
@@ -247,7 +297,11 @@ struct OnboardingView: View {
                 hasCompletedPermissionsStep = false
             }
             if !orderedSteps.contains(currentStep) {
-                currentStep = OnboardingFlow.normalizedStep(currentStep, for: selectedUseCase)
+                currentStep = OnboardingFlow.normalizedStep(
+                    currentStep,
+                    for: selectedUseCase,
+                    includeImportApps: hasDetectedExternalApps
+                )
             }
             resetModelDownloadForBackendChange()
             saveProgress(atStep: currentStep)
@@ -265,14 +319,21 @@ struct OnboardingView: View {
         .onChange(of: isModelStillDownloading) { _, _ in
             startDictationTestMonitorIfReady()
         }
-        .overlay(alignment: .topTrailing) {
-            if shouldShowModelDownloadIndicator {
-                modelDownloadIndicator
-                    .padding(.top, MuesliTheme.spacing16)
-                    .padding(.trailing, MuesliTheme.spacing16)
-            }
-        }
         .font(MuesliTheme.body())
+        .sheet(isPresented: $isPresentingGranolaImport) {
+            GranolaImportView(
+                controller: controller,
+                onImported: { report in
+                    let summary = ExternalAppMigrationLifecycle.granolaOutcomeSummary(importedCount: report.imported)
+                    MuesliMotion.perform(.easeInOut(duration: 0.2)) {
+                        externalAppImportStates[.granola] = .imported(summary)
+                    }
+                },
+                onRemindLater: {
+                    controller.scheduleGranolaImportReminder()
+                }
+            )
+        }
     }
 
     // MARK: - Primary Button
@@ -293,16 +354,21 @@ struct OnboardingView: View {
                 goToNextStep()
             }
         case 3:
+            let action = currentPermissionAdvanceAction
+            let title = action == .restartForDictationTest
+                ? "Restart & Test"
+                : (currentStepIndex == orderedSteps.count - 1 ? "Finish" : "Continue")
             HStack(spacing: MuesliTheme.spacing12) {
                 skipButton("Set up later") { finishOnboarding(withKey: false) }
-                onboardingButton(currentStepIndex == orderedSteps.count - 1 ? "Finish" : "Continue", enabled: requiredPermissionsGranted) {
+                onboardingButton(title, enabled: requiredPermissionsGranted) {
                     advancePastPermissions()
                 }
             }
         case 4:
+            let hasNextStep = currentStepIndex < orderedSteps.count - 1
             if dictationTestResult != nil {
-                onboardingButton(selectedUseCase.includesMeetings ? "Continue" : "Finish", enabled: true) {
-                    if selectedUseCase.includesMeetings {
+                onboardingButton(hasNextStep ? "Continue" : "Finish", enabled: true) {
+                    if hasNextStep {
                         goToNextStep()
                     } else {
                         finishOnboarding(withKey: false)
@@ -311,14 +377,14 @@ struct OnboardingView: View {
             } else {
                 HStack(spacing: MuesliTheme.spacing12) {
                     skipButton {
-                        if selectedUseCase.includesMeetings {
+                        if hasNextStep {
                             goToNextStep()
                         } else {
                             finishOnboarding(withKey: false)
                         }
                     }
-                    onboardingButton(selectedUseCase.includesMeetings ? "Continue" : "Finish", enabled: false) {
-                        if selectedUseCase.includesMeetings {
+                    onboardingButton(hasNextStep ? "Continue" : "Finish", enabled: false) {
+                        if hasNextStep {
                             goToNextStep()
                         } else {
                             finishOnboarding(withKey: false)
@@ -327,6 +393,26 @@ struct OnboardingView: View {
                 }
             }
         case 5:
+            let hasResolvedEnvironmentKey: Bool = {
+                var previewConfig = appState.config
+                previewConfig.openAIAPIKey = ""
+                previewConfig.anthropicAPIKey = ""
+                previewConfig.geminiAPIKey = ""
+                switch summaryBackend {
+                case .openAI: return !MeetingSummaryClient.resolvedOpenAIAPIKey(config: previewConfig).isEmpty
+                case .anthropic: return !MeetingSummaryClient.resolvedAnthropicAPIKey(config: previewConfig).isEmpty
+                case .gemini: return !MeetingSummaryClient.resolvedGeminiAPIKey(config: previewConfig).isEmpty
+                default: return false
+                }
+            }()
+            let canContinueSummary = OnboardingFlow.canContinueMeetingSummary(
+                backend: summaryBackend,
+                apiKey: apiKey,
+                isChatGPTAuthenticated: appState.isChatGPTAuthenticated || chatGPTSignInDone,
+                isOpenRouterAuthenticated: appState.isOpenRouterAuthenticated || openRouterSignInDone,
+                claudeCodeAuthStatus: claudeCodeAuthStatus,
+                hasResolvedEnvironmentKey: hasResolvedEnvironmentKey
+            )
             HStack(spacing: MuesliTheme.spacing12) {
                 skipButton {
                     if summaryBackend == .claudeCode && claudeCodeAuthStatus != .signedIn {
@@ -334,15 +420,39 @@ struct OnboardingView: View {
                     }
                     goToNextStep()
                 }
-                onboardingButton("Continue", enabled: summaryBackend != .claudeCode || claudeCodeAuthStatus == .signedIn) {
+                onboardingButton("Continue", enabled: canContinueSummary) {
                     goToNextStep()
                 }
             }
         case 6:
+            onboardingButton("Finish", enabled: true) {
+                finishOnboarding(withKey: true)
+            }
+        case 7:
+            let hasNextStep = currentStepIndex < orderedSteps.count - 1
+            let pendingDirect = ExternalAppMigrationLifecycle.pendingDirectImportApps(
+                in: detectedExternalApps,
+                states: externalAppImportStates
+            )
             HStack(spacing: MuesliTheme.spacing12) {
-                skipButton("Not now") { finishOnboarding(withKey: true) }
-                onboardingButton("Finish", enabled: true) {
-                    finishOnboarding(withKey: true)
+                if pendingDirect.count >= 2 {
+                    skipButton("Import all") {
+                        importAllPendingExternalApps()
+                    }
+                    .disabled(isAnyExternalAppImportInProgress)
+                }
+                onboardingButton(
+                    hasNextStep ? "Continue" : "Finish",
+                    enabled: ExternalAppMigrationLifecycle.canNavigate(
+                        states: externalAppImportStates,
+                        isPresentingGuidedImport: isPresentingGranolaImport
+                    )
+                ) {
+                    if hasNextStep {
+                        goToNextStep()
+                    } else {
+                        finishOnboarding(withKey: false)
+                    }
                 }
             }
         default:
@@ -401,64 +511,86 @@ struct OnboardingView: View {
         modelReadyBackend == selectedBackend && !isModelStillDownloading && modelDownloadError == nil
     }
 
-    private var canGoBack: Bool {
-        OnboardingFlow.canGoBack(
-            from: currentStep,
-            useCase: selectedUseCase,
-            dictationTestSucceeded: dictationTestResult != nil
+    private var isAnyExternalAppImportInProgress: Bool {
+        ExternalAppMigrationLifecycle.isAnyImportInProgress(
+            states: externalAppImportStates,
+            isPresentingGuidedImport: isPresentingGranolaImport
         )
     }
 
-    private var modelDownloadIndicator: some View {
-        let progress = modelDownloadProgress.map { min(max($0, 0), 1) }
-        return HStack(spacing: 8) {
-            ZStack {
-                Circle()
-                    .fill(MuesliTheme.surfaceBorder)
-                    .frame(width: 24, height: 24)
+    private var canGoBack: Bool {
+        guard !isAnyExternalAppImportInProgress else { return false }
+        return OnboardingFlow.canGoBack(
+            from: currentStep,
+            useCase: selectedUseCase,
+            dictationTestSucceeded: dictationTestResult != nil,
+            includeImportApps: hasDetectedExternalApps
+        )
+    }
 
-                if isModelPreparingAfterDownload {
+    private var modelDownloadBanner: some View {
+        let progress = modelDownloadProgress.map { min(max($0, 0), 1) }
+        return HStack(spacing: MuesliTheme.spacing8) {
+            ZStack {
+                if modelDownloadError != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.destructiveText)
+                } else if isShowingModelReadyIndicator {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.successText)
+                } else if isModelPreparingAfterDownload {
                     ProgressView()
                         .controlSize(.mini)
-                        .frame(width: 24, height: 24)
                 } else if let progress {
+                    Circle()
+                        .fill(MuesliTheme.surfaceBorder)
                     ModelDownloadProgressShape(progress: progress)
                         .fill(MuesliTheme.accent)
-                        .frame(width: 24, height: 24)
-
-                    Circle()
-                        .stroke(MuesliTheme.accent.opacity(0.7), lineWidth: 1)
-                        .frame(width: 24, height: 24)
                 } else {
                     ProgressView()
                         .controlSize(.mini)
-                        .frame(width: 24, height: 24)
                 }
             }
+            .frame(width: 16, height: 16)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(modelDownloadIndicatorTitle)
-                    .font(MuesliTheme.font(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(modelDownloadError == nil ? MuesliTheme.textSecondary : MuesliTheme.recording)
-                    .lineLimit(1)
-                Text(modelDownloadIndicatorDetail(progress: progress))
-                    .font(MuesliTheme.font(size: 10, weight: .medium, design: .rounded))
-                    .foregroundStyle(MuesliTheme.textTertiary)
-                    .lineLimit(1)
-            }
+            Text(modelDownloadBannerText(progress: progress))
+                .font(MuesliTheme.metadata())
+                .foregroundStyle(
+                    modelDownloadError != nil
+                        ? MuesliTheme.destructiveText
+                        : (isShowingModelReadyIndicator ? MuesliTheme.successText : MuesliTheme.textSecondary)
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(MuesliTheme.backgroundRaised.opacity(0.94))
-        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
-        .overlay(
-            RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
-                .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.28), radius: 12, x: 0, y: 6)
-        .frame(width: 260, alignment: .leading)
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .padding(.horizontal, MuesliTheme.spacing32)
+        .padding(.vertical, MuesliTheme.spacing8)
+        .background(MuesliTheme.backgroundRaised)
+        .transition(.opacity)
         .animation(MuesliMotion.animation(.easeInOut(duration: 0.2), reduceMotion: reduceMotion), value: shouldShowModelDownloadIndicator)
+    }
+
+    private func modelDownloadBannerText(progress: Double?) -> String {
+        if let modelDownloadError {
+            return modelDownloadError
+        }
+        if isShowingModelReadyIndicator {
+            return "\(selectedBackend.label) ready"
+        }
+        if let snapshot = modelDownloadSnapshot {
+            return ModelDownloadDisplayFormatting.indicatorMessage(snapshot, modelName: selectedBackend.label)
+        }
+        if isModelPreparingAfterDownload {
+            return modelDownloadStatus ?? "Preparing \(selectedBackend.label)…"
+        }
+        if let progress {
+            return "Downloading \(selectedBackend.label) · \(Int((progress * 100).rounded()))%"
+        }
+        return modelDownloadStatus ?? "Preparing \(selectedBackend.label)…"
     }
 
     private var modelDownloadIndicatorTitle: String {
@@ -478,25 +610,6 @@ struct OnboardingView: View {
             return "\(selectedBackend.label) ready"
         }
         return "Preparing \(selectedBackend.label)"
-    }
-
-    private func modelDownloadIndicatorDetail(progress: Double?) -> String {
-        if let modelDownloadError {
-            return modelDownloadError
-        }
-        if isShowingModelReadyIndicator {
-            return "Ready to test"
-        }
-        if let snapshot = modelDownloadSnapshot {
-            return modelDownloadSnapshotDetail(snapshot)
-        }
-        if let modelDownloadStatus {
-            return modelDownloadStatus
-        }
-        if let progress {
-            return "\(Int((progress * 100).rounded()))% complete"
-        }
-        return "Downloading..."
     }
 
     private func modelDownloadSnapshotDetail(_ snapshot: ModelDownloadProgress) -> String {
@@ -691,12 +804,12 @@ struct OnboardingView: View {
                 Image(systemName: icon)
                     .font(.system(size: 20, weight: .medium))
                 Text(title)
-                    .font(MuesliTheme.font(size: 12, weight: .semibold))
+                    .font(MuesliTheme.captionMedium())
                 Text(subtitle)
-                    .font(MuesliTheme.font(size: 10))
+                    .font(MuesliTheme.metadata())
                     .foregroundStyle(selected ? MuesliTheme.onAccent : MuesliTheme.textTertiary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.85)
             }
             .foregroundStyle(selected ? MuesliTheme.onAccent : MuesliTheme.textSecondary)
             .frame(width: 132, height: 74)
@@ -792,7 +905,7 @@ struct OnboardingView: View {
                         }
 
                         Text("More models are available after onboarding.")
-                            .font(MuesliTheme.font(size: 11, weight: .medium, design: .rounded))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.textTertiary)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
@@ -863,12 +976,12 @@ struct OnboardingView: View {
                             .foregroundStyle(incompatibilityReason == nil ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
                         if BackendOption.onboardingRecommended.contains(option) {
                             Text("Recommended")
-                                .font(MuesliTheme.font(size: 9, weight: .semibold))
+                                .font(MuesliTheme.font(size: 11, weight: .semibold))
                                 .foregroundStyle(MuesliTheme.onAccent)
-                                .padding(.horizontal, 5)
+                                .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
                                 .background(MuesliTheme.accent)
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
                         }
                         Text(option.sizeLabel)
                             .font(MuesliTheme.caption())
@@ -1019,30 +1132,13 @@ struct OnboardingView: View {
                         Text(permissionButtonTitle(for: step.name, isConfirmingGrant: isConfirmingGrant))
                             .font(MuesliTheme.font(size: 14, weight: .semibold))
                     }
-                    // The disabled "Granted" confirmation keeps its success fill, so this
-                    // button retains its own chrome rather than the shared disabled style.
-                    .foregroundStyle(isConfirmingGrant ? MuesliTheme.onSuccess : MuesliTheme.onAccent)
                     .padding(.horizontal, MuesliTheme.spacing24)
                     .padding(.vertical, MuesliTheme.spacing12)
-                    .background(isConfirmingGrant ? MuesliTheme.success : MuesliTheme.accent)
-                    .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
                 }
-                .buttonStyle(.plain)
-                .disabled(isConfirmingGrant || isWaitingForNativePermissionPrompt(step.name))
+                .buttonStyle(.muesli(isConfirmingGrant ? .success : .primary))
+                .allowsHitTesting(!isConfirmingGrant)
+                .disabled(isWaitingForNativePermissionPrompt(step.name))
                 .animation(MuesliMotion.animation(.easeInOut(duration: 0.2), reduceMotion: reduceMotion), value: isConfirmingGrant)
-
-                // Progress dots
-                HStack(spacing: 6) {
-                    ForEach(0..<total, id: \.self) { i in
-                        Circle()
-                            .fill(progressDotColor(
-                                index: i,
-                                currentIndex: displayIndex,
-                                isConfirmingGrant: isConfirmingGrant
-                            ))
-                            .frame(width: 8, height: 8)
-                    }
-                }
 
                 if step.name == "System Audio" {
                     Button(!systemAudioPermission.isChecking ? "Check again" : "Checking…") {
@@ -1054,17 +1150,18 @@ struct OnboardingView: View {
                     .font(MuesliTheme.caption())
                     .foregroundStyle(MuesliTheme.textSecondary)
                     .multilineTextAlignment(.center)
+                    .padding(.horizontal, MuesliTheme.spacing32)
 
                 if isWaitingForNativePermissionPrompt(step.name) {
                     Text("Respond to the macOS permission prompt")
-                        .font(MuesliTheme.font(size: 11))
+                        .font(MuesliTheme.metadata())
                         .foregroundStyle(MuesliTheme.textTertiary)
                 } else {
                     Button {
                         openSystemSettingsForPermission(at: displayIndex)
                     } label: {
                         Text("Not seeing a prompt? Open System Settings")
-                            .font(MuesliTheme.font(size: 11))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.accentText)
                     }
                     .buttonStyle(.plain)
@@ -1075,7 +1172,7 @@ struct OnboardingView: View {
                         openApplicationsFolder()
                     } label: {
                         Text("Need to add muesli manually? Open Applications")
-                            .font(MuesliTheme.font(size: 11))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.textTertiary)
                     }
                     .buttonStyle(.plain)
@@ -1087,9 +1184,9 @@ struct OnboardingView: View {
                     } label: {
                         VStack(spacing: 2) {
                             Text("Use Voice Notes instead")
-                                .font(MuesliTheme.font(size: 12, weight: .semibold))
+                                .font(MuesliTheme.captionMedium())
                             Text("Keeps the hotkey, skips paste permission")
-                                .font(MuesliTheme.font(size: 10, weight: .medium))
+                                .font(MuesliTheme.metadata())
                                 .foregroundStyle(MuesliTheme.textTertiary)
                         }
                         .foregroundStyle(MuesliTheme.textSecondary)
@@ -1101,6 +1198,7 @@ struct OnboardingView: View {
                 }
             } else {
                 // All granted
+                let needsRestart = currentPermissionAdvanceAction == .restartForDictationTest
                 VStack(spacing: MuesliTheme.spacing8) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 48))
@@ -1109,6 +1207,13 @@ struct OnboardingView: View {
                     Text("All permissions granted")
                         .font(MuesliTheme.title1())
                         .foregroundStyle(MuesliTheme.textPrimary)
+
+                    if needsRestart {
+                        Text("Restart muesli to apply permissions and test your shortcut.")
+                            .font(MuesliTheme.body())
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
             }
 
@@ -1174,7 +1279,11 @@ struct OnboardingView: View {
         recentlyGrantedPermissionName = nil
         controller.dismissSystemPermissionGuide()
         selectedUseCase = selectedUseCase.replacingDictationWithVoiceNotes
-        currentStep = OnboardingFlow.normalizedStep(currentStep, for: selectedUseCase)
+        currentStep = OnboardingFlow.normalizedStep(
+            currentStep,
+            for: selectedUseCase,
+            includeImportApps: hasDetectedExternalApps
+        )
         saveProgress(atStep: currentStep)
     }
 
@@ -1188,16 +1297,6 @@ struct OnboardingView: View {
         case "System Audio", "Screen Recording", "Screen & System Audio": return "Privacy_ScreenCapture"
         default: return "Privacy_Microphone"
         }
-    }
-
-    private func progressDotColor(index: Int, currentIndex: Int, isConfirmingGrant: Bool) -> Color {
-        if index < currentIndex || (isConfirmingGrant && index == currentIndex) {
-            return MuesliTheme.success
-        }
-        if index == currentIndex {
-            return MuesliTheme.accent
-        }
-        return MuesliTheme.surfaceBorder
     }
 
     private func permissionRow(icon: String, name: String, description: String, granted: Bool, action: @escaping () -> Void) -> some View {
@@ -1269,11 +1368,13 @@ struct OnboardingView: View {
     }
 
     private func schedulePermissionAdvanceIfReady() {
+        let requiresRestart = currentPermissionAdvanceAction == .restartForDictationTest
         guard OnboardingFlow.shouldSchedulePermissionAdvance(
             currentStep: currentStep,
             requiredPermissionsGranted: requiredPermissionsGranted,
             hasCompletedPermissionsStep: hasCompletedPermissionsStep,
-            hasScheduledTask: permissionAdvanceTask != nil
+            hasScheduledTask: permissionAdvanceTask != nil,
+            requiresRestart: requiresRestart
         ) else { return }
 
         let generation = UUID()
@@ -1302,19 +1403,15 @@ struct OnboardingView: View {
     private func advancePastPermissions() {
         cancelScheduledPermissionAdvance()
         controller.dismissSystemPermissionGuide()
-        let action = OnboardingFlow.permissionAdvanceAction(
-            for: selectedUseCase,
-            currentStepIndex: currentStepIndex,
-            orderedStepCount: orderedSteps.count,
-            hasCompletedPermissionsStep: hasCompletedPermissionsStep
-        )
-        hasCompletedPermissionsStep = true
+        let action = currentPermissionAdvanceAction
         switch action {
         case .restartForDictationTest:
             saveProgressAndRestart()
         case .finish:
+            hasCompletedPermissionsStep = true
             finishOnboarding(withKey: false)
         case .next:
+            hasCompletedPermissionsStep = true
             goToNextStep()
         }
     }
@@ -1423,11 +1520,11 @@ struct OnboardingView: View {
     }
 
     private func saveProgressAndRestart() {
-        controller.confirmPermissionRestart(onboarding: true, beforeRestart: {
-            saveProgress(atStep: Self.dictationTestStep)
-        }, onLater: {
+        saveProgress(atStep: Self.dictationTestStep)
+        controller.relaunchApp {
             hasCompletedPermissionsStep = false
-        })
+            saveProgress(atStep: Self.permissionsStep)
+        }
     }
 
     private func openSystemSettingsForPermission(at permissionIndex: Int) {
@@ -1476,6 +1573,14 @@ struct OnboardingView: View {
 
     // MARK: - Step 5: Dictation Test
 
+    private var selectedDictationAudioDeviceID: AudioObjectID? {
+        controller.preferredDictationPreviewInputDeviceID()
+    }
+
+    private func startPassiveMicPreview() {
+        micMonitor.startPassivePreview(deviceID: selectedDictationAudioDeviceID)
+    }
+
     private var dictationTestStep: some View {
         VStack(spacing: MuesliTheme.spacing24) {
             Spacer()
@@ -1492,7 +1597,7 @@ struct OnboardingView: View {
 
                 if isSelectedModelReadyForDictationTest {
                     Text("Try saying: \"testing this one out\"")
-                        .font(MuesliTheme.font(size: 13, weight: .medium, design: .rounded))
+                        .font(MuesliTheme.callout())
                         .foregroundStyle(MuesliTheme.accentText)
                         .padding(.top, 2)
                 }
@@ -1504,10 +1609,10 @@ struct OnboardingView: View {
                         IndeterminatePreparationBar()
                             .frame(width: 260, height: 7)
                         Text(modelDownloadStatus ?? "Preparing \(selectedBackend.label)...")
-                            .font(MuesliTheme.font(size: 11, weight: .medium, design: .rounded))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.textTertiary)
                         Text("This usually takes 20-60 seconds the first time.")
-                            .font(MuesliTheme.font(size: 10, weight: .medium, design: .rounded))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.textTertiary)
                         RotatingPreparationHint(messages: modelPreparationHints)
                             .padding(.top, 2)
@@ -1515,13 +1620,13 @@ struct OnboardingView: View {
                         ProgressView(value: modelDownloadProgress, total: 1.0)
                             .frame(width: 260)
                         Text(modelDownloadStatus ?? "\(Int((modelDownloadProgress * 100).rounded()))% complete")
-                            .font(MuesliTheme.font(size: 11, weight: .medium, design: .rounded))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.textTertiary)
                     } else {
                         ProgressView()
                             .controlSize(.regular)
                         Text(modelDownloadStatus ?? "Preparing \(selectedBackend.label)...")
-                            .font(MuesliTheme.font(size: 11, weight: .medium, design: .rounded))
+                            .font(MuesliTheme.metadata())
                             .foregroundStyle(MuesliTheme.textTertiary)
                     }
                     Text("The dictation test is disabled until download and warmup complete.")
@@ -1532,7 +1637,7 @@ struct OnboardingView: View {
                     if let modelDownloadError {
                         Text(modelDownloadError)
                             .font(MuesliTheme.captionMedium())
-                            .foregroundStyle(.red)
+                            .foregroundStyle(MuesliTheme.destructiveText)
                             .lineLimit(2)
 
                         Button("Retry Download") {
@@ -1541,24 +1646,71 @@ struct OnboardingView: View {
                             ensureModelDownloadStarted()
                         }
                         .buttonStyle(.plain)
-                        .font(MuesliTheme.font(size: 12, weight: .medium))
+                        .font(MuesliTheme.captionMedium())
                         .foregroundStyle(MuesliTheme.accentText)
                     }
                 }
             } else {
-                VStack(spacing: MuesliTheme.spacing16) {
-                    Text(dictationTestResult ?? "Your transcription will appear here...")
-                        .font(dictationTestResult != nil ? .system(size: 14, design: .monospaced) : MuesliTheme.font(size: 13, design: .rounded))
-                        .foregroundStyle(dictationTestResult != nil ? MuesliTheme.textPrimary : MuesliTheme.textTertiary)
-                        .italic(dictationTestResult == nil)
-                        .frame(maxWidth: 400, minHeight: 60, alignment: .topLeading)
-                        .padding(MuesliTheme.spacing16)
+                let activeMicName: String = {
+                    if let resolvedID = selectedDictationAudioDeviceID,
+                       let matched = audioInputDevices.first(where: { $0.deviceID == resolvedID }) {
+                        return matched.name
+                    }
+                    if let uid = appState.config.dictationInputDeviceUID,
+                       let matched = audioInputDevices.first(where: { $0.uid == uid }) {
+                        return matched.name
+                    }
+                    return "System Default"
+                }()
+                VStack(spacing: MuesliTheme.spacing12) {
+                    HStack(alignment: .center, spacing: MuesliTheme.spacing12) {
+                        OnboardingMicReceptionIndicator(
+                            level: micMonitor.level,
+                            peakLevel: micMonitor.peakLevel,
+                            hasDetectedSignal: micMonitor.hasDetectedSignal,
+                            isRecording: isDictationTesting,
+                            startupFailed: micMonitor.startupFailed,
+                            activeDeviceName: activeMicName
+                        )
+
+                        ZStack(alignment: .topLeading) {
+                            OnboardingDictationTestEditor(text: $dictationTestDraft)
+                                .frame(maxWidth: 372, minHeight: 92, maxHeight: 112)
+
+                            if dictationTestDraft.isEmpty {
+                                Text("Your transcription will appear here...")
+                                    .font(MuesliTheme.reading())
+                                    .foregroundStyle(MuesliTheme.textTertiary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .frame(maxWidth: 372)
                         .background(MuesliTheme.backgroundRaised)
                         .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
                         .overlay(
                             RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
                                 .strokeBorder(dictationTestResult != nil ? MuesliTheme.success.opacity(0.5) : MuesliTheme.surfaceBorder, lineWidth: 1)
+                                .allowsHitTesting(false)
                         )
+                    }
+
+                    OnboardingMicDeviceSelector(
+                        devices: audioInputDevices,
+                        selectedDeviceUID: appState.config.dictationInputDeviceUID,
+                        onSelectDevice: { uid in
+                            Task { @MainActor in
+                                audioInputDevices = await controller.refreshDictationInputDevices()
+                                guard await controller.applySettingFromUI("dictation_microphone", value: uid ?? "automatic") else {
+                                    return
+                                }
+                                if !isDictationTesting, currentStep == Self.dictationTestStep {
+                                    micMonitor.restartPassivePreview(deviceID: selectedDictationAudioDeviceID)
+                                }
+                            }
+                        }
+                    )
 
                     if dictationTestResult == nil {
                         HStack(spacing: MuesliTheme.spacing12) {
@@ -1574,17 +1726,17 @@ struct OnboardingView: View {
                     if let dictationTestError {
                         Text(dictationTestError)
                             .font(MuesliTheme.captionMedium())
-                            .foregroundStyle(.red)
+                            .foregroundStyle(MuesliTheme.destructiveText)
                             .lineLimit(2)
                     }
 
                     if dictationTestResult != nil {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(MuesliTheme.success)
+                                .foregroundStyle(MuesliTheme.successText)
                             Text("Dictation is working!")
                                 .font(MuesliTheme.body())
-                                .foregroundStyle(MuesliTheme.success)
+                                .foregroundStyle(MuesliTheme.successText)
                         }
                     }
                 }
@@ -1595,31 +1747,59 @@ struct OnboardingView: View {
         .frame(maxWidth: .infinity)
         .onAppear {
             ensureModelDownloadStarted()
+            scanExternalAppsIfNeeded()
+            audioInputDevices = controller.cachedDictationInputDevices()
+            Task { @MainActor in
+                audioInputDevices = await controller.refreshDictationInputDevices()
+                if isSelectedModelReadyForDictationTest,
+                   !isDictationTesting,
+                   currentStep == Self.dictationTestStep,
+                   micMonitor.activePassiveDeviceID != selectedDictationAudioDeviceID {
+                    micMonitor.restartPassivePreview(deviceID: selectedDictationAudioDeviceID)
+                }
+            }
+            if isSelectedModelReadyForDictationTest {
+                startPassiveMicPreview()
+            }
             controller.dictationTestBackend = selectedBackend
             controller.dictationTestCohereLanguage = selectedCohereLanguage
             controller.dictationTestRecordingStarted = {
                 withAnimation { isDictationTesting = true }
                 dictationTestError = nil
+                micMonitor.switchToActiveDictation { [controller] in
+                    controller.currentDictationPower()
+                }
             }
             controller.dictationTestRecordingStopped = {
                 withAnimation { isDictationTesting = false }
+                micMonitor.switchToPassivePreview(deviceID: selectedDictationAudioDeviceID)
             }
             controller.dictationTestCallback = { text in
                 if text.isEmpty {
                     dictationTestError = "No speech detected. Try again."
                 } else {
-                    withAnimation { dictationTestResult = text }
-                    advanceAfterSuccessfulDictationTest(text: text)
+                    withAnimation {
+                        dictationTestResult = text
+                        dictationTestDraft = text
+                    }
                 }
                 isDictationTesting = false
+                micMonitor.switchToPassivePreview(deviceID: selectedDictationAudioDeviceID)
             }
             controller.dictationTestFailureCallback = { message in
                 dictationTestError = message
                 isDictationTesting = false
+                micMonitor.switchToPassivePreview(deviceID: selectedDictationAudioDeviceID)
             }
             startDictationTestMonitorIfReady()
         }
+        .onChange(of: isSelectedModelReadyForDictationTest) { _, ready in
+            if ready, currentStep == Self.dictationTestStep, !isDictationTesting {
+                startPassiveMicPreview()
+            }
+        }
         .onDisappear {
+            micMonitor.stop()
             // Cancel any in-flight recording before clearing callbacks to prevent
             // the transcription Task from falling through to the production paste path
             controller.cancelTestDictation()
@@ -1631,6 +1811,517 @@ struct OnboardingView: View {
             }
             isDictationTestMonitorActive = false
         }
+    }
+
+    // MARK: - Step 5b: Import from Existing Apps
+
+    private var importAppsStep: some View {
+        VStack(spacing: MuesliTheme.spacing16) {
+            VStack(spacing: MuesliTheme.spacing8) {
+                Text("Bring your setup over")
+                    .font(MuesliTheme.title1())
+                    .foregroundStyle(MuesliTheme.textPrimary)
+
+                Text("We found other dictation and meeting apps on this Mac.\nImport your dictionary, shortcuts, and meetings directly.")
+                    .font(MuesliTheme.body())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.top, MuesliTheme.spacing24)
+
+            if !hasLoadedExternalAppPayloads && detectedExternalApps.isEmpty {
+                Spacer()
+                ProgressView("Checking installed apps…")
+                    .font(MuesliTheme.caption())
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(spacing: MuesliTheme.spacing12) {
+                        ForEach(detectedExternalApps) { app in
+                            externalAppImportCard(app)
+                        }
+                    }
+                    .padding(.horizontal, MuesliTheme.spacing32)
+                }
+            }
+
+            Text("Reads local app data on this Mac only. Your other apps are not modified.")
+                .font(MuesliTheme.metadata())
+                .foregroundStyle(MuesliTheme.textTertiary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, MuesliTheme.spacing32)
+                .padding(.bottom, MuesliTheme.spacing8)
+        }
+        .frame(maxWidth: .infinity)
+        .onAppear {
+            refreshExternalAppsKeepingActiveStates()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard currentStep == OnboardingFlow.Step.importApps.rawValue,
+                  !isAnyExternalAppImportInProgress else { return }
+            refreshExternalAppsKeepingActiveStates()
+        }
+    }
+
+    private func externalAppImportCard(_ app: DetectedExternalApp) -> some View {
+        let state = externalAppImportStates[app.kind] ?? .idle
+        let icon = ExternalAppIconCache.icon(for: app)
+        let selection = externalAppImportSelections[app.kind] ?? ExternalAppImportSelection()
+        let directPayload = app.directPayload
+        let totalItems = directPayload.map { selection.totalItemCount(in: $0) } ?? 0
+        let selectedItems = directPayload.map { selection.selectedItemCount(in: $0) } ?? 0
+        let conflictCount = externalShortcutResolution.reviewableConflictCount(for: app.kind)
+        let canExpand = directPayload?.hasImportableData == true && totalItems > 0 && !state.isImported
+        let isExpanded = canExpand && expandedExternalApps.contains(app.kind)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: MuesliTheme.spacing12) {
+                Group {
+                    if let icon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                    } else {
+                        Image(systemName: app.kind.fallbackSymbolName)
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(MuesliTheme.accentText)
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(app.kind.displayName)
+                            .font(MuesliTheme.headline())
+                            .foregroundStyle(MuesliTheme.textPrimary)
+
+                        if canExpand {
+                            Button {
+                                MuesliMotion.perform(.easeInOut(duration: 0.18)) {
+                                    if expandedExternalApps.contains(app.kind) {
+                                        expandedExternalApps.remove(app.kind)
+                                    } else {
+                                        expandedExternalApps.insert(app.kind)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(isExpanded ? "Hide items" : "Review")
+                                        .font(MuesliTheme.metadata())
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundStyle(MuesliTheme.accentText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.muesli(.quiet))
+                            .disabled(state.isImporting)
+                            .accessibilityLabel(isExpanded ? "Hide detected items for \(app.kind.displayName)" : "Review detected items for \(app.kind.displayName)")
+                        }
+                    }
+
+                    switch state {
+                    case .idle:
+                        if let directPayload, directPayload.hasImportableData, selectedItems < totalItems {
+                            let conflictSuffix = conflictCount > 0 ? " · \(conflictCount) \(conflictCount == 1 ? "conflict" : "conflicts") to review" : ""
+                            Text("\(selectedItems) of \(totalItems) selected\(conflictSuffix)")
+                                .font(MuesliTheme.caption())
+                                .foregroundStyle(MuesliTheme.textSecondary)
+                        } else {
+                            Text(app.detailText(conflictCount: conflictCount))
+                                .font(MuesliTheme.caption())
+                                .foregroundStyle(MuesliTheme.textSecondary)
+                        }
+                    case .importing:
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Importing from \(app.kind.displayName)…")
+                                .font(MuesliTheme.caption())
+                                .foregroundStyle(MuesliTheme.textSecondary)
+                        }
+                    case .imported(let summary):
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(summary)
+                                .font(MuesliTheme.captionMedium())
+                        }
+                        .foregroundStyle(MuesliTheme.successText)
+                    case .failed(let message):
+                        Text(message)
+                            .font(MuesliTheme.caption())
+                            .foregroundStyle(MuesliTheme.destructiveText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: MuesliTheme.spacing8)
+
+                switch state {
+                case .importing:
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(.horizontal, MuesliTheme.spacing12)
+                case .imported:
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.successText)
+                        .padding(.horizontal, MuesliTheme.spacing8)
+                        .accessibilityLabel("Imported")
+                case .idle, .failed:
+                    if app.hasDirectImportableData {
+                        Button {
+                            startDirectImport(for: app)
+                        } label: {
+                            Text(state == .idle ? "Import" : "Retry")
+                                .font(MuesliTheme.font(size: 13, weight: .medium))
+                                .padding(.horizontal, MuesliTheme.spacing12)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.muesli(.primary))
+                        .disabled(!ExternalAppMigrationLifecycle.canStartImport(state: state) || selectedItems == 0)
+                    } else if app.supportsGuidedMeetingImport {
+                        Button {
+                            isPresentingGranolaImport = true
+                        } label: {
+                            Text("Import meetings…")
+                                .font(MuesliTheme.font(size: 13, weight: .medium))
+                                .padding(.horizontal, MuesliTheme.spacing12)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.muesli(.secondary))
+                        .disabled(isAnyExternalAppImportInProgress)
+                    }
+                }
+            }
+            .padding(MuesliTheme.spacing12)
+
+            if isExpanded, let directPayload {
+                Divider().background(MuesliTheme.surfaceBorder)
+                externalAppImportDetails(
+                    app: app,
+                    payload: directPayload,
+                    selection: selection,
+                    disabled: state.isImporting
+                )
+            }
+        }
+        .background(MuesliTheme.backgroundRaised)
+        .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium))
+        .overlay(
+            RoundedRectangle(cornerRadius: MuesliTheme.cornerMedium)
+                .strokeBorder(borderColor(for: state), lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func externalAppImportDetails(
+        app: DetectedExternalApp,
+        payload: ExternalAppImportPayload,
+        selection: ExternalAppImportSelection,
+        disabled: Bool
+    ) -> some View {
+        let shortcuts = payload.words.filter { $0.kind == .shortcut }
+        let vocabulary = payload.words.filter { $0.kind == .vocabulary }
+        let totalCount = selection.totalItemCount(in: payload)
+        let selectedCount = selection.selectedItemCount(in: payload)
+
+        return VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack {
+                Text("\(selectedCount) of \(totalCount) selected")
+                    .font(MuesliTheme.metadata())
+                    .foregroundStyle(MuesliTheme.textTertiary)
+                Spacer()
+                Button(selectedCount == totalCount ? "Deselect all" : "Select all") {
+                    var updated = externalAppImportSelections[app.kind] ?? ExternalAppImportSelection()
+                    if selectedCount == totalCount {
+                        updated.deselectAll(in: payload)
+                        externalAppImportSelections[app.kind] = updated
+                    } else {
+                        updated.selectAll()
+                        externalAppImportSelections[app.kind] = updated
+                        for word in shortcuts {
+                            ExternalShortcutConflictResolver.enforceMutualExclusion(
+                                selecting: word,
+                                in: app.kind,
+                                apps: detectedExternalApps,
+                                selections: &externalAppImportSelections
+                            )
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(MuesliTheme.metadata())
+                .foregroundStyle(MuesliTheme.accentText)
+                .disabled(disabled)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+                    if !shortcuts.isEmpty {
+                        externalImportSectionHeading("Shortcuts (\(shortcuts.count))")
+                        ForEach(shortcuts) { word in
+                            let conflict = externalShortcutResolution.conflict(for: word, in: app.kind)
+                            externalImportChecklistRow(
+                                title: word.word,
+                                detail: word.replacement.map { "→ \($0)" },
+                                conflict: conflict,
+                                selected: selection.isWordSelected(word),
+                                disabled: disabled
+                            ) {
+                                var updated = externalAppImportSelections[app.kind] ?? ExternalAppImportSelection()
+                                let willSelect = !updated.isWordSelected(word)
+                                updated.setWord(word, selected: willSelect)
+                                externalAppImportSelections[app.kind] = updated
+                                if willSelect {
+                                    ExternalShortcutConflictResolver.enforceMutualExclusion(
+                                        selecting: word,
+                                        in: app.kind,
+                                        apps: detectedExternalApps,
+                                        selections: &externalAppImportSelections
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if !vocabulary.isEmpty {
+                        externalImportSectionHeading("Dictionary words (\(vocabulary.count))")
+                        ForEach(vocabulary) { word in
+                            let aliasDetail = word.aliases.isEmpty ? nil : "Also heard as \(word.aliases.joined(separator: ", "))"
+                            externalImportChecklistRow(
+                                title: word.targetWord,
+                                detail: aliasDetail,
+                                conflict: nil,
+                                selected: selection.isWordSelected(word),
+                                disabled: disabled
+                            ) {
+                                var updated = externalAppImportSelections[app.kind] ?? ExternalAppImportSelection()
+                                updated.toggleWord(word)
+                                externalAppImportSelections[app.kind] = updated
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 168)
+        }
+        .padding(.horizontal, MuesliTheme.spacing12)
+        .padding(.vertical, MuesliTheme.spacing8)
+    }
+
+    private func externalImportSectionHeading(_ title: String) -> some View {
+        Text(title)
+            .font(MuesliTheme.font(size: 11, weight: .semibold))
+            .foregroundStyle(MuesliTheme.textTertiary)
+            .padding(.top, 2)
+    }
+
+    private func externalImportChecklistRow(
+        title: String,
+        detail: String?,
+        conflict: ExternalShortcutConflict?,
+        selected: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: MuesliTheme.spacing8) {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(selected ? MuesliTheme.accentText : MuesliTheme.textTertiary)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textPrimary)
+                        .lineLimit(1)
+                    if let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(MuesliTheme.metadata())
+                            .foregroundStyle(MuesliTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    if let conflict {
+                        let isWarning: Bool = {
+                            switch conflict {
+                            case .existingMuesliShortcut, .otherAppShortcut: return true
+                            case .alreadyInMuesli, .duplicateInOtherApp: return false
+                            }
+                        }()
+                        Text(conflict.badgeText)
+                            .font(isWarning ? MuesliTheme.caption() : MuesliTheme.metadata())
+                            .foregroundStyle(isWarning ? MuesliTheme.warningText : MuesliTheme.textTertiary)
+                            .lineLimit(2)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func borderColor(for state: ExternalAppImportState) -> Color {
+        switch state {
+        case .imported:
+            return MuesliTheme.success.opacity(0.45)
+        case .failed:
+            return MuesliTheme.destructiveText.opacity(0.45)
+        case .idle, .importing:
+            return MuesliTheme.surfaceBorder
+        }
+    }
+
+    private func startDirectImport(for app: DetectedExternalApp) {
+        let currentState = externalAppImportStates[app.kind] ?? .idle
+        guard ExternalAppMigrationLifecycle.canStartImport(state: currentState) else { return }
+
+        externalAppImportTasks[app.kind]?.cancel()
+        externalAppImportTasks[app.kind] = Task {
+            await performDirectImport(for: app)
+        }
+    }
+
+    @MainActor
+    private func performDirectImport(for app: DetectedExternalApp) async {
+        let currentState = externalAppImportStates[app.kind] ?? .idle
+        guard ExternalAppMigrationLifecycle.canStartImport(state: currentState) else { return }
+        let selection = externalAppImportSelections[app.kind] ?? ExternalAppImportSelection()
+
+        externalAppImportStates[app.kind] = .importing
+        defer {
+            externalAppImportTasks[app.kind] = nil
+        }
+
+        do {
+            let freshPayload = try await Task.detached(priority: .userInitiated) {
+                try ExternalAppMigrationDiscovery.loadFreshPayload(for: app)
+            }.value
+            try Task.checkCancellation()
+            let filteredPayload = selection.filtering(freshPayload, reviewedWords: app.directPayload?.words)
+            guard !hasFinishedOnboarding else { return }
+            let outcome = controller.applyExternalAppImport(filteredPayload)
+            MuesliMotion.perform(.easeInOut(duration: 0.2)) {
+                expandedExternalApps.remove(app.kind)
+                externalAppImportStates[app.kind] = .imported(outcome.summaryText)
+                recomputeExternalShortcutConflicts(preservingCustomSelections: true)
+            }
+        } catch is CancellationError {
+            if externalAppImportStates[app.kind] == .importing {
+                externalAppImportStates[app.kind] = .idle
+            }
+        } catch {
+            guard !hasFinishedOnboarding else { return }
+            MuesliMotion.perform(.easeInOut(duration: 0.2)) {
+                externalAppImportStates[app.kind] = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func importAllPendingExternalApps() {
+        guard !isAnyExternalAppImportInProgress else { return }
+        let pending = ExternalAppMigrationLifecycle.pendingDirectImportApps(
+            in: detectedExternalApps,
+            states: externalAppImportStates
+        )
+        externalAppImportAllTask?.cancel()
+        externalAppImportAllTask = Task { @MainActor in
+            defer { externalAppImportAllTask = nil }
+            for app in pending {
+                guard !Task.isCancelled, !hasFinishedOnboarding else { return }
+                let selection = externalAppImportSelections[app.kind] ?? ExternalAppImportSelection()
+                if let payload = app.directPayload, selection.selectedItemCount(in: payload) > 0 {
+                    await performDirectImport(for: app)
+                }
+            }
+        }
+    }
+
+    private func scanExternalAppsIfNeeded() {
+        guard !hasScannedExternalApps else { return }
+        hasScannedExternalApps = true
+        if currentStep == OnboardingFlow.Step.importApps.rawValue {
+            refreshExternalAppsKeepingActiveStates()
+            return
+        }
+        externalAppScanTask?.cancel()
+        externalAppScanTask = Task {
+            let hasApps = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.hasPotentialImportableApps()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !hasFinishedOnboarding, !hasLoadedExternalAppPayloads else { return }
+                hasPotentialExternalApps = hasApps
+            }
+        }
+    }
+
+    private func refreshExternalAppsKeepingActiveStates() {
+        externalAppScanTask?.cancel()
+        externalAppScanTask = Task {
+            let found = await Task.detached(priority: .utility) {
+                ExternalAppMigrationDiscovery.detectInstalledApps()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !hasFinishedOnboarding else { return }
+                detectedExternalApps = found
+                hasPotentialExternalApps = !found.isEmpty
+                hasLoadedExternalAppPayloads = true
+                recomputeExternalShortcutConflicts(preservingCustomSelections: true)
+                if found.isEmpty, currentStep == OnboardingFlow.Step.importApps.rawValue {
+                    let fallback = OnboardingFlow.normalizedStep(
+                        currentStep,
+                        for: selectedUseCase,
+                        includeImportApps: false
+                    )
+                    if fallback == Self.dictationTestStep && dictationTestResult != nil {
+                        finishOnboarding(withKey: false)
+                    } else {
+                        currentStep = fallback
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func recomputeExternalShortcutConflicts(preservingCustomSelections: Bool) {
+        let resolution = ExternalShortcutConflictResolver.resolve(
+            apps: detectedExternalApps,
+            existingWords: appState.config.customWords
+        )
+        externalShortcutResolution = resolution
+        for app in detectedExternalApps {
+            if !preservingCustomSelections || externalAppImportSelections[app.kind] == nil {
+                externalAppImportSelections[app.kind] = resolution.defaultSelections[app.kind] ?? ExternalAppImportSelection()
+            }
+        }
+    }
+
+    private func cancelExternalAppMigrationTasks() {
+        externalAppScanTask?.cancel()
+        externalAppScanTask = nil
+        externalAppImportAllTask?.cancel()
+        externalAppImportAllTask = nil
+        for (_, task) in externalAppImportTasks {
+            task.cancel()
+        }
+        externalAppImportTasks.removeAll()
     }
 
     // MARK: - Step 6: Meeting Summaries
@@ -1653,7 +2344,7 @@ struct OnboardingView: View {
                     .multilineTextAlignment(.center)
             }
 
-            HStack(spacing: 0) {
+            HStack(spacing: 2) {
                 providerTab("ChatGPT", selected: summaryBackend == .chatGPT) {
                     summaryBackend = .chatGPT
                     apiKey = ""
@@ -1664,6 +2355,10 @@ struct OnboardingView: View {
                 }
                 providerTab("Anthropic", selected: summaryBackend == .anthropic) {
                     summaryBackend = .anthropic
+                    apiKey = ""
+                }
+                providerTab("Gemini", selected: summaryBackend == .gemini) {
+                    summaryBackend = .gemini
                     apiKey = ""
                 }
                 if ClaudeCodeSummarizer.executableURL(configuredPath: appState.config.claudeCodeExecutablePath) != nil {
@@ -1681,13 +2376,14 @@ struct OnboardingView: View {
                     apiKey = ""
                 }
             }
+            .padding(2)
             .background(MuesliTheme.backgroundRaised)
             .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
             .overlay(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
                     .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
             )
-            .frame(width: ClaudeCodeSummarizer.executableURL(configuredPath: appState.config.claudeCodeExecutablePath) == nil ? 400 : 480)
+            .fixedSize(horizontal: true, vertical: false)
 
             if summaryBackend == .chatGPT {
                 Text("Use your ChatGPT Plus or Pro subscription.")
@@ -1759,7 +2455,7 @@ struct OnboardingView: View {
                         switch claudeCodeAuthStatus {
                         case .signedIn:
                             Label("Claude Code is signed in and ready", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(MuesliTheme.success)
+                                .foregroundStyle(MuesliTheme.successText)
                         case .signedOut:
                             if isWaitingForClaudeCodeSignIn {
                                 HStack(spacing: 6) {
@@ -1784,7 +2480,7 @@ struct OnboardingView: View {
                     }
                     if let claudeCodeSignInError {
                         Text(claudeCodeSignInError)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(MuesliTheme.destructiveText)
                             .multilineTextAlignment(.center)
                     }
                 }
@@ -1820,8 +2516,8 @@ struct OnboardingView: View {
                             .fill(MuesliTheme.success)
                             .frame(width: 6, height: 6)
                         Text("No authentication required")
-                            .font(MuesliTheme.font(size: 11))
-                            .foregroundStyle(MuesliTheme.success)
+                            .font(MuesliTheme.metadata())
+                            .foregroundStyle(MuesliTheme.successText)
                     }
                 }
             } else if summaryBackend == .openRouter {
@@ -1906,6 +2602,10 @@ struct OnboardingView: View {
                         Text("Use an Anthropic API key for Claude meeting summaries. This is separate from Claude Code sign-in.")
                             .font(MuesliTheme.caption())
                             .foregroundStyle(MuesliTheme.textSecondary)
+                    } else if summaryBackend == .gemini {
+                        Text("Use a Gemini API key from Google AI Studio for meeting summaries and optional Gemini dictation.")
+                            .font(MuesliTheme.caption())
+                            .foregroundStyle(MuesliTheme.textSecondary)
                     }
                     Text("API Key")
                         .font(MuesliTheme.caption())
@@ -1913,7 +2613,9 @@ struct OnboardingView: View {
 
                     PastableSecureField(
                         text: apiKey,
-                        placeholder: summaryBackend == .anthropic ? "sk-ant-api..." : "sk-...",
+                        placeholder: summaryBackend == .anthropic
+                            ? "sk-ant-api..."
+                            : (summaryBackend == .gemini ? "AIza... or AQ..." : "sk-..."),
                         onChange: { apiKey = $0 }
                     )
                     .frame(width: 320, height: 28)
@@ -1935,8 +2637,8 @@ struct OnboardingView: View {
                             .fill(apiKey.isEmpty ? MuesliTheme.textTertiary : MuesliTheme.success)
                             .frame(width: 6, height: 6)
                         Text(apiKey.isEmpty ? "No API key" : "Key entered")
-                            .font(MuesliTheme.font(size: 11))
-                            .foregroundStyle(apiKey.isEmpty ? MuesliTheme.textTertiary : MuesliTheme.success)
+                            .font(MuesliTheme.metadata())
+                            .foregroundStyle(apiKey.isEmpty ? MuesliTheme.textTertiary : MuesliTheme.successText)
                     }
                 }
             }
@@ -1951,7 +2653,8 @@ struct OnboardingView: View {
             Text(title)
                 .font(MuesliTheme.font(size: 12, weight: selected ? .semibold : .regular))
                 .foregroundStyle(selected ? MuesliTheme.textPrimary : MuesliTheme.textSecondary)
-                .frame(width: 80)
+                .lineLimit(1)
+                .padding(.horizontal, 12)
                 .padding(.vertical, MuesliTheme.spacing8)
                 .background(selected ? MuesliTheme.surfacePrimary : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
@@ -2016,15 +2719,6 @@ struct OnboardingView: View {
             controller.dictationTestCohereLanguage = selectedCohereLanguage
             controller.startHotkeyMonitor(hotkey: selectedHotkey, activation: selectedActivation)
             isDictationTestMonitorActive = true
-        }
-    }
-
-    private func advanceAfterSuccessfulDictationTest(text: String) {
-        guard selectedUseCase.includesMeetings else { return }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(900))
-            guard currentStep == Self.dictationTestStep, dictationTestResult == text else { return }
-            goToNextStep()
         }
     }
 
@@ -2500,7 +3194,7 @@ private struct RotatingPreparationHint: View {
 
     var body: some View {
         Text(messages.isEmpty ? "" : messages[index % messages.count])
-            .font(MuesliTheme.font(size: 10, weight: .medium, design: .rounded))
+            .font(MuesliTheme.metadata())
             .foregroundStyle(MuesliTheme.textTertiary)
             .multilineTextAlignment(.center)
             .lineLimit(1)
@@ -2588,6 +3282,104 @@ struct OnboardingTextField: NSViewRepresentable {
                 return true
             }
             return false
+        }
+    }
+}
+
+private final class EditableNSTextView: NSTextView {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            switch event.charactersIgnoringModifiers {
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self) { return true }
+            case "z":
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+            default:
+                break
+            }
+        } else if flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if NSApp.sendAction(Selector(("redo:")), to: nil, from: self) { return true }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private struct OnboardingDictationTestEditor: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+
+        let textView = EditableNSTextView()
+        textView.delegate = context.coordinator
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.textContainerInset = NSSize(width: 8, height: 10)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(size: 15),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        textView.typingAttributes = attrs
+        if !text.isEmpty {
+            textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+        }
+
+        scrollView.documentView = textView
+        DispatchQueue.main.async {
+            textView.window?.makeFirstResponder(textView)
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: AppFonts.font(size: 15),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        textView.typingAttributes = attrs
+        if textView.string != text {
+            textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+            let end = (text as NSString).length
+            textView.setSelectedRange(NSRange(location: end, length: 0))
+            textView.scrollToEndOfDocument(nil)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        @Binding var text: String
+
+        init(text: Binding<String>) {
+            _text = text
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            text = textView.string
         }
     }
 }

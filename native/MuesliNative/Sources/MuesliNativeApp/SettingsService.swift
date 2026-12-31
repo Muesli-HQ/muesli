@@ -176,8 +176,8 @@ extension MuesliController {
         guard let id = request.id else { throw MuesliSettings.Failure.rejected("Specify a setting ID.") }
         if fromMeetingChat, let protected, request.action == .get {
             switch protected {
-            case .openAIKey, .openRouterKey, .anthropicKey, .customKey:
-                break // The service only reports configured/unset for these four fields.
+            case .openAIKey, .openRouterKey, .anthropicKey, .geminiKey, .customKey:
+                break // The service only reports configured/unset for these credential fields.
             default: throw MuesliSettings.Failure.rejected("Inspect this connection in native Settings.")
             }
         }

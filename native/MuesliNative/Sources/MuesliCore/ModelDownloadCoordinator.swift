@@ -664,13 +664,7 @@ public actor ModelDownloadCoordinator {
             throw ModelDownloadError.sizeMismatch(file.relativePath, expected: expected, actual: size)
         }
         if let expectedHash = file.sha256 {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            var hasher = SHA256()
-            while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
-                hasher.update(data: data)
-            }
-            let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let actual = try FileSHA256.hexDigest(of: url)
             guard actual.caseInsensitiveCompare(expectedHash) == .orderedSame else {
                 throw ModelDownloadError.checksumMismatch(file.relativePath)
             }

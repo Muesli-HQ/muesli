@@ -201,7 +201,7 @@ extension ScreenVideoRecorder {
  static func probeFeedbackFragments() async throws {
   let url = URL(fileURLWithPath: CommandLine.arguments[1] + ".feedback.mp4")
   let recorder = ScreenVideoRecorder(url: url, feedbackCapture: true)
-  try recorder.prepareWriter(width: 64, height: 64)
+  try recorder.prepareWriter(width: 64, height: 64, allowSoftwareFallback: true)
   let writer = recorder.writer!
   precondition(CMTimeGetSeconds(writer.movieFragmentInterval) == 2)
   let codec = recorder.videoInput!.outputSettings![AVVideoCodecKey] as! AVVideoCodecType
@@ -272,8 +272,13 @@ extension ScreenVideoRecorder {
   let url = URL(fileURLWithPath: CommandLine.arguments[1] + ".first-frame.mp4")
   let recorder = ScreenVideoRecorder(url: url, feedbackCapture: true)
   let writer = try recorder.makeWriter()
-  let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-   AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64])
+  var firstFrameSettings: [String: Any] = [
+   AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64]
+  if !hasHardwareEncoder(kCMVideoCodecType_H264) {
+   firstFrameSettings[AVVideoEncoderSpecificationKey] = [
+    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
+  }
+  let input = AVAssetWriterInput(mediaType: .video, outputSettings: firstFrameSettings)
   let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: audioOutputSettings)
   writer.add(input); writer.add(sound)
   recorder.writer = writer; recorder.videoInput = input; recorder.audioInput = sound
@@ -334,7 +339,7 @@ extension ScreenVideoRecorder {
    let input: AVAssetWriterInput
    var offset = 0
    if deliveryFrames == 0 {
-    try recorder.prepareWriter(width: 64, height: 64)
+    try recorder.prepareWriter(width: 64, height: 64, allowSoftwareFallback: true)
     writer = recorder.writer!; input = recorder.audioInput!
     // Mic delivery can beat the first screen callback; keep only the overlapping PCM.
     recorder.appendAudio([Int16](repeating: 999, count: 100) + samples, microphone: true, startFrame: origin - 100)

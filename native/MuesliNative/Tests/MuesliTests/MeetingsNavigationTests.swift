@@ -176,6 +176,70 @@ struct MeetingsNavigationTests {
     }
 
 
+    @Test("a final audio save after cancellation refreshes meetings and timeline without taking over the UI")
+    func cancelledAudioImportFinishesSaving() async throws {
+        let store = try makeStore()
+        let controller = makeController(dictationStore: store)
+        let state = controller.appState
+        controller.syncAppState()
+        await controller.history.task?.value
+        let revision = state.timelineHistoryRevision
+        let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 1)
+
+        let savedID = try await Task { @MainActor in
+            // Cancel already refreshed the list, but the recording copy was still running.
+            withUnsafeCurrentTask { $0?.cancel() }
+            state.meetingStartStatus = "Newer progress"
+            let id = try insertMeeting(in: store, title: "Late save", savedRecordingPath: nil)
+            await controller.refreshAfterAudioImport(item)
+            return id
+        }.value
+
+        #expect(state.meetingRows.map(\.id) == [savedID])
+        #expect(state.totalMeetingCount == 1)
+        #expect(state.timelineRows.map(\.id) == ["meeting:\(savedID)"])
+        #expect(state.timelineHistoryRevision == revision + 1)
+        #expect(state.meetingStartStatus == "Newer progress")
+        #expect(state.selectedMeetingID == nil)
+
+        // Respect active Timeline origin filter on cancelled late saves.
+        state.timelineOriginFilter = .fromIPhone
+        await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await controller.refreshAfterAudioImport(item)
+        }.value
+        #expect(state.timelineRows.isEmpty)
+    }
+
+    @Test("between audio files only the current meeting list and folder counts refresh")
+    func intermediateAudioImportRefresh() async throws {
+        let store = try makeStore()
+        let folder = try store.createFolder(name: "Project")
+        let child = try store.createFolder(name: "Calls", parentID: folder)
+        let controller = makeController(dictationStore: store)
+        controller.showMeetingsHome(folderID: folder)
+        await controller.history.task?.value
+        let state = controller.appState
+        let revision = state.timelineHistoryRevision
+        let id = try insertMeeting(in: store, title: "Project call", savedRecordingPath: nil)
+        try store.moveMeeting(id: id, toFolder: child)
+        try insertMeeting(in: store, title: "Outside project", savedRecordingPath: nil)
+        let item = AudioFileImportBatch.Item(url: URL(fileURLWithPath: "/tmp/call.wav"), number: 1, total: 2)
+        await controller.refreshAfterAudioImport(item)
+
+        #expect(state.meetingRows.map(\.id) == [id])
+        #expect(state.totalMeetingCount == 2)
+        #expect(state.meetingCountsByFolder[folder] == 1)
+        #expect(state.directMeetingCountsByFolder[child] == 1)
+        #expect(state.timelineHistoryRevision == revision)
+
+        state.meetingOriginFilter = .fromIPhone
+        await controller.refreshAfterAudioImport(item)
+        #expect(state.meetingRows.isEmpty)
+        #expect(state.totalMeetingCount == 0)
+        #expect(state.meetingCountsByFolder[folder] == 0)
+    }
+
     @Test("UI refresh publishes history once regardless of windows", arguments: [false, true], [false, true])
     func refreshUIPublishesHistoryOnce(hasHistoryWindow: Bool, hasPreferencesWindow: Bool) async throws {
         let directory = makeSupportDirectory()
@@ -200,6 +264,7 @@ struct MeetingsNavigationTests {
                 startedAt: Date(), endedAt: Date()
             )
             controller.refreshUI()
+            await controller.history.task?.value
             await controller.historyStatsTask?.value
             #expect(counter.count == expectedCount)
             #expect(controller.appState.dictationRows.contains { $0.id == id })
@@ -209,6 +274,7 @@ struct MeetingsNavigationTests {
         // Standalone reload callers must still refresh history themselves.
         if let history {
             history.reload()
+            await controller.history.task?.value
             await controller.historyStatsTask?.value
             #expect(counter.count == 3)
         }
@@ -602,10 +668,12 @@ struct MeetingsNavigationTests {
         let controller = makeController(dictationStore: store)
         controller.appState.timelinePageSize = 1
         controller.syncAppState()
+        await controller.history.task?.value
         let firstID = controller.appState.timelineRows.first?.id
         let revision = controller.appState.timelineHistoryRevision
         #expect(try await controller.searchTimeline(text: "needle", activity: "All activity", limit: 50).count == 1)
         controller.deleteDictation(id: oldID)
+        await controller.history.task?.value
         #expect(controller.appState.timelineRows.first?.id == firstID)
         #expect(controller.appState.timelineHistoryRevision != revision)
         #expect(try await controller.searchTimeline(text: "needle", activity: "All activity", limit: 50).isEmpty)
@@ -630,30 +698,36 @@ struct MeetingsNavigationTests {
         let controller = makeController(dictationStore: store)
         controller.appState.timelinePageSize = 2
         controller.syncAppState()
+        await controller.history.task?.value
 
         #expect(controller.appState.timelineRows.count == 2)
         #expect(controller.appState.hasMoreTimelineEntries)
         controller.loadMoreTimelineEntries()
+        await controller.history.timelinePageTask?.value
         #expect(controller.appState.timelineRows.count == 3)
         #expect(!controller.appState.hasMoreTimelineEntries)
 
         controller.appState.timelineScrollAnchor = controller.appState.timelineRows.last?.id
         controller.appState.hasMobileOriginHistory = true
         controller.filterTimeline(origin: .thisMac)
+        await controller.history.task?.value
         #expect(controller.appState.timelineRows.count == 2)
         #expect(controller.appState.timelineScrollAnchor == controller.appState.timelineRows.first?.id)
 
         controller.filterTimeline(dateFilter: .last2Days)
+        await controller.history.task?.value
         #expect(controller.appState.timelineDateFilter == .last2Days)
         #expect(controller.appState.timelineScrollAnchor == controller.appState.timelineRows.first?.id)
 
         controller.filterTimeline(dateFilter: .all)
         controller.filterTimeline(application: notes)
+        await controller.history.task?.value
         #expect(controller.appState.timelineApplicationFilter == notes)
         #expect(controller.appState.timelineRows.count == 1)
         #expect(controller.appState.timelineScrollAnchor == controller.appState.timelineRows.first?.id)
 
         controller.filterDictations(application: notes)
+        await controller.history.task?.value
         await controller.historyStatsTask?.value
         #expect(controller.appState.dictationApplicationFilter == notes)
         #expect(controller.appState.dictationRows.count == 1)

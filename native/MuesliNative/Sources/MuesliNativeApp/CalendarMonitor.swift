@@ -2,7 +2,7 @@ import AppKit
 import EventKit
 import Foundation
 import MuesliCore
-import ObjectiveC.runtime
+import ObjCExceptionBridge
 
 /// A local attendee snapshot sourced exclusively from EventKit. Direct Google
 /// API events retain the default empty attendee list.
@@ -436,13 +436,10 @@ final class CalendarMonitor {
         return nil
     }
 
-    private static func calendarObjectValue(_ object: NSObject, selectorName: String) -> AnyObject? {
+    private static func calendarObjectValue(_ object: NSObject, selectorName: String) -> Any? {
         let selector = NSSelectorFromString(selectorName)
-        guard let cls = object_getClass(object),
-              let method = class_getInstanceMethod(cls, selector),
-              method_getNumberOfArguments(method) == 2,
-              let signature = method_getTypeEncoding(method), signature.pointee == 64 else { return nil }
-        return object.perform(selector)?.takeUnretainedValue()
+        var error: NSError?
+        return MuesliObjCPerformObjectSelector(object, selector, &error)
     }
 
     static func isMeetingURL(_ url: URL) -> Bool {

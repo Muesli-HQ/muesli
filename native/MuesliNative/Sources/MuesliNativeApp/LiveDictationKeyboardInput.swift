@@ -262,6 +262,145 @@ enum LiveDictationKeyboardInput {
         return true
     }
 
+    enum CanvasRun {
+        case physical([Step])
+        case paste(String)
+    }
+
+    /// Partitions text into contiguous runs of directly-mapped physical ASCII keys
+    /// (sent without touching the clipboard) and non-ASCII / newline runs (sent via
+    /// guarded paste or Unicode HID events). Preserves exact grapheme order.
+    @MainActor
+    static func partitionCanvasRuns(text: String) -> [CanvasRun] {
+        partitionCanvasRuns(text: text, translate: { directCharacter(keyCode: $0, flags: $1) })
+    }
+
+    static func partitionCanvasRuns(
+        text: String,
+        translate: (CGKeyCode, CGEventFlags) -> String?
+    ) -> [CanvasRun] {
+        guard !text.isEmpty else { return [] }
+        var physical: [String: (CGKeyCode, CGEventFlags)] = [:]
+        for flags: CGEventFlags in [[], .maskShift] {
+            for code in CGKeyCode(0)...50 where code != 36 && code != 48 {
+                guard let translated = translate(code, flags),
+                      translated.utf16.count == 1,
+                      let scalar = translated.unicodeScalars.first,
+                      (0x20...0x7E).contains(scalar.value) else { continue }
+                if physical[translated] == nil { physical[translated] = (code, flags) }
+            }
+        }
+        var runs: [CanvasRun] = []
+        var currentPhysical: [Step] = []
+        var currentPaste = ""
+        func flushPhysical() {
+            if !currentPhysical.isEmpty {
+                runs.append(.physical(currentPhysical))
+                currentPhysical.removeAll(keepingCapacity: true)
+            }
+        }
+        func flushPaste() {
+            if !currentPaste.isEmpty {
+                runs.append(.paste(currentPaste))
+                currentPaste.removeAll(keepingCapacity: true)
+            }
+        }
+        for character in text {
+            let string = String(character)
+            if let (key, flags) = physical[string] {
+                flushPaste()
+                currentPhysical.append(Step(text: string, keyCode: key, flags: flags, usesPhysicalKey: true))
+            } else {
+                flushPhysical()
+                currentPaste.append(character)
+            }
+        }
+        flushPhysical()
+        flushPaste()
+        return runs
+    }
+
+    /// Sends a burst of marked key events through the HID event tap so browser
+    /// canvas editors (Google Docs/Sheets/Slides) receive them reliably.
+    @MainActor
+    static func postBurstToHID(_ steps: [Step], to pid: pid_t, validateTarget: () -> Bool,
+                               onFailure: (DispatchFailure) -> Void = { _ in }) -> Bool {
+        let application = NSRunningApplication(processIdentifier: pid)
+        return dispatchBurst(steps, to: pid, validateTarget: validateTarget,
+            matchesLayout: { step in
+                directCharacter(keyCode: step.keyCode, flags: step.flags) == step.text
+            }, continuationFailure: {
+                if Task.isCancelled { return .cancelled }
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                    return .frontmostChanged
+                }
+                guard let application, !application.isTerminated else { return .applicationUnavailable }
+                return nil
+            }, postEvent: { event, _ in event.post(tap: .cghidEventTap) }, onFailure: onFailure)
+    }
+
+    /// Posts Unicode graphemes through the HID event tap (used to enter Google Sheets
+    /// inline cell edit mode when the very first chunk is non-ASCII).
+    @MainActor
+    static func postUnicodeToHID(_ text: String, to pid: pid_t, validateTarget: () -> Bool,
+                                 onFailure: (DispatchFailure) -> Void = { _ in }) -> Bool {
+        let application = NSRunningApplication(processIdentifier: pid)
+        return dispatchUnicode(text, to: pid, validateTarget: validateTarget,
+            continuationFailure: {
+                if Task.isCancelled { return .cancelled }
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                    return .frontmostChanged
+                }
+                guard let application, !application.isTerminated else { return .applicationUnavailable }
+                return nil
+            }, postEvent: { event, _ in event.post(tap: .cghidEventTap) }, onFailure: onFailure)
+    }
+
+    static func dispatchUnicode(
+        _ text: String, to pid: pid_t,
+        validateTarget: () -> Bool,
+        continuationFailure: () -> DispatchFailure?,
+        postEvent: (CGEvent, pid_t) -> Void,
+        onFailure: (DispatchFailure) -> Void = { _ in },
+        createEvents: (Step) -> (down: CGEvent, up: CGEvent)? = makeEvents
+    ) -> Bool {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else {
+            onFailure(.invalidProcess)
+            return false
+        }
+        guard !text.isEmpty, isSupported(text) else {
+            onFailure(.eventCreation)
+            return false
+        }
+        if let failure = continuationFailure() {
+            onFailure(failure)
+            return false
+        }
+        var pairs: [(down: CGEvent, up: CGEvent)] = []
+        pairs.reserveCapacity(text.count)
+        for character in text {
+            let step = Step(text: String(character), keyCode: 0, flags: [], usesPhysicalKey: false)
+            guard let pair = createEvents(step) else {
+                onFailure(.eventCreation)
+                return false
+            }
+            pairs.append(pair)
+        }
+        guard validateTarget() else {
+            onFailure(.targetValidationFailed)
+            return false
+        }
+        for pair in pairs {
+            if let failure = continuationFailure() {
+                onFailure(failure)
+                return false
+            }
+            postEvent(pair.down, pid)
+            postEvent(pair.up, pid)
+        }
+        return true
+    }
+
     static func unicodeUnits(in event: CGEvent) -> [UniChar] {
         var count = 0
         event.keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &count, unicodeString: nil)

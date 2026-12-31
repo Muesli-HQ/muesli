@@ -23,6 +23,8 @@ enum MuesliTheme {
     static let backgroundBaseHex = (dark: 0x161719, light: 0xFFFFFF)
     private static let backgroundBaseStandard = Color.adaptive(dark: backgroundBaseHex.dark, light: backgroundBaseHex.light)
     static var backgroundBase: Color { appearance.ultraDark ? Color(hex: 0x000000) : backgroundBaseStandard }
+    private static let backgroundBaseStandardNSColor = NSColor.adaptive(dark: backgroundBaseHex.dark, light: backgroundBaseHex.light)
+    static var backgroundBaseNSColor: NSColor { appearance.ultraDark ? .black : backgroundBaseStandardNSColor }
     static let backgroundRaisedHex = (dark: 0x202226, light: 0xF0F0F2)
     private static let backgroundRaisedStandard = Color.adaptive(dark: backgroundRaisedHex.dark, light: backgroundRaisedHex.light)
     static var backgroundRaised: Color { appearance.ultraDark ? Color(hex: 0x0A0A0A) : backgroundRaisedStandard }

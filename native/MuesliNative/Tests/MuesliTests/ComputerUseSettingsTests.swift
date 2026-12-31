@@ -695,6 +695,40 @@ struct ComputerUseSettingsTests {
             #expect(definition.choices.map(\.id) == ["shift", "option", "control", "fn"])
             try await controller.applySetting("feedback_capture_draw_modifier", value: "option")
             #expect(config.load().feedbackCaptureDrawModifier == .option)
+
+            for backend in [LLMBackendOption.ollama.backend, LLMBackendOption.lmStudio.backend] {
+                controller.updateConfig {
+                    $0.postProcessorBackend = backend
+                    $0.meetingSummaryBackend = backend
+                    $0.transcriptCleanupReasoningEffort = nil
+                    $0.meetingSummaryReasoningEffort = nil
+                }
+                let defs = controller.settingsDefinitions()
+                let cleanupThinking = try #require(defs.first { $0.id == "cleanup_thinking" })
+                #expect(cleanupThinking.choices.map(\.id) == ["none", "low", "medium", "high"])
+                #expect(cleanupThinking.snapshot(config: controller.config).current == "none")
+                try await controller.applySetting("cleanup_thinking", value: "high")
+                #expect(config.load().transcriptCleanupReasoningEffort == .high)
+
+                let summaryThinking = try #require(defs.first { $0.id == "summary_thinking" })
+                #expect(summaryThinking.choices.map(\.id) == ["none", "low", "medium", "high"])
+                #expect(summaryThinking.snapshot(config: controller.config).current == "medium")
+                try await controller.applySetting("summary_thinking", value: "none")
+                #expect(config.load().meetingSummaryReasoningEffort == .off)
+            }
+        }
+    }
+
+    @Test func liveTranscriptOrderSettingPersists() async throws {
+        try await withShortcutSettings { controller, config in
+            let definition = try #require(controller.settingsDefinitions().first { $0.id == "live_transcript_order" })
+            #expect(definition.choices.map(\.id) == ["oldest_first", "newest_first"])
+            #expect(definition.choices.map(\.label) == ["Oldest first", "Newest first"])
+            #expect(config.load().liveTranscriptOrder == .oldestFirst)
+            try await controller.applySetting("live_transcript_order", value: "newest_first")
+            #expect(config.load().liveTranscriptOrder == .newestFirst)
+            try await controller.applySetting("live_transcript_order", value: "oldest_first")
+            #expect(config.load().liveTranscriptOrder == .oldestFirst)
         }
     }
 
@@ -1247,6 +1281,35 @@ struct ComputerUseSettingsTests {
         }
         #expect(settings.first { $0.id == "dictionary_suggestions" }?.requestPermission != nil)
         #expect(settings.first { $0.id == "cua_shortcut" }?.requestPermission != nil)
+        let pauseMedia = try #require(settings.first { $0.id == "pause_media" })
+        #expect(pauseMedia.requestPermission != nil)
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 6, patchVersion: 2)
+        let macOS153 = OperatingSystemVersion(majorVersion: 15, minorVersion: 3, patchVersion: 0)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "on", osVersion: macOS26, hasSystemAudioPermission: { false }) != nil)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "off", osVersion: macOS26, hasSystemAudioPermission: { false }) == nil)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "on", osVersion: macOS26, hasSystemAudioPermission: { true }) == nil)
+        #expect(controller.pauseMediaVoicePrerequisite(value: "on", osVersion: macOS153, hasSystemAudioPermission: { false }) == nil)
+        controller.testingPermissionSnapshot = denied
+        if MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
+            #expect(pauseMedia.availability("on", source: .voice) != nil)
+            #expect(pauseMedia.availability("off", source: .voice) == nil)
+            #expect(pauseMedia.availability("on", source: .manualUI) == nil)
+        }
+        controller.testingPermissionSnapshot = OnboardingPermissionSnapshot(
+            microphone: true, accessibility: true, inputMonitoring: true,
+            systemAudio: true, screenRecording: false
+        )
+        #expect(pauseMedia.availability("on", source: .voice) == nil)
+        controller.testingPermissionSnapshot = nil
+        // Without a testing snapshot, pauseMediaVoicePrerequisite reads the off-main-actor
+        // cached AppState permission rather than probing HAL on MainActor.
+        controller.appState.systemAudioPermissionGranted = false
+        if MediaPlaybackDetectionPolicy.requiresAudioProbeOnCurrentOS {
+            #expect(pauseMedia.availability("on", source: .voice) != nil)
+        }
+        controller.appState.systemAudioPermissionGranted = true
+        #expect(pauseMedia.availability("on", source: .voice) == nil)
+        controller.appState.systemAudioPermissionGranted = nil
         #expect(settings.first { $0.id == "bodhan_output" }?.choices.map(\.id) == BodhanOutputMode.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "bodhan_language" }?.choices.map(\.id) == BodhanLanguage.allCases.map(\.rawValue))
         #expect(settings.first { $0.id == "whisper_language" }?.choices.map(\.id) == WhisperKitLanguage.allCases.map(\.rawValue))

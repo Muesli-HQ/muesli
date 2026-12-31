@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import ScreenCaptureKit
 import Testing
 import os
 @testable import MuesliCore
@@ -8,6 +9,128 @@ import os
 
 @Suite("Vidshot renderer", .serialized)
 struct FeedbackCaptureRendererTests {
+    @Test func resizedWindowInkUsesTheContentRectAtEachVideoFrame() async throws {
+        try await withFeedbackStoreAsync { store, _ in
+            let display = feedbackTarget()
+            let target = FeedbackCaptureTarget(displayId: display.displayId, frame: display.frame,
+                appName: "Window", windowID: 42, windowFrame: .init(x: 0, y: 0, width: 160, height: 90, scale: 2))
+            var m = try store.begin(target: target)
+            defer { store.release(id: m.id) }
+            let source = try store.mediaURL(id: m.id, path: "recording.mp4")
+            try await makeVideo(source)
+            m.video = "recording.mp4"; m.durationMs = 3300; m.videoOffsetMs = 300
+            let info: [SCStreamFrameInfo: Any] = [
+                .contentRect: CGRect(x: 20, y: 9, width: 80, height: 54).dictionaryRepresentation,
+                .scaleFactor: 2, .contentScale: 0.8
+            ]
+            let rect = try #require(ScreenVideoRecorder.windowRect(info, pixelSize: CGSize(width: 320, height: 180)))
+            #expect(rect == CGRect(x: 0.125, y: 0.1, width: 0.5, height: 0.6))
+            m.windowLayouts = [.init(videoMs: 1000, rect: rect),
+                               .init(videoMs: 1800, rect: CGRect(x: 0, y: 0, width: 1, height: 1))]
+            m.strokes = [.init(t0: 400, t1: 1900, fw: 160, fh: 90, pts: [8000, 7500, 0, 9000, 7500, 100])]
+            let stage = try #require(FeedbackCaptureFinalizer.contextStages().first { $0.name == .annotations })
+            try await stage.run(&m, .init(store: store, finishPasteboardChangeCount: 0))
+            let movie = try store.mediaURL(id: m.id, path: "annotated.mp4")
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            func isInk(_ bitmap: NSBitmapImageRep, x: Int, y: Int) throws -> Bool {
+                let c = try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+                return c.redComponent - c.greenComponent > 0.5
+            }
+            for ms: Int64 in [800, 1200, 2000] {
+                let frame = try await generator.image(at: CMTime(value: ms, timescale: 1000))
+                let bitmap = NSBitmapImageRep(cgImage: frame.image)
+                #expect(try isInk(bitmap, x: 272, y: 135) == (ms != 1200))
+                #expect(try isInk(bitmap, x: 176, y: 99) == (ms == 1200))
+            }
+            m.marks = FeedbackCaptureInk.marks(m.strokes)
+            m.marks[0].frame = "frame.png"
+            m.keyframes = [.init(index: 1, t: 1550, reason: "mark", file: "frame.png",
+                                 said: "", saidRange: .init(from: 0, to: 0))]
+            let saved = try JSONDecoder().decode(FeedbackCaptureManifest.self, from: JSONEncoder().encode(m))
+            let frames = try await FeedbackCaptureRenderer.render(saved, url: source, cancellation: .init())
+            let png = try #require(frames.frames.first?.png)
+            let still = try #require(NSBitmapImageRep(data: png))
+            #expect(try isInk(still, x: 176, y: 99 + 60))
+            #expect(try !isInk(still, x: 272, y: 135 + 60))
+        }
+    }
+
+    @Test func savedVideoReplaysInkAndPinsOnTheCaptureClock() async throws {
+        try await withFeedbackStoreAsync { store, root in
+            var m = try store.begin(target: feedbackTarget())
+            defer { store.release(id: m.id) }
+            let source = try store.mediaURL(id: m.id, path: "recording.mp4")
+            try await makeVideo(source, frameCount: 3, fps: 1, sceneChangeFrame: 3)
+            let original = try Data(contentsOf: source)
+            m.video = "recording.mp4"; m.durationMs = 3200; m.videoOffsetMs = 200
+            m.strokes = [
+                .init(t0: 500, t1: 1100, fw: 160, fh: 90,
+                      pts: [1000, 2500, 0, 5000, 2500, 300, 9000, 2500, 600]),
+                .init(t0: 1300, t1: 1400, fw: 160, fh: 90, pin: 1, pts: [5000, 7500, 0])
+            ]
+            let finalizer = FeedbackCaptureFinalizer(stages: FeedbackCaptureFinalizer.contextStages())
+            let saved = try await finalizer.finish(m, context: .init(store: store, finishPasteboardChangeCount: 0))
+            try #require(saved.video == "annotated.mp4", "Failures: \(saved.failures)")
+            #expect(try Data(contentsOf: source) == original)
+            #expect(saved.strokes == m.strokes)
+            let summary = try String(contentsOf: store.mediaURL(id: m.id, path: "summary.md"), encoding: .utf8)
+            #expect(summary.contains("Video: annotated.mp4"))
+            let url = try store.mediaURL(id: m.id, path: "annotated.mp4")
+            #expect(try FeedbackCaptureView.load(id: m.id, store: store).video == url)
+            await Self.checkVideoClipboard(root: root, id: m.id, expected: url)
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            func redness(ms: Int64, x: Int, y: Int = 45) async throws -> CGFloat {
+                let frame = try await generator.image(at: CMTime(value: ms, timescale: 1000))
+                let bitmap = NSBitmapImageRep(cgImage: frame.image)
+                let color = try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+                return color.redComponent - color.greenComponent
+            }
+            #expect(try await redness(ms: 200, x: 80) < 0.1)
+            #expect(try await redness(ms: 720, x: 80) > 0.5)
+            #expect(try await redness(ms: 720, x: 230) < 0.1)
+            #expect(try await redness(ms: 1100, x: 230) > 0.5)
+            #expect(try await redness(ms: 1300, x: 174, y: 135) > 0.5)
+            #expect(try await redness(ms: 1800, x: 174, y: 135) < 0.1)
+            let fading = try await redness(ms: 1900, x: 80)
+            #expect(fading > 0.1 && fading < 0.65)
+            #expect(try await redness(ms: 2450, x: 80) < 0.1)
+        }
+    }
+
+    @MainActor private static func checkVideoClipboard(root: URL, id: String, expected: URL) async {
+        let controller = FeedbackCaptureController(databaseURL: root.appendingPathComponent("muesli.db"),
+                                                   supportDirectory: root, observeSystem: false)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        #expect(await controller.copy(id: id, pasteboard: board, video: true) == .copied)
+        #expect(board.string(forType: .fileURL) == expected.absoluteString)
+        #expect(await controller.copy(id: id, pasteboard: board, videoAndContextFiles: true) == .copied)
+        #expect(board.pasteboardItems?.first?.string(forType: .fileURL) == expected.absoluteString)
+    }
+
+    @Test func videoAnnotationSkipsUnmarkedCapturesAndPreservesSourceOnFailure() async throws {
+        try await withFeedbackStoreAsync { store, _ in
+            var m = try store.begin(target: feedbackTarget())
+            defer { store.release(id: m.id) }
+            m.video = "recording.mp4"
+            let source = try store.mediaURL(id: m.id, path: "recording.mp4")
+            try Data([1, 2, 3]).write(to: source)
+            let stage = try #require(FeedbackCaptureFinalizer.contextStages().first { $0.name == .annotations })
+            let context = FeedbackCaptureFinalizer.Context(store: store, finishPasteboardChangeCount: 0)
+            try await stage.run(&m, context)
+            #expect(m.video == "recording.mp4")
+            m.strokes = [feedbackStroke()]
+            let saved = try await FeedbackCaptureFinalizer(stages: [stage]).finish(m, context: context)
+            #expect(saved.video == "recording.mp4")
+            #expect(saved.failures.contains { $0.stage == "annotations" })
+            #expect(try Data(contentsOf: source) == Data([1, 2, 3]))
+        }
+    }
+
     @Test func zoomReportsPinClippedByActualFrameTime() async throws {
         try await withFeedbackStoreAsync { store, _ in
             var m = try store.begin(target: feedbackTarget())

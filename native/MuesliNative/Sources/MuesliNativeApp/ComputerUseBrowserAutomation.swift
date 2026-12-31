@@ -284,8 +284,8 @@ enum ComputerUseBrowserAutomation {
                             throw CancellationError()
                         }
 
-                        let data = output.fileHandleForReading.readDataToEndOfFile()
-                        let errorData = error.fileHandleForReading.readDataToEndOfFile()
+                        let data = (try? output.fileHandleForReading.readToEnd()) ?? Data()
+                        let errorData = (try? error.fileHandleForReading.readToEnd()) ?? Data()
                         if process.terminationStatus != 0 {
                             let message = String(data: errorData, encoding: .utf8) ?? "Apple Events failed"
                             throw NSError(domain: "ComputerUseBrowserAutomation", code: Int(process.terminationStatus), userInfo: [

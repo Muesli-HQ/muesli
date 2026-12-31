@@ -466,7 +466,7 @@ enum PostInstallChecker {
             return nil
         }
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
         guard !data.isEmpty,
               let plist = try? PropertyListSerialization.propertyList(
                   from: data, options: [], format: nil
@@ -497,7 +497,7 @@ enum PostInstallChecker {
         process.standardError = errorPipe
         try process.run()
         process.waitUntilExit()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        let errorData = (try? errorPipe.fileHandleForReading.readToEnd()) ?? Data()
         let errorText = String(data: errorData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard process.terminationStatus == 0 else {

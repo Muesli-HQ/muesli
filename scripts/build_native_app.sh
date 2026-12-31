@@ -21,12 +21,29 @@ BUILD_BADGE="${MUESLI_BUILD_BADGE-$(muesli_build_badge_label "$APP_NAME")}"
 BUNDLE_ID="${MUESLI_BUNDLE_ID:-com.muesli.app}"
 TELEMETRYDECK_APP_ID="${MUESLI_TELEMETRYDECK_APP_ID:-}"
 TELEMETRY_CHANNEL="${MUESLI_TELEMETRY_CHANNEL:-unconfigured}"
-DEFAULT_APP_VERSION="0.8.7"
+RELEASE_CHANNEL="${MUESLI_RELEASE_CHANNEL:-stable}"
+DEFAULT_APP_VERSION="0.8.8"
 APP_VERSION="${MUESLI_BUILD_VERSION:-$DEFAULT_APP_VERSION}"
 APP_BUNDLE_VERSION="${MUESLI_BUNDLE_VERSION:-$APP_VERSION}"
 APP_SHORT_VERSION="${MUESLI_SHORT_VERSION:-$APP_VERSION}"
 SPARKLE_FEED_URL="${MUESLI_SPARKLE_FEED_URL-https://muesli-hq.github.io/muesli/appcast.xml}"
 SPARKLE_EDKEY="${MUESLI_SPARKLE_EDKEY-ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4=}"
+case "$RELEASE_CHANNEL" in
+  stable) ;;
+  alpha)
+    source "$ROOT/scripts/muesli_alpha_channel.sh"
+    muesli_alpha_configure "$APP_VERSION" "$ROOT"
+    [[ "$APP_NAME" == Muesli && "$APP_BUNDLE_NAME" == Muesli.app &&
+       "$APP_EXECUTABLE_NAME" == Muesli && "$BUNDLE_ID" == com.muesli.app &&
+       "$APP_SUPPORT_DIR_NAME" == Muesli && "$BUILD_BADGE" == ALPHA &&
+       "$INSTALL_DIR" == "$ALPHA_INSTALL_DIR" &&
+       "$SPARKLE_FEED_URL" == "$ALPHA_FEED_URL" &&
+       "$SPARKLE_EDKEY" == ok9CQBJ3f0MJ2GXuGBubc6VyeWyb5exmqP2b9DceqH4= &&
+       "$APP_BUNDLE_VERSION" == "$ALPHA_BUILD_VERSION" && "$APP_SHORT_VERSION" == "$APP_VERSION" ]] ||
+      { echo "Use release-alpha.sh for the correct staging path, app identity, badge, feed and version." >&2; exit 2; }
+    ;;
+  *) echo "Unknown release channel: $RELEASE_CHANNEL" >&2; exit 2 ;;
+esac
 STAGED_APP_DIR="$DIST_DIR/$APP_BUNDLE_NAME"
 APP_DIR="$INSTALL_DIR/$APP_BUNDLE_NAME"
 DEFAULT_SIGN_IDENTITY="Developer ID Application: Pranav Hari Guruvayurappan (58W55QJ567)"
@@ -69,6 +86,41 @@ thin_macho_to_bundle_arch() {
   mv "$tmp" "$binary"
 }
 
+macho_uuids() {
+  xcrun dwarfdump --uuid "$1" 2>/dev/null | awk '{print $2}' | sort
+}
+
+# Keep a dSYM whose UUID matches the shipped binary, then strip with the given
+# flags. A mismatch fails the build, because only the dSYM can add what was
+# stripped back to a crash report.
+# Archives are named by UUID: rebuilding a version, or a failed build, never
+# removes the symbols of a binary that may already be on someone's Mac.
+archive_symbols_and_strip() {
+  local built="$1" staged="$2" strip_flags="$3" prebuilt_dsym="${4:-}"
+  local name uuids partial dsym
+  name="$(basename "$staged")"
+  uuids="$(macho_uuids "$staged")"
+  dsym="$DSYM_DIR/$name-${uuids//$'\n'/_}.dSYM"
+  partial="$DSYM_DIR/.partial-$name.dSYM"
+
+  mkdir -p "$DSYM_DIR"
+  rm -rf "${partial:?}"
+  if [[ -n "$prebuilt_dsym" && -d "$prebuilt_dsym" ]]; then
+    ditto "$prebuilt_dsym" "$partial"
+  else
+    xcrun dsymutil "$built" -o "$partial"
+  fi
+
+  if [[ -z "$uuids" || "$uuids" != "$(macho_uuids "$partial")" ]]; then
+    rm -rf "${partial:?}"
+    echo "ERROR: debug symbols for $name are missing or do not match; refusing to strip." >&2
+    exit 1
+  fi
+  rm -rf "${dsym:?}"
+  mv "$partial" "$dsym"
+  xcrun strip "$strip_flags" "$staged"
+}
+
 if [[ -n "$TELEMETRYDECK_APP_ID" && ! "$TELEMETRYDECK_APP_ID" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
   echo "Invalid MUESLI_TELEMETRYDECK_APP_ID: expected a UUID." >&2
   exit 2
@@ -90,12 +142,24 @@ if [[ -z "$TELEMETRYDECK_APP_ID" && "$TELEMETRY_CHANNEL" != "unconfigured" ]]; t
 fi
 
 SWIFT_BUILD_ARGS=(--package-path "$PACKAGE_DIR" -c "$BUILD_CONFIG")
-if ! muesli_spm_scratch_disabled; then
-  DEFAULT_SCRATCH_CHANNEL="release"
-  if [[ "$BUILD_CONFIG" == "debug" ]]; then
-    DEFAULT_SCRATCH_CHANNEL="$(muesli_worktree_spm_scratch_channel dev "$ROOT")"
+if [[ -n "${MUESLI_SWIFTPM_BUILD_SYSTEM:-}" ]]; then
+  SWIFT_BUILD_ARGS+=(--build-system "$MUESLI_SWIFTPM_BUILD_SYSTEM")
+fi
+if DEV_SLOT="$(muesli_dev_slot "$APP_NAME")" || [[ "$BUILD_CONFIG" == debug ]]; then
+  DEV_SLOT="${DEV_SLOT:-default}"
+  muesli_lock_slot "$DEV_SLOT"
+  if muesli_spm_scratch_disabled; then
+    CACHE_BASE="$(muesli_default_spm_cache_root)/lanes/$DEV_SLOT"
+  else
+    CACHE_BASE="$(muesli_slot_path "$DEV_SLOT")"
   fi
-  SWIFTPM_SCRATCH_PATH="$(muesli_resolve_spm_scratch_path "$DEFAULT_SCRATCH_CHANNEL")"
+  XCODE_BASE="$CACHE_BASE"
+else
+  CACHE_BASE="$(muesli_resolve_spm_scratch_path release)"
+  XCODE_BASE="$(muesli_default_spm_cache_root)/release"
+fi
+if ! muesli_spm_scratch_disabled; then
+  SWIFTPM_SCRATCH_PATH="$CACHE_BASE"
   mkdir -p "$SWIFTPM_SCRATCH_PATH"
   SWIFT_BUILD_ARGS+=(--scratch-path "$SWIFTPM_SCRATCH_PATH")
   echo "Using SwiftPM scratch path: $SWIFTPM_SCRATCH_PATH"
@@ -113,15 +177,7 @@ if [[ "$USE_XCODE_BUILD" == "1" ]]; then
   XCODE_CONFIG="Debug"
   [[ "$BUILD_CONFIG" == "release" ]] && XCODE_CONFIG="Release"
 
-  # Scope DerivedData like the SwiftPM scratch path: per-worktree for debug
-  # builds and per-app-name so concurrent dev lanes (MuesliDevA/B/C) and the
-  # production build never share an xcodebuild cache directory.
-  if [[ "$BUILD_CONFIG" == "release" ]]; then
-    XCODE_SCRATCH_CHANNEL="release"
-  else
-    XCODE_SCRATCH_CHANNEL="$(muesli_worktree_spm_scratch_channel dev "$ROOT")"
-  fi
-  XCODE_DERIVED_DATA="${MUESLI_XCODEBUILD_DERIVED_DATA:-$(muesli_default_spm_cache_root)/$XCODE_SCRATCH_CHANNEL/xcodebuild/$APP_NAME-$BUILD_CONFIG}"
+  XCODE_DERIVED_DATA="${MUESLI_XCODEBUILD_DERIVED_DATA:-$XCODE_BASE/xcodebuild/$APP_NAME-$BUILD_CONFIG}"
   mkdir -p "$XCODE_DERIVED_DATA"
 
   echo "Generating Xcode project (xcodegen)..."
@@ -194,6 +250,17 @@ cp "$APP_BIN" "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME"
 chmod +x "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME"
 cp "$CLI_BIN" "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY"
 chmod +x "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY"
+
+if [[ "$BUILD_CONFIG" == "release" ]]; then
+  DSYM_DIR="${MUESLI_DSYM_DIR:-$DIST_DIR/dSYMs/$APP_NAME-$APP_BUNDLE_VERSION}"
+  APP_DSYM=""
+  [[ "$USE_XCODE_BUILD" == "1" ]] && APP_DSYM="$XCODE_APP_DIR.dSYM"
+  # The app keeps its function names, so users can read their own crash reports.
+  # The CLI drops them, which saves about 100 MB.
+  archive_symbols_and_strip "$APP_BIN" "$STAGED_APP_DIR/Contents/MacOS/$APP_EXECUTABLE_NAME" -S "$APP_DSYM"
+  archive_symbols_and_strip "$CLI_BIN" "$STAGED_APP_DIR/Contents/MacOS/$CLI_BINARY" -rSTx
+  echo "Stripped release binaries. Debug symbols: $DSYM_DIR"
+fi
 
 # In xcodebuild mode, frameworks/dylibs come from $XCODE_APP_DIR/Contents/Frameworks
 # below instead — $BIN_DIR is SwiftPM's shared scratch path and may hold stale
@@ -348,6 +415,7 @@ cp "$ROOT/assets/cohere.png" "$STAGED_APP_DIR/Contents/Resources/cohere-logo.png
 cp "$ROOT/assets/Qwen_logo.svg.png" "$STAGED_APP_DIR/Contents/Resources/qwen-logo.png"
 cp "$ROOT/assets/superwhisper-logo.png" "$STAGED_APP_DIR/Contents/Resources/superwhisper-logo.png"
 cp "$ROOT/assets/bodhan-logo.png" "$STAGED_APP_DIR/Contents/Resources/bodhan-logo.png"
+cp "$ROOT/assets/telegram-logo.png" "$STAGED_APP_DIR/Contents/Resources/telegram-logo.png"
 cp "$ROOT/assets/fluidvoice-logo.png" "$STAGED_APP_DIR/Contents/Resources/"
 cp "$ROOT/assets/liquid-logo.png" "$ROOT/assets/loyal-logo.png" "$STAGED_APP_DIR/Contents/Resources/"
 cp "$ROOT/assets/fermion-logo.svg" "$STAGED_APP_DIR/Contents/Resources/fermion-logo.svg"
@@ -397,6 +465,8 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   </array>
   <key>CFBundleIconFile</key>
   <string>muesli.icns</string>
+  <key>MuesliReleaseChannel</key>
+  <string>$RELEASE_CHANNEL</string>
   <key>MuesliSupportDirectoryName</key>
   <string>$APP_SUPPORT_DIR_NAME</string>
   <key>MuesliTelemetryDeckAppID</key>
@@ -410,7 +480,7 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key>
   <string>$APP_DISPLAY_NAME records microphone audio for dictation, meetings, and Vidshot narration.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>$APP_DISPLAY_NAME checks your browser's active tab to identify meeting links.</string>
+  <string>$APP_DISPLAY_NAME checks the active tab URL to detect calls like Google Meet so it can offer to take meeting notes. It never browses or changes tabs unless you explicitly ask it to.</string>
   <key>NSInputMonitoringUsageDescription</key>
   <string>$APP_DISPLAY_NAME monitors keyboard events to trigger push-to-talk dictation.</string>
   <key>NSAudioCaptureUsageDescription</key>
@@ -427,6 +497,10 @@ cat > "$STAGED_APP_DIR/Contents/Info.plist" <<PLIST
   <string>$SPARKLE_EDKEY</string>
   <key>SUEnableAutomaticChecks</key>
   <true/>
+  <key>SUAutomaticallyUpdate</key>
+  <true/>
+  <key>SUScheduledCheckInterval</key>
+  <integer>14400</integer>
 </dict>
 </plist>
 PLIST

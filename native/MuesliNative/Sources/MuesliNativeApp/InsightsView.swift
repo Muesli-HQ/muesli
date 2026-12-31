@@ -375,6 +375,8 @@ struct InsightsView: View {
         switch row.backend {
         case "openai-realtime":
             return "OpenAI · " + (row.endpoint.flatMap { URL(string: $0)?.host } ?? "Endpoint not recorded")
+        case "gemini-stt":
+            return "Gemini · " + (row.endpoint.flatMap { URL(string: $0)?.host } ?? "Endpoint not recorded")
         case "openrouter-stt":
             return "OpenRouter · " + (row.endpoint.flatMap { URL(string: $0)?.host } ?? "Endpoint not recorded")
         case .some(let backend):

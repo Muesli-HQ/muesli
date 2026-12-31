@@ -642,12 +642,18 @@ final class DictationAudioSessionManager: @unchecked Sendable {
     }
 
     private func restoreSessionAudioState(completion: (() -> Void)? = nil) {
+        let shouldWaitForDuckingRestore = duckingEnabledForSession
+        duckingEnabledForSession = false
+        if !shouldWaitForDuckingRestore {
+            mediaPlaybackController.restoreDictationMediaPause()
+        }
         duckingController.restoreDictationDucking { [self] in
-            self.mediaPlaybackController.restoreDictationMediaPause()
+            if shouldWaitForDuckingRestore {
+                self.mediaPlaybackController.restoreDictationMediaPause()
+            }
             completion?()
         }
         routingController.refreshRouteAfterDictationSession()
-        duckingEnabledForSession = false
     }
 
     private func makeRouteSnapshot(refreshInput: Bool = false) -> RouteSnapshot {

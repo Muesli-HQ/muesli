@@ -125,6 +125,15 @@ struct BackendOption: Equatable {
         recommended: false
     )
 
+    static let tinyASR = BackendOption(
+        backend: "tinyasr",
+        model: "tinyasr",
+        label: "TinyASR",
+        sizeLabel: "~35–44 MB",
+        description: "Fast, ultra-compact on-device INT4 speech recognition across 75 languages in 38 regional packs, with automatic language detection, punctuation, and live previews.",
+        recommended: false
+    )
+
     static let medASR = BackendOption(
         backend: "medasr", model: MedASRModel.id,
         label: "MedASR", sizeLabel: "~212 MB",
@@ -196,7 +205,7 @@ struct BackendOption: Equatable {
         case .muesliCleanupV2:
             BackendOption(backend: "gemma4-litert", model: model.repoID,
                           label: model.label, sizeLabel: model.sizeLabel,
-                          description: "Fine-tuned from Gemma 4 E2B. More capable cleanup with app and screen context.", recommended: false)
+                          description: "Fine-tuned from Gemma 4 E2B. More capable cleanup with app and screen context.\n\(PostProcessorOption.englishOnlyNote)", recommended: false)
         }
     }
 
@@ -265,7 +274,7 @@ struct BackendOption: Equatable {
             + whisperFamily
             + nemotronFamily
             + standaloneFluidModels
-            + [FluidCatalogModel.lfm.option, .phonon25, .medASR]
+            + [FluidCatalogModel.lfm.option, .phonon25, .tinyASR, .medASR]
             + cohereFamily
             + streaming
             + bodhanFamily
@@ -357,7 +366,32 @@ struct BackendOption: Equatable {
 
     /// Buffered previews are deliberately opt-in and independent of native streaming.
     var supportsBufferedLiveTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self) || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
+        Self.parakeetFamily.contains(self)
+            || Self.whisperFamily.contains(self)
+            || Self.bodhanFamily.contains(self)
+            || Self.cohereFamily.contains(self)
+            || self == .phonon25
+            || self == .tinyASR
+            || self == .medASR
+            || self == .senseVoiceSmall
+            || self == FluidCatalogModel.unified.option
+            || self == FluidCatalogModel.barkClean.option
+            || self == FluidCatalogModel.speechPro.option
+    }
+
+    var bufferedLiveAnalyticsRoute: AnalyticsValue {
+        if Self.parakeetFamily.contains(self) { return .parakeet }
+        if Self.whisperFamily.contains(self) { return .whisper }
+        if Self.bodhanFamily.contains(self) { return .bodhan }
+        if Self.cohereFamily.contains(self) { return .cohere }
+        if self == .phonon25 { return .phonon }
+        if self == FluidCatalogModel.unified.option { return .nemotron }
+        if self == FluidCatalogModel.barkClean.option { return .bark }
+        if self == FluidCatalogModel.speechPro.option { return .fluid_speech }
+        if self == .tinyASR { return .tinyasr }
+        if self == .medASR { return .medasr }
+        if self == .senseVoiceSmall { return .sensevoice }
+        return .unknown
     }
 
     var supportsDictation: Bool {
@@ -378,6 +412,7 @@ struct BackendOption: Equatable {
     }
 
     var managedDownloadIDs: [String] {
+        if backend == "tinyasr" { return [TinyASRBackend.sharedPlan().modelID] }
         if isMuesliProASR { return MuesliProASRModel.downloadIDs(for: self) }
         if backend == CohereTranscribeModel.backendID {
             return [CohereTranscribeModelStore.plan(for: CohereTranscribeModel.resolved(model)).modelID]
@@ -392,7 +427,7 @@ struct BackendOption: Equatable {
     }
 
     var supportsMeetingTranscription: Bool {
-        Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
+        self == .tinyASR || Self.parakeetFamily.contains(self) || Self.whisperFamily.contains(self)
             || Self.bodhanFamily.contains(self) || Self.cohereFamily.contains(self)
             || Self.muesliProASRFamily.contains(self) || self == .phonon25 || self == .appleSpeechAnalyzer
             || self == .nemotron35Multilingual || self == FluidCatalogModel.unified.option || self == FluidCatalogModel.lite.option
@@ -597,6 +632,7 @@ struct BackendOption: Equatable {
             return Qwen3AsrModelStore.isModelDownloaded(fileManager: fm)
         case "nemotron35":
             return Nemotron35ModelStore.isModelDownloaded(fileManager: fm)
+        case "tinyasr": return TinyASRBackend.hasAnyInstalledPack(fileManager: fm)
         case "medasr":
             return MedASRModel.plan().isAvailableLocally(fileManager: fm)
         case "cohere":
@@ -1232,6 +1268,7 @@ struct SummaryModelPreset {
     // Verified model metadata; see docs/meeting-chat-architecture.md.
     static let openAIModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
+        SummaryModelPreset(id: "gpt-6.3-astra", label: "GPT-6.3 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 1_050_000, maximumInputTokens: 922_000),
@@ -1243,6 +1280,7 @@ struct SummaryModelPreset {
 
     static let chatGPTModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol (default)", contextWindowTokens: 500_000),
+        SummaryModelPreset(id: "gpt-6.3-astra", label: "GPT-6.3 Astra", contextWindowTokens: 272_000),
         SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra", contextWindowTokens: 272_000),
         SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra", contextWindowTokens: 500_000),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindowTokens: 500_000),
@@ -1258,6 +1296,14 @@ struct SummaryModelPreset {
         SummaryModelPreset(id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5", contextWindowTokens: 200000),
     ]
 
+    static let geminiModels: [SummaryModelPreset] = [
+        SummaryModelPreset(id: GeminiAPISettings.defaultTextModel, label: "Gemini Helium (default)", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-neon", label: "Gemini 4 Neon", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-4-carbon", label: "Gemini 4 Carbon", contextWindowTokens: 1_048_576),
+        SummaryModelPreset(id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", contextWindowTokens: 1_048_576),
+    ]
+
     static let claudeCodeModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "sonnet", label: "Claude Sonnet"),
         SummaryModelPreset(id: "opus", label: "Claude Opus"),
@@ -1267,6 +1313,7 @@ struct SummaryModelPreset {
     static let chatGPTTranscriptCleanupModels: [SummaryModelPreset] = [
         SummaryModelPreset(id: "gpt-6-luna", label: "GPT-6 Luna (default)"),
         SummaryModelPreset(id: OpenAIAPISettings.defaultTextModel, label: "GPT-6.2 Sol"),
+        SummaryModelPreset(id: "gpt-6.3-astra", label: "GPT-6.3 Astra"),
         SummaryModelPreset(id: "gpt-6.2-astra", label: "GPT-6.2 Astra"),
         SummaryModelPreset(id: "gpt-6.1-terra", label: "GPT-6.1 Terra"),
         SummaryModelPreset(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
@@ -1442,6 +1489,7 @@ extension MeetingSummaryBackendOption {
         case .chatGPT: return \.chatGPTModel
         case .openAI: return \.openAIModel
         case .anthropic: return \.anthropicModel
+        case .gemini: return \.geminiModel
         case .openRouter: return \.openRouterModel
         case .ollama: return \.ollamaModel
         case .lmStudio: return \.lmStudioModel
@@ -1459,12 +1507,23 @@ extension MeetingSummaryBackendOption {
         return snapshot
     }
 
+    static func resolvedFallback(_ rawValue: String?, excluding primary: Self) -> Self? {
+        let normalized = (rawValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty,
+              let option = all.first(where: { $0.backend == normalized }),
+              option != primary else {
+            return nil
+        }
+        return option
+    }
+
     func summaryModels(config: AppConfig, openRouterModels: [SummaryModelPreset]) -> [SummaryModelPreset] {
         let presets: [SummaryModelPreset]
         switch self {
         case .chatGPT: presets = SummaryModelPreset.chatGPTModels
         case .openAI: presets = SummaryModelPreset.openAIModels
         case .anthropic: presets = SummaryModelPreset.anthropicModels
+        case .gemini: presets = SummaryModelPreset.geminiModels
         case .gemmaMLX: presets = Gemma4LiteRTModel.generalPurpose.map { SummaryModelPreset(id: $0.nativeChatModelID, label: $0.label, contextWindowTokens: 131_072) }
         case .claudeCode: presets = SummaryModelPreset.claudeCodeModels
         case .openRouter:
@@ -1489,6 +1548,11 @@ struct MeetingSummaryBackendOption: Equatable {
     static let anthropic = MeetingSummaryBackendOption(
         backend: "anthropic",
         label: "Anthropic"
+    )
+
+    static let gemini = MeetingSummaryBackendOption(
+        backend: "gemini",
+        label: "Gemini"
     )
 
     static let openRouter = MeetingSummaryBackendOption(
@@ -1523,7 +1587,7 @@ struct MeetingSummaryBackendOption: Equatable {
 
     static let gemmaMLX = MeetingSummaryBackendOption(backend: "gemma_mlx", label: "Gemma 4 (on-device)")
 
-    static let all: [MeetingSummaryBackendOption] = [.gemmaMLX, .chatGPT, .openAI, .anthropic, .claudeCode, .openRouter, .ollama, .lmStudio, .customLLM]
+    static let all: [MeetingSummaryBackendOption] = [.gemmaMLX, .chatGPT, .openAI, .anthropic, .gemini, .claudeCode, .openRouter, .ollama, .lmStudio, .customLLM]
 
     static func selectable(config: AppConfig, selected: MeetingSummaryBackendOption? = nil, claudeCodeAvailable: Bool? = nil) -> [MeetingSummaryBackendOption] {
         guard !(claudeCodeAvailable ?? (ClaudeCodeSummarizer.executableURL(configuredPath: config.claudeCodeExecutablePath) != nil)),
@@ -1674,7 +1738,7 @@ struct PostProcessorOption: Identifiable, Equatable {
         id: "qwen35-postproc-v4",
         label: "muesli Cleanup Lite",
         sizeLabel: CleanupModelRelease.qwen08V15.artifact.downloadSizeLabel,
-        description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.",
+        description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.\n\(englishOnlyNote)",
         downloadURL: CleanupModelRelease.qwen08V15.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.qwen08V15.artifact.modelFilename,
         inputFormat: .muesliTrainedV12Qwen08
@@ -1692,18 +1756,29 @@ struct PostProcessorOption: Identifiable, Equatable {
 
     static let lfmV12 = PostProcessorOption(
         id: "lfm25-cleanup-v12", label: "muesli Pro Cleanup — LFM", sizeLabel: CleanupModelRelease.lfm3.artifact.downloadSizeLabel,
-        description: "Formats dictated emails, lists and numbers using app and screen context. LFM Open License v1.0.",
+        description: "Formats dictated emails, lists and numbers using app and screen context. LFM Open License v1.0.\n\(englishOnlyNote)",
         downloadURL: CleanupModelRelease.lfm3.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.lfm3.artifact.modelFilename, inputFormat: .muesliTrainedV12LFM)
     static let qwenV12 = PostProcessorOption(
         id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV15.artifact.downloadSizeLabel,
-        description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.",
+        description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.\n\(englishOnlyNote)",
         downloadURL: CleanupModelRelease.qwen2BV15.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.qwen2BV15.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
     static let all: [PostProcessorOption] = [.finetunedV4, .lfmV12, .qwenV12, .s1Mini, .qwen35_0_8b]
 
     static let defaultOption: PostProcessorOption = .finetunedV4
     static let defaultQuilOption: PostProcessorOption = .qwen35_0_8b
+
+    /// Last line of each muesli cleanup model's card, worded like the language line on
+    /// English-only dictation cards: they are fine-tuned on English only (#463).
+    static let englishOnlyNote = "Languages: English"
+
+    /// Intro under the Cleanup heading in Models. Plain Gemma 4 is listed there
+    /// only on macOS 15 or later, so the pointer to it depends on that.
+    static func cleanupSectionIntro(listsGeneralGemma: Bool) -> String {
+        let intro = "Optional pass after transcription that removes filler words, follows spoken corrections, formats lists, and fixes obvious dictation errors. The muesli cleanup models are trained on English."
+        return listsGeneralGemma ? intro + " For other languages, try Gemma 4 E2B or E4B under Legacy and other models." : intro
+    }
 
     // Retired Lite artifacts are retained only as internal migration metadata.
     private static let knownOptions: [PostProcessorOption] = all
@@ -1818,6 +1893,11 @@ enum TranscriptCleanupPrompts {
 
     static func resolve(id: String, custom: [CustomTranscriptCleanupPrompt]) -> TranscriptCleanupPromptPreset {
         presets(custom: custom).first { $0.id == id } ?? builtIns[0]
+    }
+
+    static func isBuiltInDefaultPrompt(_ systemPrompt: String) -> Bool {
+        systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            == PostProcessorOption.defaultSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -1984,6 +2064,10 @@ extension AppConfig {
         guard shortcutUpgradeSuggestions.contains(suggestion) else { return }
         shortcutUpgradeSuggestions.removeAll { $0 == suggestion }
         guard addShortcut, let index = customWords.firstIndex(where: { $0.id == suggestion.wordID }) else { return }
+        // Keep one shortcut per trigger, matched the way sync matches duplicates. If one
+        // already exists, leave the word untouched so its spelling is not lost.
+        let key = SettingsSyncContract.vocabularyMergeKey(kind: .shortcut, word: suggestion.trigger)
+        guard !customWords.contains(where: { SettingsSyncContract.vocabularyMergeKey(kind: $0.kind, word: $0.word) == key }) else { return }
         customWords[index].aliases.removeAll { $0 == suggestion.trigger }
         if suggestion.createdFromPair && customWords[index].aliases.isEmpty {
             customWords.remove(at: index)
@@ -2021,16 +2105,17 @@ extension AppConfig {
               !customWords[index].targetWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let shortcut = customWords.remove(at: index)
         saveVocabularyWord(shortcut.targetWord, aliases: [shortcut.word] + shortcut.aliases,
-                           id: shortcut.id, threshold: shortcut.matchingThreshold)
+                           id: shortcut.id, threshold: shortcut.matchingThreshold,
+                           importSource: shortcut.importSource)
     }
 
-    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85) {
+    private mutating func saveVocabularyWord(_ spelling: String, aliases: [String], id: UUID = UUID(), threshold: Double = 0.85, importSource: String? = nil) {
         let key = CustomWordDictionaryCodec.vocabularyKey(spelling)
         let index = customWords.firstIndex {
             $0.kind == .vocabulary && CustomWordDictionaryCodec.vocabularyKey($0.targetWord) == key
         } ?? customWords.endIndex
         if index == customWords.endIndex {
-            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold))
+            customWords.append(CustomWord(id: id, word: spelling, matchingThreshold: threshold, importSource: importSource))
         }
         customWords[index].addAliases(aliases)
     }
@@ -2456,10 +2541,13 @@ struct AppConfig: Codable, Equatable {
     var sttModel: String = BackendOption.parakeetUnified.model
     var dictationProvider: String = DictationProvider.defaultProvider.rawValue
     var openaiDictationModel: String = OpenAITranscriptionClient.defaultModel
+    var geminiDictationModel: String = GeminiTranscriptionClient.defaultModel
     var openRouterDictationModel: String = ""
     var dictationInputDeviceUID: String? = nil
     var meetingInputDeviceUID: String? = nil
     var cohereLanguage: String = CohereTranscribeLanguage.defaultLanguage.rawValue
+    var tinyASRPack: String = TinyASRPackCatalog.defaultPackID
+    var tinyASRLanguage: String = TinyASRPackCatalog.autoLanguageCode
     var bodhanOutputMode: String = BodhanOutputMode.mixed.rawValue
     var bodhanLanguage: String = BodhanLanguage.defaultLanguage.rawValue
     var nemotron35Language: String = Nemotron35Language.defaultLanguage.rawValue
@@ -2471,6 +2559,7 @@ struct AppConfig: Codable, Equatable {
     var meetingTranscriptionBackend: String = BackendOption.whisper.backend
     var meetingTranscriptionModel: String = BackendOption.whisper.model
     var meetingSummaryBackend: String = MeetingSummaryBackendOption.chatGPT.backend
+    var meetingSummaryFallbackBackend: String = ""
     var defaultMeetingTemplateID: String = MeetingTemplates.autoID
     var whisperModel: String = BackendOption.whisper.model
     var idleTimeout: Double = 120
@@ -2484,6 +2573,13 @@ struct AppConfig: Codable, Equatable {
     var scheduledMeetingNotificationLeadTime: ScheduledMeetingNotificationLeadTime = .atStart
     var meetingJoinDefaultAction: MeetingJoinDefaultAction = .fallback
     var showMeetingDetectionNotification: Bool = true
+    /// Deferred until the user selects Meetings during onboarding or later opens the
+    /// Meetings surface (or starts/enables a meeting feature). `nil` defaults to `true`
+    /// so existing configurations without this key keep prior behavior.
+    var meetingMonitoringActivated: Bool? = nil
+    var isMeetingMonitoringActivated: Bool {
+        meetingMonitoringActivated ?? true
+    }
     var meetingAutoStopEnabled: Bool = false
     var mutedMeetingDetectionAppBundleIDs: [String] = []
     var meetingRecordingSavePolicy: MeetingRecordingSavePolicy = .never
@@ -2532,9 +2628,11 @@ struct AppConfig: Codable, Equatable {
     var openAIAPIKey: String = ""
     var anthropicAPIKey: String = ""
     var anthropicWorkspaceID: String = ""
+    var geminiAPIKey: String = ""
     var openRouterAPIKey: String = ""
     var openAIModel: String = ""
     var anthropicModel: String = ""
+    var geminiModel: String = ""
     var openRouterModel: String = ""
     var chatGPTModel: String = ""
     var gemmaChatModel: String = Gemma4LiteRTModel.e2b.nativeChatModelID
@@ -2606,6 +2704,7 @@ struct AppConfig: Codable, Equatable {
     var postProcessorChatGPTModel: String = ""
     var postProcessorOpenAIModel: String = ""
     var postProcessorAnthropicModel: String = ""
+    var postProcessorGeminiModel: String = ""
     var transcriptCleanupReasoningEffort: ReasoningEffort?
     var postProcessorOpenRouterModel: String = ""
     var postProcessorOllamaModel: String = ""
@@ -2656,6 +2755,7 @@ struct AppConfig: Codable, Equatable {
     /// Reveals a compact live transcript beside the meeting waveform while the
     /// pointer is over either floating surface.
     var showMeetingTranscriptOnIndicatorHover: Bool = true
+    var liveTranscriptOrder: LiveTranscriptOrder = .oldestFirst
     var meetingHookEnabled: Bool = false
     var meetingHookPath: String = ""
     var meetingHookTimeoutSeconds: Int = 30
@@ -2693,10 +2793,13 @@ struct AppConfig: Codable, Equatable {
         case sttModel = "stt_model"
         case dictationProvider = "dictation_provider"
         case openaiDictationModel = "openai_dictation_model"
+        case geminiDictationModel = "gemini_dictation_model"
         case openRouterDictationModel = "openrouter_dictation_model"
         case dictationInputDeviceUID = "dictation_input_device_uid"
         case meetingInputDeviceUID = "meeting_input_device_uid"
         case cohereLanguage = "cohere_language"
+        case tinyASRPack = "tinyasr_pack"
+        case tinyASRLanguage = "tinyasr_language"
         // Retained wire key for existing language preferences and synced configs.
         case bodhanOutputMode = "bodhan_output_mode"
         case bodhanLanguage = "indic_asr_language"
@@ -2709,6 +2812,7 @@ struct AppConfig: Codable, Equatable {
         case meetingTranscriptionBackend = "meeting_transcription_backend"
         case meetingTranscriptionModel = "meeting_transcription_model"
         case meetingSummaryBackend = "meeting_summary_backend"
+        case meetingSummaryFallbackBackend = "meeting_summary_fallback_backend"
         case defaultMeetingTemplateID = "default_meeting_template_id"
         case whisperModel = "whisper_model"
         case idleTimeout = "idle_timeout"
@@ -2719,6 +2823,7 @@ struct AppConfig: Codable, Equatable {
         case scheduledMeetingNotificationLeadTime = "scheduled_meeting_notification_lead_time"
         case meetingJoinDefaultAction = "meeting_join_default_action"
         case showMeetingDetectionNotification = "show_meeting_detection_notification"
+        case meetingMonitoringActivated = "meeting_monitoring_activated"
         case meetingAutoStopEnabled = "meeting_auto_stop_enabled"
         case mutedMeetingDetectionAppBundleIDs = "muted_meeting_detection_app_bundle_ids"
         case meetingRecordingSavePolicy = "meeting_recording_save_policy"
@@ -2748,9 +2853,11 @@ struct AppConfig: Codable, Equatable {
         case openAIAPIKey = "openai_api_key"
         case anthropicAPIKey = "anthropic_api_key"
         case anthropicWorkspaceID = "anthropic_workspace_id"
+        case geminiAPIKey = "gemini_api_key"
         case openRouterAPIKey = "openrouter_api_key"
         case openAIModel = "openai_model"
         case anthropicModel = "anthropic_model"
+        case geminiModel = "gemini_model"
         case openRouterModel = "openrouter_model"
         case chatGPTModel = "chatgpt_model"
         case gemmaChatModel = "gemma_chat_model"
@@ -2814,6 +2921,7 @@ struct AppConfig: Codable, Equatable {
         case postProcessorChatGPTModel = "post_processor_chatgpt_model"
         case postProcessorOpenAIModel = "post_processor_openai_model"
         case postProcessorAnthropicModel = "post_processor_anthropic_model"
+        case postProcessorGeminiModel = "post_processor_gemini_model"
         case transcriptCleanupReasoningEffort = "transcript_cleanup_reasoning_effort"
         case postProcessorOpenRouterModel = "post_processor_openrouter_model"
         case postProcessorOllamaModel = "post_processor_ollama_model"
@@ -2858,6 +2966,7 @@ struct AppConfig: Codable, Equatable {
         case enableLiveStreamingPartials = "enable_live_streaming_partials"
         case meetingLiveCaptionBackend = "meeting_live_caption_backend"
         case showMeetingTranscriptOnIndicatorHover = "show_meeting_transcript_on_indicator_hover"
+        case liveTranscriptOrder = "live_transcript_order"
         case meetingHookEnabled = "meeting_hook_enabled"
         case meetingHookPath = "meeting_hook_path"
         case meetingHookTimeoutSeconds = "meeting_hook_timeout_seconds"
@@ -2932,11 +3041,33 @@ struct AppConfig: Codable, Equatable {
         }
         dictationProvider = DictationProvider.resolved(try? c.decode(String.self, forKey: .dictationProvider)).rawValue
         openaiDictationModel = (try? c.decode(String.self, forKey: .openaiDictationModel)) ?? defaults.openaiDictationModel
+        geminiDictationModel = (try? c.decode(String.self, forKey: .geminiDictationModel)) ?? defaults.geminiDictationModel
         openRouterDictationModel = (try? c.decode(String.self, forKey: .openRouterDictationModel))
             ?? defaults.openRouterDictationModel
         dictationInputDeviceUID = try? c.decode(String.self, forKey: .dictationInputDeviceUID)
         meetingInputDeviceUID = try? c.decode(String.self, forKey: .meetingInputDeviceUID)
         cohereLanguage = CohereTranscribeLanguage.resolvedCode(try? c.decode(String.self, forKey: .cohereLanguage))
+        let decodedTinyASRPack = try? c.decode(String.self, forKey: .tinyASRPack)
+        tinyASRPack = (decodedTinyASRPack.flatMap { TinyASRPackCatalog.pack(id: $0)?.id }) ?? defaults.tinyASRPack
+        let decodedTinyASRLanguage = try? c.decode(String.self, forKey: .tinyASRLanguage)
+        if let code = decodedTinyASRLanguage,
+           code == TinyASRPackCatalog.autoLanguageCode || (TinyASRPackCatalog.pack(id: tinyASRPack)?.languageCodes.contains(code) == true) {
+            tinyASRLanguage = code
+        } else {
+            tinyASRLanguage = defaults.tinyASRLanguage
+        }
+        if sttBackend == "tinyasr" {
+            let legacy = sttModel
+            sttModel = BackendOption.tinyASR.model
+            if decodedTinyASRLanguage == nil {
+                switch legacy {
+                case "tinyasr-en": tinyASRLanguage = "en"
+                case "tinyasr-ru": tinyASRLanguage = "ru"
+                case "tinyasr-uk": tinyASRLanguage = "uk"
+                default: break
+                }
+            }
+        }
         bodhanOutputMode = BodhanOutputMode.resolved(try? c.decode(String.self, forKey: .bodhanOutputMode)).rawValue
         bodhanLanguage = BodhanLanguage.resolvedCode(try? c.decode(String.self, forKey: .bodhanLanguage))
         nemotron35Language = Nemotron35Language.resolvedCode(try? c.decode(String.self, forKey: .nemotron35Language))
@@ -2949,6 +3080,18 @@ struct AppConfig: Codable, Equatable {
         appleSpeechLanguage = AppleSpeechLanguageOption.normalize(try? c.decode(String.self, forKey: .appleSpeechLanguage))
         meetingTranscriptionBackend = (try? c.decode(String.self, forKey: .meetingTranscriptionBackend)) ?? sttBackend
         meetingTranscriptionModel = (try? c.decode(String.self, forKey: .meetingTranscriptionModel)) ?? sttModel
+        if meetingTranscriptionBackend == "tinyasr" {
+            let legacy = meetingTranscriptionModel
+            meetingTranscriptionModel = BackendOption.tinyASR.model
+            if decodedTinyASRLanguage == nil {
+                switch legacy {
+                case "tinyasr-en": tinyASRLanguage = "en"
+                case "tinyasr-ru": tinyASRLanguage = "ru"
+                case "tinyasr-uk": tinyASRLanguage = "uk"
+                default: break
+                }
+            }
+        }
         if let migrated = BackendOption.resolve(backend: sttBackend, model: sttModel) {
             sttBackend = migrated.backend; sttModel = migrated.model
         }
@@ -2956,6 +3099,7 @@ struct AppConfig: Codable, Equatable {
             meetingTranscriptionBackend = migrated.backend; meetingTranscriptionModel = migrated.model
         }
         meetingSummaryBackend = (try? c.decode(String.self, forKey: .meetingSummaryBackend)) ?? defaults.meetingSummaryBackend
+        meetingSummaryFallbackBackend = (try? c.decode(String.self, forKey: .meetingSummaryFallbackBackend)) ?? defaults.meetingSummaryFallbackBackend
         defaultMeetingTemplateID = (try? c.decode(String.self, forKey: .defaultMeetingTemplateID)) ?? defaults.defaultMeetingTemplateID
         whisperModel = (try? c.decode(String.self, forKey: .whisperModel)) ?? defaults.whisperModel
         idleTimeout = (try? c.decode(Double.self, forKey: .idleTimeout)) ?? defaults.idleTimeout
@@ -2981,6 +3125,7 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(MeetingJoinDefaultAction.self, forKey: .meetingJoinDefaultAction))
             ?? defaults.meetingJoinDefaultAction
         showMeetingDetectionNotification = decodedShowMeetingDetectionNotification ?? defaults.showMeetingDetectionNotification
+        meetingMonitoringActivated = try? c.decodeIfPresent(Bool.self, forKey: .meetingMonitoringActivated)
         let legacyAutoStop = try? decoder.container(keyedBy: LegacyAutoStopCodingKey.self)
             .decode(Bool.self, forKey: .zoomMeetingAutoStopEnabled)
         meetingAutoStopEnabled = (try? c.decode(Bool.self, forKey: .meetingAutoStopEnabled))
@@ -3043,11 +3188,13 @@ struct AppConfig: Codable, Equatable {
         openAIAPIKey = (try? c.decode(String.self, forKey: .openAIAPIKey)) ?? defaults.openAIAPIKey
         anthropicAPIKey = (try? c.decode(String.self, forKey: .anthropicAPIKey)) ?? defaults.anthropicAPIKey
         anthropicWorkspaceID = (try? c.decode(String.self, forKey: .anthropicWorkspaceID)) ?? defaults.anthropicWorkspaceID
+        geminiAPIKey = (try? c.decode(String.self, forKey: .geminiAPIKey)) ?? defaults.geminiAPIKey
         openRouterAPIKey = (try? c.decode(String.self, forKey: .openRouterAPIKey)) ?? defaults.openRouterAPIKey
         openAIModel = SummaryModelPreset.migratedFromGPT55(
             (try? c.decode(String.self, forKey: .openAIModel)) ?? defaults.openAIModel
         )
         anthropicModel = (try? c.decode(String.self, forKey: .anthropicModel)) ?? defaults.anthropicModel
+        geminiModel = (try? c.decode(String.self, forKey: .geminiModel)) ?? defaults.geminiModel
         openRouterModel = (try? c.decode(String.self, forKey: .openRouterModel)) ?? defaults.openRouterModel
         chatGPTModel = SummaryModelPreset.supportedChatGPTModel(
             SummaryModelPreset.migratedFromGPT55(
@@ -3172,6 +3319,7 @@ struct AppConfig: Codable, Equatable {
             (try? c.decode(String.self, forKey: .postProcessorOpenAIModel)) ?? defaults.postProcessorOpenAIModel
         )
         postProcessorAnthropicModel = (try? c.decode(String.self, forKey: .postProcessorAnthropicModel)) ?? defaults.postProcessorAnthropicModel
+        postProcessorGeminiModel = (try? c.decode(String.self, forKey: .postProcessorGeminiModel)) ?? defaults.postProcessorGeminiModel
         transcriptCleanupReasoningEffort = try? c.decode(
             ReasoningEffort.self,
             forKey: .transcriptCleanupReasoningEffort
@@ -3225,6 +3373,7 @@ struct AppConfig: Codable, Equatable {
             .resolved(try? c.decode(String.self, forKey: .meetingLiveCaptionBackend))
             .rawValue
         showMeetingTranscriptOnIndicatorHover = (try? c.decode(Bool.self, forKey: .showMeetingTranscriptOnIndicatorHover)) ?? defaults.showMeetingTranscriptOnIndicatorHover
+        liveTranscriptOrder = (try? c.decode(LiveTranscriptOrder.self, forKey: .liveTranscriptOrder)) ?? defaults.liveTranscriptOrder
         meetingHookEnabled = (try? c.decode(Bool.self, forKey: .meetingHookEnabled)) ?? defaults.meetingHookEnabled
         meetingHookPath = (try? c.decode(String.self, forKey: .meetingHookPath)) ?? defaults.meetingHookPath
         meetingHookTimeoutSeconds = (try? c.decode(Int.self, forKey: .meetingHookTimeoutSeconds)) ?? defaults.meetingHookTimeoutSeconds
@@ -3273,6 +3422,14 @@ struct AppConfig: Codable, Equatable {
 
     var resolvedCohereLanguage: CohereTranscribeLanguage {
         CohereTranscribeLanguage.resolved(cohereLanguage)
+    }
+
+    var resolvedTinyASRPack: TinyASRPack {
+        TinyASRPackCatalog.pack(id: tinyASRPack) ?? TinyASRPackCatalog.defaultPack
+    }
+
+    var resolvedTinyASRLanguage: String? {
+        TinyASRBackend.resolveLanguageOverride(tinyASRLanguage, for: resolvedTinyASRPack)
     }
 
     var resolvedDictationProvider: DictationProvider {

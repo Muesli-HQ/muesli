@@ -229,6 +229,13 @@ final class RecordedAudioDiarizationSession {
 actor MeetingRecordingTranscriber {
     static let windowSeconds: Double = 5
     static let overlapSeconds: Double = 0.4
+    static let bodhanWindowSeconds: Double = 12
+    static let bodhanOverlapSeconds: Double = 0.8
+
+    static func exceedsHighSkipRatio(skippedWindows: Int, processedWindows: Int) -> Bool {
+        skippedWindows >= 3 && Double(skippedWindows) / Double(max(1, processedWindows)) > 0.30
+    }
+
     private static let overlapTokenExpression = try! NSRegularExpression(pattern: #"\p{Han}|[\p{L}\p{N}&&[^\p{Han}]]+|[^\s]"#)
     private static let hanCharacterExpression = try? NSRegularExpression(pattern: #"\p{Han}"#)
     private static let kanaHangulExpression = try? NSRegularExpression(pattern: #"[\p{Hiragana}\p{Katakana}\p{Hangul}]"#)
@@ -236,26 +243,49 @@ actor MeetingRecordingTranscriber {
     func transcribe(
         url: URL,
         preserveWordTimes: Bool = false,
+        windowSeconds: Double? = nil,
+        overlapSeconds: Double? = nil,
+        quietCuts: Bool = false,
         outputLanguage: String? = nil,
         infer: @Sendable (URL) async throws -> SpeechTranscriptionResult,
+        skipWindow: @Sendable (_ error: Error, _ start: Double, _ end: Double) async -> Bool = { _, _, _ in false },
+        onPartialWindow: @Sendable (_ start: Double, _ end: Double) async -> Void = { _, _ in },
         progress: @Sendable (Double, String) async -> Void
     ) async throws -> SpeechTranscriptionResult {
-        let reader = try RecordingAudioWindowReader(url: url, seconds: preserveWordTimes ? 60 : Self.windowSeconds, overlapSeconds: Self.overlapSeconds)
+        let reader = try RecordingAudioWindowReader(
+            url: url,
+            seconds: windowSeconds ?? (preserveWordTimes ? 60 : Self.windowSeconds),
+            overlapSeconds: overlapSeconds ?? Self.overlapSeconds,
+            quietCuts: quietCuts
+        )
         defer { reader.close() }
         var transcript = ""
         var previousWindowText = ""
         var segments: [SpeechSegment] = []
+        var anyPartialLoss = false
         while let window = try reader.next() {
-            let result = try await infer(window.url)
+            let result: SpeechTranscriptionResult
+            do {
+                result = try await infer(window.url)
+            } catch {
+                guard !(error is CancellationError), !Task.isCancelled,
+                      await skipWindow(error, window.start, window.end) else { throw error }
+                anyPartialLoss = true
+                result = SpeechTranscriptionResult(text: "", segments: [])
+            }
+            if result.hasPartialLoss {
+                anyPartialLoss = true
+                await onPartialWindow(window.start, window.end)
+            }
             try Task.checkCancellation()
             let addition = Self.removingOverlap(
                 previous: previousWindowText,
                 next: result.text,
                 outputLanguage: outputLanguage
             )
-            // A silent window breaks the shared-word boundary. Never match text
-            // from an earlier, non-overlapping speech region.
-            previousWindowText = String(result.text.suffix(400))
+            // A silent or partially lost window breaks the shared-word boundary.
+            // Never match text from an earlier, non-overlapping speech region.
+            previousWindowText = result.hasPartialLoss ? "" : String(result.text.suffix(400))
             if !addition.isEmpty {
                 let joinsHanRun = Self.isChineseOutput(outputLanguage)
                     && ChineseTranscriptionOutput.joinsHanBoundary(previous: transcript, next: addition)
@@ -271,20 +301,60 @@ actor MeetingRecordingTranscriber {
             let preview = String(transcript.suffix(2_000))
             await progress(window.fraction, ChineseTranscriptionOutput.apply(preview, language: outputLanguage))
         }
-        return SpeechTranscriptionResult(text: transcript, segments: segments)
+        return SpeechTranscriptionResult(text: transcript, segments: segments, hasPartialLoss: anyPartialLoss)
             .convertingChineseOutput(language: outputLanguage)
     }
 
     /// Match backwards so deduplicated overlap words and filtered fillers cannot reappear.
+    /// Also matches contiguous joined runs (e.g. CJK characters / Khmer syllables) to preserve
+    /// per-unit timestamps for speaker attribution.
     static func timedWords(for text: String, in segments: [SpeechSegment], offset: Double) -> [SpeechSegment]? {
         var remaining = segments[...]
         var matched: [SpeechSegment] = []
         for token in text.split(whereSeparator: \.isWhitespace).reversed() {
             let display = String(token)
-            guard let index = remaining.lastIndex(where: { $0.text.caseInsensitiveCompare(display) == .orderedSame }) else { return nil }
-            let segment = remaining[index]
-            matched.append(SpeechSegment(start: offset + segment.start, end: offset + segment.end, text: display, isCompleteWord: true))
-            remaining = remaining[..<index]
+            if let index = remaining.lastIndex(where: { $0.text.caseInsensitiveCompare(display) == .orderedSame }) {
+                let segment = remaining[index]
+                matched.append(SpeechSegment(
+                    start: offset + segment.start,
+                    end: offset + segment.end,
+                    text: display,
+                    isCompleteWord: true,
+                    joinsPrevious: segment.joinsPrevious
+                ))
+                remaining = remaining[..<index]
+                continue
+            }
+            var endIdx = remaining.endIndex
+            var foundRange: Range<Int>?
+            while endIdx > remaining.startIndex && foundRange == nil {
+                var joined = ""
+                var idx = endIdx
+                while idx > remaining.startIndex {
+                    let prev = remaining.index(before: idx)
+                    joined = remaining[prev].text + joined
+                    idx = prev
+                    if joined.caseInsensitiveCompare(display) == .orderedSame {
+                        foundRange = idx..<endIdx
+                        break
+                    }
+                    if joined.count >= display.count {
+                        break
+                    }
+                }
+                endIdx = remaining.index(before: endIdx)
+            }
+            guard let range = foundRange else { return nil }
+            for segment in remaining[range].reversed() {
+                matched.append(SpeechSegment(
+                    start: offset + segment.start,
+                    end: offset + segment.end,
+                    text: segment.text,
+                    isCompleteWord: true,
+                    joinsPrevious: segment.joinsPrevious
+                ))
+            }
+            remaining = remaining[..<range.lowerBound]
         }
         return matched.reversed()
     }
@@ -367,6 +437,16 @@ struct MeetingRetranscriptionProgress: Equatable {
     var message: String = "Preparing model…"
     var warning: String?
     var isRunning: Bool { phase == .preparing || phase == .transcribing || phase == .diarizing || phase == .summarizing }
+
+    static func skippedSegmentsNotice(_ skippedWindows: Int) -> String? {
+        guard skippedWindows > 0 else { return nil }
+        return "Skipped \(skippedWindows) short segment\(skippedWindows == 1 ? "" : "s") the model could not transcribe."
+    }
+
+    static func warning(diarization: String?, skippedWindows: Int) -> String? {
+        let notices = [diarization, skippedSegmentsNotice(skippedWindows)].compactMap { $0 }
+        return notices.isEmpty ? nil : notices.joined(separator: " ")
+    }
 }
 
 enum RecordedTranscriptDiarization {

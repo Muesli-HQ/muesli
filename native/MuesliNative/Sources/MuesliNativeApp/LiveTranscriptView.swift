@@ -211,16 +211,81 @@ struct LiveTranscriptFeedView: View {
 
 }
 
+/// Order of the meeting's Live tab. The hover transcript is always oldest first.
+enum LiveTranscriptOrder: String, Codable, CaseIterable {
+    case oldestFirst = "oldest_first"
+    case newestFirst = "newest_first"
+}
+
+enum LiveTranscriptScrollMove: Equatable {
+    case up
+    case down
+    case unchanged
+
+    /// Classify a clip-view change while filtering out window resizes, sub-0.5 pt
+    /// SwiftUI rounding jitter, and LazyVStack height-shrink clamps at the bottom.
+    static func classify(
+        previousBounds: NSRect,
+        previousBottom: CGFloat,
+        currentBounds: NSRect,
+        currentBottom: CGFloat
+    ) -> LiveTranscriptScrollMove {
+        guard currentBounds.size == previousBounds.size else { return .unchanged }
+        if currentBounds.minY <= previousBounds.minY - 0.5 && currentBottom <= previousBottom - 0.5 {
+            return .up
+        }
+        if currentBounds.minY >= previousBounds.minY + 0.5 {
+            return .down
+        }
+        return .unchanged
+    }
+}
+
+struct LiveTranscriptScrollTracker: Equatable {
+    private(set) var lastBounds = NSRect.zero
+    private(set) var lastBottom: CGFloat = 0
+
+    mutating func reset(bounds: NSRect, bottom: CGFloat) {
+        lastBounds = bounds
+        lastBottom = bottom
+    }
+
+    /// Accumulate sub-0.5 pt scroll steps against the prior baseline while rebasing on
+    /// classified moves, window resizes, and document-height changes.
+    mutating func record(bounds: NSRect, bottom: CGFloat) -> LiveTranscriptScrollMove {
+        let move = LiveTranscriptScrollMove.classify(
+            previousBounds: lastBounds,
+            previousBottom: lastBottom,
+            currentBounds: bounds,
+            currentBottom: bottom
+        )
+        let isSubThresholdOriginStep =
+            move == .unchanged
+            && bounds.size == lastBounds.size
+            && bounds.minY != lastBounds.minY
+            && abs(bounds.minY - lastBounds.minY) < 0.5
+            && abs(bottom - lastBottom) < 0.5
+        if !isSubThresholdOriginStep {
+            lastBounds = bounds
+            lastBottom = bottom
+        }
+        return move
+    }
+}
+
 struct LiveTranscriptView: View {
     let transcript: String
-    /// Provisional streaming tails render above committed captions and remain
-    /// outside the durable transcript until their chunk is committed.
+    /// Provisional streaming tails render at the newest end of committed captions
+    /// and remain outside the durable transcript until their chunk is committed.
     var partialYou: String = ""
     var partialOthers: String = ""
+    var newestFirst = false
     @State var presentation = LiveTranscriptPresentationModel()
     @State private var didCopy = false
     @State private var follow = LiveTranscriptFollowState()
+    @State private var jumpGeneration = 0
     private let topID = "liveTranscriptTop"
+    private let bottomID = "liveTranscriptEnd"
 
     private var input: LiveTranscriptInput {
         .init(transcript: transcript, partialYou: partialYou, partialOthers: partialOthers)
@@ -251,39 +316,38 @@ struct LiveTranscriptView: View {
                             horizontalPadding: MuesliTheme.spacing16,
                             topPadding: 44,
                             bottomPadding: MuesliTheme.spacing8,
-                            newestFirst: true
+                            newestFirst: newestFirst
                         )
+                        // Outside the lazy feed, whose estimated height can run past its last row.
+                        // Scrolling to this end makes SwiftUI measure and correct that height.
+                        Color.clear.frame(height: 1).id(bottomID)
                     }
                     .background {
-                        LiveTranscriptScrollObserver { top in
+                        LiveTranscriptScrollObserver { top, bottom, move in
                             var next = follow
-                            let shouldRefresh = next.updateTop(top)
+                            let shouldRefresh = next.updateTop(newestFirst ? top : bottom, move: newestFirst ? nil : move)
+                            // Catch up on return, or when a resize/layout pass moved the end out of view.
+                            let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -4)
                             if next != follow { follow = next }
-                            if shouldRefresh { refreshPresentation() }
+                            if catchUp { jumpToLatest(proxy) } else if shouldRefresh { refreshPresentation() }
                         }
                     }
                     .textSelection(.enabled)
                 }
                 .onChange(of: input) { _, _ in
-                    if follow.receiveUpdate() { refreshPresentation() }
+                    guard follow.receiveUpdate(holdingSnapshot: newestFirst) else { return }
+                    if !newestFirst && follow.isFollowing { jumpToLatest(proxy) } else { refreshPresentation() }
                 }
-                .onAppear {
-                    follow.showLatest()
-                    refreshPresentation()
-                    proxy.scrollTo(topID, anchor: .top)
-                }
-                .overlay(alignment: .top) {
+                .onChange(of: newestFirst) { _, _ in jumpToLatest(proxy) }
+                .onAppear { jumpToLatest(proxy) }
+                .overlay(alignment: newestFirst ? .top : .bottom) {
                     if follow.hasPendingUpdates {
-                        Button {
-                            follow.showLatest()
-                            refreshPresentation()
-                            proxy.scrollTo(topID, anchor: .top)
-                        } label: {
-                            Label("New messages", systemImage: "arrow.up")
+                        Button { jumpToLatest(proxy) } label: {
+                            Label("New messages", systemImage: newestFirst ? "arrow.up" : "arrow.down")
                                 .font(MuesliTheme.callout())
                         }
                         .buttonStyle(.bordered)
-                        .padding(.top, MuesliTheme.spacing8)
+                        .padding(newestFirst ? .top : .bottom, MuesliTheme.spacing8)
                     }
                 }
             }
@@ -321,6 +385,19 @@ struct LiveTranscriptView: View {
             didCopy = false
         }
     }
+
+    private func jumpToLatest(_ proxy: ScrollViewProxy) {
+        jumpGeneration += 1
+        let generation = jumpGeneration
+        follow.showLatest()
+        refreshPresentation()
+        guard !newestFirst else { return proxy.scrollTo(topID, anchor: .top) }
+        // Wait for the refreshed rows to lay out; unanimated so the observer sees no midway offset.
+        DispatchQueue.main.async {
+            guard follow.isFollowing, jumpGeneration == generation else { return }
+            proxy.scrollTo(bottomID, anchor: .bottom)
+        }
+    }
 }
 
 private struct LiveTranscriptInput: Equatable {
@@ -332,48 +409,85 @@ private struct LiveTranscriptInput: Equatable {
 /// Observe the actual clip view: SwiftUI geometry preferences on macOS do not
 /// reliably update when the native scroll view moves its content.
 private struct LiveTranscriptScrollObserver: NSViewRepresentable {
-    var onTopChanged: (CGFloat) -> Void
+    /// Offsets past the top and bottom edges: 0 at the edge, negative when scrolled away.
+    var onScroll: (_ top: CGFloat, _ bottom: CGFloat, _ move: LiveTranscriptScrollMove) -> Void
 
     func makeNSView(context: Context) -> ObserverView { ObserverView() }
     func updateNSView(_ view: ObserverView, context: Context) {
-        view.onTopChanged = onTopChanged
+        view.onScroll = onScroll
         view.attach()
     }
 
     final class ObserverView: NSView {
-        var onTopChanged: ((CGFloat) -> Void)?
+        var onScroll: ((CGFloat, CGFloat, LiveTranscriptScrollMove) -> Void)?
+        private var tracker = LiveTranscriptScrollTracker()
         private weak var clip: NSClipView?
+        private weak var document: NSView?
         private var observation: NSObjectProtocol?
+        private var documentObservation: NSObjectProtocol?
 
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach() }
         override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach() }
 
         func attach() {
             let next = window == nil ? nil : enclosingScrollView?.contentView
-            guard next !== clip else { return }
-            if let observation { NotificationCenter.default.removeObserver(observation) }
-            observation = nil
-            clip = next
-            guard let next else { return }
-            next.postsBoundsChangedNotifications = true
-            observation = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification, object: next, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.report() }
+            let nextDocument = next?.documentView
+            let clipChanged = next !== clip
+            let documentChanged = nextDocument !== document
+            guard clipChanged || documentChanged else { return }
+
+            if clipChanged {
+                if let observation { NotificationCenter.default.removeObserver(observation) }
+                observation = nil
+                clip = next
+                let bounds = next?.bounds ?? .zero
+                tracker.reset(bounds: bounds, bottom: bounds.maxY - (nextDocument?.frame.height ?? 0))
+                if let next {
+                    next.postsBoundsChangedNotifications = true
+                    observation = NotificationCenter.default.addObserver(
+                        forName: NSView.boundsDidChangeNotification, object: next, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.report() }
+                    }
+                }
             }
-            report()
+
+            if documentChanged {
+                if let documentObservation { NotificationCenter.default.removeObserver(documentObservation) }
+                documentObservation = nil
+                document = nextDocument
+                if let nextDocument {
+                    nextDocument.postsFrameChangedNotifications = true
+                    documentObservation = NotificationCenter.default.addObserver(
+                        forName: NSView.frameDidChangeNotification, object: nextDocument, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.report() }
+                    }
+                }
+            }
+
+            if clip != nil {
+                report()
+            }
         }
 
         private func report() {
+            guard let clip else { return }
+            // Read now: the lazy feed can revise its estimated height before delivery.
+            let bounds = clip.bounds
+            let bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
+            let move = tracker.record(bounds: bounds, bottom: bottom)
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
-                guard let self, let clip = self.clip else { return }
-                self.onTopChanged?(-clip.bounds.minY)
+                guard let self, self.clip === clip else { return }
+                let deliveredMove = clip.bounds.size == bounds.size ? move : .unchanged
+                self.onScroll?(-bounds.minY, bottom, deliveredMove)
             }
         }
 
         deinit {
             if let observation { NotificationCenter.default.removeObserver(observation) }
+            if let documentObservation { NotificationCenter.default.removeObserver(documentObservation) }
         }
     }
 }
@@ -384,16 +498,32 @@ struct LiveTranscriptFollowState: Equatable {
     private(set) var isFollowing = true
     private(set) var hasPendingUpdates = false
 
-    mutating func updateTop(_ minY: CGFloat) -> Bool {
-        isFollowing = minY >= -24
+    /// `minY`: offset past the newest line's edge (the top in newest first, the bottom in oldest first).
+    /// `move` (oldest first only): scrolling up leaves; only scrolling back down within 24 pt resumes;
+    /// content or window size changes (`.unchanged`) preserve the current following state.
+    mutating func updateTop(_ minY: CGFloat, move: LiveTranscriptScrollMove? = nil) -> Bool {
+        let nearLatest = minY >= -24
+        if let move {
+            switch move {
+            case .up:
+                isFollowing = minY >= -1
+            case .down:
+                isFollowing = isFollowing || nearLatest
+            case .unchanged:
+                break
+            }
+        } else {
+            isFollowing = nearLatest
+        }
         guard isFollowing, hasPendingUpdates else { return false }
         hasPendingUpdates = false
         return true
     }
 
-    mutating func receiveUpdate() -> Bool {
+    /// Oldest first adds lines below the reader, so it never needs to hold the snapshot.
+    mutating func receiveUpdate(holdingSnapshot: Bool = true) -> Bool {
         if !isFollowing { hasPendingUpdates = true }
-        return isFollowing
+        return isFollowing || !holdingSnapshot
     }
 
     mutating func showLatest() {

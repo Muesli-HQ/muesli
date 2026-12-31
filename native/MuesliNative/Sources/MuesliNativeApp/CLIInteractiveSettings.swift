@@ -51,6 +51,7 @@ extension MuesliController {
         switch setting {
         case .openAIKey: return status("OpenAI API key") { !self.config.openAIAPIKey.isEmpty }
         case .anthropicKey: return status("Anthropic API key") { !self.config.anthropicAPIKey.isEmpty }
+        case .geminiKey: return status("Gemini API key") { !self.config.geminiAPIKey.isEmpty }
         case .openRouterKey: return status("OpenRouter API key") { self.appState.hasStoredOpenRouterCredential }
         case .customKey: return status("Custom LLM API key") { !self.config.customLLMAPIKey.isEmpty }
         case .customHeaders: return status("Custom LLM request headers") { !self.config.customLLMHeaders.isEmpty }

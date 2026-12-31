@@ -124,6 +124,7 @@ final class ConfigStore: @unchecked Sendable {
     private func credentials(in config: AppConfig) -> ConfigCredentials {
         var value = ConfigCredentials()
         value.openAI = config.openAIAPIKey; value.anthropic = config.anthropicAPIKey
+        value.gemini = config.geminiAPIKey
         value.custom = config.customLLMAPIKey; value.customCommand = config.customLLMAPIKeyCommand
         value.customHeaders = config.customLLMHeaders
         return value
@@ -154,6 +155,7 @@ final class ConfigStore: @unchecked Sendable {
 
     private func apply(_ value: ConfigCredentials, to config: inout AppConfig) {
         config.openAIAPIKey = value.openAI; config.anthropicAPIKey = value.anthropic
+        config.geminiAPIKey = value.gemini
         config.customLLMAPIKey = value.custom; config.customLLMAPIKeyCommand = value.customCommand
         config.customLLMHeaders = value.customHeaders
     }

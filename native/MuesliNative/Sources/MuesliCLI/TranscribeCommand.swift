@@ -36,6 +36,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case canary = "canary-1b-v2"
     case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
+    case tinyASR = "tinyasr"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
     case cohereNano = "cohere-transcribe-nano"
@@ -51,6 +52,28 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case whisperSmallEnglish = "whisper-small-english"
     case whisperMediumEnglish = "whisper-medium-english"
     case whisperLargeTurbo = "whisper-large-turbo"
+    case geminiTranscribe1 = "gemini-transcribe-1"
+    case gemini35Transcribe = "gemini-3.5-transcribe"
+    case geminiHelium = "gemini-helium"
+    case gemini35FlashLite = "gemini-3.5-flash-lite"
+    case openAILiveTranscribe = "gpt-live-transcribe"
+    case openAITranscribe = "gpt-transcribe"
+    case openRouter = "openrouter"
+
+    var hostedProvider: HostedFileTranscriptionProvider? {
+        switch self {
+        case .geminiTranscribe1, .gemini35Transcribe, .geminiHelium, .gemini35FlashLite:
+            return .gemini
+        case .openAILiveTranscribe, .openAITranscribe:
+            return .openAI
+        case .openRouter:
+            return .openRouter
+        default:
+            return nil
+        }
+    }
+
+    var isHosted: Bool { hostedProvider != nil }
 
     var supportsChineseLanguage: Bool {
         switch self {
@@ -68,11 +91,13 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .parakeetRedux: return .redux
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+             .appleSpeech, .tinyASR, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .whisperTiny, .whisperTinyEnglish,
              .whisperSmall, .whisperSmallEnglish, .whisperMediumEnglish,
-             .whisperLargeTurbo:
+             .whisperLargeTurbo,
+             .geminiTranscribe1, .gemini35Transcribe, .geminiHelium, .gemini35FlashLite,
+             .openAILiveTranscribe, .openAITranscribe, .openRouter:
             return nil
         }
     }
@@ -88,8 +113,10 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .whisperLargeTurbo: return "large-v3-v20240930_626MB"
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
-             .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25, .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35:
+             .appleSpeech, .tinyASR, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+             .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25, .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
+             .geminiTranscribe1, .gemini35Transcribe, .geminiHelium, .gemini35FlashLite,
+             .openAILiveTranscribe, .openAITranscribe, .openRouter:
             return nil
         }
     }
@@ -148,7 +175,7 @@ struct TranscribeJSONPayload: Encodable {
 struct TranscribeCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "transcribe",
-        abstract: "Transcribe a local audio file with muesli's bundled local ASR models."
+        abstract: "Transcribe a local audio file with muesli's local or hosted ASR models."
     )
 
     @OptionGroup var global: GlobalOptions
@@ -158,10 +185,16 @@ struct TranscribeCommand: AsyncParsableCommand {
     var format: TranscribeOutputFormat = .text
     @Option(name: .long, help: ArgumentHelp(TranscribeModel.modelHelp))
     var model: TranscribeModel = .parakeetUnified
+    @Option(name: .long, help: "OpenRouter model ID when using --model openrouter (for example openai/gpt-audio-mini). Defaults to the saved OpenRouter dictation model.")
+    var openrouterModel: String?
     @Option(name: .long, help: "Chinese output: zh (Chinese) or zh-TW (Traditional). Supported by Apple Speech, Cohere, multilingual Whisper, Qwen3-ASR and Nemotron 3.5. Omit for automatic detection.")
     var language: TranscribeLanguage?
     @Option(name: .long, help: "Canary source and target language codes, for example cs-en. Defaults to en-en.")
     var canaryPair: String?
+    @Option(name: .long, help: "TinyASR regional pack ID (for example en-ru-uk, hi-mr-ur, zh, ja). Defaults to en-ru-uk.")
+    var tinyasrPack: String?
+    @Option(name: .long, help: "TinyASR language/script code within the selected pack, or auto. Defaults to auto.")
+    var tinyasrLanguage: String?
     @Flag(name: .long, help: "Add speaker labels with Nemotron 3.5 Transcribe Lite.")
     var diarize = false
     @Flag(name: .long, help: "Generate meeting notes using the configured muesli summary backend when available.")
@@ -176,8 +209,20 @@ struct TranscribeCommand: AsyncParsableCommand {
     var dictionary: String?
 
     mutating func validate() throws {
+        if let openrouterModel {
+            let trimmed = openrouterModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if model != .openRouter || trimmed.isEmpty {
+                throw ValidationError("--openrouter-model requires --model openrouter and a non-empty OpenRouter model ID.")
+            }
+        }
         if let canaryPair, model != .canary || !NativeFileTranscriptionModel.supportsCanaryPair(canaryPair) {
             throw ValidationError("--canary-pair requires the Canary model and a supported language pair such as cs-en.")
+        }
+        if let tinyasrPack, model != .tinyASR || !NativeFileTranscriptionModel.supportsTinyASRPack(tinyasrPack) {
+            throw ValidationError("--tinyasr-pack requires --model tinyasr and a valid TinyASR pack ID such as en-ru-uk.")
+        }
+        if let tinyasrLanguage, model != .tinyASR || !NativeFileTranscriptionModel.supportsTinyASRLanguage(tinyasrLanguage, inPack: tinyasrPack) {
+            throw ValidationError("--tinyasr-language requires --model tinyasr and a language code supported by the selected pack (or auto).")
         }
         if diarize && model != .nemotronLite {
             throw ValidationError("--diarize requires --model nemotron-3.5-transcribe-lite.")
@@ -198,8 +243,19 @@ struct TranscribeCommand: AsyncParsableCommand {
             throw CLIError.notFound("Audio file does not exist: \(sourceURL.path)", fix: "Pass a local .mp3, .mp4, .m4a, or .wav file path.")
         }
 
-        let native = NativeModelsCLITranscriber(canaryPair: canaryPair ?? "en-en", diarize: diarize)
-        let pipeline = MuesliAudioTranscriptionPipeline(transcriber: RoutingAudioTranscriber(native: native))
+        let native = NativeModelsCLITranscriber(
+            canaryPair: canaryPair ?? "en-en",
+            diarize: diarize,
+            tinyASRPack: tinyasrPack,
+            tinyASRLanguage: tinyasrLanguage
+        )
+        let hosted = HostedCLITranscriber(
+            supportDirectory: context.supportDirectory,
+            openRouterModelOverride: openrouterModel
+        )
+        let pipeline = MuesliAudioTranscriptionPipeline(
+            transcriber: RoutingAudioTranscriber(native: native, hosted: hosted)
+        )
         let result = try await pipeline.run(
             request: MuesliAudioTranscriptionRequest(
                 sourceURL: sourceURL,
@@ -375,7 +431,11 @@ struct MuesliAudioTranscriptionPipeline {
             }
         }
 
-        fputs("[muesli-cli] loading \(request.model.rawValue) and transcribing...\n", stderr)
+        if request.model.isHosted {
+            fputs("[muesli-cli] transcribing with \(request.model.rawValue)...\n", stderr)
+        } else {
+            fputs("[muesli-cli] loading \(request.model.rawValue) and transcribing...\n", stderr)
+        }
         let transcription = try await transcriber.transcribe(
             wavURL: prepared.wavURL,
             model: request.model,
@@ -703,13 +763,14 @@ struct RoutingAudioTranscriber: AudioTranscribing {
     var nemotron35: AudioTranscribing = Nemotron35CLITranscriber()
     var whisper: AudioTranscribing = WhisperCLITranscriber()
     var native: AudioTranscribing = NativeModelsCLITranscriber()
+    var hosted: AudioTranscribing = HostedCLITranscriber()
 
     func transcribe(wavURL: URL, model: TranscribeModel, language: TranscribeLanguage? = nil, progress: @escaping (String) -> Void) async throws -> HeadlessTranscription {
         let transcriber: AudioTranscribing
         switch model {
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
+             .appleSpeech, .tinyASR, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
             transcriber = native
         case .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25: transcriber = batch
         case .parakeetUnified: transcriber = parakeetUnified
@@ -721,8 +782,149 @@ struct RoutingAudioTranscriber: AudioTranscribing {
              .whisperSmall, .whisperSmallEnglish, .whisperMediumEnglish,
              .whisperLargeTurbo:
             transcriber = whisper
+        case .geminiTranscribe1, .gemini35Transcribe, .geminiHelium, .gemini35FlashLite,
+             .openAILiveTranscribe, .openAITranscribe, .openRouter:
+            transcriber = hosted
         }
         return try await transcriber.transcribe(wavURL: wavURL, model: model, language: language, progress: progress)
+    }
+}
+
+/// Routes hosted transcription models (Gemini, OpenAI, OpenRouter) through the
+/// app's shipping hosted clients using saved Keychain/config credentials or
+/// environment overrides (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
+struct HostedCLITranscriber: AudioTranscribing {
+    typealias ConfigLoader = (URL) -> CLISummaryConfig
+    typealias FileTranscriber = (URL, HostedFileTranscriptionProvider, String, String) async throws -> String
+
+    var supportDirectory: URL
+    var openRouterModelOverride: String?
+    var environment: [String: String]
+    var loadConfig: ConfigLoader
+    var transcribeFile: FileTranscriber
+
+    init(
+        supportDirectory: URL = MuesliPaths.defaultSupportDirectoryURL(),
+        openRouterModelOverride: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        loadConfig: @escaping ConfigLoader = { CLISummaryConfig.load(from: $0) },
+        transcribeFile: @escaping FileTranscriber = {
+            try await HostedFileTranscriber.transcribe(wavURL: $0, provider: $1, apiKey: $2, model: $3)
+        }
+    ) {
+        self.supportDirectory = supportDirectory
+        self.openRouterModelOverride = openRouterModelOverride
+        self.environment = environment
+        self.loadConfig = loadConfig
+        self.transcribeFile = transcribeFile
+    }
+
+    func transcribe(
+        wavURL: URL,
+        model: TranscribeModel,
+        language: TranscribeLanguage? = nil,
+        progress: @escaping (String) -> Void
+    ) async throws -> HeadlessTranscription {
+        guard let provider = model.hostedProvider else {
+            throw CLIError.invalidInput("\(model.rawValue) is not a hosted transcription model.")
+        }
+        let config = loadConfig(supportDirectory)
+        let apiKey = resolvedAPIKey(for: provider, config: config)
+        guard !apiKey.isEmpty else {
+            throw CLIError.invalidInput(
+                "No \(provider.displayName) API key is configured.",
+                fix: Self.missingKeyFix(for: provider)
+            )
+        }
+        let resolvedModel = resolvedModelID(for: model, provider: provider, config: config)
+        guard !resolvedModel.isEmpty else {
+            throw CLIError.invalidInput(
+                "No \(provider.displayName) transcription model is configured.",
+                fix: Self.missingModelFix(for: provider)
+            )
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        progress("transcribing with \(provider.displayName) (\(resolvedModel))")
+        let text: String
+        do {
+            text = try await transcribeFile(wavURL, provider, apiKey, resolvedModel)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as HostedFileTranscriptionError {
+            switch error {
+            case .missingAPIKey(let failedProvider):
+                throw CLIError.invalidInput(
+                    error.localizedDescription,
+                    fix: Self.missingKeyFix(for: failedProvider)
+                )
+            case .missingModel(let failedProvider):
+                throw CLIError.invalidInput(
+                    error.localizedDescription,
+                    fix: Self.missingModelFix(for: failedProvider)
+                )
+            default:
+                throw CLIError.invalidInput(error.localizedDescription)
+            }
+        }
+        progress("transcription complete in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - start))s")
+        return HeadlessTranscription(text: text, durationSeconds: nil)
+    }
+
+    private func resolvedAPIKey(for provider: HostedFileTranscriptionProvider, config: CLISummaryConfig) -> String {
+        switch provider {
+        case .gemini:
+            return GeminiAPISettings.resolvedAPIKey(
+                environmentValue: environment["GEMINI_API_KEY"],
+                savedValue: config.geminiAPIKey
+            )
+        case .openAI:
+            return OpenAIAPISettings.resolvedAPIKey(
+                environmentValue: environment["OPENAI_API_KEY"],
+                savedValue: config.openAIAPIKey
+            )
+        case .openRouter:
+            let envKey = environment["OPENROUTER_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !envKey.isEmpty { return envKey }
+            return config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private func resolvedModelID(
+        for model: TranscribeModel,
+        provider: HostedFileTranscriptionProvider,
+        config: CLISummaryConfig
+    ) -> String {
+        switch provider {
+        case .gemini, .openAI:
+            return model.rawValue
+        case .openRouter:
+            let override = openRouterModelOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !override.isEmpty { return override }
+            return config.openRouterDictationModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private static func missingKeyFix(for provider: HostedFileTranscriptionProvider) -> String {
+        switch provider {
+        case .gemini:
+            return "Set GEMINI_API_KEY or configure Gemini in Settings → Dictations."
+        case .openAI:
+            return "Set OPENAI_API_KEY or configure OpenAI in Settings → Dictations."
+        case .openRouter:
+            return "Set OPENROUTER_API_KEY or connect OpenRouter in Settings → Dictations."
+        }
+    }
+
+    private static func missingModelFix(for provider: HostedFileTranscriptionProvider) -> String {
+        switch provider {
+        case .gemini:
+            return "Pass a Gemini model with --model (for example --model gemini-transcribe-1)."
+        case .openAI:
+            return "Pass an OpenAI model with --model (for example --model gpt-live-transcribe)."
+        case .openRouter:
+            return "Pass --openrouter-model <provider/model> or choose an OpenRouter dictation model in Settings → Dictations."
+        }
     }
 }
 
@@ -731,10 +933,11 @@ struct RoutingAudioTranscriber: AudioTranscribing {
 struct NativeModelsCLITranscriber: AudioTranscribing {
     var transcribeFile: (URL, NativeFileTranscriptionModel, String?, @escaping (String) -> Void) async throws -> String
 
-    init(canaryPair: String = "en-en", diarize: Bool = false) {
+    init(canaryPair: String = "en-en", diarize: Bool = false, tinyASRPack: String? = nil, tinyASRLanguage: String? = nil) {
         transcribeFile = {
             try await NativeFileTranscriber.transcribe(wavURL: $0, model: $1, progress: $3,
-                canaryPair: canaryPair, diarize: diarize, language: $2)
+                canaryPair: canaryPair, diarize: diarize, language: $2,
+                tinyASRPack: tinyASRPack, tinyASRLanguage: tinyASRLanguage)
         }
     }
 
@@ -1280,10 +1483,13 @@ struct CLISummaryConfig: Decodable {
     var openAIAPIKey = ""
     var anthropicAPIKey = ""
     var anthropicWorkspaceID = ""
+    var geminiAPIKey = ""
     var openRouterAPIKey = ""
     var openAIModel = ""
     var anthropicModel = ""
+    var geminiModel = ""
     var openRouterModel = ""
+    var openRouterDictationModel = ""
     var ollamaURL = "http://localhost:11434"
     var ollamaModel = "qwen3.5"
     var lmStudioURL = "http://localhost:1234"
@@ -1303,10 +1509,13 @@ struct CLISummaryConfig: Decodable {
         case openAIAPIKey = "openai_api_key"
         case anthropicAPIKey = "anthropic_api_key"
         case anthropicWorkspaceID = "anthropic_workspace_id"
+        case geminiAPIKey = "gemini_api_key"
         case openRouterAPIKey = "openrouter_api_key"
         case openAIModel = "openai_model"
         case anthropicModel = "anthropic_model"
+        case geminiModel = "gemini_model"
         case openRouterModel = "openrouter_model"
+        case openRouterDictationModel = "openrouter_dictation_model"
         case ollamaURL = "ollama_url"
         case ollamaModel = "ollama_model"
         case lmStudioURL = "lmstudio_url"
@@ -1332,10 +1541,13 @@ struct CLISummaryConfig: Decodable {
         openAIAPIKey = try container.decodeIfPresent(String.self, forKey: .openAIAPIKey) ?? openAIAPIKey
         anthropicAPIKey = try container.decodeIfPresent(String.self, forKey: .anthropicAPIKey) ?? anthropicAPIKey
         anthropicWorkspaceID = try container.decodeIfPresent(String.self, forKey: .anthropicWorkspaceID) ?? anthropicWorkspaceID
+        geminiAPIKey = (try? container.decodeIfPresent(String.self, forKey: .geminiAPIKey)) ?? geminiAPIKey
         openRouterAPIKey = try container.decodeIfPresent(String.self, forKey: .openRouterAPIKey) ?? openRouterAPIKey
         openAIModel = try container.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
         anthropicModel = try container.decodeIfPresent(String.self, forKey: .anthropicModel) ?? anthropicModel
+        geminiModel = (try? container.decodeIfPresent(String.self, forKey: .geminiModel)) ?? geminiModel
         openRouterModel = try container.decodeIfPresent(String.self, forKey: .openRouterModel) ?? openRouterModel
+        openRouterDictationModel = (try? container.decodeIfPresent(String.self, forKey: .openRouterDictationModel)) ?? openRouterDictationModel
         ollamaURL = try container.decodeIfPresent(String.self, forKey: .ollamaURL) ?? ollamaURL
         ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
         lmStudioURL = try container.decodeIfPresent(String.self, forKey: .lmStudioURL) ?? lmStudioURL
@@ -1355,7 +1567,7 @@ struct CLISummaryConfig: Decodable {
         let vault = vault ?? KeychainCredentialVault(supportDirectory: supportDirectory)
         if let data = try? vault.read(ConfigCredentials.account),
            let secrets = try? JSONDecoder().decode(ConfigCredentials.self, from: data) {
-            config.openAIAPIKey = secrets.openAI; config.anthropicAPIKey = secrets.anthropic
+            config.openAIAPIKey = secrets.openAI; config.anthropicAPIKey = secrets.anthropic; config.geminiAPIKey = secrets.gemini
             config.customLLMAPIKey = secrets.custom; config.customLLMHeaders = secrets.customHeaders
         }
         if config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1453,6 +1665,21 @@ enum CLISummaryClient {
                 backend: "Anthropic",
                 workspaceID: workspaceID
             )
+        case "gemini":
+            let key = GeminiAPISettings.resolvedAPIKey(
+                environmentValue: ProcessInfo.processInfo.environment["GEMINI_API_KEY"],
+                savedValue: config.geminiAPIKey
+            )
+            guard !key.isEmpty else {
+                throw CLISummaryError.unavailable("Gemini summary settings are missing an API key.")
+            }
+            return try await geminiSummary(
+                apiKey: key,
+                model: GeminiAPISettings.normalizedModel(config.geminiModel),
+                transcript: transcript,
+                title: title,
+                maxOutputTokens: config.meetingSummaryMaxOutputTokens
+            )
         case "openrouter":
             let key = ProcessInfo.processInfo.environment["OPENROUTER_API_KEY"] ?? config.openRouterAPIKey
             guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1473,6 +1700,7 @@ enum CLISummaryClient {
             return try await ollamaSummary(
                 url: baseURL.appendingPathComponent("api/chat"),
                 model: config.ollamaModel.isEmpty ? "qwen3.5" : config.ollamaModel,
+                reasoningEffort: config.meetingSummaryReasoningEffort,
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens
@@ -1489,6 +1717,10 @@ enum CLISummaryClient {
                 url: url,
                 apiKey: "",
                 model: config.lmStudioModel,
+                reasoningEffort: ReasoningEffortPolicy.lmStudio.apiValue(
+                    for: config.lmStudioModel,
+                    preferred: config.meetingSummaryReasoningEffort
+                ),
                 transcript: transcript,
                 title: title,
                 maxOutputTokens: config.meetingSummaryMaxOutputTokens
@@ -1566,6 +1798,32 @@ enum CLISummaryClient {
         "Meeting title: \(title)\n\nRaw transcript:\n\(transcript)"
     }
 
+    private static func geminiSummary(
+        apiKey: String,
+        model: String,
+        transcript: String,
+        title: String,
+        maxOutputTokens: Int?
+    ) async throws -> String {
+        let request = try GeminiAPIRequest.makeGenerateContent(
+            model: model,
+            apiKey: apiKey,
+            systemInstruction: systemPrompt(),
+            contents: [["role": "user", "parts": [["text": userPrompt(transcript: transcript, title: title)]]]],
+            maxOutputTokens: maxOutputTokens,
+            timeout: 120
+        )
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            let reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw CLISummaryError.backendFailed("Gemini summary failed (HTTP \(http.statusCode): \(reason)).")
+        }
+        guard let text = try GeminiAPIRequest.extractText(from: data), !text.isEmpty else {
+            throw CLISummaryError.emptyResponse("Gemini returned an empty summary response.")
+        }
+        return text
+    }
+
     private static func responsesSummary(backend: String, url: URL, apiKey: String, model: String, reasoningEffort: ReasoningEffort?, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
         var body: [String: Any] = [
             "model": model,
@@ -1593,6 +1851,7 @@ enum CLISummaryClient {
         url: URL,
         apiKey: String,
         model: String,
+        reasoningEffort: String? = nil,
         transcript: String,
         title: String,
         maxOutputTokens: Int?,
@@ -1608,12 +1867,16 @@ enum CLISummaryClient {
         if let limit = MeetingSummaryOutputPolicy.normalizedLimit(maxOutputTokens) {
             body[url.host == "api.openai.com" ? "max_completion_tokens" : "max_tokens"] = limit
         }
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            body["reasoning_effort"] = reasoningEffort
+        }
         let data = try await postJSON(
             url: url,
             apiKey: apiKey,
             body: body,
             backend: backend,
-            extraHeaders: extraHeaders
+            extraHeaders: extraHeaders,
+            retryWithoutKeyOn400: reasoningEffort != nil ? ("reasoning_effort", ReasoningEffortPolicy.isUnsupportedReasoningEffortError) : nil
         )
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let text = extractChatCompletionsText(from: json),
@@ -1623,8 +1886,15 @@ enum CLISummaryClient {
         return text
     }
 
-    private static func ollamaSummary(url: URL, model: String, transcript: String, title: String, maxOutputTokens: Int?) async throws -> String {
-        let body: [String: Any] = [
+    private static func ollamaSummary(
+        url: URL,
+        model: String,
+        reasoningEffort: ReasoningEffort?,
+        transcript: String,
+        title: String,
+        maxOutputTokens: Int?
+    ) async throws -> String {
+        var body: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": systemPrompt()],
@@ -1633,7 +1903,16 @@ enum CLISummaryClient {
             "stream": false,
             "options": ["num_predict": MeetingSummaryOutputPolicy.normalizedLimit(maxOutputTokens) ?? -1],
         ]
-        let data = try await postJSON(url: url, apiKey: "", body: body, backend: "Ollama")
+        if let think = ReasoningEffortPolicy.ollama.ollamaThinkValue(for: model, preferred: reasoningEffort) {
+            body["think"] = think
+        }
+        let data = try await postJSON(
+            url: url,
+            apiKey: "",
+            body: body,
+            backend: "Ollama",
+            retryWithoutKeyOn400: body["think"] != nil ? ("think", ReasoningEffortPolicy.isUnsupportedOllamaThinkError) : nil
+        )
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let message = json["message"] as? [String: Any],
               let text = message["content"] as? String,
@@ -1691,20 +1970,41 @@ enum CLISummaryClient {
         apiKey: String,
         body: [String: Any],
         backend: String,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        retryWithoutKeyOn400: (key: String, shouldRetry: (Int, Data) -> Bool)? = nil
     ) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 300
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        func makeRequest(_ payload: [String: Any]) throws -> URLRequest {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 300
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            for (name, value) in extraHeaders {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            return request
         }
-        for (name, value) in extraHeaders {
-            request.setValue(value, forHTTPHeaderField: name)
+
+        if let retry = retryWithoutKeyOn400 {
+            let (data, response) = try await URLSession.shared.data(for: try makeRequest(body))
+            if let http = response as? HTTPURLResponse, retry.shouldRetry(http.statusCode, data) {
+                var fallbackBody = body
+                fallbackBody.removeValue(forKey: retry.key)
+                return try await send(request: try makeRequest(fallbackBody), backend: backend)
+            }
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                let message = extractErrorMessage(from: data)
+                    ?? String(data: data, encoding: .utf8)
+                    ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+                throw CLISummaryError.backendFailed("\(backend) summary failed with HTTP \(http.statusCode): \(String(message.prefix(500)))")
+            }
+            return data
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return try await send(request: request, backend: backend)
+
+        return try await send(request: try makeRequest(body), backend: backend)
     }
 
     private static func send(request: URLRequest, backend: String) async throws -> Data {

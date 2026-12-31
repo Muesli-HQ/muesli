@@ -100,7 +100,7 @@ struct FeatureTourCalloutLayout {
         switch target {
         case .timelineSidebar, .meetingsSidebar, .chatSidebar, .timeTurnerSidebar, .vidshotsSidebar, .searchSidebar:
             return [.trailing, .leading, .below, .above]
-        case .mcpConnections, .calendarMenu, .dictationRecordings, .spokenShortcuts, .modelSearch, .excludedWebsites, .granolaImport, .recordingIndicatorStyle, .computerUseShortcut, .meetingSummaryProvider, .meetingRetranscription, .dictationRecordingMode, .timelineApplications, .appleSpeechCard, .meetingPeople, .timelineFilters, .modelLibrary, .insightsEntry, .liveCaptionsSetting, .dictationProviderSetting, .parakeetFamilyCard, .bodhanFlexCard:
+        case .mcpConnections, .meetingContext, .calendarMenu, .dictationRecordings, .spokenShortcuts, .modelSearch, .excludedWebsites, .granolaImport, .recordingIndicatorStyle, .computerUseShortcut, .meetingSummaryProvider, .meetingRetranscription, .dictationRecordingMode, .timelineApplications, .appleSpeechCard, .meetingPeople, .timelineFilters, .modelLibrary, .insightsEntry, .liveCaptionsSetting, .dictationProviderSetting, .parakeetFamilyCard, .bodhanFlexCard:
             return [.below, .above, .trailing, .leading]
         case .dictionarySuggestions, .cloudCleanupSetting, .streamingModels, .experimentalModels, .quillSettings, .autoTypeSettings, .appFormatting, .cleanupModels, .liveDictation:
             return [.above, .below, .trailing, .leading]
@@ -305,8 +305,11 @@ struct FeatureTourOverlay: View {
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let poster = step.poster {
-                FeatureTourPoster(name: poster)
+            if let demo = step.liveDemo {
+                FeatureTourLiveDemoView(demo: demo)
+                    .id(step.id)
+            } else if let poster = step.poster {
+                FeatureTourPoster(name: poster, subdirectory: tour.posterSubdirectory)
                     .id(step.id)
                     .frame(maxHeight: min(245, containerSize.height * 0.38))
             }

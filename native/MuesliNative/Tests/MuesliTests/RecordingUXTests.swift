@@ -85,6 +85,107 @@ struct RecordingUXTests {
         #expect(!follow.hasPendingUpdates)
     }
 
+    @Test("oldest-first follow pauses on scroll up, stays paused across resizes, and resumes on scroll down")
+    func oldestFirstFollowPreservesPauseAcrossResize() {
+        var follow = LiveTranscriptFollowState()
+        #expect(follow.isFollowing)
+        // Scrolling up off the bottom pauses following even within 24 pt.
+        _ = follow.updateTop(-10, move: .up)
+        #expect(!follow.isFollowing)
+        _ = follow.receiveUpdate(holdingSnapshot: false)
+        #expect(follow.hasPendingUpdates)
+        // Window or content resizes within the 24 pt band must NOT resume following.
+        for bottom in [CGFloat(-10), -5, 0] {
+            let refresh = follow.updateTop(bottom, move: .unchanged)
+            #expect(!refresh)
+            #expect(!follow.isFollowing)
+            #expect(follow.hasPendingUpdates)
+        }
+        // Scrolling down but still outside 24 pt stays paused.
+        let farDown = follow.updateTop(-40, move: .down)
+        #expect(!farDown)
+        #expect(!follow.isFollowing)
+        // Scrolling down within 24 pt resumes following and clears pending updates.
+        let resumed = follow.updateTop(-10, move: .down)
+        #expect(resumed)
+        #expect(follow.isFollowing)
+        #expect(!follow.hasPendingUpdates)
+    }
+
+    @Test("scroll move classifier separates user scroll from resize, jitter, and bottom-shrink clamps")
+    func scrollMoveClassifier() {
+        let base = NSRect(x: 0, y: 100, width: 300, height: 250)
+        // User scrolls up: both origin.y and bottom decrease by >= 0.5 pt.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: 0,
+            currentBounds: NSRect(x: 0, y: 99, width: 300, height: 250), currentBottom: -1
+        ) == .up)
+        // LazyVStack shrinks document height while clamped at bottom: origin.y drops, bottom stays 0.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: 0,
+            currentBounds: NSRect(x: 0, y: 80, width: 300, height: 250), currentBottom: 0
+        ) == .unchanged)
+        // Sub-0.5 pt SwiftUI rounding jitter is ignored.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: 0,
+            currentBounds: NSRect(x: 0, y: 99.6, width: 300, height: 250), currentBottom: -0.4
+        ) == .unchanged)
+        // Window resize is always unchanged even if origin moves.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: -10,
+            currentBounds: NSRect(x: 0, y: 95, width: 300, height: 255), currentBottom: -5
+        ) == .unchanged)
+        // User scrolls down by >= 0.5 pt.
+        #expect(LiveTranscriptScrollMove.classify(
+            previousBounds: base, previousBottom: -20,
+            currentBounds: NSRect(x: 0, y: 110, width: 300, height: 250), currentBottom: -10
+        ) == .down)
+    }
+
+    @Test("scroll tracker accumulates sub-threshold upward steps and rebases on document shrink")
+    func scrollTrackerSubThresholdAccumulationAndDocShrink() {
+        var tracker = LiveTranscriptScrollTracker()
+        let base = NSRect(x: 0, y: 100, width: 300, height: 250)
+        tracker.reset(bounds: base, bottom: 0)
+
+        // Repeated 0.4 pt upward steps accumulate against the prior baseline and trigger .up.
+        var follow = LiveTranscriptFollowState()
+        var y: CGFloat = 100
+        var bottom: CGFloat = 0
+        for _ in 0..<4 {
+            y -= 0.4
+            bottom -= 0.4
+            let move = tracker.record(bounds: NSRect(x: 0, y: y, width: 300, height: 250), bottom: bottom)
+            _ = follow.updateTop(bottom, move: move)
+        }
+        #expect(!follow.isFollowing)
+
+        // Document-only shrink (same origin, bottom moves closer to 0) rebases bottom so a subsequent
+        // real upward scroll still triggers .up.
+        tracker.reset(bounds: base, bottom: -30)
+        let shrinkMove = tracker.record(bounds: base, bottom: -5)
+        #expect(shrinkMove == .unchanged)
+        let scrollUpAfterShrink = tracker.record(
+            bounds: NSRect(x: 0, y: 98, width: 300, height: 250),
+            bottom: -7
+        )
+        #expect(scrollUpAfterShrink == .up)
+
+        // Bottom-shrink clamp (origin drops 20 pt while bottom stays 0) rebases so a subsequent
+        // caption growth at the new origin does not falsely classify as .up.
+        tracker.reset(bounds: base, bottom: 0)
+        let clampMove = tracker.record(
+            bounds: NSRect(x: 0, y: 80, width: 300, height: 250),
+            bottom: 0
+        )
+        #expect(clampMove == .unchanged)
+        let captionGrowthMove = tracker.record(
+            bounds: NSRect(x: 0, y: 80, width: 300, height: 250),
+            bottom: -24
+        )
+        #expect(captionGrowthMove == .unchanged)
+    }
+
     @MainActor
     @Test("recording buttons keep readable single-line labels under narrow proposals",
           arguments: [CGFloat(20), 40, 100, 300], [false, true])
@@ -106,12 +207,12 @@ struct RecordingUXTests {
     }
 
     @MainActor
-    @Test("Live tab preserves the native viewport while updates wait", arguments: [360.0, 720.0])
-    func liveTranscriptViewport(width: Double) async throws {
+    @Test("Live tab keeps the reader's viewport while captions arrive", arguments: [360.0, 720.0], [true, false])
+    func liveTranscriptViewport(width: Double, newestFirst: Bool) async throws {
         let transcript = (0..<60).map { "[00:\($0)] You: Caption \($0) with enough text to wrap on a narrow window." }.joined(separator: "\n")
         let input = TranscriptTestInput(transcript: transcript)
         let presentation = LiveTranscriptPresentationModel()
-        let host = NSHostingView(rootView: TranscriptTestView(input: input, presentation: presentation))
+        let host = NSHostingView(rootView: TranscriptTestView(input: input, presentation: presentation, newestFirst: newestFirst))
         let window = NSWindow(contentRect: NSRect(x: 120, y: 120, width: width, height: 400),
             styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -128,6 +229,19 @@ struct RecordingUXTests {
         }
         try await settle()
         let scroll = try #require(findScroll(host))
+        func atBottom() -> Bool { scroll.contentView.bounds.maxY >= (scroll.documentView?.frame.height ?? 0) - 24 }
+        func waitForBottom() async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !atBottom() && ContinuousClock.now < deadline {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return atBottom()
+        }
+        if !newestFirst {
+            let landedAtBottom = try await waitForBottom()
+            #expect(landedAtBottom)
+        }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle()
@@ -140,10 +254,11 @@ struct RecordingUXTests {
         try await settle()
         #expect(abs(scroll.contentView.bounds.origin.y - before.y) < 1)
         // LazyVStack can refine its estimated height as wrapped rows are measured.
-        // The reader should keep the same captions and scroll position.
-        #expect(presentation.transcript == transcript)
-        #expect(presentation.partialYou.isEmpty)
-        scroll.contentView.scroll(to: .zero)
+        // The reader should keep the same captions and scroll position; oldest first adds new ones below.
+        #expect(presentation.transcript == (newestFirst ? transcript : expanded))
+        #expect(presentation.partialYou == (newestFirst ? "" : input.partial))
+        let bottom = (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: newestFirst ? 0 : bottom))
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle()
         let deadline = ContinuousClock.now + .seconds(5)
@@ -152,7 +267,38 @@ struct RecordingUXTests {
         }
         #expect(presentation.transcript == expanded)
         #expect(presentation.partialYou == input.partial)
-        #expect(abs(scroll.contentView.bounds.origin.y) < 1)
+        if newestFirst {
+            #expect(abs(scroll.contentView.bounds.origin.y) < 1)
+            return
+        }
+        let returnedToBottom = try await waitForBottom()
+        #expect(returnedToBottom)
+        // Resizing isn't scrolling away: the newest line stays in view and the next one follows.
+        for size in [NSSize(width: width, height: 400), NSSize(width: 300, height: 250)] {
+            window.setContentSize(size)
+            try await settle()
+            let resizedAtBottom = try await waitForBottom()
+            #expect(resizedAtBottom)
+            input.transcript += "\n[01:02] You: One more caption."
+            try await settle()
+            #expect(presentation.transcript == input.transcript)
+            let followedCaption = try await waitForBottom()
+            #expect(followedCaption)
+        }
+        // Even a small, slow scroll up leaves, and neither resizing within 24 pt nor a new caption pulls the reader back.
+        for _ in 0..<10 {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY - 1))
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await settle()
+        let reading = scroll.contentView.bounds.minY
+        window.setContentSize(NSSize(width: 300, height: 255))
+        try await settle()
+        #expect(abs(scroll.contentView.bounds.minY - reading) < 1)
+        input.transcript += "\n[01:03] You: Later caption."
+        try await settle()
+        #expect(presentation.transcript == input.transcript)
+        #expect(abs(scroll.contentView.bounds.minY - reading) < 1)
     }
 
     @MainActor
@@ -213,7 +359,8 @@ private final class TranscriptTestInput: ObservableObject {
 private struct TranscriptTestView: View {
     @ObservedObject var input: TranscriptTestInput
     let presentation: LiveTranscriptPresentationModel
+    var newestFirst = false
     var body: some View {
-        LiveTranscriptView(transcript: input.transcript, partialYou: input.partial, presentation: presentation)
+        LiveTranscriptView(transcript: input.transcript, partialYou: input.partial, newestFirst: newestFirst, presentation: presentation)
     }
 }

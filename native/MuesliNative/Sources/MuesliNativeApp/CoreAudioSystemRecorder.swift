@@ -865,6 +865,11 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
     @discardableResult
     static func requestSystemAudioAccess(timeout: Duration = .seconds(12)) async -> Bool {
         let recorder = CoreAudioSystemRecorder()
+        defer {
+            if let tempURL = recorder.stop() {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
         let pollInterval = Duration.milliseconds(300)
         do {
             try await recorder.start()
@@ -876,13 +881,11 @@ final class CoreAudioSystemRecorder: SystemAudioCapturing, SystemAudioDiagnostic
         let deadline = clock.now + timeout
         while clock.now < deadline, !Task.isCancelled {
             if checkSystemAudioPermission() {
-                _ = recorder.stop()
                 return true
             }
             try? await Task.sleep(for: pollInterval)
         }
 
-        _ = recorder.stop()
         return !Task.isCancelled && checkSystemAudioPermission()
     }
 

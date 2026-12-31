@@ -28,7 +28,7 @@ struct MeetingChatContextBudget {
         let fallback = native ? 65_536 : (provider == .customLLM || provider == .ollama || provider == .lmStudio ? 8_192 : 32_768)
         let preset = provider.summaryModels(config: config, openRouterModels: []).first { $0.id == selectedModelID }
         let context = max(1, contextWindowTokens ?? preset?.contextWindowTokens ?? fallback)
-        let outputReserve = min(native ? 32_768 : 4_096, max(1, context / 2))
+        let outputReserve = min((native || provider == .gemini) ? 32_768 : 4_096, max(1, context / 2))
         maximumOutputTokens = outputReserve
         summaryOutputTokens = min(4_096, outputReserve)
         let remaining = max(1, context - outputReserve)

@@ -57,6 +57,8 @@ struct TimelineView: View {
     }
 
     var body: some View {
+        // Grouping walks every loaded row, so do it once per update.
+        let groups = groupedEntries
         ScrollView {
         LazyVStack(spacing: 0) {
             DashboardPageHeader(
@@ -96,10 +98,10 @@ struct TimelineView: View {
 
             if searchPending && !keepsSearchRows {
                 ProgressView("Searching…").font(MuesliTheme.body()).padding()
-            } else if groupedEntries.isEmpty && searchError == nil {
+            } else if groups.isEmpty && searchError == nil {
                 emptyState
             }
-            timelineEntries
+            timelineEntries(groups)
             if let searchError { Text(searchError).foregroundStyle(MuesliTheme.textSecondary) }
         }
         }
@@ -259,9 +261,9 @@ struct TimelineView: View {
         }
     }
 
-    private var timelineEntries: some View {
+    private func timelineEntries(_ groups: [DayGroup]) -> some View {
             LazyVStack(alignment: .leading, spacing: MuesliTheme.spacing20) {
-                ForEach(groupedEntries) { group in
+                ForEach(groups) { group in
                     VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
                         Text(group.header)
                             .font(MuesliTheme.font(size: 12, weight: .semibold))

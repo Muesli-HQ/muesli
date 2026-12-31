@@ -37,6 +37,7 @@ struct MarketingVersion: Comparable, Equatable {
 enum FeatureTourTarget: String, Hashable {
     case spokenShortcuts, modelSearch, excludedWebsites, dictationRecordings
     case mcpConnections = "settings.mcpConnections"
+    case meetingContext = "settings.meetingContext"
     case calendarMenu
     case chatSidebar
     case timeTurnerSidebar
@@ -92,7 +93,7 @@ enum FeatureTourTarget: String, Hashable {
             return .tab(.shortcuts)
         case .meetingRetranscription:
             return .meetingRetranscription
-        case .liveCaptionsSetting, .meetingSummaryProvider:
+        case .liveCaptionsSetting, .meetingSummaryProvider, .meetingContext:
             return .settings(.meetings)
         case .timelineSidebar, .timelineFilters, .insightsEntry:
             return .tab(.timeline)
@@ -134,6 +135,12 @@ enum FeatureTourIcon: Equatable {
     case vidshot
 }
 
+enum FeatureTourLiveDemo: String, Equatable, CaseIterable {
+    case speakerIdentification
+    case batchAudioImport
+    case fasterMetalModels
+}
+
 struct FeatureTourStep: Identifiable, Equatable {
     let id: String
     let eyebrow: String
@@ -142,10 +149,12 @@ struct FeatureTourStep: Identifiable, Equatable {
     let icon: FeatureTourIcon
     let target: FeatureTourTarget?
     var poster: String? = nil
+    var liveDemo: FeatureTourLiveDemo? = nil
 }
 
 struct FeatureTour: Equatable {
     let version: String
+    var posterSubdirectory: String = "Tour087"
     let steps: [FeatureTourStep]
 
     var displayVersion: String {
@@ -167,7 +176,37 @@ extension AppState {
 }
 
 enum FeatureTourCatalog {
-    static let latest = FeatureTour(version: "0.8.7", steps: [
+    static let latest = FeatureTour(version: "0.8.8", steps: [
+        FeatureTourStep(
+            id: "speaker-identification",
+            eyebrow: "MEETINGS",
+            title: "Identify speakers automatically",
+            message: "Turn on Meeting Context (which shares on-device screen context with dictation) to match call speakers with names from your call window, Calendar, and Contacts. Click any speaker label to rename, revert, or link them to People.",
+            icon: .symbol("person.2.wave.2"),
+            target: .meetingContext,
+            liveDemo: .speakerIdentification
+        ),
+        FeatureTourStep(
+            id: "batch-audio-import",
+            eyebrow: "MEETINGS",
+            title: "Import multiple recordings at once",
+            message: "Select multiple audio files, or drag them from Finder onto Meetings, to transcribe them back to back into separate meetings in your current folder.",
+            icon: .symbol("square.and.arrow.down.on.square"),
+            target: .granolaImport,
+            liveDemo: .batchAudioImport
+        ),
+        FeatureTourStep(
+            id: "faster-metal-models",
+            eyebrow: "MODELS",
+            title: "Faster, lighter local models",
+            message: "Native Apple Silicon Metal engines now speed up dictation and cleanup across Bodhan, Cleanup Lite, Pro Cleanup, and LFM3, with faster, lower-memory Cohere, muesli Pro, and muesli Lite on macOS 26+.",
+            icon: .symbol("bolt.fill"),
+            target: .modelLibrary,
+            liveDemo: .fasterMetalModels
+        ),
+    ])
+
+    static let release087 = FeatureTour(version: "0.8.7", posterSubdirectory: "Tour087", steps: [
         FeatureTourStep(id: "meeting-note-images", eyebrow: "MEETING NOTES", title: "Paste images into meeting notes",
                         message: "Paste a diagram or screenshot into your written notes. Select the image and drag its bottom-right corner to resize it.",
                         icon: .symbol("photo"), target: .meetingsSidebar, poster: "notes"),
@@ -201,9 +240,14 @@ enum FeatureTourCatalog {
     ])
 
     static func forVersion(_ version: String) -> FeatureTour {
-        guard let current = MarketingVersion(version), let next = MarketingVersion(latest.version),
-              current >= next else { return release086 }
-        return latest
+        guard let current = MarketingVersion(version) else { return release086 }
+        if let latestVersion = MarketingVersion(latest.version), current >= latestVersion {
+            return latest
+        }
+        if let v087 = MarketingVersion(release087.version), current >= v087 {
+            return release087
+        }
+        return release086
     }
 
     static var release086: FeatureTour {

@@ -23,6 +23,7 @@ struct MeetingChatHistoryLoadingTests {
         let second = try coordinator.store.createSession(scope: .init(), title: "Second chat")
         _ = try coordinator.store.beginTurn(sessionID: second.id, question: "Question in second", scope: .init(), provider: "test", model: "test")
         coordinator.reload()
+        await coordinator.waitForIdle()
         return (store, coordinator, first.id, second.id)
     }
 
@@ -30,9 +31,10 @@ struct MeetingChatHistoryLoadingTests {
     private func occupyWorker(_ coordinator: MeetingChatCoordinator, store: DictationStore, renaming id: UUID) async throws -> (OpaquePointer?, Task<Void, Never>) {
         var db: OpaquePointer?
         #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        #expect(sqlite3_busy_timeout(db, 5_000) == SQLITE_OK)
         #expect(sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
         let writer = Task { await coordinator.renameChat(id: id, title: "Renamed while busy") }
-        for _ in 0..<100 where coordinator.pendingChatMutations[id] == nil { try await Task.sleep(for: .milliseconds(2)) }
+        for _ in 0..<500 where coordinator.pendingChatMutations[id] == nil { try await Task.sleep(for: .milliseconds(2)) }
         #expect(coordinator.pendingChatMutations[id] == .renaming)
         // Give the worker time to enter the blocked write before navigation is queued.
         try await Task.sleep(for: .milliseconds(50))
@@ -108,11 +110,12 @@ struct MeetingChatHistoryLoadingTests {
         let (store, coordinator, first, second) = try await fixture()
         var db: OpaquePointer?
         #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        #expect(sqlite3_busy_timeout(db, 5_000) == SQLITE_OK)
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil); sqlite3_close(db) }
         #expect(sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
 
         let deletion = Task { await coordinator.deleteChat(id: first) }
-        for _ in 0..<100 where coordinator.pendingChatMutations[first] == nil { try await Task.sleep(for: .milliseconds(2)) }
+        for _ in 0..<500 where coordinator.pendingChatMutations[first] == nil { try await Task.sleep(for: .milliseconds(2)) }
         #expect(coordinator.pendingChatMutations[first] == .deleting)
 
         let clock = ContinuousClock(); let start = clock.now
@@ -139,6 +142,7 @@ struct MeetingChatHistoryLoadingTests {
         }
         try coordinator.store.updateSession(id: first, title: nil, scope: .init(selection: .meetings([])))
         coordinator.reload()
+        await coordinator.waitForIdle()
         let (db, writer) = try await occupyWorker(coordinator, store: store, renaming: first)
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil); sqlite3_close(db) }
 
@@ -146,7 +150,7 @@ struct MeetingChatHistoryLoadingTests {
         #expect(coordinator.isLoadingConversation)
         coordinator.composerDraft = "Next steps?"
         let request = Task { await coordinator.send(question: "Next steps?", config: AppConfig()) }
-        for _ in 0..<100 where !coordinator.isBusy { try await Task.sleep(for: .milliseconds(2)) }
+        for _ in 0..<500 where !coordinator.isBusy { try await Task.sleep(for: .milliseconds(2)) }
         // The request is reserved before the storage check, so a second send cannot race it.
         #expect(coordinator.isBusy)
 
@@ -170,12 +174,13 @@ struct MeetingChatHistoryLoadingTests {
         let (store, coordinator, first, _) = try await fixture()
         try coordinator.store.updateSession(id: first, title: nil, scope: .init(selection: .meetings([])))
         coordinator.reload()
+        await coordinator.waitForIdle()
         let (db, writer) = try await occupyWorker(coordinator, store: store, renaming: first)
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil); sqlite3_close(db) }
         coordinator.selectChat(id: first)
         coordinator.composerDraft = "Explain that answer"
         let send = Task { await coordinator.send(question: "Explain that answer", config: AppConfig()) }
-        for _ in 0..<100 where !coordinator.isBusy { try await Task.sleep(for: .milliseconds(2)) }
+        for _ in 0..<500 where !coordinator.isBusy { try await Task.sleep(for: .milliseconds(2)) }
         #expect(coordinator.isBusy)
         // Deliberately corrupt only this synthetic fixture after the worker is
         // queued, so the storage read throws rather than reporting empty history.
@@ -218,7 +223,7 @@ struct MeetingChatHistoryLoadingTests {
         let (db, writer) = try await occupyWorker(coordinator, store: store, renaming: second)
         defer { sqlite3_close(db) }
         let send = Task { await coordinator.send(question: "Synthetic question", config: AppConfig()) }
-        for _ in 0..<100 where !coordinator.isBusy { try await Task.sleep(for: .milliseconds(2)) }
+        for _ in 0..<500 where !coordinator.isBusy { try await Task.sleep(for: .milliseconds(2)) }
         #expect(coordinator.isBusy)
         coordinator.discardForPrivacyTransition()
         #expect(!coordinator.isBusy)

@@ -73,6 +73,11 @@ actor GlobalSearchWorker {
         try DictationStore(databaseURL: databaseURL).undoMeetingPeopleMerge(id: id)
     }
 
+    @discardableResult
+    func deletePerson(id: String) throws -> Bool {
+        try DictationStore(databaseURL: databaseURL).deleteMeetingPerson(id: id)
+    }
+
     func searchResponse(_ query: GlobalSearchQuery) throws -> GlobalSearchResponse {
         guard !query.kinds.isEmpty, query.from < query.until,
               (!query.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || query.person != nil),

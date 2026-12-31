@@ -92,7 +92,12 @@ struct MeetingChatView: View {
     }
     private var requestConfig: AppConfig { appState.config }
     private var thinkingLabel: String? {
-        guard [MeetingSummaryBackendOption.chatGPT.backend, MeetingSummaryBackendOption.openAI.backend].contains(requestConfig.meetingSummaryBackend) else { return nil }
+        guard [
+            MeetingSummaryBackendOption.chatGPT.backend,
+            MeetingSummaryBackendOption.openAI.backend,
+            MeetingSummaryBackendOption.ollama.backend,
+            MeetingSummaryBackendOption.lmStudio.backend,
+        ].contains(requestConfig.meetingSummaryBackend) else { return nil }
         let policy = ReasoningEffortPolicy(rawValue: requestConfig.meetingSummaryBackend)
         return policy?.resolvedEffort(for: MeetingTextGenerationClient.model(requestConfig), preferred: requestConfig.meetingSummaryReasoningEffort)?.label
     }

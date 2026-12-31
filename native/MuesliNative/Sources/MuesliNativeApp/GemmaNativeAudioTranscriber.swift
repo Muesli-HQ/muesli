@@ -138,12 +138,16 @@ actor GemmaNativeAudioTranscriber {
     // Each request has a different shape, so they are rarely reused; return them
     // when an operation ends. Engines that never began loading a model skip this.
     private var usedMLX = false
+    private var lastUsed = ContinuousClock.now
+    /// How long the loaded model has gone unused, zero while it is in use; nil if nothing is loaded.
+    var idleTime: Duration? { loaded == nil ? nil : busy ? .zero : ContinuousClock.now - lastUsed }
     private func acquire() async {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         else { busy = true }
     }
     private func release() {
         if usedMLX { Memory.clearCache(); usedMLX = loaded != nil }
+        lastUsed = .now
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
     func markUsedMLXForTesting() { usedMLX = true }
@@ -154,6 +158,12 @@ actor GemmaNativeAudioTranscriber {
         warmedAudio = false; warmedText = false
         drafter = nil
         vad = nil
+    }
+    /// False if the engine is in use or was used since the caller measured `idle`, which leaves its model loaded.
+    func shutdownIfIdle(for idle: Duration) async -> Bool {
+        guard !busy, ContinuousClock.now - lastUsed >= idle else { return false }
+        await shutdown()
+        return true
     }
     func prepare(model: Gemma4LiteRTModel) async throws {
         await acquire(); defer { release() }
@@ -574,11 +584,20 @@ actor GemmaNativeAudioTranscriber {
             let guarded = MuesliCleanupV2Prompt.guardResult(result.raw, input: text, generationCompleted: result.completed)
             return (guarded.text, result.raw, result.seconds, guarded.didFallback)
         }
-        let cleaned = try Self.validatedCleanupOutput(result.raw, completed: result.completed, input: text, model: model, asrBackend: asrBackend)
+        let preserveLength = model == .medGemma2
+            || TranscriptCleanupPrompts.isBuiltInDefaultPrompt(systemPrompt)
+        let cleaned = try Self.validatedCleanupOutput(
+            result.raw,
+            completed: result.completed,
+            input: text,
+            model: model,
+            asrBackend: asrBackend,
+            preserveLength: preserveLength
+        )
         return (cleaned, result.raw, result.seconds, false)
     }
 
-    static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil) throws -> String {
+    static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil, preserveLength: Bool = true) throws -> String {
         try validateCompletion(raw, completed: completed)
         if model == .medGemma2, raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            Qwen3DeletionCueDetector.isFullRetraction(input) {
@@ -591,7 +610,11 @@ actor GemmaNativeAudioTranscriber {
             headings = .remove
         }
         let cleaned = TranscriptCleanupClient.cleanOutput(raw, headings: headings)
-        guard !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: input) else {
+        guard !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: cleaned,
+            input: input,
+            preserveLength: preserveLength
+        ) else {
             throw GemmaNativeAudioError.invalidResponse
         }
         return cleaned

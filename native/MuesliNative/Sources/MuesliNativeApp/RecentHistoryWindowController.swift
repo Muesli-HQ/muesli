@@ -89,12 +89,12 @@ final class RecentHistoryWindowController: NSObject, NSWindowDelegate {
             controller.noteWindowOpened()
         }
 
-        if let readyAction {
-            run(presentationReadiness.enqueue(readyAction))
-        }
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         NSApplication.shared.activate(ignoringOtherApps: true)
+        if let readyAction {
+            run(presentationReadiness.enqueue(readyAction))
+        }
         scheduleInitialOrderedLayoutIfNeeded(for: window)
     }
 
@@ -147,7 +147,7 @@ final class RecentHistoryWindowController: NSObject, NSWindowDelegate {
     }
 
     func updateBackendLabel() {
-        controller.syncAppState()
+        controller.publishRuntimeState()
     }
 
     func windowWillClose(_ notification: Notification) {

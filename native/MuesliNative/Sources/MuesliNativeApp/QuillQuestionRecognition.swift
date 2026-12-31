@@ -6,12 +6,12 @@ import os
 /// Final reuse requires complete coverage of the recorder's authoritative WAV.
 final class QuillQuestionRecognition: @unchecked Sendable {
     private let cancelled = OSAllocatedUnfairLock(initialState: false)
-    let session: BufferedTranscriptionSession?
+    let session: (any LiveTranscriptionSession)?
     private let hostedSession: (any HostedDictationSession)?
     private let finalizeBuffered: @Sendable (String) async -> String
     private let transcribeFile: @Sendable (URL) async throws -> String
 
-    init(session: BufferedTranscriptionSession?, finalizeBuffered: @escaping @Sendable (String) async -> String = { $0 }, transcribeFile: @escaping @Sendable (URL) async throws -> String) {
+    init(session: (any LiveTranscriptionSession)?, finalizeBuffered: @escaping @Sendable (String) async -> String = { $0 }, transcribeFile: @escaping @Sendable (URL) async throws -> String) {
         self.finalizeBuffered = finalizeBuffered
         self.hostedSession = nil
         self.session = session

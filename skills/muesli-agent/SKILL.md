@@ -14,7 +14,7 @@ Resolve the binary in this order:
 2. `command -v muesli` only when the resolved path is a Homebrew cask alias to `Muesli.app/Contents/MacOS/muesli-cli`; verify with `muesli info`
 3. `/Applications/Muesli.app/Contents/MacOS/muesli-cli`
 
-For repository testing, run commands through `scripts/resolve_muesli_cli.sh` in this skill directory, for example `scripts/resolve_muesli_cli.sh --lane A -- info`. Use `--lane A`, `--lane B`, or `--lane C` to select the development app and its matching support directory. With no lane, `scripts/resolve_muesli_cli.sh -- info` uses the worktree build or default development app with the `MuesliDev` support directory. The helper executes the command with isolated data paths and rejects database or support-directory overrides.
+For repository testing, run commands through `scripts/resolve_muesli_cli.sh` in this skill directory, for example `scripts/resolve_muesli_cli.sh --lane A -- info`. Use `--lane A`, `--lane B`, or `--lane C` to select the development app and its matching support directory. With no lane, `scripts/resolve_muesli_cli.sh -- info` runs the CLI bundled in the installed default development app with the `MuesliDev` support directory. The helper executes the command with isolated data paths and rejects database or support-directory overrides.
 
 If discovery is uncertain, run the candidate binary with `info` first and reject unrelated `muesli` executables.
 

@@ -16,6 +16,33 @@ enum CanaryLanguagePair {
 final class FluidCatalogRuntime {
   let entry: FluidCatalogModel
   let decode: (URL, String) async throws -> SpeechTranscriptionResult
+  let decodePreview: (([Float], Bool) async throws -> BufferedTranscriptionWindow)?
+  private let warmupAction: (() async throws -> Void)?
+  private(set) var hasCompletedWarmup = false
+
+  var supportsWarmup: Bool { warmupAction != nil }
+
+  func warmup() async throws {
+    try Task.checkCancellation()
+    guard !hasCompletedWarmup else { return }
+    if let warmupAction {
+      try await warmupAction()
+    }
+    try Task.checkCancellation()
+    hasCompletedWarmup = true
+  }
+
+  init(
+    entry: FluidCatalogModel,
+    decode: @escaping (URL, String) async throws -> SpeechTranscriptionResult,
+    decodePreview: (([Float], Bool) async throws -> BufferedTranscriptionWindow)? = nil,
+    warmup: (() async throws -> Void)? = nil
+  ) {
+    self.entry = entry
+    self.decode = decode
+    self.decodePreview = decodePreview
+    self.warmupAction = warmup
+  }
 
   @available(macOS 15, *)
   init(_ entry: FluidCatalogModel, directory: URL, sileroPlan: ManagedASRModelPlan = FluidCatalogModel.sileroPlan()) async throws {
@@ -45,12 +72,33 @@ final class FluidCatalogRuntime {
         try appendTranscript()
         return .init(text: parts.joined(separator: " "), segments: [])
       }
+      decodePreview = { samples, requiresWordTimings in
+        try Task.checkCancellation()
+        return try model.transcribePreview(samples: samples, requiresWordTimings: requiresWordTimings)
+      }
+      warmupAction = {
+        try Task.checkCancellation()
+        _ = try model.transcribe(samples: [Float](repeating: 0, count: 16_000))
+      }
     case .unified:
       let manager = UnifiedAsrManager(config: UnifiedConfig(family: .nemotronMultilingual(.auto)))
       try await manager.loadModels(from: directory)
       decode = { url, _ in
         let samples = try AudioConverter().resampleAudioFile(url)
-        return .init(text: try await manager.transcribe(samples), segments: [])
+        let result = try await ParakeetUnifiedTranscriber.speechResult(manager, samples: samples)
+        return .init(text: result.text, segments: [])
+      }
+      decodePreview = { samples, requiresWordTimings in
+        try Task.checkCancellation()
+        let result = try await ParakeetUnifiedTranscriber.speechResult(manager, samples: samples)
+        try Task.checkCancellation()
+        guard requiresWordTimings else { return .init(text: result.text, words: []) }
+        let words = FluidAudioBufferedWordTimings.build(from: result.tokenTimings)
+        return try ParakeetUnifiedTranscriber.previewWindow(text: result.text, words: words)
+      }
+      warmupAction = {
+        try Task.checkCancellation()
+        _ = try await manager.transcribe([Float](repeating: 0, count: 16_000))
       }
     case .lite:
       let manager = NemotronTranscribeLiteManager(
@@ -64,6 +112,11 @@ final class FluidCatalogRuntime {
         }
         return .init(text: result.text, segments: words, words: words)
       }
+      decodePreview = nil
+      warmupAction = {
+        try Task.checkCancellation()
+        try await manager.warmup()
+      }
     case .barkClean:
       let models = try AsrModels.loadLocal(
         from: directory, version: .bark3Clean)
@@ -71,8 +124,28 @@ final class FluidCatalogRuntime {
       try await manager.loadModels(models)
       decode = { url, _ in
         var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-        let result = try await manager.transcribe(url, decoderState: &state)
+        let raw = try await manager.transcribe(url, decoderState: &state)
+        let result = FluidAudioTranscriber.speechResult(raw, modelID: FluidCatalogModel.barkClean.rawValue)
         return .init(text: result.text, segments: [])
+      }
+      decodePreview = { samples, requiresWordTimings in
+        try Task.checkCancellation()
+        guard !samples.isEmpty else { return .init(text: "", words: []) }
+        var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        let raw = try await manager.transcribe(
+          FluidAudioTranscriber.previewInputSamples(for: samples), decoderState: &state)
+        try Task.checkCancellation()
+        return try FluidAudioTranscriber.previewDecodeWindow(
+          from: raw,
+          modelID: FluidCatalogModel.barkClean.rawValue,
+          originalSampleCount: samples.count,
+          requiresWordTimings: requiresWordTimings
+        )
+      }
+      warmupAction = {
+        try Task.checkCancellation()
+        var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        _ = try await manager.transcribe([Float](repeating: 0, count: 16_000), decoderState: &state)
       }
     case .canary:
       let models = try CanaryModels.load(from: directory)
@@ -94,10 +167,14 @@ final class FluidCatalogRuntime {
         }
         return .init(text: try await manager.transcribe(audioURL: url), segments: [])
       }
+      decodePreview = nil
+      warmupAction = nil
     case .lfm:
       let manager = try await LFM3AudioManager(
         models: LFM3AudioModels.load(from: directory, includeSpeech: false))
       decode = { url, _ in .init(text: try await manager.transcribe(url).text, segments: []) }
+      decodePreview = nil
+      warmupAction = nil
     }
   }
 

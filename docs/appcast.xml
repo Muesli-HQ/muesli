@@ -6,6 +6,39 @@
         <language>en</language>
         <!-- Items are added by generate_appcast or the release script -->
         <item>
+            <title>0.8.8</title>
+            <pubDate>Fri, 18 Dec 2026 13:15:22 +0530</pubDate>
+            <description><![CDATA[
+<h2>What’s new in muesli 0.8.8</h2>
+<h3>Identify speakers automatically in meetings</h3>
+<p>Turn on Meeting Context in Settings → Meetings to match call speakers with names from your call window, Calendar, and Contacts. Meeting Context is opt-in and uses on-device Screen Recording and Contacts access only when enabled (and also shares on-device screen context with eligible dictation). Click any speaker label in a transcript to rename or revert it, optionally link them to People, or remove entries from People.</p>
+<h3>Import multiple recordings at once</h3>
+<p>Select multiple audio files from Meetings → Import → Audio files…, or drag multiple files from Finder onto Meetings. muesli transcribes them back to back into separate meetings in your current folder while showing batch progress.</p>
+<h3>Faster, lighter local models on Apple Silicon</h3>
+<ul>
+<li>Native Apple Silicon Metal engines speed up dictation and cleanup across Bodhan, Cleanup Lite, Pro Cleanup, and Pro Cleanup LFM3 with no extra downloads.</li>
+<li>On macOS 26+, muesli Pro, muesli Lite, and Cohere Transcribe 2 run on native Metal 4 with much lower memory usage, plus faster speculative prompt-lookup decoding and signed over-the-air dictation model updates in Models.</li>
+</ul>
+<h3>Quieter, faster updates</h3>
+<p>Automatic checks now run every 4 hours, download verified updates quietly in the background, and show a green upward-arrow badge with Restart to Update at the top of the menu bar and on the About page. You can toggle automatic background downloads anytime in Settings → General. *(Takes effect on updates starting from muesli 0.8.8.)*</p>
+<h3>Also in this release</h3>
+<ul>
+<li>Explore the What’s New tour with native UI previews.</li>
+<li>Drag the sidebar edge to resize it across launches or pull past the narrow edge to collapse it into the icon rail.</li>
+<li>Improved Vidshot window annotations across resizes and shared video exports.</li>
+<li>Refreshed first-time onboarding, refined Dock icon padding, and fixes for menu bar cleanup sheet lockups, browser/ScriptingBridge exception boundaries, media pause detection, AirPods and stuck meeting audio recovery, long audio chunking, and disk-full recording safety.</li>
+</ul>
+]]></description>
+            <sparkle:version>0.8.8</sparkle:version>
+            <sparkle:shortVersionString>0.8.8</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/v0.8.8/Muesli-0.8.8.dmg" length="166752498" type="application/octet-stream" sparkle:edSignature="8H5LGlvDx8+4APpuEKIWttJOPl+lZ0Sy0tdfKwO3AsvMTqAx1EuLuqMCSraNNMuft7xFftJ2sPP9Aevu3cA6AA=="/>
+            <sparkle:deltas>
+                
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>0.8.7</title>
             <pubDate>Wed, 09 Dec 2026 09:36:10 +0530</pubDate>
             <description><![CDATA[

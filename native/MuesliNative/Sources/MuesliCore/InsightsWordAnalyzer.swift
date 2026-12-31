@@ -27,8 +27,13 @@ public enum InsightsWordAnalyzer {
     }
 
     static func cleanedMeetingTranscript(_ transcript: String) -> String {
-        let withoutSpeakerLabels = transcript.replacingOccurrences(
-            of: #"(?im)^\s*(?:\[[^\]\n]+\]\s*)?(?:speaker\s*\d+|you|others)\s*:\s*"#,
+        let withoutTimestampedSpeakers = transcript.replacingOccurrences(
+            of: #"(?m)^\s*\[[0-9]{2}:[0-9]{2}(?::[0-9]{2})?\]\s+[^:\r\n]+:\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        let withoutSpeakerLabels = withoutTimestampedSpeakers.replacingOccurrences(
+            of: #"(?im)^\s*(?:\[[^\]\n]+\]\s*)?(?:speaker\s*\d+|local\s+speaker(?:\s+\d+)?|multiple\s+speakers|unknown\s+speaker|you|others)\s*:\s*"#,
             with: "",
             options: .regularExpression
         )

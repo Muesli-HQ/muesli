@@ -79,22 +79,13 @@ struct MuesliSettingControl: View {
                         }
                     }
                 } else if setting.presentation == .discreteSlider, !state.choices.isEmpty {
-                    let index = state.choices.firstIndex { $0.id == state.current } ?? 0
-                    HStack(spacing: 12) {
-                        Slider(value: Binding(get: { Double(index) }, set: { value in
-                            let next = min(max(Int(value.rounded()), 0), state.choices.count - 1)
-                            apply(state.choices[next].id)
-                        }), in: 0...Double(max(state.choices.count - 1, 1)), step: 1)
-                            .tint(MuesliTheme.accent)
-                            .accessibilityLabel(state.label)
-                            .accessibilityValue(state.choices[index].label)
-                            .disabled(state.choices.count < 2)
-                        Text(state.choices[index].label)
-                            .font(MuesliTheme.caption())
-                            .foregroundStyle(MuesliTheme.textSecondary)
-                            .frame(width: 80, alignment: .trailing)
-                    }
-                    .frame(height: 24)
+                    DiscreteSettingSlider(
+                        label: state.label,
+                        choices: state.choices,
+                        current: state.current,
+                        isApplying: isApplying,
+                        onSelect: apply
+                    )
                 } else {
                     let selected = state.choices.first { $0.id == state.current }?.label ?? state.current
                     // Preserve custom/current values without manufacturing a selectable option.
@@ -124,7 +115,7 @@ struct MuesliSettingControl: View {
                 Text("Setting unavailable").foregroundStyle(.secondary)
             }
         }
-        .disabled(isApplying)
+        .disabled(isApplying && (scopedDefinition ?? definitions.first(where: { $0.id == id }))?.presentation != .discreteSlider)
         .alert("Setting could not be changed", isPresented: Binding(
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("OK") { errorMessage = nil }
@@ -145,6 +136,91 @@ struct MuesliSettingControl: View {
             do { try await controller.applySetting(id, value: value, scopedDefinition: scopedDefinition) }
             catch is CancellationError { return }
             catch { errorMessage = error.localizedDescription }
+        }
+    }
+}
+
+/// Buffers drag gestures so async setting writes do not fire or disable the slider mid-drag,
+/// recreates the underlying NSSlider when choice stops change, and avoids clipping macOS tick marks.
+private struct DiscreteSettingSlider: View {
+    let label: String
+    let choices: [MuesliSetting.Choice]
+    let current: String
+    let isApplying: Bool
+    let onSelect: (String) -> Void
+
+    @State private var isEditing = false
+    @State private var dragPosition: Double?
+
+    private var selectedIndex: Int {
+        choices.firstIndex { $0.id == current } ?? 0
+    }
+
+    private var displayedIndex: Int {
+        let raw = dragPosition ?? Double(selectedIndex)
+        return min(max(Int(raw.rounded()), 0), max(choices.count - 1, 0))
+    }
+
+    private var displayedLabel: String {
+        guard choices.indices.contains(displayedIndex) else { return current }
+        return choices[displayedIndex].label
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Slider(
+                value: Binding(
+                    get: { dragPosition ?? Double(selectedIndex) },
+                    set: { value in
+                        let clamped = min(max(Int(value.rounded()), 0), max(choices.count - 1, 0))
+                        guard choices.indices.contains(clamped) else { return }
+                        if isEditing {
+                            dragPosition = Double(clamped)
+                        } else if choices[clamped].id != current {
+                            onSelect(choices[clamped].id)
+                        }
+                    }
+                ),
+                in: 0...Double(max(choices.count - 1, 1)),
+                step: 1,
+                onEditingChanged: { editing in
+                    if editing {
+                        isEditing = true
+                        dragPosition = Double(selectedIndex)
+                    } else {
+                        let pendingPosition = dragPosition
+                        isEditing = false
+                        dragPosition = nil
+                        guard let pendingPosition else { return }
+                        let clamped = min(max(Int(pendingPosition.rounded()), 0), max(choices.count - 1, 0))
+                        if choices.indices.contains(clamped), choices[clamped].id != current {
+                            onSelect(choices[clamped].id)
+                        }
+                    }
+                }
+            )
+            .id(choices.map(\.id))
+            .tint(MuesliTheme.toggleAccent)
+            .accessibilityLabel(label)
+            .accessibilityValue(displayedLabel)
+            .disabled(choices.count < 2 || (isApplying && !isEditing))
+
+            Text(displayedLabel)
+                .font(MuesliTheme.caption())
+                .foregroundStyle(MuesliTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 64, alignment: .trailing)
+        }
+        .frame(minHeight: SettingsLayout.firstLineHeight)
+        .onChange(of: choices) { _, _ in
+            isEditing = false
+            dragPosition = nil
+        }
+        .onChange(of: current) { _, _ in
+            if !isEditing {
+                dragPosition = nil
+            }
         }
     }
 }

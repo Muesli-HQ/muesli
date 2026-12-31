@@ -14,6 +14,7 @@ struct MeetingChatModelPicker: View {
         if backend == MeetingSummaryBackendOption.chatGPT.backend { return "summary_chatgpt_model" }
         if backend == MeetingSummaryBackendOption.openAI.backend { return "summary_openai_model" }
         if backend == MeetingSummaryBackendOption.anthropic.backend { return "summary_anthropic_model" }
+        if backend == MeetingSummaryBackendOption.gemini.backend { return "summary_gemini_model" }
         if backend == MeetingSummaryBackendOption.claudeCode.backend { return "summary_claude_code_model" }
         if backend == MeetingSummaryBackendOption.openRouter.backend { return "summary_openrouter_model" }
         return nil

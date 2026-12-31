@@ -114,9 +114,23 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         }
         if LocalChatToolTransport.supportsProvider(request.base.config) {
             guard let capabilities = localChatCapabilities, capabilities.matches(request.base.config), capabilities.nativeTools else { throw MeetingTextGenerationError.invalidEndpoint }
+            var body = try LocalChatToolTransport.body(request, capabilities: capabilities)
             var urlRequest = capabilities.template
-            urlRequest.httpBody = try ChatFileReader.requestData(LocalChatToolTransport.body(request, capabilities: capabilities))
-            let (data, status) = try await LocalChatToolTransport.checked(urlRequest, load: load)
+            urlRequest.httpBody = try ChatFileReader.requestData(body)
+            var (data, status) = try await LocalChatToolTransport.checked(urlRequest, load: load)
+            if capabilities.wire == .ollama,
+               body["think"] != nil,
+               ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: status, data: data) {
+                body.removeValue(forKey: "think")
+                urlRequest.httpBody = try ChatFileReader.requestData(body)
+                (data, status) = try await LocalChatToolTransport.checked(urlRequest, load: load)
+            } else if capabilities.provider == MeetingSummaryBackendOption.lmStudio.backend,
+                      body["reasoning_effort"] != nil,
+                      ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: status, data: data) {
+                body.removeValue(forKey: "reasoning_effort")
+                urlRequest.httpBody = try ChatFileReader.requestData(body)
+                (data, status) = try await LocalChatToolTransport.checked(urlRequest, load: load)
+            }
             guard (200..<300).contains(status) else { throw MeetingTextGenerationError.failed(status) }
             let response = try LocalChatToolTransport.parse(data, wire: capabilities.wire, maximumArgumentBytes: request.maximumArgumentBytes)
             guard request.allowTools || response.calls.isEmpty else { throw MeetingChatHarnessError.toolProtocol }
@@ -183,8 +197,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
             body["stream"] = MeetingSummaryOutputPolicy.anthropicRequiresStreaming(outputLimit: limit)
             urlRequest.httpBody = try ChatFileReader.requestData(body)
         }
-        let (data, response) = try await load(urlRequest)
-        try Task.checkCancellation()
+        let (data, response) = try await loadWithLocalThinkingFallback(urlRequest, provider: provider)
         guard let http = response as? HTTPURLResponse else { throw MeetingTextGenerationError.emptyResponse }
         guard (200..<300).contains(http.statusCode) else { throw MeetingTextGenerationError.failed(http.statusCode) }
         if anthropicSummary {
@@ -198,6 +211,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         case .openAI: text = MeetingSummaryClient.extractOpenAIText(from: json)
         case .ollama: text = (json["message"] as? [String: Any])?["content"] as? String
         case .anthropic: text = MeetingSummaryClient.extractAnthropicText(from: json)
+        case .gemini: text = try GeminiAPIRequest.extractText(from: json)
         case .customLLM where request.config.customLLMFormat == CustomLLMFormat.anthropic.rawValue:
             text = MeetingSummaryClient.extractAnthropicText(from: json)
         default: text = MeetingSummaryClient.extractOpenRouterText(from: json)
@@ -210,6 +224,28 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         try await generate(request)
     }
 
+    func loadWithLocalThinkingFallback(
+        _ request: URLRequest,
+        provider: MeetingSummaryBackendOption
+    ) async throws -> (Data, URLResponse) {
+        var wire = request
+        var (data, response) = try await load(wire)
+        try Task.checkCancellation()
+        if let http = response as? HTTPURLResponse,
+           (provider == .ollama && ReasoningEffortPolicy.isUnsupportedOllamaThinkError(statusCode: http.statusCode, data: data))
+            || (provider == .lmStudio && ReasoningEffortPolicy.isUnsupportedReasoningEffortError(statusCode: http.statusCode, data: data)),
+           let rawBody = wire.httpBody,
+           var retryBody = try? JSONSerialization.jsonObject(with: rawBody) as? [String: Any] {
+            let key = provider == .ollama ? "think" : "reasoning_effort"
+            if retryBody.removeValue(forKey: key) != nil {
+                wire.httpBody = try ChatFileReader.requestData(retryBody)
+                (data, response) = try await load(wire)
+                try Task.checkCancellation()
+            }
+        }
+        return (data, response)
+    }
+
     static func model(_ config: AppConfig) -> String {
         let provider = MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend)
         let configured = config[keyPath: provider.modelKeyPath].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,6 +253,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         switch provider {
         case .chatGPT, .openAI: return OpenAIAPISettings.defaultTextModel
         case .anthropic: return SummaryModelPreset.anthropicModels.first?.id ?? "claude-sonnet-5-5"
+        case .gemini: return GeminiAPISettings.defaultTextModel
         case .claudeCode: return "CLI default"
         case .openRouter: return "openrouter/free"
         case .ollama: return "qwen3.5"
@@ -227,6 +264,7 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
         switch MeetingSummaryBackendOption.resolved(config.meetingSummaryBackend) {
         case .openAI: return MeetingSummaryClient.resolvedOpenAIAPIKey(config: config)
         case .anthropic: return MeetingSummaryClient.resolvedAnthropicAPIKey(config: config)
+        case .gemini: return MeetingSummaryClient.resolvedGeminiAPIKey(config: config)
         case .openRouter: return OpenRouterCredentialResolver.resolvedAPIKey(legacyAPIKey: config.openRouterAPIKey)
         case .customLLM: return config.customLLMAPIKey
         default: return ""
@@ -268,16 +306,51 @@ struct MeetingTextGenerationClient: MeetingTextGenerating {
             url = URL(string: "https://api.anthropic.com/v1/messages")!
             anthropic = true
             body = ["model": model, "system": input.system, "messages": [["role": "user", "content": input.user]], "max_tokens": input.maxOutputTokens]
+        case .gemini:
+            guard !credential.isEmpty else { throw MeetingTextGenerationError.missingConnection }
+            var parts: [[String: Any]] = [["text": input.user]]
+            if !input.images.isEmpty {
+                parts.append(contentsOf: input.images.map(\.geminiContent))
+            }
+            let maxOutput: Int?
+            if input.allowSummaryImageEndpoints {
+                maxOutput = MeetingSummaryOutputPolicy.normalizedLimit(config.meetingSummaryMaxOutputTokens)
+            } else {
+                let desired = max(input.maxOutputTokens, GeminiAPISettings.minimumThinkingMaxOutputTokens)
+                maxOutput = input.outputTokenLimit.map { min(desired, max(1, $0)) } ?? desired
+            }
+            let geminiRequest = try GeminiAPIRequest.makeGenerateContent(
+                model: model,
+                apiKey: credential,
+                systemInstruction: input.system,
+                contents: [["role": "user", "parts": parts]],
+                maxOutputTokens: maxOutput,
+                timeout: 120
+            )
+            guard (geminiRequest.httpBody?.count ?? 0) <= ChatFileReader.maximumRequestBytes else { throw ChatFileError.tooLarge }
+            return geminiRequest
         case .ollama:
             guard let base = URL(string: config.ollamaURL.isEmpty ? "http://localhost:11434" : config.ollamaURL), ["http", "https"].contains(base.scheme ?? "") else { throw MeetingTextGenerationError.invalidEndpoint }
             url = base.appendingPathComponent("api/chat")
             body.removeValue(forKey: "max_tokens"); body["stream"] = false
+            if let think = ReasoningEffortPolicy.ollama.ollamaThinkValue(
+                for: model,
+                preferred: config.meetingSummaryReasoningEffort
+            ) {
+                body["think"] = think
+            }
             // Local models may think by default without a request-level flag.
             // Keep a bounded allowance for both thinking and the answer envelope.
             body["options"] = ["num_predict": min(max(input.maxOutputTokens, 8_192), max(1, input.outputTokenLimit ?? Int.max))]
         case .lmStudio:
             guard let resolved = MeetingSummaryClient.resolveLMStudioURL(config: config) else { throw MeetingTextGenerationError.invalidEndpoint }
             url = resolved
+            if let effort = ReasoningEffortPolicy.lmStudio.apiValue(
+                for: model,
+                preferred: config.meetingSummaryReasoningEffort
+            ) {
+                body["reasoning_effort"] = effort
+            }
         case .customLLM:
             let format = CustomLLMFormat(rawValue: config.customLLMFormat) ?? .openAI
             guard let resolved = MeetingSummaryClient.resolveCustomLLMURL(config: config, format: format) else { throw MeetingTextGenerationError.invalidEndpoint }

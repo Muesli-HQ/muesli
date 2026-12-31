@@ -1,7 +1,9 @@
 import AVFoundation
 import AudioGraphExceptionBridge
+import AudioGraphTestSupport
 import CoreAudio
 import Testing
+@testable import MuesliNativeApp
 
 @Suite("AVFAudio exception boundary")
 struct AudioGraphExceptionBridgeTests {
@@ -17,5 +19,15 @@ struct AudioGraphExceptionBridgeTests {
         let error = MuesliAudioGraphSetInputDevice(AVAudioEngine(), AudioObjectID.max)
 
         #expect(error != nil)
+    }
+
+    @Test("AudioInputDeviceSelection routes through ObjC exception boundary without aborting")
+    func preferredInputDeviceSelectionContainsExceptions() {
+        let faultEngine = MuesliFaultInjectingAudioEngine()
+        AudioInputDeviceSelection.applyPreferredInputDeviceID(
+            AudioObjectID.max,
+            to: faultEngine,
+            logPrefix: "test"
+        )
     }
 }

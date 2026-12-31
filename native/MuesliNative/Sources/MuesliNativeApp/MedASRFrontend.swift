@@ -1,4 +1,5 @@
 import Accelerate
+import FluidAudio
 import Foundation
 import MuesliCore
 
@@ -123,6 +124,12 @@ struct MedASRCTCAccumulator {
 }
 
 enum MedASRFormatting {
+    struct TimedFrame: Sendable {
+        let tokenID: Int
+        let start: Double
+        let end: Double
+    }
+
     static func render(_ text: String) -> String {
         var result = text
         for (control, value) in [
@@ -133,5 +140,99 @@ enum MedASRFormatting {
         result = result.replacingOccurrences(of: "[ \\t]+([.,:;!?])", with: "$1", options: .regularExpression)
         result = result.replacingOccurrences(of: "[ \\t]*\\n[ \\t]*", with: "\n", options: .regularExpression)
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func previewWindow(
+        frames: [TimedFrame],
+        vocabulary: [Int: String],
+        clipDuration: Double,
+        requiresWordTimings: Bool = true
+    ) throws -> BufferedTranscriptionWindow {
+        var collapsed: [TimedFrame] = []
+        collapsed.reserveCapacity(frames.count)
+        var previous = -1
+        for frame in frames {
+            if frame.tokenID != previous && frame.tokenID != MedASRModel.blankID {
+                collapsed.append(frame)
+            } else if frame.tokenID == previous, frame.tokenID != MedASRModel.blankID, !collapsed.isEmpty {
+                let lastIndex = collapsed.count - 1
+                let last = collapsed[lastIndex]
+                collapsed[lastIndex] = TimedFrame(
+                    tokenID: last.tokenID, start: last.start, end: max(last.end, frame.end)
+                )
+            }
+            previous = frame.tokenID
+        }
+
+        let rawText = decodeCtcTokenIds(collapsed.map(\.tokenID), vocabulary: vocabulary)
+        let text = render(rawText)
+        guard requiresWordTimings, !text.isEmpty else {
+            return BufferedTranscriptionWindow(text: text, words: [])
+        }
+
+        let safeDuration = clipDuration.isFinite ? max(0, clipDuration) : 0
+        var words: [BufferedTranscriptionWord] = []
+        var currentRaw = ""
+        var segStart = 0.0
+        var segEnd = 0.0
+        var previousStart = 0.0
+        var inBrace = false
+
+        func flush() {
+            let rendered = render(currentRaw.replacingOccurrences(of: "▁", with: " "))
+            currentRaw = ""
+            guard !rendered.isEmpty else { return }
+            let tokens = rendered.split(whereSeparator: \.isWhitespace)
+            guard !tokens.isEmpty else { return }
+            let clampedStart = min(safeDuration, max(previousStart, segStart))
+            let clampedEnd = min(safeDuration, max(clampedStart, segEnd))
+            for token in tokens {
+                words.append(BufferedTranscriptionWord(text: String(token), start: clampedStart, end: clampedEnd))
+                previousStart = clampedStart
+            }
+        }
+
+        func hasClosingBraceAhead(from index: Int) -> Bool {
+            let upper = min(collapsed.count, index + 7)
+            for next in (index + 1)..<upper {
+                guard let piece = vocabulary[collapsed[next].tokenID] else { continue }
+                if piece.contains("}") { return true }
+                if piece.contains("{") { return false }
+            }
+            return false
+        }
+
+        for index in collapsed.indices {
+            let frame = collapsed[index]
+            guard let piece = vocabulary[frame.tokenID], !piece.isEmpty else { continue }
+            let startsNewSegment = !inBrace && (piece.hasPrefix("▁") || currentRaw.isEmpty)
+            if startsNewSegment && !currentRaw.isEmpty {
+                flush()
+            }
+            let normalizedPiece = inBrace ? piece.replacingOccurrences(of: "▁", with: " ") : piece
+            if currentRaw.isEmpty {
+                segStart = frame.start
+                segEnd = frame.end
+            } else {
+                segEnd = max(segEnd, frame.end)
+            }
+            currentRaw += normalizedPiece
+            if inBrace {
+                if piece.contains("}") {
+                    inBrace = false
+                }
+            } else if let open = piece.lastIndex(of: "{"),
+                      !piece[piece.index(after: open)...].contains("}"),
+                      hasClosingBraceAhead(from: index) {
+                inBrace = true
+            }
+        }
+        flush()
+
+        do {
+            return try BufferedTranscriptionWindow.aligned(text: text, words: words)
+        } catch BufferedTranscriptionSession.Failure.invalidTimings {
+            throw BufferedTranscriptionPreviewDeferral.textAlignmentMismatch
+        }
     }
 }

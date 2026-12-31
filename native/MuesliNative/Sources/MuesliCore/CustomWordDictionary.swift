@@ -110,7 +110,8 @@ public enum CustomWordDictionaryCodec {
                 replacement: importedWord.replacement,
                 matchingThreshold: importedWord.matchingThreshold,
                 aliases: importedWord.aliases,
-                kind: importedWord.kind
+                kind: importedWord.kind,
+                importSource: importedWord.importSource
             )
             let key = EntryKey(normalizedWord)
 
@@ -118,6 +119,11 @@ public enum CustomWordDictionaryCodec {
                 if let correction {
                     normalizedWord = words[index]
                     normalizedWord.addAliases(correction.aliases)
+                    if normalizedWord.importSource == nil {
+                        normalizedWord.importSource = correction.importSource
+                    }
+                } else if normalizedWord.importSource == nil {
+                    normalizedWord.importSource = words[index].importSource
                 }
                 normalizedWord.id = words[index].id
                 if words[index] == normalizedWord {

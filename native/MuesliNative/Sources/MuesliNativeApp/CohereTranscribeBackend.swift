@@ -639,26 +639,21 @@ enum CohereTranscribeModelStore {
         if targetPlan.isAvailableLocally() {
             return targetPlan.cacheDirectory
         }
+        // Keep an already-installed legacy MLX bundle working without triggering a surprise
+        // multi-GB Metal download on launch; the Models page offers an opt-in Metal 4 update.
+        if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
+            return fallbackMLXPlan.cacheDirectory
+        }
         if !allowDownload {
-            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-                return fallbackMLXPlan.cacheDirectory
-            }
             throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
             ])
         }
-        do {
-            return try await ManagedASRModelDownloader.downloadIfNeeded(
-                targetPlan,
-                progress: progress,
-                progressSnapshot: progressSnapshot
-            )
-        } catch {
-            if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-                return fallbackMLXPlan.cacheDirectory
-            }
-            throw error
-        }
+        return try await ManagedASRModelDownloader.downloadIfNeeded(
+            targetPlan,
+            progress: progress,
+            progressSnapshot: progressSnapshot
+        )
     }
 
     static func deleteArtifacts(
@@ -1356,10 +1351,7 @@ private final class CohereV2MetalEngine {
 
         let rawText: String
         let words: [SpeechSegment]?
-        // CohereMetal's word-level aligner splits on spaces and explicitly rejects "zh" and "ja".
-        // Fall back to untimed transcription for CJK so meetings and timed callers still succeed.
-        let supportsMetalTimestamps = langCode != "zh" && langCode != "ja"
-        if wordTiming && supportsMetalTimestamps {
+        if wordTiming {
             let timed = try engine.transcribe(samples, mode: metalMode, language: langCode, timestamps: true)
             rawText = CohereTranscribeUtils.cleanTranscript(timed.text)
             let mapped = timed.words.map { SpeechSegment(start: $0.start, end: $0.end, text: $0.text) }
@@ -1416,10 +1408,14 @@ actor CohereTranscribeTranscriber {
             }
         }
 
-        func keepWarm() throws {
+        /// Returns whether the engine supports this; MLX does not.
+        func keepWarm() throws -> Bool {
             switch self {
-            case .metal(let e): try e.keepWarm()
-            case .mlx: break
+            case .metal(let e):
+                try e.keepWarm()
+                return true
+            case .mlx:
+                return false
             }
         }
 
@@ -1464,7 +1460,7 @@ actor CohereTranscribeTranscriber {
         #if arch(arm64)
         if let engine, engine.model == model {
             if warmup {
-                try? engine.keepWarm()
+                _ = try? engine.keepWarm()
             }
             return
         }
@@ -1565,6 +1561,19 @@ actor CohereTranscribeTranscriber {
         )
         #else
         throw TranscriberError.unsupportedHardware
+        #endif
+    }
+
+    /// Brings the GPU back up to speed before a transcription that is about to start.
+    /// Never loads a model. Returns whether the warm-up ran: false if the model is not loaded,
+    /// its engine does not support this, or the pass failed.
+    @discardableResult
+    func keepWarmIfLoaded(model: CohereTranscribeModel) -> Bool {
+        #if arch(arm64)
+        guard let engine, engine.model == model else { return false }
+        return (try? engine.keepWarm()) ?? false
+        #else
+        return false
         #endif
     }
 

@@ -32,6 +32,8 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
     var onFinalized: (@Sendable () -> Void)?
     var onFinalizationResult: (@Sendable (Result<Double, Error>) -> Void)?
     var onFirstVideoFrame: (@Sendable (Int64) -> Void)?
+    var onWindowLayout: (@Sendable (_ videoMs: Int64, _ rect: CGRect) -> Void)?
+    private var lastWindowRect = CGRect(x: 0, y: 0, width: 1, height: 1)
     private let feedbackCapture: Bool
     private let audioDrainInactivityLimit: TimeInterval
     private var lastSpaceCheck = Date.distantPast
@@ -76,24 +78,56 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         if collection.withLock({ $0.cutoff != nil }) { try? await stream.stopCapture() }
     }
 
-    func prepareWriter(width: Int, height: Int) throws {
+    func prepareWriter(width: Int, height: Int, allowSoftwareFallback: Bool = false) throws {
         let writer = try makeWriter()
-        let codec: AVVideoCodecType = Self.hasHardwareEncoder(kCMVideoCodecType_HEVC) ? .hevc : .h264
-        guard Self.hasHardwareEncoder(codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264) else {
-            throw Self.error("A hardware video encoder is unavailable.")
-        }
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
-            AVVideoEncoderSpecificationKey: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true],
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 2_000_000,
-                AVVideoMaxKeyFrameIntervalKey: 30, AVVideoAllowFrameReorderingKey: false]
-        ])
+        let outputSettings = try Self.videoOutputSettings(
+            width: width,
+            height: height,
+            allowSoftwareFallback: allowSoftwareFallback
+        )
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
         input.expectsMediaDataInRealTime = true
         let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: Self.audioOutputSettings)
         sound.expectsMediaDataInRealTime = true
         guard writer.canAdd(input), writer.canAdd(sound) else { throw Self.error("Cannot prepare the video writer.") }
         writer.add(input); writer.add(sound)
         self.writer = writer; videoInput = input; audioInput = sound
+    }
+
+    static func videoOutputSettings(
+        width: Int,
+        height: Int,
+        allowSoftwareFallback: Bool = false,
+        hardwareAvailable: (CMVideoCodecType) -> Bool = hasHardwareEncoder
+    ) throws -> [String: Any] {
+        let codec: AVVideoCodecType
+        let encoderSpecification: [String: Any]
+        var compressionProperties: [String: Any] = [
+            AVVideoAverageBitRateKey: 2_000_000,
+            AVVideoMaxKeyFrameIntervalKey: 30,
+            AVVideoAllowFrameReorderingKey: false
+        ]
+        if hardwareAvailable(kCMVideoCodecType_HEVC) {
+            codec = .hevc
+            encoderSpecification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        } else if hardwareAvailable(kCMVideoCodecType_H264) {
+            codec = .h264
+            encoderSpecification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
+        } else if allowSoftwareFallback {
+            codec = .h264
+            encoderSpecification = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
+            // Avoid CPU H.264's ~35-frame High/Main lookahead buffering so fragmented MP4 writes flush promptly.
+            compressionProperties[AVVideoProfileLevelKey] = AVVideoProfileLevelH264BaselineAutoLevel
+        } else {
+            throw error("A hardware video encoder is unavailable.")
+        }
+        return [
+            AVVideoCodecKey: codec,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoEncoderSpecificationKey: encoderSpecification,
+            AVVideoCompressionPropertiesKey: compressionProperties
+        ]
     }
 
     /// Feed a synthetic native frame through the production writer queue, without a screen stream.
@@ -128,9 +162,20 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
               writer != nil, videoInput != nil else { return }
-        appendVideoFrame(sampleBuffer)
+        appendVideoFrame(sampleBuffer, info: attachments.first)
     }
-    private func appendVideoFrame(_ sampleBuffer: CMSampleBuffer) {
+    // ScreenCaptureKit already applied contentScale. Only convert points to buffer pixels.
+    static func windowRect(_ info: [SCStreamFrameInfo: Any], pixelSize: CGSize) -> CGRect? {
+        guard let bounds = info[.contentRect] as? NSDictionary, let rect = CGRect(dictionaryRepresentation: bounds),
+              let scale = info[.scaleFactor] as? NSNumber, scale.doubleValue > 0,
+              pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+        let pixels = rect.applying(.init(scaleX: scale.doubleValue, y: scale.doubleValue))
+        let clipped = pixels.intersection(CGRect(origin: .zero, size: pixelSize))
+        guard !clipped.isEmpty else { return nil }
+        return CGRect(x: clipped.minX / pixelSize.width, y: clipped.minY / pixelSize.height,
+                      width: clipped.width / pixelSize.width, height: clipped.height / pixelSize.height)
+    }
+    private func appendVideoFrame(_ sampleBuffer: CMSampleBuffer, info: [SCStreamFrameInfo: Any]? = nil) {
         guard let writer, let input = videoInput else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard !finished, !isStopping, collection.withLock({ $0.cutoff.map { time <= $0 } ?? true }) else { return }
@@ -152,6 +197,13 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         if input.isReadyForMoreMediaData {
             guard input.append(sampleBuffer) else { fail(writer.error ?? Self.error("Video write failed.")); return }
             if lastTime == nil { onFirstVideoFrame?(Int64((CMTimeGetSeconds(time) * 16_000).rounded())) }
+            if let onWindowLayout, let info, let firstTime, let pixel = sampleBuffer.imageBuffer,
+               let rect = Self.windowRect(info, pixelSize: CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))),
+               rect != lastWindowRect {
+                lastWindowRect = rect
+                let ms = (time - firstTime).convertScale(1000, method: .roundHalfAwayFromZero).value
+                onWindowLayout(ms, rect)
+            }
             lastTime = time
         }
         if let lastTime, CMTimeGetSeconds(time - lastTime) > 5 { fail(Self.error("The video encoder could not keep up.")) }
@@ -296,12 +348,56 @@ final class ScreenVideoRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @un
         failure = error; audio.withLock { $0 = nil }
         onFailure?(error.localizedDescription)
     }
+    private static let hardwareEncoderCache = OSAllocatedUnfairLock<Set<CMVideoCodecType>>(initialState: [])
+
+    static func cachedHardwareEncoderAvailability(
+        _ codec: CMVideoCodecType,
+        cache: OSAllocatedUnfairLock<Set<CMVideoCodecType>>,
+        probe: (CMVideoCodecType) -> Bool
+    ) -> Bool {
+        if cache.withLock({ $0.contains(codec) }) {
+            return true
+        }
+        let available = probe(codec)
+        if available {
+            cache.withLock { _ = $0.insert(codec) }
+        }
+        return available
+    }
+
     static func hasHardwareEncoder(_ codec: CMVideoCodecType) -> Bool {
-        var list: CFArray?
-        guard VTCopyVideoEncoderList(nil, &list) == noErr, let values = list as? [[String: Any]] else { return false }
-        return values.contains {
-            ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == codec
-                && ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? NSNumber)?.boolValue == true
+        cachedHardwareEncoderAvailability(codec, cache: hardwareEncoderCache) { codec in
+            var list: CFArray?
+            guard VTCopyVideoEncoderList(nil, &list) == noErr,
+                  let values = list as? [[String: Any]],
+                  values.contains(where: {
+                      ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == codec
+                          && ($0[kVTVideoEncoderList_IsHardwareAccelerated as String] as? NSNumber)?.boolValue == true
+                  })
+            else {
+                return false
+            }
+            var session: VTCompressionSession?
+            let spec: CFDictionary = [
+                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
+            ] as CFDictionary
+            let createStatus = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: 64,
+                height: 64,
+                codecType: codec,
+                encoderSpecification: spec,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &session
+            )
+            guard createStatus == noErr, let session else {
+                return false
+            }
+            defer { VTCompressionSessionInvalidate(session) }
+            return VTCompressionSessionPrepareToEncodeFrames(session) == noErr
         }
     }
     static func error(_ message: String) -> NSError {

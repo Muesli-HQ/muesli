@@ -190,8 +190,12 @@ struct CapturesReader {
     func zoom(_ selector: String, at: String?, mark: Int?) async throws -> (CaptureZoomPayload, [String]) {
         let snapshot = try load(selector), m = snapshot.manifest
         guard let video = snapshot.paths.video else { throw CLIError.invalidInput("Vidshot zoom requires available video.") }
+        // Zoom draws its own time-clipped strokes. Decode the clean source when available.
+        var source = URL(fileURLWithPath: video)
+        if m.video == "annotated.mp4", let original = try? store.mediaURL(id: m.id, path: "recording.mp4"),
+           FileManager.default.isReadableFile(atPath: original.path) { source = original }
         let output: FeedbackCaptureRenderer.ZoomOutput
-        do { output = try await renderZoom(m, URL(fileURLWithPath: video), at, mark) }
+        do { output = try await renderZoom(m, source, at, mark) }
         catch { throw CapturesCommand.inputError(error) }
         try Task.checkCancellation()
         let result = try CapturesCommand.input {

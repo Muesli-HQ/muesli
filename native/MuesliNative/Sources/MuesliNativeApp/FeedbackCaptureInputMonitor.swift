@@ -62,7 +62,8 @@ final class FeedbackCaptureInputMonitor {
     private var ink: FeedbackCaptureInk
     private let target: FeedbackCaptureTarget
     private let inputTarget: FeedbackCaptureTarget
-    private let windowBounds: (UInt32) -> CGRect?
+    private let windowBounds: @MainActor (UInt32) -> CGRect?
+    private let windowNumberAtPoint: @MainActor (CGPoint) -> Int
     private var cachedWindowBounds: (time: TimeInterval, bounds: CGRect?)?
     private let origin: () -> Int64?
     private let admitted: () -> Bool
@@ -87,8 +88,12 @@ final class FeedbackCaptureInputMonitor {
             return Set((0..<UInt.bitWidth).filter { buttons & (1 << $0) != 0 })
          },
          modifier: FeedbackCaptureDrawModifier = .shift,
-         windowBounds: @escaping (UInt32) -> CGRect? = FeedbackCaptureInputMonitor.boundsForWindow) {
+         windowBounds: @escaping @MainActor (UInt32) -> CGRect? = FeedbackCaptureInputMonitor.boundsForWindow,
+         windowNumberAtPoint: @escaping @MainActor (CGPoint) -> Int = {
+            NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0)
+         }) {
         self.target = target; self.windowBounds = windowBounds
+        self.windowNumberAtPoint = windowNumberAtPoint
         let f = target.frame
         let selected: CGRect
         if let windowFrame = target.windowFrame {
@@ -233,38 +238,20 @@ final class FeedbackCaptureInputMonitor {
         }
     }
     private var windowStackCache = WindowStackSnapshotCache()
-    private var targetHitStack: (time: TimeInterval, windows: [WindowSnapshot]?)?
-    static func isTargetWindowHit(_ point: CGPoint, id: UInt32, processIdentifier: Int32,
-                                  interactiveOwnWindowIDs: Set<Int>, windowStack: [WindowSnapshot]) -> Bool {
-        for window in windowStack where window.alpha > 0 && window.bounds.contains(point) {
-            if window.ownerPID == processIdentifier && !interactiveOwnWindowIDs.contains(window.windowNumber) { continue }
-            return window.windowNumber == Int(id)
-        }
-        return false
-    }
-    private func isTargetWindowHit(_ point: CGPoint) -> Bool {
-        guard let id = target.windowID else { return true }
-        let now = ProcessInfo.processInfo.systemUptime
-        let stack: [WindowSnapshot]?
-        if let cached = targetHitStack, now >= cached.time, now - cached.time < 1.0 / 60 {
-            stack = cached.windows
-        } else {
-            stack = Self.windowStack(); targetHitStack = (now, stack)
-        }
-        guard let stack else { return false }
-        return Self.isTargetWindowHit(point, id: id, processIdentifier: ProcessInfo.processInfo.processIdentifier,
-            interactiveOwnWindowIDs: Set(Self.interactiveWindows().map(\.windowNumber)), windowStack: stack)
-    }
-    private func excluded(_ cocoa: CGPoint) -> Bool {
-        windowStackCache.isExcluded(cocoa, primaryHeight: NSScreen.screens.first?.frame.maxY ?? 0,
+    private func excluded(_ cocoa: CGPoint, primaryHeight: CGFloat) -> Bool {
+        // A click-through overlay can cover the pointer in the Quartz window list.
+        // Ask AppKit which window would receive the click before ending a live stroke.
+        if let id = target.windowID { return windowNumberAtPoint(cocoa) != Int(id) }
+        return windowStackCache.isExcluded(cocoa, primaryHeight: primaryHeight,
             processIdentifier: ProcessInfo.processInfo.processIdentifier,
             interactiveWindows: Self.interactiveWindows(), now: ProcessInfo.processInfo.systemUptime) {
                 Self.windowStack()
             }
     }
     func receiveMouseEvent(_ event: NSEvent) {
-        guard let point = event.cgEvent?.location else { return }
-        guard isTargetWindowHit(point) else {
+        guard let cgEvent = event.cgEvent else { return }
+        // Hit-test in Cocoa screen points and record the same event in Quartz coordinates.
+        if let id = target.windowID, windowNumberAtPoint(cgEvent.unflippedLocation) != Int(id) {
             input.cancelActivePresses(); ink.cancelActivePresses()
             ordinaryButtons.removeAll(); inkButtons.removeAll()
             return
@@ -277,6 +264,7 @@ final class FeedbackCaptureInputMonitor {
         case .scrollWheel: phase = .scroll
         default: return
         }
+        let point = cgEvent.location
         receive(phase, eventTimestamp: event.timestamp, x: point.x, y: point.y,
             button: event.buttonNumber,
             dx: phase == .scroll ? Double(event.scrollingDeltaX) : 0,
@@ -314,10 +302,15 @@ final class FeedbackCaptureInputMonitor {
         poll()
     }
     private func poll() {
-        let cocoa = NSEvent.mouseLocation
-        let point = Self.quartzPoint(cocoa: cocoa, primaryHeight: NSScreen.screens.first?.frame.maxY ?? 0)
-        sample(frame: MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()), x: point.x, y: point.y,
-               modifiers: Self.modifiers(), secureInput: IsSecureEventInputEnabled(), excluded: excluded(cocoa) || !isTargetWindowHit(point))
+        sample(frame: MicrophoneCaptureAudio.frame(atHostTime: mach_absolute_time()), cocoa: NSEvent.mouseLocation,
+               primaryHeight: NSScreen.screens.first?.frame.maxY ?? 0,
+               modifiers: Self.modifiers(), secureInput: IsSecureEventInputEnabled())
+    }
+    func sample(frame: Int64, cocoa: CGPoint, primaryHeight: CGFloat,
+                modifiers: Set<FeedbackCaptureInk.Modifier>, secureInput: Bool) {
+        let point = Self.quartzPoint(cocoa: cocoa, primaryHeight: primaryHeight)
+        sample(frame: frame, x: point.x, y: point.y, modifiers: modifiers, secureInput: secureInput,
+               excluded: excluded(cocoa, primaryHeight: primaryHeight))
     }
     private func relative(_ frame: Int64) -> Int64? {
         guard let origin = origin(), frame >= origin else { return nil }

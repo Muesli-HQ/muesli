@@ -1,4 +1,5 @@
 import AppKit
+import AudioGraphExceptionBridge
 import AudioToolbox
 @preconcurrency import AVFoundation
 import CoreAudio
@@ -1148,24 +1149,11 @@ enum AudioInputDeviceSelection {
         to engine: AVAudioEngine,
         logPrefix: String
     ) {
-        guard var deviceID = preferredInputDeviceID else {
+        guard let deviceID = preferredInputDeviceID else {
             return
         }
-        guard let audioUnit = engine.inputNode.audioUnit else {
-            fputs("[\(logPrefix)] no audio unit available for preferred input routing\n", stderr)
-            return
-        }
-
-        let status = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &deviceID,
-            UInt32(MemoryLayout<AudioObjectID>.size)
-        )
-        if status != noErr {
-            fputs("[\(logPrefix)] failed to set preferred input device \(deviceID): \(status)\n", stderr)
+        if let error = MuesliAudioGraphSetInputDevice(engine, deviceID) {
+            fputs("[\(logPrefix)] failed to set preferred input device \(deviceID): \(error.localizedDescription)\n", stderr)
         }
     }
 }

@@ -672,6 +672,7 @@ public struct MeetingParticipant: Identifiable, Equatable, Sendable {
     public let displayName: String
     public let emailAddress: String?
     public let insertionOrder: Int
+    public let personID: String?
 
     public var id: String {
         "\(meetingID):\(participantIdentifier)"
@@ -682,13 +683,15 @@ public struct MeetingParticipant: Identifiable, Equatable, Sendable {
         participantIdentifier: String,
         displayName: String,
         emailAddress: String? = nil,
-        insertionOrder: Int
+        insertionOrder: Int,
+        personID: String? = nil
     ) {
         self.meetingID = meetingID
         self.participantIdentifier = participantIdentifier
         self.displayName = displayName
         self.emailAddress = emailAddress
         self.insertionOrder = insertionOrder
+        self.personID = personID
     }
 }
 
@@ -751,7 +754,7 @@ public struct MeetingParticipantSuggestion: Identifiable, Codable, Sendable, Equ
     }
 }
 
-public struct MeetingFolder: Identifiable, Codable, Sendable {
+public struct MeetingFolder: Identifiable, Codable, Equatable, Sendable {
     public let id: Int64
     public var name: String
     public let parentID: Int64?

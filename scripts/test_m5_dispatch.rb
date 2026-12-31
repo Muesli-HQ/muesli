@@ -72,6 +72,7 @@ class M5DispatchTest < Minitest::Test
         "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$GITHUB_RUN_ATTEMPT/jobs")
           [[ "$3" == --jq ]] && jq -r "$4" <<< "$JOBS" ;;
         "repos/$GITHUB_REPOSITORY/git/ref/pull/810/merge") echo "$CURRENT_MERGE" ;;
+        "repos/$GITHUB_REPOSITORY/git/ref/heads/gh-readonly-queue/main/"*) echo "$CURRENT_MERGE" ;;
         "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA") echo "$MERGE_PARENT" ;;
         *) echo "Unexpected gh call: $*" >&2; return 90 ;;
       esac
@@ -90,7 +91,8 @@ class M5DispatchTest < Minitest::Test
             "GITHUB_RUN_ID" => RUN, "GITHUB_RUN_ATTEMPT" => ATTEMPT, "GITHUB_SHA" => MERGE,
             "JOBS" => JSON.generate(jobs: [@job]), "RUN_DATA" => run.to_json, "PR_DATA" => pr.to_json,
             "CURRENT_MERGE" => MERGE, "MERGE_PARENT" => HEAD, "PRIVATE_RESULT" => "success",
-            "EXPECTED_WORKFLOW" => "pr-macos.yml", "PRIVATE_TOKEN" => "fixture", "STATUSES" => "[]" }
+            "EXPECTED_WORKFLOW" => "pr-macos.yml", "PRIVATE_TOKEN" => "fixture", "STATUSES" => "[]",
+            "M5_MERGE_QUEUE_ENABLED" => "true" }
     out, err, status = Open3.capture3(env.merge(overrides), "bash", "-eu", "-o", "pipefail", "-c", GITHUB_FIXTURE + script)
     [status.exitstatus, out, err]
   end
@@ -149,5 +151,67 @@ class M5DispatchTest < Minitest::Test
       result = dispatch(0, "EXPECTED_WORKFLOW" => workflow).last
       assert_equal [HEAD, "#{prefix}/#{RUN}/#{ATTEMPT}/#{MERGE}", "success"], result.values_at("sha", "context", "state")
     end
+  end
+
+  def merge_group_run(head_branch: "gh-readonly-queue/main/pr-899-base", head_sha: MERGE)
+    actor = { login: "pHequals7" }
+    repo = { full_name: REPO }
+    { path: ".github/workflows/ci.yml", event: "merge_group", actor: actor, triggering_actor: actor,
+      head_repository: repo, head_branch: head_branch, head_sha: head_sha,
+      run_attempt: ATTEMPT.to_i, pull_requests: [] }.to_json
+  end
+
+  def test_merge_group_dispatch_and_gate_agree_on_success_and_failure
+    %w[success failure].each do |result|
+      records = dispatch(result == "success" ? 0 : 1,
+                         "RUN_DATA" => merge_group_run,
+                         "FRESH_RUN" => "1",
+                         "EXPECTED_WORKFLOW" => "merge-queue-macos.yml",
+                         "PRIVATE_RESULT" => result)
+      assert_equal 3, records.size
+      pending, request, completed = records
+      assert_equal ["merge-queue-macos.yml", "-R", "Muesli-HQ/muesli-private-ci", "--ref", "main",
+                    "-f", "head_branch=gh-readonly-queue/main/pr-899-base",
+                    "-f", "revision=#{MERGE}", "-f", "request=#{RUN}-#{ATTEMPT}"],
+                   request.fetch("dispatch")
+      assert_equal [MERGE, "M5 runner result", ATTEMPT_URL, "pending"],
+                   pending.values_at("sha", "context", "target_url", "state")
+      assert_equal [MERGE, "M5 runner result", ATTEMPT_URL, result],
+                   completed.values_at("sha", "context", "target_url", "state")
+      poll([pending, completed], result == "success" ? 0 : 1)
+    end
+  end
+
+  def test_merge_group_accepts_case_insensitive_enable_toggle
+    %w[TRUE True].each do |toggle|
+      records = dispatch(0, "RUN_DATA" => merge_group_run,
+                            "FRESH_RUN" => "1",
+                            "EXPECTED_WORKFLOW" => "merge-queue-macos.yml",
+                            "M5_MERGE_QUEUE_ENABLED" => toggle)
+      assert_equal 3, records.size
+      assert_equal "success", records.last.fetch("state")
+    end
+  end
+
+  def test_merge_group_disabled_or_untrusted_ref_is_skipped
+    ["false", ""].each do |toggle|
+      assert_empty dispatch(0, "RUN_DATA" => merge_group_run,
+                               "EXPECTED_WORKFLOW" => "merge-queue-macos.yml",
+                               "M5_MERGE_QUEUE_ENABLED" => toggle)
+    end
+    ["gh-readonly-queue/other/pr-1", "main", "gh-readonly-queue/main/../escape"].each do |bad_branch|
+      assert_empty dispatch(0, "RUN_DATA" => merge_group_run(head_branch: bad_branch),
+                               "EXPECTED_WORKFLOW" => "merge-queue-macos.yml")
+    end
+  end
+
+  def test_merge_group_stale_ref_and_head_sha_mismatch
+    records = dispatch(1, "RUN_DATA" => merge_group_run,
+                          "EXPECTED_WORKFLOW" => "merge-queue-macos.yml",
+                          "CURRENT_MERGE" => "c" * 40)
+    assert_equal ["failure"], records.map { |row| row.fetch("state") }
+    poll(records, 1)
+    assert_empty dispatch(1, "RUN_DATA" => merge_group_run(head_sha: HEAD),
+                             "EXPECTED_WORKFLOW" => "merge-queue-macos.yml")
   end
 end

@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import MuesliCore
+import os
 @testable import MuesliNativeApp
 
 @Suite("MeetingSummaryClient")
@@ -371,7 +372,7 @@ struct MeetingSummaryClientTests {
         let config = AppConfig()
         let selected = provider.summaryConfiguration(from: config, model: "chosen/model")
         let fields = ["gemma_mlx": "gemma_chat_model", "chatgpt": "chatgpt_model", "openai": "openai_model", "anthropic": "anthropic_model",
-                      "claude_code": "claude_code_model",
+                      "gemini": "gemini_model", "claude_code": "claude_code_model",
                       "openrouter": "openrouter_model", "ollama": "ollama_model",
                       "lmstudio": "lmstudio_model", "custom_llm": "custom_llm_model"]
         var original = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(config)) as? [String: Any])
@@ -675,6 +676,316 @@ struct MeetingSummaryClientTests {
         )
 
         #expect(body["reasoning"] == nil)
+    }
+
+    @Test("Ollama transcript cleanup sends boolean think=false by default and effort strings when selected")
+    func ollamaTranscriptCleanupThinkFlag() throws {
+        let disabledBody = TranscriptCleanupClient.ollamaRequestBody(
+            systemPrompt: "Clean the transcript.",
+            userPrompt: "hello world",
+            model: "qwen4:35b-a3b",
+            maxOutputTokens: 256,
+            reasoningEffort: nil,
+            defaultLocalEffort: .off
+        )
+        let disabledJSON = try String(decoding: JSONSerialization.data(withJSONObject: disabledBody), as: UTF8.self)
+        #expect(disabledJSON.contains("\"think\":false"))
+
+        let highBody = TranscriptCleanupClient.ollamaRequestBody(
+            systemPrompt: "Clean the transcript.",
+            userPrompt: "hello world",
+            model: "qwen4:35b-a3b",
+            maxOutputTokens: 256,
+            reasoningEffort: .high,
+            defaultLocalEffort: .off
+        )
+        #expect(highBody["think"] as? String == "high")
+
+        let omittedBody = TranscriptCleanupClient.ollamaRequestBody(
+            systemPrompt: "Clean the transcript.",
+            userPrompt: "hello world",
+            model: "qwen4:35b-a3b",
+            maxOutputTokens: 256,
+            reasoningEffort: .high,
+            defaultLocalEffort: .off,
+            includeThinking: false
+        )
+        #expect(omittedBody["think"] == nil)
+    }
+
+    @Test("Ollama transcript cleanup defaults to think=false, honors effort preference, and retries once on legacy 400")
+    func ollamaTranscriptCleanupEndToEndAndFallback() async throws {
+        let lock = NSLock()
+        var recordedBodies: [[String: Any]] = []
+
+        var config = AppConfig()
+        config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.ollama).backend
+        config.postProcessorOllamaModel = "qwen4:35b-a3b"
+        config.ollamaURL = "http://localhost:11434"
+        config.transcriptCleanupReasoningEffort = nil
+
+        let cleaned = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let payload = Data(#"{"message":{"content":"Hello world."}}"#.utf8)
+                return (payload, response)
+            }
+        )
+        #expect(cleaned.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["think"] as? Bool == false)
+
+        // Setting cleanup thinking to High sends `"think": "high"`.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .high
+        _ = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"message":{"content":"Hello world."}}"#.utf8), response)
+            }
+        )
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["think"] as? String == "high")
+
+        // Non-thinking Ollama model or older server returning HTTP 400 retries once without `think`.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .low
+        let retried = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.ollama),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                let attempt = lock.withLock { () -> Int in
+                    recordedBodies.append(json)
+                    return recordedBodies.count
+                }
+                if attempt == 1 {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"\"llama3.2\" does not support thinking"}"#.utf8), response)
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"message":{"content":"Hello world."}}"#.utf8), response)
+            }
+        )
+        #expect(retried.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 2)
+        #expect(recordedBodies[0]["think"] as? String == "low")
+        #expect(recordedBodies[1]["think"] == nil)
+
+        // Unrelated HTTP 400 errors must not retry.
+        recordedBodies.removeAll()
+        await #expect(throws: TranscriptCleanupError.self) {
+            _ = try await TranscriptCleanupClient.clean(
+                text: "um hello world",
+                systemPrompt: "Clean the transcript.",
+                appContext: nil,
+                backend: .hosted(.ollama),
+                config: config,
+                send: { request in
+                    let json = try #require(
+                        request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    )
+                    lock.withLock { recordedBodies.append(json) }
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"invalid model name"}"#.utf8), response)
+                }
+            )
+        }
+        #expect(recordedBodies.count == 1)
+    }
+
+    @Test("LM Studio transcript cleanup defaults to reasoning_effort=none, honors effort preference, retries on 400, and keeps OpenRouter untouched")
+    func lmStudioTranscriptCleanupReasoningEffortAndFallback() async throws {
+        let lock = NSLock()
+        var recordedBodies: [[String: Any]] = []
+
+        var config = AppConfig()
+        config.postProcessorBackend = TranscriptCleanupBackendOption.hosted(.lmStudio).backend
+        config.postProcessorLMStudioModel = "qwen/qwen4-35b-a3b"
+        config.lmStudioURL = "http://localhost:1234"
+        config.transcriptCleanupReasoningEffort = nil
+
+        let cleaned = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.lmStudio),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let payload = Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8)
+                return (payload, response)
+            }
+        )
+        #expect(cleaned.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["reasoning_effort"] as? String == "none")
+
+        // Setting cleanup thinking to High sends `"reasoning_effort": "high"`.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .high
+        _ = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.lmStudio),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8), response)
+            }
+        )
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["reasoning_effort"] as? String == "high")
+
+        // Older LM Studio server rejecting `reasoning_effort` with HTTP 400 retries once without it.
+        recordedBodies.removeAll()
+        config.transcriptCleanupReasoningEffort = .off
+        let retried = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.lmStudio),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                let attempt = lock.withLock { () -> Int in
+                    recordedBodies.append(json)
+                    return recordedBodies.count
+                }
+                if attempt == 1 {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#.utf8), response)
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8), response)
+            }
+        )
+        #expect(retried.cleanedOutput == "Hello world.")
+        #expect(recordedBodies.count == 2)
+        #expect(recordedBodies[0]["reasoning_effort"] as? String == "none")
+        #expect(recordedBodies[1]["reasoning_effort"] == nil)
+
+        // OpenRouter must not receive `reasoning_effort` from the local effort policy.
+        recordedBodies.removeAll()
+        config.openRouterAPIKey = "sk-or-test"
+        config.postProcessorOpenRouterModel = "openrouter/free"
+        _ = try await TranscriptCleanupClient.clean(
+            text: "um hello world",
+            systemPrompt: "Clean the transcript.",
+            appContext: nil,
+            backend: .hosted(.openRouter),
+            config: config,
+            send: { request in
+                let json = try #require(
+                    request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                )
+                lock.withLock { recordedBodies.append(json) }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"choices":[{"message":{"content":"Hello world."}}]}"#.utf8), response)
+            }
+        )
+        #expect(recordedBodies.count == 1)
+        #expect(recordedBodies[0]["reasoning_effort"] == nil)
+    }
+
+    @Test("MeetingTextGenerationClient forwards Ollama think and LM Studio reasoning_effort and retries on 400")
+    func meetingTextGenerationLocalThinking() async throws {
+        var ollamaConfig = AppConfig()
+        ollamaConfig.meetingSummaryBackend = MeetingSummaryBackendOption.ollama.backend
+        ollamaConfig.ollamaURL = "http://localhost:11434"
+        ollamaConfig.ollamaModel = "qwen4:35b-a3b"
+        ollamaConfig.meetingSummaryReasoningEffort = nil
+
+        let defaultOllamaReq = try MeetingTextGenerationClient.makeRequest(
+            .init(system: "Sys", user: "Hi", config: ollamaConfig),
+            credential: ""
+        )
+        let defaultOllamaBody = try #require(defaultOllamaReq.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(defaultOllamaBody["think"] as? String == "medium")
+
+        ollamaConfig.meetingSummaryReasoningEffort = .off
+        let offOllamaReq = try MeetingTextGenerationClient.makeRequest(
+            .init(system: "Sys", user: "Hi", config: ollamaConfig),
+            credential: ""
+        )
+        let offOllamaBody = try #require(offOllamaReq.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(offOllamaBody["think"] as? Bool == false)
+
+        // Verify generate() retries once without `think` on HTTP 400 for non-thinking Ollama models.
+        let lock = NSLock()
+        var attempts: [[String: Any]] = []
+        let ollamaClient = MeetingTextGenerationClient(
+            credentialResolver: { _ in "" },
+            load: { request in
+                let json = try #require(request.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                let count = lock.withLock { () -> Int in
+                    attempts.append(json)
+                    return attempts.count
+                }
+                if count == 1 {
+                    return (
+                        Data(#"{"error":"\"llama3.2\" does not support thinking"}"#.utf8),
+                        HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    )
+                }
+                return (
+                    Data(#"{"message":{"content":"Summary answer"}}"#.utf8),
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+        )
+        let answer = try await ollamaClient.generate(.init(system: "Sys", user: "Hi", config: ollamaConfig))
+        #expect(answer == "Summary answer")
+        #expect(attempts.count == 2)
+        #expect(attempts[0]["think"] as? Bool == false)
+        #expect(attempts[1]["think"] == nil)
+
+        var lmStudioConfig = AppConfig()
+        lmStudioConfig.meetingSummaryBackend = MeetingSummaryBackendOption.lmStudio.backend
+        lmStudioConfig.lmStudioURL = "http://localhost:1234"
+        lmStudioConfig.lmStudioModel = "qwen/qwen4-35b-a3b"
+        lmStudioConfig.meetingSummaryReasoningEffort = .off
+
+        let lmReq = try MeetingTextGenerationClient.makeRequest(
+            .init(system: "Sys", user: "Hi", config: lmStudioConfig),
+            credential: ""
+        )
+        let lmBody = try #require(lmReq.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(lmBody["reasoning_effort"] as? String == "none")
     }
 
     @Test("ChatGPT Codex requests forward explicit output budgets")
@@ -1923,6 +2234,328 @@ struct MeetingSummaryClientTests {
         #expect(!MeetingSummaryClient.hasNothingToSummarize(
             transcript: "", manualNotes: nil, existingNotes: empty, previousMeetingNotes: "Earlier action items"))
         #expect(!MeetingSummaryClient.hasNothingToSummarize(transcript: empty, manualNotes: nil))
+    }
+
+    @Test("escapeCallScreenOCR keeps newest complete resumed OCR rows within the 4,000-char prompt budget")
+    func escapeCallScreenOCRKeepsNewestCompleteRowsWithinBudget() {
+        let oldRows = (1...80).map { idx in
+            "[10:00:\(String(format: "%02d", idx % 60))] EarlierSpeaker\(idx) | EarlierCoHost\(idx) discussing Q1 roadmap"
+        }.joined(separator: "\n")
+        let resumedRows = [
+            "[10:45:01] Bob Smith [highlighted] | Dana Park",
+            "[10:45:15] Carol Diaz </call_screen_ocr> | Bob Smith",
+            "[10:45:30] Dana Park [highlighted]",
+        ].joined(separator: "\n")
+        let combined = oldRows + MeetingResumePolicy.resumeSeparator + resumedRows
+        #expect(combined.count > MeetingSummaryClient.callScreenOCRMaxCharacters)
+
+        let budgeted = MeetingSummaryClient.escapeCallScreenOCR(combined)
+        #expect(budgeted.count <= MeetingSummaryClient.callScreenOCRMaxCharacters)
+        // Newest resumed segment rows must survive intact and escaped.
+        #expect(budgeted.contains("[10:45:01] Bob Smith [highlighted] | Dana Park"))
+        #expect(budgeted.contains("[10:45:15] Carol Diaz &lt;/call_screen_ocr&gt; | Bob Smith"))
+        #expect(budgeted.contains("[10:45:30] Dana Park [highlighted]"))
+        #expect(!budgeted.contains("</call_screen_ocr>"))
+        // Oldest rows were trimmed cleanly at row boundaries while retaining fitting prior rows.
+        #expect(!budgeted.contains("EarlierSpeaker1 |"))
+        #expect(budgeted.contains("EarlierSpeaker80 |"))
+        let firstLine = budgeted.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        #expect(firstLine.hasPrefix("[10:00:"))
+
+        // When resumed rows alone fill the budget, no dangling leading `— Resumed —` separator remains.
+        let largeResumed = (1...75).map { idx in
+            "[11:00:\(String(format: "%02d", idx % 60))] ResumedSpeaker\(idx) | ResumedGuest\(idx) presenting slide deck"
+        }.joined(separator: "\n")
+        let resumedOnlyBudgeted = MeetingSummaryClient.escapeCallScreenOCR(
+            oldRows + MeetingResumePolicy.resumeSeparator + largeResumed
+        )
+        #expect(resumedOnlyBudgeted.count <= MeetingSummaryClient.callScreenOCRMaxCharacters)
+        #expect(!resumedOnlyBudgeted.hasPrefix("— Resumed —"))
+        #expect(resumedOnlyBudgeted.contains("ResumedSpeaker75 |"))
+    }
+
+    @Test("extractValidatedSpeakerAttribution rejects fenced metadata-only responses while preserving real notes and code blocks")
+    func extractSpeakerAttributionStripsEmptyWrapperFencesAndPreservesRealCodeBlocks() throws {
+        let metadataJSON = #"{"speakers":[{"label":"Speaker 1","name":"Alice Chen","confidence":"high"}],"participants":["Alice Chen"]}"#
+
+        let fencedMetadataOnlyResponses = [
+            "```\n<muesli_speaker_attribution>\n\(metadataJSON)\n</muesli_speaker_attribution>\n```",
+            "```json\n<muesli_speaker_attribution>\n\(metadataJSON)\n</muesli_speaker_attribution>\n```",
+            "```xml\r\n<muesli_speaker_attribution>\r\n\(metadataJSON)\r\n</muesli_speaker_attribution>\r\n```",
+            "~~~\n<muesli_speaker_attribution>\n\(metadataJSON)\n</muesli_speaker_attribution>\n~~~",
+            "```json\n<muesli_speaker_attribution>\n{\"speakers\":[",
+        ]
+        for raw in fencedMetadataOnlyResponses {
+            let extracted = MeetingSummaryClient.extractSpeakerAttribution(from: raw)
+            #expect(extracted.formattedNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(throws: MeetingSummaryError.self) {
+                _ = try MeetingSummaryClient.extractValidatedSpeakerAttribution(from: raw, backend: "Anthropic")
+            }
+        }
+
+        // Real notes containing a real Markdown code block followed by unfenced attribution preserve the code block.
+        let notesWithCodeBlockAndUnfencedMeta = """
+        ## Summary
+        ```swift
+        let answer = 42
+        ```
+
+        <muesli_speaker_attribution>
+        \(metadataJSON)
+        </muesli_speaker_attribution>
+        """
+        let unfencedResult = try MeetingSummaryClient.extractValidatedSpeakerAttribution(
+            from: notesWithCodeBlockAndUnfencedMeta,
+            backend: "Anthropic"
+        )
+        #expect(unfencedResult.formattedNotes == "## Summary\n```swift\nlet answer = 42\n```")
+        #expect(unfencedResult.speakerAttribution?.speakers.first?.name == "Alice Chen")
+
+        // Real notes containing a real code block followed by a fenced attribution block strip only the wrapper fence.
+        let notesWithCodeBlockAndFencedMeta = """
+        ## Summary
+        ```swift
+        let answer = 42
+        ```
+
+        ```xml
+        <muesli_speaker_attribution>
+        \(metadataJSON)
+        </muesli_speaker_attribution>
+        ```
+        """
+        let fencedResult = try MeetingSummaryClient.extractValidatedSpeakerAttribution(
+            from: notesWithCodeBlockAndFencedMeta,
+            backend: "Anthropic"
+        )
+        #expect(fencedResult.formattedNotes == "## Summary\n```swift\nlet answer = 42\n```")
+        #expect(fencedResult.speakerAttribution?.speakers.first?.name == "Alice Chen")
+    }
+
+    @Test("summarize rechecks live screen-context consent on retry backoff and omits screenContext and callScreenOCR on retry")
+    func summarizeOmitsScreenContextAndCallOCROnRetryAfterConsentRevocation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-consent-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let countURL = tempDir.appendingPathComponent("attempts.txt")
+        let attempt1PromptURL = tempDir.appendingPathComponent("attempt1-prompt.txt")
+        let attempt2PromptURL = tempDir.appendingPathComponent("attempt2-prompt.txt")
+        let stubURL = tempDir.appendingPathComponent("claude-consent-retry-stub.sh")
+        let stubScript = """
+        #!/bin/sh
+        COUNT_FILE="\(countURL.path)"
+        COUNT=0
+        if [ -f "$COUNT_FILE" ]; then
+          COUNT=$(cat "$COUNT_FILE")
+        fi
+        COUNT=$((COUNT + 1))
+        echo "$COUNT" > "$COUNT_FILE"
+        if [ "$COUNT" -eq 1 ]; then
+          cat > "\(attempt1PromptURL.path)"
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"```json\\n<muesli_speaker_attribution>{\\"speakers\\":[],\\"participants\\":[]}</muesli_speaker_attribution>\\n```"}
+        EOF
+        else
+          cat > "\(attempt2PromptURL.path)"
+          cat <<'EOF'
+        {"type":"result","subtype":"success","is_error":false,"result":"## Summary\\n- Transcript-only notes after consent opt-out.\\n\\n<muesli_speaker_attribution>{\\"speakers\\":[],\\"participants\\":[]}</muesli_speaker_attribution>"}
+        EOF
+        fi
+        """
+        try stubScript.write(to: stubURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubURL.path)
+
+        var config = AppConfig()
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.claudeCode.backend
+        config.claudeCodeExecutablePath = stubURL.path
+        config.meetingSummaryRetryCount = 1
+
+        // Allow on initial check (call 1) and attempt 1 (call 2), then revoke consent before retry attempt 2 (call 3+).
+        let consentCalls = OSAllocatedUnfairLock(initialState: 0)
+        let output = try await MeetingSummaryClient.summarizeWithSpeakerAttribution(
+            transcript: "[00:00:05] Speaker 1: We decided to ship Friday.",
+            meetingTitle: "Release Sync",
+            config: config,
+            visualContext: "Secret Visual Slide Context",
+            callScreenOCR: "[00:00:05] Secret Call OCR Nameplate",
+            isScreenContextAllowed: {
+                let call = consentCalls.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                return call <= 2
+            }
+        )
+
+        #expect(output.formattedNotes == "## Summary\n- Transcript-only notes after consent opt-out.")
+        let attempt1Prompt = try String(contentsOf: attempt1PromptURL, encoding: .utf8)
+        let attempt2Prompt = try String(contentsOf: attempt2PromptURL, encoding: .utf8)
+        #expect(attempt1Prompt.contains("Secret Visual Slide Context"))
+        #expect(attempt1Prompt.contains("Secret Call OCR Nameplate"))
+        #expect(!attempt2Prompt.contains("Secret Visual Slide Context"))
+        #expect(!attempt2Prompt.contains("Secret Call OCR Nameplate"))
+        #expect(!attempt2Prompt.contains("<call_screen_ocr>"))
+        #expect(attempt2Prompt.contains("We decided to ship Friday."))
+    }
+
+    @Test("summarizeWithAnthropicMessages rechecks live screen-context consent after anthropicLimit before sending HTTP request")
+    func anthropicSummaryRechecksConsentAfterModelLimitDiscovery() async throws {
+        let url = try #require(URL(string: "https://summary.example.test/v1/messages"))
+        let consentAllowed = OSAllocatedUnfairLock(initialState: true)
+        let observedMessagePrompt = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        let notes = try await MeetingSummaryClient.summarizeWithAnthropicMessages(
+            backend: "Anthropic",
+            requestURL: url,
+            apiKey: "test-key",
+            model: "future/custom-model",
+            transcript: "Team confirmed launch checklist.",
+            meetingTitle: "Launch Sync",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: AppConfig(),
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "Confidential Screen Slide",
+            callScreenOCR: "[10:00:00] Confidential Call OCR",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            timeout: 300,
+            isScreenContextAllowed: { consentAllowed.withLock { $0 } },
+            send: { request in
+                if request.httpMethod == "GET" {
+                    // Flip consent OFF while model-limit discovery is in flight.
+                    consentAllowed.withLock { $0 = false }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"max_tokens":64000}"#.utf8), response)
+                }
+                let requestBody = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                observedMessagePrompt.withLock { $0 = messages.first?["content"] }
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let responseBody = try JSONSerialization.data(withJSONObject: [
+                    "content": [["type": "text", "text": "## Summary\n- Launch checklist confirmed."]],
+                ])
+                return (responseBody, response)
+            }
+        )
+
+        #expect(notes == "## Summary\n- Launch checklist confirmed.")
+        let sentPrompt = try #require(observedMessagePrompt.withLock { $0 })
+        #expect(sentPrompt.contains("Team confirmed launch checklist."))
+        #expect(!sentPrompt.contains("Confidential Screen Slide"))
+        #expect(!sentPrompt.contains("Confidential Call OCR"))
+        #expect(!sentPrompt.contains("<call_screen_ocr>"))
+    }
+
+    @Test("local summary compatibility retry rechecks screen-context consent before resending")
+    func localSummaryCompatibilityRetryRechecksScreenContextConsent() async throws {
+        var config = AppConfig()
+        config.ollamaModel = "qwen3:8b"
+        config.lmStudioModel = "qwen3-8b"
+        config.meetingSummaryReasoningEffort = .medium
+
+        // Ollama compatibility retry
+        let ollamaConsent = OSAllocatedUnfairLock(initialState: true)
+        let ollamaAttempts = OSAllocatedUnfairLock<[(think: String?, prompt: String)]>(initialState: [])
+        let ollamaNotes = try await MeetingSummaryClient.summarizeWithOllama(
+            transcript: "Team agreed on launch scope.",
+            meetingTitle: "Launch Sync",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: config,
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "Confidential Screen Slide",
+            callScreenOCR: "[10:00:00] Confidential Call OCR",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            isScreenContextAllowed: { ollamaConsent.withLock { $0 } },
+            send: { request in
+                let requestBody = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                let userPrompt = try #require(messages.last?["content"])
+                let thinkValue = payload["think"].map { "\($0)" }
+                let count = ollamaAttempts.withLock { attempts -> Int in
+                    attempts.append((think: thinkValue, prompt: userPrompt))
+                    return attempts.count
+                }
+                if count == 1 {
+                    ollamaConsent.withLock { $0 = false }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"error":"think value \"medium\" is not supported for this model"}"#.utf8), response)
+                }
+                let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let body = try JSONSerialization.data(withJSONObject: ["message": ["content": "## Summary\n- Agreed on launch scope."]])
+                return (body, response)
+            }
+        )
+        #expect(ollamaNotes == "## Summary\n- Agreed on launch scope.")
+        let recordedOllama = ollamaAttempts.withLock { $0 }
+        #expect(recordedOllama.count == 2)
+        #expect(recordedOllama[0].think == "medium")
+        #expect(recordedOllama[0].prompt.contains("Confidential Screen Slide"))
+        #expect(recordedOllama[1].think == nil)
+        #expect(recordedOllama[1].prompt.contains("Team agreed on launch scope."))
+        #expect(!recordedOllama[1].prompt.contains("Confidential Screen Slide"))
+        #expect(!recordedOllama[1].prompt.contains("Confidential Call OCR"))
+        #expect(!recordedOllama[1].prompt.contains("<call_screen_ocr>"))
+
+        // LM Studio compatibility retry
+        let lmConsent = OSAllocatedUnfairLock(initialState: true)
+        let lmAttempts = OSAllocatedUnfairLock<[(effort: String?, prompt: String)]>(initialState: [])
+        let lmURL = try #require(URL(string: "http://localhost:1234/v1/chat/completions"))
+        let lmNotes = try await MeetingSummaryClient.summarizeWithChatCompletions(
+            backend: "LM Studio",
+            requestURL: lmURL,
+            apiKey: "",
+            model: "qwen3-8b",
+            transcript: "Team agreed on launch scope.",
+            meetingTitle: "Launch Sync",
+            existingNotes: nil,
+            manualNotes: nil,
+            participantNames: [],
+            config: config,
+            template: MeetingTemplates.auto.snapshot,
+            visualContext: "Confidential Screen Slide",
+            callScreenOCR: "[10:00:00] Confidential Call OCR",
+            identifySpeakers: false,
+            previousMeetingNotes: nil,
+            timeout: 300,
+            isScreenContextAllowed: { lmConsent.withLock { $0 } },
+            send: { request in
+                let requestBody = try #require(request.httpBody)
+                let payload = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let messages = try #require(payload["messages"] as? [[String: String]])
+                let userPrompt = try #require(messages.last?["content"])
+                let count = lmAttempts.withLock { attempts -> Int in
+                    attempts.append((effort: payload["reasoning_effort"] as? String, prompt: userPrompt))
+                    return attempts.count
+                }
+                if count == 1 {
+                    lmConsent.withLock { $0 = false }
+                    let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil))
+                    return (Data(#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#.utf8), response)
+                }
+                let response = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+                let body = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": "## Summary\n- Agreed on launch scope."]]]])
+                return (body, response)
+            }
+        )
+        #expect(lmNotes == "## Summary\n- Agreed on launch scope.")
+        let recordedLM = lmAttempts.withLock { $0 }
+        #expect(recordedLM.count == 2)
+        #expect(recordedLM[0].effort == "medium")
+        #expect(recordedLM[0].prompt.contains("Confidential Screen Slide"))
+        #expect(recordedLM[1].effort == nil)
+        #expect(recordedLM[1].prompt.contains("Team agreed on launch scope."))
+        #expect(!recordedLM[1].prompt.contains("Confidential Screen Slide"))
+        #expect(!recordedLM[1].prompt.contains("Confidential Call OCR"))
+        #expect(!recordedLM[1].prompt.contains("<call_screen_ocr>"))
     }
 
 }

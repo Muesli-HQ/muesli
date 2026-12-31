@@ -171,6 +171,46 @@ struct ShortcutHotkeyPolicy {
         return .updated(notice: commonGlobalShortcutWarning(for: hotkey))
     }
 
+    /// Onboarding dictation setup takes precedence over every secondary feature shortcut
+    /// (Quill, Computer Use, Meeting Recording, Vidshot) so first-time users never see
+    /// conflicts for features they haven't configured yet.
+    static func validateOnboardingDictationHotkey(
+        _ hotkey: HotkeyConfig,
+        activation: HotkeyMonitor.CombinationActivation,
+        pasteHotkey: HotkeyConfig? = nil
+    ) -> ShortcutHotkeyUpdateResult {
+        if activation == .toggle && !hotkey.isCombination {
+            return .conflict(message: "Choose a key combination or F13–F20 for Press to toggle.")
+        }
+        if hotkey.isStandaloneDictationKey && activation != .toggle {
+            return .conflict(message: standaloneKeyModeMessage)
+        }
+        guard hotkey.isValidDictationShortcut else {
+            return .conflict(message: voiceShortcutMessage)
+        }
+        if hotkey.isCombination, let pasteHotkey, hotkeysConflict(hotkey, pasteHotkey) {
+            return .conflict(message: pasteConflictMessage)
+        }
+        return .updated(notice: commonGlobalShortcutWarning(for: hotkey))
+    }
+
+    /// Disables any secondary feature hotkey that overlaps with the dictation shortcut
+    /// chosen during onboarding so Dictation cleanly owns the binding.
+    static func applyOnboardingDictationPrecedence(hotkey: HotkeyConfig, to config: inout AppConfig) {
+        if config.enableQuilMode, hotkeysConflict(hotkey, config.quilHotkey) {
+            config.enableQuilMode = false
+        }
+        if config.enableComputerUseHotkey, hotkeysConflict(hotkey, config.computerUseHotkey) {
+            config.enableComputerUseHotkey = false
+        }
+        if config.enableMeetingRecordingHotkey, hotkeysConflict(hotkey, config.meetingRecordingHotkey) {
+            config.enableMeetingRecordingHotkey = false
+        }
+        if config.enableFeedbackCapture, feedbackCaptureHotkeysConflict(hotkey, config.feedbackCaptureHotkey) {
+            config.enableFeedbackCapture = false
+        }
+    }
+
     static func validateComputerUseHotkey(
         _ hotkey: HotkeyConfig,
         dictationHotkey: HotkeyConfig,

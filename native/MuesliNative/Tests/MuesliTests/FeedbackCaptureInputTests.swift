@@ -114,18 +114,73 @@ struct FeedbackCaptureInputTests {
         #expect(FeedbackCaptureEvents.merge(events, target: target).count == 1)
     }
 
-    @Test func selectedWindowHitTestIgnoresClickThroughOverlaysButNotCoveringApps() {
-        let bounds = CGRect(x: 20, y: 30, width: 200, height: 100)
-        let overlay = FeedbackCaptureInputMonitor.WindowSnapshot(ownerPID: 1, windowNumber: 10, bounds: bounds, alpha: 1)
-        let selected = FeedbackCaptureInputMonitor.WindowSnapshot(ownerPID: 2, windowNumber: 20, bounds: bounds, alpha: 1)
-        let covering = FeedbackCaptureInputMonitor.WindowSnapshot(ownerPID: 3, windowNumber: 30, bounds: bounds, alpha: 1)
-        let point = CGPoint(x: 50, y: 50)
-        #expect(FeedbackCaptureInputMonitor.isTargetWindowHit(point, id: 20, processIdentifier: 1,
-            interactiveOwnWindowIDs: [], windowStack: [overlay, selected]))
-        #expect(!FeedbackCaptureInputMonitor.isTargetWindowHit(point, id: 20, processIdentifier: 1,
-            interactiveOwnWindowIDs: [], windowStack: [overlay, covering, selected]))
-        #expect(!FeedbackCaptureInputMonitor.isTargetWindowHit(point, id: 20, processIdentifier: 1,
-            interactiveOwnWindowIDs: [10], windowStack: [overlay, selected]))
+    @Test func shiftCircleUsesTheSamePointsForWindowAndRegionCapture() async throws {
+        _ = NSApplication.shared
+        try await withFeedbackStoreAsync { store, _ in
+            let display = feedbackTarget()
+            let region = FeedbackCaptureTarget(displayId: display.displayId, frame: display.frame, appName: "Region",
+                region: .init(x: 100, y: 200, width: 400, height: 200, scale: 2))
+            let window = FeedbackCaptureTarget(displayId: display.displayId, frame: display.frame, appName: "Window",
+                windowID: 20, windowFrame: region.captureFrame)
+            let bounds = CGRect(x: -1820, y: 200, width: 400, height: 200)
+            var results: [[FeedbackCaptureStroke]] = []
+            for target in [window, region] {
+                let capture = try store.begin(target: target)
+                defer { store.release(id: capture.id) }
+                let log = try store.mediaURL(id: capture.id, path: "events.jsonl")
+                var hits: [CGPoint] = []
+                let monitor = FeedbackCaptureInputMonitor(target: target, url: log, origin: { 0 }, admitted: { true },
+                    onFailure: { Issue.record(Comment(rawValue: $0)) }, currentPressedMouseButtons: { [] },
+                    windowBounds: { _ in bounds }, windowNumberAtPoint: { point in
+                        // AppKit reports the selected window even under a moving click-through overlay.
+                        hits.append(point)
+                        return 20
+                    })
+                let center = CGPoint(x: -1620, y: 780)
+                monitor.sample(frame: 0, cocoa: center, primaryHeight: 1080, modifiers: [], secureInput: false)
+                for i in 0...100 {
+                    let angle = Double(i) * 2 * .pi / 100
+                    let point = CGPoint(x: center.x + 60 * cos(angle), y: center.y + 60 * sin(angle))
+                    monitor.sample(frame: Int64(i + 1) * 128, cocoa: point, primaryHeight: 1080,
+                                   modifiers: [.shift], secureInput: false)
+                }
+                monitor.stop(frame: 102 * 128)
+                await monitor.drain()
+                let replay = FeedbackCaptureEvents.replay(try Data(contentsOf: log), target: target)
+                #expect(replay.strokes.map { $0.pts.count / 3 } == [101])
+                #expect(replay.strokes.first?.boxNorm == [0.35, 0.2, 0.65, 0.8])
+                #expect(hits.count == (target.windowID == nil ? 0 : 102))
+                if target.windowID != nil { #expect(hits.first == center) }
+                results.append(replay.strokes)
+            }
+            #expect(results[0] == results[1])
+        }
+    }
+
+    @Test func selectedWindowStrokeSplitsAtCoveringWindowsAndMissingHits() async throws {
+        try await withFeedbackStoreAsync { store, _ in
+            let display = feedbackTarget()
+            let target = FeedbackCaptureTarget(displayId: display.displayId, frame: display.frame, appName: "Window",
+                windowID: 20, windowFrame: .init(x: -1800, y: 100, width: 400, height: 200, scale: 2))
+            let capture = try store.begin(target: target)
+            defer { store.release(id: capture.id) }
+            let log = try store.mediaURL(id: capture.id, path: "events.jsonl")
+            var hit = 20
+            let monitor = FeedbackCaptureInputMonitor(target: target, url: log, origin: { 0 }, admitted: { true },
+                onFailure: { Issue.record(Comment(rawValue: $0)) }, currentPressedMouseButtons: { [] },
+                windowBounds: { _ in CGRect(x: -1800, y: 100, width: 400, height: 200) },
+                windowNumberAtPoint: { _ in hit })
+            // Another app, an interactive muesli panel and a missing hit all break the stroke.
+            for (i, number) in [20, 20, 20, 30, 20, 20, 10, 20, 20, 0, 20, 20].enumerated() {
+                hit = number
+                monitor.sample(frame: Int64(i) * 128, cocoa: CGPoint(x: -1780 + 10 * i, y: 880),
+                               primaryHeight: 1080, modifiers: i == 0 ? [] : [.shift], secureInput: false)
+            }
+            monitor.stop(frame: 12 * 128)
+            await monitor.drain()
+            let replay = FeedbackCaptureEvents.replay(try Data(contentsOf: log), target: target)
+            #expect(replay.strokes.map { $0.pts.count / 3 } == [2, 2, 2, 2])
+        }
     }
 
     @Test func windowEventsFollowMovementAndResize() async throws {
@@ -166,7 +221,8 @@ struct FeedbackCaptureInputTests {
             store.release(id: capture.id)
         }
     }
-    @Test func delayedMouseCallbackUsesEventModifierSnapshot() async throws {
+    @Test(arguments: [false, true])
+    func delayedMouseCallbackUsesEventModifierSnapshot(windowCapture: Bool) async throws {
         try await withFeedbackStoreAsync { store, _ in
             let down = try #require(NSEvent.mouseEvent(with: .leftMouseDown,
                 location: NSPoint(x: -960, y: 270), modifierFlags: [.shift], timestamp: 10.125,
@@ -178,18 +234,23 @@ struct FeedbackCaptureInputTests {
             #expect(down.modifierFlags.contains(.shift))
             let target = FeedbackCaptureTarget(displayId: 42,
                 frame: .init(x: point.x - 960, y: point.y - 540, width: 1920, height: 1080, scale: 2),
-                appName: "Fixture Editor")
+                appName: "Fixture Editor", windowID: windowCapture ? 20 : nil)
             let capture = try store.begin(target: target)
             let log = try store.mediaURL(id: capture.id, path: "events.jsonl")
             let origin = MicrophoneCaptureAudio.frame(atHostTime: AVAudioTime.hostTime(forSeconds: 10))
+            var hits: [CGPoint] = []
             let monitor = FeedbackCaptureInputMonitor(target: target, url: log,
                 origin: { origin }, admitted: { true },
-                onFailure: { Issue.record(Comment(rawValue: $0)) })
+                onFailure: { Issue.record(Comment(rawValue: $0)) },
+                windowBounds: { _ in CGRect(x: point.x - 200, y: point.y - 100, width: 400, height: 200) },
+                windowNumberAtPoint: { hits.append($0); return 20 })
 
             monitor.sample(frame: origin, x: point.x, y: point.y, modifiers: [], secureInput: false)
 
             monitor.receiveMouseEvent(down)
             monitor.receiveMouseEvent(up)
+            let cocoa = CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - point.y)
+            #expect(hits == (windowCapture ? [cocoa, cocoa] : []))
             monitor.stop(frame: origin + 16_000)
             await monitor.drain()
 

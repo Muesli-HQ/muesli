@@ -51,7 +51,7 @@ struct MCPConnectionsSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Import a connection, then choose which tools chat can use. Inspecting a local server runs its command on this Mac.")
+            Text("Inspecting a local server runs its command on this Mac.")
                 .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary).textSelection(.enabled)
             ViewThatFits(in: .horizontal) {
                 HStack { importButtons }

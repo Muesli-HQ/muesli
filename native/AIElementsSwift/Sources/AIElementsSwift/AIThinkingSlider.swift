@@ -40,9 +40,9 @@ public struct AIThinkingSlider: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text(title).font(theme.font(size: 13))
+                Text(title).font(theme.font(size: 13)).lineLimit(1)
                 Spacer()
-                Text(valueLabel).font(theme.font(size: 12, weight: .medium)).foregroundStyle(theme.muted)
+                Text(valueLabel).font(theme.font(size: 12, weight: .medium)).foregroundStyle(theme.muted).lineLimit(1)
             }
             Slider(value: Binding(get: { drag.position ?? Double(selectedIndex ?? 0) }, set: { value in
                 guard selectedIndex != nil else { return }
@@ -51,19 +51,21 @@ public struct AIThinkingSlider: View {
                 if editing { drag.begin(at: Double(selectedIndex ?? 0)) }
                 else if let value = drag.finish(choices: available, selectedID: selectedID) { onSelect(value) }
             })
+                .id(available.map(\.id))
                 .tint(theme.accent)
                 .disabled(available.count < 2 || selectedIndex == nil)
                 .accessibilityLabel(title)
                 .accessibilityValue(valueLabel)
             if available.count > 1 {
                 HStack {
-                    Text(available.first?.title ?? "")
+                    Text(available.first?.title ?? "").lineLimit(1)
                     Spacer()
-                    Text(available.last?.title ?? "")
+                    Text(available.last?.title ?? "").lineLimit(1)
                 }.font(theme.font(size: 10)).foregroundStyle(theme.muted).accessibilityHidden(true)
             }
             if let reason = choices.first(where: { $0.id == selectedID })?.disabledReason {
                 Text(reason).font(theme.font(size: 11)).foregroundStyle(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onChange(of: choices) { _, _ in drag.cancel() }

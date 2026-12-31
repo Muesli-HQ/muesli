@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Testing
 @testable import MuesliNativeApp
 
@@ -426,9 +427,20 @@ struct LiveDictationFinalPasteTests {
             let repeatCount: Int64
             let marker: Int64
         }
-        var generation = 1
+        private let ownershipBox = OSAllocatedUnfairLock<(generation: Int, ownership: Paste.Ownership?)>(initialState: (1, nil))
+        var generation = 1 {
+            didSet {
+                let value = generation
+                ownershipBox.withLock { $0.generation = value }
+            }
+        }
         var items = original
-        var ownership: Paste.Ownership?
+        var ownership: Paste.Ownership? {
+            didSet {
+                let value = ownership
+                ownershipBox.withLock { $0.ownership = value }
+            }
+        }
         var stages = 0
         var restores = 0
         var posts: [Posted] = []
@@ -446,7 +458,8 @@ struct LiveDictationFinalPasteTests {
         }
 
         func access() -> Paste.Access {
-            Paste.Access(snapshot: { .init(generation: self.generation, items: self.items) },
+            let ownershipBox = self.ownershipBox
+            var access = Paste.Access(snapshot: { .init(generation: self.generation, items: self.items) },
                 generation: { self.generation }, stage: { text, expected in
                     guard self.generation == expected else { return .init(succeeded: false, ownership: nil) }
                     self.stages += 1
@@ -472,6 +485,12 @@ struct LiveDictationFinalPasteTests {
                         marker: event.getIntegerValueField(.eventSourceUserData)))
                     if event.type == .keyDown { self.afterDown?() }
                 }, eventsAreCurrent: { _ in self.layoutValid })
+            access.ownsOffMain = { owner in
+                ownershipBox.withLock { state in
+                    state.ownership == owner && state.generation == owner.generation
+                }
+            }
+            return access
         }
 
         func perform(text: String = "final", access: Paste.Access? = nil,
@@ -480,5 +499,288 @@ struct LiveDictationFinalPasteTests {
                 acknowledge: acknowledge, onDiagnostic: { self.diagnostics.append($0) },
                 access: access ?? self.access())
         }
+    }
+
+    @Test("canvas paste snapshots, dispatches via target command, sleeps, and restores owned clipboard")
+    func canvasPasteCommandRestoresClipboard() async {
+        let fake = FakeClipboard()
+        let commandCalls = OSAllocatedUnfairLock<[pid_t]>(initialState: [])
+        var slept: [Duration] = []
+        let ok = await Paste.performCanvasPaste(
+            text: "नमस्ते",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(50),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { pid, canDispatch in
+                #expect(canDispatch())
+                commandCalls.withLock { $0.append(pid) }
+                return .performed
+            },
+            sleep: { duration in slept.append(duration) }
+        )
+        #expect(ok)
+        #expect(commandCalls.withLock { $0 } == [42])
+        #expect(fake.posts.isEmpty)
+        #expect(slept == [.milliseconds(50)])
+        #expect(fake.stages == 1)
+        #expect(fake.restores == 1)
+        #expect(fake.items == FakeClipboard.original)
+    }
+
+    @Test("canvas paste falls back to shortcut and skips restore if external clipboard changed")
+    func canvasPasteShortcutFallbackAndExternalCopy() async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "line1\nline2",
+            to: 42,
+            allowNewlines: true,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(10),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, _ in .unavailable },
+            sleep: { _ in fake.externalCopy() }
+        )
+        #expect(ok)
+        #expect(fake.posts.count == 2)
+        #expect(fake.posts.map(\.pid) == [42, 42])
+        #expect(fake.restores == 0)
+        #expect(fake.items == FakeClipboard.newer)
+        #expect(fake.diagnostics.contains("canvas_paste_shortcut_dispatched"))
+    }
+
+    @Test("canvas paste blocks fallback shortcut when target or clipboard changes during command lookup", arguments: ["target", "clipboard"])
+    func canvasPasteFallbackRevalidatesGuards(change: String) async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(10),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, _ in
+                await MainActor.run {
+                    if change == "target" {
+                        fake.targetValid = false
+                    } else {
+                        fake.externalCopy()
+                    }
+                }
+                return .unavailable
+            },
+            sleep: { _ in Issue.record("Fallback should not sleep when aborted") }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == (change == "target" ? 1 : 0))
+        #expect(fake.items == (change == "target" ? FakeClipboard.original : FakeClipboard.newer))
+    }
+
+    @Test("canvas paste never double-pastes and retains clipboard on uncertain AXPress result")
+    func canvasPasteUncertainResultSkipsShortcutFallback() async {
+        let fake = FakeClipboard()
+        var slept: [Duration] = []
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(25),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, _ in .uncertain },
+            sleep: { slept.append($0) }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(slept.isEmpty)
+        #expect(fake.restores == 0)
+        #expect(fake.diagnostics.contains("canvas_paste_command_uncertain"))
+        #expect(fake.diagnostics.contains("canvas_paste_unacknowledged_clipboard_retained"))
+    }
+
+    @Test("canvas paste revoked before press restores clipboard without fallback")
+    func canvasPasteRevokedBeforePressRestoresClipboardWithoutFallback() async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(25),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, _ in .revoked },
+            sleep: { _ in Issue.record("Revoked command must not sleep") }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == 1)
+        #expect(fake.items == FakeClipboard.original)
+        #expect(fake.diagnostics.contains("canvas_paste_command_revoked"))
+    }
+
+    @Test("canvas paste worker revokes AXPress when clipboard is replaced during command lookup")
+    func canvasPasteWorkerRevokesPressWhenClipboardReplacedDuringLookup() async {
+        let fake = FakeClipboard()
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(25),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, canDispatch in
+                await MainActor.run { fake.externalCopy() }
+                #expect(!canDispatch())
+                return canDispatch() ? .performed : .revoked
+            },
+            sleep: { _ in Issue.record("Revoked command must not sleep") }
+        )
+        #expect(!ok)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == 0)
+        #expect(fake.items == FakeClipboard.newer)
+        #expect(fake.diagnostics.contains("canvas_paste_command_revoked"))
+    }
+
+    @Test("boundedTargetCommand revocation does not block on a stalled canDispatch check")
+    func boundedTargetCommandTimeoutDoesNotBlockOnStalledCanDispatch() async {
+        let entered = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let workerFinished = AsyncStream<Bool>.makeStream()
+        let task = Task {
+            await Paste.boundedTargetCommand(
+                timeout: .seconds(5),
+                canDispatch: {
+                    entered.continuation.yield()
+                    release.wait()
+                    return true
+                },
+                operation: { tryBeginPress in
+                    defer { entered.continuation.finish() }
+                    let allowed = tryBeginPress()
+                    workerFinished.continuation.yield(allowed)
+                    workerFinished.continuation.finish()
+                    return allowed ? .performed : .revoked
+                }
+            )
+        }
+        var enteredIter = entered.stream.makeAsyncIterator()
+        let didEnter = await enteredIter.next() != nil
+        #expect(didEnter)
+        // Timeout and cancellation both invoke gate.revokeAndResolve();
+        // revoking only after entry guarantees we test the stalled IPC path deterministically.
+        task.cancel()
+        let result = await task.value
+        #expect(result == .revoked)
+        release.signal()
+        var workerIter = workerFinished.stream.makeAsyncIterator()
+        let allowedAfterRevoke = await workerIter.next()
+        #expect(allowedAfterRevoke == false)
+    }
+
+    @Test("boundedTargetCommand cancellation revokes before press and returns uncertain after press")
+    func boundedTargetCommandCancellationRevokesBeforePressAndRetainsAfterPress() async {
+        // Case 1: cancelled before tryBeginPress.
+        let beforeStarted = AsyncStream<Void>.makeStream()
+        let beforeGate = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+        let beforeRelease = AsyncStream<Void>.makeStream()
+        let beforeTask = Task {
+            await Paste.boundedTargetCommand(timeout: .seconds(5), canDispatch: { true }) { tryBeginPress in
+                beforeGate.withLock { $0 = tryBeginPress }
+                beforeStarted.continuation.yield()
+                var iter = beforeRelease.stream.makeAsyncIterator()
+                _ = await iter.next()
+                return tryBeginPress() ? .performed : .revoked
+            }
+        }
+        var beforeStartIter = beforeStarted.stream.makeAsyncIterator()
+        _ = await beforeStartIter.next()
+        beforeTask.cancel()
+        let beforeResult = await beforeTask.value
+        #expect(beforeResult == .revoked)
+        let tryBeginAfterCancel = beforeGate.withLock { $0 }?() ?? true
+        #expect(!tryBeginAfterCancel)
+        beforeRelease.continuation.yield()
+
+        // Case 2: cancelled after tryBeginPress already succeeded.
+        let afterStarted = AsyncStream<Void>.makeStream()
+        let afterRelease = AsyncStream<Void>.makeStream()
+        let afterTask = Task {
+            await Paste.boundedTargetCommand(timeout: .seconds(5), canDispatch: { true }) { tryBeginPress in
+                #expect(tryBeginPress())
+                afterStarted.continuation.yield()
+                var iter = afterRelease.stream.makeAsyncIterator()
+                _ = await iter.next()
+                return .performed
+            }
+        }
+        var afterStartIter = afterStarted.stream.makeAsyncIterator()
+        _ = await afterStartIter.next()
+        afterTask.cancel()
+        let afterResult = await afterTask.value
+        #expect(afterResult == .uncertain)
+        afterRelease.continuation.yield()
+    }
+
+    @Test("canvas paste cancelled during post-dispatch sleep retains clipboard")
+    func canvasPasteCancelledDuringPostDispatchSleepRetainsClipboard() async {
+        let fake = FakeClipboard()
+        let sleeping = AsyncStream<Void>.makeStream()
+        var sleepContinuation: CheckedContinuation<Void, Never>?
+        let task = Task { @MainActor in
+            await Paste.performCanvasPaste(
+                text: "café",
+                to: 42,
+                allowNewlines: false,
+                validateTarget: { fake.targetValid },
+                pasteDelay: .seconds(5),
+                onDiagnostic: { fake.diagnostics.append($0) },
+                access: fake.access(),
+                dispatchTargetCommand: { _, _ in .performed },
+                sleep: { _ in
+                    await withCheckedContinuation {
+                        sleepContinuation = $0
+                        sleeping.continuation.yield()
+                    }
+                }
+            )
+        }
+        var sleepIter = sleeping.stream.makeAsyncIterator()
+        _ = await sleepIter.next()
+        task.cancel()
+        sleepContinuation?.resume()
+        let ok = await task.value
+        #expect(!ok)
+        #expect(fake.restores == 0)
+        #expect(fake.diagnostics.contains("canvas_paste_unacknowledged_clipboard_retained"))
+    }
+
+    @Test("canvas paste aborts cleanly before staging when target becomes invalid")
+    func canvasPasteInvalidTargetSkipsClipboard() async {
+        let fake = FakeClipboard()
+        fake.targetValid = false
+        let ok = await Paste.performCanvasPaste(
+            text: "café",
+            to: 42,
+            allowNewlines: false,
+            validateTarget: { fake.targetValid },
+            pasteDelay: .milliseconds(10),
+            onDiagnostic: { fake.diagnostics.append($0) },
+            access: fake.access(),
+            dispatchTargetCommand: { _, _ in .performed },
+            sleep: { _ in }
+        )
+        #expect(!ok)
+        #expect(fake.stages == 0)
+        #expect(fake.posts.isEmpty)
+        #expect(fake.restores == 0)
     }
 }

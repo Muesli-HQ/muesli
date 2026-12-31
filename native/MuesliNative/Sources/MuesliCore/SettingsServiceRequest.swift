@@ -31,6 +31,7 @@ public struct SettingsServiceRequest: Codable, Sendable {
 public enum NativeProviderSetting: String, CaseIterable, Sendable {
     case openAIKey = "openai_api_key"
     case anthropicKey = "anthropic_api_key"
+    case geminiKey = "gemini_api_key"
     case openRouterKey = "openrouter_api_key"
     case customKey = "custom_llm_api_key"
     case customKeyCommand = "custom_llm_key_command"

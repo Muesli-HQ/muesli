@@ -315,6 +315,13 @@ for metadata in docs/appcast.xml docs/appcast-preprod.xml docs/index.html docs/l
 done
 run_gate_case metadata_batch $'docs/appcast.xml\ndocs/index.html\ndocs/llms.txt\nREADME.md' false
 run_gate_case download_artifact "docs/download/Muesli.dmg" true
+run_gate_case cleanup_model_catalog "docs/models/cleanup-models.json" true
+run_gate_case cleanup_model_catalog_sig "docs/models/cleanup-models.json.sig" true
+run_gate_case dictation_model_catalog "docs/models/dictation-models.json" true
+run_gate_case model_catalog_markdown "docs/models/README.md" true
+run_gate_case xcode_cloud_project "native/MuesliXcodeCloud/MuesliXcodeCloud.xcodeproj/project.pbxproj" true
+run_gate_case xcode_cloud_pre_script "native/MuesliXcodeCloud/ci_scripts/ci_pre_xcodebuild.sh" true
+run_gate_case xcode_cloud_runner_script "scripts/run_ci_xcode_cloud.sh" true
 run_gate_case empty_fails_closed "" true
 
 echo "classifier tests passed"
