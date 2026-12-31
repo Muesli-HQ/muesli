@@ -139,6 +139,7 @@ case "${shard}" in
       FeedbackCaptureContextFinalizerTests
       SenseVoiceTranscriberTests
       MedASRTests
+      TinyASRTests
       MedASRPreparationTests
       MedASRIntegrationTests
       AppScopedDictationRecorderTests

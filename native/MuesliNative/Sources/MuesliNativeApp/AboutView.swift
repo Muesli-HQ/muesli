@@ -159,6 +159,11 @@ struct AboutView<AnalyticsControl: View>: View {
                     )
                     Divider().background(MuesliTheme.surfaceBorder)
                     acknowledgement(
+                        name: "tinyasr by Dmytro Karaush / Telegram",
+                        description: "On-device INT4 speech recognition and language identification across 75 languages. Apache 2.0 license included with the app; Silero VAD is MIT."
+                    )
+                    Divider().background(MuesliTheme.surfaceBorder)
+                    acknowledgement(
                         name: "LocalVQE by localai-org",
                         description: "On-device acoustic echo cancellation powering cleaner meeting transcription."
                     )

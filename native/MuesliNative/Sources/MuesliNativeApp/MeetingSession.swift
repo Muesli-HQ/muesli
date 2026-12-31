@@ -242,6 +242,8 @@ final class MeetingSession {
     private let backendLock = OSAllocatedUnfairLock(initialState: BackendOption.whisper)
     private let runtime: RuntimePaths
     private let config: AppConfig
+
+    var tinyASRPack: TinyASRPack { config.resolvedTinyASRPack }
     private let templateSnapshot: MeetingTemplateSnapshot
     private let transcriptionCoordinator: TranscriptionCoordinator
     private let systemAudioRecorder: SystemAudioCapturing
@@ -914,13 +916,19 @@ final class MeetingSession {
                         parakeetLanguage = self.config.resolvedParakeetLanguage,
                         bodhanLanguage = self.config.resolvedBodhanLanguage,
                         bodhanOutputMode = self.config.resolvedBodhanOutputMode,
-                        cohereLanguage = self.config.resolvedCohereLanguage] onUpdate, onFailure in
+                        cohereLanguage = self.config.resolvedCohereLanguage,
+                        tinyASRPack = self.config.resolvedTinyASRPack,
+                        tinyASRLanguage = self.config.resolvedTinyASRLanguage,
+                        tinyASRCustomWords = self.config.customWords] onUpdate, onFailure in
                         try transcriptionCoordinator.makeBufferedTranscriptionSession(
                             backend: selectedBackend,
                             whisperLanguage: whisperLanguage,
                             parakeetLanguage: parakeetLanguage,
                             bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                             cohereLanguage: cohereLanguage,
+                            tinyASRPack: tinyASRPack,
+                            tinyASRLanguage: tinyASRLanguage,
+                            tinyASRCustomWords: tinyASRCustomWords,
                             onUpdate: onUpdate,
                             onFailure: onFailure,
                             onDiagnostic: { event in
@@ -1396,6 +1404,8 @@ final class MeetingSession {
                         at: lastSystemChunkURL,
                         backend: currentBackend(),
                         cohereLanguage: config.resolvedCohereLanguage,
+                        tinyASRPack: config.resolvedTinyASRPack,
+                        tinyASRLanguage: config.resolvedTinyASRLanguage,
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
@@ -1873,6 +1883,8 @@ final class MeetingSession {
                         at: chunkURL,
                         backend: backend,
                         cohereLanguage: config.resolvedCohereLanguage,
+                        tinyASRPack: config.resolvedTinyASRPack,
+                        tinyASRLanguage: config.resolvedTinyASRLanguage,
                         bodhanLanguage: config.resolvedBodhanLanguage,
                         bodhanOutputMode: config.resolvedBodhanOutputMode,
                         whisperLanguage: config.resolvedWhisperLanguage,
@@ -2158,6 +2170,8 @@ final class MeetingSession {
                 at: url,
                 backend: currentBackend(),
                 cohereLanguage: config.resolvedCohereLanguage,
+                tinyASRPack: config.resolvedTinyASRPack,
+                tinyASRLanguage: config.resolvedTinyASRLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,
@@ -2273,6 +2287,8 @@ final class MeetingSession {
                             at: segmentURL,
                             backend: currentBackend(),
                             cohereLanguage: config.resolvedCohereLanguage,
+                            tinyASRPack: config.resolvedTinyASRPack,
+                            tinyASRLanguage: config.resolvedTinyASRLanguage,
                             bodhanLanguage: config.resolvedBodhanLanguage,
                             bodhanOutputMode: config.resolvedBodhanOutputMode,
                             whisperLanguage: config.resolvedWhisperLanguage,
@@ -2321,6 +2337,8 @@ final class MeetingSession {
                 at: systemAudioURL,
                 backend: currentBackend(),
                 cohereLanguage: config.resolvedCohereLanguage,
+                tinyASRPack: config.resolvedTinyASRPack,
+                tinyASRLanguage: config.resolvedTinyASRLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage,
                 bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage,

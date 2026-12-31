@@ -49,7 +49,7 @@ Speech recognition runs on your Mac by default. Hosted transcription and AI feat
 - **Meeting notes** — Use templates, paste and resize images directly in notes, re-summarize with another model, and export notes, transcripts, and answers as Markdown or PDF.
 - **Ask Meetings & Chat** — Chat with your meeting notes and transcripts beneath a saved meeting or from Chat. Use `@` to attach saved meetings, ask Chat to change app settings, import MCP servers from Codex or Claude Code (`@mention` a server per message), and open cited passages to check sources.
 - **Your choice of AI** — Generate summaries with OpenAI or Anthropic API keys, OpenRouter, ChatGPT sign-in, Claude Code, Ollama, LM Studio, or a custom endpoint. Hosted providers receive the transcript for the requested task.
-- **Multilingual speech** — Choose among Parakeet, Nemotron, Whisper, Qwen3 ASR, SenseVoice, Cohere Transcribe 2 and Nano, Bodhan, Phonon-2.5, MedASR, and Apple Speech, and search the library by language or dialect. Bodhan Flex offers Native, Mixed, and Romanized output for Indic languages and English.
+- **Multilingual speech** — Choose among Parakeet, Nemotron, Whisper, Qwen3 ASR, SenseVoice, Cohere Transcribe 2 and Nano, Bodhan, Phonon-2.5, TinyASR, MedASR, and Apple Speech, and search the library by language or dialect. Bodhan Flex offers Native, Mixed, and Romanized output for Indic languages and English.
 - **Calendar and meeting detection** — Show upcoming events from macOS Calendar accounts, join meetings or open invite links from the menu bar, and optionally detect active meeting apps.
 - **Shortcuts and Siri** — Start or stop dictation and meetings, retrieve the last dictation or meeting notes, and connect these actions to your own automations.
 - **Text sync with iPhone** — Sync transcripts, notes, summaries, and dictation text through your private iCloud account. Audio stays on the recording device.
@@ -131,7 +131,7 @@ muesli-cli transcribe interview.m4a --format json
 
 To configure the running app, use its bundled CLI. For example, `muesli-cli settings set dictation_activation_delay_ms 350` updates the delay in Shortcuts. Use `settings list --filter "activation delay"` to find related controls and `settings set --help` for examples. Edit credentials in native Settings. [Settings and Shortcuts CLI guide](skills/muesli-agent/references/cli-contract.md#settings-and-shortcuts)
 
-All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `muesli-pro`, `muesli-lite`, `cohere-transcribe`, `cohere-transcribe-nano`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). The FluidAudio catalog also exposes `fluid-speech-pro`, `nemotron-unified`, `nemotron-3.5-transcribe-lite`, `bark-3.0-clean`, `canary-1b-v2`, `lfm3-audio-2b`. Use `--canary-pair cs-en` with Canary for Czech-to-English translation, or `--diarize` with Transcribe Lite for speaker labels. Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to automatic language detection, and Bodhan defaults to Hindi. Gemma retains its experimental status.
+All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `muesli-pro`, `muesli-lite`, `cohere-transcribe`, `cohere-transcribe-nano`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `tinyasr`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). The FluidAudio catalog also exposes `fluid-speech-pro`, `nemotron-unified`, `nemotron-3.5-transcribe-lite`, `bark-3.0-clean`, `canary-1b-v2`, `lfm3-audio-2b`. Use `--tinyasr-pack <id> --tinyasr-language <code|auto>` with TinyASR to choose a regional pack or language, `--canary-pair cs-en` with Canary for Czech-to-English translation, or `--diarize` with Transcribe Lite for speaker labels. Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to automatic language detection, and Bodhan defaults to Hindi. Gemma retains its experimental status.
 
 Data commands return JSON; file transcription returns plain text unless another format is requested. The `meetings update-notes` command replaces formatted notes while preserving the raw transcript. Use `spec` to check commands supported by your installed version.
 
@@ -173,6 +173,7 @@ For English medical dictation, pair **MedASR** in **Models → Dictation** with 
 | Fluid Speech Pro (Clean) | Dictation in 25 languages with fewer fillers and repetitions | 806 MB |
 | Bark 3.0 Clean | English dictation with fewer fillers and false starts | 447 MB |
 | Canary 1B v2 | Transcription in 25 languages and translation to and from English | 570 MB |
+| [TinyASR](docs/model-language-support.md) | Telegram's compact offline ASR — native streaming dictation, live captions, and meeting transcripts across 75 languages in 38 regional INT4 packs | ~35–44 MB |
 | MedASR | English medical dictation from Google (HAI-DEF terms) | 212 MB |
 | SenseVoice Small | Multilingual transcription | 240 MB |
 | Qwen3 ASR | Multilingual transcription | 1.3 GB |
@@ -186,7 +187,7 @@ For English medical dictation, pair **MedASR** in **Models → Dictation** with 
 
 Download sizes are storage estimates, not RAM requirements. Native Apple Silicon **Metal** engines accelerate Bodhan, Cleanup Lite, Pro Cleanup, and Pro Cleanup LFM3; on macOS 26+, Muesli Pro ASR, Muesli Lite, and Cohere Transcribe 2 use native **Metal 4** with lower memory usage and speculative prompt-lookup decoding. Verified dictation and cleanup model updates are delivered over the air in **Models**.
 
-Gemma uses MLX Swift LM with a native Swift/MLX audio encoder and optional multi-token prediction (~190 MB per family; cannot be selected for transcription and cleanup simultaneously). Live transcription is off by default; enable it under **Settings → Meetings → Transcription** using Apple Speech, Nemotron 3.5 Multilingual, or Parakeet Realtime EOU.
+Gemma uses MLX Swift LM with a native Swift/MLX audio encoder and optional multi-token prediction (~190 MB per family; cannot be selected for transcription and cleanup simultaneously). Live transcription is off by default; enable it under **Settings → Meetings → Transcription** using Apple Speech, Nemotron 3.5 Multilingual, Parakeet Realtime EOU, or TinyASR (when selected as the meeting model).
 
 For background on the local runtimes, see [Apple Neural Engine speech-to-text on Mac](https://muesli.works/apple-neural-engine-speech-to-text-mac) and the [speech-to-text glossary](https://muesli.works/local-speech-to-text-glossary).
 
@@ -216,7 +217,7 @@ See [Help and troubleshooting](https://muesli.works/help) for setup and permissi
 | Component | Technology |
 |---|---|
 | Native app | Swift, AppKit, SwiftUI |
-| Local inference | CoreML / Apple Neural Engine, MLX Swift / MLX Swift LM, Metal, LLM.swift / llama.cpp, WhisperKit |
+| Local inference | CoreML / Apple Neural Engine, MLX Swift / MLX Swift LM, Metal, TinyASR (Rust/C FFI), LLM.swift / llama.cpp, WhisperKit |
 | Audio and speakers | CoreAudio process tap, ScreenCaptureKit fallback, Silero VAD, pyannote diarization |
 | Storage and sync | SQLite in WAL mode; CloudKit private database for text sync |
 | Calendar | Apple EventKit |
@@ -270,6 +271,7 @@ Muesli has been possible because of the generosity of companies such as:
 - [FluidAudio](https://github.com/FluidInference/FluidAudio) — CoreML speech models for Apple devices (Parakeet TDT, Qwen3 ASR, Silero VAD, speaker diarization)
 - [localai-org/LocalVQE](https://github.com/localai-org/LocalVQE) — on-device acoustic echo cancellation for meeting transcription
 - [WhisperKit](https://github.com/argmaxinc/WhisperKit) — Swift Whisper inference on CoreML/ANE
+- [TinyASR by Telegram](https://huggingface.co/TelegramMessenger/TinyASR) ([dkaraush/tinyasr](https://github.com/dkaraush/tinyasr)) — ultra-compact offline speech recognition across 75 languages in 38 regional INT4 packs (Apache 2.0; Silero VAD under MIT)
 - [Core Audio](https://developer.apple.com/documentation/coreaudio) by Apple — system audio process taps
 - [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) by Apple — system audio fallback capture
 - [Parakeet Redux by Moondream](https://huggingface.co/moondream/parakeet-redux), based on NVIDIA Parakeet v3, with the [Core ML conversion by FluidInference](https://huggingface.co/FluidInference/parakeet-redux-coreml) — model weights under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Muesli uses the converted weights without further modification.

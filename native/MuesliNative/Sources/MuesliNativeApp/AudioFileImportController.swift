@@ -166,11 +166,13 @@ enum AudioFileImportController {
         let backend: String
         let model: String
         let appleSpeechLanguage: String
+        let tinyASRPack: String
 
-        init(backend: BackendOption, appleSpeechLanguage: String) {
+        init(backend: BackendOption, appleSpeechLanguage: String, tinyASRPack: String = "") {
             self.backend = backend.backend
             self.model = backend.model
             self.appleSpeechLanguage = appleSpeechLanguage
+            self.tinyASRPack = tinyASRPack
         }
     }
 
@@ -201,7 +203,8 @@ enum AudioFileImportController {
 
         let preloadKey = PreloadKey(
             backend: backend,
-            appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+            appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+            tinyASRPack: config.resolvedTinyASRPack.id
         )
         if shouldPreloadModel(for: preloadKey, alreadyPreloaded: alreadyPreloaded) {
             progress("Loading transcription model...")
@@ -210,7 +213,8 @@ enum AudioFileImportController {
                 enablePostProcessor: false,
                 includeMeetingHelpers: true,
                 meetingHelperTrigger: .audioImport,
-                appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+                appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+                tinyASRPack: config.resolvedTinyASRPack
             )
             await onModelPreloaded?(preloadKey)
         }
@@ -223,6 +227,8 @@ enum AudioFileImportController {
             at: wavURL,
             backend: backend,
             cohereLanguage: config.resolvedCohereLanguage,
+            tinyASRPack: config.resolvedTinyASRPack,
+            tinyASRLanguage: config.resolvedTinyASRLanguage,
             bodhanLanguage: config.resolvedBodhanLanguage,
             bodhanOutputMode: config.resolvedBodhanOutputMode,
             whisperLanguage: config.resolvedWhisperLanguage,

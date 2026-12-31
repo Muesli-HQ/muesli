@@ -26,7 +26,7 @@ struct FillerWordFilter {
     /// Complete ASR words carry their own speaker timing. Remove fillers from these
     /// records directly so repeated spellings cannot swap timestamps during cleanup.
     static func cleanMeetingWords(_ result: SpeechTranscriptionResult) -> SpeechTranscriptionResult {
-        guard !result.segments.isEmpty, result.segments.allSatisfy({ $0.isCompleteWord }) else {
+        guard !result.segments.isEmpty, result.segments.allSatisfy({ $0.isCompleteWord && !$0.joinsPrevious }) else {
             return .init(text: apply(result.text), segments: result.segments, hasPartialLoss: result.hasPartialLoss)
         }
         // Mirror the artifact filter’s spacing for standalone punctuation while

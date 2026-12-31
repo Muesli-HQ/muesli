@@ -306,15 +306,55 @@ actor MeetingRecordingTranscriber {
     }
 
     /// Match backwards so deduplicated overlap words and filtered fillers cannot reappear.
+    /// Also matches contiguous joined runs (e.g. CJK characters / Khmer syllables) to preserve
+    /// per-unit timestamps for speaker attribution.
     static func timedWords(for text: String, in segments: [SpeechSegment], offset: Double) -> [SpeechSegment]? {
         var remaining = segments[...]
         var matched: [SpeechSegment] = []
         for token in text.split(whereSeparator: \.isWhitespace).reversed() {
             let display = String(token)
-            guard let index = remaining.lastIndex(where: { $0.text.caseInsensitiveCompare(display) == .orderedSame }) else { return nil }
-            let segment = remaining[index]
-            matched.append(SpeechSegment(start: offset + segment.start, end: offset + segment.end, text: display, isCompleteWord: true))
-            remaining = remaining[..<index]
+            if let index = remaining.lastIndex(where: { $0.text.caseInsensitiveCompare(display) == .orderedSame }) {
+                let segment = remaining[index]
+                matched.append(SpeechSegment(
+                    start: offset + segment.start,
+                    end: offset + segment.end,
+                    text: display,
+                    isCompleteWord: true,
+                    joinsPrevious: segment.joinsPrevious
+                ))
+                remaining = remaining[..<index]
+                continue
+            }
+            var endIdx = remaining.endIndex
+            var foundRange: Range<Int>?
+            while endIdx > remaining.startIndex && foundRange == nil {
+                var joined = ""
+                var idx = endIdx
+                while idx > remaining.startIndex {
+                    let prev = remaining.index(before: idx)
+                    joined = remaining[prev].text + joined
+                    idx = prev
+                    if joined.caseInsensitiveCompare(display) == .orderedSame {
+                        foundRange = idx..<endIdx
+                        break
+                    }
+                    if joined.count >= display.count {
+                        break
+                    }
+                }
+                endIdx = remaining.index(before: endIdx)
+            }
+            guard let range = foundRange else { return nil }
+            for segment in remaining[range].reversed() {
+                matched.append(SpeechSegment(
+                    start: offset + segment.start,
+                    end: offset + segment.end,
+                    text: segment.text,
+                    isCompleteWord: true,
+                    joinsPrevious: segment.joinsPrevious
+                ))
+            }
+            remaining = remaining[..<range.lowerBound]
         }
         return matched.reversed()
     }

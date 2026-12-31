@@ -4,6 +4,7 @@ import MuesliCore
 /// Disk-backed facts for presentation. Mutation paths still validate the live files.
 struct SettingsModelAvailability: Equatable, Sendable {
     var backendIDs: Set<String> = []
+    var downloadedTinyASRPackIDs: Set<String> = []
     var postProcessorIDs: Set<String> = []
     /// Installed build of each Muesli-published cleanup model, keyed by option id.
     var postProcessorReleases: [String: CleanupModelRelease] = [:]
@@ -17,7 +18,10 @@ struct SettingsModelAvailability: Equatable, Sendable {
     var localPlannerIDs: Set<String> = []
 
     func contains(_ option: BackendOption) -> Bool {
-        backendIDs.contains(option.backend + ":" + option.model)
+        if option == .tinyASR && !downloadedTinyASRPackIDs.isEmpty {
+            return true
+        }
+        return backendIDs.contains(option.backend + ":" + option.model)
     }
 
     static func scan(claudeCodePath: String) -> Self {
@@ -31,8 +35,10 @@ struct SettingsModelAvailability: Equatable, Sendable {
                 includeLegacyMLX: true
             )
         }
+        let tinyASRPackIDs = TinyASRBackend.installedPackIDs()
         return Self(
             backendIDs: Set(BackendOption.all.filter(\.isDownloaded).map { $0.backend + ":" + $0.model }),
+            downloadedTinyASRPackIDs: tinyASRPackIDs,
             postProcessorIDs: Set(PostProcessorOption.downloaded.map(\.id)),
             postProcessorReleases: releases,
             dictationReleases: dictationReleases,

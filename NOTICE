@@ -27,3 +27,14 @@ Parakeet Redux model attribution (optional, downloaded on demand):
     https://creativecommons.org/licenses/by/4.0/
   FluidInference converted the model to Core ML; Muesli uses those converted
   weights without further modification. Attribution is also shown in Models.
+
+tinyasr
+Copyright Dmytro Karaush / Telegram
+https://github.com/dkaraush/tinyasr (Apache-2.0)
+Built locally as native/TinyASR/TinyASR.xcframework with symbol isolation via
+scripts/build_tinyasr_xcframework.sh (license in
+native/MuesliNative/Sources/MuesliNativeApp/Resources/Licenses/TinyASR-Apache-2.0.txt).
+Optional language packs downloaded on demand from
+https://huggingface.co/TelegramMessenger/TinyASR (38 packs, 75 languages;
+Apache-2.0) together with TinyLID, TinyPar, and Silero VAD
+(https://github.com/snakers4/silero-vad, MIT).

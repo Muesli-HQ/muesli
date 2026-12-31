@@ -26,6 +26,8 @@ extension BackendOption {
             return codes.map { .init(id: $0, name: Locale(identifier: "en").localizedString(forLanguageCode: $0) ?? $0) }
         }
         switch backend {
+        case "tinyasr":
+            return TinyASRPackCatalog.allUniqueInputLanguages.map { .init(id: $0.code, name: $0.name) }
         case "parakeet-unified", "medasr", "muesli-pro-asr":
             return [.init(id: "en", name: "English")]
         case "fluidaudio":
@@ -88,6 +90,7 @@ extension BackendOption {
     /// These are discovery metadata, never fabricated decoder language codes.
     /// https://github.com/QwenLM/Qwen3-ASR
     var inputDialects: [String] {
+        if backend == "tinyasr" { return TinyASRPackCatalog.arabicDialects }
         guard backend == "qwen" else { return [] }
         return ["Anhui", "Dongbei", "Fujian", "Gansu", "Guizhou", "Hebei", "Henan", "Hubei", "Hunan",
                 "Jiangxi", "Ningxia", "Shandong", "Shaanxi", "Shanxi", "Sichuan", "Tianjin", "Yunnan",

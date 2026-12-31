@@ -175,12 +175,12 @@ actor BufferedMeetingPartialEngine: MeetingStreamingPartialEngine {
     typealias SessionFactory = @Sendable (
         @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         @escaping @Sendable (Error) -> Void
-    ) async throws -> BufferedTranscriptionSession
+    ) async throws -> any LiveTranscriptionSession
 
     nonisolated let partialDeliveryMode = MeetingStreamingPartialDeliveryMode.asynchronous
     nonisolated let canSupplyFinalTranscript = false
     private let makeSession: SessionFactory
-    private var session: BufferedTranscriptionSession?
+    private var session: (any LiveTranscriptionSession)?
     private var partialHandler: (@Sendable (String) -> Void)?
     private var failureHandler: (@Sendable (Error) -> Void)?
     private struct Snapshot {

@@ -36,6 +36,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
     case canary = "canary-1b-v2"
     case lfmAudio = "lfm3-audio-2b"
     case appleSpeech = "apple-speech"
+    case tinyASR = "tinyasr"
     case medASR = "medasr"
     case cohere = "cohere-transcribe"
     case cohereNano = "cohere-transcribe-nano"
@@ -90,7 +91,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .parakeetRedux: return .redux
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+             .appleSpeech, .tinyASR, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .whisperTiny, .whisperTinyEnglish,
              .whisperSmall, .whisperSmallEnglish, .whisperMediumEnglish,
@@ -112,7 +113,7 @@ enum TranscribeModel: String, CaseIterable, ExpressibleByArgument, Encodable {
         case .whisperLargeTurbo: return "large-v3-v20240930_626MB"
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
+             .appleSpeech, .tinyASR, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B,
              .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25, .parakeetUnified, .parakeetEou320ms, .senseVoice, .qwen3Asr, .nemotron35,
              .geminiTranscribe1, .gemini35Transcribe, .geminiHelium, .gemini35FlashLite,
              .openAILiveTranscribe, .openAITranscribe, .openRouter:
@@ -190,6 +191,10 @@ struct TranscribeCommand: AsyncParsableCommand {
     var language: TranscribeLanguage?
     @Option(name: .long, help: "Canary source and target language codes, for example cs-en. Defaults to en-en.")
     var canaryPair: String?
+    @Option(name: .long, help: "TinyASR regional pack ID (for example en-ru-uk, hi-mr-ur, zh, ja). Defaults to en-ru-uk.")
+    var tinyasrPack: String?
+    @Option(name: .long, help: "TinyASR language/script code within the selected pack, or auto. Defaults to auto.")
+    var tinyasrLanguage: String?
     @Flag(name: .long, help: "Add speaker labels with Nemotron 3.5 Transcribe Lite.")
     var diarize = false
     @Flag(name: .long, help: "Generate meeting notes using the configured muesli summary backend when available.")
@@ -213,6 +218,12 @@ struct TranscribeCommand: AsyncParsableCommand {
         if let canaryPair, model != .canary || !NativeFileTranscriptionModel.supportsCanaryPair(canaryPair) {
             throw ValidationError("--canary-pair requires the Canary model and a supported language pair such as cs-en.")
         }
+        if let tinyasrPack, model != .tinyASR || !NativeFileTranscriptionModel.supportsTinyASRPack(tinyasrPack) {
+            throw ValidationError("--tinyasr-pack requires --model tinyasr and a valid TinyASR pack ID such as en-ru-uk.")
+        }
+        if let tinyasrLanguage, model != .tinyASR || !NativeFileTranscriptionModel.supportsTinyASRLanguage(tinyasrLanguage, inPack: tinyasrPack) {
+            throw ValidationError("--tinyasr-language requires --model tinyasr and a language code supported by the selected pack (or auto).")
+        }
         if diarize && model != .nemotronLite {
             throw ValidationError("--diarize requires --model nemotron-3.5-transcribe-lite.")
         }
@@ -232,7 +243,12 @@ struct TranscribeCommand: AsyncParsableCommand {
             throw CLIError.notFound("Audio file does not exist: \(sourceURL.path)", fix: "Pass a local .mp3, .mp4, .m4a, or .wav file path.")
         }
 
-        let native = NativeModelsCLITranscriber(canaryPair: canaryPair ?? "en-en", diarize: diarize)
+        let native = NativeModelsCLITranscriber(
+            canaryPair: canaryPair ?? "en-en",
+            diarize: diarize,
+            tinyASRPack: tinyasrPack,
+            tinyASRLanguage: tinyasrLanguage
+        )
         let hosted = HostedCLITranscriber(
             supportDirectory: context.supportDirectory,
             openRouterModelOverride: openrouterModel
@@ -754,7 +770,7 @@ struct RoutingAudioTranscriber: AudioTranscribing {
         switch model {
         case .muesliPro, .muesliLite,
              .fluidSpeechPro, .nemotronUnified, .nemotronLite, .barkClean, .canary, .lfmAudio,
-             .appleSpeech, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
+             .appleSpeech, .tinyASR, .medASR, .cohere, .cohereNano, .bodhanCore, .bodhanFlex, .bodhanCoreInt8, .bodhanFlexInt8, .gemma4E2B, .gemma4E4B:
             transcriber = native
         case .parakeetV3, .parakeetV2, .parakeetRedux, .phonon25: transcriber = batch
         case .parakeetUnified: transcriber = parakeetUnified
@@ -917,10 +933,11 @@ struct HostedCLITranscriber: AudioTranscribing {
 struct NativeModelsCLITranscriber: AudioTranscribing {
     var transcribeFile: (URL, NativeFileTranscriptionModel, String?, @escaping (String) -> Void) async throws -> String
 
-    init(canaryPair: String = "en-en", diarize: Bool = false) {
+    init(canaryPair: String = "en-en", diarize: Bool = false, tinyASRPack: String? = nil, tinyASRLanguage: String? = nil) {
         transcribeFile = {
             try await NativeFileTranscriber.transcribe(wavURL: $0, model: $1, progress: $3,
-                canaryPair: canaryPair, diarize: diarize, language: $2)
+                canaryPair: canaryPair, diarize: diarize, language: $2,
+                tinyASRPack: tinyASRPack, tinyASRLanguage: tinyASRLanguage)
         }
     }
 

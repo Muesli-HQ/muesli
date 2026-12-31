@@ -7,6 +7,56 @@ import WhisperKit
 
 @Suite("Buffered transcription model integration", .serialized)
 struct BufferedTranscriptionBackendIntegrationTests {
+    // Requires the shared pack and en.wav, ru.wav and uk.wav containing speech.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"] != nil))
+    func tinyASRLiveAndRecordedAudio() async throws {
+        try await verifyTinyASR(auto: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"] != nil
+                   && TinyASRBackend.isPackInstalled(TinyASRPackCatalog.defaultPack)))
+    func tinyASRAutoDetectMatchesManualLanguage() async throws {
+        try await verifyTinyASR(auto: true)
+    }
+
+    private func verifyTinyASR(auto: Bool) async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["MUESLI_TINYASR_FIXTURES"])
+        let pack = TinyASRPackCatalog.defaultPack
+        try #require(TinyASRBackend.isPackInstalled(pack))
+        let coordinator = TranscriptionCoordinator()
+        for code in ["en", "ru", "uk"] {
+            let url = URL(fileURLWithPath: path).appendingPathComponent(code + ".wav")
+            let samples = try AudioConverter().resampleAudioFile(url)
+            let language: String? = auto ? nil : code
+            try await coordinator.preloadRequired(
+                backend: .tinyASR, includeMeetingHelpers: false, tinyASRPack: pack
+            )
+            let output = BufferedSmokeOutput()
+            let session = try coordinator.makeBufferedTranscriptionSession(
+                backend: .tinyASR, whisperLanguage: .auto, parakeetLanguage: .auto,
+                tinyASRPack: pack, tinyASRLanguage: language,
+                onUpdate: { output.receive($0) }, onFailure: { output.fail($0) })
+            session.enqueue(samples)
+            for _ in 0..<100 where output.lastText.isEmpty && output.failure == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(!output.lastText.isEmpty)
+            await session.finish()
+            #expect(output.failure == nil)
+            let saved = try await coordinator.transcribeRecordedAudio(
+                at: url, backend: .tinyASR, tinyASRPack: pack, tinyASRLanguage: language
+            )
+            #expect(!saved.text.isEmpty)
+            #expect(!saved.hasPartialLoss)
+            if auto {
+                let manual = try await coordinator.transcribeRecordedAudio(
+                    at: url, backend: .tinyASR, tinyASRPack: pack, tinyASRLanguage: code
+                )
+                #expect(saved.text == manual.text)
+            }
+        }
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MUESLI_BUFFERED_PARAKEET_SMOKE"] == "1"
                    && ProcessInfo.processInfo.environment["MUESLI_BUFFERED_SOAK_FIXTURE_DIR"] != nil))
     func parakeetV3ProgressesAcrossMultipleSpeechWindows() async throws {

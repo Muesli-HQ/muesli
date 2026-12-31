@@ -13,6 +13,9 @@ struct SpeechSegment: Sendable {
     let end: Double
     let text: String
     var isCompleteWord = false
+    /// Preserves explicit no-space boundaries (e.g. TinyASR CJK characters / Khmer syllables)
+    /// across diarization consolidation without relying on gap/length heuristics.
+    var joinsPrevious = false
 }
 
 struct SpeechTranscriptionResult: Sendable {
@@ -54,7 +57,7 @@ extension SpeechTranscriptionResult {
                     text = ChineseTranscriptionOutput.apply(segment.text, language: language)
                 }
                 offset += count
-                return SpeechSegment(start: segment.start, end: segment.end, text: text, isCompleteWord: segment.isCompleteWord)
+                return SpeechSegment(start: segment.start, end: segment.end, text: text, isCompleteWord: segment.isCompleteWord, joinsPrevious: segment.joinsPrevious)
             }
         }
         return Self(
@@ -255,7 +258,7 @@ actor TranscriptionCoordinator {
     private static let defaultDiarizerLoadOperationTimeout: Duration = .seconds(300)
 
     static let explicitlyRoutedBackendIdentifiers: Set<String> = [
-        "muesli-pro-asr", "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
+        "muesli-pro-asr", "fluid-catalog", "whisper", "nemotron35", "parakeet-unified", "qwen", "cohere", "tinyasr", "medasr", "bodhan", "sensevoice", "gemma4-litert", "apple-speech",
     ]
 
     nonisolated let inferenceGate = InferenceGate()
@@ -284,10 +287,13 @@ actor TranscriptionCoordinator {
         bodhanLanguage: BodhanLanguage = .defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         cohereLanguage: CohereTranscribeLanguage = .defaultLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
+        tinyASRCustomWords: [CustomWord] = [],
         onUpdate: @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void,
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
-    ) throws -> BufferedTranscriptionSession {
+    ) throws -> any LiveTranscriptionSession {
         guard backend.supportsBufferedLiveTranscription else {
             throw NSError(domain: "MuesliBufferedTranscription", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported local transcription model."])
@@ -308,6 +314,23 @@ actor TranscriptionCoordinator {
             _ decode: @escaping @Sendable ([Float]) async throws -> T
         ) -> @Sendable ([Float]) async throws -> T {
             { samples in try await self.using(backend.speechEngine) { try await decode(samples) } }
+        }
+        if backend.backend == "tinyasr" {
+            let transcriber = tinyASR
+            return TinyASRNativeStreamingSession(
+                openSession: {
+                    try await self.using(backend.speechEngine) {
+                        try await transcriber.makeStreamingSession(
+                            pack: tinyASRPack,
+                            language: tinyASRLanguage,
+                            customWords: tinyASRCustomWords
+                        )
+                    }
+                },
+                onUpdate: onUpdate,
+                onFailure: onFailure,
+                onDiagnostic: onDiagnostic
+            )
         }
         if backend.backend == "medasr" {
             let transcriber = medASRTranscriber
@@ -396,12 +419,15 @@ actor TranscriptionCoordinator {
         directAudio: Bool, onUpdate: @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void) throws -> QuillQuestionRecognition {
         let preparation = QuillRecognitionPreparation()
-        let session: BufferedTranscriptionSession?
+        let session: (any LiveTranscriptionSession)?
         if backend.supportsBufferedLiveTranscription {
             session = try makeBufferedTranscriptionSession(backend: backend,
                 whisperLanguage: config.resolvedWhisperLanguage, parakeetLanguage: config.resolvedParakeetLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage, bodhanOutputMode: config.resolvedBodhanOutputMode,
                 cohereLanguage: config.resolvedCohereLanguage,
+                tinyASRPack: config.resolvedTinyASRPack,
+                tinyASRLanguage: config.resolvedTinyASRLanguage,
+                tinyASRCustomWords: config.customWords,
                 onUpdate: onUpdate, onFailure: onFailure)
         } else if backend.backend != "gemma4-litert" {
             // File-oriented local recognizers use the same bounded, coalescing
@@ -437,15 +463,21 @@ actor TranscriptionCoordinator {
         preparation: QuillRecognitionPreparation, applyDictionary: Bool) async throws -> String {
         try Task.checkCancellation()
         // Never download an alternate recognizer for an optional display preview.
-        guard backend.isDownloaded else { throw QuilTransformationError.modelUnavailable }
+        let isReady = backend == .tinyASR
+            ? TinyASRBackend.isPackInstalled(config.resolvedTinyASRPack)
+            : backend.isDownloaded
+        guard isReady else { throw QuilTransformationError.modelUnavailable }
         do {
             try await preparation.ensure {
                 try await self.preloadRequired(backend: backend, enablePostProcessor: false, includeMeetingHelpers: false,
-                    appleSpeechLanguage: config.resolvedAppleSpeechLanguage)
+                    appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+                    tinyASRPack: config.resolvedTinyASRPack)
             }
             try Task.checkCancellation()
             return try await transcribeDictation(at: url, backend: backend, canaryPair: config.canaryPair,
                 cohereLanguage: config.resolvedCohereLanguage,
+                tinyASRPack: config.resolvedTinyASRPack,
+                tinyASRLanguage: config.resolvedTinyASRLanguage,
                 bodhanLanguage: config.resolvedBodhanLanguage, bodhanOutputMode: config.resolvedBodhanOutputMode,
                 whisperLanguage: config.resolvedWhisperLanguage, qwen3AsrLanguage: config.resolvedQwen3AsrLanguage,
                 parakeetLanguage: config.resolvedParakeetLanguage, appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
@@ -545,6 +577,7 @@ actor TranscriptionCoordinator {
     private var _appleSpeechTranscriber: Any?
     private let appleSpeechLifecycle = AppleSpeechUseLifecycle()
     private let senseVoiceTranscriber = SenseVoiceTranscriber()
+    private let tinyASR = TinyASRBackend()
     private let medASRTranscriber = MedASRTranscriber()
     private var vadManager: VadManager?
     private var diarizerManager: DiarizerManager?
@@ -562,7 +595,7 @@ actor TranscriptionCoordinator {
     private let modelUseGates = [
         "muesli-pro-asr": InferenceGate(), "whisper": InferenceGate(), "fluidaudio": InferenceGate(), "parakeet-unified": InferenceGate(),
         "qwen": InferenceGate(), "sensevoice": InferenceGate(), "bodhan": InferenceGate(),
-        "cohere": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
+        "cohere": InferenceGate(), "tinyasr": InferenceGate(), "medasr": InferenceGate(), "fluid-catalog": InferenceGate(),
     ]
     private var muesliProASRLoaded = false
     func unloadMuesliProASR() async {
@@ -1165,6 +1198,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
         preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil
@@ -1176,6 +1210,7 @@ actor TranscriptionCoordinator {
                 includeMeetingHelpers: includeMeetingHelpers,
                 meetingHelperTrigger: meetingHelperTrigger,
                 appleSpeechLanguage: appleSpeechLanguage,
+                tinyASRPack: tinyASRPack,
                 preserveActiveDictationModels: preserveActiveDictationModels,
                 progress: progress,
                 progressSnapshot: progressSnapshot
@@ -1191,6 +1226,7 @@ actor TranscriptionCoordinator {
         includeMeetingHelpers: Bool = true,
         meetingHelperTrigger: DiarizerPreloadTrigger = .unspecified,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
         preserveActiveDictationModels: Bool = false,
         progress: ((Double, String?) -> Void)? = nil,
         progressSnapshot: ModelDownloadProgressHandler? = nil,
@@ -1205,6 +1241,10 @@ actor TranscriptionCoordinator {
             try Task.checkCancellation()
             try await modelLibraryFileDownload(backend.backend, backend.model, progress, progressSnapshot)
             try Task.checkCancellation()
+            return
+        }
+        if backend.backend == "tinyasr", meetingHelperTrigger == .modelLibrary {
+            try await TinyASRBackend.download(pack: tinyASRPack, progress: progress, progressSnapshot: progressSnapshot)
             return
         }
         if backend.backend == "medasr" { try MedASRLicense.shared.requireAcceptance() }
@@ -1268,6 +1308,7 @@ actor TranscriptionCoordinator {
         }
         let prepare = {
             try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage,
+                tinyASRPack: tinyASRPack,
                 progress: progress, progressSnapshot: progressSnapshot, warmup: !ManagedASRModelDownloader.localOnly)
         }
         beginUse(of: backend.speechEngine)
@@ -1309,7 +1350,7 @@ actor TranscriptionCoordinator {
 
     static let releasableEngines = [
         MuesliProASRModel.backendID, "fluid-catalog", "fluidaudio", "parakeet-unified", "whisper", "sensevoice",
-        "nemotron35", "qwen", "cohere", "bodhan", SpeechModelRoles.quillPreviewEngine, "medasr",
+        "nemotron35", "qwen", "cohere", "bodhan", SpeechModelRoles.quillPreviewEngine, "tinyasr", "medasr",
         SpeechModelRoles.localCleanupEngine,
     ]
 
@@ -1422,6 +1463,7 @@ actor TranscriptionCoordinator {
         case SpeechModelRoles.quillPreviewEngine: await quillPreviewTranscriber.shutdown()
         case "whisper": await whisperTranscriber.shutdown()
         case "sensevoice": await senseVoiceTranscriber.shutdown()
+        case "tinyasr": await tinyASR.shutdown()
         case "medasr": await medASRTranscriber.shutdown()
         case "nemotron35": await unloadNemotron35Transcriber()
         default:
@@ -1449,6 +1491,7 @@ actor TranscriptionCoordinator {
     }
 
     private func prepareASR(backend: BackendOption, appleSpeechLanguage: String,
+                            tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
                             progress: ((Double, String?) -> Void)? = nil,
                             progressSnapshot: ModelDownloadProgressHandler? = nil,
                             warmup: Bool = false) async throws {
@@ -1575,6 +1618,9 @@ actor TranscriptionCoordinator {
                     NSLocalizedDescriptionKey: "Qwen3 ASR requires macOS 15 or later.",
                 ])
             }
+        case "tinyasr":
+            try await tinyASR.prepare(pack: tinyASRPack, allowDownload: !ManagedASRModelDownloader.localOnly,
+                progress: progress, progressSnapshot: progressSnapshot)
         case "medasr":
             try await medASRTranscriber.prepare(progress: progress, progressSnapshot: progressSnapshot)
         case "cohere":
@@ -1893,6 +1939,8 @@ actor TranscriptionCoordinator {
         backend: BackendOption,
         canaryPair: String = "en-en",
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         whisperLanguage: WhisperKitLanguage = WhisperKitLanguage.defaultLanguage,
@@ -1958,6 +2006,9 @@ actor TranscriptionCoordinator {
                 url: url,
                 backend: backend, canaryPair: canaryPair,
                 cohereLanguage: cohereLanguage,
+                tinyASRPack: tinyASRPack,
+                tinyASRLanguage: tinyASRLanguage,
+                tinyASRCustomWords: Self.customWordsFromDictionaries(customWords),
                 bodhanLanguage: bodhanLanguage,
                 bodhanOutputMode: bodhanOutputMode,
                 whisperLanguage: whisperLanguage,
@@ -2038,6 +2089,8 @@ actor TranscriptionCoordinator {
         at url: URL,
         backend: BackendOption,
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         whisperLanguage: WhisperKitLanguage = WhisperKitLanguage.defaultLanguage,
@@ -2052,13 +2105,15 @@ actor TranscriptionCoordinator {
             url: url,
             backend: backend,
             cohereLanguage: cohereLanguage,
+            tinyASRPack: tinyASRPack,
+            tinyASRLanguage: tinyASRLanguage,
             bodhanLanguage: bodhanLanguage,
             bodhanOutputMode: bodhanOutputMode,
             whisperLanguage: whisperLanguage,
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
             appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
-            wordTiming: backend.backend == "cohere",
+            wordTiming: backend.backend == "cohere" || backend.backend == "tinyasr",
             convertChineseOutput: false
         ))
     }
@@ -2074,6 +2129,8 @@ actor TranscriptionCoordinator {
         at url: URL,
         backend: BackendOption,
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         whisperLanguage: WhisperKitLanguage = WhisperKitLanguage.defaultLanguage,
@@ -2115,7 +2172,7 @@ actor TranscriptionCoordinator {
         defer { endUse(of: backend.speechEngine) }
         let result = try await MeetingRecordingTranscriber().transcribe(
             url: url,
-            preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend),
+            preserveWordTimes: backend == FluidCatalogModel.lite.option || BackendOption.cohereFamily.contains(backend) || backend == .tinyASR,
             windowSeconds: isBodhan ? MeetingRecordingTranscriber.bodhanWindowSeconds : nil,
             overlapSeconds: isBodhan ? MeetingRecordingTranscriber.bodhanOverlapSeconds : nil,
             quietCuts: isBodhan,
@@ -2126,6 +2183,8 @@ actor TranscriptionCoordinator {
                     at: chunk,
                     backend: backend,
                     cohereLanguage: cohereLanguage,
+                    tinyASRPack: tinyASRPack,
+                    tinyASRLanguage: tinyASRLanguage,
                     bodhanLanguage: bodhanLanguage,
                     bodhanOutputMode: bodhanOutputMode,
                     bodhanLanguagePrior: prior,
@@ -2184,6 +2243,8 @@ actor TranscriptionCoordinator {
         at url: URL,
         backend: BackendOption,
         cohereLanguage: CohereTranscribeLanguage = CohereTranscribeLanguage.defaultLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
         bodhanLanguage: BodhanLanguage = BodhanLanguage.defaultLanguage,
         bodhanOutputMode: BodhanOutputMode = .mixed,
         bodhanLanguagePrior: [String: Float]? = nil,
@@ -2213,6 +2274,8 @@ actor TranscriptionCoordinator {
             url: url,
             backend: backend,
             cohereLanguage: cohereLanguage,
+            tinyASRPack: tinyASRPack,
+            tinyASRLanguage: tinyASRLanguage,
             bodhanLanguage: bodhanLanguage,
             bodhanOutputMode: bodhanOutputMode,
             bodhanLanguagePrior: bodhanLanguagePrior,
@@ -2221,7 +2284,7 @@ actor TranscriptionCoordinator {
             qwen3AsrLanguage: qwen3AsrLanguage,
             parakeetLanguage: parakeetLanguage,
             appleSpeechLanguage: appleSpeechLanguage, nemotronPromptId: nemotronLanguage?.promptId ?? nemotron35Language.promptId,
-            wordTiming: backend.backend == "cohere",
+            wordTiming: backend.backend == "cohere" || backend.backend == "tinyasr",
             convertChineseOutput: false
         ))
     }
@@ -2599,9 +2662,11 @@ actor TranscriptionCoordinator {
         let entries = customWords.compactMap { dict -> CustomWord? in
             guard let word = dict["word"] as? String else { return nil }
             let threshold = dict["matchingThreshold"] as? Double ?? 0.85
-            return CustomWord(word: word, replacement: dict["replacement"] as? String,
-                              matchingThreshold: threshold, aliases: dict["aliases"] as? [String] ?? [],
-                              kind: (dict["kind"] as? String).flatMap(CustomWord.Kind.init(rawValue:)))
+            var entry = CustomWord(word: word, replacement: dict["replacement"] as? String,
+                                   matchingThreshold: threshold, aliases: dict["aliases"] as? [String] ?? [],
+                                   kind: (dict["kind"] as? String).flatMap(CustomWord.Kind.init(rawValue:)))
+            entry.isEnabled = (dict["is_enabled"] as? Bool) ?? (dict["enabled"] as? Bool) ?? true
+            return entry
         }
         guard !entries.isEmpty else { return result }
         let correctedText = CustomWordMatcher.apply(text: result.text, customWords: entries)
@@ -2626,6 +2691,9 @@ actor TranscriptionCoordinator {
         backend: BackendOption,
         canaryPair: String = "en-en",
         cohereLanguage: CohereTranscribeLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
+        tinyASRCustomWords: [CustomWord] = [],
         bodhanLanguage: BodhanLanguage,
         bodhanOutputMode: BodhanOutputMode,
         bodhanLanguagePrior: [String: Float]? = nil,
@@ -2645,13 +2713,14 @@ actor TranscriptionCoordinator {
             case "bodhan", "apple-speech", "nemotron35", "cohere", "gemma4-litert":
                 break // These file adapters prepare within their inference owner.
             default:
-                try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage)
+                try await self.prepareASR(backend: backend, appleSpeechLanguage: appleSpeechLanguage, tinyASRPack: tinyASRPack)
             }
             try Task.checkCancellation()
             #if DEBUG
             if let infer = self.testingASRInference { return try await infer(backend, url) }
             #endif
             return try await self.routePrepared(url: url, backend: backend, canaryPair: canaryPair, cohereLanguage: cohereLanguage,
+                tinyASRPack: tinyASRPack, tinyASRLanguage: tinyASRLanguage, tinyASRCustomWords: tinyASRCustomWords,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 bodhanLanguagePrior: bodhanLanguagePrior, onBodhanLIDScores: onBodhanLIDScores,
                 whisperLanguage: whisperLanguage, qwen3AsrLanguage: qwen3AsrLanguage,
@@ -2669,6 +2738,9 @@ actor TranscriptionCoordinator {
         backend: BackendOption,
         canaryPair: String = "en-en",
         cohereLanguage: CohereTranscribeLanguage,
+        tinyASRPack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        tinyASRLanguage: String? = nil,
+        tinyASRCustomWords: [CustomWord] = [],
         bodhanLanguage: BodhanLanguage,
         bodhanOutputMode: BodhanOutputMode,
         bodhanLanguagePrior: [String: Float]? = nil,
@@ -2705,6 +2777,11 @@ actor TranscriptionCoordinator {
             return try await transcribeWithParakeetUnified(url: url)
         case "qwen":
             return try await transcribeWithQwen3(url: url, language: qwen3AsrLanguage)
+        case "tinyasr":
+            return try await tinyASR.transcribe(
+                url: url, pack: tinyASRPack, language: tinyASRLanguage,
+                customWords: tinyASRCustomWords, wordTiming: wordTiming
+            )
         case "medasr":
             let result = try await medASRTranscriber.transcribe(wavURL: url)
             return SpeechTranscriptionResult(text: result.text, segments: [])
@@ -2807,6 +2884,24 @@ actor TranscriptionCoordinator {
             throw NSError(domain: "Muesli", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Qwen3 ASR requires macOS 15 or later.",
             ])
+        }
+    }
+
+    func unloadTinyASR() async {
+        _ = try? await withModelReservation(for: "tinyasr") {
+            await self.tinyASR.shutdown()
+        }
+    }
+
+    private static func customWordsFromDictionaries(_ entries: [[String: Any]]) -> [CustomWord] {
+        entries.compactMap { dict -> CustomWord? in
+            guard let word = dict["word"] as? String else { return nil }
+            let enabled = (dict["enabled"] as? Bool) ?? (dict["is_enabled"] as? Bool) ?? true
+            let kindRaw = (dict["kind"] as? String) ?? "vocabulary"
+            let kind = CustomWord.Kind(rawValue: kindRaw) ?? .vocabulary
+            var entry = CustomWord(word: word, replacement: dict["replacement"] as? String, kind: kind)
+            entry.isEnabled = enabled
+            return entry
         }
     }
 
@@ -3029,12 +3124,17 @@ extension TranscriptionCoordinator {
                             return try await FeedbackCaptureTranscriptionJob.withActiveWork {
                                 if let inference { return try await inference(window.url, backend, config) }
                                 // Reassert identity after every yield; another flow may have loaded a different model.
+                                let feedbackPack = TinyASRBackend.resolvedInstalledPack(preferred: config.resolvedTinyASRPack)
+                                let feedbackLang = feedbackPack.id == config.resolvedTinyASRPack.id ? config.resolvedTinyASRLanguage : nil
                                 try await self.preloadRequired(backend: backend, includeMeetingHelpers: false,
-                                    appleSpeechLanguage: config.resolvedAppleSpeechLanguage, permitHeld: true)
+                                    appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+                                    tinyASRPack: feedbackPack, permitHeld: true)
                                 try Task.checkCancellation()
                                 if await self.foregroundActivity() { return nil }
                                 return try await self.route(url: window.url, backend: backend, canaryPair: config.canaryPair,
-                                    cohereLanguage: config.resolvedCohereLanguage, bodhanLanguage: config.resolvedBodhanLanguage,
+                                    cohereLanguage: config.resolvedCohereLanguage,
+                                    tinyASRPack: feedbackPack, tinyASRLanguage: feedbackLang,
+                                    bodhanLanguage: config.resolvedBodhanLanguage,
                                     bodhanOutputMode: config.resolvedBodhanOutputMode, whisperLanguage: config.resolvedWhisperLanguage,
                                     qwen3AsrLanguage: config.resolvedQwen3AsrLanguage, parakeetLanguage: config.resolvedParakeetLanguage,
                                     appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
@@ -3076,7 +3176,7 @@ extension TranscriptionCoordinator {
 
 extension CustomWord {
     var runtimeDictionary: [String: Any] {
-        var entry: [String: Any] = ["word": word, "kind": kind.rawValue, "aliases": aliases]
+        var entry: [String: Any] = ["word": word, "kind": kind.rawValue, "aliases": aliases, "is_enabled": isEnabled]
         entry["matchingThreshold"] = matchingThreshold
         entry["replacement"] = replacement
         return entry

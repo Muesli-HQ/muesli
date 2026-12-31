@@ -53,7 +53,7 @@ enum BufferedDictationFinalizer {
     }
 
     static func transcribe(
-        session: BufferedTranscriptionSession?,
+        session: (any LiveTranscriptionSession)?,
         recordedSampleCount: Int?,
         drainTimeout: Duration = .seconds(10),
         onDecision: (String) -> Void = { _ in },

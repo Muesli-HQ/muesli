@@ -1057,7 +1057,7 @@ public final class MuesliController: NSObject {
     private var dictationTranscriptionTask: (id: UUID, task: Task<Void, Never>)?
     private struct BufferedDictationContext {
         let id: UUID
-        let session: BufferedTranscriptionSession
+        let session: any LiveTranscriptionSession
         let target: LiveDictationTextTarget
         let delivery: BufferedDictationPreviewDelivery
         let backend: BackendOption
@@ -1707,6 +1707,7 @@ public final class MuesliController: NSObject {
                         enablePostProcessor: false,
                         includeMeetingHelpers: false,
                         appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                        tinyASRPack: self.config.resolvedTinyASRPack,
                         preserveActiveDictationModels: true
                     )
                 }
@@ -4118,6 +4119,18 @@ public final class MuesliController: NSObject {
         )
     }
 
+    func reprepareActiveTinyASRPackIfInstalled(_ pack: TinyASRPack) {
+        guard selectedBackend == .tinyASR,
+              !selectedDictationProvider.isHosted,
+              TinyASRBackend.isPackInstalled(pack) else { return }
+        let preparation = beginDictationBackendPreparation()
+        let task = Task { [weak self] in
+            guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
+            _ = await self.prepareDictationBackend(.tinyASR, preparation: preparation)
+        }
+        dictationBackendPreparation.track(task, for: preparation)
+    }
+
     @discardableResult
     private func beginDictationBackendPreparation() -> UUID {
         // Clear the previous selection's spinner synchronously, even when the new
@@ -4140,6 +4153,7 @@ public final class MuesliController: NSObject {
                 enablePostProcessor: false,
                 includeMeetingHelpers: false,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+                tinyASRPack: config.resolvedTinyASRPack,
                 progressSnapshot: { [weak self] progress in
                     Task { @MainActor in
                         guard let self, self.dictationBackendPreparation.owns(preparation),
@@ -4232,6 +4246,7 @@ public final class MuesliController: NSObject {
                 enablePostProcessor: false,
                 includeMeetingHelpers: true,
                 appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                tinyASRPack: self.config.resolvedTinyASRPack,
                 preserveActiveDictationModels: true
             )
             await MainActor.run {
@@ -6359,6 +6374,7 @@ public final class MuesliController: NSObject {
             includeMeetingHelpers: onboardingUseCase.includesMeetings,
             meetingHelperTrigger: .onboarding,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+            tinyASRPack: config.resolvedTinyASRPack,
             progress: { value, status in
                 if wasDownloaded,
                    value < 0.85,
@@ -7642,7 +7658,8 @@ public final class MuesliController: NSObject {
                     enablePostProcessor: false,
                     includeMeetingHelpers: false,
                     meetingHelperTrigger: .retranscription,
-                    appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage
+                    appleSpeechLanguage: snapshot.resolvedAppleSpeechLanguage,
+                    tinyASRPack: snapshot.resolvedTinyASRPack
                 )
                 await self.transcriptionCoordinator.preloadMeetingVAD()
                 await self.transcriptionCoordinator.setNemotron35Language(snapshot.resolvedNemotron35Language)
@@ -7653,6 +7670,8 @@ public final class MuesliController: NSObject {
                     at: recordingURL,
                     backend: backend,
                     cohereLanguage: snapshot.resolvedCohereLanguage,
+                    tinyASRPack: snapshot.resolvedTinyASRPack,
+                    tinyASRLanguage: snapshot.resolvedTinyASRLanguage,
                     bodhanLanguage: snapshot.resolvedBodhanLanguage,
                     bodhanOutputMode: snapshot.resolvedBodhanOutputMode,
                     whisperLanguage: snapshot.resolvedWhisperLanguage,
@@ -9748,6 +9767,8 @@ public final class MuesliController: NSObject {
         endDate: Date?,
         previousMeetingNotes: String? = nil
     ) async throws {
+        let tinyASRPack = (meetingCapture?.id == meetingID ? meetingCapture?.session.tinyASRPack : nil)
+            ?? config.resolvedTinyASRPack
         if let capture = storedFeedbackCapture {
             let released = await capture.finishAndReleaseMicrophone()
             try checkMeetingStartStillCurrent(owner)
@@ -9764,7 +9785,8 @@ public final class MuesliController: NSObject {
             enablePostProcessor: false,
             includeMeetingHelpers: true,
             meetingHelperTrigger: .meetingStart,
-            appleSpeechLanguage: config.resolvedAppleSpeechLanguage
+            appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
+            tinyASRPack: tinyASRPack
         )
         try Task.checkCancellation()
         try checkMeetingStartStillCurrent(owner)
@@ -13401,6 +13423,8 @@ public final class MuesliController: NSObject {
                             backend: dictationBackend,
                             canaryPair: self.config.canaryPair,
                             cohereLanguage: configSnapshot.resolvedCohereLanguage,
+                            tinyASRPack: configSnapshot.resolvedTinyASRPack,
+                            tinyASRLanguage: configSnapshot.resolvedTinyASRLanguage,
                             bodhanLanguage: configSnapshot.resolvedBodhanLanguage,
                             bodhanOutputMode: configSnapshot.resolvedBodhanOutputMode,
                             whisperLanguage: configSnapshot.resolvedWhisperLanguage,
@@ -13952,6 +13976,8 @@ public final class MuesliController: NSObject {
                     backend: self.selectedBackend,
                     canaryPair: self.config.canaryPair,
                     cohereLanguage: self.config.resolvedCohereLanguage,
+                    tinyASRPack: self.config.resolvedTinyASRPack,
+                    tinyASRLanguage: self.config.resolvedTinyASRLanguage,
                     bodhanLanguage: self.config.resolvedBodhanLanguage,
                     bodhanOutputMode: self.config.resolvedBodhanOutputMode,
                     whisperLanguage: self.config.resolvedWhisperLanguage,
@@ -14428,8 +14454,9 @@ public final class MuesliController: NSObject {
         let quill: Gemma4LiteRTModel? = config.enableQuilMode && config.quilBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend
             ? Gemma4LiteRTModel.resolved(config.quilModel) : nil
         // Cloud ASR does not require a local recognizer to be loaded.
+        let tinyASRSuffix = selectedBackend == .tinyASR ? ":\(config.resolvedTinyASRPack.id)" : ""
         let localASRKey = forQuill && !selectedDictationProvider.isHosted && !directQuill && selectedBackend.backend != "gemma4-litert"
-            ? "quill-asr:\(selectedBackend.backend):\(selectedBackend.model):\(config.resolvedAppleSpeechLanguage)" : nil
+            ? "quill-asr:\(selectedBackend.backend):\(selectedBackend.model):\(config.resolvedAppleSpeechLanguage)\(tinyASRSuffix)" : nil
         let localCleanup = LocalCleanupPreparationPolicy.option(
             enabled: externalCleanup && selectedPostProcessorBackend == .local,
             forQuill: forQuill, isHosted: selectedDictationProvider.isHosted,
@@ -14449,6 +14476,7 @@ public final class MuesliController: NSObject {
         if plan.isEmpty { indicator.hideLoading(restoreIdlePresentation: !forQuill) }
         let localBackend = selectedBackend
         let appleSpeechLanguage = config.resolvedAppleSpeechLanguage
+        let tinyASRPack = config.resolvedTinyASRPack
         let cleanupOption = cachedCleanupOption()
         let cleanupConfig = config
         let activity = indicator.activityRevision
@@ -14464,7 +14492,8 @@ public final class MuesliController: NSObject {
             if plan.additionalPreparationKey != nil {
                 try await self.transcriptionCoordinator.preloadRequired(
                     backend: localBackend, enablePostProcessor: false, includeMeetingHelpers: false,
-                    appleSpeechLanguage: appleSpeechLanguage)
+                    appleSpeechLanguage: appleSpeechLanguage,
+                    tinyASRPack: tinyASRPack)
                 try Task.checkCancellation()
             }
             if plan.localCleanupKey != nil, let cleanupOption {
@@ -15351,6 +15380,9 @@ public final class MuesliController: NSObject {
         let bodhanLanguage = config.resolvedBodhanLanguage
         let bodhanOutputMode = config.resolvedBodhanOutputMode
         let cohereLanguage = config.resolvedCohereLanguage
+        let tinyASRPack = config.resolvedTinyASRPack
+        let tinyASRLanguage = config.resolvedTinyASRLanguage
+        let tinyASRCustomWords = config.customWords
         guard let captureApplication = NSWorkspace.shared.frontmostApplication else { return }
         let pendingAudio = BufferedDictationCaptureAudio()
         let family = backend.bufferedLiveAnalyticsRoute
@@ -15382,6 +15414,8 @@ public final class MuesliController: NSObject {
                 whisperLanguage: whisperLanguage, parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 cohereLanguage: cohereLanguage,
+                tinyASRPack: tinyASRPack, tinyASRLanguage: tinyASRLanguage,
+                tinyASRCustomWords: tinyASRCustomWords,
                 pendingAudio: pendingAudio, previewTrace: previewTrace)
         }
     }
@@ -15390,6 +15424,7 @@ public final class MuesliController: NSObject {
         backend: BackendOption, whisperLanguage: WhisperKitLanguage, parakeetLanguage: ParakeetLanguage,
         bodhanLanguage: BodhanLanguage, bodhanOutputMode: BodhanOutputMode,
         cohereLanguage: CohereTranscribeLanguage,
+        tinyASRPack: TinyASRPack, tinyASRLanguage: String?, tinyASRCustomWords: [CustomWord],
         pendingAudio: BufferedDictationCaptureAudio, previewTrace: DictationLatencyTraceToken?) {
         target.onSuspended = { [weak self] in
             guard let self, self.bufferedDictationContext?.id == id else { return }
@@ -15470,6 +15505,9 @@ public final class MuesliController: NSObject {
                 parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 cohereLanguage: cohereLanguage,
+                tinyASRPack: tinyASRPack,
+                tinyASRLanguage: tinyASRLanguage,
+                tinyASRCustomWords: tinyASRCustomWords,
                 onUpdate: { [weak self] update in
                     Task { @MainActor [weak self] in
                         guard let self, let current = self.bufferedDictationContext,
@@ -16850,7 +16888,8 @@ public final class MuesliController: NSObject {
                             backend: fallbackBackend,
                             enablePostProcessor: false,
                             includeMeetingHelpers: false,
-                            appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage
+                            appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
+                            tinyASRPack: self.config.resolvedTinyASRPack
                         )
                         let ppOption = self.runtimePostProcessorOption()
                         await self.configureTranscriptCleanupForRuntime(option: ppOption)
@@ -16859,6 +16898,8 @@ public final class MuesliController: NSObject {
                             backend: fallbackBackend,
                             canaryPair: self.config.canaryPair,
                             cohereLanguage: transcriptionLanguage,
+                            tinyASRPack: self.config.resolvedTinyASRPack,
+                            tinyASRLanguage: self.config.resolvedTinyASRLanguage,
                             bodhanLanguage: bodhanTranscriptionLanguage,
                             bodhanOutputMode: bodhanTranscriptionOutputMode,
                             whisperLanguage: whisperTranscriptionLanguage,
@@ -16906,6 +16947,8 @@ public final class MuesliController: NSObject {
                                 backend: transcriptionBackend,
                                 canaryPair: self.config.canaryPair,
                                 cohereLanguage: transcriptionLanguage,
+                                tinyASRPack: self.config.resolvedTinyASRPack,
+                                tinyASRLanguage: self.config.resolvedTinyASRLanguage,
                                 bodhanLanguage: bodhanTranscriptionLanguage,
                                 bodhanOutputMode: bodhanTranscriptionOutputMode,
                                 whisperLanguage: whisperTranscriptionLanguage,
@@ -17400,7 +17443,8 @@ public final class MuesliController: NSObject {
                     try Task.checkCancellation()
                     try await self.transcriptionCoordinator.preloadRequired(
                         backend: backend, enablePostProcessor: false, includeMeetingHelpers: false,
-                        appleSpeechLanguage: settings.resolvedAppleSpeechLanguage
+                        appleSpeechLanguage: settings.resolvedAppleSpeechLanguage,
+                        tinyASRPack: settings.resolvedTinyASRPack
                     )
                     try Task.checkCancellation()
                     await self.configureTranscriptCleanupForRuntime(option: ppOption)
@@ -17408,6 +17452,8 @@ public final class MuesliController: NSObject {
                         at: audio, backend: backend,
                         canaryPair: self.config.canaryPair,
                         cohereLanguage: settings.resolvedCohereLanguage,
+                        tinyASRPack: settings.resolvedTinyASRPack,
+                        tinyASRLanguage: settings.resolvedTinyASRLanguage,
                         bodhanLanguage: settings.resolvedBodhanLanguage,
                         bodhanOutputMode: settings.resolvedBodhanOutputMode,
                         whisperLanguage: settings.resolvedWhisperLanguage,
