@@ -65,13 +65,25 @@ struct BufferedTranscriptionUpdate: Sendable, Equatable {
     }
 }
 
+protocol LiveTranscriptionSession: AnyObject, Sendable {
+    var diagnostics: BufferedTranscriptionSession.Diagnostics { get }
+    var currentTranscript: String { get }
+    var knownReuseFallbackReason: BufferedTranscriptionSession.ReuseFallbackReason? { get }
+    var reuseDiagnostics: BufferedTranscriptionSession.ReuseDiagnostics { get }
+    func bodhanMeasurement(for text: String) -> BodhanWBCSMeasurement?
+    func enqueue(_ samples: [Float])
+    func cancel()
+    func finish() async
+    func finishForReuse() async -> BufferedTranscriptionSession.ReuseResult
+}
+
 /// Buffered previews supply final text after validated ownership and complete
 /// audio coverage. Confidence is diagnostic; structural failures retain partial
 /// text and the recording for explicit recovery.
 /// Audio capture never waits for inference. There is one decoder in flight and
 /// new arrivals coalesce into the next snapshot. Audio-time ownership, rather
 /// than matching strings, preserves deliberately repeated words at rollovers.
-final class BufferedTranscriptionSession: @unchecked Sendable {
+final class BufferedTranscriptionSession: LiveTranscriptionSession, @unchecked Sendable {
     struct Diagnostics: Sendable {
         let receivedSamples: Int
         let decodeCount: Int

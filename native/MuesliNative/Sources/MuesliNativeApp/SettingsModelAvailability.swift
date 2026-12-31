@@ -18,7 +18,10 @@ struct SettingsModelAvailability: Equatable, Sendable {
     var localPlannerIDs: Set<String> = []
 
     func contains(_ option: BackendOption) -> Bool {
-        backendIDs.contains(option.backend + ":" + option.model)
+        if option == .tinyASR && !downloadedTinyASRPackIDs.isEmpty {
+            return true
+        }
+        return backendIDs.contains(option.backend + ":" + option.model)
     }
 
     static func scan(claudeCodePath: String) -> Self {

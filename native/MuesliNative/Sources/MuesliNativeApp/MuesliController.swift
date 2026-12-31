@@ -1056,7 +1056,7 @@ public final class MuesliController: NSObject {
     private var dictationTranscriptionTask: (id: UUID, task: Task<Void, Never>)?
     private struct BufferedDictationContext {
         let id: UUID
-        let session: BufferedTranscriptionSession
+        let session: any LiveTranscriptionSession
         let target: LiveDictationTextTarget
         let delivery: BufferedDictationPreviewDelivery
         let backend: BackendOption
@@ -9753,6 +9753,8 @@ public final class MuesliController: NSObject {
         endDate: Date?,
         previousMeetingNotes: String? = nil
     ) async throws {
+        let tinyASRPack = (meetingCapture?.id == meetingID ? meetingCapture?.session.tinyASRPack : nil)
+            ?? config.resolvedTinyASRPack
         if let capture = storedFeedbackCapture {
             let released = await capture.finishAndReleaseMicrophone()
             try checkMeetingStartStillCurrent(owner)
@@ -9770,7 +9772,7 @@ public final class MuesliController: NSObject {
             includeMeetingHelpers: true,
             meetingHelperTrigger: .meetingStart,
             appleSpeechLanguage: config.resolvedAppleSpeechLanguage,
-            tinyASRPack: config.resolvedTinyASRPack
+            tinyASRPack: tinyASRPack
         )
         try Task.checkCancellation()
         try checkMeetingStartStillCurrent(owner)

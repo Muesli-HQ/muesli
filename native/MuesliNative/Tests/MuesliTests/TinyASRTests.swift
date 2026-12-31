@@ -109,8 +109,15 @@ struct TinyASRTests {
         #expect(segments.map(\.text).joined(separator: " ") == "Hello, world. Next")
 
         let cjkSegments = TinyASRBackend.speechWordSegments(from: open + tail)
-        #expect(cjkSegments.map(\.text) == ["你好！"])
-        #expect(cjkSegments.allSatisfy { $0.isCompleteWord })
+        #expect(cjkSegments.map(\.text) == ["你", "好！"])
+        #expect(cjkSegments.allSatisfy { !$0.isCompleteWord })
+        let cjkTimed = MeetingRecordingTranscriber.timedWords(for: "你好！", in: cjkSegments, offset: 10.0)
+        #expect(cjkTimed?.count == 2)
+        #expect(cjkTimed?.first?.text == "你")
+        #expect(cjkTimed?.first?.start == 12.0)
+        #expect(cjkTimed?.last?.text == "好！")
+        #expect(cjkTimed?.last?.start == 12.1)
+        #expect(cjkTimed?.last?.end == 12.3)
 
         let meetingInput = SpeechTranscriptionResult(
             text: segments.map(\.text).joined(separator: " "),
@@ -241,6 +248,65 @@ struct TinyASRTests {
         try tampered.write(to: tempDir.appendingPathComponent(payloads[0].0))
         #expect(TinyASRBackend.isInstalled(in: tempDir, expectedFiles: expected))
         #expect(!TinyASRBackend.verifyUnpackedIntegrity(in: tempDir, expectedFiles: expected))
+
+        // Duplicate receipt entries must be rejected instead of trapping.
+        let duplicateReceipt = TinyASRBackend.UnpackedManifest(
+            revision: TinyASRPackCatalog.revision,
+            files: [manifest.files[0], manifest.files[0]]
+        )
+        let dupData = try JSONEncoder().encode(duplicateReceipt)
+        try dupData.write(to: tempDir.appendingPathComponent(TinyASRBackend.unpackedReceiptName), options: .atomic)
+        #expect(!TinyASRBackend.isInstalled(in: tempDir, expectedFiles: expected))
+        #expect(!TinyASRBackend.verifyUnpackedIntegrity(in: tempDir, expectedFiles: expected))
+    }
+
+    @Test func normalizesSyntheticTrailingEllipsisOnFinalizedText() {
+        #expect(TinyASRBackend.normalizeFinalEllipsis("The size is...", language: "en") == "The size is.")
+        #expect(TinyASRBackend.normalizeFinalEllipsis("你好...", language: "zh-Hans") == "你好。")
+        #expect(TinyASRBackend.normalizeFinalEllipsis("Hello...", language: "km") == "Hello")
+        #expect(TinyASRBackend.normalizeFinalEllipsis("Hello?", language: "en") == "Hello?")
+        #expect(TinyASRBackend.normalizeFinalEllipsis("Wait…", language: "en") == "Wait…")
+        #expect(TinyASRBackend.normalizeFinalEllipsis("...", language: "en") == "...")
+        #expect(TinyASRBackend.normalizeFinalEllipsis("foo....", language: "en") == "foo....")
+    }
+
+    @Test func availabilityContainsTinyASRWhenAnyPackIsDownloaded() {
+        let availability = SettingsModelAvailability(downloadedTinyASRPackIDs: ["zh"])
+        #expect(availability.contains(.tinyASR))
+        #expect(!SettingsModelAvailability().contains(.tinyASR))
+    }
+
+    @Test func nativeStreamingSessionHandlesEmptyFinishAndOverrunAndCancellation() async {
+        let emptySession = TinyASRNativeStreamingSession(
+            openSession: { throw TinyASRError.invalidState("should not open for empty audio") },
+            onUpdate: { _ in },
+            onFailure: { _ in }
+        )
+        let emptyResult = await emptySession.finishForReuse()
+        #expect(emptyResult.canReuse)
+        #expect(emptyResult.text.isEmpty)
+
+        var sawFailure = false
+        let failedSession = TinyASRNativeStreamingSession(
+            openSession: { throw TinyASRError.invalidState("boom") },
+            onUpdate: { _ in },
+            onFailure: { _ in sawFailure = true }
+        )
+        failedSession.enqueue([Float](repeating: 0, count: TinyASRNativeStreamingSession.chunkSamples))
+        let failedResult = await failedSession.finishForReuse()
+        #expect(!failedResult.canReuse)
+        #expect(failedResult.fallbackReason == .transcriptionFailed)
+        #expect(sawFailure)
+
+        let cancelledSession = TinyASRNativeStreamingSession(
+            openSession: { throw TinyASRError.invalidState("should cancel before opening") },
+            onUpdate: { _ in },
+            onFailure: { _ in }
+        )
+        cancelledSession.cancel()
+        let cancelledResult = await cancelledSession.finishForReuse()
+        #expect(!cancelledResult.canReuse)
+        #expect(cancelledResult.fallbackReason == .cancelled)
     }
 
     @Test func rejectsCorruptModelFilesWithoutCrashing() throws {

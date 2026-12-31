@@ -636,6 +636,12 @@ public final class TinyASRStreamingSession: @unchecked Sendable {
         return currentLanguage
     }
 
+    public var isLanguageLocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return autoDetectLocked
+    }
+
     public var currentText: String {
         lock.lock()
         defer { lock.unlock() }

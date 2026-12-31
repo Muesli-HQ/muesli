@@ -64,6 +64,7 @@ struct ModelsView: View {
     @State private var matchingModels: [ModelLanguageSearchResult] = []
     @State private var supportedAppleSpeechLanguages: [AppleSpeechLanguageOption] = []
     @State private var modelToDelete: BackendOption?
+    @State private var tinyASRPackToDelete: TinyASRPack?
     @State private var selectedNemotronModel: String
     @State private var selectedParakeetModel: String
     @State private var shownTinyASRPackID: String
@@ -251,20 +252,28 @@ struct ModelsView: View {
             "Delete \"\(modelToDelete?.label ?? "")\"?",
             isPresented: Binding(
                 get: { modelToDelete != nil },
-                set: { if !$0 { modelToDelete = nil } }
+                set: {
+                    if !$0 {
+                        modelToDelete = nil
+                        tinyASRPackToDelete = nil
+                    }
+                }
             )
         ) {
             Button("Cancel", role: .cancel) {
                 modelToDelete = nil
+                tinyASRPackToDelete = nil
             }
             Button("Delete", role: .destructive) {
                 guard let option = modelToDelete else { return }
-                deleteModel(option)
+                let pack = tinyASRPackToDelete
                 modelToDelete = nil
+                tinyASRPackToDelete = nil
+                deleteModel(option, tinyASRPack: pack)
             }
         } message: {
             Text(modelToDelete == .tinyASR
-                 ? "The \"\(shownTinyASRPack.title)\" TinyASR pack will be removed from this Mac. If no other TinyASR packs remain, shared helper files are removed too."
+                 ? "The \"\((tinyASRPackToDelete ?? shownTinyASRPack).title)\" TinyASR pack will be removed from this Mac. If no other TinyASR packs remain, shared helper files are removed too."
                  : "The downloaded model files will be removed from this Mac. You can download the model again later.")
         }
         .alert(
@@ -1844,6 +1853,7 @@ struct ModelsView: View {
         availableUpdate: DictationModelRelease? = nil,
         activationDisabledReason: String? = nil,
         incompatibilityReason: String? = nil,
+        tinyASRPackForCard: TinyASRPack? = nil,
         onSetActive: (() -> Void)? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
@@ -1881,6 +1891,7 @@ struct ModelsView: View {
 
                     if !option.isSystemManaged {
                         modelDeleteButton("Delete \(option.label)") {
+                            tinyASRPackToDelete = option == .tinyASR ? (tinyASRPackForCard ?? shownTinyASRPack) : nil
                             modelToDelete = option
                         }
                         .disabled(!controller.canModifyModelFiles)
@@ -2308,6 +2319,7 @@ struct ModelsView: View {
                 availableUpdate: availableDictationUpdate,
                 activationDisabledReason: activationDisabledReason,
                 incompatibilityReason: incompatibilityReason,
+                tinyASRPackForCard: option == .tinyASR ? effectiveTinyASRPack : nil,
                 onSetActive: onSetActive
             )
         }
@@ -2673,6 +2685,7 @@ struct ModelsView: View {
                         if option == .tinyASR {
                             appState.modelLibrary.downloadingTinyASRPackID = nil
                             appState.settingsModelAvailability.downloadedTinyASRPackIDs.insert(tinyASRPackSnapshot.id)
+                            appState.settingsModelAvailability.backendIDs.insert(option.backend + ":" + option.model)
                         }
                         downloadProgress.removeValue(forKey: option.model)
                         downloadMessages.removeValue(forKey: option.model)
@@ -2882,7 +2895,7 @@ struct ModelsView: View {
         }
     }
 
-    private func deleteModel(_ option: BackendOption) {
+    private func deleteModel(_ option: BackendOption, tinyASRPack: TinyASRPack? = nil) {
         guard let mutation = controller.beginModelFileOperation(.deleting, modelID: option.model) else { return }
         if option == .nemotron35Multilingual,
            appState.config.resolvedMeetingLiveCaptionBackend == .nemotron35 {
@@ -2892,7 +2905,7 @@ struct ModelsView: View {
            appState.config.postProcessorGemmaModel == option.model {
             controller.selectPostProcessorBackend(.local)
         }
-        let packToDelete = option == .tinyASR ? shownTinyASRPack : nil
+        let packToDelete = option == .tinyASR ? (tinyASRPack ?? shownTinyASRPack) : nil
         let remainingTinyASRPackIDs: Set<String>
         if let packToDelete {
             remainingTinyASRPackIDs = appState.settingsModelAvailability.downloadedTinyASRPackIDs.subtracting([packToDelete.id])
@@ -2946,6 +2959,7 @@ struct ModelsView: View {
                         appState.settingsModelAvailability.downloadedTinyASRPackIDs.remove(packToDelete.id)
                         if remainingAfterDelete.isEmpty {
                             downloadedModels.remove(option.model)
+                            appState.settingsModelAvailability.backendIDs.remove(option.backend + ":" + option.model)
                             if appState.selectedMeetingTranscriptionBackend == option {
                                 controller.refreshMeetingTranscriptionSelectionForAvailability()
                             }

@@ -290,7 +290,7 @@ actor TranscriptionCoordinator {
         onUpdate: @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void,
         onDiagnostic: @escaping @Sendable (String) -> Void = { _ in }
-    ) throws -> BufferedTranscriptionSession {
+    ) throws -> any LiveTranscriptionSession {
         guard backend.supportsBufferedLiveTranscription else {
             throw NSError(domain: "MuesliBufferedTranscription", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Live previews require a supported local transcription model."])
@@ -314,17 +314,20 @@ actor TranscriptionCoordinator {
         }
         if backend.backend == "tinyasr" {
             let transcriber = tinyASR
-            return BufferedTranscriptionSession(decode: counted { samples in
-                try await transcriber.preview(
-                    samples: samples, pack: tinyASRPack, language: tinyASRLanguage,
-                    customWords: tinyASRCustomWords, timed: true
-                )
-            }, decodeWithoutTimings: counted { samples in
-                try await transcriber.preview(
-                    samples: samples, pack: tinyASRPack, language: tinyASRLanguage,
-                    customWords: tinyASRCustomWords, timed: false
-                ).text
-            }, onUpdate: onUpdate, onFailure: onFailure, onDiagnostic: onDiagnostic)
+            return TinyASRNativeStreamingSession(
+                openSession: {
+                    try await self.using(backend.speechEngine) {
+                        try await transcriber.makeStreamingSession(
+                            pack: tinyASRPack,
+                            language: tinyASRLanguage,
+                            customWords: tinyASRCustomWords
+                        )
+                    }
+                },
+                onUpdate: onUpdate,
+                onFailure: onFailure,
+                onDiagnostic: onDiagnostic
+            )
         }
         if backend.backend == "medasr" {
             let transcriber = medASRTranscriber
@@ -413,7 +416,7 @@ actor TranscriptionCoordinator {
         directAudio: Bool, onUpdate: @escaping @Sendable (BufferedTranscriptionUpdate) -> Void,
         onFailure: @escaping @Sendable (Error) -> Void) throws -> QuillQuestionRecognition {
         let preparation = QuillRecognitionPreparation()
-        let session: BufferedTranscriptionSession?
+        let session: (any LiveTranscriptionSession)?
         if backend.supportsBufferedLiveTranscription {
             session = try makeBufferedTranscriptionSession(backend: backend,
                 whisperLanguage: config.resolvedWhisperLanguage, parakeetLanguage: config.resolvedParakeetLanguage,

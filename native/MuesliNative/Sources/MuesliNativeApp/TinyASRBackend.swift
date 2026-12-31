@@ -145,10 +145,10 @@ actor TinyASRBackend {
         fileManager: FileManager = .default
     ) -> Bool {
         guard let manifest = readReceipt(in: directory, fileManager: fileManager),
-              manifest.revision == revision else {
+              manifest.revision == revision,
+              let byName = uniqueReceiptFiles(manifest.files) else {
             return false
         }
-        let byName = Dictionary(uniqueKeysWithValues: manifest.files.map { ($0.name, $0) })
         return expectedFiles.allSatisfy { name in
             guard let record = byName[name], record.size > 0, !record.sha256.isEmpty else {
                 return false
@@ -266,10 +266,10 @@ actor TinyASRBackend {
         fileManager: FileManager = .default
     ) -> Bool {
         guard let manifest = readReceipt(in: directory, fileManager: fileManager),
-              manifest.revision == revision else {
+              manifest.revision == revision,
+              let byName = uniqueReceiptFiles(manifest.files) else {
             return false
         }
-        let byName = Dictionary(uniqueKeysWithValues: manifest.files.map { ($0.name, $0) })
         return expectedFiles.allSatisfy { name in
             guard let record = byName[name], record.size > 0, !record.sha256.isEmpty else {
                 return false
@@ -427,6 +427,46 @@ actor TinyASRBackend {
         )
     }
 
+    /// Replaces TinyASR's synthetic end-of-turn ASCII `"..."` (emitted by `close(w, false, lang)`
+    /// when audio stops without trailing silence) with the language's period on finalized utterances.
+    static func normalizeFinalEllipsis(_ text: String, language: String? = nil) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("..."), !trimmed.hasSuffix("....") else {
+            return text
+        }
+        let stem = String(trimmed.dropLast(3))
+        guard let lastChar = stem.last, lastChar.isLetter || lastChar.isNumber else {
+            return text
+        }
+        if let lang = language?.lowercased(), lang.hasPrefix("km") {
+            return stem
+        }
+        let isCJKLanguage = language.map {
+            let lower = $0.lowercased()
+            return lower.hasPrefix("zh") || lower.hasPrefix("ja")
+        } ?? false
+        let lastIsCJKScalar = stem.unicodeScalars.last.map { scalar in
+            scalar.properties.isIdeographic || (0x3040...0x30FF).contains(scalar.value)
+        } ?? false
+        return stem + ((isCJKLanguage || lastIsCJKScalar) ? "。" : ".")
+    }
+
+    func makeStreamingSession(
+        pack: TinyASRPack = TinyASRPackCatalog.defaultPack,
+        language: String? = nil,
+        customWords: [CustomWord] = []
+    ) async throws -> TinyASRStreamingSession {
+        try Task.checkCancellation()
+        if runtime == nil || loadedPackID != pack.id {
+            try await prepare(pack: pack, allowDownload: false)
+        }
+        guard let runtime else { throw CocoaError(.fileReadUnknown) }
+
+        let override = Self.resolveLanguageOverride(language, for: pack)
+        let context = TinyASRContextBuilder.context(from: customWords)
+        return try runtime.makeStreamingSession(language: override, context: context)
+    }
+
     func transcribe(
         url: URL,
         pack: TinyASRPack = TinyASRPackCatalog.defaultPack,
@@ -451,21 +491,40 @@ actor TinyASRBackend {
         )
         try Task.checkCancellation()
 
-        let words = Self.speechWordSegments(from: transcription.words)
+        var words = Self.speechWordSegments(from: transcription.words)
+        if let lastIndex = words.indices.last {
+            let normalizedLast = Self.normalizeFinalEllipsis(words[lastIndex].text, language: transcription.language)
+            if normalizedLast != words[lastIndex].text {
+                let last = words[lastIndex]
+                words[lastIndex] = SpeechSegment(
+                    start: last.start,
+                    end: last.end,
+                    text: normalizedLast,
+                    isCompleteWord: last.isCompleteWord
+                )
+            }
+        }
+        let normalizedText = Self.normalizeFinalEllipsis(transcription.text, language: transcription.language)
         if wordTiming && !words.isEmpty {
-            let text = words.map(\.text).joined(separator: " ")
+            let text: String
+            if words.allSatisfy(\.isCompleteWord) {
+                text = words.map(\.text).joined(separator: " ")
+            } else {
+                text = normalizedText
+                    .replacingOccurrences(of: "\n\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+            }
             return SpeechTranscriptionResult(text: text, segments: words, words: words)
         }
-        let text = transcription.text
         let segments: [SpeechSegment]
-        if text.isEmpty {
+        if normalizedText.isEmpty {
             segments = []
         } else if !words.isEmpty {
             segments = words
         } else {
-            segments = [SpeechSegment(start: 0, end: 0, text: text)]
+            segments = [SpeechSegment(start: 0, end: 0, text: normalizedText)]
         }
-        return SpeechTranscriptionResult(text: text, segments: segments, words: words)
+        return SpeechTranscriptionResult(text: normalizedText, segments: segments, words: words)
     }
 
     func shutdown() {
@@ -473,9 +532,11 @@ actor TinyASRBackend {
         loadedPackID = nil
     }
 
-    /// Converts TinyASR word tokens into complete-word `SpeechSegment` records with no leading
-    /// whitespace, merging `join` tokens (punctuation/subwords/CJK joins) onto the preceding word
-    /// so `words.map(\.text).joined(separator: " ")` matches meeting cleanup contracts.
+    /// Converts TinyASR word tokens into timed `SpeechSegment` records with no leading
+    /// whitespace. Standalone punctuation with `join == true` attaches to the preceding unit;
+    /// non-punctuation joined units (CJK characters / Khmer syllables) stay as separate timed
+    /// segments with `isCompleteWord: false` so speaker changes inside joined text are preserved
+    /// without inserting spurious spaces.
     static func speechWordSegments(from words: [TinyASRWord]) -> [SpeechSegment] {
         var result: [SpeechSegment] = []
         result.reserveCapacity(words.count)
@@ -493,12 +554,27 @@ actor TinyASRBackend {
                 continue
             }
             if word.join, !previousEndedWithNewline, let last = result.popLast() {
-                result.append(SpeechSegment(
-                    start: last.start,
-                    end: max(last.end, word.end),
-                    text: last.text + trimmed,
-                    isCompleteWord: true
-                ))
+                if trimmed.allSatisfy(\.isPunctuation) {
+                    result.append(SpeechSegment(
+                        start: last.start,
+                        end: max(last.end, word.end),
+                        text: last.text + trimmed,
+                        isCompleteWord: last.isCompleteWord
+                    ))
+                } else {
+                    result.append(SpeechSegment(
+                        start: last.start,
+                        end: last.end,
+                        text: last.text,
+                        isCompleteWord: false
+                    ))
+                    result.append(SpeechSegment(
+                        start: word.start,
+                        end: max(word.start, word.end),
+                        text: trimmed,
+                        isCompleteWord: false
+                    ))
+                }
             } else {
                 result.append(SpeechSegment(
                     start: word.start,
@@ -508,6 +584,18 @@ actor TinyASRBackend {
                 ))
             }
             previousEndedWithNewline = word.text.hasSuffix("\n")
+        }
+        return result
+    }
+
+    private static func uniqueReceiptFiles(_ files: [UnpackedFile]) -> [String: UnpackedFile]? {
+        var result: [String: UnpackedFile] = [:]
+        result.reserveCapacity(files.count)
+        for file in files {
+            if result[file.name] != nil {
+                return nil
+            }
+            result[file.name] = file
         }
         return result
     }
