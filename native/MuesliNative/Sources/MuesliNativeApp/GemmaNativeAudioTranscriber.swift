@@ -584,11 +584,20 @@ actor GemmaNativeAudioTranscriber {
             let guarded = MuesliCleanupV2Prompt.guardResult(result.raw, input: text, generationCompleted: result.completed)
             return (guarded.text, result.raw, result.seconds, guarded.didFallback)
         }
-        let cleaned = try Self.validatedCleanupOutput(result.raw, completed: result.completed, input: text, model: model, asrBackend: asrBackend)
+        let preserveLength = model == .medGemma2
+            || TranscriptCleanupPrompts.isBuiltInDefaultPrompt(systemPrompt)
+        let cleaned = try Self.validatedCleanupOutput(
+            result.raw,
+            completed: result.completed,
+            input: text,
+            model: model,
+            asrBackend: asrBackend,
+            preserveLength: preserveLength
+        )
         return (cleaned, result.raw, result.seconds, false)
     }
 
-    static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil) throws -> String {
+    static func validatedCleanupOutput(_ raw: String, completed: Bool, input: String, model: Gemma4LiteRTModel, asrBackend: BackendOption? = nil, preserveLength: Bool = true) throws -> String {
         try validateCompletion(raw, completed: completed)
         if model == .medGemma2, raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            Qwen3DeletionCueDetector.isFullRetraction(input) {
@@ -601,7 +610,11 @@ actor GemmaNativeAudioTranscriber {
             headings = .remove
         }
         let cleaned = TranscriptCleanupClient.cleanOutput(raw, headings: headings)
-        guard !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: input) else {
+        guard !Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+            cleaned: cleaned,
+            input: input,
+            preserveLength: preserveLength
+        ) else {
             throw GemmaNativeAudioError.invalidResponse
         }
         return cleaned

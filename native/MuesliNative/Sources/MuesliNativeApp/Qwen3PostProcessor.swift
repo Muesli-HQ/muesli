@@ -27,10 +27,40 @@ enum Qwen3DeletionCueDetector {
     private static let deletionCues: [String] = [
         "scratch that", "delete that", "forget that", "never mind",
     ]
+    private static let retractionCommandPattern = try! NSRegularExpression(
+        pattern: #"(?i)(?:^|[.!?,;:\n—–]\s*)(?:(?:actually|no|wait|oh|sorry|uh+|um+)[,\s]+)*\b(?:scratch that|delete that|forget that|never\s*mind|start over|cancel that|disregard that|erase that|scrap that)\b(?:$|[.!?,;:\n—–])"#
+    )
+    private static let fillerPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:um+|uh+|er+m?|ah+|hm+|mm+|you know|i mean|sort of|kind of|basically|literally|like)\b[,\s]*"#
+    )
 
     static func containsDeletionCue(_ text: String) -> Bool {
         let lower = text.lowercased()
         return deletionCues.contains { lower.contains($0) }
+    }
+
+    /// Returns true only when an explicit command-boundary retraction cue covers
+    /// the dropped prefix (either occurring in the latter half of the input or
+    /// leaving a surviving tail comparable to `outputLength`).
+    static func containsWholeTranscriptRetractionCue(_ text: String, outputLength: Int) -> Bool {
+        let nsText = text as NSString
+        guard nsText.length > 0 else { return false }
+        let matches = retractionCommandPattern.matches(
+            in: text,
+            range: NSRange(location: 0, length: nsText.length)
+        )
+        guard let last = matches.last else { return false }
+        let tailLength = nsText.length - NSMaxRange(last.range)
+        return last.range.location * 100 >= nsText.length * 45
+            || tailLength <= max(outputLength * 2 + 40, 80)
+    }
+
+    static func stripRemovableFillers(_ text: String) -> String {
+        let range = NSRange(text.startIndex..., in: text)
+        let withoutFillers = fillerPattern.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+        return withoutFillers
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // An empty generation supplies no surviving text to verify. Only honor a standalone
@@ -173,7 +203,11 @@ enum Qwen3PostProcessorOutputCleaner {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func shouldFallbackToInput(cleaned: String, input: String) -> Bool {
+    static func shouldFallbackToInput(
+        cleaned: String,
+        input: String,
+        preserveLength: Bool = true
+    ) -> Bool {
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
 
@@ -196,6 +230,10 @@ enum Qwen3PostProcessorOutputCleaner {
             return true
         }
 
+        if preserveLength && isSevereTruncation(cleaned: trimmed, input: input) {
+            return true
+        }
+
         let inputLength = max(input.trimmingCharacters(in: .whitespacesAndNewlines).count, 1)
         // Cleanup should usually compress text. Treat expansion as a hallucination signal,
         // with a lower absolute floor for short dictations.
@@ -207,6 +245,56 @@ enum Qwen3PostProcessorOutputCleaner {
             return expansion > 2.5 && trimmed.count > 150
         }
         return expansion > 2.0 && trimmed.count > 200
+    }
+
+    private static let spreadsheetFormulaCall = try! NSRegularExpression(
+        pattern: #"(?i)(?:^|\s)=[A-Za-z_][A-Za-z0-9_.]*\("#
+    )
+
+    /// Detects catastrophic paragraph collapse (observed on long cross-30s late-edit
+    /// dictations where Qwen 3.5 reduced a ~600-char paragraph to a single 6–10 word
+    /// sentence). Triggers when, after stripping removable conversational fillers,
+    /// the input is at least 300 characters, at least 220 characters are dropped, and
+    /// output retention falls below 25%. Allows whole-transcript retraction commands
+    /// and symbolic expressions (formulas, regexes, code, URLs/paths/identifiers).
+    static func isSevereTruncation(cleaned: String, input: String) -> Bool {
+        let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOutput = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveInput = Qwen3DeletionCueDetector.stripRemovableFillers(trimmedInput)
+        let inputLength = effectiveInput.count
+        guard inputLength >= 300,
+              !Qwen3DeletionCueDetector.containsWholeTranscriptRetractionCue(
+                  trimmedInput,
+                  outputLength: trimmedOutput.count
+              ),
+              !isSymbolicExpression(trimmedOutput) else {
+            return false
+        }
+        let droppedChars = inputLength - trimmedOutput.count
+        let retention = Double(trimmedOutput.count) / Double(inputLength)
+        return retention < 0.25 && droppedChars >= 220
+    }
+
+    private static func isSymbolicExpression(_ trimmed: String) -> Bool {
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("=") { return true }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        if spreadsheetFormulaCall.firstMatch(in: trimmed, range: range) != nil {
+            return true
+        }
+        let strictSymbols = Set("=\\^$[]{}<>|*_#~`")
+        let strictCount = trimmed.reduce(0) { $0 + (strictSymbols.contains($1) ? 1 : 0) }
+        if strictCount >= 3 && (Double(strictCount) / Double(trimmed.count)) >= 0.10 {
+            return true
+        }
+        if !trimmed.contains(" ") && !trimmed.contains("\n") {
+            let technicalSymbols = Set("=\\^$[]{}()<>|/*_:@#~`")
+            let techCount = trimmed.reduce(0) { $0 + (technicalSymbols.contains($1) ? 1 : 0) }
+            if techCount >= 2 {
+                return true
+            }
+        }
+        return false
     }
 
     /// LLM.swift represents a genuinely empty generation as `...`; S1-mini
@@ -578,7 +666,13 @@ private actor Qwen3PostProcessorManager {
             let acceptsS1MiniEmptyOutput = inputFormat == .s1Mini && (
                 cleaned.isEmpty || Qwen3PostProcessorOutputCleaner.isS1MiniEmptyOutput(cleaned)
             )
-            if !acceptsS1MiniEmptyOutput && Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(cleaned: cleaned, input: text) {
+            let preserveLength = inputFormat != .configurable
+                || TranscriptCleanupPrompts.isBuiltInDefaultPrompt(systemPrompt)
+            if !acceptsS1MiniEmptyOutput && Qwen3PostProcessorOutputCleaner.shouldFallbackToInput(
+                cleaned: cleaned,
+                input: text,
+                preserveLength: preserveLength
+            ) {
                 Qwen3PostProcessorLogging.logVerbose("Qwen3 GGUF output rejected; falling back to deterministic cleanup")
                 throw NSError(domain: "Qwen3PostProcessor", code: 4, userInfo: [
                     NSLocalizedDescriptionKey: "Qwen3 GGUF output was rejected by transcript safety checks",

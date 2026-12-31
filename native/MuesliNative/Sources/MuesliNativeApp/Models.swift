@@ -1881,6 +1881,11 @@ enum TranscriptCleanupPrompts {
     static func resolve(id: String, custom: [CustomTranscriptCleanupPrompt]) -> TranscriptCleanupPromptPreset {
         presets(custom: custom).first { $0.id == id } ?? builtIns[0]
     }
+
+    static func isBuiltInDefaultPrompt(_ systemPrompt: String) -> Bool {
+        systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            == PostProcessorOption.defaultSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 struct DictionarySuggestion: Codable, Equatable, Identifiable, Sendable {
