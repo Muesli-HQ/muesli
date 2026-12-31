@@ -110,10 +110,7 @@ public enum NativeFileTranscriber {
                   let entry = MuesliProASRModel(rawValue: model.modelID) else {
                 throw unsupported(model)
             }
-            for plan in entry.plans() {
-                try Task.checkCancellation()
-                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: report)
-            }
+            try await entry.ensureDownloaded(progress: report)
             try Task.checkCancellation()
             do {
                 let text = try await MuesliProASR.transcribe(url: wavURL, model: entry, cleanup: true)

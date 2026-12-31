@@ -157,10 +157,7 @@ enum ModelLibraryFileDownloader {
         progressSnapshot: ModelDownloadProgressHandler?
     ) async throws {
         if let entry = MuesliProASRModel(rawValue: model) {
-            for plan in entry.plans() {
-                try Task.checkCancellation()
-                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
-            }
+            try await entry.ensureDownloaded(progress: progress, progressSnapshot: progressSnapshot)
             return
         }
         if let entry = FluidCatalogModel(rawValue: model) {

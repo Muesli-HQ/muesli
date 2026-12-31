@@ -180,6 +180,8 @@ struct DictationModelSlot: Sendable {
     let runtime: DictationModelRelease.Runtime
     /// Newest release this app build knows about without the network.
     let bundled: DictationModelRelease
+    /// Releases shipped before dictation release markers existed, matched by file sizes.
+    let unmarkedLegacy: [DictationModelRelease]
     let cacheFolderName: String
 
     static let cohereStandardID = CohereTranscribeModel.standard.rawValue
@@ -192,24 +194,28 @@ struct DictationModelSlot: Sendable {
             id: cohereStandardID,
             runtime: .cohereMetal4,
             bundled: .cohereStandardMetalV1,
+            unmarkedLegacy: [.cohereStandardMetalV1],
             cacheFolderName: CohereTranscribeModel.standard.metalCacheFolderName
         ),
         DictationModelSlot(
             id: cohereNanoID,
             runtime: .cohereMetal4,
             bundled: .cohereNanoMetalV1,
+            unmarkedLegacy: [.cohereNanoMetalV1],
             cacheFolderName: CohereTranscribeModel.nano.metalCacheFolderName
         ),
         DictationModelSlot(
             id: muesliProID,
             runtime: .muesliProMetal4,
-            bundled: .muesliProMetalV1,
+            bundled: .muesliProMetalV2,
+            unmarkedLegacy: [.muesliProMetalV1],
             cacheFolderName: MuesliProASRModel.pro.metalCacheFolderName
         ),
         DictationModelSlot(
             id: muesliLiteID,
             runtime: .muesliProMetal4,
-            bundled: .muesliLiteMetalV1,
+            bundled: .muesliLiteMetalV2,
+            unmarkedLegacy: [.muesliLiteMetalV1],
             cacheFolderName: MuesliProASRModel.lite.metalCacheFolderName
         ),
     ]
@@ -276,10 +282,12 @@ enum DictationModelInstallation {
            release.isPresent(at: directory, fileManager: fileManager) {
             return release
         }
-        // Recognize an initial Metal 4 install downloaded via ManagedASRModelDownloader
-        // before marker stamping existed so we don't offer a redundant same-sequence update.
-        if slot.bundled.isPresent(at: directory, fileManager: fileManager) {
-            return slot.bundled
+        // Recognize an initial Metal 4 install downloaded before marker stamping existed
+        // using `unmarkedLegacy` so same-size v1 installs still offer the v2 update instead
+        // of being misidentified as `slot.bundled`. Refuse folders with active download state.
+        if !fileManager.fileExists(atPath: directory.appendingPathComponent(".muesli-download-state.json").path),
+           let legacy = slot.unmarkedLegacy.first(where: { $0.isPresent(at: directory, fileManager: fileManager) }) {
+            return legacy
         }
         // Recognize a legacy MLX install on macOS 26+ as sequence 0 so the Models UI
         // offers an explicit opt-in upgrade to Metal 4 without auto-downloading at launch.
@@ -457,6 +465,24 @@ extension DictationModelRelease {
         ]
     )
 
+    static let muesliProMetalV2 = Self(
+        slot: DictationModelSlot.muesliProID,
+        version: "Muesli Pro ASR v2",
+        sequence: 2,
+        runtime: .muesliProMetal4,
+        notes: "Higher accuracy in noisy environments, plus improved casual self-corrections, coding terms, lists, and global English emails/currencies (Metal 4, macOS 26+).",
+        minimumAppVersion: "0.8.7",
+        minimumMacOSVersion: 26,
+        "Muesli-HQ/muesli-pro-asr-v2-metal-q8",
+        "16a35862598eb0cb99fdf6f68bca756ebb5b5f1f",
+        [
+            ("weights.bin", 1_732_804_608, "314cf38496a80f59fe24c0c8a6e35d4cc621e2a532e5df87cc35d9c2d274042c"),
+            ("index.json", 41_341, "6f6fb230641f572f6ee910e6110e43246d053b9076af9b597e008fcd33f34c4f"),
+            ("tokenizer.json", 17_908_634, "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"),
+            ("LICENSE", 10_574, "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"),
+        ]
+    )
+
     static let muesliProMetalV1 = Self(
         slot: DictationModelSlot.muesliProID,
         version: "Muesli Pro ASR",
@@ -470,6 +496,24 @@ extension DictationModelRelease {
         [
             ("weights.bin", 1_732_804_608, "82148c31ce556b87706702135554308d7464ab6085c1df88dd97923517dfa48a"),
             ("index.json", 41_341, "6f6fb230641f572f6ee910e6110e43246d053b9076af9b597e008fcd33f34c4f"),
+            ("tokenizer.json", 17_908_634, "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"),
+            ("LICENSE", 10_574, "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"),
+        ]
+    )
+
+    static let muesliLiteMetalV2 = Self(
+        slot: DictationModelSlot.muesliLiteID,
+        version: "Muesli Lite v2",
+        sequence: 2,
+        runtime: .muesliProMetal4,
+        notes: "Higher accuracy in noisy environments, plus improved casual self-corrections, coding terms, lists, and global English emails/currencies in a compact ~1 GB Metal 4 bundle (macOS 26+).",
+        minimumAppVersion: "0.8.7",
+        minimumMacOSVersion: 26,
+        "Muesli-HQ/muesli-lite-asr-v2-metal-q4",
+        "31bf996c58091e5050e831e903bd0028d5f2cadc",
+        [
+            ("weights.bin", 973_799_424, "0bfce240cfcc441370f42a1786ebecd07ebbd2d3d68b8dd7d452904cc3993ad9"),
+            ("index.json", 44_916, "1e8fcaf6618c409cb669dca2c663af3331e8b6152c092ac1403bfc9be2ccea69"),
             ("tokenizer.json", 17_908_634, "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"),
             ("LICENSE", 10_574, "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"),
         ]

@@ -63,9 +63,9 @@ struct MuesliCleanupV2Tests {
         let option = PostProcessorOption.finetunedV4
         #expect(PostProcessorOption.defaultOption == .finetunedV4)
         let bundled = option.cleanupSlot?.bundled.artifact
-        #expect(bundled?.modelByteCount == 799_963_376)
-        #expect(bundled?.revision == "a9f44b724f67ece8194be572c306ce00a60058cb")
-        #expect(bundled?.files.first?.sha256 == "31dead9f43d541008aa774347bf0db665b839070ea4f799572521cdde333cf41")
+        #expect(bundled?.modelByteCount == 601_094_664)
+        #expect(bundled?.revision == "0a7bb2e9beb56ba8ae69e5bee85fa35b720ef60c")
+        #expect(bundled?.files.first?.sha256 == "83cd3117e57f49ab1c5d757b0946fac5a6178a717d6af58a7f2a584deef48028")
         #expect(!option.supportsQuil)
         #expect(option.effectiveSystemPrompt(configuredSystemPrompt: "custom") == PostProcessorOption.defaultSystemPrompt)
         let expected = "<|im_start|>user\n" + PostProcessorOption.defaultSystemPrompt + "\n\n<APP-CONTEXT>\nApp: Mail\n</APP-CONTEXT>\n\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
