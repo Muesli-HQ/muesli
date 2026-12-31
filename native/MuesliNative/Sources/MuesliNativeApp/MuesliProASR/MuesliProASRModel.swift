@@ -252,6 +252,55 @@ enum MuesliProASRModel: String, CaseIterable {
         return [activeDecoderPlan, Self.encoderPlan(modelsRoot: modelsRoot)]
     }
 
+    private static let metalCommitLock = NSLock()
+
+    static func prepareFreshMetalStagingIfNeeded(
+        for model: MuesliProASRModel,
+        release: DictationModelRelease,
+        slot: DictationModelSlot,
+        modelsRoot: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL? {
+        metalCommitLock.lock()
+        defer { metalCommitLock.unlock() }
+        if model.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager)
+            || model.mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            return nil
+        }
+        return try DictationModelInstallation.prepareStaging(
+            for: release,
+            liveDirectory: slot.liveDirectory(modelsRoot: modelsRoot),
+            installed: nil,
+            fileManager: fileManager
+        )
+    }
+
+    static func commitMetalReleaseIfNeeded(
+        _ release: DictationModelRelease,
+        slot: DictationModelSlot,
+        staging: URL,
+        liveDirectory: URL,
+        fileManager: FileManager = .default
+    ) throws {
+        metalCommitLock.lock()
+        defer { metalCommitLock.unlock() }
+        if DictationModelInstallation.installedRelease(
+            for: slot,
+            in: liveDirectory,
+            includeLegacyMLX: false,
+            fileManager: fileManager
+        ) != nil {
+            try? fileManager.removeItem(at: staging)
+            return
+        }
+        try DictationModelInstallation.commit(
+            release,
+            staging: staging,
+            liveDirectory: liveDirectory,
+            fileManager: fileManager
+        )
+    }
+
     /// Downloads the shared encoder plus the active decoder. Fresh Metal 4 installs stage
     /// the release and stamp `.muesli-dictation-release.json` on commit; existing v1 Metal
     /// or legacy MLX installs are left untouched.
@@ -292,12 +341,15 @@ enum MuesliProASRModel: String, CaseIterable {
                 release = slot.bundled
             }
             let live = slot.liveDirectory(modelsRoot: modelsRoot)
-            let staging = try DictationModelInstallation.prepareStaging(
-                for: release,
-                liveDirectory: live,
-                installed: nil,
+            guard let staging = try Self.prepareFreshMetalStagingIfNeeded(
+                for: self,
+                release: release,
+                slot: slot,
+                modelsRoot: modelsRoot,
                 fileManager: fileManager
-            )
+            ) else {
+                return
+            }
             try await coordinator.download(
                 release.manifest(id: slot.cacheFolderName),
                 to: staging
@@ -308,8 +360,9 @@ enum MuesliProASRModel: String, CaseIterable {
                 }
             }
             try Task.checkCancellation()
-            try DictationModelInstallation.commit(
+            try Self.commitMetalReleaseIfNeeded(
                 release,
+                slot: slot,
                 staging: staging,
                 liveDirectory: live,
                 fileManager: fileManager

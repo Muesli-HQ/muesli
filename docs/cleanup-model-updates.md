@@ -35,17 +35,11 @@ are internal and never shown to users.
 1. Upload the model to `Muesli-HQ/<repo>` on Hugging Face. Keep the slot's runtime, prompt contract and model filename
    (`model.safetensors` for MLX Qwen slots). A model that needs a new runtime, tokenizer workaround or prompt needs an
    app release instead; gate it with `--minimum-app-version`.
-2. Evaluate it in asr-finetune and run it through the production MLX path
-   with the matching `liteRolloutParity`, `proQwenRolloutParity`, or `lfmRolloutParity` test in
-   `CleanupMLXEvaluationTests`. Set `MUESLI_CLEANUP_ROLLOUT_ROOT` to the asr-finetune checkout and `MLX_ENABLE_TF32=0`
-   as in packaged apps. Each test checks prompt bytes and raw generations against the frozen native reference.
-   The older Qwen golden fixtures use `qwenProductionMLXGolden`.
-   On an M5, run `liteCleanupLongPromptRegression` for Lite and `proQwenRolloutCoveragePrompts` and
-   `proQwenRolloutEmberPrompts` for Pro Qwen to check the Metal prefill regression.
-   For Gemma, also set `MUESLI_GEMMA_MLX_MODEL_DIR` to the pinned Gemma cleanup snapshot and run
-   `gemmaCleanupLongPromptRegression` to exercise the same coverage and Ember prompts through the native cleanup engine.
-   To retain outputs for scoring, set `MUESLI_CLEANUP_ROLLOUT_OUTPUT` (Lite),
-   `MUESLI_PRO_QWEN_ROLLOUT_OUTPUT` (Pro Qwen), or `MUESLI_LFM_ROLLOUT_OUTPUT` (LFM) to a local JSON path.
+2. Evaluate it in asr-finetune and verify Metal/MLX parity through the production path:
+   - For Qwen 3.5 cleanup releases (v16+), run `Qwen35MetalTests` (stale v14/v15 Qwen rollout benchmark tests were removed).
+   - For LFM cleanup releases, run `lfmRolloutParity` in `CleanupMLXEvaluationTests` with `MUESLI_CLEANUP_ROLLOUT_ROOT` set to the asr-finetune checkout and `MLX_ENABLE_TF32=0` as in packaged apps. To retain outputs for scoring, set `MUESLI_LFM_ROLLOUT_OUTPUT` to a local JSON path.
+   - For Gemma, set `MUESLI_GEMMA_MLX_MODEL_DIR` to the pinned Gemma cleanup snapshot and run `gemmaCleanupLongPromptRegression` in `CleanupMLXEvaluationTests`.
+   - The older Qwen golden fixtures use `qwenProductionMLXGolden`.
 3. Add it to the catalog. Use a public model label for the version argument because older apps include it in installation errors. The sequence orders releases and the revision identifies the exact weights. Sizes and digests are read from the Hub:
 
    ```bash

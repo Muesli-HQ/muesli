@@ -341,9 +341,7 @@ struct DictationModelUpdateTests {
             #expect(release.validationFailure(for: slot, appVersion: "0.8.7", macOSMajorVersion: 26) == nil)
             if release.sequence == slot.bundled.sequence {
                 #expect(release.revision == slot.bundled.revision)
-                #expect(Set(release.files.map(\.path)) == Set(slot.bundled.files.map(\.path)))
-                #expect(release.files.map(\.size).sorted() == slot.bundled.files.map(\.size).sorted())
-                #expect(release.files.map(\.sha256).sorted() == slot.bundled.files.map(\.sha256).sorted())
+                #expect(release.files.sorted(by: { $0.path < $1.path }) == slot.bundled.files.sorted(by: { $0.path < $1.path }))
             }
         }
     }
@@ -395,6 +393,7 @@ struct DictationModelUpdateTests {
         #expect(MuesliProASRModel.pro.isMetalAvailableLocally(modelsRoot: root))
 
         let library = ModelLibraryState()
+        library.latestDictationReleases[proSlot.id] = .muesliProMetalV2
         library.installedDictationReleases[proSlot.id] = detectedV1
         #expect(library.dictationModelUpdates[proSlot.id] == .muesliProMetalV2)
         #expect(DictationModelRelease.muesliProMetalV2.downloadByteCount(replacing: detectedV1)
@@ -452,5 +451,99 @@ struct DictationModelUpdateTests {
         }
         try Data("{}".utf8).write(to: proLive.appendingPathComponent(".muesli-download-state.json"))
         #expect(!MuesliProASRModel.pro.isMetalAvailableLocally(modelsRoot: root))
+    }
+
+    @Test("prepareASR preserves unmarked 0.8.8 v1 install offline without requesting v2")
+    func prepareASRPreservesInstalledV1Offline() async throws {
+        guard #available(macOS 15, *), MuesliProASRModel.prefersMetal4Runtime else { return }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dictation-prepare-v1-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let proSlot = DictationModelSlot.slot(id: DictationModelSlot.muesliProID)!
+        let proLive = proSlot.liveDirectory(modelsRoot: root)
+        let encDir = MuesliProASRModel.encoderPlan(modelsRoot: root).cacheDirectory
+        for rel in [
+            "coreml/AudioEncoder-fp16.mlmodelc/coremldata.bin",
+            "coreml/AudioEncoder-fp16.mlmodelc/metadata.json",
+            "coreml/AudioEncoder-fp16.mlmodelc/model.mil",
+            "coreml/AudioEncoder-fp16.mlmodelc/weights/weight.bin",
+            "assets/config.json",
+        ] {
+            let fileURL = encDir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0x01]).write(to: fileURL)
+        }
+        for file in DictationModelRelease.muesliProMetalV1.files {
+            try createSparseFile(at: proLive.appendingPathComponent(file.path), byteCount: file.size)
+        }
+        let v1Marker: [String: Any] = [
+            "modelID": proSlot.cacheFolderName,
+            "revision": DictationModelRelease.muesliProMetalV1.revision,
+            "manifestVersion": DictationModelRelease.muesliProMetalV1.revision,
+            "files": DictationModelRelease.muesliProMetalV1.files.map {
+                ["relativePath": $0.path, "expectedByteCount": $0.size]
+            },
+        ]
+        let markerURL = proLive.appendingPathComponent(".muesli-managed-model-complete.json")
+        let originalMarker = try JSONSerialization.data(withJSONObject: v1Marker)
+        try originalMarker.write(to: markerURL, options: .atomic)
+
+        actor PreparedBox {
+            var models: [MuesliProASRModel] = []
+            func append(_ model: MuesliProASRModel) { models.append(model) }
+        }
+        let box = PreparedBox()
+        let coordinator = TranscriptionCoordinator(
+            muesliProASRModelsRoot: root,
+            muesliProASRPrepare: { model, _ in await box.append(model) }
+        )
+
+        try await ManagedASRModelDownloader.$localOnly.withValue(true) {
+            try await coordinator.preloadRequired(backend: .muesliProASR, includeMeetingHelpers: false)
+        }
+
+        #expect(await box.models == [.pro])
+        #expect(DictationModelInstallation.installedRelease(for: proSlot, in: proLive, includeLegacyMLX: false) == .muesliProMetalV1)
+        #expect(try Data(contentsOf: markerURL) == originalMarker)
+        #expect(!FileManager.default.fileExists(atPath: proLive.appendingPathComponent(DictationModelInstallation.markerFilename).path))
+    }
+
+    @Test("overlapping Metal commits succeed cleanly and skip redundant staging once installed")
+    func overlappingMetalCommitsSucceed() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dictation-commit-race-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let proSlot = DictationModelSlot.slot(id: DictationModelSlot.muesliProID)!
+        let live = proSlot.liveDirectory(modelsRoot: root)
+        let release = DictationModelRelease.muesliProMetalV2
+
+        let maybeStaging = try MuesliProASRModel.prepareFreshMetalStagingIfNeeded(
+            for: .pro,
+            release: release,
+            slot: proSlot,
+            modelsRoot: root
+        )
+        let staging = try #require(maybeStaging)
+        for file in release.files {
+            try createSparseFile(at: staging.appendingPathComponent(file.path), byteCount: file.size)
+        }
+
+        // First caller moves staging into live; second caller sees it already installed and succeeds.
+        try MuesliProASRModel.commitMetalReleaseIfNeeded(release, slot: proSlot, staging: staging, liveDirectory: live)
+        try MuesliProASRModel.commitMetalReleaseIfNeeded(release, slot: proSlot, staging: staging, liveDirectory: live)
+
+        #expect(DictationModelInstallation.installedRelease(for: proSlot, in: live, includeLegacyMLX: false) == release)
+        #expect(
+            try MuesliProASRModel.prepareFreshMetalStagingIfNeeded(
+                for: .pro,
+                release: release,
+                slot: proSlot,
+                modelsRoot: root
+            ) == nil
+        )
     }
 }
