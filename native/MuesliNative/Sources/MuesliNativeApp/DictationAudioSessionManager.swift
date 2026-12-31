@@ -392,17 +392,26 @@ final class DictationAudioSessionManager: @unchecked Sendable {
     }
 
     func beginExternalSession(source: String, duckingEnabled: Bool, mediaPauseEnabled: Bool,
-                              duckingDelay: TimeInterval? = nil) {
+                              duckingDelay: TimeInterval? = nil,
+                              deferDuckingSessionID: UUID? = nil) {
         setExternalSessionHint(true)
         queue.async { [self] in
             self.cancelPendingRouteRefreshLocked()
             self.externalSessionActive = true
             self.routeSnapshot = self.makeRouteSnapshot(refreshInput: true)
             self.emitLatency("external_begin:\(source)")
+            let deferral: DuckingDeferral?
+            if let deferDuckingSessionID {
+                deferral = .untilStartCue(deferDuckingSessionID)
+            } else if let duckingDelay {
+                deferral = .fixedDelay(duckingDelay)
+            } else {
+                deferral = nil
+            }
             self.beginSessionAudioControls(
                 duckingEnabled: duckingEnabled,
                 mediaPauseEnabled: mediaPauseEnabled,
-                deferral: duckingDelay.map { .fixedDelay($0) }
+                deferral: deferral
             )
         }
     }

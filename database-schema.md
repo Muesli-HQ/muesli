@@ -23,6 +23,13 @@ without Meetings so background meeting detection stays off, and flips to `true` 
 navigates to Meetings, starts a meeting recording, or enables a meeting notification or
 auto-record setting.
 
+Optional `dictation_start_sound` and `dictation_stop_sound` in local `config.json` store the
+dictation lifecycle cue IDs (`none`, bundled `quill-activate`, `quill-release`, `keycap-click`,
+or lowercase macOS system sounds `basso`, `blow`, `bottle`, `frog`, `funk`, `glass`, `hero`,
+`morse`, `ping`, `pop`, `purr`, `sosumi`, `submarine`, `tink`). Missing or unrecognized values
+fall back to `tink` (start) and `purr` (stop), preserving prior behavior on upgraded installs.
+These preferences are local-only in `config.json` with no SQLite columns or sync fields.
+
 The optional Computer Use, Quill, Meeting Recording, and Vidshot shortcuts store an unassigned
 binding as `keyCode` 65535, label `None`, and no combination fields. Missing legacy fields start
 with the feature default. A disabled default yields to dictation, an enabled conflicting shortcut,

@@ -430,6 +430,35 @@ struct DictationAudioSessionManagerTests {
         #expect(harness.ducking.restoreCalls == (endsEarly ? 1 : 0))
     }
 
+    @Test("an external session can defer muting until its start cue plays on the sound queue", arguments: [false, true])
+    func externalSessionDefersUntilStartCuePlayback(endsEarly: Bool) throws {
+        let harness = Harness(routeKind: .speakerLike)
+        let id = UUID()
+        harness.manager.beginExternalSession(source: "nemotron-toggle", duckingEnabled: true, mediaPauseEnabled: false,
+                                             deferDuckingSessionID: id)
+        harness.wait()
+        #expect(harness.ducking.beginCalls.isEmpty)
+        try #require(harness.duckTimers.delays == [DictationAudioSessionManager.startCueDuckingDeadline])
+        if endsEarly {
+            harness.manager.endExternalSession(reason: "nemotron-stop")
+            harness.wait()
+            harness.manager.releaseDeferredDucking(sessionID: id, after: 0.1)
+            harness.wait()
+            harness.duckTimers.fire(0)
+            harness.wait()
+            #expect(harness.ducking.beginCalls.isEmpty)
+            #expect(harness.ducking.restoreCalls == 1)
+            return
+        }
+        harness.manager.releaseDeferredDucking(sessionID: id, after: 0.1)
+        harness.wait()
+        try #require(harness.duckTimers.delays == [DictationAudioSessionManager.startCueDuckingDeadline, 0.1])
+        harness.duckTimers.fire(1)
+        harness.wait()
+        #expect(harness.ducking.beginCalls == [true])
+        #expect(harness.ducking.ensureCalls == 1)
+    }
+
     @Test("the start cue delays the mute by its own length, at most 0.3 s")
     func startCueDuckingDelay() {
         #expect(DictationAudioSessionManager.duckingDelay(forStartCueDuration: 0.12) == 0.12)

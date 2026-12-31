@@ -35,14 +35,21 @@ enum SoundController {
         }
     }
 
-    static func playDictationStart(enabled: Bool, sound: DictationSound) {
-        guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
-        play(lifecycleSound)
+    static func playDictationStart(
+        enabled: Bool,
+        sound: DictationSound,
+        onPlaybackStarted: (@Sendable (_ played: Bool) -> Void)? = nil
+    ) {
+        guard enabled, let lifecycleSound = sound.lifecycleSound else {
+            onPlaybackStarted?(false)
+            return
+        }
+        play(lifecycleSound, onPlaybackStarted: onPlaybackStarted)
     }
 
     /// How long system audio stays unmuted after `sound` starts, so the cue is heard.
     /// Reads prewarmed durations without blocking the main actor on disk I/O.
-    static func dictationStartCueDuckingDelay(for sound: DictationSound) -> TimeInterval {
+    nonisolated static func dictationStartCueDuckingDelay(for sound: DictationSound) -> TimeInterval {
         guard sound.lifecycleSound != nil else { return 0 }
         if let cached = cachedDuckingDelays.withLock({ $0[sound] }) {
             return cached
@@ -85,12 +92,15 @@ enum SoundController {
         }
     }
 
-    static func play(_ sound: LifecycleSound) {
+    static func play(
+        _ sound: LifecycleSound,
+        onPlaybackStarted: (@Sendable (_ played: Bool) -> Void)? = nil
+    ) {
         switch sound {
         case .system(let name):
-            SystemSoundPlayer.play(named: name)
+            SystemSoundPlayer.play(named: name, onPlaybackStarted: onPlaybackStarted)
         case .bundled(let name):
-            SystemSoundPlayer.playBundled(named: name)
+            SystemSoundPlayer.playBundled(named: name, onPlaybackStarted: onPlaybackStarted)
         }
     }
 
@@ -281,19 +291,33 @@ private enum SystemSoundPlayer {
         }
     }
 
-    static func play(named name: String) {
+    static func play(
+        named name: String,
+        onPlaybackStarted: (@Sendable (_ played: Bool) -> Void)? = nil
+    ) {
         queue.async {
             registerCleanupIfNeeded()
-            guard let soundID = loadSystemSoundID(named: name) else { return }
+            guard let soundID = loadSystemSoundID(named: name) else {
+                onPlaybackStarted?(false)
+                return
+            }
             AudioServicesPlaySystemSound(soundID)
+            onPlaybackStarted?(true)
         }
     }
 
-    static func playBundled(named name: String) {
+    static func playBundled(
+        named name: String,
+        onPlaybackStarted: (@Sendable (_ played: Bool) -> Void)? = nil
+    ) {
         queue.async {
             registerCleanupIfNeeded()
-            guard let soundID = loadBundledSoundID(named: name) else { return }
+            guard let soundID = loadBundledSoundID(named: name) else {
+                onPlaybackStarted?(false)
+                return
+            }
             AudioServicesPlaySystemSound(soundID)
+            onPlaybackStarted?(true)
         }
     }
 

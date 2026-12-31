@@ -101,4 +101,32 @@ struct DictationSoundTests {
         let keycapDelay = SoundController.computeDuckingDelay(for: .keycapClick)
         #expect(keycapDelay > 0 && keycapDelay < DictationAudioSessionManager.maxStartCueDuckingDelay)
     }
+
+    @Test("playDictationStart invokes playback callback with played state in sound-queue order")
+    @MainActor
+    func playDictationStartReportsPlaybackStateAfterPrewarm() async {
+        let disabledPlayed: Bool = await withCheckedContinuation { continuation in
+            SoundController.playDictationStart(enabled: false, sound: .tink) { played in
+                continuation.resume(returning: played)
+            }
+        }
+        #expect(!disabledPlayed)
+
+        let nonePlayed: Bool = await withCheckedContinuation { continuation in
+            SoundController.playDictationStart(enabled: true, sound: .none) { played in
+                continuation.resume(returning: played)
+            }
+        }
+        #expect(!nonePlayed)
+
+        SoundController.prewarmLifecycleSounds()
+        let (played, delay): (Bool, TimeInterval) = await withCheckedContinuation { continuation in
+            SoundController.playDictationStart(enabled: true, sound: .keycapClick) { played in
+                let delay = SoundController.dictationStartCueDuckingDelay(for: .keycapClick)
+                continuation.resume(returning: (played, delay))
+            }
+        }
+        #expect(played)
+        #expect(delay > 0 && delay < DictationAudioSessionManager.maxStartCueDuckingDelay)
+    }
 }

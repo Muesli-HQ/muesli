@@ -15211,12 +15211,14 @@ public final class MuesliController: NSObject {
         activateDictationRecordingIndicator()
         markDictationLatency("sound_start_requested:stream-active")
         let playsStartCue = playsDictationStartCue
-        SoundController.playDictationStart(enabled: playsStartCue, sound: config.dictationStartSound)
-        // System audio is muted only once the cue has been heard.
-        dictationAudioSessionManager.releaseDeferredDucking(
-            sessionID: sessionID,
-            after: playsStartCue ? SoundController.dictationStartCueDuckingDelay(for: config.dictationStartSound) : 0
-        )
+        let startSound = config.dictationStartSound
+        let sessionManager = dictationAudioSessionManager
+        // Start the mute countdown only once playback runs on the sound queue,
+        // so launch prewarm work ahead of it cannot let the mute beat the cue.
+        SoundController.playDictationStart(enabled: playsStartCue, sound: startSound) { played in
+            let delay = played ? SoundController.dictationStartCueDuckingDelay(for: startSound) : 0
+            sessionManager.releaseDeferredDucking(sessionID: sessionID, after: delay)
+        }
         markDictationLatency("ui_stream_active")
         prepareCleanupForDictation()
         logDictationPowerSample(label: "ui_power_sample_350ms", delay: 0.35)
@@ -16111,14 +16113,20 @@ public final class MuesliController: NSObject {
                 if let exclusion { meetingDictationExclusions[sessionID] = exclusion }
                 markDictationLatency("sound_start_requested:nemotron-toggle")
                 let playsStartCue = playsDictationStartCue
-                SoundController.playDictationStart(enabled: playsStartCue, sound: config.dictationStartSound)
+                let startSound = config.dictationStartSound
+                let sessionManager = dictationAudioSessionManager
                 activeDictationAudioSessionID = nil
                 dictationAudioSessionManager.beginExternalSession(
                     source: "nemotron-toggle",
                     duckingEnabled: config.muteSystemAudioDuringDictation && !isMeetingRecording(),
                     mediaPauseEnabled: config.pauseMediaDuringDictation && !isMeetingRecording(),
-                    duckingDelay: playsStartCue ? SoundController.dictationStartCueDuckingDelay(for: config.dictationStartSound) : nil
+                    deferDuckingSessionID: playsStartCue ? sessionID : nil
                 )
+                SoundController.playDictationStart(enabled: playsStartCue, sound: startSound) { played in
+                    guard playsStartCue else { return }
+                    let delay = played ? SoundController.dictationStartCueDuckingDelay(for: startSound) : 0
+                    sessionManager.releaseDeferredDucking(sessionID: sessionID, after: delay)
+                }
                 meetingMonitor.refreshState()
                 fputs("[muesli-native] Nemotron streaming toggle mode active\n", stderr)
                 if !isDictationTestMode {
