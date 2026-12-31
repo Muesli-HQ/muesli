@@ -749,6 +749,92 @@ struct TinyASRTests {
         #expect(speechForced == .lock(shouldSwitch: false))
     }
 
+    @Test func changedOpenWordsAfterStaticHoldDoNotCommitPrematurely() async {
+        let staticSnapshot = TinyASRStreamingUpdate(
+            text: "Hello",
+            committedWords: [],
+            openWords: [TinyASRWord(text: "Hello", start: 0.0, end: 0.25)],
+            tailWords: [],
+            events: [],
+            language: "en"
+        )
+        let changedSnapshot = TinyASRStreamingUpdate(
+            text: "Jello there",
+            committedWords: [],
+            openWords: [
+                TinyASRWord(text: "Jello", start: 0.0, end: 0.25),
+                TinyASRWord(text: "there", start: 0.30, end: 0.45),
+            ],
+            tailWords: [],
+            events: [],
+            language: "en"
+        )
+        let fake = FakeTinyASRIncrementalSession(
+            isLanguageLocked: true,
+            pushes: [staticSnapshot, staticSnapshot, staticSnapshot, changedSnapshot],
+            final: TinyASRTranscription(
+                text: "Jello there.",
+                words: [
+                    TinyASRWord(text: "Jello", start: 0.0, end: 0.25),
+                    TinyASRWord(text: "there.", start: 0.30, end: 0.45),
+                ],
+                language: "en"
+            )
+        )
+
+        let updatesBox = OSAllocatedUnfairLock(initialState: [BufferedTranscriptionUpdate]())
+        let session = TinyASRNativeStreamingSession(
+            openSession: { fake },
+            onUpdate: { update in
+                updatesBox.withLock { $0.append(update) }
+            },
+            onFailure: { _ in }
+        )
+
+        let chunk = [Float](repeating: 0, count: TinyASRNativeStreamingSession.chunkSamples)
+        for i in 1...4 {
+            session.enqueue(chunk)
+            await fake.waitForPushCount(i)
+        }
+        // Push 4 changed "Hello" -> "Jello" after the previous snapshot sat for 0.96 s.
+        // Without requiring !openChanged on maturity, "Jello" would commit immediately.
+        let beforeFinish = updatesBox.withLock { $0 }
+        #expect(beforeFinish.allSatisfy { $0.committedText.isEmpty })
+
+        let result = await session.finishForReuse()
+        #expect(result.canReuse)
+        #expect(result.text == "Jello there.")
+    }
+
+    @Test func fileLIDTrimsLeadingSilenceWithoutLockingUntilSpeechArrives() {
+        let silent32s = [Float](repeating: 0.0, count: TinyASRRuntime.sampleRate * 32)
+        let trim = TinyASRRuntime.evaluateFileLID(
+            buffered: silent32s,
+            detection: TinyASRLanguageDetection(code: "en", probability: 0.0, didDetectSpeech: false)
+        )
+        #expect(trim == .trimSilence(
+            droppedCount: TinyASRRuntime.sampleRate * 30,
+            retained: [Float](repeating: 0.0, count: TinyASRRuntime.fileLIDSilenceTailSamples)
+        ))
+
+        let speech3s = [Float](repeating: 0.1, count: TinyASRRuntime.sampleRate * 3)
+        #expect(TinyASRRuntime.evaluateFileLID(
+            buffered: speech3s,
+            detection: TinyASRLanguageDetection(code: "fr", probability: 0.55, didDetectSpeech: true)
+        ) == .keepBuffering)
+
+        #expect(TinyASRRuntime.evaluateFileLID(
+            buffered: speech3s,
+            detection: TinyASRLanguageDetection(code: "fr", probability: 0.82, didDetectSpeech: true)
+        ) == .resolve("fr"))
+
+        let speech30s = [Float](repeating: 0.1, count: TinyASRRuntime.sampleRate * 30)
+        #expect(TinyASRRuntime.evaluateFileLID(
+            buffered: speech30s,
+            detection: TinyASRLanguageDetection(code: "fr", probability: 0.55, didDetectSpeech: true)
+        ) == .resolve("fr"))
+    }
+
     private func gzipCompress(_ data: Data) throws -> Data {
         var stream = z_stream()
         let status = deflateInit2_(

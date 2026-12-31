@@ -32,7 +32,35 @@ private func tinyASRMonotonicSeconds() -> Double {
 /// outlive every active session.
 public final class TinyASRRuntime: @unchecked Sendable {
     public static let sampleRate: Int = 16_000
+    public static let fileLIDSilenceTailSamples = sampleRate * 2 // 2.0 s rolling tail while leading audio is silent
     public static var libraryVersion: UInt32 { tinyasr_version() }
+
+    public enum FileLIDDecision: Equatable, Sendable {
+        case resolve(String)
+        case trimSilence(droppedCount: Int, retained: [Float])
+        case keepBuffering
+    }
+
+    /// Evaluates a single opening-buffer LID check during chunked file transcription.
+    /// Silent audio trims to a bounded rolling tail instead of prematurely locking the
+    /// preferred locale before real speech supplies detection evidence.
+    public static func evaluateFileLID(
+        buffered: [Float],
+        detection: TinyASRLanguageDetection,
+        threshold: Float = 0.65,
+        maxSpeechBufferSamples: Int = TinyASRRuntime.sampleRate * 30,
+        silenceTailSamples: Int = TinyASRRuntime.fileLIDSilenceTailSamples
+    ) -> FileLIDDecision {
+        if !detection.didDetectSpeech {
+            guard buffered.count > silenceTailSamples else { return .keepBuffering }
+            let dropCount = buffered.count - silenceTailSamples
+            return .trimSilence(droppedCount: dropCount, retained: Array(buffered.suffix(silenceTailSamples)))
+        }
+        if detection.probability >= threshold || buffered.count >= maxSpeechBufferSamples {
+            return .resolve(detection.code)
+        }
+        return .keepBuffering
+    }
 
     fileprivate let models: OpaquePointer
     private let lid: OpaquePointer?
@@ -341,7 +369,7 @@ public final class TinyASRRuntime: @unchecked Sendable {
             && Self.distinctSpokenLanguageKeys(in: languages).count > 1
 
         var openingBuffer: [Float] = []
-        var openingSamples = 0
+        var droppedSilentSamples = 0
         let maxLIDBufferSamples = Self.sampleRate * 30
         var resolvedLang: String?
         if let explicit = language, let matched = resolvedLanguageCode(explicit) {
@@ -357,19 +385,26 @@ public final class TinyASRRuntime: @unchecked Sendable {
                 guard !rawChunk.isEmpty else { continue }
                 let clamped = rawChunk.map { min(1, max(-1, $0)) }
                 openingBuffer.append(contentsOf: clamped)
-                openingSamples += clamped.count
                 let detection = detectLanguage(samples: openingBuffer, fallback: preferredLanguage())
                 lastDetection = detection
-                if detection.didDetectSpeech && detection.probability >= 0.65 {
-                    resolvedLang = detection.code
+                switch Self.evaluateFileLID(
+                    buffered: openingBuffer,
+                    detection: detection,
+                    maxSpeechBufferSamples: maxLIDBufferSamples
+                ) {
+                case .resolve(let code):
+                    resolvedLang = code
+                case .trimSilence(let dropped, let retained):
+                    droppedSilentSamples += dropped
+                    openingBuffer = retained
+                case .keepBuffering:
                     break
                 }
-                if openingSamples >= maxLIDBufferSamples {
-                    resolvedLang = detection.didDetectSpeech ? detection.code : preferredLanguage()
+                if resolvedLang != nil {
                     break
                 }
             }
-            if openingBuffer.isEmpty && resolvedLang == nil {
+            if openingBuffer.isEmpty && droppedSilentSamples == 0 && resolvedLang == nil {
                 return TinyASRTranscription(text: "", words: [], language: preferredLanguage())
             }
             if resolvedLang == nil {
@@ -419,6 +454,21 @@ public final class TinyASRRuntime: @unchecked Sendable {
             }
         }
 
+        if droppedSilentSamples > 0 {
+            let zeroSlice = [Float](repeating: 0, count: min(droppedSilentSamples, sliceSamples))
+            var remainingSilence = droppedSilentSamples
+            while remainingSilence > 0 {
+                if isCancelled?() == true { throw CancellationError() }
+                let count = min(remainingSilence, zeroSlice.count)
+                zeroSlice.withUnsafeBufferPointer { slice in
+                    guard let base = slice.baseAddress else { return }
+                    tinyasr_file_push(fileHandle, base, count)
+                }
+                didReceiveSamples = true
+                drainPieces()
+                remainingSilence -= count
+            }
+        }
         if !openingBuffer.isEmpty {
             try feed(openingBuffer)
             openingBuffer.removeAll(keepingCapacity: false)

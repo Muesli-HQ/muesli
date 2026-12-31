@@ -400,6 +400,7 @@ final class TinyASRNativeStreamingSession: LiveTranscriptionSession, @unchecked 
 
                         var openCommitByMaturity = 0
                         if frozenAllClean,
+                           !openChanged,
                            state.decodedThroughSample - state.previousOpenObservedAtSample >= Self.maturityHoldSamples {
                             for (index, word) in unemittedOpen.enumerated() {
                                 guard !word.text.hasSuffix("...") else { break }
