@@ -157,10 +157,7 @@ enum ModelLibraryFileDownloader {
         progressSnapshot: ModelDownloadProgressHandler?
     ) async throws {
         if let entry = MuesliProASRModel(rawValue: model) {
-            for plan in entry.plans() {
-                try Task.checkCancellation()
-                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
-            }
+            try await entry.ensureDownloaded(progress: progress, progressSnapshot: progressSnapshot)
             return
         }
         if let entry = FluidCatalogModel(rawValue: model) {
@@ -273,6 +270,9 @@ actor TranscriptionCoordinator {
         String, String, ((Double, String?) -> Void)?, ModelDownloadProgressHandler?
     ) async throws -> Void
     private let modelLibraryFileDownload: ModelLibraryFileDownload
+    private let muesliProASRModelsRoot: URL
+    typealias MuesliProASRPrepare = @Sendable (MuesliProASRModel, Bool) async throws -> Void
+    private let muesliProASRPrepare: MuesliProASRPrepare
     private let libraryModelPreparation: ModelLibraryPreparation
     private let parakeetUnifiedTranscriber: ParakeetUnifiedTranscriber
     private let quillPreviewTranscriber = ParakeetUnifiedTranscriber(cpuOnly: true)
@@ -649,11 +649,17 @@ actor TranscriptionCoordinator {
                 progress: progress,
                 progressSnapshot: progressSnapshot
             )
+        },
+        muesliProASRModelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        muesliProASRPrepare: @escaping MuesliProASRPrepare = { model, warmup in
+            try await MuesliProASR.prepare(model: model, warmup: warmup)
         }
     ) {
         self.foregroundActivity = foregroundActivity
         self.libraryModelDownload = libraryModelDownload
         self.modelLibraryFileDownload = modelLibraryFileDownload
+        self.muesliProASRModelsRoot = muesliProASRModelsRoot
+        self.muesliProASRPrepare = muesliProASRPrepare
         self.libraryModelPreparation = libraryModelPreparation
         self.fluidAudioTranscriberFactory = fluidAudioTranscriberFactory
         self.fluidTranscriber = fluidAudioTranscriberFactory()
@@ -1501,11 +1507,12 @@ actor TranscriptionCoordinator {
         #endif
         if let entry = MuesliProASRModel(rawValue: backend.model) {
             guard #available(macOS 15, *) else { throw CocoaError(.featureUnsupported) }
-            for plan in entry.plans() {
-                try Task.checkCancellation()
-                _ = try await ManagedASRModelDownloader.downloadIfNeeded(plan, progress: progress, progressSnapshot: progressSnapshot)
-            }
-            try await MuesliProASR.prepare(model: entry, warmup: warmup)
+            try await entry.ensureDownloaded(
+                modelsRoot: muesliProASRModelsRoot,
+                progress: progress,
+                progressSnapshot: progressSnapshot
+            )
+            try await muesliProASRPrepare(entry, warmup)
             muesliProASRLoaded = true
             return
         }

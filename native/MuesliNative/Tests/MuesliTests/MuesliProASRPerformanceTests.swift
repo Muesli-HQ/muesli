@@ -105,9 +105,11 @@ struct MuesliProASRPerformanceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        // Verify pinned repos & cache folder naming
-        #expect(MuesliProASRModel.pro.metalRepository == "Muesli-HQ/muesli-pro-asr-v1-metal-q8")
-        #expect(MuesliProASRModel.lite.metalRepository == "Muesli-HQ/muesli-lite-asr-v1-metal-q4")
+        // Verify pinned v2 repos while preserving v1 cache folder names
+        #expect(MuesliProASRModel.pro.metalRepository == "Muesli-HQ/muesli-pro-asr-v2-metal-q8")
+        #expect(MuesliProASRModel.lite.metalRepository == "Muesli-HQ/muesli-lite-asr-v2-metal-q4")
+        #expect(MuesliProASRModel.pro.metalCacheFolderName == "muesli-pro-asr-v1-metal-q8")
+        #expect(MuesliProASRModel.lite.metalCacheFolderName == "muesli-lite-asr-v1-metal-q4")
         #expect(MuesliProASRModel.pro.metalRevision.count == 40)
         #expect(MuesliProASRModel.lite.metalRevision.count == 40)
 

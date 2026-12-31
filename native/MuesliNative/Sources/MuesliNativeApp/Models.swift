@@ -1737,10 +1737,10 @@ struct PostProcessorOption: Identifiable, Equatable {
     static let finetunedV4 = PostProcessorOption(
         id: "qwen35-postproc-v4",
         label: "muesli Cleanup Lite",
-        sizeLabel: CleanupModelRelease.qwen08V15.artifact.downloadSizeLabel,
+        sizeLabel: CleanupModelRelease.qwen08V16.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-0.8B with extended training. Small and fast for everyday cleanup, with improved app and screen context.\n\(englishOnlyNote)",
-        downloadURL: CleanupModelRelease.qwen08V15.artifact.files[0].remoteURL,
-        filename: CleanupModelRelease.qwen08V15.artifact.modelFilename,
+        downloadURL: CleanupModelRelease.qwen08V16.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.qwen08V16.artifact.modelFilename,
         inputFormat: .muesliTrainedV12Qwen08
     )
 
@@ -1760,10 +1760,10 @@ struct PostProcessorOption: Identifiable, Equatable {
         downloadURL: CleanupModelRelease.lfm3.artifact.files[0].remoteURL,
         filename: CleanupModelRelease.lfm3.artifact.modelFilename, inputFormat: .muesliTrainedV12LFM)
     static let qwenV12 = PostProcessorOption(
-        id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV15.artifact.downloadSizeLabel,
+        id: "qwen35-2b-cleanup-v12", label: "muesli Pro Cleanup — Qwen 3.5", sizeLabel: CleanupModelRelease.qwen2BV16.artifact.downloadSizeLabel,
         description: "Fine-tuned from Qwen3.5-2B. More capable cleanup with app and screen context.\n\(englishOnlyNote)",
-        downloadURL: CleanupModelRelease.qwen2BV15.artifact.files[0].remoteURL,
-        filename: CleanupModelRelease.qwen2BV15.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
+        downloadURL: CleanupModelRelease.qwen2BV16.artifact.files[0].remoteURL,
+        filename: CleanupModelRelease.qwen2BV16.artifact.modelFilename, inputFormat: .muesliTrainedV12Qwen)
     static let all: [PostProcessorOption] = [.finetunedV4, .lfmV12, .qwenV12, .s1Mini, .qwen35_0_8b]
 
     static let defaultOption: PostProcessorOption = .finetunedV4

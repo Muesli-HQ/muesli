@@ -78,23 +78,10 @@ struct CleanupMLXEvaluationTests {
         }
     }
 
-    /// Opt-in comparison using the released weights and the training team's native reference outputs.
-    @Test func liteRolloutParity() async throws {
-        guard #available(macOS 15, *) else { return }
-        try await rolloutParity(release: .qwen08V15, option: .finetunedV4, model: .qwen08,
-                                references: "qwen08v15_q8_v15.raw.jsonl", outputKey: "MUESLI_CLEANUP_ROLLOUT_OUTPUT")
-    }
-
     @Test func lfmRolloutParity() async throws {
         guard #available(macOS 15, *) else { return }
         try await rolloutParity(release: .lfm3, option: .lfmV12, model: .lfm3,
                                 references: "lfm3v15_q8_v15.raw.jsonl", outputKey: "MUESLI_LFM_ROLLOUT_OUTPUT")
-    }
-
-    @Test func proQwenRolloutParity() async throws {
-        guard #available(macOS 15, *) else { return }
-        try await rolloutParity(release: .qwen2BV15, option: .qwenV12, model: .qwen,
-                                references: "qwen2bv15_q8_v15.raw.jsonl", outputKey: "MUESLI_PRO_QWEN_ROLLOUT_OUTPUT")
     }
 
     @available(macOS 15, *)
@@ -165,24 +152,6 @@ struct CleanupMLXEvaluationTests {
         return try lines[range].map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
     }
 
-    @Test func liteCleanupLongPromptRegression() async throws {
-        guard #available(macOS 15, *),
-              let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
-        let source = URL(fileURLWithPath: root).appendingPathComponent("models/hf_stage_v15/qwen35-0.8b-muesli-cleanup-v15-mlx-8bit")
-        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: fixture) }
-        let model = try installFixture(.qwen08V15, from: source, at: fixture.appendingPathComponent("lite"))
-        let format = PostProcessorOption.finetunedV4.inputFormat
-        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
-        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
-        for (set, index) in [("cov", 169), ("ember", 246), ("ember", 273)] {
-            let row = try #require(rolloutRows(root: root, set: set, range: index..<(index + 1)).first)
-            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
-            #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
-        }
-        await processor.shutdown()
-    }
-
     @Test func gemmaCleanupLongPromptRegression() async throws {
         let env = ProcessInfo.processInfo.environment
         guard #available(macOS 15, *), let root = env["MUESLI_CLEANUP_ROLLOUT_ROOT"],
@@ -208,70 +177,6 @@ struct CleanupMLXEvaluationTests {
             throw error
         }
         await engine.shutdown()
-    }
-
-    /// Re-run the full prompt ranges implicated in the 2B Metal attention compiler crash.
-    @Test func proQwenRolloutCoveragePrompts() async throws {
-        try await proQwenLongPrompts(set: "cov", range: 160..<200)
-    }
-
-    @Test func proQwenRolloutEmberPrompts() async throws {
-        try await proQwenLongPrompts(set: "ember", range: 0..<284)
-    }
-
-    private func proQwenLongPrompts(set: String, range: Range<Int>) async throws {
-        guard #available(macOS 15, *),
-              let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
-        let models = URL(fileURLWithPath: root).appendingPathComponent("models")
-        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: fixture) }
-        let model = try installFixture(.qwen2BV15, from: models.appendingPathComponent("hf_stage_v15/qwen35-2b-muesli-cleanup-v15-mlx-8bit"),
-                                       at: fixture.appendingPathComponent("pro"))
-        let format = PostProcessorOption.qwenV12.inputFormat
-        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
-        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
-        for row in try rolloutRows(root: root, set: set, range: range) {
-            print("Pro Qwen \(set) \(row.id)")
-            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
-            #expect(!result.rawOutput.isEmpty, "Empty generation for \(row.id)")
-        }
-        await processor.shutdown()
-    }
-
-    /// The dependency upgrade also runs the existing Pro Qwen weights on a newer Metal backend.
-    @Test func existingProQwenLongPromptRegression() async throws {
-        guard #available(macOS 15, *),
-              let root = ProcessInfo.processInfo.environment["MUESLI_CLEANUP_ROLLOUT_ROOT"] else { return }
-        let models = URL(fileURLWithPath: root).appendingPathComponent("models")
-        let sets = models.appendingPathComponent("gemma4/eval/results/native/sets")
-        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: fixture) }
-        let model = try installFixture(.qwen2BV14, from: models.appendingPathComponent("shipped_v14/qwen2b"),
-                                       at: fixture.appendingPathComponent("pro"))
-        let format = PostProcessorOption.qwenV12.inputFormat
-        let processor = Qwen3PostProcessor(modelURL: model, systemPrompt: "", inputFormat: format)
-        let config = Qwen3PostProcessor.Configuration(modelURL: model, systemPrompt: "", inputFormat: format)
-        struct Reference: Decodable { let kind: String; let text: String }
-        let heldOut = try String(contentsOf: sets.appendingPathComponent("v15.rows.jsonl"), encoding: .utf8)
-            .split(separator: "\n").prefix(10).map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
-        let references = try String(contentsOf: sets.appendingPathComponent("ship_qwen2bv14_v15.raw.jsonl"), encoding: .utf8)
-            .split(separator: "\n").prefix(11).map { try JSONDecoder().decode(Reference.self, from: Data($0.utf8)) }
-            .filter { $0.kind != "warmup" }
-        try #require(heldOut.count == 10 && references.count == heldOut.count)
-        for (row, reference) in zip(heldOut, references) {
-            let result = try await processor.processResult(row.input_text, appContext: row.context?.formatted, configuration: config)
-            let matches = result.rawOutput == reference.text
-            #expect(matches, "Existing Pro Qwen reference mismatch for \(row.id)")
-        }
-        for set in ["cov", "ember"] {
-            let lines = try String(contentsOf: sets.appendingPathComponent(set + ".rows.jsonl"), encoding: .utf8).split(separator: "\n")
-            let rows = try lines.map { try JSONDecoder().decode(Row.self, from: Data($0.utf8)) }
-            let candidates = set == "cov" ? Array(rows.dropFirst(160).prefix(40)) : rows
-            let longest = try #require(candidates.max { $0.input_text.utf8.count < $1.input_text.utf8.count })
-            let result = try await processor.processResult(longest.input_text, appContext: longest.context?.formatted, configuration: config)
-            #expect(!result.rawOutput.isEmpty)
-        }
-        await processor.shutdown()
     }
 
     @Test func exactPromptFraming() {

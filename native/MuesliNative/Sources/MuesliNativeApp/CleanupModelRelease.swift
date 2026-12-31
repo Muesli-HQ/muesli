@@ -134,8 +134,8 @@ struct CleanupModelSlot: Sendable {
     static let proLFMID = "lfm25-cleanup-v12"
 
     static let all: [CleanupModelSlot] = [
-        CleanupModelSlot(id: liteID, runtime: .mlxQwen35, bundled: .qwen08V15, unmarkedLegacy: [.qwen08V12]),
-        CleanupModelSlot(id: proQwenID, runtime: .mlxQwen35, bundled: .qwen2BV15, unmarkedLegacy: [.qwen2BV12]),
+        CleanupModelSlot(id: liteID, runtime: .mlxQwen35, bundled: .qwen08V16, unmarkedLegacy: [.qwen08V12]),
+        CleanupModelSlot(id: proQwenID, runtime: .mlxQwen35, bundled: .qwen2BV16, unmarkedLegacy: [.qwen2BV12]),
         CleanupModelSlot(id: proLFMID, runtime: .mlxLFM3, bundled: .lfm3, unmarkedLegacy: [.lfmV12]),
     ]
 
@@ -278,6 +278,17 @@ enum CleanupModelInstallation {
 extension CleanupModelRelease {
     // Earlier OTA clients interpolate this field into installation errors.
     // Sequence and revision identify the build; keep the display value public.
+    static let qwen08V16 = Self(slot: CleanupModelSlot.liteID, version: "Cleanup Lite", sequence: 16, runtime: .mlxQwen35,
+        notes: "~26% smaller download, 4x faster load, lower RAM and faster cleanup with the same English dictation quality.",
+        "Muesli-HQ/qwen35-0.8b-muesli-cleanup-v16-mlx-8bit", "0a7bb2e9beb56ba8ae69e5bee85fa35b720ef60c", [
+        ("model.safetensors", 601_094_664, "83cd3117e57f49ab1c5d757b0946fac5a6178a717d6af58a7f2a584deef48028"),
+        ("chat_template.jinja", 7_755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+        ("config.json", 1_925, "40e34ba3c16150b18cc08cb0d2e04a465ba5cca94ffeaeb2858d70d6bd4c0ded"),
+        ("generation_config.json", 114, "2eec3ed65c8a160cdb2090fafdc3a4ce46bbc7cd5c7029c5e4dde30a98abda9d"),
+        ("model.safetensors.index.json", 47_547, "541beb3dc4b1fffe7ee3dc4ef1491999f226d36c2e5e69780f6ad55539210a2e"),
+        ("tokenizer.json", 2_255_580, "c1e82b1ddcaee4ec56a6f172c9071a3b59e02be68056e144b6e2ae16524933eb"),
+        ("tokenizer_config.json", 1_466, "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"),
+    ])
     static let qwen08V15 = Self(slot: CleanupModelSlot.liteID, version: "Cleanup Lite", sequence: 15, runtime: .mlxQwen35,
         notes: "Formats spoken lists, email paragraphs, prices and numbers more consistently.",
         "Muesli-HQ/qwen35-0.8b-muesli-cleanup-v15-mlx-8bit", "a9f44b724f67ece8194be572c306ce00a60058cb", [
@@ -299,6 +310,17 @@ extension CleanupModelRelease {
         ("tokenizer.json", 19_989_339, "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
         ("tokenizer_config.json", 1253, "62c19988f1acd7a4444246d3efac4092dd5d1f23b492fcefceed74d9d2f5cd27"),
         ("chat_template.jinja", 7755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+    ])
+    static let qwen2BV16 = Self(slot: CleanupModelSlot.proQwenID, version: "Pro Cleanup", sequence: 16, runtime: .mlxQwen35,
+        notes: "~21% smaller download, 4-5x faster load, lower RAM, faster cleanup, and more accurate edits with fewer unwanted rewrites.",
+        "Muesli-HQ/qwen35-2b-muesli-cleanup-v16-mlx-8bit", "3ade86a8b74e707a25acc2184682ad868acec25d", [
+        ("model.safetensors", 1_602_295_480, "96255ed8fdfd3f43e26a06072a8535a0b02b82b4f2a77122c0a43a8af40d4007"),
+        ("chat_template.jinja", 7_755, "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"),
+        ("config.json", 1_925, "37c1a5532332a0ce2b8cc75cbdfa75d00cfed3302fffdc23683dce8a063b2789"),
+        ("generation_config.json", 114, "2eec3ed65c8a160cdb2090fafdc3a4ce46bbc7cd5c7029c5e4dde30a98abda9d"),
+        ("model.safetensors.index.json", 47_548, "285c4f44c41dcb889d86b992a9b369331f64048e412d8d1a41ff8c729b141767"),
+        ("tokenizer.json", 2_255_580, "c1e82b1ddcaee4ec56a6f172c9071a3b59e02be68056e144b6e2ae16524933eb"),
+        ("tokenizer_config.json", 1_466, "f6fdf337c2c5f4ed8190168a772c83f5c9364d225abae63223fde372e3cfb71f"),
     ])
     static let qwen2BV15 = Self(slot: CleanupModelSlot.proQwenID, version: "Pro Cleanup", sequence: 15, runtime: .mlxQwen35,
         notes: "Formats spoken lists, email paragraphs, prices and numbers more consistently.",

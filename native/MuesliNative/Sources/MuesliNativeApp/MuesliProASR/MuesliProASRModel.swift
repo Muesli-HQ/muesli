@@ -63,13 +63,15 @@ enum MuesliProASRModel: String, CaseIterable {
         }
     }
 
-    var metalRepository: String {
-        switch self {
-        case .pro: return "Muesli-HQ/muesli-pro-asr-v1-metal-q8"
-        case .lite: return "Muesli-HQ/muesli-lite-asr-v1-metal-q4"
-        }
+    var dictationSlot: DictationModelSlot {
+        DictationModelSlot.slot(id: rawValue)!
     }
 
+    var metalRepository: String {
+        dictationSlot.bundled.repo
+    }
+
+    // Keep the v1 cache folder names so existing 0.8.8 caches and OTA slot paths remain valid.
     var metalCacheFolderName: String {
         switch self {
         case .pro: return "muesli-pro-asr-v1-metal-q8"
@@ -78,10 +80,7 @@ enum MuesliProASRModel: String, CaseIterable {
     }
 
     var metalRevision: String {
-        switch self {
-        case .pro: return "238d5fe9677c49c6a971d067ae0cc3e7171cf356"
-        case .lite: return "37dc1995272658c42c59e2066adf24b6bdd38a0d"
-        }
+        dictationSlot.bundled.revision
     }
 
     func mlxDecoderPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
@@ -118,21 +117,36 @@ enum MuesliProASRModel: String, CaseIterable {
             && fileManager.fileExists(atPath: directory.appendingPathComponent("tokenizer.json").path)
     }
 
+    func isMetalAvailableLocally(
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let metalDir = metalDecoderPlan(modelsRoot: modelsRoot).cacheDirectory
+        return metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+            || DictationModelInstallation.installedRelease(
+                for: dictationSlot,
+                in: metalDir,
+                includeLegacyMLX: false,
+                fileManager: fileManager
+            ) != nil
+    }
+
     func resolvedDecoderDirectory(
         modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         fileManager: FileManager = .default
     ) -> URL? {
-        let preferred = decoderPlan(modelsRoot: modelsRoot)
-        if preferred.isAvailableLocally(fileManager: fileManager) {
-            return preferred.cacheDirectory
-        }
         if Self.prefersMetal4Runtime {
+            if isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager) {
+                return metalDecoderPlan(modelsRoot: modelsRoot).cacheDirectory
+            }
             let fallbackMLX = mlxDecoderPlan(modelsRoot: modelsRoot)
             if fallbackMLX.isAvailableLocally(fileManager: fileManager) {
                 return fallbackMLX.cacheDirectory
             }
+            return nil
         }
-        return nil
+        let preferred = mlxDecoderPlan(modelsRoot: modelsRoot)
+        return preferred.isAvailableLocally(fileManager: fileManager) ? preferred.cacheDirectory : nil
     }
 
     private static let requiredEncoderRelativePaths = [
@@ -226,7 +240,7 @@ enum MuesliProASRModel: String, CaseIterable {
         // 1-2 GB Metal download during startup or dictation; fresh downloads on macOS 26+ get Metal 4.
         let activeDecoderPlan: ManagedASRModelPlan
         if Self.prefersMetal4Runtime,
-           !metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager),
+           !isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager),
            mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
             activeDecoderPlan = mlxDecoderPlan(modelsRoot: modelsRoot)
         } else {
@@ -236,6 +250,132 @@ enum MuesliProASRModel: String, CaseIterable {
             return [activeDecoderPlan]
         }
         return [activeDecoderPlan, Self.encoderPlan(modelsRoot: modelsRoot)]
+    }
+
+    private static let metalCommitLock = NSLock()
+
+    static func prepareFreshMetalStagingIfNeeded(
+        for model: MuesliProASRModel,
+        release: DictationModelRelease,
+        slot: DictationModelSlot,
+        modelsRoot: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL? {
+        metalCommitLock.lock()
+        defer { metalCommitLock.unlock() }
+        if model.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager)
+            || model.mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            return nil
+        }
+        return try DictationModelInstallation.prepareStaging(
+            for: release,
+            liveDirectory: slot.liveDirectory(modelsRoot: modelsRoot),
+            installed: nil,
+            fileManager: fileManager
+        )
+    }
+
+    static func commitMetalReleaseIfNeeded(
+        _ release: DictationModelRelease,
+        slot: DictationModelSlot,
+        staging: URL,
+        liveDirectory: URL,
+        fileManager: FileManager = .default
+    ) throws {
+        metalCommitLock.lock()
+        defer { metalCommitLock.unlock() }
+        if DictationModelInstallation.installedRelease(
+            for: slot,
+            in: liveDirectory,
+            includeLegacyMLX: false,
+            fileManager: fileManager
+        ) != nil {
+            try? fileManager.removeItem(at: staging)
+            return
+        }
+        try DictationModelInstallation.commit(
+            release,
+            staging: staging,
+            liveDirectory: liveDirectory,
+            fileManager: fileManager
+        )
+    }
+
+    /// Downloads the shared encoder plus the active decoder. Fresh Metal 4 installs stage
+    /// the release and stamp `.muesli-dictation-release.json` on commit; existing v1 Metal
+    /// or legacy MLX installs are left untouched.
+    func ensureDownloaded(
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        release preferredRelease: DictationModelRelease? = nil,
+        progress: ((Double, String?) -> Void)? = nil,
+        progressSnapshot: ModelDownloadProgressHandler? = nil,
+        coordinator: ModelDownloadCoordinator = .shared,
+        fileManager: FileManager = .default
+    ) async throws {
+        if !Self.materializeOwnedEncoderIfPossible(modelsRoot: modelsRoot, fileManager: fileManager) {
+            try Task.checkCancellation()
+            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
+                Self.encoderPlan(modelsRoot: modelsRoot),
+                progress: progress,
+                progressSnapshot: progressSnapshot,
+                coordinator: coordinator
+            )
+        }
+        if Self.prefersMetal4Runtime {
+            if isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager) {
+                return
+            }
+            if mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+                return
+            }
+            if ManagedASRModelDownloader.localOnly {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let slot = dictationSlot
+            let release: DictationModelRelease
+            if let preferredRelease,
+               preferredRelease.slot == slot.id,
+               preferredRelease.runtime == slot.runtime {
+                release = preferredRelease
+            } else {
+                release = slot.bundled
+            }
+            let live = slot.liveDirectory(modelsRoot: modelsRoot)
+            guard let staging = try Self.prepareFreshMetalStagingIfNeeded(
+                for: self,
+                release: release,
+                slot: slot,
+                modelsRoot: modelsRoot,
+                fileManager: fileManager
+            ) else {
+                return
+            }
+            try await coordinator.download(
+                release.manifest(id: slot.cacheFolderName),
+                to: staging
+            ) { snapshot in
+                progressSnapshot?(snapshot)
+                if let fraction = snapshot.fractionCompleted {
+                    progress?(fraction, snapshot.message)
+                }
+            }
+            try Task.checkCancellation()
+            try Self.commitMetalReleaseIfNeeded(
+                release,
+                slot: slot,
+                staging: staging,
+                liveDirectory: live,
+                fileManager: fileManager
+            )
+        } else {
+            try Task.checkCancellation()
+            _ = try await ManagedASRModelDownloader.downloadIfNeeded(
+                mlxDecoderPlan(modelsRoot: modelsRoot),
+                progress: progress,
+                progressSnapshot: progressSnapshot,
+                coordinator: coordinator
+            )
+        }
     }
 
     func isAvailableLocally(
@@ -260,7 +400,7 @@ enum MuesliProASRModel: String, CaseIterable {
         // under either runtime format (Metal or MLX), regardless of runtime override env vars.
         let anySiblingInstalled = Self.allCases.contains { sibling in
             sibling != self && (
-                sibling.metalDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+                sibling.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager)
                     || sibling.mlxDecoderPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
             )
         }
