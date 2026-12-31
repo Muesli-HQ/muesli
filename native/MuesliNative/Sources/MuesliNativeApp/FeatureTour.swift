@@ -70,6 +70,8 @@ enum FeatureTourTarget: String, Hashable {
     case cloudCleanupSetting
     case streamingModels
     case experimentalModels
+    case tinyASRCard
+    case dictationSounds = "settings.dictationSounds"
 
     var navigationRoute: FeatureTourNavigationRoute {
         switch self {
@@ -87,7 +89,7 @@ enum FeatureTourTarget: String, Hashable {
             return .tab(.timeline)
         case .cleanupModels:
             return .models(.postProcessing)
-        case .calendarMenu, .recordingIndicatorStyle:
+        case .calendarMenu, .recordingIndicatorStyle, .dictationSounds:
             return .settings(.appearance)
         case .computerUseShortcut, .dictationRecordingMode:
             return .tab(.shortcuts)
@@ -105,7 +107,7 @@ enum FeatureTourTarget: String, Hashable {
             return .meetingsBrowser
         case .meetingPeople:
             return .meetingPeople
-        case .modelSearch, .modelLibrary, .appleSpeechCard, .parakeetFamilyCard, .bodhanFlexCard, .experimentalModels:
+        case .modelSearch, .modelLibrary, .appleSpeechCard, .parakeetFamilyCard, .bodhanFlexCard, .experimentalModels, .tinyASRCard:
             return .models(.dictation)
         case .streamingModels:
             return .models(.streaming)
@@ -139,6 +141,10 @@ enum FeatureTourLiveDemo: String, Equatable, CaseIterable {
     case speakerIdentification
     case batchAudioImport
     case fasterMetalModels
+    case tinyASRMultilingual
+    case canvasLiveDictation
+    case cursorAwareFormatting
+    case dictationIndicatorAndSounds
 }
 
 struct FeatureTourStep: Identifiable, Equatable {
@@ -176,7 +182,46 @@ extension AppState {
 }
 
 enum FeatureTourCatalog {
-    static let latest = FeatureTour(version: "0.8.8", steps: [
+    static let latest = FeatureTour(version: "0.8.9", steps: [
+        FeatureTourStep(
+            id: "tinyasr-multilingual",
+            eyebrow: "MODELS",
+            title: "Offline speech in 75 languages",
+            message: "Download TinyASR packs for fast, private dictation, meetings, and streaming across 75 languages—with automatic local language detection.",
+            icon: .symbol("globe"),
+            target: .tinyASRCard,
+            liveDemo: .tinyASRMultilingual
+        ),
+        FeatureTourStep(
+            id: "canvas-live-dictation",
+            eyebrow: "DICTATIONS",
+            title: "Live dictation in more apps & models",
+            message: "Watch words stream in as you speak across six local models—now including TinyASR, Cohere, and Parakeet—inside browsers, Docs, Notion, and more.",
+            icon: .symbol("text.cursor"),
+            target: .liveDictation,
+            liveDemo: .canvasLiveDictation
+        ),
+        FeatureTourStep(
+            id: "cursor-aware-formatting",
+            eyebrow: "DICTATIONS",
+            title: "Formatting that fits your cursor",
+            message: "muesli reads nearby text around your cursor so dictated words match capitalization, spacing, and punctuation automatically—even mid-sentence.",
+            icon: .symbol("text.badge.checkmark"),
+            target: .appFormatting,
+            liveDemo: .cursorAwareFormatting
+        ),
+        FeatureTourStep(
+            id: "solid-pill-and-sounds",
+            eyebrow: "DICTATION UX",
+            title: "Crisper indicator, paste notices & sounds",
+            message: "Solid dictation pills now use deepened accent surfaces with crisp white waveforms on every preset. Plus clipboard fallback notices and custom start/stop sounds in Settings → Appearance.",
+            icon: .symbol("waveform.circle.fill"),
+            target: .dictationSounds,
+            liveDemo: .dictationIndicatorAndSounds
+        ),
+    ])
+
+    static let release088 = FeatureTour(version: "0.8.8", steps: [
         FeatureTourStep(
             id: "speaker-identification",
             eyebrow: "MEETINGS",
@@ -243,6 +288,9 @@ enum FeatureTourCatalog {
         guard let current = MarketingVersion(version) else { return release086 }
         if let latestVersion = MarketingVersion(latest.version), current >= latestVersion {
             return latest
+        }
+        if let v088 = MarketingVersion(release088.version), current >= v088 {
+            return release088
         }
         if let v087 = MarketingVersion(release087.version), current >= v087 {
             return release087

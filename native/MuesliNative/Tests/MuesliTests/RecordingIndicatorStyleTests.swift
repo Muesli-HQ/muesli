@@ -128,18 +128,33 @@ struct RecordingIndicatorStyleTests {
         #expect(classic.count(in: restingMark, nearer: 0xffffff, than: 0x1e1e2e) >= 40,
                 "Classic at rest should keep a white mark")
 
-        // A light accent keeps the solid surface and draws dark ink, not blue.
+        func hexInt(_ color: NSColor) -> Int {
+            let srgb = color.usingColorSpace(.sRGB) ?? color
+            let r = Int((srgb.redComponent * 255).rounded())
+            let g = Int((srgb.greenComponent * 255).rounded())
+            let b = Int((srgb.blueComponent * 255).rounded())
+            return (r << 16) | (g << 8) | b
+        }
+
+        // Colored accents deepen their solid surface so dots and resting marks stay crisp white.
+        let amberSurface = hexInt(FloatingIndicatorController.solidSurface(hex: "f59e0b"))
         let amber = try PreviewShot(style: .classic, hex: "f59e0b", name: "classic-amber.png")
-        #expect(amber.count(in: recording, near: 0xf59e0b) >= 2000, "Amber recording pill is not opaque amber")
-        #expect(amber.count(in: recording, near: voice) == 0, "Amber pill should not draw unreadable blue dots")
-        #expect(amber.count(in: recording, near: IndicatorWaveformDynamics.darkForegroundRGB) >= 40,
-                "Amber pill should draw voiced dots in dark ink")
-        #expect(amber.count(in: atRest, near: 0xf59e0b) >= 2000, "Amber at rest is not the solid surface")
-        let amberMark = try #require(amber.markArea(onSurface: 0xf59e0b, in: atRest), "No amber idle pill")
-        #expect(amber.count(in: amberMark, nearer: IndicatorWaveformDynamics.darkForegroundRGB, than: 0xf59e0b) >= 40,
-                "Amber at rest should draw its mark in dark ink")
-        #expect(amber.count(in: amberMark, nearer: 0xffffff, than: 0xf59e0b) == 0,
-                "Amber at rest should not draw a white mark")
+        #expect(amber.count(in: recording, near: amberSurface) >= 2000, "Amber recording pill is not deepened solid amber")
+        #expect(amber.count(in: recording, near: voice) == 0, "Amber pill should not draw low-contrast blue dots")
+        #expect(amber.count(in: recording, near: 0xffffff) >= 40, "Amber pill should draw voiced dots in white")
+        #expect(amber.count(in: atRest, near: amberSurface) >= 2000, "Amber at rest is not the deepened solid surface")
+        let amberMark = try #require(amber.markArea(onSurface: amberSurface, in: atRest), "No amber idle pill")
+        #expect(amber.count(in: amberMark, nearer: 0xffffff, than: amberSurface) >= 40,
+                "Amber at rest should draw its mark in white")
+
+        let redSurface = hexInt(FloatingIndicatorController.solidSurface(hex: "ef4444"))
+        let red = try PreviewShot(style: .classic, hex: "ef4444", name: "classic-red.png")
+        #expect(red.count(in: recording, near: redSurface) >= 2000, "Red recording pill is not deepened solid red")
+        #expect(red.count(in: recording, near: voice) == 0, "Red pill should not draw low-contrast blue dots")
+        #expect(red.count(in: recording, near: 0xffffff) >= 40, "Red pill should draw voiced dots in white")
+        let redMark = try #require(red.markArea(onSurface: redSurface, in: atRest), "No red idle pill")
+        #expect(red.count(in: redMark, nearer: 0xffffff, than: redSurface) >= 40,
+                "Red at rest should draw its mark in white")
 
         // The notch: mark alone on the left (no "Listening"), voice dots on the right.
         let notch = try PreviewShot(style: .notch, hex: "1e1e2e", name: "notch.png")

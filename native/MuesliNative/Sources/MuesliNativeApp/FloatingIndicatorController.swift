@@ -4081,8 +4081,12 @@ final class FloatingIndicatorController: NSObject {
     static let waveformPillSize = NSSize(width: 76, height: 22)
 
     /// The solid surface of plain dictation and the Classic idle pill: the
-    /// recording colour, fully opaque. The Appearance previews draw it too.
-    static func solidSurface(hex: String) -> NSColor { .colorWith(hexString: hex, alpha: 1) }
+    /// recording colour, fully opaque and deepened just enough to keep white
+    /// waveform dots, marks, and text readable at WCAG contrast on every
+    /// preset. The Appearance previews draw it too.
+    static func solidSurface(hex: String) -> NSColor {
+        IndicatorWaveformDynamics.deepenedForWhiteInk(.colorWith(hexString: hex, alpha: 1))
+    }
 
     private static func transcribingPillSize(title: String, screenWidth: CGFloat) -> NSSize {
         let font = AppFonts.font(size: 11, weight: .regular)

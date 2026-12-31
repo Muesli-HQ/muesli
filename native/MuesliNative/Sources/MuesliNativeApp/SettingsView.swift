@@ -2970,19 +2970,23 @@ struct SettingsView: View {
                     glassTintPicker
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow("Play sound effects") {
-                    settingsControl("sound")
-                }
-                if appState.config.soundEnabled {
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Dictation start sound") {
-                        dictationSoundControl("dictation_start_sound", sound: appState.config.dictationStartSound)
+                VStack(spacing: 0) {
+                    settingsCompactRow("Play sound effects") {
+                        settingsControl("sound")
                     }
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Dictation stop sound") {
-                        dictationSoundControl("dictation_stop_sound", sound: appState.config.dictationStopSound)
+                    if appState.config.soundEnabled {
+                        Divider().background(MuesliTheme.surfaceBorder)
+                        settingsRow("Dictation start sound") {
+                            dictationSoundControl("dictation_start_sound", sound: appState.config.dictationStartSound)
+                        }
+                        Divider().background(MuesliTheme.surfaceBorder)
+                        settingsRow("Dictation stop sound") {
+                            dictationSoundControl("dictation_stop_sound", sound: appState.config.dictationStopSound)
+                        }
                     }
                 }
+                .id(FeatureTourTarget.dictationSounds.rawValue)
+                .featureTourTarget(.dictationSounds)
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Show next meeting in menu bar") {
                     settingsControl("show_next_meeting")

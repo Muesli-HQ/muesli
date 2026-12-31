@@ -99,6 +99,27 @@ enum IndicatorWaveformDynamics {
 
     // MARK: Surface palette
 
+    /// Deepens a surface color just enough (scaling sRGB channels uniformly
+    /// toward black to preserve hue) so white ink reaches `minimumContrast`
+    /// against it. Colors that already meet the contrast ratio are returned
+    /// unchanged.
+    static func deepenedForWhiteInk(_ color: NSColor, minimumContrast: CGFloat = 4.6) -> NSColor {
+        guard contrastRatio(.white, color) < minimumContrast else { return color }
+        let c = srgbComponents(color)
+        var low: CGFloat = 0
+        var high: CGFloat = 1
+        for _ in 0..<24 {
+            let mid = (low + high) / 2
+            let candidate = NSColor(srgbRed: c.r * mid, green: c.g * mid, blue: c.b * mid, alpha: 1)
+            if contrastRatio(.white, candidate) >= minimumContrast {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return NSColor(srgbRed: c.r * low, green: c.g * low, blue: c.b * low, alpha: 1)
+    }
+
     /// Marks (silent dots, shimmer, cancel, finish, text) and voiced dots that
     /// stay readable on a solid pill `surface`. The default dark surface keeps
     /// white marks and blue speech; a light accent such as amber gets near-black
