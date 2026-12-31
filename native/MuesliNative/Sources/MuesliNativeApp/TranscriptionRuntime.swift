@@ -13,6 +13,9 @@ struct SpeechSegment: Sendable {
     let end: Double
     let text: String
     var isCompleteWord = false
+    /// Preserves explicit no-space boundaries (e.g. TinyASR CJK characters / Khmer syllables)
+    /// across diarization consolidation without relying on gap/length heuristics.
+    var joinsPrevious = false
 }
 
 struct SpeechTranscriptionResult: Sendable {
@@ -54,7 +57,7 @@ extension SpeechTranscriptionResult {
                     text = ChineseTranscriptionOutput.apply(segment.text, language: language)
                 }
                 offset += count
-                return SpeechSegment(start: segment.start, end: segment.end, text: text, isCompleteWord: segment.isCompleteWord)
+                return SpeechSegment(start: segment.start, end: segment.end, text: text, isCompleteWord: segment.isCompleteWord, joinsPrevious: segment.joinsPrevious)
             }
         }
         return Self(

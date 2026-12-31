@@ -315,7 +315,13 @@ actor MeetingRecordingTranscriber {
             let display = String(token)
             if let index = remaining.lastIndex(where: { $0.text.caseInsensitiveCompare(display) == .orderedSame }) {
                 let segment = remaining[index]
-                matched.append(SpeechSegment(start: offset + segment.start, end: offset + segment.end, text: display, isCompleteWord: segment.isCompleteWord))
+                matched.append(SpeechSegment(
+                    start: offset + segment.start,
+                    end: offset + segment.end,
+                    text: display,
+                    isCompleteWord: true,
+                    joinsPrevious: segment.joinsPrevious
+                ))
                 remaining = remaining[..<index]
                 continue
             }
@@ -344,7 +350,8 @@ actor MeetingRecordingTranscriber {
                     start: offset + segment.start,
                     end: offset + segment.end,
                     text: segment.text,
-                    isCompleteWord: segment.isCompleteWord
+                    isCompleteWord: true,
+                    joinsPrevious: segment.joinsPrevious
                 ))
             }
             remaining = remaining[..<range.lowerBound]

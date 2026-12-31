@@ -565,11 +565,42 @@ public final class TinyASRRuntime: @unchecked Sendable {
 /// Live streaming session backed by `tinyasr_session`.
 /// Thread-safe via an internal lock; holds a strong reference to `TinyASRRuntime`.
 public final class TinyASRStreamingSession: @unchecked Sendable {
-    private static let lidMinimumSamples = TinyASRRuntime.sampleRate * 2 // 2.0 s
-    private static let lidRetryStepSamples = TinyASRRuntime.sampleRate * 4 / 5 // 0.8 s between retries
+    static let lidMinimumSamples = 20_480 // 1.28 s (four 320 ms chunks)
+    static let lidRetryStepSamples = 10_240 // 0.64 s (two 320 ms chunks)
+    public static let lidSilenceTailSamples = TinyASRRuntime.sampleRate // 1.0 s rolling silence tail
     private static let lidMaximumBufferSamples = TinyASRRuntime.sampleRate * 4 // 4.0 s
     private static let lidFinishMinimumSamples = TinyASRRuntime.sampleRate / 2 // 0.5 s
     private static let lidSwitchThreshold: Float = 0.72
+
+    public enum OpeningLIDAction: Equatable, Sendable {
+        case keepListening
+        case trimSilenceTail([Float])
+        case lock(shouldSwitch: Bool)
+    }
+
+    /// Evaluates one auto-detect LID check against the opening buffer.
+    /// During live pushes (`forceLock == false`), silent buffers trim to a bounded rolling tail
+    /// and never lock the language before real speech supplies detection evidence.
+    public static func evaluateOpeningLID(
+        buffered: [Float],
+        detection: TinyASRLanguageDetection,
+        currentLanguage: String,
+        threshold: Float,
+        forceLock: Bool,
+        silenceTailSamples: Int = TinyASRStreamingSession.lidSilenceTailSamples
+    ) -> OpeningLIDAction {
+        let isConfident = detection.didDetectSpeech && detection.probability >= threshold
+        if !detection.didDetectSpeech && !forceLock {
+            return .trimSilenceTail(Array(buffered.suffix(max(0, silenceTailSamples))))
+        }
+        guard isConfident || forceLock else {
+            return .keepListening
+        }
+        let shouldSwitch = isConfident
+            && TinyASRRuntime.spokenLanguageKey(of: detection.code)
+                != TinyASRRuntime.spokenLanguageKey(of: currentLanguage)
+        return .lock(shouldSwitch: shouldSwitch)
+    }
 
     private let lock = NSLock()
     private let runtime: TinyASRRuntime
@@ -743,15 +774,27 @@ public final class TinyASRStreamingSession: @unchecked Sendable {
         forceLock: Bool
     ) -> [TinyASREvent]? {
         let detection = runtime.detectLanguage(samples: buffered, fallback: currentLanguage)
-        let isConfident = detection.didDetectSpeech && detection.probability >= threshold
-        if isConfident || forceLock {
+        let action = Self.evaluateOpeningLID(
+            buffered: buffered,
+            detection: detection,
+            currentLanguage: currentLanguage,
+            threshold: threshold,
+            forceLock: forceLock
+        )
+        switch action {
+        case .trimSilenceTail(let retained):
+            autoDetectBuffer = retained
+            lastLIDCheckSamples = 0
+            return nil
+        case .keepListening:
+            return nil
+        case .lock(let shouldSwitch):
             autoDetectLocked = true
             autoDetectBuffer = nil
+            guard shouldSwitch else { return nil }
         }
 
-        guard isConfident,
-              TinyASRRuntime.spokenLanguageKey(of: detection.code) != TinyASRRuntime.spokenLanguageKey(of: currentLanguage),
-              let replacement = try? Self.createCSession(
+        guard let replacement = try? Self.createCSession(
                 runtime: runtime,
                 language: detection.code,
                 beam: beam,

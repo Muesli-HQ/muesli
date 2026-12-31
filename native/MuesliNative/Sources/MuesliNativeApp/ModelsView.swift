@@ -1898,7 +1898,7 @@ struct ModelsView: View {
                     }
                 } else {
                     modelCardButton("Download") {
-                        startDownload(option)
+                        startDownload(option, tinyASRPackOverride: tinyASRPackForCard)
                     }
                     .disabled(incompatibilityReason != nil)
                     .help(incompatibilityReason ?? "Download")
@@ -2577,11 +2577,13 @@ struct ModelsView: View {
 
     // MARK: - Actions
 
-    private func startDownload(_ option: BackendOption) {
+    private func startDownload(_ option: BackendOption, tinyASRPackOverride: TinyASRPack? = nil) {
         guard appState.modelLibrary.canStartDownload(option.model, kind: .backend) else { return }
         if let prerequisite = controller.modelSetupPrerequisite(for: option) {
             guard case .terms(let license) = prerequisite else { return }
-            controller.requestHealthAIModelLicense(license) { startDownload(option) }
+            controller.requestHealthAIModelLicense(license) {
+                startDownload(option, tinyASRPackOverride: tinyASRPackOverride)
+            }
             return
         }
         withAnimation { _ = downloadingModels.insert(option.model) }
@@ -2592,7 +2594,7 @@ struct ModelsView: View {
         downloadGenerations[option.model] = generation
 
         let startTime = Date()
-        let tinyASRPackSnapshot = shownTinyASRPack
+        let tinyASRPackSnapshot = tinyASRPackOverride ?? shownTinyASRPack
         if option == .tinyASR {
             appState.modelLibrary.downloadingTinyASRPackID = tinyASRPackSnapshot.id
         }

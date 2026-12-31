@@ -500,21 +500,21 @@ actor TinyASRBackend {
                     start: last.start,
                     end: last.end,
                     text: normalizedLast,
-                    isCompleteWord: last.isCompleteWord
+                    isCompleteWord: last.isCompleteWord,
+                    joinsPrevious: last.joinsPrevious
                 )
             }
         }
         let normalizedText = Self.normalizeFinalEllipsis(transcription.text, language: transcription.language)
         if wordTiming && !words.isEmpty {
-            let text: String
-            if words.allSatisfy(\.isCompleteWord) {
-                text = words.map(\.text).joined(separator: " ")
-            } else {
-                text = normalizedText
-                    .replacingOccurrences(of: "\n\n", with: " ")
-                    .replacingOccurrences(of: "\n", with: " ")
+            var joinedText = ""
+            for word in words {
+                if !joinedText.isEmpty && !word.joinsPrevious {
+                    joinedText.append(" ")
+                }
+                joinedText.append(word.text)
             }
-            return SpeechTranscriptionResult(text: text, segments: words, words: words)
+            return SpeechTranscriptionResult(text: joinedText, segments: words, words: words)
         }
         let segments: [SpeechSegment]
         if normalizedText.isEmpty {
@@ -535,8 +535,8 @@ actor TinyASRBackend {
     /// Converts TinyASR word tokens into timed `SpeechSegment` records with no leading
     /// whitespace. Standalone punctuation with `join == true` attaches to the preceding unit;
     /// non-punctuation joined units (CJK characters / Khmer syllables) stay as separate timed
-    /// segments with `isCompleteWord: false` so speaker changes inside joined text are preserved
-    /// without inserting spurious spaces.
+    /// word segments with `isCompleteWord: true` and `joinsPrevious: true` so speaker changes
+    /// and exact spacing are preserved through consolidation.
     static func speechWordSegments(from words: [TinyASRWord]) -> [SpeechSegment] {
         var result: [SpeechSegment] = []
         result.reserveCapacity(words.count)
@@ -553,26 +553,23 @@ actor TinyASRBackend {
                 }
                 continue
             }
-            if word.join, !previousEndedWithNewline, let last = result.popLast() {
+            if word.join, !previousEndedWithNewline, let last = result.last {
                 if trimmed.allSatisfy(\.isPunctuation) {
+                    result.removeLast()
                     result.append(SpeechSegment(
                         start: last.start,
                         end: max(last.end, word.end),
                         text: last.text + trimmed,
-                        isCompleteWord: last.isCompleteWord
+                        isCompleteWord: last.isCompleteWord,
+                        joinsPrevious: last.joinsPrevious
                     ))
                 } else {
-                    result.append(SpeechSegment(
-                        start: last.start,
-                        end: last.end,
-                        text: last.text,
-                        isCompleteWord: false
-                    ))
                     result.append(SpeechSegment(
                         start: word.start,
                         end: max(word.start, word.end),
                         text: trimmed,
-                        isCompleteWord: false
+                        isCompleteWord: true,
+                        joinsPrevious: true
                     ))
                 }
             } else {
@@ -580,7 +577,8 @@ actor TinyASRBackend {
                     start: word.start,
                     end: max(word.start, word.end),
                     text: trimmed,
-                    isCompleteWord: true
+                    isCompleteWord: true,
+                    joinsPrevious: false
                 ))
             }
             previousEndedWithNewline = word.text.hasSuffix("\n")

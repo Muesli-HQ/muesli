@@ -4117,6 +4117,18 @@ public final class MuesliController: NSObject {
         )
     }
 
+    func reprepareActiveTinyASRPackIfInstalled(_ pack: TinyASRPack) {
+        guard selectedBackend == .tinyASR,
+              !selectedDictationProvider.isHosted,
+              TinyASRBackend.isPackInstalled(pack) else { return }
+        let preparation = beginDictationBackendPreparation()
+        let task = Task { [weak self] in
+            guard let self, self.dictationBackendPreparation.owns(preparation) else { return }
+            _ = await self.prepareDictationBackend(.tinyASR, preparation: preparation)
+        }
+        dictationBackendPreparation.track(task, for: preparation)
+    }
+
     @discardableResult
     private func beginDictationBackendPreparation() -> UUID {
         // Clear the previous selection's spinner synchronously, even when the new
@@ -15365,6 +15377,9 @@ public final class MuesliController: NSObject {
         let bodhanLanguage = config.resolvedBodhanLanguage
         let bodhanOutputMode = config.resolvedBodhanOutputMode
         let cohereLanguage = config.resolvedCohereLanguage
+        let tinyASRPack = config.resolvedTinyASRPack
+        let tinyASRLanguage = config.resolvedTinyASRLanguage
+        let tinyASRCustomWords = config.customWords
         guard let captureApplication = NSWorkspace.shared.frontmostApplication else { return }
         let pendingAudio = BufferedDictationCaptureAudio()
         let family = backend.bufferedLiveAnalyticsRoute
@@ -15396,6 +15411,8 @@ public final class MuesliController: NSObject {
                 whisperLanguage: whisperLanguage, parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 cohereLanguage: cohereLanguage,
+                tinyASRPack: tinyASRPack, tinyASRLanguage: tinyASRLanguage,
+                tinyASRCustomWords: tinyASRCustomWords,
                 pendingAudio: pendingAudio, previewTrace: previewTrace)
         }
     }
@@ -15404,6 +15421,7 @@ public final class MuesliController: NSObject {
         backend: BackendOption, whisperLanguage: WhisperKitLanguage, parakeetLanguage: ParakeetLanguage,
         bodhanLanguage: BodhanLanguage, bodhanOutputMode: BodhanOutputMode,
         cohereLanguage: CohereTranscribeLanguage,
+        tinyASRPack: TinyASRPack, tinyASRLanguage: String?, tinyASRCustomWords: [CustomWord],
         pendingAudio: BufferedDictationCaptureAudio, previewTrace: DictationLatencyTraceToken?) {
         target.onSuspended = { [weak self] in
             guard let self, self.bufferedDictationContext?.id == id else { return }
@@ -15464,9 +15482,9 @@ public final class MuesliController: NSObject {
                 parakeetLanguage: parakeetLanguage,
                 bodhanLanguage: bodhanLanguage, bodhanOutputMode: bodhanOutputMode,
                 cohereLanguage: cohereLanguage,
-                tinyASRPack: config.resolvedTinyASRPack,
-                tinyASRLanguage: config.resolvedTinyASRLanguage,
-                tinyASRCustomWords: config.customWords,
+                tinyASRPack: tinyASRPack,
+                tinyASRLanguage: tinyASRLanguage,
+                tinyASRCustomWords: tinyASRCustomWords,
                 onUpdate: { [weak self] update in
                     Task { @MainActor [weak self] in
                         guard let self, let current = self.bufferedDictationContext,

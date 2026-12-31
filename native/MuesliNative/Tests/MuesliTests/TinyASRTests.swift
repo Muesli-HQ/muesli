@@ -1,6 +1,8 @@
 import CryptoKit
+import FluidAudio
 import Foundation
 import MuesliCore
+import os
 import Testing
 import TinyASR
 import zlib
@@ -110,7 +112,9 @@ struct TinyASRTests {
 
         let cjkSegments = TinyASRBackend.speechWordSegments(from: open + tail)
         #expect(cjkSegments.map(\.text) == ["你", "好！"])
-        #expect(cjkSegments.allSatisfy { !$0.isCompleteWord })
+        #expect(cjkSegments.allSatisfy { $0.isCompleteWord })
+        #expect(cjkSegments.first?.joinsPrevious == false)
+        #expect(cjkSegments.last?.joinsPrevious == true)
         let cjkTimed = MeetingRecordingTranscriber.timedWords(for: "你好！", in: cjkSegments, offset: 10.0)
         #expect(cjkTimed?.count == 2)
         #expect(cjkTimed?.first?.text == "你")
@@ -286,16 +290,24 @@ struct TinyASRTests {
         #expect(emptyResult.canReuse)
         #expect(emptyResult.text.isEmpty)
 
-        var sawFailure = false
+        let failureSignal = AsyncStream<Void>.makeStream()
         let failedSession = TinyASRNativeStreamingSession(
             openSession: { throw TinyASRError.invalidState("boom") },
             onUpdate: { _ in },
-            onFailure: { _ in sawFailure = true }
+            onFailure: { _ in
+                failureSignal.continuation.yield(())
+                failureSignal.continuation.finish()
+            }
         )
         failedSession.enqueue([Float](repeating: 0, count: TinyASRNativeStreamingSession.chunkSamples))
         let failedResult = await failedSession.finishForReuse()
         #expect(!failedResult.canReuse)
         #expect(failedResult.fallbackReason == .transcriptionFailed)
+        var sawFailure = false
+        for await _ in failureSignal.stream {
+            sawFailure = true
+            break
+        }
         #expect(sawFailure)
 
         let cancelledSession = TinyASRNativeStreamingSession(
@@ -362,6 +374,381 @@ struct TinyASRTests {
         #expect(NativeFileTranscriptionModel.supportsTinyASRLanguage("auto", inPack: "zh"))
     }
 
+    @Test func progressiveOpenWordPromotionIsSmoothMonotonicAndHoldsBackEllipsis() async {
+        let fake = FakeTinyASRIncrementalSession(
+            isLanguageLocked: true,
+            pushes: [
+                TinyASRStreamingUpdate(
+                    text: "Hello world...",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Hello", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "world...", start: 0.28, end: 0.52),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "Hello world today",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Hello", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "world", start: 0.28, end: 0.52),
+                        TinyASRWord(text: "today", start: 0.56, end: 0.80),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "Hello world today is",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Hello", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "world", start: 0.28, end: 0.52),
+                        TinyASRWord(text: "today", start: 0.56, end: 0.80),
+                        TinyASRWord(text: "is", start: 0.84, end: 0.96),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "Hello world today is Okay,",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Hello", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "world", start: 0.28, end: 0.52),
+                        TinyASRWord(text: "today", start: 0.56, end: 0.80),
+                        TinyASRWord(text: "is", start: 0.84, end: 0.96),
+                        TinyASRWord(text: "Okay,", start: 1.00, end: 1.24),
+                    ],
+                    tailWords: [TinyASRWord(text: "fine", start: 1.28, end: 1.44)],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "Hello world today is Okay fine",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Hello", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "world", start: 0.28, end: 0.52),
+                        TinyASRWord(text: "today", start: 0.56, end: 0.80),
+                        TinyASRWord(text: "is", start: 0.84, end: 0.96),
+                        TinyASRWord(text: "Okay", start: 1.00, end: 1.24),
+                        TinyASRWord(text: "fine", start: 1.28, end: 1.44),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+            ],
+            final: TinyASRTranscription(
+                text: "Hello world today is Okay fine.",
+                words: [
+                    TinyASRWord(text: "Hello", start: 0.0, end: 0.25),
+                    TinyASRWord(text: "world", start: 0.28, end: 0.52),
+                    TinyASRWord(text: "today", start: 0.56, end: 0.80),
+                    TinyASRWord(text: "is", start: 0.84, end: 0.96),
+                    TinyASRWord(text: "Okay", start: 1.00, end: 1.24),
+                    TinyASRWord(text: "fine.", start: 1.28, end: 1.44),
+                ],
+                language: "en"
+            )
+        )
+
+        let updatesBox = OSAllocatedUnfairLock(initialState: [BufferedTranscriptionUpdate]())
+        let session = TinyASRNativeStreamingSession(
+            openSession: { fake },
+            onUpdate: { update in
+                updatesBox.withLock { $0.append(update) }
+            },
+            onFailure: { _ in }
+        )
+
+        let chunk = [Float](repeating: 0, count: TinyASRNativeStreamingSession.chunkSamples)
+        for i in 1...5 {
+            session.enqueue(chunk)
+            await fake.waitForPushCount(i)
+        }
+        let result = await session.finishForReuse()
+        #expect(result.canReuse)
+        #expect(result.text == "Hello world today is Okay fine.")
+
+        let captured = updatesBox.withLock { $0 }
+
+        // Committed prefix must be strictly monotonic across every emitted update.
+        var previousCommitted = ""
+        for update in captured {
+            #expect(update.committedText.hasPrefix(previousCommitted))
+            #expect(!update.committedText.contains("..."))
+            previousCommitted = update.committedText
+        }
+        // First agreement promotes "Hello" before any sentence boundary occurs.
+        #expect(captured.contains(where: { $0.committedText == "Hello" }))
+        // Later pushes advance progressively through the open sentence.
+        #expect(captured.contains(where: { $0.committedText == "Hello world today" }))
+        // No duplicate words anywhere in committed + tail.
+        for update in captured {
+            #expect(!update.text.contains("Hello Hello"))
+            #expect(!update.text.contains("Okay, Okay"))
+        }
+    }
+
+    @Test func sentenceFreezeTransitionAndTinyParReplacePreserveReuseWithoutDuplication() async {
+        let fake = FakeTinyASRIncrementalSession(
+            isLanguageLocked: true,
+            pushes: [
+                TinyASRStreamingUpdate(
+                    text: "First sentence.",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "First", start: 0.0, end: 0.2),
+                        TinyASRWord(text: "sentence.", start: 0.25, end: 0.5),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "First sentence. Second",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "First", start: 0.0, end: 0.2),
+                        TinyASRWord(text: "sentence.", start: 0.25, end: 0.5),
+                        TinyASRWord(text: "Second", start: 0.6, end: 0.8),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "First sentence. Second line.",
+                    committedWords: [
+                        TinyASRWord(text: "First", start: 0.0, end: 0.2),
+                        TinyASRWord(text: "sentence.", start: 0.25, end: 0.5),
+                    ],
+                    openWords: [
+                        TinyASRWord(text: "Second", start: 0.6, end: 0.8),
+                        TinyASRWord(text: "line.", start: 0.85, end: 1.1),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+            ],
+            // Simulate tinypar inserting a paragraph break into previously committed text.
+            final: TinyASRTranscription(
+                text: "First sentence.\n\nSecond line.",
+                words: [
+                    TinyASRWord(text: "First", start: 0.0, end: 0.2),
+                    TinyASRWord(text: "sentence.", start: 0.25, end: 0.5),
+                    TinyASRWord(text: "\n\n", start: 0.5, end: 0.5, join: true),
+                    TinyASRWord(text: "Second", start: 0.6, end: 0.8),
+                    TinyASRWord(text: "line.", start: 0.85, end: 1.1),
+                ],
+                language: "en"
+            )
+        )
+
+        let updatesBox = OSAllocatedUnfairLock(initialState: [BufferedTranscriptionUpdate]())
+        let session = TinyASRNativeStreamingSession(
+            openSession: { fake },
+            onUpdate: { update in
+                updatesBox.withLock { $0.append(update) }
+            },
+            onFailure: { _ in }
+        )
+
+        let chunk = [Float](repeating: 0, count: TinyASRNativeStreamingSession.chunkSamples)
+        for i in 1...3 {
+            session.enqueue(chunk)
+            await fake.waitForPushCount(i)
+        }
+        let result = await session.finishForReuse()
+        #expect(result.canReuse)
+        #expect(result.fallbackReason == nil)
+        #expect(result.diagnostics.qualityConcern == .committedTranscriptChanged)
+        #expect(result.text == "First sentence.\n\nSecond line.")
+
+        let captured = updatesBox.withLock { $0 }
+
+        for update in captured {
+            #expect(!update.text.contains("First sentence. First sentence."))
+            #expect(!update.text.contains("First sentence.First sentence."))
+        }
+        #expect(captured.last?.committedText == "First sentence. Second")
+    }
+
+    @Test func autoDetectUnlockedGateSuppressesCommitsUntilLocked() async {
+        let fake = FakeTinyASRIncrementalSession(
+            isLanguageLocked: false,
+            lockOnPushNumber: 3,
+            pushes: [
+                TinyASRStreamingUpdate(
+                    text: "Bonjour tout",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Bonjour", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "tout", start: 0.30, end: 0.50),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "Bonjour tout le",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Bonjour", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "tout", start: 0.30, end: 0.50),
+                        TinyASRWord(text: "le", start: 0.55, end: 0.65),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "en"
+                ),
+                TinyASRStreamingUpdate(
+                    text: "Bonjour tout le monde",
+                    committedWords: [],
+                    openWords: [
+                        TinyASRWord(text: "Bonjour", start: 0.0, end: 0.25),
+                        TinyASRWord(text: "tout", start: 0.30, end: 0.50),
+                        TinyASRWord(text: "le", start: 0.55, end: 0.65),
+                        TinyASRWord(text: "monde", start: 0.70, end: 0.90),
+                    ],
+                    tailWords: [],
+                    events: [],
+                    language: "fr"
+                ),
+            ],
+            final: TinyASRTranscription(
+                text: "Bonjour tout le monde.",
+                words: [
+                    TinyASRWord(text: "Bonjour", start: 0.0, end: 0.25),
+                    TinyASRWord(text: "tout", start: 0.30, end: 0.50),
+                    TinyASRWord(text: "le", start: 0.55, end: 0.65),
+                    TinyASRWord(text: "monde.", start: 0.70, end: 0.90),
+                ],
+                language: "fr"
+            )
+        )
+
+        let updatesBox = OSAllocatedUnfairLock(initialState: [BufferedTranscriptionUpdate]())
+        let session = TinyASRNativeStreamingSession(
+            openSession: { fake },
+            onUpdate: { update in
+                updatesBox.withLock { $0.append(update) }
+            },
+            onFailure: { _ in }
+        )
+
+        let chunk = [Float](repeating: 0, count: TinyASRNativeStreamingSession.chunkSamples)
+        for i in 1...3 {
+            session.enqueue(chunk)
+            await fake.waitForPushCount(i)
+        }
+        let result = await session.finishForReuse()
+        #expect(result.canReuse)
+
+        let captured = updatesBox.withLock { $0 }
+
+        #expect(captured.count >= 3)
+        #expect(captured[0].committedText.isEmpty)
+        #expect(captured[1].committedText.isEmpty)
+        #expect(captured[2].committedText == "Bonjour tout le")
+    }
+
+    @Test func joinedCJKSegmentsPreserveSpacingBeyondEightCharsAndSplitAcrossSpeakers() throws {
+        let chars = ["我", "今", "天", "早", "上", "去", "了", "公", "司", "开", "会", "议"]
+        let words = chars.enumerated().map { idx, ch in
+            TinyASRWord(text: ch, start: Double(idx) * 0.1, end: Double(idx) * 0.1 + 0.08, join: idx > 0)
+        }
+        let segments = TinyASRBackend.speechWordSegments(from: words)
+        #expect(segments.count == 12)
+        #expect(segments[0].isCompleteWord)
+        #expect(!segments[0].joinsPrevious)
+        #expect(segments.dropFirst().allSatisfy { $0.isCompleteWord && $0.joinsPrevious })
+
+        let fullText = chars.joined()
+        let timed = try #require(MeetingRecordingTranscriber.timedWords(for: fullText, in: segments, offset: 0))
+        #expect(timed.count == 12)
+        #expect(timed.dropFirst().allSatisfy { $0.joinsPrevious })
+
+        // Same speaker across 12 chars (> old 8-char heuristic limit) must produce zero spaces.
+        let sameSpeaker = TranscriptFormatter.merge(
+            micSegments: [],
+            systemSegments: timed,
+            diarizationSegments: [TimedSpeakerSegment(speakerId: "a", embedding: [], startTimeSeconds: 0, endTimeSeconds: 5, qualityScore: 1.0)],
+            meetingStart: .now,
+            conservativeSpeakerAttribution: true
+        )
+        #expect(sameSpeaker.contains("Speaker 1: \(fullText)"))
+
+        // Speaker change mid-run splits cleanly at the exact character boundary.
+        let splitSpeaker = TranscriptFormatter.merge(
+            micSegments: [],
+            systemSegments: timed,
+            diarizationSegments: [
+                TimedSpeakerSegment(speakerId: "a", embedding: [], startTimeSeconds: 0, endTimeSeconds: 0.6, qualityScore: 1.0),
+                TimedSpeakerSegment(speakerId: "b", embedding: [], startTimeSeconds: 0.6, endTimeSeconds: 5, qualityScore: 1.0),
+            ],
+            meetingStart: .now,
+            conservativeSpeakerAttribution: true
+        )
+        #expect(splitSpeaker.contains("Speaker 1: 我今天早上去"))
+        #expect(splitSpeaker.contains("Speaker 2: 了公司开会议"))
+
+        // Mic and system turn normalizers retain per-unit timings.
+        let result = SpeechTranscriptionResult(text: fullText, segments: segments, words: segments)
+        let micNormalized = MicTurnNormalizer.normalize(result: result, startTime: 10, endTime: 12)
+        let sysNormalized = SystemTurnNormalizer.normalize(result: result, startTime: 10, endTime: 12)
+        #expect(micNormalized.count == 12)
+        #expect(sysNormalized.count == 12)
+        #expect(micNormalized.dropFirst().allSatisfy { $0.joinsPrevious })
+        #expect(sysNormalized.dropFirst().allSatisfy { $0.joinsPrevious })
+    }
+
+    @Test func openingLIDEvaluatesSilenceWithoutPrematurelyLocking() {
+        let silentBuffer = [Float](repeating: 0.0, count: 25_600)
+        let silentAction = TinyASRStreamingSession.evaluateOpeningLID(
+            buffered: silentBuffer,
+            detection: TinyASRLanguageDetection(code: "en", probability: 0.0, didDetectSpeech: false),
+            currentLanguage: "en",
+            threshold: 0.72,
+            forceLock: false
+        )
+        #expect(silentAction == .trimSilenceTail([Float](repeating: 0.0, count: TinyASRStreamingSession.lidSilenceTailSamples)))
+
+        let speechLow = TinyASRStreamingSession.evaluateOpeningLID(
+            buffered: silentBuffer,
+            detection: TinyASRLanguageDetection(code: "fr", probability: 0.55, didDetectSpeech: true),
+            currentLanguage: "en",
+            threshold: 0.72,
+            forceLock: false
+        )
+        #expect(speechLow == .keepListening)
+
+        let speechHighSwitch = TinyASRStreamingSession.evaluateOpeningLID(
+            buffered: silentBuffer,
+            detection: TinyASRLanguageDetection(code: "fr", probability: 0.85, didDetectSpeech: true),
+            currentLanguage: "en",
+            threshold: 0.72,
+            forceLock: false
+        )
+        #expect(speechHighSwitch == .lock(shouldSwitch: true))
+
+        let speechForced = TinyASRStreamingSession.evaluateOpeningLID(
+            buffered: silentBuffer,
+            detection: TinyASRLanguageDetection(code: "fr", probability: 0.55, didDetectSpeech: true),
+            currentLanguage: "en",
+            threshold: 0.72,
+            forceLock: true
+        )
+        #expect(speechForced == .lock(shouldSwitch: false))
+    }
+
     private func gzipCompress(_ data: Data) throws -> Data {
         var stream = z_stream()
         let status = deflateInit2_(
@@ -406,5 +793,76 @@ struct TinyASRTests {
             }
         }
         return output
+    }
+}
+
+private final class FakeTinyASRIncrementalSession: TinyASRIncrementalSession, @unchecked Sendable {
+    private struct State {
+        var locked: Bool
+        var pushIndex = 0
+        var waiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+    private let lockOnPushNumber: Int?
+    private let pushes: [TinyASRStreamingUpdate]
+    private let finalResult: TinyASRTranscription
+
+    init(
+        isLanguageLocked: Bool,
+        lockOnPushNumber: Int? = nil,
+        pushes: [TinyASRStreamingUpdate],
+        final: TinyASRTranscription
+    ) {
+        self.state = OSAllocatedUnfairLock(initialState: State(locked: isLanguageLocked))
+        self.lockOnPushNumber = lockOnPushNumber
+        self.pushes = pushes
+        self.finalResult = final
+    }
+
+    var isLanguageLocked: Bool {
+        state.withLock { $0.locked }
+    }
+
+    func waitForPushCount(_ count: Int) async {
+        await withCheckedContinuation { continuation in
+            let ready = state.withLock { s -> Bool in
+                if s.pushIndex >= count { return true }
+                s.waiters.append((count, continuation))
+                return false
+            }
+            if ready { continuation.resume() }
+        }
+    }
+
+    func push(_ samples: [Float]) -> TinyASRStreamingUpdate {
+        let (current, readyWaiters) = state.withLock { s -> (Int, [CheckedContinuation<Void, Never>]) in
+            let current = s.pushIndex
+            s.pushIndex += 1
+            if let lockOnPushNumber, s.pushIndex >= lockOnPushNumber {
+                s.locked = true
+            }
+            let ready = s.waiters.filter { s.pushIndex >= $0.target }.map(\.continuation)
+            s.waiters.removeAll { s.pushIndex >= $0.target }
+            return (current, ready)
+        }
+        for waiter in readyWaiters {
+            waiter.resume()
+        }
+        if current < pushes.count {
+            return pushes[current]
+        }
+        return pushes.last ?? TinyASRStreamingUpdate(
+            text: "",
+            committedWords: [],
+            openWords: [],
+            tailWords: [],
+            events: [],
+            language: finalResult.language
+        )
+    }
+
+    func finish() -> TinyASRTranscription {
+        finalResult
     }
 }
