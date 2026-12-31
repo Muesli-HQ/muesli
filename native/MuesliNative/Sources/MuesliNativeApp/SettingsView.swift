@@ -2975,7 +2975,7 @@ struct SettingsView: View {
                 }
                 if appState.config.soundEnabled {
                     Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Dictation start sound", description: "Cues play through speakers, not headphones. Previews play on any output.") {
+                    settingsRow("Dictation start sound") {
                         dictationSoundControl("dictation_start_sound", sound: appState.config.dictationStartSound)
                     }
                     Divider().background(MuesliTheme.surfaceBorder)
