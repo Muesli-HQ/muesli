@@ -88,4 +88,17 @@ struct DictationSoundTests {
         #expect(controller.appState.config.dictationStopSound == .pop)
         #expect(configStore.load().dictationStopSound == .pop)
     }
+
+    @Test("start-cue ducking delay is zero for none and bounded by each selected sound's duration")
+    @MainActor
+    func startCueDuckingDelayMatchesSelectedSound() {
+        #expect(SoundController.computeDuckingDelay(for: .none) == 0)
+        #expect(SoundController.dictationStartCueDuckingDelay(for: .none) == 0)
+        for sound in DictationSound.allCases where sound != .none {
+            let delay = SoundController.computeDuckingDelay(for: sound)
+            #expect(delay > 0 && delay <= DictationAudioSessionManager.maxStartCueDuckingDelay, "\(sound)")
+        }
+        let keycapDelay = SoundController.computeDuckingDelay(for: .keycapClick)
+        #expect(keycapDelay > 0 && keycapDelay < DictationAudioSessionManager.maxStartCueDuckingDelay)
+    }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import AudioToolbox
 import AVFAudio
+import os
 
 /// Plays subtle sounds for dictation and Quill lifecycle events.
 /// Sounds are skipped when `soundEnabled` is false.
@@ -15,6 +16,8 @@ enum SoundController {
         return all.filter { seen.insert($0).inserted }
     }()
 
+    private nonisolated static let cachedDuckingDelays = OSAllocatedUnfairLock<[DictationSound: TimeInterval]>(initialState: [:])
+
     static func prewarmLifecycleSounds() {
         var systemNames: [String] = []
         var bundledNames: [String] = []
@@ -24,9 +27,12 @@ enum SoundController {
             case .bundled(let name): bundledNames.append(name)
             }
         }
-        _ = dictationStartCueDuckingDelay
         SystemSoundPlayer.prewarm(names: systemNames)
         SystemSoundPlayer.prewarmBundled(names: bundledNames)
+        SystemSoundPlayer.prewarmDurations(for: DictationSound.allCases) { sound in
+            let delay = computeDuckingDelay(for: sound)
+            cachedDuckingDelays.withLock { $0[sound] = delay }
+        }
     }
 
     static func playDictationStart(enabled: Bool, sound: DictationSound) {
@@ -34,10 +40,28 @@ enum SoundController {
         play(lifecycleSound)
     }
 
-    /// How long system audio stays unmuted after the start cue, so the cue is heard.
-    static let dictationStartCueDuckingDelay = DictationAudioSessionManager.duckingDelay(
-        forStartCueDuration: NSSound(named: "Tink")?.duration
-    )
+    /// How long system audio stays unmuted after `sound` starts, so the cue is heard.
+    /// Reads prewarmed durations without blocking the main actor on disk I/O.
+    static func dictationStartCueDuckingDelay(for sound: DictationSound) -> TimeInterval {
+        guard sound.lifecycleSound != nil else { return 0 }
+        if let cached = cachedDuckingDelays.withLock({ $0[sound] }) {
+            return cached
+        }
+        return DictationAudioSessionManager.maxStartCueDuckingDelay
+    }
+
+    nonisolated static func computeDuckingDelay(for sound: DictationSound) -> TimeInterval {
+        guard let lifecycleSound = sound.lifecycleSound else { return 0 }
+        let duration: TimeInterval?
+        if let url = soundURL(for: lifecycleSound),
+           let audioFile = try? AVAudioFile(forReading: url),
+           audioFile.processingFormat.sampleRate > 0 {
+            duration = Double(audioFile.length) / audioFile.processingFormat.sampleRate
+        } else {
+            duration = nil
+        }
+        return DictationAudioSessionManager.duckingDelay(forStartCueDuration: duration)
+    }
 
     static func playDictationInsert(enabled: Bool, sound: DictationSound) {
         guard enabled, let lifecycleSound = sound.lifecycleSound else { return }
@@ -242,6 +266,17 @@ private enum SystemSoundPlayer {
             registerCleanupIfNeeded()
             for name in names {
                 _ = loadBundledSoundID(named: name)
+            }
+        }
+    }
+
+    static func prewarmDurations(
+        for sounds: [DictationSound],
+        load: @escaping @Sendable (DictationSound) -> Void
+    ) {
+        queue.async {
+            for sound in sounds {
+                load(sound)
             }
         }
     }

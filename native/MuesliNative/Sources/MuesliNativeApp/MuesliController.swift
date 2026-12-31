@@ -14841,7 +14841,7 @@ public final class MuesliController: NSObject {
 
     /// Whether a dictation plays its start cue; muting system audio waits for it.
     private var playsDictationStartCue: Bool {
-        shouldPlayDictationLifecycleSounds && !isDictationTestMode
+        shouldPlayDictationLifecycleSounds && !isDictationTestMode && config.dictationStartSound != .none
     }
 
     private var shouldPlayQuilLifecycleSounds: Bool {
@@ -15215,7 +15215,7 @@ public final class MuesliController: NSObject {
         // System audio is muted only once the cue has been heard.
         dictationAudioSessionManager.releaseDeferredDucking(
             sessionID: sessionID,
-            after: playsStartCue ? SoundController.dictationStartCueDuckingDelay : 0
+            after: playsStartCue ? SoundController.dictationStartCueDuckingDelay(for: config.dictationStartSound) : 0
         )
         markDictationLatency("ui_stream_active")
         prepareCleanupForDictation()
@@ -16117,7 +16117,7 @@ public final class MuesliController: NSObject {
                     source: "nemotron-toggle",
                     duckingEnabled: config.muteSystemAudioDuringDictation && !isMeetingRecording(),
                     mediaPauseEnabled: config.pauseMediaDuringDictation && !isMeetingRecording(),
-                    duckingDelay: playsStartCue ? SoundController.dictationStartCueDuckingDelay : nil
+                    duckingDelay: playsStartCue ? SoundController.dictationStartCueDuckingDelay(for: config.dictationStartSound) : nil
                 )
                 meetingMonitor.refreshState()
                 fputs("[muesli-native] Nemotron streaming toggle mode active\n", stderr)
