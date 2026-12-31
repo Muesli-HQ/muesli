@@ -92,6 +92,7 @@ case "${shard}" in
       MeetingChunkCollectorTests
       AppConfigTests
       AppConfigAppearanceTests
+      DictationSoundTests
       RecordingUXTests
       CGPointCodableTests
       UpdateActionRoutingTests
