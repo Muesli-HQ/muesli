@@ -154,7 +154,7 @@ struct MCPConnectionsSettings: View {
             }
             .font(MuesliTheme.font(size: 12, weight: .medium))
             .padding(.horizontal, 10)
-            .frame(height: 26)
+            .frame(minHeight: 28)
         }
         .buttonStyle(.muesli(.secondary))
 
@@ -169,7 +169,7 @@ struct MCPConnectionsSettings: View {
             }
             .font(MuesliTheme.font(size: 12, weight: .medium))
             .padding(.horizontal, 10)
-            .frame(height: 26)
+            .frame(minHeight: 28)
         }
         .buttonStyle(.muesli(.secondary))
 
