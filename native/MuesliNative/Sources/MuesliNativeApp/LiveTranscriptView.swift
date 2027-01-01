@@ -273,6 +273,66 @@ struct LiveTranscriptScrollTracker: Equatable {
     }
 }
 
+/// Coordinates oldest-first async scroll-to-bottom jumps with synchronous clip-view scroll
+/// notifications so an upward user scroll immediately cancels any queued jump and invalidates
+/// pre-scroll observer reports instead of racing behind them on the main queue.
+@MainActor
+final class LiveTranscriptScrollCoordinator {
+    private(set) var generation: UInt64 = 0
+    private(set) var hasPendingScrollUp = false
+    private var pendingJumpID: UInt64 = 0
+    private var pendingJump: DispatchWorkItem?
+
+    func noteScrollUp() {
+        hasPendingScrollUp = true
+        generation &+= 1
+        pendingJumpID &+= 1
+        pendingJump?.cancel()
+        pendingJump = nil
+    }
+
+    func consumeScrollUpIfCurrent(_ observedGeneration: UInt64) {
+        if observedGeneration == generation {
+            hasPendingScrollUp = false
+        }
+    }
+
+    @discardableResult
+    func beginJump() -> UInt64 {
+        hasPendingScrollUp = false
+        generation &+= 1
+        pendingJumpID &+= 1
+        pendingJump?.cancel()
+        pendingJump = nil
+        return generation
+    }
+
+    func scheduleJump(
+        generation expectedGeneration: UInt64,
+        execute: @escaping @MainActor () -> Void
+    ) {
+        pendingJump?.cancel()
+        pendingJumpID &+= 1
+        let jumpID = pendingJumpID
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.pendingJumpID == jumpID,
+                      self.generation == expectedGeneration,
+                      !self.hasPendingScrollUp else { return }
+                self.pendingJump = nil
+                execute()
+            }
+        }
+        pendingJump = workItem
+        DispatchQueue.main.async(execute: workItem)
+    }
+
+    func isCurrent(_ observedGeneration: UInt64) -> Bool {
+        observedGeneration == generation
+    }
+}
+
 struct LiveTranscriptView: View {
     let transcript: String
     /// Provisional streaming tails render at the newest end of committed captions
@@ -283,7 +343,7 @@ struct LiveTranscriptView: View {
     @State var presentation = LiveTranscriptPresentationModel()
     @State private var didCopy = false
     @State private var follow = LiveTranscriptFollowState()
-    @State private var jumpGeneration = 0
+    @State private var scrollCoordinator = LiveTranscriptScrollCoordinator()
     private let topID = "liveTranscriptTop"
     private let bottomID = "liveTranscriptEnd"
 
@@ -323,11 +383,17 @@ struct LiveTranscriptView: View {
                         Color.clear.frame(height: 1).id(bottomID)
                     }
                     .background {
-                        LiveTranscriptScrollObserver { top, bottom, move in
+                        LiveTranscriptScrollObserver(
+                            coordinator: scrollCoordinator,
+                            cancelsPendingJumpOnScrollUp: !newestFirst
+                        ) { top, bottom, move in
                             var next = follow
                             let shouldRefresh = next.updateTop(newestFirst ? top : bottom, move: newestFirst ? nil : move)
                             // Catch up on return, or when a resize/layout pass moved the end out of view.
-                            let catchUp = !newestFirst && next.isFollowing && (!follow.isFollowing || bottom < -4)
+                            let catchUp = !newestFirst
+                                && !scrollCoordinator.hasPendingScrollUp
+                                && next.isFollowing
+                                && (!follow.isFollowing || bottom < -4)
                             if next != follow { follow = next }
                             if catchUp { jumpToLatest(proxy) } else if shouldRefresh { refreshPresentation() }
                         }
@@ -335,6 +401,9 @@ struct LiveTranscriptView: View {
                     .textSelection(.enabled)
                 }
                 .onChange(of: input) { _, _ in
+                    if !newestFirst && scrollCoordinator.hasPendingScrollUp {
+                        follow.pauseFollowing()
+                    }
                     guard follow.receiveUpdate(holdingSnapshot: newestFirst) else { return }
                     if !newestFirst && follow.isFollowing { jumpToLatest(proxy) } else { refreshPresentation() }
                 }
@@ -387,14 +456,13 @@ struct LiveTranscriptView: View {
     }
 
     private func jumpToLatest(_ proxy: ScrollViewProxy) {
-        jumpGeneration += 1
-        let generation = jumpGeneration
+        let generation = scrollCoordinator.beginJump()
         follow.showLatest()
         refreshPresentation()
         guard !newestFirst else { return proxy.scrollTo(topID, anchor: .top) }
         // Wait for the refreshed rows to lay out; unanimated so the observer sees no midway offset.
-        DispatchQueue.main.async {
-            guard follow.isFollowing, jumpGeneration == generation else { return }
+        scrollCoordinator.scheduleJump(generation: generation) {
+            guard follow.isFollowing else { return }
             proxy.scrollTo(bottomID, anchor: .bottom)
         }
     }
@@ -409,16 +477,27 @@ private struct LiveTranscriptInput: Equatable {
 /// Observe the actual clip view: SwiftUI geometry preferences on macOS do not
 /// reliably update when the native scroll view moves its content.
 private struct LiveTranscriptScrollObserver: NSViewRepresentable {
+    var coordinator: LiveTranscriptScrollCoordinator
+    var cancelsPendingJumpOnScrollUp: Bool
     /// Offsets past the top and bottom edges: 0 at the edge, negative when scrolled away.
     var onScroll: (_ top: CGFloat, _ bottom: CGFloat, _ move: LiveTranscriptScrollMove) -> Void
 
-    func makeNSView(context: Context) -> ObserverView { ObserverView() }
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.coordinator = coordinator
+        view.cancelsPendingJumpOnScrollUp = cancelsPendingJumpOnScrollUp
+        return view
+    }
     func updateNSView(_ view: ObserverView, context: Context) {
+        view.coordinator = coordinator
+        view.cancelsPendingJumpOnScrollUp = cancelsPendingJumpOnScrollUp
         view.onScroll = onScroll
         view.attach()
     }
 
     final class ObserverView: NSView {
+        weak var coordinator: LiveTranscriptScrollCoordinator?
+        var cancelsPendingJumpOnScrollUp = false
         var onScroll: ((CGFloat, CGFloat, LiveTranscriptScrollMove) -> Void)?
         private var tracker = LiveTranscriptScrollTracker()
         private weak var clip: NSClipView?
@@ -477,9 +556,20 @@ private struct LiveTranscriptScrollObserver: NSViewRepresentable {
             let bounds = clip.bounds
             let bottom = bounds.maxY - (clip.documentView?.frame.height ?? 0)
             let move = tracker.record(bounds: bounds, bottom: bottom)
+            let isScrollUpPause = cancelsPendingJumpOnScrollUp && move == .up && bottom < -1
+            if isScrollUpPause {
+                coordinator?.noteScrollUp()
+            }
+            let observedGeneration = coordinator?.generation ?? 0
             // Deliver outside SwiftUI layout/update callbacks.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.clip === clip else { return }
+                if let coordinator = self.coordinator {
+                    guard coordinator.isCurrent(observedGeneration) else { return }
+                    if isScrollUpPause {
+                        coordinator.consumeScrollUpIfCurrent(observedGeneration)
+                    }
+                }
                 let deliveredMove = clip.bounds.size == bounds.size ? move : .unchanged
                 self.onScroll?(-bounds.minY, bottom, deliveredMove)
             }
@@ -529,5 +619,9 @@ struct LiveTranscriptFollowState: Equatable {
     mutating func showLatest() {
         isFollowing = true
         hasPendingUpdates = false
+    }
+
+    mutating func pauseFollowing() {
+        isFollowing = false
     }
 }

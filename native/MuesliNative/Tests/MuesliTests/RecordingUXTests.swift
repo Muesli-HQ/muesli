@@ -187,6 +187,54 @@ struct RecordingUXTests {
     }
 
     @MainActor
+    @Test("scroll coordinator cancels queued catch-up jump and invalidates stale reports on upward scroll")
+    func scrollCoordinatorCancelsQueuedJumpOnScrollUp() async throws {
+        let coordinator = LiveTranscriptScrollCoordinator()
+        var executedJumps: [String] = []
+
+        // A queued oldest-first jump is in flight on DispatchQueue.main.
+        let catchUpGeneration = coordinator.beginJump()
+        coordinator.scheduleJump(generation: catchUpGeneration) {
+            executedJumps.append("stale-catch-up")
+        }
+
+        // Before DispatchQueue.main drains, the reader scrolls up synchronously.
+        coordinator.noteScrollUp()
+        let scrollUpGeneration = coordinator.generation
+        #expect(coordinator.hasPendingScrollUp)
+        #expect(!coordinator.isCurrent(catchUpGeneration))
+        #expect(coordinator.isCurrent(scrollUpGeneration))
+
+        // Drain the main queue and confirm the cancelled catch-up jump never fires.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(executedJumps.isEmpty)
+
+        // Delivering an outdated scroll-up generation cannot clear a newer pending scroll-up.
+        coordinator.noteScrollUp()
+        let latestScrollUpGeneration = coordinator.generation
+        coordinator.consumeScrollUpIfCurrent(scrollUpGeneration)
+        #expect(coordinator.hasPendingScrollUp)
+        coordinator.consumeScrollUpIfCurrent(latestScrollUpGeneration)
+        #expect(!coordinator.hasPendingScrollUp)
+
+        // An explicit new jump supersedes an earlier queued jump and executes once.
+        let firstJump = coordinator.beginJump()
+        coordinator.scheduleJump(generation: firstJump) {
+            executedJumps.append("superseded")
+        }
+        let secondJump = coordinator.beginJump()
+        coordinator.scheduleJump(generation: secondJump) {
+            executedJumps.append("latest")
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(executedJumps == ["latest"])
+    }
+
+    @MainActor
     @Test("recording buttons keep readable single-line labels under narrow proposals",
           arguments: [CGFloat(20), 40, 100, 300], [false, true])
     func recordingButtonSize(width: CGFloat, paused: Bool) {
@@ -248,6 +296,9 @@ struct RecordingUXTests {
         let before = scroll.contentView.bounds.origin
         try #require(presentation.transcript == transcript)
         #expect(before.y > 24)
+        if !newestFirst {
+            #expect(!atBottom())
+        }
         let expanded = transcript + "\n[01:01] Others: Newly arrived caption."
         input.transcript = expanded
         input.partial = "More speech arriving"
