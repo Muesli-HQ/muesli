@@ -32,6 +32,23 @@ enum MeetingResumePolicy {
         combinedResumeTranscript(prior: prior, new: new) != prior
     }
 
+    static let modelNameSeparator = " + "
+
+    /// Names the models behind a resumed meeting's combined transcript: the
+    /// prior sessions' model(s) followed by the resumed session's, without
+    /// repeating a model already listed. Either side may be unknown.
+    static func combinedTranscriptionModelName(prior: String?, new: String?) -> String? {
+        let trimmedPrior = prior?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedNew = new?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedNew.isEmpty else { return trimmedPrior.isEmpty ? nil : trimmedPrior }
+        guard !trimmedPrior.isEmpty else { return trimmedNew }
+        var names = trimmedPrior.components(separatedBy: modelNameSeparator)
+        for name in trimmedNew.components(separatedBy: modelNameSeparator) where !names.contains(name) {
+            names.append(name)
+        }
+        return names.joined(separator: modelNameSeparator)
+    }
+
     /// Combined visual context is prefix-capped so repeated resumes cannot grow
     /// the stored value without bound (each session's drain is already capped
     /// by MeetingScreenContextCollector).

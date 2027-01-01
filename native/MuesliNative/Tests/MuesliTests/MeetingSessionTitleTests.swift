@@ -107,6 +107,25 @@ struct MeetingSessionTitleTests {
         #expect(title == "April Town Hall")
     }
 
+    @Test("saved model name follows the model that produced the transcript")
+    func transcriptionModelName() {
+        let streaming = BackendOption.whisperSmall
+        let selected = BackendOption.parakeetUnified
+        func name(usedStreamingSession: Bool, mixedModels: Bool) -> String {
+            MeetingSession.transcriptionModelName(
+                finalBackend: streaming, selected: selected,
+                usedStreamingSession: usedStreamingSession, mixedModels: mixedModels
+            )
+        }
+        #expect(name(usedStreamingSession: true, mixedModels: false) == streaming.label)
+        #expect(name(usedStreamingSession: true, mixedModels: true) == "\(streaming.label) + \(selected.label)")
+        // The streaming session never started, so every chunk used the selected model.
+        #expect(name(usedStreamingSession: false, mixedModels: true) == selected.label)
+        #expect(MeetingSession.transcriptionModelName(
+            finalBackend: selected, selected: selected, usedStreamingSession: true, mixedModels: true
+        ) == selected.label)
+    }
+
     @Test("blank calendar event title falls through")
     func blankCalendarEventTitleFallsThrough() {
         let title = MeetingSession.calendarTitleCandidate(

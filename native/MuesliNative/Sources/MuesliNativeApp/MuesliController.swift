@@ -7770,7 +7770,8 @@ public final class MuesliController: NSObject {
                         selectedTemplateKind: templateSnapshot.kind,
                         selectedTemplatePrompt: templateSnapshot.prompt,
                         replacingSummary: summaryFailureWarning == nil,
-                        originalStatus: meeting.status
+                        originalStatus: meeting.status,
+                        transcriptionModelName: backend.label
                     )
                 } catch {
                     if error is CancellationError { throw error }
@@ -9497,7 +9498,8 @@ public final class MuesliController: NSObject {
         selectedTemplateName: String?,
         selectedTemplateKind: MeetingTemplateKind?,
         selectedTemplatePrompt: String?,
-        folderID: Int64? = nil
+        folderID: Int64? = nil,
+        transcriptionModelName: String? = nil
     ) throws -> Int64 {
         let meetingID = try dictationStore.insertMeeting(
             title: title,
@@ -9514,7 +9516,8 @@ public final class MuesliController: NSObject {
             selectedTemplateKind: selectedTemplateKind,
             selectedTemplatePrompt: selectedTemplatePrompt,
             source: .audioImport,
-            folderID: folderID
+            folderID: folderID,
+            transcriptionModelName: transcriptionModelName
         )
         scheduleICloudSyncAfterLocalChange()
         meetingHookDispatcher.dispatchCompletedMeetingHook(
@@ -11294,7 +11297,8 @@ public final class MuesliController: NSObject {
                 selectedTemplateKind: result.templateSnapshot.kind,
                 selectedTemplatePrompt: result.templateSnapshot.prompt,
                 visualContext: result.visualContext,
-                preserveExistingVisualContext: preserveExistingVisualContext
+                preserveExistingVisualContext: preserveExistingVisualContext,
+                transcriptionModelName: result.transcriptionModelName
             )
             meetingID = existingMeetingID
             clearCachedMeetingManualNotes(id: existingMeetingID)
@@ -11314,7 +11318,8 @@ public final class MuesliController: NSObject {
                 selectedTemplateName: result.templateSnapshot.name,
                 selectedTemplateKind: result.templateSnapshot.kind,
                 selectedTemplatePrompt: result.templateSnapshot.prompt,
-                visualContext: result.visualContext
+                visualContext: result.visualContext,
+                transcriptionModelName: result.transcriptionModelName
             )
         }
         if !deferSpeakerMetadataPersistence,
@@ -11445,7 +11450,10 @@ public final class MuesliController: NSObject {
                 visualContext: resolvedVisual.persisted,
                 replaceVisualContext: true,
                 screenContextConsentGeneration: newSessionConsentValid ? result.screenContextConsentGeneration : nil,
-                replaceScreenContextConsentGeneration: true
+                replaceScreenContextConsentGeneration: true,
+                // Nothing new was transcribed, so the stored model name stands.
+                transcriptionModelName: nil,
+                replaceTranscriptionModelName: true
             )
         }
 
@@ -11563,7 +11571,12 @@ public final class MuesliController: NSObject {
             speakerAttributions: postSummaryAttributionAllowed ? effectiveAttributions : [],
             discoveredParticipants: postSummaryAttributionAllowed ? effectiveDiscovered : [],
             summaryFailureMessage: resumeSummaryFailureMessage,
-            replaceSummaryFailureMessage: true
+            replaceSummaryFailureMessage: true,
+            transcriptionModelName: MeetingResumePolicy.combinedTranscriptionModelName(
+                prior: originalMeeting?.transcriptionModelName,
+                new: result.transcriptionModelName
+            ),
+            replaceTranscriptionModelName: true
         )
     }
 

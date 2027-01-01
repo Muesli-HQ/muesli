@@ -398,6 +398,9 @@ meeting, or iPhone meeting record.
 - Local files: `mic_audio_path`, `system_audio_path`, `saved_recording_path`
 - Local visual context: `visual_context` (serialized metadata; video files remain
   outside SQLite)
+- Local transcription model: `transcription_model_name` (display name of the ASR
+  model behind the current `raw_transcript`; set on recording finalization,
+  audio import, and re-transcription; `NULL` when never recorded; not synced)
 - Calendar snapshot: `calendar_event_id`, `calendar_occurrence_key`,
   `calendar_source`, `calendar_id`, `calendar_series_id`,
   `calendar_occurrence_start`

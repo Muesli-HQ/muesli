@@ -334,7 +334,8 @@ enum AudioFileImportController {
             selectedTemplateName: templateSnapshot.name,
             selectedTemplateKind: templateSnapshot.kind,
             selectedTemplatePrompt: templateSnapshot.prompt,
-            folderID: folderID
+            folderID: folderID,
+            transcriptionModelName: backend.label
         )
 
         return ImportResult(

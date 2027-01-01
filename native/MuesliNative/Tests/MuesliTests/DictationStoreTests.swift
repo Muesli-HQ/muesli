@@ -2443,6 +2443,77 @@ struct DictationStoreTests {
         #expect(updated.manualNotes == "Manual note")
     }
 
+    @Test("meeting records the model behind its current transcript")
+    func meetingTranscriptionModelName() throws {
+        let store = try makeStore()
+
+        let start = Date()
+        let meetingID = try store.insertMeeting(
+            title: "Model Meeting",
+            calendarEventID: nil,
+            startTime: start,
+            endTime: start.addingTimeInterval(60),
+            rawTranscript: "Live words",
+            formattedNotes: "",
+            micAudioPath: nil,
+            systemAudioPath: nil,
+            transcriptionModelName: "Parakeet v3"
+        )
+        #expect(try store.meeting(id: meetingID)?.transcriptionModelName == "Parakeet v3")
+
+        func update(model: String?) throws {
+            try store.updateMeetingTranscriptAndSummary(
+                id: meetingID,
+                rawTranscript: "Replacement words",
+                formattedNotes: "## Summary",
+                selectedTemplateID: "auto",
+                selectedTemplateName: "Auto",
+                selectedTemplateKind: .auto,
+                selectedTemplatePrompt: "",
+                transcriptionModelName: model
+            )
+        }
+        try update(model: "Whisper Large Turbo")
+        #expect(try store.meeting(id: meetingID)?.transcriptionModelName == "Whisper Large Turbo")
+        // A caller that does not know the model leaves the recorded one alone.
+        try update(model: nil)
+        #expect(try store.meeting(id: meetingID)?.transcriptionModelName == "Whisper Large Turbo")
+
+        let legacyID = try store.insertMeeting(
+            title: "Legacy", calendarEventID: nil, startTime: start, endTime: start,
+            rawTranscript: "", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil
+        )
+        #expect(try store.meeting(id: legacyID)?.transcriptionModelName == nil)
+    }
+
+    @Test("sync pull keeps the model name only while the transcript is unchanged")
+    func syncPullClearsStaleTranscriptionModelName() throws {
+        let store = try makeStore()
+        let start = Date(timeIntervalSince1970: 1_770_000_000)
+        let meetingID = try store.insertMeeting(
+            title: "Synced Meeting", calendarEventID: nil, startTime: start, endTime: start.addingTimeInterval(60),
+            rawTranscript: "Local transcript", formattedNotes: "", micAudioPath: nil, systemAudioPath: nil,
+            transcriptionModelName: "Parakeet v3"
+        )
+        var remote = try #require(try store.textRecordsNeedingSync().first { $0.kind == .meeting })
+
+        // The server echoing this device's own upload changes nothing.
+        remote.updatedAt = Date().addingTimeInterval(60)
+        remote.cloudChangeTag = "tag-echo"
+        try store.upsertSyncedTextRecord(remote)
+        #expect(try store.meeting(id: meetingID)?.transcriptionModelName == "Parakeet v3")
+
+        // Another device replaced the transcript with a model this device cannot name.
+        remote.text = "Remote transcript"
+        remote.speakerTranscript = "Remote transcript"
+        remote.updatedAt = Date().addingTimeInterval(120)
+        remote.cloudChangeTag = "tag-remote"
+        try store.upsertSyncedTextRecord(remote)
+        let pulled = try #require(try store.meeting(id: meetingID))
+        #expect(pulled.rawTranscript == "Remote transcript")
+        #expect(pulled.transcriptionModelName == nil)
+    }
+
     @Test("update meeting transcript preserves notes and refreshes word count")
     func updateMeetingTranscript() throws {
         let store = try makeStore()
