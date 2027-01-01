@@ -107,22 +107,17 @@ struct MeetingSessionTitleTests {
         #expect(title == "April Town Hall")
     }
 
-    @Test("saved model name follows the model that produced the transcript")
+    @Test("saved model name is the recording's default transcription model")
     func transcriptionModelName() {
         let streaming = BackendOption.whisperSmall
         let selected = BackendOption.parakeetUnified
-        func name(usedStreamingSession: Bool, mixedModels: Bool) -> String {
-            MeetingSession.transcriptionModelName(
-                finalBackend: streaming, selected: selected,
-                usedStreamingSession: usedStreamingSession, mixedModels: mixedModels
-            )
-        }
-        #expect(name(usedStreamingSession: true, mixedModels: false) == streaming.label)
-        #expect(name(usedStreamingSession: true, mixedModels: true) == "\(streaming.label) + \(selected.label)")
-        // The streaming session never started, so every chunk used the selected model.
-        #expect(name(usedStreamingSession: false, mixedModels: true) == selected.label)
+        // Fallback chunks from the selected model are not named.
         #expect(MeetingSession.transcriptionModelName(
-            finalBackend: selected, selected: selected, usedStreamingSession: true, mixedModels: true
+            finalBackend: streaming, selected: selected, usedStreamingSession: true
+        ) == streaming.label)
+        // The streaming session never started, so the selected model was the default.
+        #expect(MeetingSession.transcriptionModelName(
+            finalBackend: streaming, selected: selected, usedStreamingSession: false
         ) == selected.label)
     }
 

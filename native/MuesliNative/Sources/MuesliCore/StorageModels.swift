@@ -638,7 +638,8 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
             followUpToID: try c.decodeIfPresent(Int64.self, forKey: .followUpToID),
             followUpToRecordName: try c.decodeIfPresent(String.self, forKey: .followUpToRecordName),
             visualContext: try c.decodeIfPresent(String.self, forKey: .visualContext),
-            transcriptionModelName: try c.decodeIfPresent(String.self, forKey: .transcriptionModelName)
+            // A display label; a malformed value must not reject the whole record.
+            transcriptionModelName: try? c.decodeIfPresent(String.self, forKey: .transcriptionModelName)
         )
     }
 

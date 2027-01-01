@@ -2486,6 +2486,25 @@ struct DictationStoreTests {
         #expect(try store.meeting(id: legacyID)?.transcriptionModelName == nil)
     }
 
+    @Test("meeting decoding ignores a malformed model name")
+    func meetingDecodingToleratesMalformedModelName() throws {
+        let meeting = MeetingRecord(
+            id: 1, title: "Decoded", startTime: "2026-01-01T00:00:00Z", durationSeconds: 60,
+            rawTranscript: "Words", formattedNotes: "", wordCount: 1, folderID: nil,
+            transcriptionModelName: "Parakeet v3"
+        )
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(meeting)) as? [String: Any])
+        func decodedName() throws -> String? {
+            try JSONDecoder().decode(MeetingRecord.self, from: JSONSerialization.data(withJSONObject: object))
+                .transcriptionModelName
+        }
+        #expect(try decodedName() == "Parakeet v3")
+        object["transcriptionModelName"] = 42
+        #expect(try decodedName() == nil)
+        object.removeValue(forKey: "transcriptionModelName")
+        #expect(try decodedName() == nil)
+    }
+
     @Test("sync pull keeps the model name only while the transcript is unchanged")
     func syncPullClearsStaleTranscriptionModelName() throws {
         let store = try makeStore()

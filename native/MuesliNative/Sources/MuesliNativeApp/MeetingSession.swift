@@ -1739,25 +1739,22 @@ final class MeetingSession {
             transcriptionModelName: Self.transcriptionModelName(
                 finalBackend: finalBackend,
                 selected: selected,
-                usedStreamingSession: usesStreamingFinalTranscript && hadStreamingSession,
-                mixedModels: mixedModels
+                usedStreamingSession: usesStreamingFinalTranscript && hadStreamingSession
             )
         )
     }
 
-    /// Names the model(s) behind the saved transcript. A streaming final
-    /// transcript falls back to the selected model for any tail it could not
-    /// finalize, and entirely when its session never started.
+    /// Names the model the recording used by default for its transcript: the
+    /// streaming captions model when it produces the final transcript,
+    /// otherwise the selected meeting model. Chunks the selected model filled
+    /// in as a fallback are part of the same pipeline and are not named; the
+    /// label exists so a re-transcription is not repeated with the same model.
     static func transcriptionModelName(
         finalBackend: BackendOption,
         selected: BackendOption,
-        usedStreamingSession: Bool,
-        mixedModels: Bool
+        usedStreamingSession: Bool
     ) -> String {
-        guard usedStreamingSession, finalBackend.label != selected.label else { return selected.label }
-        return mixedModels
-            ? finalBackend.label + MeetingResumePolicy.modelNameSeparator + selected.label
-            : finalBackend.label
+        usedStreamingSession ? finalBackend.label : selected.label
     }
 
     static func calendarTitleCandidate(originalTitle: String, calendarEventID: String?) -> String? {
