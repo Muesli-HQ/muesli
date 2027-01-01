@@ -278,19 +278,25 @@ struct RecordingUXTests {
         try await settle()
         let scroll = try #require(findScroll(host))
         func atBottom() -> Bool { scroll.contentView.bounds.maxY >= (scroll.documentView?.frame.height ?? 0) - 24 }
+        func hasScrollableContent() -> Bool {
+            (scroll.documentView?.frame.height ?? 0) > scroll.contentView.bounds.height + 200
+        }
         func waitForBottom() async throws -> Bool {
             let deadline = ContinuousClock.now + .seconds(2)
-            while !atBottom() && ContinuousClock.now < deadline {
+            while !(hasScrollableContent() && atBottom()) && ContinuousClock.now < deadline {
                 host.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(25))
             }
-            return atBottom()
+            return hasScrollableContent() && atBottom()
         }
         if !newestFirst {
             let landedAtBottom = try await waitForBottom()
             #expect(landedAtBottom)
         }
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
+        let readingTargetY: CGFloat = newestFirst
+            ? 300
+            : max(40, min(300, scroll.contentView.bounds.minY - 150))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: readingTargetY))
         scroll.reflectScrolledClipView(scroll.contentView)
         try await settle()
         let before = scroll.contentView.bounds.origin
