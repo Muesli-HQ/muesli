@@ -6,6 +6,32 @@
         <language>en</language>
         <!-- Items are added by scripts/release-preprod.sh -->
         <item>
+            <title>0.8.9-preprod.1</title>
+            <pubDate>Fri, 01 Jan 2027 13:22:11 +0530</pubDate>
+            <description><![CDATA[
+<h2>MuesliPreprod 0.8.9-preprod.1</h2>
+<p>Pre-production build for validating the Sparkle update flow before a stable release.</p>
+<h3>Install</h3>
+<ul>
+<li>Download <code>MuesliPreprod-0.8.9-preprod.1.dmg</code></li>
+<li>Open the DMG and drag MuesliPreprod to Applications</li>
+<li>Launch MuesliPreprod from Applications</li>
+</ul>
+<h3>Notes</h3>
+<ul>
+<li>Installs alongside production Muesli.</li>
+<li>Stores data separately in <code>~/Library/Application Support/MuesliPreprod/</code>.</li>
+<li>Uses the pre-production Sparkle feed: <code>https://muesli-hq.github.io/muesli/appcast-preprod.xml</code>.</li>
+<li>Does not update the production appcast, public download page, or Homebrew tap.</li>
+</ul>
+]]></description>
+            <sparkle:version>8009001</sparkle:version>
+            <sparkle:shortVersionString>0.8.9-preprod.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/v0.8.9-preprod.1/MuesliPreprod-0.8.9-preprod.1.dmg" length="149711766" type="application/octet-stream" sparkle:edSignature="ZECICERb1ttzQqy1tsvj5UXJwNibXJox3k6n3NcHO0IzHqzJNIh/C02S+I76m6s8ezcIZhrdxwG8n07pSS1ZDw=="/>
+        </item>
+        <item>
             <title>0.8.8-preprod.2</title>
             <pubDate>Fri, 18 Dec 2026 11:49:56 +0530</pubDate>
             <description><![CDATA[
