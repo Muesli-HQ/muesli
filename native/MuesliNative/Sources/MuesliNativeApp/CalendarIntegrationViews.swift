@@ -125,6 +125,7 @@ struct CalendarAccessControl: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(MuesliTheme.accent)
                 .disabled(permission.requesting)
                 if !permission.canRequest {
                     Text("Allow muesli full Calendar access in Privacy & Security to show your meetings.")

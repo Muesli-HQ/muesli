@@ -402,7 +402,7 @@ struct GlobalSearchPanel: View {
         Button { model.selection = person.participantIdentifier; openSelection() } label: {
             HStack(spacing: 12) {
                 Image(systemName: "person.crop.circle").font(.system(size: 23))
-                    .foregroundStyle(MuesliTheme.accentText).frame(width: 34, height: 40)
+                    .foregroundStyle(MuesliTheme.textSecondary).frame(width: 34, height: 40)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(person.displayName).font(MuesliTheme.headline()).lineLimit(1)
                     if let email = person.emailAddress, !email.isEmpty {

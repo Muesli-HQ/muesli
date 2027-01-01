@@ -54,9 +54,10 @@ struct MCPConnectionsSettings: View {
             Text("Inspecting a local server runs its command on this Mac.")
                 .font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary).textSelection(.enabled)
             ViewThatFits(in: .horizontal) {
-                HStack { importButtons }
-                VStack(alignment: .leading) { importButtons }
+                HStack(spacing: MuesliTheme.spacing8) { importButtons }
+                VStack(alignment: .center, spacing: MuesliTheme.spacing8) { importButtons }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
             ForEach(items) { item in
                 Divider()
                 HStack {
@@ -108,6 +109,7 @@ struct MCPConnectionsSettings: View {
             if busy { ProgressView().controlSize(.small) }
             if let error { Text(error).font(MuesliTheme.caption()).foregroundStyle(MuesliTheme.textSecondary) }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .font(MuesliTheme.callout())
         .disabled(busy)
         .task(id: refreshID) {
@@ -141,8 +143,36 @@ struct MCPConnectionsSettings: View {
     }
 
     @ViewBuilder private var importButtons: some View {
-        Button("Import from Codex…") { source = .codex }
-        Button("Import from Claude Code…") { source = .claude }
+        Button { source = .codex } label: {
+            HStack(spacing: 6) {
+                OpenAILogoShape()
+                    .fill(MuesliTheme.textPrimary)
+                    .frame(width: 13, height: 13)
+                    .accessibilityHidden(true)
+                Text("Import from Codex…")
+                    .lineLimit(1)
+            }
+            .font(MuesliTheme.font(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+        }
+        .buttonStyle(.muesli(.secondary))
+
+        Button { source = .claude } label: {
+            HStack(spacing: 6) {
+                ClaudeLogoShape()
+                    .fill(ClaudeLogoShape.color)
+                    .frame(width: 13, height: 13)
+                    .accessibilityHidden(true)
+                Text("Import from Claude Code…")
+                    .lineLimit(1)
+            }
+            .font(MuesliTheme.font(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+        }
+        .buttonStyle(.muesli(.secondary))
+
         Menu("Add connection") {
             Button("From server URL…") { source = .remote }
             Button("From Codex JSON file…") { importing = true }

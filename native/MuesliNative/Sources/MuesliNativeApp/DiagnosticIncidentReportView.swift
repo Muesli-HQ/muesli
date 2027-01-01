@@ -14,7 +14,7 @@ struct DiagnosticIncidentReportView: View {
             HStack(alignment: .top, spacing: MuesliTheme.spacing12) {
                 Image(systemName: isManualReport ? "exclamationmark.bubble.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(isManualReport ? MuesliTheme.accent : .orange)
+                    .foregroundStyle(isManualReport ? MuesliTheme.textSecondary : .orange)
                 VStack(alignment: .leading, spacing: MuesliTheme.spacing4) {
                     Text(isManualReport ? "Report a Problem" : "Diagnostic Failure Detected")
                         .font(MuesliTheme.title3())

@@ -227,7 +227,7 @@ struct TimeTurnerDisplaySelectionSheet: View {
                             dismiss()
                         } catch { saveError = error.localizedDescription }
                     }
-                }.buttonStyle(.borderedProminent).disabled(!choice.isValid)
+                }.buttonStyle(.borderedProminent).tint(MuesliTheme.accent).disabled(!choice.isValid)
             }
         }.disabled(saving).padding(24).frame(width: 560, height: 470)
             .font(MuesliTheme.body())

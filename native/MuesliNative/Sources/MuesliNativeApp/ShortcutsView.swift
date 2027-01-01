@@ -265,7 +265,7 @@ struct ShortcutsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: MuesliTheme.spacing8) {
-                        VidshotIcon().frame(width: 18, height: 18).foregroundStyle(MuesliTheme.accentText)
+                        VidshotIcon().frame(width: 18, height: 18).foregroundStyle(MuesliTheme.textPrimary)
                         Text("Vidshot").font(MuesliTheme.headline())
                     }
                     Text("Select a window or region to record. Press again to finish.")
@@ -273,7 +273,7 @@ struct ShortcutsView: View {
                 }
                 Spacer()
                 shortcutSwitch(.vidshot)
-                    .toggleStyle(.switch).tint(MuesliTheme.accent).labelsHidden()
+                    .toggleStyle(.switch).tint(MuesliTheme.toggleAccent).labelsHidden()
             }
             Divider().background(MuesliTheme.surfaceBorder)
             HStack(spacing: MuesliTheme.spacing12) {
@@ -473,7 +473,7 @@ struct ShortcutsView: View {
     private var pushToTalkDisabledMessage: some View {
         HStack(spacing: MuesliTheme.spacing8) {
             Image(systemName: "info.circle")
-                .foregroundStyle(MuesliTheme.accent)
+                .foregroundStyle(MuesliTheme.textSecondary)
             Text(pushToTalkDisabledMessageText)
                 .font(MuesliTheme.caption())
                 .foregroundStyle(MuesliTheme.textSecondary)

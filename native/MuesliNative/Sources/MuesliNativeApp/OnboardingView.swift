@@ -1618,6 +1618,7 @@ struct OnboardingView: View {
                             .padding(.top, 2)
                     } else if let modelDownloadProgress {
                         ProgressView(value: modelDownloadProgress, total: 1.0)
+                            .tint(MuesliTheme.accent)
                             .frame(width: 260)
                         Text(modelDownloadStatus ?? "\(Int((modelDownloadProgress * 100).rounded()))% complete")
                             .font(MuesliTheme.metadata())

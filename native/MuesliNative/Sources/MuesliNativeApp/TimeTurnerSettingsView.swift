@@ -274,7 +274,7 @@ struct TimeTurnerSetupView: View {
                     Text("\(step + 1) of 4").font(MuesliTheme.font(.caption)).foregroundStyle(.secondary)
                 }
             }
-            if !reviewingAccess { ProgressView(value: Double(step + 1), total: 4) }
+            if !reviewingAccess { ProgressView(value: Double(step + 1), total: 4).tint(MuesliTheme.accent) }
             if step == 0 {
                 Text("Your first turn through time").font(MuesliTheme.font(.largeTitle).bold())
                 Text("Find the page, conversation or idea you saw earlier—without remembering where it was.").font(MuesliTheme.font(.title3)).foregroundStyle(.secondary)
@@ -336,7 +336,7 @@ struct TimeTurnerSetupView: View {
                 Spacer()
                 if reviewingAccess {
                     Button("Done") { PermissionRestartResumeStore.shared.clear(); dismiss() }
-                        .buttonStyle(.borderedProminent).disabled(!ready)
+                        .buttonStyle(.borderedProminent).tint(MuesliTheme.accent).disabled(!ready)
                 } else if step < TimeTurnerSetupStep.storage.rawValue {
                     Button("Continue") {
                         refresh()
@@ -345,10 +345,10 @@ struct TimeTurnerSetupView: View {
                             PermissionRestartResumeStore.shared.clear()
                         }
                         step += 1
-                    }.buttonStyle(.borderedProminent).disabled((step == 1 && !ready) || (step == TimeTurnerSetupStep.displays.rawValue && !captureChoice.isValid))
+                    }.buttonStyle(.borderedProminent).tint(MuesliTheme.accent).disabled((step == 1 && !ready) || (step == TimeTurnerSetupStep.displays.rawValue && !captureChoice.isValid))
                 } else {
                     Button("Start Time Turner") { enable() }
-                        .buttonStyle(.borderedProminent).disabled(!ready || enabling || !captureChoice.isValid)
+                        .buttonStyle(.borderedProminent).tint(MuesliTheme.accent).disabled(!ready || enabling || !captureChoice.isValid)
                 }
             }
         }.padding(28).frame(width: 560, height: 540).font(MuesliTheme.body())

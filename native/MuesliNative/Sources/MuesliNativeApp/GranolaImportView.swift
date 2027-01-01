@@ -69,6 +69,7 @@ struct GranolaImportView: View {
                 if report == nil && !records.isEmpty {
                     Button("Import \(records.count) meetings") { importRecords() }
                         .buttonStyle(.borderedProminent)
+                        .tint(MuesliTheme.accent)
                         .disabled(records.isEmpty || busy)
                 }
             }

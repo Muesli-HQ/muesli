@@ -537,7 +537,7 @@ struct MemoryExplorerView: View {
                             .allowsHitTesting(false)
                     }
                     if let position = viewport.visiblePosition(of: scale.fraction(for: playhead)) {
-                        RoundedRectangle(cornerRadius: 2).fill(Color.accentColor).frame(width: 3, height: trackHeight)
+                        RoundedRectangle(cornerRadius: 2).fill(MuesliTheme.accent).frame(width: 3, height: trackHeight)
                             .offset(x: max(0, min(geometry.size.width - 3, position * geometry.size.width)))
                     }
                 }
@@ -569,7 +569,7 @@ struct MemoryExplorerView: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 if !inline {
-                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(Color.accentColor)
+                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(MuesliTheme.textPrimary)
                     Text("Time Turner").font(MuesliTheme.font(size: 16, weight: .semibold))
                 } else if let selected {
                     appIcon(selected, size: 20)
@@ -580,7 +580,7 @@ struct MemoryExplorerView: View {
                 if externalDay == nil {
                 HStack(spacing: 8) {
                 Button { moveDay(-1) } label: { Image(systemName: "chevron.left") }.accessibilityLabel("Previous day").disabled(Calendar.current.startOfDay(for: day) <= earliestDay)
-                DatePicker("Day", selection: $day, in: earliestDay...Date(), displayedComponents: .date).labelsHidden().fixedSize()
+                DatePicker("Day", selection: $day, in: earliestDay...Date(), displayedComponents: .date).tint(MuesliTheme.accent).labelsHidden().fixedSize()
                 Button { moveDay(1) } label: { Image(systemName: "chevron.right") }.accessibilityLabel("Next day").disabled(Calendar.current.isDateInToday(day))
                 }
                 .padding(inline ? 0 : 6)
@@ -744,6 +744,7 @@ private struct TimeTurnerSearchView: View {
                 Toggle("On date", isOn: $restrictDate).toggleStyle(.checkbox)
                 if restrictDate {
                     DatePicker("Capture date", selection: $date, in: ...Date(), displayedComponents: .date)
+                        .tint(MuesliTheme.accent)
                         .labelsHidden().accessibilityLabel("Capture date")
                 }
             }

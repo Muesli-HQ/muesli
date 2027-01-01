@@ -338,7 +338,7 @@ struct SidebarView: View {
                         }
                     }
                     .frame(width: 22, height: 22)
-                    .foregroundStyle(MuesliTheme.accent)
+                    .foregroundStyle(MuesliTheme.defaultAccent)
                     Text("muesli")
                         .font(MuesliTheme.title2())
                         .foregroundStyle(MuesliTheme.textPrimary)
@@ -545,6 +545,7 @@ struct SidebarView: View {
                     } else {
                         ProgressView(value: appState.modelPreparationProgress ?? 0, total: 1)
                             .progressViewStyle(.circular)
+                            .tint(MuesliTheme.accent)
                             .controlSize(.small)
                             .frame(width: 16, height: 16)
                     }

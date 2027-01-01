@@ -18,7 +18,7 @@ struct MeetingChatDraftView: View {
             TextEditor(text: $text).font(MuesliTheme.reading()).scrollContentBackground(.hidden)
                 .padding(12).frame(minHeight: 320).background(MuesliTheme.backgroundDeep, in: RoundedRectangle(cornerRadius: 10))
                 .accessibilityLabel("Editable answer draft")
-            HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button("Save draft") { onSave(text); dismiss() }.buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command) }
+            HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button("Save draft") { onSave(text); dismiss() }.buttonStyle(.borderedProminent).tint(MuesliTheme.accent).keyboardShortcut("s", modifiers: .command) }
         }.padding(24).frame(width: 650)
     }
 }

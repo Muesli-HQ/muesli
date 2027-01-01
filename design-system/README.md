@@ -263,15 +263,19 @@ selection remains available there; its swatches preview the switch color, not
 the white action fill. Preserve semantic recording, warning, error and success
 colors.
 
-Fills keep the raw saved accent and semantic hues; foregrounds use a role
-matched to the surface beneath them (6:1 for accent text on neutral/tinted
-surfaces, at least 4.5:1 for filled-button labels, 3:1 for state glyphs):
+Switches and Settings swatches keep the raw saved accent (`toggleAccent`), while
+filled accent controls (`accent`) deepen pale accents uniformly just enough for
+at least 4.6:1 contrast against white ink (matching `New` badges and the
+floating dictation pill; Blue `#2563EB` stays unchanged; Ultra Dark keeps a
+white primary fill with black ink). Foregrounds use a role matched to the
+surface beneath them (6:1 for accent text on neutral/tinted surfaces, at least
+4.5:1 for filled-button labels, 3:1 for state glyphs):
 
 | Role | Use |
 | --- | --- |
-| `onAccent` | Text and glyphs on `accent` fills. Black or white, whichever contrasts more with the resolved fill, so Dark Default and light presets get dark ink. |
+| `onAccent` | Text and glyphs on `accent` fills. White in Light and Dark (over deepened `accent` fills); black on white in Ultra Dark. |
 | `accentText` | Accent-hued labels, links, chips, badges and selected icons on neutral surfaces and accent tints. A same-hue shade, deepened in Light and lightened in Dark to reach 6:1 on neutral surfaces and all accent-tint states. Never a fill. White in Ultra Dark. |
-| `accentStateShade` | Hover/pressed overlay on accent fills (8%/16%), always moving away from `onAccent`. |
+| `accentStateShade` | Hover/pressed overlay on accent fills (8%/16%), always darkening away from white ink (or black ink in Ultra Dark). |
 | `onSuccess` | Dark ink on `success` fills (Donate, onboarding confirmations). Never `onAccent`. |
 | `recordingFill` | #DC2626 with white labels for labelled Stop/Record. `recording` (#EF4444) remains for dots, waveforms and badges. |
 | `destructiveText` | Destructive labels, trash glyphs and error text, on cards and red tints up to 16%. |

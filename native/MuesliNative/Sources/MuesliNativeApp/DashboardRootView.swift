@@ -525,7 +525,6 @@ struct DashboardRootView: View {
                     }
             }
         }
-        .tint(MuesliTheme.accent)
         .frame(
             minWidth: DashboardWindowLayout.minimumContentWidth,
             minHeight: DashboardWindowLayout.minimumContentHeight

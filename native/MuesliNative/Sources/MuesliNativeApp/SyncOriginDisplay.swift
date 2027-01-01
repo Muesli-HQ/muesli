@@ -41,6 +41,7 @@ struct RecordOriginPicker: View {
             }
         }
         .pickerStyle(.segmented)
+        .tint(MuesliTheme.accent)
         .labelsHidden()
         // The segmented control's intrinsic width is wider than a hardcoded frame, and the extra
         // width bleeds out of it — which pushed the filter row past the page's leading padding.

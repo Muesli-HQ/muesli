@@ -340,6 +340,7 @@ struct FeatureTourOverlay: View {
                     )
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(MuesliTheme.accent)
             }
         }
         .padding(MuesliTheme.spacing20)
@@ -436,6 +437,7 @@ struct FeatureTourInvitationView: View {
                         Label("Take the Tour", systemImage: "arrow.right")
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(MuesliTheme.accent)
                 }
             }
             .padding(MuesliTheme.spacing24)

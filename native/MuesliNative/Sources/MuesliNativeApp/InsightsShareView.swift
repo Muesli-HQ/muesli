@@ -93,6 +93,7 @@ struct InsightsShareSheet: View {
                     Label("Share…", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(MuesliTheme.accent)
 
                 Spacer()
 

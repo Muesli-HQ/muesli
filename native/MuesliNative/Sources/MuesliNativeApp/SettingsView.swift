@@ -760,6 +760,7 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
+                .tint(MuesliTheme.accent)
                 .fixedSize(horizontal: true, vertical: false)
 
                 Picker("Settings section", selection: $selectedPane) {
@@ -3097,7 +3098,11 @@ struct SettingsView: View {
                                     .font(.system(size: 12))
                             }
                         }
-                        .foregroundStyle(isSelected ? MuesliTheme.accentText : MuesliTheme.textSecondary)
+                        .foregroundStyle(
+                            option.id == "muesli"
+                                ? (isSelected ? MuesliTheme.textPrimary : MuesliTheme.textSecondary)
+                                : (isSelected ? MuesliTheme.accentText : MuesliTheme.textSecondary)
+                        )
                         .frame(width: 26, height: 26)
                         .overlay(
                             RoundedRectangle(cornerRadius: 5)
