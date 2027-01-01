@@ -558,7 +558,7 @@ struct InsightsView: View {
         VStack(spacing: 14) {
             Image(systemName: "waveform.badge.exclamationmark")
                 .font(.system(size: 34, weight: .light))
-                .foregroundStyle(MuesliTheme.accentText)
+                .foregroundStyle(MuesliTheme.textSecondary)
             Text("Insights could not be calculated")
                 .font(MuesliTheme.title3())
             Text(message)
@@ -684,7 +684,7 @@ private struct InsightsLoadingStatus: View {
             Spacer()
             Image(systemName: "lock.shield.fill")
                 .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(MuesliTheme.accent.opacity(0.8))
+                .foregroundStyle(MuesliTheme.textSecondary)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
@@ -989,7 +989,7 @@ private struct WordCloudPanel: View {
 
     private func wordColor(_ item: InsightsWordFrequency) -> Color {
         guard item.id != words.first?.id else { return .cyan }
-        return item.count >= (words.first?.count ?? 0) / 2 ? MuesliTheme.accent : InsightsPalette.secondaryText
+        return item.count >= (words.first?.count ?? 0) / 2 ? MuesliTheme.accentText : InsightsPalette.secondaryText
     }
 }
 

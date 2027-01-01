@@ -55,7 +55,7 @@ struct MeetingMediaView: View {
                     Text("Video").tag("Screen")
                     Text("Audio").tag("Audio")
                 }
-                .pickerStyle(.segmented).frame(width: 180)
+                .pickerStyle(.segmented).tint(MuesliTheme.accent).frame(width: 180)
             }
             if mode == "Screen" || !hasSeparateAudio, let selected {
                 if clips.count > 1 {

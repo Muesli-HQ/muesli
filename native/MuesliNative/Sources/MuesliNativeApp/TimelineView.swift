@@ -484,7 +484,7 @@ struct TimelineVidshotRow: View {
                 HStack(spacing: MuesliTheme.spacing8) {
                     Button(action: onSelect) {
                         HStack(spacing: MuesliTheme.spacing8) {
-                            VidshotIcon().frame(width: 14, height: 14).foregroundStyle(MuesliTheme.accentText)
+                            VidshotIcon().frame(width: 14, height: 14).foregroundStyle(MuesliTheme.textPrimary)
                             Text("Vidshot").font(MuesliTheme.font(size: 14, weight: .semibold)).foregroundStyle(MuesliTheme.textPrimary)
                             if !appName.isEmpty {
                                 Text(appName).font(MuesliTheme.callout()).foregroundStyle(MuesliTheme.textSecondary).lineLimit(1)
@@ -669,7 +669,7 @@ private struct TimelineMeetingRow: View {
                 HStack(spacing: MuesliTheme.spacing8) {
                     Image(systemName: "person.2.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(MuesliTheme.accentText)
+                        .foregroundStyle(MuesliTheme.textSecondary)
                         .accessibilityLabel("Meeting")
 
                     Text(record.title)

@@ -80,15 +80,14 @@ enum MuesliTheme {
     }
     private(set) static var accentPalette = MuesliAccentPalette.palette(forHex: nil)
 
-    /// Fills for primary actions and selection. White in Ultra Dark.
+    /// Fills for primary actions and selection, deepened only as needed for white ink. White in Ultra Dark.
     static var accent: Color {
-        appearance.ultraDark ? .white : toggleAccent
+        appearance.ultraDark ? .white : accentPalette.buttonFill
     }
-    /// Switches retain the saved accent in every theme so their on/off state stays clear.
+    /// Switches and Settings swatches retain the raw saved accent in every theme.
     static var toggleAccent: Color { accentPalette.fill }
-    /// Text and glyphs drawn on an `accent` fill: black or white, whichever contrasts more with
-    /// the resolved fill in the current appearance.
-    static var onAccent: Color { appearance.ultraDark ? Color(hex: darkInkHex) : accentPalette.onFill }
+    /// Text and glyphs drawn on an `accent` fill: white in Light/Dark, black in Ultra Dark.
+    static var onAccent: Color { appearance.ultraDark ? Color(hex: darkInkHex) : accentPalette.onButtonFill }
     /// Accent-hued text and meaningful icons on neutral surfaces and on accent tints up to
     /// `accentTintPressed`. A same-hue shade of the saved accent, deepened in Light and
     /// lightened in Dark only as far as needed for 6:1. Never use it as a fill.

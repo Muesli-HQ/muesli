@@ -77,7 +77,7 @@ struct FeedbackCaptureView: View {
                             .accessibilityLabel("Back to \(backLabel)")
                     } else {
                         HStack(spacing: 8) {
-                            VidshotIcon().frame(width: 16, height: 16).foregroundStyle(MuesliTheme.accentText)
+                            VidshotIcon().frame(width: 16, height: 16).foregroundStyle(MuesliTheme.textPrimary)
                             Picker("Capture", selection: Binding(get: { selected.id }, set: { selectedID = $0 })) {
                                 ForEach(controller.records) { record in
                                     Text("\(record.title) · \(Date(timeIntervalSince1970: record.createdAt).formatted())").tag(record.id)
@@ -104,7 +104,7 @@ struct FeedbackCaptureView: View {
                             Text("Video").tag("Screen")
                             Text("Audio").tag("Audio")
                         }
-                        .pickerStyle(.segmented).frame(width: 180)
+                        .pickerStyle(.segmented).tint(MuesliTheme.accent).frame(width: 180)
                     }
                     if videoURL != nil && (mode == "Screen" || audioURL == nil) {
                         if let player { MeetingVideoPlayerView(player: player).frame(minHeight: 220, maxHeight: .infinity) }

@@ -350,6 +350,7 @@ struct MeetingsView: View {
                     Text("People").tag(true)
                 }
                 .pickerStyle(.segmented)
+                .tint(MuesliTheme.accent)
                 .labelsHidden()
                 .accessibilityLabel("Meetings view")
                 .onChange(of: showsPeople) { _, opened in
@@ -1282,7 +1283,7 @@ private struct MeetingPeopleDirectory: View {
         HStack(spacing: 8) {
             Button { selected = person } label: {
                 HStack {
-                    Image(systemName: "person.crop.circle").foregroundStyle(MuesliTheme.accentText)
+                    Image(systemName: "person.crop.circle").foregroundStyle(MuesliTheme.textSecondary)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(person.displayName).font(MuesliTheme.headline())
                         if let email = person.emailAddress {

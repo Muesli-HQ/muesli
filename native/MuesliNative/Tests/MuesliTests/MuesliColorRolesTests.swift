@@ -23,13 +23,17 @@ struct MuesliColorRolesTests {
             let palette = MuesliAccentPalette.palette(forHex: hex)
             for dark in [false, true] {
                 let values = palette.values(dark: dark)
+                #expect(values.onButtonFill == 0xFFFFFF,
+                        "white onAccent for \(hex ?? "default") dark=\(dark)")
                 #expect(MuesliContrast.ratio(0xFFFFFF, MuesliAccentPalette.badgeFillHex(values.fill)) >= Self.minimumText,
                         "white New label on \(hex ?? "default") badge dark=\(dark)")
-                #expect(MuesliContrast.ratio(values.onFill, values.fill) >= Self.minimumText,
+                #expect(MuesliContrast.ratio(values.onButtonFill, values.buttonFill) >= Self.minimumText,
                         "onAccent on \(hex ?? "default") dark=\(dark)")
+                #expect(MuesliContrast.ratio(values.onFill, values.fill) >= Self.minimumText,
+                        "swatch onFill on \(hex ?? "default") dark=\(dark)")
                 for opacity in [MuesliTheme.accentShadeHover, MuesliTheme.accentShadePressed] {
-                    let shaded = MuesliContrast.composite(values.stateShade, opacity: opacity, over: values.fill)
-                    #expect(MuesliContrast.ratio(values.onFill, shaded) >= Self.minimumText,
+                    let shaded = MuesliContrast.composite(values.stateShade, opacity: opacity, over: values.buttonFill)
+                    #expect(MuesliContrast.ratio(values.onButtonFill, shaded) >= Self.minimumText,
                             "onAccent on shaded \(hex ?? "default") dark=\(dark) opacity=\(opacity)")
                 }
             }
@@ -50,12 +54,14 @@ struct MuesliColorRolesTests {
         }
     }
 
-    @Test("saved accents are preserved as fills and accent text keeps their hue")
+    @Test("saved accents are preserved on switches/swatches while filled buttons keep hue for white ink")
     func savedAccentPreserved() {
         for preset in MuesliSettings.accentPresets where preset.hex != "1e1e2e" {
             let value = Int(preset.hex, radix: 16)!
             let palette = MuesliAccentPalette.palette(forHex: preset.hex)
             #expect(palette.light.fill == value && palette.dark.fill == value)
+            #expect(Self.dominantChannel(palette.light.buttonFill) == Self.dominantChannel(value), "\(preset.name) button hue")
+            #expect(palette.light.onButtonFill == 0xFFFFFF && palette.dark.onButtonFill == 0xFFFFFF)
             for text in [palette.light.text, palette.dark.text] {
                 #expect(Self.dominantChannel(text) == Self.dominantChannel(value), "\(preset.name) hue")
             }
@@ -63,8 +69,11 @@ struct MuesliColorRolesTests {
         let defaultPalette = MuesliAccentPalette.palette(forHex: "1e1e2e")
         #expect(defaultPalette.light.fill == MuesliTheme.defaultAccentLightHex)
         #expect(defaultPalette.dark.fill == MuesliTheme.defaultAccentDarkHex)
-        // Raw sRGB defaults that already pass are not altered.
+        // Raw sRGB defaults that already pass 4.6:1 white ink are not altered.
+        #expect(defaultPalette.light.buttonFill == MuesliTheme.defaultAccentLightHex)
         #expect(defaultPalette.light.onFill == 0xFFFFFF)
+        #expect(defaultPalette.light.onButtonFill == 0xFFFFFF)
+        #expect(defaultPalette.dark.onButtonFill == 0xFFFFFF)
     }
 
     @Test("saved accent strings parse as before")
@@ -90,8 +99,8 @@ struct MuesliColorRolesTests {
         for preset in MuesliSettings.accentPresets {
             MuesliTheme.accentOverrideHex = preset.hex == "1e1e2e" ? nil : preset.hex
             let expected = MuesliAccentPalette.palette(forHex: preset.hex).values(dark: dark)
-            #expect(Self.matches(Self.resolve(MuesliTheme.accent, in: appearance), expected.fill), "\(preset.name) fill")
-            #expect(Self.matches(Self.resolve(MuesliTheme.onAccent, in: appearance), expected.onFill), "\(preset.name) onAccent")
+            #expect(Self.matches(Self.resolve(MuesliTheme.accent, in: appearance), expected.buttonFill), "\(preset.name) fill")
+            #expect(Self.matches(Self.resolve(MuesliTheme.onAccent, in: appearance), expected.onButtonFill), "\(preset.name) onAccent")
             #expect(Self.matches(Self.resolve(MuesliTheme.accentText, in: appearance), expected.text), "\(preset.name) text")
             #expect(Self.matches(Self.resolve(MuesliTheme.toggleAccent, in: appearance), expected.fill), "\(preset.name) toggle")
         }

@@ -55,6 +55,7 @@ struct NewMeetingContactView: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
+                .tint(MuesliTheme.accent)
                 .disabled(!draft.canSave || isSaving)
             }
         }

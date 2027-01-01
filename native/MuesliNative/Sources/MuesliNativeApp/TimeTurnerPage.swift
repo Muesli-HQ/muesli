@@ -104,7 +104,7 @@ struct TimeTurnerPage: View {
                     appState.timeTurnerSelectedRecap = nil
                     appState.timeTurnerDay = max(earliestDay, min(Date(), $0))
                 }), in: earliestDay...Date(), displayedComponents: .date)
-                    .datePickerStyle(.graphical).labelsHidden().padding()
+                    .datePickerStyle(.graphical).tint(MuesliTheme.accent).labelsHidden().padding()
             }
             Button { moveDay(1) } label: { Image(systemName: "chevron.right") }
                 .accessibilityLabel("Next day").disabled(Calendar.current.isDateInToday(browsingDay))

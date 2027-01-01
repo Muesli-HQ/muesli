@@ -29,7 +29,7 @@ struct MeetingScreenSourcePicker: View {
             Picker("Source", selection: $displays) {
                 Text("Windows").tag(false)
                 Text("Entire displays").tag(true)
-            }.pickerStyle(.segmented).frame(width: 280)
+            }.pickerStyle(.segmented).tint(MuesliTheme.accent).frame(width: 280)
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 12) {
                     ForEach(visibleSources) { source in
@@ -46,9 +46,9 @@ struct MeetingScreenSourcePicker: View {
                                 Text(source.subtitle).font(MuesliTheme.font(.caption)).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .padding(10)
-                            .background(selectedID == source.id ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04))
+                            .background(selectedID == source.id ? MuesliTheme.accent.opacity(MuesliTheme.accentTintRest) : Color.primary.opacity(0.04))
                             .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selectedID == source.id ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selectedID == source.id ? 2 : 1))
+                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selectedID == source.id ? MuesliTheme.accent : Color.primary.opacity(0.12), lineWidth: selectedID == source.id ? 2 : 1))
                         }.buttonStyle(.plain)
                         .accessibilityLabel("\(source.title), \(source.subtitle)")
                         .accessibilityAddTraits(selectedID == source.id ? .isSelected : [])
@@ -67,6 +67,7 @@ struct MeetingScreenSourcePicker: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(selectedID == nil)
                     .buttonStyle(.borderedProminent)
+                    .tint(MuesliTheme.accent)
             }
         }
         .padding(24).frame(width: 700, height: 540)

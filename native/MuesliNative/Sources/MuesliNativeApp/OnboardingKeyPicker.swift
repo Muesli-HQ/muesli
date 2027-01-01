@@ -236,6 +236,7 @@ struct OnboardingKeyPicker: View {
                     Text("Press to toggle").tag(HotkeyMonitor.CombinationActivation.toggle)
                 }
                 .pickerStyle(.segmented)
+                .tint(MuesliTheme.accent)
                 .labelsHidden()
                 .frame(width: 246)
 

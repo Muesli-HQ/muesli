@@ -1088,7 +1088,7 @@ struct MeetingDetailView: View {
                     }
                 }
                 if let job = appState.meetingRetranscriptions[meeting.id], job.isRunning {
-                    if job.phase == .transcribing || job.phase == .diarizing { ProgressView(value: job.fraction) }
+                    if job.phase == .transcribing || job.phase == .diarizing { ProgressView(value: job.fraction).tint(MuesliTheme.accent) }
                     if !job.preview.isEmpty {
                         Text(job.preview).font(MuesliTheme.font(.callout)).lineLimit(3).foregroundStyle(.secondary)
                     }
@@ -1259,12 +1259,12 @@ struct MeetingDetailView: View {
                     Text(copyButtonLabel)
                         .font(MuesliTheme.font(size: 12, weight: .semibold))
                 }
-                .foregroundStyle(MuesliTheme.textPrimary)
+                .foregroundStyle(MuesliTheme.accentText)
                 .padding(.horizontal, MuesliTheme.spacing12)
                 .padding(.vertical, 7)
                 .background(
                     RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
-                        .fill(MuesliTheme.accent.opacity(0.18))
+                        .fill(MuesliTheme.accent.opacity(MuesliTheme.accentTintRest))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
@@ -1445,20 +1445,24 @@ struct MeetingDetailView: View {
                     .font(.system(size: 10, weight: .semibold))
                 Text("Export")
                     .font(MuesliTheme.font(size: 12, weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
             }
-            .foregroundStyle(MuesliTheme.textPrimary)
+            .foregroundStyle(MuesliTheme.accentText)
             .padding(.horizontal, MuesliTheme.spacing12)
             .padding(.vertical, 7)
             .background(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
-                    .fill(MuesliTheme.accent.opacity(0.18))
+                    .fill(MuesliTheme.accent.opacity(MuesliTheme.accentTintRest))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
                     .strokeBorder(MuesliTheme.accent.opacity(0.35), lineWidth: 1)
             )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(isEditingNotes || isEditingTranscript)
     }
@@ -1565,7 +1569,9 @@ struct MeetingDetailView: View {
                         .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
                 )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("More actions")
     }
@@ -1653,7 +1659,7 @@ struct MeetingDetailView: View {
     /// chevron segment doesn't render, leaving the menu unreachable.)
     @ViewBuilder
     private func resumeRecordingButton(for meeting: MeetingRecord) -> some View {
-        HStack(spacing: 1) {
+        HStack(spacing: 0) {
             Button {
                 controller.resumeFinishedMeeting(meetingID: meeting.id)
             } label: {
@@ -1670,6 +1676,11 @@ struct MeetingDetailView: View {
             }
             .buttonStyle(.plain)
             .help("Resume recording")
+
+            Rectangle()
+                .fill(MuesliTheme.onAccent.opacity(0.22))
+                .frame(width: 1)
+                .background(MuesliTheme.accent)
 
             Menu {
                 Button {
@@ -1690,7 +1701,8 @@ struct MeetingDetailView: View {
                     .frame(maxHeight: .infinity)
                     .background(MuesliTheme.accent)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize(horizontal: true, vertical: false)
             .help("Resume recording, or start a follow-up meeting")

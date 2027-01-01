@@ -22,7 +22,7 @@
     --text-primary: rgba(255,255,255,0.92);
     --text-secondary: rgba(255,255,255,0.74);
     --text-tertiary: rgba(255,255,255,0.56);
-    --accent: #6BA3F7;
+    --accent: #4D75B2;
     --recording: #EF4444;
     --transcribing: #F59E0B;
     --success: #34D399;
@@ -385,7 +385,7 @@
   /* Accessible roles for the Default accent. Native values are derived per saved accent by
      MuesliAccentPalette; these specimens approximate the Default result. */
   :root {
-    --toggle-accent:#6BA3F7; --on-toggle-accent:#000; --on-accent:#000; --accent-shade:#FFF; --accent-text:#B2CFFB;
+    --toggle-accent:#6BA3F7; --on-toggle-accent:#000; --on-accent:#FFF; --accent-shade:#000; --accent-text:#B2CFFB;
     --recording-fill:#DC2626; --on-success:#000; --join-action:#33B887; --join-action-secondary:#26946B;
     --destructive-text:#F87171; --success-text:#34D399; --warning-text:#F59E0B;
   }
@@ -562,7 +562,7 @@
 
   <h3>Accent & Semantic</h3>
   <div class="swatches">
-    <div class="swatch"><div class="color-block" style="background:#6BA3F7"></div><div class="info"><div class="name">accent</div><div class="hex">#6BA3F7 / #2563EB</div></div></div>
+    <div class="swatch"><div class="color-block" style="background:#4D75B2"></div><div class="info"><div class="name">accent</div><div class="hex">#4D75B2 / #2563EB (toggle #6BA3F7)</div></div></div>
     <div class="swatch"><div class="color-block" style="background:#EF4444"></div><div class="info"><div class="name">recording</div><div class="hex">#EF4444</div></div></div>
     <div class="swatch"><div class="color-block" style="background:#F59E0B"></div><div class="info"><div class="name">transcribing</div><div class="hex">#F59E0B</div></div></div>
     <div class="swatch"><div class="color-block" style="background:#34D399"></div><div class="info"><div class="name">success</div><div class="hex">#34D399</div></div></div>
@@ -570,13 +570,13 @@
   </div>
 
   <h3 id="color-roles">Accessible foreground roles</h3>
-  <p class="section-desc">Fills keep the raw saved accent and semantic hues. Text and glyphs use a role chosen for the surface they sit on, so accent labels reach 6:1 on neutral and tinted surfaces, filled-button labels at least 4.5:1, and state glyphs 3:1 in Light, Dark and Ultra Dark.</p>
+  <p class="section-desc">Switches and Settings swatches keep the raw saved accent (<code>toggleAccent</code>), while filled accent controls (<code>accent</code>) deepen pale accents just enough for 4.6:1 contrast against white ink (Blue #2563EB stays unchanged). Text and glyphs use a role chosen for the surface they sit on, so accent labels reach 6:1 on neutral and tinted surfaces, filled-button labels at least 4.5:1, and state glyphs 3:1 in Light, Dark and Ultra Dark.</p>
   <table>
     <tr><th>Role</th><th>Rule</th><th>Ultra Dark</th></tr>
-    <tr><td><code>accent</code> / <code>toggleAccent</code></td><td>Raw saved accent (adaptive blue by default) for fills, selection and switches</td><td>Actions white; switches keep the saved accent</td></tr>
-    <tr><td><code>onAccent</code></td><td>Black or white, whichever contrasts more with the resolved fill (Default: white in Light, black in Dark)</td><td>Black</td></tr>
+    <tr><td><code>accent</code> / <code>toggleAccent</code></td><td><code>accent</code> deepens pale saved accents for white ink on filled controls (#4D75B2 / #2563EB default); <code>toggleAccent</code> keeps the raw saved accent (#6BA3F7 / #2563EB default) for switches and swatches</td><td>Actions white; switches keep the saved accent</td></tr>
+    <tr><td><code>onAccent</code></td><td>White in Light and Dark (over deepened <code>accent</code> fills)</td><td>Black</td></tr>
     <tr><td><code>accentText</code></td><td>Same-hue shade of the saved accent, deepened in Light and lightened in Dark only until it reaches 6:1 on every neutral surface and on accent tints up to the pressed state. Never a fill.</td><td>White</td></tr>
-    <tr><td><code>accentStateShade</code></td><td>Hover/pressed overlay on accent fills (8% / 16%), moving the fill away from its label</td><td>Black</td></tr>
+    <tr><td><code>accentStateShade</code></td><td>Hover/pressed overlay on accent fills (8% / 16%), darkening away from white ink</td><td>Black</td></tr>
     <tr><td><code>onSuccess</code></td><td>Dark ink on <code>success</code> fills; never <code>onAccent</code></td><td>Same</td></tr>
     <tr><td><code>recordingFill</code></td><td>#DC2626 with white labels for labelled Stop/Record; <code>recording</code> stays for dots, waveforms and badges</td><td>Same</td></tr>
     <tr><td><code>destructiveText</code></td><td>#B91C1C / #F87171 for destructive labels, trash glyphs and errors, including red tints up to 16%</td><td>#F87171</td></tr>

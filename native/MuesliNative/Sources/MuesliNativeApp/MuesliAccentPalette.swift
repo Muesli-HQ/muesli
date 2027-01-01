@@ -42,25 +42,32 @@ enum MuesliContrast {
 /// rendering. Ultra Dark overrides live in `MuesliTheme`.
 struct MuesliAccentPalette {
     struct Values: Equatable {
-        /// The raw saved accent (or adaptive default), unchanged.
+        /// The raw saved accent (or adaptive default), unchanged. Used by swatches and switches.
         let fill: Int
-        /// Black or white, whichever contrasts more with `fill`.
+        /// Deepened only as far as needed for 4.6:1 white-ink contrast on filled accent controls.
+        let buttonFill: Int
+        /// Black or white, whichever contrasts more with the raw swatch `fill`.
         let onFill: Int
+        /// White ink carried by `buttonFill`.
+        let onButtonFill: Int
         /// Same-hue shade with at least 6:1 on neutral surfaces and accent tints.
         let text: Int
-        /// Overlay for hover/pressed fills that increases contrast with `onFill`.
+        /// Overlay for hover/pressed `buttonFill` that deepens away from `onButtonFill`.
         let stateShade: Int
     }
 
     static let minimumTextContrast = 6.0
     /// Leave headroom above the text target for 8-bit blending and color conversion.
     private static let derivationTarget = minimumTextContrast + 0.1
+    private static let whiteInkFillTarget = 4.6
     private static let shadeSteps = 50
 
     let light: Values
     let dark: Values
     let fill: Color
+    let buttonFill: Color
     let onFill: Color
+    let onButtonFill: Color
     let text: Color
     let stateShade: Color
     let badgeFill: Color
@@ -71,19 +78,26 @@ struct MuesliAccentPalette {
         self.light = light
         self.dark = dark
         fill = Self.color(light: light.fill, dark: dark.fill)
+        buttonFill = Self.color(light: light.buttonFill, dark: dark.buttonFill)
         onFill = Self.color(light: light.onFill, dark: dark.onFill)
+        onButtonFill = Self.color(light: light.onButtonFill, dark: dark.onButtonFill)
         text = Self.color(light: light.text, dark: dark.text)
         stateShade = Self.color(light: light.stateShade, dark: dark.stateShade)
-        badgeFill = Self.color(light: Self.badgeFillHex(light.fill), dark: Self.badgeFillHex(dark.fill))
+        badgeFill = buttonFill
     }
 
-    /// Small white badge labels need a deeper fill for pale saved accents.
-    static func badgeFillHex(_ fill: Int) -> Int {
+    /// Filled accent controls and small white badges deepen pale accents just enough for white ink.
+    static func filledSurfaceHex(_ fill: Int) -> Int {
         for step in 0...shadeSteps {
             let candidate = MuesliContrast.mix(fill, toward: 0x000000, amount: Double(step) / Double(shadeSteps))
-            if MuesliContrast.ratio(0xFFFFFF, candidate) >= 4.6 { return candidate }
+            if MuesliContrast.ratio(0xFFFFFF, candidate) >= whiteInkFillTarget { return candidate }
         }
         return 0x000000
+    }
+
+    /// Small white badge labels share the same white-ink fill deepening.
+    static func badgeFillHex(_ fill: Int) -> Int {
+        filledSurfaceHex(fill)
     }
 
     /// Identical values stay plain sRGB colors, as saved accents always were.
@@ -126,23 +140,33 @@ struct MuesliAccentPalette {
     static func values(fill: Int, dark: Bool) -> Values {
         let white = 0xFFFFFF
         let ink = MuesliTheme.darkInkHex
+        let buttonFill = filledSurfaceHex(fill)
         let onFill = MuesliContrast.ratio(white, fill) >= MuesliContrast.ratio(ink, fill) ? white : ink
-        // Darken under white labels; lighten under dark ones, except near-white fills.
-        let stateShade = onFill == white || MuesliContrast.luminance(fill) > 0.6 ? ink : white
-        return Values(fill: fill, onFill: onFill, text: accentText(for: fill, dark: dark), stateShade: stateShade)
+        return Values(
+            fill: fill,
+            buttonFill: buttonFill,
+            onFill: onFill,
+            onButtonFill: white,
+            text: accentText(for: fill, buttonFill: buttonFill, dark: dark),
+            stateShade: ink
+        )
     }
 
     /// Every opaque background accent text must remain legible on, including the tinted
-    /// control states built from this fill.
+    /// control states built from `buttonFill` (and raw `fill` when distinct).
     static func textBackgrounds(fill: Int, dark: Bool) -> [Int] {
         let tints = [MuesliTheme.accentTintRest, MuesliTheme.accentTintHover, MuesliTheme.accentTintPressed]
+        let buttonFill = filledSurfaceHex(fill)
+        let tintSources = buttonFill == fill ? [fill] : [fill, buttonFill]
         let tinted = MuesliTheme.tintBaseHexes(dark: dark).flatMap { base in
-            tints.map { MuesliContrast.composite(fill, opacity: $0, over: base) }
+            tintSources.flatMap { source in
+                tints.map { MuesliContrast.composite(source, opacity: $0, over: base) }
+            }
         }
         return MuesliTheme.textSurfaceHexes(dark: dark) + tinted
     }
 
-    private static func accentText(for fill: Int, dark: Bool) -> Int {
+    private static func accentText(for fill: Int, buttonFill: Int, dark: Bool) -> Int {
         let backgrounds = textBackgrounds(fill: fill, dark: dark)
         let target = dark ? 0xFFFFFF : MuesliTheme.darkInkHex
         for step in 0...shadeSteps {

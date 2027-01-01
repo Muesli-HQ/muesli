@@ -24,7 +24,7 @@ struct MeetingChatScopePicker: View {
                 .font(MuesliTheme.font(.callout)).foregroundStyle(.secondary)
             Picker("Search", selection: $mode) {
                 Text("All saved meetings").tag(0); Text("Folder").tag(1); Text("Specific meetings").tag(2)
-            }.pickerStyle(.segmented)
+            }.pickerStyle(.segmented).tint(MuesliTheme.accent)
             if mode == 1 {
                 Picker("Folder", selection: $folderID) {
                     Text("Choose a folder").tag(Int64?.none)
@@ -53,8 +53,8 @@ struct MeetingChatScopePicker: View {
             Toggle("Date range", isOn: $datesEnabled).disabled(meetings.isEmpty)
             if datesEnabled {
                 HStack {
-                    DatePicker("From", selection: $start, in: dateBounds, displayedComponents: .date)
-                    DatePicker("Through", selection: $end, in: dateBounds, displayedComponents: .date)
+                    DatePicker("From", selection: $start, in: dateBounds, displayedComponents: .date).tint(MuesliTheme.accent)
+                    DatePicker("Through", selection: $end, in: dateBounds, displayedComponents: .date).tint(MuesliTheme.accent)
                 }
                 .onChange(of: start) { _, value in if end < value { end = value } }
                 .onChange(of: end) { _, value in if start > value { start = value } }
@@ -71,7 +71,7 @@ struct MeetingChatScopePicker: View {
                     guard MeetingChatScopePolicy.validDates(candidate) else { return }
                     onChange(candidate)
                     dismiss()
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled((mode == 1 && folderID == nil) || (datesEnabled && end < start))
+                }.buttonStyle(.borderedProminent).tint(MuesliTheme.accent).keyboardShortcut(.defaultAction).disabled((mode == 1 && folderID == nil) || (datesEnabled && end < start))
             }
         }
         .padding(24).frame(width: 580)

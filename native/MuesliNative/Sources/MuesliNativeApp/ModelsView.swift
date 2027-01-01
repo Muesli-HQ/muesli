@@ -180,6 +180,7 @@ struct ModelsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .tint(MuesliTheme.accent)
                     .labelsHidden()
                     .frame(maxWidth: 600)
                     .frame(maxWidth: .infinity, alignment: .center)

@@ -116,6 +116,7 @@ struct DictionaryView: View {
         }
         .labelsHidden()
         .pickerStyle(.segmented)
+        .tint(MuesliTheme.accent)
         .fixedSize()
     }
 

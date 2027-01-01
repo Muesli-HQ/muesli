@@ -49,7 +49,7 @@ struct MeetingChatCitationView: View {
             if checked && !available { Text("This source is no longer available.").font(MuesliTheme.font(.caption)) }
             Button(action: onOpen) {
                 Label { Text("Open in meeting") } icon: { AIIcon(.arrowUpRight, size: 14) }
-            }.buttonStyle(.borderedProminent).disabled(!available).accessibilityIdentifier("meeting-chat-open-source")
+            }.buttonStyle(.borderedProminent).tint(MuesliTheme.accent).disabled(!available).accessibilityIdentifier("meeting-chat-open-source")
         }
         .padding(20).frame(width: 440)
         .task(id: coordinator.sourceMutationVersion) {

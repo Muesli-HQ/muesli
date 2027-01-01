@@ -228,7 +228,7 @@ struct TimeTurnerRecapView: View {
                 Button { expanded = true; generate() } label: {
                     Label(model.hasGenerated ? "Update" : "Generate", systemImage: "sparkles")
                 }
-                .buttonStyle(.borderedProminent).disabled(model.isLoading || generationUnavailable)
+                .buttonStyle(.borderedProminent).tint(MuesliTheme.accent).disabled(model.isLoading || generationUnavailable)
                 .help("Use \(selectedModel); keep previous versions")
             }
             if model.hasGenerated {
