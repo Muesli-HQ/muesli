@@ -728,7 +728,7 @@ private struct TinyASRMultilingualTourDemo: View {
 private struct CanvasLiveDictationTourDemo: View {
     let phase: Int
 
-    private let chips = ["TinyASR", "Cohere", "Parakeet", "muesli Pro", "muesli Lite", "Whisper"]
+    private let chips = ["TinyASR", "Cohere", "Parakeet", "Bodhan", "Whisper", "Phonon-2.5"]
     private let streamSegments = [
         "Drafting",
         "Drafting the launch update",
@@ -752,7 +752,7 @@ private struct CanvasLiveDictationTourDemo: View {
                 Image(systemName: "text.cursor")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(MuesliTheme.accentText)
-                Text("Streaming · 6 local models")
+                Text("Streaming · supported models")
                     .font(MuesliTheme.font(size: 11, weight: .semibold))
                     .foregroundStyle(MuesliTheme.textSecondary)
                 Spacer(minLength: 24)

@@ -1940,7 +1940,7 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
-    @Test("a light accent draws the pill's dots, cancel and finish in near-black; the default keeps white")
+    @Test("deepened solid pill draws white marks, deepened fill, and deepened finish check")
     func lightAccentDrawsDarkMarks() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = makeTestConfigStore(supportDirectory: directory)
@@ -1968,12 +1968,20 @@ struct FloatingIndicatorPointerInteractionTests {
             indicator.setDictationState(.recording, config: config)
             let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
                 .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            let expectedSurface = FloatingIndicatorController.solidSurface(hex: hex)
+            #expect(IndicatorWaveformDynamics.contrastRatio(.white, expectedSurface) >= 4.5, "\(hex) contrast")
+            let fill = try #require(pill.layer?.sublayers?.first {
+                $0.frame == pill.bounds && $0.backgroundColor?.alpha == 1
+            })
+            #expect(matches(fill.backgroundColor, expectedSurface), "\(hex) live fill")
             let dots = pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
             #expect(dots.count == IndicatorWaveformDynamics.dotCount)
             #expect(dots.allSatisfy { matches($0.backgroundColor, ink) }, "\(hex) dots")
             let circle = try #require(pill.layer?.sublayers?.first {
                 $0.frame.size == CGSize(width: 14, height: 14) && $0.cornerRadius == 7 })
             #expect(matches(circle.backgroundColor, ink), "\(hex) finish circle")
+            let check = try #require(circle.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+            #expect(matches(check.strokeColor, expectedSurface), "\(hex) finish check stroke")
             let cancel = try #require(pill.subviews.compactMap { $0 as? NSTextField }
                 .first { $0.stringValue == "\u{2715}" })
             #expect(matches(cancel.textColor?.cgColor, ink), "\(hex) cancel")
@@ -1983,6 +1991,10 @@ struct FloatingIndicatorPointerInteractionTests {
             indicator.setDictationState(.idle, config: idle)
             let idlePill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
                 .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            let idleFill = try #require(idlePill.layer?.sublayers?.first {
+                $0.frame == idlePill.bounds && $0.backgroundColor?.alpha == 1
+            })
+            #expect(matches(idleFill.backgroundColor, expectedSurface), "\(hex) idle fill")
             let mark = try #require(idlePill.subviews.compactMap { $0 as? NSImageView }.first { !$0.isHidden })
             #expect(matches(mark.contentTintColor?.cgColor, ink), "\(hex) idle mark")
         }

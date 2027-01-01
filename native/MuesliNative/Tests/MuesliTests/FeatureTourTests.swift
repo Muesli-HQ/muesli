@@ -59,6 +59,20 @@ struct FeatureTourTests {
         #expect(SettingsTourScrollRequest(target: .autoTypeSettings, pane: .dictation).scrollTarget == nil)
     }
 
+    @Test("live dictation tour falls back to model or provider when toggle is unmounted")
+    func liveDictationTourFallback() {
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: true, supportsLiveDictation: true) == .toggle)
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: true, supportsLiveDictation: false) == .model)
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: false, supportsLiveDictation: true) == .provider)
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: false, supportsLiveDictation: false) == .provider)
+
+        let dictation = SettingsTourScrollRequest(target: .liveDictation, pane: .dictation)
+        #expect(dictation.scrollID(timeTurnerEnabled: false, liveDictationTarget: .toggle) == FeatureTourTarget.liveDictation.rawValue)
+        #expect(dictation.scrollID(timeTurnerEnabled: false, liveDictationTarget: .model) == SettingsTourScrollRequest.liveDictationModelID)
+        #expect(dictation.scrollID(timeTurnerEnabled: false, liveDictationTarget: .provider) == FeatureTourTarget.dictationProviderSetting.rawValue)
+        #expect(SettingsTourScrollRequest(target: .liveDictation, pane: .general).scrollID(timeTurnerEnabled: false, liveDictationTarget: .provider) == nil)
+    }
+
     @Test("marketing versions compare numeric components and ignore prerelease suffixes")
     func versionComparison() throws {
         #expect(try #require(MarketingVersion("0.8.3")) < #require(MarketingVersion("0.8.6")))
@@ -315,6 +329,12 @@ struct FeatureTourTests {
         #expect(FeatureTourTarget.meetingContext.navigationRoute == .settings(.meetings))
         #expect(FeatureTourTarget.tinyASRCard.navigationRoute == .models(.dictation))
         #expect(FeatureTourTarget.dictationSounds.navigationRoute == .settings(.appearance))
+        let liveStep = try #require(tour.steps.first { $0.id == "canvas-live-dictation" })
+        #expect(!liveStep.message.contains("muesli Pro"))
+        #expect(!liveStep.message.contains("muesli Lite"))
+        for model in ["TinyASR", "Cohere", "Parakeet", "Bodhan", "Whisper"] {
+            #expect(liveStep.message.contains(model), "Missing supported model \(model)")
+        }
         for demo in FeatureTourLiveDemo.allCases {
             #expect(FeatureTourLiveDemoView.settledPhase(for: demo) > 0)
             #expect(FeatureTourLiveDemoView.stepDelaySeconds(for: demo) > 0)

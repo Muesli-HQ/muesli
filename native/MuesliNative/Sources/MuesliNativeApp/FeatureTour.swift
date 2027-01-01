@@ -196,7 +196,7 @@ enum FeatureTourCatalog {
             id: "canvas-live-dictation",
             eyebrow: "DICTATIONS",
             title: "Live dictation in more apps & models",
-            message: "Watch words stream in as you speak across six local models—now including TinyASR, Cohere, and Parakeet—inside browsers, Docs, Notion, and more.",
+            message: "With Local dictation and a supported model such as TinyASR, Cohere, Parakeet, Bodhan, or Whisper, turn on live dictation to watch words stream in inside browsers, Docs, Notion, and more.",
             icon: .symbol("text.cursor"),
             target: .liveDictation,
             liveDemo: .canvasLiveDictation
@@ -480,15 +480,39 @@ final class FeatureTourStore {
     }
 }
 
+/// Which visible Dictations control owns the `.liveDictation` tour spotlight
+/// when the live toggle itself is not mounted.
+enum LiveDictationTourTarget: Equatable {
+    case toggle
+    case model
+    case provider
+
+    static func resolve(isLocalProvider: Bool, supportsLiveDictation: Bool) -> Self {
+        guard isLocalProvider else { return .provider }
+        return supportsLiveDictation ? .toggle : .model
+    }
+}
+
 /// A scroll belongs to one tour target and its destination pane, never an old onAppear.
 struct SettingsTourScrollRequest: Equatable {
     let target: FeatureTourTarget?
     let pane: SettingsPane
 
     static let timeTurnerSetupID = "settings.timeTurner.setup"
+    static let liveDictationModelID = "settings.liveDictation.model"
 
-    func scrollID(timeTurnerEnabled: Bool) -> String? {
+    func scrollID(
+        timeTurnerEnabled: Bool,
+        liveDictationTarget: LiveDictationTourTarget = .toggle
+    ) -> String? {
         if scrollTarget == .excludedWebsites && !timeTurnerEnabled { return Self.timeTurnerSetupID }
+        if scrollTarget == .liveDictation {
+            switch liveDictationTarget {
+            case .toggle: return FeatureTourTarget.liveDictation.rawValue
+            case .model: return Self.liveDictationModelID
+            case .provider: return FeatureTourTarget.dictationProviderSetting.rawValue
+            }
+        }
         return scrollTarget?.rawValue
     }
 
