@@ -6,6 +6,53 @@
         <language>en</language>
         <!-- Items are added by generate_appcast or the release script -->
         <item>
+            <title>0.8.9</title>
+            <pubDate>Fri, 01 Jan 2027 15:37:45 +0530</pubDate>
+            <description><![CDATA[
+<h2>What’s new in muesli 0.8.9</h2>
+<h3>Offline speech in 75 languages with TinyASR</h3>
+<p>Download compact on-demand TinyASR language packs (~35 to 44 MB each, 38 packs covering 75 languages and script variants) in Models for dictation, word-by-word live streaming, live captions, meetings, and <code>muesli-cli</code>. No extra weights are bundled in the app.</p>
+<h3>Live dictation in more apps and local models</h3>
+<ul>
+<li>Live dictation now works in Google Docs, Sheets, Slides, Office Web, Numbers, Excel, and other canvas-based editors via append-only streaming, keeping your clipboard safe if you cancel or click away.</li>
+<li>Buffered live dictation and warmup now support Phonon-2.5, Nemotron Unified, Bark 3.0 Clean, Fluid Speech Pro, MedASR, and SenseVoice Small.</li>
+</ul>
+<h3>Smarter, cleaner dictation</h3>
+<ul>
+<li><strong>Cursor-aware formatting:</strong> Adapts opening capitalization, spacing, and trailing periods to the text around your cursor using local Accessibility reads (never reading password or secure fields).</li>
+<li><strong>One solid dictation indicator:</strong> A redesigned, voice-aware pill and notch replace shifting translucent states from start to finish, with deepened accent surfaces and high-contrast white waveforms across presets.</li>
+<li><strong>Clear paste-failure notices:</strong> When a dictation can’t be pasted, muesli tells you why and keeps the text on your clipboard.</li>
+<li><strong>Custom start and stop sounds:</strong> Pick None, muesli’s built-in cues, or 14 macOS sounds under Settings → Appearance → Play sound effects (with previews; dictation cues still skip headphones). Start cues now play before <strong>Mute system audio during dictation</strong> mutes output.</li>
+<li><strong>What’s New tour:</strong> Walk through four 0.8.9 highlights with native interactive previews inside Settings and Models.</li>
+<li>Cleaner, tighter Settings copy across all tabs.</li>
+</ul>
+<h3>Faster, lighter, and smaller</h3>
+<ul>
+<li>Up to 80% lower peak memory at launch by streaming model checksums and automatically unloading idle speech engines, plus ~39% lower cold-launch peak and ~45% lower inference peak memory on Cohere Metal.</li>
+<li>Smaller installed app (~422 MB → ~315 MB), faster launch, and Cohere warm-up on hotkey release.</li>
+<li>Native 10 ms Chinese and Japanese word timestamps on Cohere Metal.</li>
+<li>Fresh downloads now install <strong>Muesli Pro/Lite v2</strong> and <strong>Qwen 3.5 Cleanup v16</strong> directly; existing installs keep working and offer opt-in delta updates in Models.</li>
+</ul>
+<h3>More AI providers and iPhone sync</h3>
+<ul>
+<li><strong>Gemini API:</strong> Use Gemini for meeting summaries and dictation, with automatic summary failure notices and fallback recovery.</li>
+<li><strong>Local LLM thinking controls:</strong> Unified Thinking controls (<code>None</code>, <code>Low</code>, <code>Medium</code>, <code>High</code>) for Ollama and LM Studio, plus a smoother Thinking slider and <strong>GPT-6.3 Astra</strong> support.</li>
+<li><strong>iCloud sync:</strong> Sync vocabulary, spoken shortcuts, and custom meeting templates with muesli on iPhone.</li>
+</ul>
+<h3>Meetings, onboarding, and reliability</h3>
+<ul>
+<li><strong>Live transcript order:</strong> Choose Oldest first or Newest first in Settings → Meetings. Default is now <strong>Oldest first</strong>.</li>
+<li><strong>Deferred Browser Meeting Monitor:</strong> New dictation-only installs wait to request browser Automation access until you use Meetings, with a live status row in Settings → General → Permissions.</li>
+<li><strong>Onboarding &amp; fixes:</strong> Auto-upgrade voice-note onboarding setups to dictation once permissions are granted, fix a Meeting Context crash on duplicate process IDs, guard local cleanup against catastrophic paragraph truncation, recover from Bodhan repetition loops, label muesli cleanup models as English only, and add an opt-in alpha release channel with its own Sparkle feed.</li>
+</ul>
+]]></description>
+            <sparkle:version>0.8.9</sparkle:version>
+            <sparkle:shortVersionString>0.8.9</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Muesli-HQ/muesli/releases/download/v0.8.9/Muesli-0.8.9.dmg" length="149684917" type="application/octet-stream" sparkle:edSignature="sCgA8xOtuilX7TsEdw9aeOkgzbAqJOn5dTdZQkKVqnjLGspy2/obs0O80afmZthTfzyeFb3jZzaooCm8gPT5Ag=="/>
+        </item>
+        <item>
             <title>0.8.8</title>
             <pubDate>Fri, 18 Dec 2026 13:15:22 +0530</pubDate>
             <description><![CDATA[
