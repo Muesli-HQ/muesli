@@ -144,6 +144,27 @@ struct PlusPreviewAccountTests {
         #expect(!account.busy)
     }
 
+    @Test func checkoutNeedsAnExplicitInvitationEvenAfterSignIn() async {
+        let fixture = AccountFixture()
+        fixture.saved = "saved-token"
+        let account = fixture.account()
+        for invitation in [false, nil] as [Bool?] {
+            fixture.handler = { _ in
+                var info: [String: Any] = ["email": "reader@example.com", "termsVersion": "test",
+                                          "eligible": false, "subscriptionTesting": true]
+                info["checkoutInvited"] = invitation
+                return info
+            }
+            await account.refresh()?.value
+            #expect(account.sharingAccess == (invitation == false ? .inviteOnly : .unavailable))
+            #expect(account.subscribe() == nil)
+            #expect(!account.hasSubscription)
+            #expect(!account.canShare)
+        }
+        #expect(fixture.requests == ["account", "account"])
+        #expect(fixture.opened.isEmpty)
+    }
+
     @Test func subscriptionReturnChecksEntitlementWithoutUploading() async {
         let fixture = AccountFixture()
         fixture.saved = "saved-token"
@@ -151,7 +172,8 @@ struct PlusPreviewAccountTests {
         fixture.handler = { path in
             if path == "account" {
                 return ["email": "owner@example.com", "termsVersion": "test-terms", "eligible": paid,
-                        "subscriptionTesting": true, "subscription": ["retentionPolicy": paid ? "subscription" : "legacy"]]
+                        "subscriptionTesting": true, "checkoutInvited": true,
+                        "subscription": ["retentionPolicy": paid ? "subscription" : "legacy"]]
             }
             if path == "billing/start" {
                 paid = true
@@ -173,7 +195,7 @@ struct PlusPreviewAccountTests {
         let fixture = AccountFixture()
         fixture.saved = "saved-token"
         fixture.handler = { path in
-            if path == "account" { return ["email": "owner@example.com", "termsVersion": "test-terms", "eligible": false, "subscriptionTesting": true] }
+            if path == "account" { return ["email": "owner@example.com", "termsVersion": "test-terms", "eligible": false, "subscriptionTesting": true, "checkoutInvited": true] }
             if path == "billing/start" { return ["url": "https://notes.muesli.works/subscribe?flow=fixture"] }
             return AccountFixture.response(path)
         }

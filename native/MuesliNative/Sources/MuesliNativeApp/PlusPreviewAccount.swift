@@ -22,10 +22,10 @@ final class PlusPreviewAccount: ObservableObject {
     @Published private(set) var email: String?
     @Published private(set) var token: String?
     @Published private(set) var termsVersion: String?
-    enum SharingAccess { case checking, signedOut, needsSubscription, ready, unavailable }
+    enum SharingAccess { case checking, signedOut, inviteOnly, needsSubscription, ready, unavailable }
     @Published private(set) var sharingAccess: SharingAccess = .checking
     var canShare: Bool { sharingAccess == .ready }
-    @Published private(set) var subscriptionTesting = false
+    @Published private(set) var hasSubscription = false
     @Published private(set) var subscriptionBacked = false
     @Published private(set) var busy = false
     @Published private(set) var isSigningIn = false
@@ -61,7 +61,7 @@ final class PlusPreviewAccount: ObservableObject {
         token = nil
         termsVersion = nil
         sharingAccess = .signedOut
-        subscriptionTesting = false
+        hasSubscription = false
         subscriptionBacked = false
     }
 
@@ -74,13 +74,17 @@ final class PlusPreviewAccount: ObservableObject {
         self.token = token
         termsVersion = terms
 
-        subscriptionTesting = info["subscriptionTesting"] as? Bool ?? false
+        let subscription = info["subscription"] as? [String: Any]
+        hasSubscription = subscription?["subscriptionId"] is String
+        let invited = info["checkoutInvited"] as? Bool
         switch info["eligible"] as? Bool {
         case true: sharingAccess = .ready
-        case false where subscriptionTesting: sharingAccess = .needsSubscription
+        case false where invited == false: sharingAccess = .inviteOnly
+        case false where invited == true && info["subscriptionTesting"] as? Bool == true:
+            sharingAccess = .needsSubscription
         default: sharingAccess = .unavailable
         }
-        subscriptionBacked = (info["subscription"] as? [String: Any])?["retentionPolicy"] as? String == "subscription"
+        subscriptionBacked = subscription?["retentionPolicy"] as? String == "subscription"
     }
 
     /// Checkout carries identity and PKCE only. The sharing draft remains in its view.
@@ -267,7 +271,7 @@ struct PlusPreviewAccountView: View {
             if !account.message.isEmpty {
                 Text(account.message).font(.callout).foregroundStyle(.secondary)
             }
-            if account.email != nil && account.subscriptionTesting {
+            if account.email != nil && account.hasSubscription {
                 Link("Manage subscription", destination: URL(string: "https://notes.muesli.works/subscribe")!)
                     .font(.callout)
             }

@@ -151,9 +151,17 @@ struct PlusPreviewShareView: View {
             case .signedOut:
                 Label("Share with muesli Plus", systemImage: "person.2")
                     .font(MuesliTheme.title3())
-                Text("Sharing meeting notes requires a Plus subscription. Sign in or create an account to continue.")
+                Text("Sharing requires a Plus subscription or tester access. Sign in with your invited email.")
                 Button("Sign in or create an account") { session.signIn() }
                     .buttonStyle(.borderedProminent).disabled(busy)
+            case .inviteOnly:
+                Label("Sharing is invite-only", systemImage: "envelope")
+                    .font(MuesliTheme.headline())
+                Text("This account hasn’t been invited to share yet. You can still read notes shared with you.")
+                    .font(MuesliTheme.body())
+                if let account { Text(account).font(MuesliTheme.callout()).foregroundStyle(.secondary) }
+                Button("Sign out") { session.signOut() }
+                    .buttonStyle(SharingSecondaryButtonStyle()).disabled(busy)
             case .needsSubscription:
                 Text("Subscribe to share").font(MuesliTheme.title3())
                 if let account { Text("Signed in as \(account)").textSelection(.enabled) }
