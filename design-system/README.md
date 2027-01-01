@@ -130,8 +130,11 @@ text styling, which differs from the dashboard typography.
 Plain dictation (not Quill, Computer Use, meetings or dictation over a meeting)
 keeps one shape from key press to dismissal, on both surfaces:
 
-- **Surface.** The floating pill is the saved recording colour, fully opaque,
-  with a 1pt white 14% border, inside a nonactivating panel
+- **Surface.** The floating pill is the saved recording colour, fully opaque
+  and deepened uniformly via `IndicatorWaveformDynamics.deepenedForWhiteInk` to
+  at least 4.6:1 against white (Default `#1E1E2E` and Blue `#2563EB` stay
+  unchanged; Settings swatches and the notch edge light keep the raw preset
+  hex), with a 1pt white 14% border, inside a nonactivating panel
   (`[.borderless, .nonactivatingPanel]`, joining all spaces and applications) so
   it stays visible over full-screen spaces even when a muesli window is open.
   The Classic idle pill (44×28pt) uses the same solid surface; its hover state
@@ -158,19 +161,20 @@ keeps one shape from key press to dismissal, on both surfaces:
   the way to their target per frame; under Reduce Motion live dots fall back to
   the standing envelope, every dot is drawn directly at its target, the sweep
   holds at a fixed middle highlight, and the hands-free offset snaps.
-- **Accent contrast.** White marks are used when white reaches 4.5:1 on the
-  recording colour (Default, Blue), #1E1E2E when it reaches 4.5:1 (Amber, Green,
-  Pink), and otherwise pure black or white — whichever contrasts more (pure black
-  on Red and Purple). Speech stays #89B4FA only when the mark is white and blue
-  reaches 3:1 on the surface; otherwise voiced dots use the mark colour. The
-  quiet cancel mark (45%) and silent dots (35%) strengthen until they reach
-  3:1; Classic idle hotkey cue (78%), hover prompt (75%) and plain-pill message
-  text (92%) strengthen until they reach 4.5:1.
+- **Accent contrast.** Because `solidSurface(hex:)` deepens bright accents to at
+  least 4.6:1 against white, every preset uses white marks on the solid pill.
+  Speech stays `#89B4FA` only when the mark is white and blue reaches 3:1 on the
+  surface (Default `#1E1E2E`); colored presets draw white voiced dots.
+  `IndicatorWaveformDynamics.palette(surface:)` keeps its general `#1E1E2E` /
+  black-or-white fallback for arbitrary un-deepened surfaces. The quiet cancel
+  mark (45%) and silent dots (35%) strengthen until they reach 3:1; Classic idle
+  hotkey cue (78%), hover prompt (75%) and plain-pill message text (92%)
+  strengthen until they reach 4.5:1.
 - **Controls.** Holding shows dots only. The held pill ignores clicks, and Esc
   cancels. Hands-free adds cancel (✕, 10pt frame 6pt from the left) and finish
-  (a 14pt disc with a check in the recording colour, 4pt from the right). The
-  left 30pt cancels and the rest of the pill finishes. Controls fade in and out
-  in place over 0.12s without resizing the pill.
+  (a 14pt white disc with a check in the deepened solid surface colour, 4pt from
+  the right). The left 30pt cancels and the rest of the pill finishes. Controls
+  fade in and out in place over 0.12s without resizing the pill.
 - **Timing.** The pill fades in over 0.09s. When finished, it fades over 0.16s
   and shrinks to 94%; it does not shrink under Reduce Motion. Plain dictation
   keeps its waiting dots however long the microphone takes. Quill, Computer

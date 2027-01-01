@@ -470,7 +470,8 @@ struct IndicatorFrameSizeTests {
             bounds: CGRect(x: 0, y: 0, width: 76, height: 22)).minX == 21.75)
     }
 
-    @Test("pill marks pick a readable colour for every accent; the default keeps white and blue")
+    @MainActor
+    @Test("pill marks pick a readable colour for every accent; solid surfaces deepen for white ink")
     func surfacePaletteStaysReadable() {
         typealias D = IndicatorWaveformDynamics
         func rgb(_ color: NSColor) -> [CGFloat] {
@@ -484,29 +485,40 @@ struct IndicatorFrameSizeTests {
         #expect(standard.foreground == NSColor.white, "Today's white marks, unchanged")
         #expect(standard.voice == D.voiceColor, "Today's blue speech, unchanged")
         let dark = NSColor.muesliHex(D.darkForegroundRGB)
-        for hex in ["f59e0b", "10b981"] { // Amber, Green
+        for hex in ["f59e0b", "10b981"] { // Raw Amber, Green still choose near-black ink
             let light = D.palette(surface: color(hex))
             #expect(close(light.foreground, dark), "\(hex): near-black marks")
             #expect(close(light.voice, dark), "\(hex): voiced dots differ by height and opacity")
         }
-        for hex in ["ef4444", "8b5cf6"] { // Red, Purple: pure black fallback meets 4.5:1
+        for hex in ["ef4444", "8b5cf6"] { // Raw Red, Purple: pure black fallback meets 4.5:1
             let mid = D.palette(surface: color(hex))
             #expect(close(mid.foreground, .black), "\(hex): pure black meets 4.5:1")
             #expect(close(mid.voice, .black), "\(hex): voice matches foreground")
         }
-        // Every preset meets 4.5:1 for text/foreground and 3:1 for marks & silent dots.
+        // Deepening leaves already-dark surfaces unchanged and darkens pure white to >= 4.5:1.
+        #expect(close(D.deepenedForWhiteInk(defaultSurface), defaultSurface))
+        #expect(close(D.deepenedForWhiteInk(color("2563eb")), color("2563eb")))
+        let deepenedWhite = D.deepenedForWhiteInk(.white)
+        #expect(D.contrastRatio(.white, deepenedWhite) >= 4.5)
+        // Every preset's deepened solid pill surface keeps white ink >= 4.5:1.
         for (hex, _) in MuesliSettings.accentPresets {
-            let surface = color(hex)
-            let palette = D.palette(surface: surface)
-            #expect(D.contrastRatio(palette.foreground, surface) >= 4.5, "\(hex) foreground")
-            #expect(D.contrastRatio(palette.voice, surface) >= 3 || palette.voice == palette.foreground, "\(hex) voice")
-            let cancelOpacity = D.cancelMarkOpacity(foreground: palette.foreground, surface: surface)
-            #expect(D.contrastRatio(D.composite(palette.foreground, opacity: cancelOpacity, over: surface), surface) >= 3, "\(hex) cancel")
-            let silentOpacity = D.silentDotOpacity(foreground: palette.foreground, surface: surface)
-            #expect(D.contrastRatio(D.composite(palette.foreground, opacity: silentOpacity, over: surface), surface) >= 3, "\(hex) silent dot")
+            let rawSurface = color(hex)
+            let rawPalette = D.palette(surface: rawSurface)
+            #expect(D.contrastRatio(rawPalette.foreground, rawSurface) >= 4.5, "\(hex) raw foreground")
+            #expect(D.contrastRatio(rawPalette.voice, rawSurface) >= 3 || rawPalette.voice == rawPalette.foreground, "\(hex) raw voice")
+
+            let solid = FloatingIndicatorController.solidSurface(hex: hex)
+            let colors = RecordingIndicatorColors.forHex(hex)
+            #expect(close(colors.surface, solid), "\(hex) cached surface")
+            #expect(colors.foreground == .white, "\(hex) solid foreground is white")
+            #expect(D.contrastRatio(.white, solid) >= 4.5, "\(hex) solid white contrast")
+            let expectedVoice: NSColor = hex == "1e1e2e" ? D.voiceColor : .white
+            #expect(close(colors.voice, expectedVoice), "\(hex) solid voice")
+            #expect(D.contrastRatio(D.composite(colors.foreground, opacity: colors.cancelMarkOpacity, over: solid), solid) >= 3, "\(hex) cancel")
+            #expect(D.contrastRatio(D.composite(colors.foreground, opacity: colors.silentDotOpacity, over: solid), solid) >= 3, "\(hex) silent dot")
             for base: CGFloat in [0.75, 0.78, 0.92] {
-                let op = D.readableOpacity(base, foreground: palette.foreground, surface: surface, minimumContrast: 4.5)
-                #expect(D.contrastRatio(D.composite(palette.foreground, opacity: op, over: surface), surface) >= 4.5, "\(hex) text @ \(base)")
+                let op = D.readableOpacity(base, foreground: colors.foreground, surface: solid, minimumContrast: 4.5)
+                #expect(D.contrastRatio(D.composite(colors.foreground, opacity: op, over: solid), solid) >= 4.5, "\(hex) text @ \(base)")
             }
         }
         // Default keeps today's exact opacities.
@@ -828,6 +840,11 @@ struct IndicatorFrameSizeTests {
                         "\(String(hex, radix: 16)) at \(opacity)")
             }
         }
+        // Deepened Amber solid surface keeps white text and readable opacities.
+        model.surface = FloatingIndicatorController.solidSurface(hex: "f59e0b")
+        #expect(close(model.palette.foreground, .white), "deepened amber text")
+        #expect(close(model.palette.voice, .white), "deepened amber check")
+        #expect(IndicatorWaveformDynamics.contrastRatio(.white, model.surface) >= 4.5)
     }
 
     @Test("the card derives its ink once per surface, and its targets and text follow the design rules")
@@ -1923,7 +1940,7 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
-    @Test("a light accent draws the pill's dots, cancel and finish in near-black; the default keeps white")
+    @Test("deepened solid pill draws white marks, deepened fill, and deepened finish check")
     func lightAccentDrawsDarkMarks() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = makeTestConfigStore(supportDirectory: directory)
@@ -1943,20 +1960,28 @@ struct FloatingIndicatorPointerInteractionTests {
         }
         indicator.isToggleDictation = true
         defer { indicator.isToggleDictation = false }
-        for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
-                           ("ef4444", NSColor.black),
-                           ("8b5cf6", NSColor.black),
+        for (hex, ink) in [("f59e0b", NSColor.white),
+                           ("ef4444", NSColor.white),
+                           ("8b5cf6", NSColor.white),
                            ("1e1e2e", NSColor.white)] {
             config.recordingColorHex = hex
             indicator.setDictationState(.recording, config: config)
             let pill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
                 .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            let expectedSurface = FloatingIndicatorController.solidSurface(hex: hex)
+            #expect(IndicatorWaveformDynamics.contrastRatio(.white, expectedSurface) >= 4.5, "\(hex) contrast")
+            let fill = try #require(pill.layer?.sublayers?.first {
+                $0.frame == pill.bounds && $0.backgroundColor?.alpha == 1
+            })
+            #expect(matches(fill.backgroundColor, expectedSurface), "\(hex) live fill")
             let dots = pill.layer?.sublayers?.filter { $0.frame.width == 2.5 } ?? []
             #expect(dots.count == IndicatorWaveformDynamics.dotCount)
             #expect(dots.allSatisfy { matches($0.backgroundColor, ink) }, "\(hex) dots")
             let circle = try #require(pill.layer?.sublayers?.first {
                 $0.frame.size == CGSize(width: 14, height: 14) && $0.cornerRadius == 7 })
             #expect(matches(circle.backgroundColor, ink), "\(hex) finish circle")
+            let check = try #require(circle.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+            #expect(matches(check.strokeColor, expectedSurface), "\(hex) finish check stroke")
             let cancel = try #require(pill.subviews.compactMap { $0 as? NSTextField }
                 .first { $0.stringValue == "\u{2715}" })
             #expect(matches(cancel.textColor?.cgColor, ink), "\(hex) cancel")
@@ -1966,6 +1991,10 @@ struct FloatingIndicatorPointerInteractionTests {
             indicator.setDictationState(.idle, config: idle)
             let idlePill = try #require(NSApp.windows.filter(\.isVisible).flatMap { $0.contentView?.subviews ?? [] }
                 .compactMap { $0 as? HoverIndicatorView }.first { $0.owner === indicator })
+            let idleFill = try #require(idlePill.layer?.sublayers?.first {
+                $0.frame == idlePill.bounds && $0.backgroundColor?.alpha == 1
+            })
+            #expect(matches(idleFill.backgroundColor, expectedSurface), "\(hex) idle fill")
             let mark = try #require(idlePill.subviews.compactMap { $0 as? NSImageView }.first { !$0.isHidden })
             #expect(matches(mark.contentTintColor?.cgColor, ink), "\(hex) idle mark")
         }
@@ -2016,15 +2045,15 @@ struct FloatingIndicatorPointerInteractionTests {
     }
 
     @MainActor
-    @Test("Didn't catch that reads in near-black on a light accent and in white by default")
+    @Test("Didn't catch that reads in white on every deepened solid pill preset")
     func nothingHeardWordsStayReadable() throws {
         func rgb(_ color: NSColor?) -> [CGFloat] {
             guard let srgb = color?.usingColorSpace(.sRGB) else { return [] }
             return [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
         }
-        for (hex, ink) in [("f59e0b", NSColor.muesliHex(IndicatorWaveformDynamics.darkForegroundRGB)),
-                           ("ef4444", NSColor.black),
-                           ("8b5cf6", NSColor.black),
+        for (hex, ink) in [("f59e0b", NSColor.white),
+                           ("ef4444", NSColor.white),
+                           ("8b5cf6", NSColor.white),
                            ("1e1e2e", NSColor.white)] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let store = makeTestConfigStore(supportDirectory: directory)

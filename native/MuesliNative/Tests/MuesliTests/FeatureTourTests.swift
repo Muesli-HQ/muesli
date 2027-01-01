@@ -49,12 +49,28 @@ struct FeatureTourTests {
         #expect(SettingsTourScrollRequest(target: .meetingSummaryProvider, pane: .meetings).scrollTarget == .meetingSummaryProvider)
         #expect(SettingsTourScrollRequest(target: .meetingContext, pane: .meetings).scrollID(timeTurnerEnabled: false) == "settings.meetingContext")
         #expect(SettingsTourScrollRequest(target: .meetingContext, pane: .general).scrollTarget == nil)
+        #expect(SettingsTourScrollRequest(target: .dictationSounds, pane: .appearance).scrollID(timeTurnerEnabled: false) == "settings.dictationSounds")
+        #expect(SettingsTourScrollRequest(target: .dictationSounds, pane: .general).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: .meetingSummaryProvider, pane: .general).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: .quillSettings, pane: .experimental).scrollTarget == .quillSettings)
         #expect(SettingsTourScrollRequest(target: .insightsEntry, pane: .general).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: nil, pane: .meetings).scrollTarget == nil)
         #expect(SettingsTourScrollRequest(target: .appFormatting, pane: .dictation).scrollTarget == .appFormatting)
         #expect(SettingsTourScrollRequest(target: .autoTypeSettings, pane: .dictation).scrollTarget == nil)
+    }
+
+    @Test("live dictation tour falls back to model or provider when toggle is unmounted")
+    func liveDictationTourFallback() {
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: true, supportsLiveDictation: true) == .toggle)
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: true, supportsLiveDictation: false) == .model)
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: false, supportsLiveDictation: true) == .provider)
+        #expect(LiveDictationTourTarget.resolve(isLocalProvider: false, supportsLiveDictation: false) == .provider)
+
+        let dictation = SettingsTourScrollRequest(target: .liveDictation, pane: .dictation)
+        #expect(dictation.scrollID(timeTurnerEnabled: false, liveDictationTarget: .toggle) == FeatureTourTarget.liveDictation.rawValue)
+        #expect(dictation.scrollID(timeTurnerEnabled: false, liveDictationTarget: .model) == SettingsTourScrollRequest.liveDictationModelID)
+        #expect(dictation.scrollID(timeTurnerEnabled: false, liveDictationTarget: .provider) == FeatureTourTarget.dictationProviderSetting.rawValue)
+        #expect(SettingsTourScrollRequest(target: .liveDictation, pane: .general).scrollID(timeTurnerEnabled: false, liveDictationTarget: .provider) == nil)
     }
 
     @Test("marketing versions compare numeric components and ignore prerelease suffixes")
@@ -64,7 +80,7 @@ struct FeatureTourTests {
         #expect(try #require(MarketingVersion("0.8.6-preprod.2")) == #require(MarketingVersion("0.8.6")))
         #expect(MarketingVersion("not-a-version") == nil)
         #expect(MarketingVersion("999999999999999999999999.0") == nil)
-        #expect(tour.displayVersion == "0.8.8")
+        #expect(tour.displayVersion == "0.8.9")
         #expect(FeatureTour(version: "0.8.0", steps: []).displayVersion == "0.8")
     }
 
@@ -187,7 +203,7 @@ struct FeatureTourTests {
     @Test("existing users without legacy version markers see the first feature tour")
     func legacyUpgrade() {
         #expect(FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             previousVersion: nil,
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
@@ -198,15 +214,15 @@ struct FeatureTourTests {
     @Test("fresh installs and pre-target versions do not see the tour")
     func ineligibleLaunches() {
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             previousVersion: nil,
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: false,
             tour: tour
         ))
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7",
-            previousVersion: "0.8.6",
+            currentVersion: "0.8.8",
+            previousVersion: "0.8.7",
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
             tour: tour
@@ -216,22 +232,22 @@ struct FeatureTourTests {
     @Test("upgrade crossing the target version presents once")
     func crossingTarget() {
         #expect(FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.8-preprod.1",
-            previousVersion: "0.8.7",
-            lastPresentedTourVersion: "0.8.7",
+            currentVersion: "0.8.9-preprod.1",
+            previousVersion: "0.8.8",
+            lastPresentedTourVersion: "0.8.8",
+            hasCompletedOnboarding: true,
+            tour: tour
+        ))
+        #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
+            currentVersion: "0.8.9",
+            previousVersion: "0.8.8",
+            lastPresentedTourVersion: "0.8.9",
             hasCompletedOnboarding: true,
             tour: tour
         ))
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
             currentVersion: "0.8.8",
             previousVersion: "0.8.7",
-            lastPresentedTourVersion: "0.8.8",
-            hasCompletedOnboarding: true,
-            tour: tour
-        ))
-        #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.7",
-            previousVersion: "0.8.6",
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
             tour: tour
@@ -241,15 +257,15 @@ struct FeatureTourTests {
     @Test("prerelease upgrade at the target version presents only to established users")
     func prereleaseUpgradeAtTargetVersion() {
         #expect(FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.8-preprod.2",
-            previousVersion: "0.8.8-preprod.1",
-            lastPresentedTourVersion: "0.8.7",
+            currentVersion: "0.8.9-preprod.2",
+            previousVersion: "0.8.9-preprod.1",
+            lastPresentedTourVersion: "0.8.8",
             hasCompletedOnboarding: true,
             tour: tour
         ))
         #expect(!FeatureTourPresentationPolicy.shouldPresentAutomatically(
-            currentVersion: "0.8.8-preprod.2",
-            previousVersion: "0.8.8-preprod.2",
+            currentVersion: "0.8.9-preprod.2",
+            previousVersion: "0.8.9-preprod.2",
             lastPresentedTourVersion: nil,
             hasCompletedOnboarding: true,
             tour: tour
@@ -283,20 +299,42 @@ struct FeatureTourTests {
         #expect(FeatureTourTarget.cleanupModels.navigationRoute == .models(.postProcessing))
     }
 
-    @Test("0.8.8 tour uses native UI demos and preserves 0.8.7 bundled demos")
+    @Test("0.8.9 tour uses native UI demos and preserves 0.8.8 and 0.8.7 tours")
     func catalogShape() async throws {
         #expect(FeatureTourCatalog.forVersion("0.8.6").version == "0.8.6")
         #expect(FeatureTourCatalog.forVersion("0.8.7-preprod.1") == FeatureTourCatalog.release087)
         #expect(FeatureTourCatalog.forVersion("0.8.7") == FeatureTourCatalog.release087)
-        #expect(FeatureTourCatalog.forVersion("0.8.8-preprod.1") == tour)
-        #expect(FeatureTourCatalog.forVersion("0.8.8") == tour)
+        #expect(FeatureTourCatalog.forVersion("0.8.8-preprod.1") == FeatureTourCatalog.release088)
+        #expect(FeatureTourCatalog.forVersion("0.8.8") == FeatureTourCatalog.release088)
+        #expect(FeatureTourCatalog.forVersion("0.8.9-preprod.1") == tour)
+        #expect(FeatureTourCatalog.forVersion("0.8.9") == tour)
 
-        #expect(tour.version == "0.8.8")
-        #expect(tour.steps.map(\.id) == ["speaker-identification", "batch-audio-import", "faster-metal-models"])
-        #expect(tour.steps.map(\.target) == [.meetingContext, .granolaImport, .modelLibrary])
-        #expect(tour.steps.map(\.liveDemo) == [.speakerIdentification, .batchAudioImport, .fasterMetalModels])
+        #expect(tour.version == "0.8.9")
+        #expect(tour.steps.map(\.id) == [
+            "tinyasr-multilingual",
+            "canvas-live-dictation",
+            "cursor-aware-formatting",
+            "solid-pill-and-sounds",
+        ])
+        #expect(tour.steps.map(\.target) == [.tinyASRCard, .liveDictation, .appFormatting, .dictationSounds])
+        #expect(tour.steps.map(\.liveDemo) == [
+            .tinyASRMultilingual,
+            .canvasLiveDictation,
+            .cursorAwareFormatting,
+            .dictationIndicatorAndSounds,
+        ])
         #expect(tour.steps.allSatisfy { $0.poster == nil })
+        #expect(FeatureTourCatalog.release088.steps.map(\.id) == ["speaker-identification", "batch-audio-import", "faster-metal-models"])
+        #expect(FeatureTourCatalog.release088.steps.map(\.liveDemo) == [.speakerIdentification, .batchAudioImport, .fasterMetalModels])
         #expect(FeatureTourTarget.meetingContext.navigationRoute == .settings(.meetings))
+        #expect(FeatureTourTarget.tinyASRCard.navigationRoute == .models(.dictation))
+        #expect(FeatureTourTarget.dictationSounds.navigationRoute == .settings(.appearance))
+        let liveStep = try #require(tour.steps.first { $0.id == "canvas-live-dictation" })
+        #expect(!liveStep.message.contains("muesli Pro"))
+        #expect(!liveStep.message.contains("muesli Lite"))
+        for model in ["TinyASR", "Cohere", "Parakeet", "Bodhan", "Whisper"] {
+            #expect(liveStep.message.contains(model), "Missing supported model \(model)")
+        }
         for demo in FeatureTourLiveDemo.allCases {
             #expect(FeatureTourLiveDemoView.settledPhase(for: demo) > 0)
             #expect(FeatureTourLiveDemoView.stepDelaySeconds(for: demo) > 0)
@@ -318,6 +356,30 @@ struct FeatureTourTests {
         }
     }
 
+    @MainActor
+    @Test("0.8.9 live demos render cleanly in Light and Dark appearances")
+    func render089LiveDemos() throws {
+        let demos: [FeatureTourLiveDemo] = [
+            .tinyASRMultilingual,
+            .canvasLiveDictation,
+            .cursorAwareFormatting,
+            .dictationIndicatorAndSounds,
+        ]
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            for demo in demos {
+                let renderer = ImageRenderer(
+                    content: FeatureTourLiveDemoView(demo: demo)
+                        .frame(width: 340)
+                        .padding(8)
+                        .environment(\.colorScheme, scheme)
+                )
+                renderer.scale = 2
+                let image = try #require(renderer.cgImage, "\(demo) \(scheme)")
+                #expect(image.width > 0 && image.height > 0, "\(demo) \(scheme)")
+            }
+        }
+    }
+
     @Test("models scrolling rejects superseded categories and unrelated settings targets")
     func modelsScrollOwnership() {
         #expect(ModelsTourScrollRequest(target: .modelLibrary, category: .dictation).scrollTarget == .modelLibrary)
@@ -325,6 +387,8 @@ struct FeatureTourTests {
         #expect(ModelsTourScrollRequest(target: .cleanupModels, category: .postProcessing).scrollTarget == .cleanupModels)
         #expect(ModelsTourScrollRequest(target: .cleanupModels, category: .dictation).scrollTarget == nil)
         #expect(ModelsTourScrollRequest(target: .bodhanFlexCard, category: .dictation).scrollTarget == .bodhanFlexCard)
+        #expect(ModelsTourScrollRequest(target: .tinyASRCard, category: .dictation).scrollTarget == .tinyASRCard)
+        #expect(ModelsTourScrollRequest(target: .tinyASRCard, category: .postProcessing).scrollTarget == nil)
         #expect(ModelsTourScrollRequest(target: .experimentalModels, category: .dictation).scrollTarget == .experimentalModels)
         #expect(ModelsTourScrollRequest(target: .quillSettings, category: .quill).scrollTarget == nil)
         #expect(ModelsTourScrollRequest(target: nil, category: .dictation).scrollTarget == nil)
@@ -365,15 +429,15 @@ struct FeatureTourTests {
         let store = FeatureTourStore(defaults: defaults)
 
         #expect(store.automaticTour(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             hasCompletedOnboarding: false,
             canPresent: false
         ) == nil)
 
         // A fresh install that later completes onboarding is already recorded at
-        // 0.8.8 and does not receive a second onboarding-like flow.
+        // 0.8.9 and does not receive a second onboarding-like flow.
         #expect(store.automaticTour(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             hasCompletedOnboarding: true,
             canPresent: true
         ) == nil)
@@ -381,14 +445,14 @@ struct FeatureTourTests {
         defaults.removePersistentDomain(forName: suiteName)
         let legacyStore = FeatureTourStore(defaults: defaults)
         let presented = try #require(legacyStore.automaticTour(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             hasCompletedOnboarding: true,
             canPresent: true
         ))
         legacyStore.markOffered(presented)
 
         #expect(legacyStore.automaticTour(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             hasCompletedOnboarding: true,
             canPresent: true
         ) == nil)
@@ -402,12 +466,12 @@ struct FeatureTourTests {
         let store = FeatureTourStore(defaults: defaults)
 
         #expect(store.automaticTour(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             hasCompletedOnboarding: true,
             canPresent: false
         ) == nil)
         #expect(store.automaticTour(
-            currentVersion: "0.8.8",
+            currentVersion: "0.8.9",
             hasCompletedOnboarding: true,
             canPresent: true
         ) != nil)

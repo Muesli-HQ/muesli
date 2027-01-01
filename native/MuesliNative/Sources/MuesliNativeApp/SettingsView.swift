@@ -415,6 +415,13 @@ struct SettingsView: View {
         appState.activeFeatureTourTarget
     }
 
+    private var liveDictationTourTarget: LiveDictationTourTarget {
+        LiveDictationTourTarget.resolve(
+            isLocalProvider: appState.dictationProvider == .local,
+            supportsLiveDictation: displayedDictationBackend?.supportsBufferedLiveTranscription == true
+        )
+    }
+
     var body: some View {
         // Geometry, hover and permission updates reuse the same catalog.
         settingsContent.environment(
@@ -433,7 +440,10 @@ struct SettingsView: View {
     private var settingsContent: some View {
         ScrollViewReader { scrollProxy in
             let scrollID = SettingsTourScrollRequest(target: activeFeatureTourTarget, pane: selectedPane)
-                .scrollID(timeTurnerEnabled: appState.config.timeTurnerEnabled)
+                .scrollID(
+                    timeTurnerEnabled: appState.config.timeTurnerEnabled,
+                    liveDictationTarget: liveDictationTourTarget
+                )
             ScrollView {
                 VStack(alignment: .leading, spacing: MuesliTheme.spacing24) {
                     Text("Settings")
@@ -1032,6 +1042,7 @@ struct SettingsView: View {
             }
             .id(FeatureTourTarget.dictationProviderSetting.rawValue)
             .featureTourTarget(.dictationProviderSetting)
+            .featureTourTarget(liveDictationTourTarget == .provider ? .liveDictation : nil)
             Divider().background(MuesliTheme.surfaceBorder)
             if appState.dictationProvider == .openAI {
                 openAIDictationSettingsRows
@@ -1075,6 +1086,8 @@ struct SettingsView: View {
                     .foregroundStyle(MuesliTheme.textSecondary)
             }
         }
+        .id(appState.dictationProvider == .local ? SettingsTourScrollRequest.liveDictationModelID : "settings.dictationFallbackModel")
+        .featureTourTarget(liveDictationTourTarget == .model ? .liveDictation : nil)
         if appState.dictationProvider == .local,
            displayedDictationBackend?.supportsBufferedLiveTranscription == true {
             Divider().background(MuesliTheme.surfaceBorder)
@@ -2970,19 +2983,23 @@ struct SettingsView: View {
                     glassTintPicker
                 }
                 Divider().background(MuesliTheme.surfaceBorder)
-                settingsCompactRow("Play sound effects") {
-                    settingsControl("sound")
-                }
-                if appState.config.soundEnabled {
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Dictation start sound") {
-                        dictationSoundControl("dictation_start_sound", sound: appState.config.dictationStartSound)
+                VStack(spacing: 0) {
+                    settingsCompactRow("Play sound effects") {
+                        settingsControl("sound")
                     }
-                    Divider().background(MuesliTheme.surfaceBorder)
-                    settingsRow("Dictation stop sound") {
-                        dictationSoundControl("dictation_stop_sound", sound: appState.config.dictationStopSound)
+                    if appState.config.soundEnabled {
+                        Divider().background(MuesliTheme.surfaceBorder)
+                        settingsRow("Dictation start sound") {
+                            dictationSoundControl("dictation_start_sound", sound: appState.config.dictationStartSound)
+                        }
+                        Divider().background(MuesliTheme.surfaceBorder)
+                        settingsRow("Dictation stop sound") {
+                            dictationSoundControl("dictation_stop_sound", sound: appState.config.dictationStopSound)
+                        }
                     }
                 }
+                .id(FeatureTourTarget.dictationSounds.rawValue)
+                .featureTourTarget(.dictationSounds)
                 Divider().background(MuesliTheme.surfaceBorder)
                 settingsCompactRow("Show next meeting in menu bar") {
                     settingsControl("show_next_meeting")

@@ -128,6 +128,10 @@ struct FeatureTourLiveDemoView: View {
         case .speakerIdentification: 3
         case .batchAudioImport: 4
         case .fasterMetalModels: 5
+        case .tinyASRMultilingual: 4
+        case .canvasLiveDictation: 4
+        case .cursorAwareFormatting: 3
+        case .dictationIndicatorAndSounds: 3
         }
     }
 
@@ -136,6 +140,10 @@ struct FeatureTourLiveDemoView: View {
         case .speakerIdentification: 1.05
         case .batchAudioImport: 0.9
         case .fasterMetalModels: 0.45
+        case .tinyASRMultilingual: 0.9
+        case .canvasLiveDictation: 0.85
+        case .cursorAwareFormatting: 1.05
+        case .dictationIndicatorAndSounds: 1.05
         }
     }
 
@@ -225,6 +233,14 @@ struct FeatureTourLiveDemoView: View {
             BatchAudioImportTourDemo(phase: effectivePhase)
         case .fasterMetalModels:
             FasterMetalModelsTourDemo(phase: effectivePhase)
+        case .tinyASRMultilingual:
+            TinyASRMultilingualTourDemo(phase: effectivePhase)
+        case .canvasLiveDictation:
+            CanvasLiveDictationTourDemo(phase: effectivePhase)
+        case .cursorAwareFormatting:
+            CursorAwareFormattingTourDemo(phase: effectivePhase)
+        case .dictationIndicatorAndSounds:
+            DictationIndicatorAndSoundsTourDemo(phase: effectivePhase)
         }
     }
 }
@@ -620,6 +636,363 @@ private struct FasterMetalModelsTourDemo: View {
                 .frame(width: 22, height: 22)
                 .background(MuesliTheme.surfacePrimary)
                 .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+    }
+}
+
+private struct TinyASRMultilingualTourDemo: View {
+    let phase: Int
+
+    private struct LanguageSample: Identifiable {
+        let id: Int
+        let code: String
+        let language: String
+        let transcript: String
+    }
+
+    private let samples: [LanguageSample] = [
+        LanguageSample(id: 0, code: "EN", language: "English", transcript: "Ship the preprod build today."),
+        LanguageSample(id: 1, code: "JA", language: "Japanese", transcript: "今日の午後にリリースを確認します。"),
+        LanguageSample(id: 2, code: "ES", language: "Spanish", transcript: "Revisamos las notas antes de salir."),
+        LanguageSample(id: 3, code: "UK", language: "Ukrainian", transcript: "Усе працює локально без мережі."),
+    ]
+
+    private var activeIndex: Int { min(max(phase - 1, 0), samples.count - 1) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack(spacing: 6) {
+                Image(systemName: "globe")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.accentText)
+                Text("TinyASR · 75 Languages")
+                    .font(MuesliTheme.font(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                Spacer(minLength: 24)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(samples) { sample in
+                    let isSelected = phase >= 1 && activeIndex == sample.id
+                    let isSeen = phase > sample.id
+                    Text(sample.code)
+                        .font(MuesliTheme.font(size: 10.5, weight: .bold))
+                        .foregroundStyle(isSelected ? MuesliTheme.onAccent : (isSeen ? MuesliTheme.accentText : MuesliTheme.textTertiary))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? MuesliTheme.accent : (isSeen ? MuesliTheme.accentSubtle : MuesliTheme.surfacePrimary))
+                        )
+                }
+
+                Spacer(minLength: 4)
+
+                Text(phase >= 1 ? "Auto LID" : "Offline")
+                    .font(MuesliTheme.font(size: 10, weight: .semibold))
+                    .foregroundStyle(phase >= 1 ? MuesliTheme.successText : MuesliTheme.textTertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(MuesliTheme.surfacePrimary))
+            }
+
+            let active = samples[activeIndex]
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: phase >= 1 ? "waveform" : "lock.shield")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(phase >= 1 ? MuesliTheme.accentText : MuesliTheme.textTertiary)
+                    Text(phase >= 1 ? "Detected: \(active.language)" : "On-device pack ready")
+                        .font(MuesliTheme.font(size: 11, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                }
+                Text(phase >= 1 ? active.transcript : "38 compact packs · runs offline")
+                    .font(MuesliTheme.font(size: 12.5, weight: .medium))
+                    .foregroundStyle(MuesliTheme.textPrimary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(MuesliTheme.backgroundRaised)
+            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+}
+
+private struct CanvasLiveDictationTourDemo: View {
+    let phase: Int
+
+    private let chips = ["TinyASR", "Cohere", "Parakeet", "Bodhan", "Whisper", "Phonon-2.5"]
+    private let streamSegments = [
+        "Drafting",
+        "Drafting the launch update",
+        "Drafting the launch update inside Google Docs",
+        "Drafting the launch update inside Google Docs right now.",
+    ]
+
+    private var activeModelIndex: Int {
+        switch phase {
+        case 0: 0
+        case 1: 0
+        case 2: 1
+        case 3: 2
+        default: 0
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.cursor")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.accentText)
+                Text("Streaming · supported models")
+                    .font(MuesliTheme.font(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                Spacer(minLength: 24)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.richtext")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                    Text("Google Docs · Browser")
+                        .font(MuesliTheme.font(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                    Spacer()
+                    Text(phase >= 4 ? "Ready" : "Live")
+                        .font(MuesliTheme.font(size: 10, weight: .bold))
+                        .foregroundStyle(phase >= 4 ? MuesliTheme.successText : MuesliTheme.accentText)
+                }
+
+                HStack(spacing: 1) {
+                    Text(streamSegments[min(phase, streamSegments.count - 1)])
+                        .font(MuesliTheme.font(size: 12.5, weight: .regular))
+                        .foregroundStyle(MuesliTheme.textPrimary)
+                        .lineLimit(2)
+                    if phase < 4 {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(MuesliTheme.accent)
+                            .frame(width: 2, height: 14)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 20, alignment: .leading)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(MuesliTheme.backgroundRaised)
+            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 5)], alignment: .leading, spacing: 5) {
+                ForEach(Array(chips.enumerated()), id: \.offset) { index, label in
+                    let highlighted = phase >= 1 && (phase >= 4 || index == activeModelIndex)
+                    Text(label)
+                        .font(MuesliTheme.font(size: 10, weight: .semibold))
+                        .foregroundStyle(highlighted ? MuesliTheme.accentText : MuesliTheme.textTertiary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(highlighted ? MuesliTheme.accentSubtle : MuesliTheme.surfacePrimary)
+                        )
+                }
+            }
+        }
+    }
+}
+
+private struct CursorAwareFormattingTourDemo: View {
+    let phase: Int
+
+    private var formatted: Bool { phase >= 2 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack(spacing: 6) {
+                Image(systemName: "text.badge.checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.accentText)
+                Text(formatted ? "Mid-sentence context matched" : "Reading nearby cursor text")
+                    .font(MuesliTheme.font(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                Spacer(minLength: 24)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("Before cursor:")
+                        .font(MuesliTheme.font(size: 10.5, weight: .medium))
+                        .foregroundStyle(MuesliTheme.textTertiary)
+                    Text("“We’ll ship the update”")
+                        .font(MuesliTheme.font(size: 11, weight: .semibold))
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Divider().overlay(MuesliTheme.surfaceBorder)
+
+                HStack(spacing: 0) {
+                    Text("We’ll ship the update ")
+                        .font(MuesliTheme.font(size: 12.5, weight: .regular))
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                    Text(formatted ? "tomorrow morning." : (phase == 1 ? "Tomorrow morning" : "…"))
+                        .font(MuesliTheme.font(size: 12.5, weight: .semibold))
+                        .foregroundStyle(formatted ? MuesliTheme.successText : MuesliTheme.textPrimary)
+                        .padding(.horizontal, formatted ? 4 : 0)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(formatted ? MuesliTheme.success.opacity(0.14) : Color.clear)
+                        )
+                }
+                .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(MuesliTheme.backgroundRaised)
+            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+
+            HStack(spacing: 6) {
+                contextChip(label: "Lowercase start", active: formatted)
+                contextChip(label: "Leading space", active: phase >= 1)
+                contextChip(label: "Final period", active: phase >= 3)
+            }
+        }
+    }
+
+    private func contextChip(label: String, active: Bool) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 9.5, weight: .semibold))
+            Text(label)
+                .font(MuesliTheme.font(size: 10, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(active ? MuesliTheme.successText : MuesliTheme.textTertiary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(MuesliTheme.surfacePrimary))
+    }
+}
+
+private struct DictationIndicatorAndSoundsTourDemo: View {
+    let phase: Int
+
+    private let presets: [(hex: String, name: String)] = [
+        ("ef4444", "Red"),
+        ("8b5cf6", "Purple"),
+        ("f59e0b", "Amber"),
+    ]
+    private let dotHeights: [CGFloat] = [3, 6, 11, 14, 9, 5, 3]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MuesliTheme.spacing8) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.accentText)
+                Text("High-contrast white waveform")
+                    .font(MuesliTheme.font(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                Spacer(minLength: 24)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(Array(presets.enumerated()), id: \.offset) { index, preset in
+                    let colors = RecordingIndicatorColors.forHex(preset.hex)
+                    let highlighted = phase >= index
+                    VStack(spacing: 4) {
+                        HStack(spacing: 2.5) {
+                            ForEach(Array(dotHeights.enumerated()), id: \.offset) { dotIndex, height in
+                                let voiced = dotIndex >= 1 && dotIndex <= 5
+                                Capsule()
+                                    .fill(Color(nsColor: voiced ? colors.voice : colors.foreground))
+                                    .opacity(voiced ? 1 : Double(colors.silentDotOpacity))
+                                    .frame(width: 2.5, height: highlighted ? height : 3)
+                            }
+                        }
+                        .frame(width: 76, height: 22)
+                        .background(Capsule().fill(Color(nsColor: colors.surface)))
+
+                        Text(preset.name)
+                            .font(MuesliTheme.font(size: 10, weight: .medium))
+                            .foregroundStyle(MuesliTheme.textTertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .background(MuesliTheme.backgroundRaised)
+            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+
+            HStack(spacing: 6) {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(phase >= 1 ? MuesliTheme.accentText : MuesliTheme.textTertiary)
+                Text("Saved to clipboard")
+                    .font(MuesliTheme.font(size: 11, weight: .semibold))
+                    .foregroundStyle(MuesliTheme.textPrimary)
+                Spacer()
+                Text("Paste fallback")
+                    .font(MuesliTheme.font(size: 10, weight: .medium))
+                    .foregroundStyle(MuesliTheme.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(MuesliTheme.backgroundRaised)
+            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .opacity(phase >= 1 ? 1 : 0.55)
+
+            HStack(spacing: 6) {
+                Image(systemName: "speaker.wave.2.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(phase >= 2 ? MuesliTheme.successText : MuesliTheme.textTertiary)
+                Text("Start: Keycap click · Stop: Purr")
+                    .font(MuesliTheme.font(size: 11, weight: .medium))
+                    .foregroundStyle(MuesliTheme.textSecondary)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(MuesliTheme.backgroundRaised)
+            .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .overlay(
+                RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
+                    .strokeBorder(MuesliTheme.surfaceBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .opacity(phase >= 2 ? 1 : 0.55)
         }
     }
 }

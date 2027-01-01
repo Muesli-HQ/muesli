@@ -2674,7 +2674,7 @@ final class FloatingIndicatorController: NSObject {
     }
 
     /// The right-hand control: a stop square, or with `finishColorHex` a check
-    /// in that colour on a circle in the surface's mark colour (white by default).
+    /// in the deepened surface colour on a circle in the surface's mark colour (white).
     private func addStopLayer(in size: NSSize, finishColorHex: String? = nil) {
         removeStopLayer()
         guard let contentView else { return }
@@ -2695,7 +2695,7 @@ final class FloatingIndicatorController: NSObject {
             path.addLine(to: CGPoint(x: 10, y: 9.2))
             check.path = path
             check.fillColor = nil
-            check.strokeColor = NSColor.colorWith(hexString: finishColorHex, alpha: 1).cgColor
+            check.strokeColor = RecordingIndicatorColors.forHex(finishColorHex).surface.cgColor
             check.lineWidth = 1.6
             check.lineCap = .round
             check.lineJoin = .round
@@ -3176,7 +3176,9 @@ final class FloatingIndicatorController: NSObject {
             tintHex = themeHex
         }
         tintLayer?.isHidden = false
-        tintLayer?.backgroundColor = NSColor.colorWith(hexString: tintHex, alpha: tintAlpha).cgColor
+        tintLayer?.backgroundColor = isSolid
+            ? RecordingIndicatorColors.forHex(themeHex).surface.cgColor
+            : NSColor.colorWith(hexString: tintHex, alpha: tintAlpha).cgColor
         applyTintLayerGeometry(size: frameSize, radius: radius, duration: resizeDuration)
 
         let iconSize = NSSize(width: 18, height: 18)
@@ -4081,8 +4083,12 @@ final class FloatingIndicatorController: NSObject {
     static let waveformPillSize = NSSize(width: 76, height: 22)
 
     /// The solid surface of plain dictation and the Classic idle pill: the
-    /// recording colour, fully opaque. The Appearance previews draw it too.
-    static func solidSurface(hex: String) -> NSColor { .colorWith(hexString: hex, alpha: 1) }
+    /// recording colour, fully opaque and deepened just enough to keep white
+    /// waveform dots, marks, and text readable at WCAG contrast on every
+    /// preset. The Appearance previews draw it too.
+    static func solidSurface(hex: String) -> NSColor {
+        IndicatorWaveformDynamics.deepenedForWhiteInk(.colorWith(hexString: hex, alpha: 1))
+    }
 
     private static func transcribingPillSize(title: String, screenWidth: CGFloat) -> NSSize {
         let font = AppFonts.font(size: 11, weight: .regular)

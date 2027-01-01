@@ -536,6 +536,8 @@ struct ModelsView: View {
 
         if BackendOption.tinyASR.isCompatible() {
             tinyASRModelCard(forMeetings: false)
+                .id(FeatureTourTarget.tinyASRCard.rawValue)
+                .featureTourTarget(.tinyASRCard)
         }
 
         if BackendOption.medASR.isCompatible() {
