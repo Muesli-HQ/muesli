@@ -45,6 +45,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
     private let documentTitles: CalendarDocumentTitleResolver
     private var requestedDocuments: [CalendarInviteDocument]?
     private var documentTitleTask: Task<Void, Never>?
+    private var cleanupMenuRootItem: NSMenuItem?
+    private var cleanupModeProbeTask: Task<Void, Never>?
     private let captureDot = NSView(frame: .zero)
     private let updateBadge = NSView(frame: .zero)
     private var updateBadgeLeadingConstraint: NSLayoutConstraint?
@@ -58,6 +60,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         captureIndicatorTimer?.invalidate()
         calendarTitleTimer?.invalidate()
         documentTitleTask?.cancel()
+        cleanupModeProbeTask?.cancel()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let clockObserver { NotificationCenter.default.removeObserver(clockObserver) }
     }
@@ -147,12 +150,16 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         // Replacing them while the pointer is moving dismisses the open submenu.
         isTrackingMenu = true
         resolveInviteDocumentTitles()
+        resolveActiveCleanupProfileForOpenMenu()
     }
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         requestedDocuments = nil
         documentTitleTask?.cancel()
+        cleanupModeProbeTask?.cancel()
+        cleanupModeProbeTask = nil
+        cleanupMenuRootItem = nil
         isTrackingMenu = false
         needsPresentationUpdate = true
     }
@@ -318,6 +325,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
     private func rebuildMenu() {
         documentMenuItems.removeAll()
+        cleanupMenuRootItem = nil
         menu.removeAllItems()
 
         if let pendingUpdateItem = pendingUpdateMenuItem() {
@@ -471,7 +479,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         menu.setSubmenu(dictationModelMenu, for: dictationModelItem)
         menu.addItem(dictationModelItem)
 
-        menu.addItem(cleanupModelMenuItem())
+        let cleanupItem = cleanupModelMenuItem()
+        cleanupMenuRootItem = cleanupItem
+        menu.addItem(cleanupItem)
 
         let meetingBackendItem = NSMenuItem(title: "Meetings Backend", action: nil, keyEquivalent: "")
         let meetingBackendMenu = NSMenu()
@@ -508,11 +518,68 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         menu.addItem(actionItem(title: "Quit", action: #selector(MuesliController.quitApp)))
     }
 
+    private func cleanupMenuPresentation(
+        bundleID: String?,
+        url: String?
+    ) -> DictationModeCleanupMenuPresentation {
+        let config = controller.config
+        let resolvedMode = DictationModeResolver.resolve(
+            bundleID: bundleID,
+            url: url,
+            modes: config.dictationModes,
+            legacyRules: config.dictationAppFormattingRules
+        )
+        let isBuiltInASR = controller.selectedDictationProvider == .local && controller.selectedBackend.isMuesliProASR
+        return DictationModeCleanupMenuPresentation.resolve(
+            globalEnabled: config.enablePostProcessor,
+            isBuiltInASR: isBuiltInASR,
+            resolvedMode: resolvedMode,
+            modes: config.dictationModes
+        )
+    }
+
+    private func resolveActiveCleanupProfileForOpenMenu() {
+        cleanupModeProbeTask?.cancel()
+        cleanupModeProbeTask = nil
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let bundleID = frontApp?.bundleIdentifier
+        let presentation = cleanupMenuPresentation(bundleID: bundleID, url: nil)
+        cleanupMenuRootItem?.title = presentation.title
+
+        let hasWebsiteCleanupOverride = controller.config.dictationModes.contains {
+            $0.isEnabled && !$0.websites.isEmpty && $0.cleanup != .inherit
+        }
+        guard hasWebsiteCleanupOverride,
+              let frontApp,
+              BrowserURLDetector.isBrowser(bundleID: bundleID, bundleURL: frontApp.bundleURL) else {
+            return
+        }
+        let pid = frontApp.processIdentifier
+        cleanupModeProbeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let url = BrowserURLDetector.activeURL(forProcessID: pid)
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.isTrackingMenu else { return }
+                let updated = self.cleanupMenuPresentation(bundleID: bundleID, url: url)
+                self.cleanupMenuRootItem?.title = updated.title
+                self.cleanupModeProbeTask = nil
+            }
+        }
+    }
+
     private func cleanupModelMenuItem() -> NSMenuItem {
-        let root = NSMenuItem(title: controller.config.enablePostProcessor ? "Cleanup Model" : "Cleanup: Off", action: nil, keyEquivalent: "")
+        let config = controller.config
+        let isBuiltInASR = controller.selectedDictationProvider == .local && controller.selectedBackend.isMuesliProASR
+        let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let presentation = cleanupMenuPresentation(bundleID: frontmostBundleID, url: nil)
+        let root = NSMenuItem(title: presentation.title, action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         submenu.autoenablesItems = false
-        let config = controller.config
+
+        if isBuiltInASR {
+            submenu.addItem(actionItem(title: "Cleanup Settings…", action: #selector(MuesliController.openSettingsTab)))
+            root.submenu = submenu
+            return root
+        }
 
         func item(_ title: String, selection: CleanupMenuSelection, selected: Bool = false, reason: String? = nil) -> NSMenuItem {
             let result = NSMenuItem(title: title, action: #selector(MuesliController.selectCleanupModelFromMenu(_:)), keyEquivalent: "")
@@ -528,8 +595,13 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         toggle.target = self
         toggle.action = #selector(toggleCleanupFromMenu(_:))
         submenu.addItem(toggle)
+        if let activeProfilesHeader = presentation.activeProfilesHeader {
+            let note = NSMenuItem(title: activeProfilesHeader, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            submenu.addItem(note)
+        }
         submenu.addItem(.separator())
-        guard config.enablePostProcessor else {
+        guard presentation.showsModelPicker else {
             submenu.addItem(actionItem(title: "Cleanup Settings…", action: #selector(MuesliController.openSettingsTab)))
             root.submenu = submenu
             return root

@@ -1955,6 +1955,7 @@ actor TranscriptionCoordinator {
         parakeetLanguage: ParakeetLanguage = ParakeetLanguage.defaultLanguage,
         appleSpeechLanguage: String = AppleSpeechLanguageOption.systemIdentifier,
         enablePostProcessor: Bool = false,
+        muesliProCleanup: Bool = true,
         customWords: [[String: Any]] = [],
         appContext: String? = nil,
         timingRequestID: String? = nil
@@ -1980,7 +1981,7 @@ actor TranscriptionCoordinator {
                     return try await MuesliProASR.transcribe(
                         url: url,
                         model: entry,
-                        cleanup: true,
+                        cleanup: muesliProCleanup,
                         appContext: appContext,
                         keyTerms: keyTerms
                     )

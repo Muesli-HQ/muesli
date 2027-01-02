@@ -77,6 +77,9 @@ extension MuesliController {
             for index in $0.dictationAppFormattingRules.indices where $0.dictationAppFormattingRules[index].templateID == id {
                 $0.dictationAppFormattingRules[index].templateID = nil
             }
+            for index in $0.dictationModes.indices where $0.dictationModes[index].formattingTemplateID == id {
+                $0.dictationModes[index].formattingTemplateID = nil
+            }
         }
     }
 
@@ -94,19 +97,7 @@ extension MuesliController {
     }
 
     func chooseDictationFormattingApp(onChoose: @escaping (String, String) -> Void) {
-        let panel = NSOpenPanel()
-        panel.title = "Choose an app for dictation formatting"
-        panel.prompt = "Add App"
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url,
-                  let bundleID = Bundle(url: url)?.bundleIdentifier else { return }
-            onChoose(bundleID,
-                (FileManager.default.displayName(atPath: url.path) as NSString).deletingPathExtension)
-        }
+        DictationAppPickerPresenter.shared.present(onChoose: onChoose)
     }
 
     func dismissDictationFormattingSetup() {
@@ -118,5 +109,123 @@ extension MuesliController {
         dismissDictationFormattingSetup()
         appState.selectedSettingsPane = .dictation
         openSettingsTab()
+    }
+}
+
+@MainActor
+protocol DictationAppPickerWindow: AnyObject {
+    var hasAttachedSheet: Bool { get }
+    func focusPickerWindow()
+}
+
+@MainActor
+protocol DictationAppPickerPanel: AnyObject {
+    var selectedURL: URL? { get }
+    var parentPickerWindow: (any DictationAppPickerWindow)? { get }
+    func focusPickerPanel()
+    func presentAsSheet(
+        on window: any DictationAppPickerWindow,
+        completion: @escaping (NSApplication.ModalResponse) -> Void
+    )
+    func presentStandalone(completion: @escaping (NSApplication.ModalResponse) -> Void)
+}
+
+extension NSWindow: DictationAppPickerWindow {
+    var hasAttachedSheet: Bool { attachedSheet != nil }
+    func focusPickerWindow() { makeKeyAndOrderFront(nil) }
+}
+
+extension NSOpenPanel: DictationAppPickerPanel {
+    var selectedURL: URL? { url }
+    var parentPickerWindow: (any DictationAppPickerWindow)? { sheetParent }
+    func focusPickerPanel() { makeKeyAndOrderFront(nil) }
+    func presentAsSheet(
+        on window: any DictationAppPickerWindow,
+        completion: @escaping (NSApplication.ModalResponse) -> Void
+    ) {
+        guard let nsWindow = window as? NSWindow else {
+            presentStandalone(completion: completion)
+            return
+        }
+        nsWindow.makeKeyAndOrderFront(nil)
+        beginSheetModal(for: nsWindow, completionHandler: completion)
+    }
+    func presentStandalone(completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        begin(completionHandler: completion)
+        makeKeyAndOrderFront(nil)
+    }
+}
+
+/// Presents a single app-picker panel for Dictation Profiles / App Formatting,
+/// attaching it as a sheet to the active window when available and refocusing
+/// the open panel instead of spawning duplicates on repeated clicks.
+@MainActor
+final class DictationAppPickerPresenter {
+    static let shared = DictationAppPickerPresenter()
+
+    private let makePanel: () -> any DictationAppPickerPanel
+    private let activateApp: () -> Void
+    private let resolveHostWindow: () -> (any DictationAppPickerWindow)?
+    private let extractApp: (URL) -> (bundleID: String, name: String)?
+
+    private var activePanel: (any DictationAppPickerPanel)?
+    private var pendingOnChoose: ((String, String) -> Void)?
+
+    init(
+        makePanel: @escaping () -> any DictationAppPickerPanel = {
+            let panel = NSOpenPanel()
+            panel.title = "Choose an app"
+            panel.prompt = "Add App"
+            panel.directoryURL = URL(fileURLWithPath: "/Applications")
+            panel.allowedContentTypes = [.applicationBundle]
+            panel.allowsMultipleSelection = false
+            panel.canChooseDirectories = false
+            return panel
+        },
+        activateApp: @escaping () -> Void = { NSApp.activate() },
+        resolveHostWindow: @escaping () -> (any DictationAppPickerWindow)? = {
+            NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && !($0 is NSPanel) }
+        },
+        extractApp: @escaping (URL) -> (bundleID: String, name: String)? = { url in
+            guard let bundleID = Bundle(url: url)?.bundleIdentifier else { return nil }
+            let name = (FileManager.default.displayName(atPath: url.path) as NSString).deletingPathExtension
+            return (bundleID, name)
+        }
+    ) {
+        self.makePanel = makePanel
+        self.activateApp = activateApp
+        self.resolveHostWindow = resolveHostWindow
+        self.extractApp = extractApp
+    }
+
+    func present(onChoose: @escaping (String, String) -> Void) {
+        activateApp()
+        if let existing = activePanel {
+            pendingOnChoose = onChoose
+            existing.parentPickerWindow?.focusPickerWindow()
+            existing.focusPickerPanel()
+            return
+        }
+        let panel = makePanel()
+        activePanel = panel
+        pendingOnChoose = onChoose
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let callback = self.pendingOnChoose
+                self.activePanel = nil
+                self.pendingOnChoose = nil
+                guard response == .OK,
+                      let panel,
+                      let url = panel.selectedURL,
+                      let app = self.extractApp(url) else { return }
+                callback?(app.bundleID, app.name)
+            }
+        }
+        if let host = resolveHostWindow(), !host.hasAttachedSheet {
+            panel.presentAsSheet(on: host, completion: completion)
+        } else {
+            panel.presentStandalone(completion: completion)
+        }
     }
 }

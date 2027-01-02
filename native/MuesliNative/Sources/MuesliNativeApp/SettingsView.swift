@@ -1475,10 +1475,14 @@ struct SettingsView: View {
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
             } else {
-                settingsCompactRow("AI transcript cleanup") {
+                let profileCleanupCount = appState.config.dictationModes.filter { $0.isEnabled && $0.cleanup == .enabled }.count
+                let profileCleanupNote: String? = (!appState.config.enablePostProcessor && profileCleanupCount > 0)
+                    ? (profileCleanupCount == 1 ? "Active for 1 profile." : "Active for \(profileCleanupCount) profiles.")
+                    : nil
+                settingsCompactRow("AI transcript cleanup", description: profileCleanupNote) {
                     settingsControl("transcript_cleanup")
                 }
-                if appState.config.enablePostProcessor {
+                if appState.config.enablePostProcessor || profileCleanupCount > 0 {
                     Divider().background(MuesliTheme.surfaceBorder)
                     if cleanupModelUsesFixedPrompt {
                         fixedCleanupPromptNotice
@@ -2336,8 +2340,8 @@ struct SettingsView: View {
 
             dictationCleanupSettingsSection
 
-            settingsSection("App Formatting", newFeature: .appFormatting) {
-                DictationFormattingSettingsView(appState: appState, controller: controller)
+            settingsSection("Dictation Profiles", newFeature: .appFormatting) {
+                DictationModesSettingsView(appState: appState, controller: controller)
             }
             .id(FeatureTourTarget.appFormatting.rawValue)
             .featureTourTarget(.appFormatting)

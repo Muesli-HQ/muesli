@@ -38,6 +38,7 @@ struct DictationOutputTestHooks {
     /// Stands in for the focused-element probe; the default pastes as today.
     var pasteTarget: () -> PasteTargetKind = { .text }
     var surroundingText: () -> CursorSurroundingText? = { nil }
+    var browserURL: () -> String? = { nil }
     var monitorCorrections: (String) -> Void = { _ in }
     var warning: (String) -> Void = { _ in }
     /// Receives the text a Copied card would show.
@@ -1139,6 +1140,7 @@ public final class MuesliController: NSObject {
     private var capturedDictationContext: DictationContext?
     private var capturedDictationCorrectionTargetApp: DictationCorrectionTargetApp?
     private var capturedDictationFormattingRules: [DictationAppFormattingRule] = []
+    private let dictationModeCoordinator = DictationModeCoordinator()
     private var buffersStreamingDictation = false
     private let streamingCursorContext = StreamingCursorContextCoordinator()
     #if DEBUG
@@ -4317,9 +4319,14 @@ public final class MuesliController: NSObject {
         return PostProcessorOption.runtimeOption(id: config.activePostProcessorId)
     }
 
-    private func canRunTranscriptCleanup(option: PostProcessorOption?, for backend: BackendOption? = nil) -> Bool {
+    private func canRunTranscriptCleanup(
+        option: PostProcessorOption?,
+        for backend: BackendOption? = nil,
+        enabledOverride: Bool? = nil
+    ) -> Bool {
         let transcriptionBackend = backend ?? selectedBackend
-        guard !transcriptionBackend.isMuesliProASR, config.enablePostProcessor,
+        let wantsCleanup = enabledOverride ?? config.enablePostProcessor
+        guard !transcriptionBackend.isMuesliProASR, wantsCleanup,
               selectedPostProcessorBackend.isCompatible(with: transcriptionBackend) else { return false }
         if selectedPostProcessorBackend == .local {
             return option?.isCompatible(with: transcriptionBackend) == true
@@ -4335,9 +4342,12 @@ public final class MuesliController: NSObject {
         )
     }
 
-    private func configureTranscriptCleanupForRuntime(option: PostProcessorOption? = nil) async {
+    private func configureTranscriptCleanupForRuntime(
+        option: PostProcessorOption? = nil,
+        systemPromptOverride: String? = nil
+    ) async {
         cleanupAvailabilityIDs = PostProcessorOption.downloadedIDs
-        if config.enablePostProcessor, selectedPostProcessorBackend == .local,
+        if systemPromptOverride == nil, config.enablePostProcessor, selectedPostProcessorBackend == .local,
            !selectedDictationProvider.isHosted, cachedCleanupOption() == nil,
            cleanupDownloadNoticeIDs.insert(config.activePostProcessorId).inserted {
             presentLocalModelSetupPrompt(forQuill: false)
@@ -4345,9 +4355,50 @@ public final class MuesliController: NSObject {
         await transcriptionCoordinator.configurePostProcessor(
             backend: selectedPostProcessorBackend,
             option: option ?? runtimePostProcessorOption(),
-            systemPrompt: config.postProcessorSystemPrompt,
+            systemPrompt: systemPromptOverride ?? config.postProcessorSystemPrompt,
             config: config
         )
+    }
+
+    func resolveOnDeviceCleanupTargetForEnablement() -> OnDeviceCleanupTarget? {
+        #if DEBUG
+        if let override = onDeviceCleanupResolverForTesting {
+            return override(selectedPostProcessorBackend, selectedBackend)
+        }
+        #endif
+        return OnDeviceCleanupEnablementResolver.resolve(
+            selectedCleanupBackend: selectedPostProcessorBackend,
+            transcriptionBackend: selectedBackend,
+            configuredLocalID: config.activePostProcessorId,
+            configuredGemmaRepoID: config.postProcessorGemmaModel,
+            downloadedLocalIDs: { PostProcessorOption.downloadedIDs },
+            hasLocalDevOverride: { Qwen3PostProcessorConfig.devOverrideURL() != nil },
+            isGemmaAvailable: { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }
+        )
+    }
+
+    func applyResolvedOnDeviceCleanupTarget(_ resolved: OnDeviceCleanupTarget) {
+        switch resolved {
+        case .local(let option):
+            if selectedPostProcessorBackend != .local || config.activePostProcessorId != option.id {
+                updateConfig {
+                    $0.postProcessorBackend = TranscriptCleanupBackendOption.local.backend
+                    $0.activePostProcessorId = option.id
+                }
+            }
+            selectedPostProcessorBackend = .local
+            appState.selectedPostProcessorBackend = .local
+            appState.activePostProcessor = option
+        case .gemma4LiteRT(let model):
+            if selectedPostProcessorBackend != .gemma4LiteRT || config.postProcessorGemmaModel != model.repoID {
+                updateConfig {
+                    $0.postProcessorBackend = TranscriptCleanupBackendOption.gemma4LiteRT.backend
+                    $0.postProcessorGemmaModel = model.repoID
+                }
+            }
+            selectedPostProcessorBackend = .gemma4LiteRT
+            appState.selectedPostProcessorBackend = .gemma4LiteRT
+        }
     }
 
     func setPostProcessorEnabled(_ enabled: Bool) {
@@ -4356,64 +4407,18 @@ public final class MuesliController: NSObject {
             return
         }
         if enabled, selectedPostProcessorBackend.isOnDevice {
-            let resolved: OnDeviceCleanupTarget?
-            #if DEBUG
-            if let override = onDeviceCleanupResolverForTesting {
-                resolved = override(selectedPostProcessorBackend, selectedBackend)
-            } else {
-                resolved = OnDeviceCleanupEnablementResolver.resolve(
-                    selectedCleanupBackend: selectedPostProcessorBackend,
-                    transcriptionBackend: selectedBackend,
-                    configuredLocalID: config.activePostProcessorId,
-                    configuredGemmaRepoID: config.postProcessorGemmaModel,
-                    downloadedLocalIDs: { PostProcessorOption.downloadedIDs },
-                    hasLocalDevOverride: { Qwen3PostProcessorConfig.devOverrideURL() != nil },
-                    isGemmaAvailable: { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }
-                )
-            }
-            #else
-            resolved = OnDeviceCleanupEnablementResolver.resolve(
-                selectedCleanupBackend: selectedPostProcessorBackend,
-                transcriptionBackend: selectedBackend,
-                configuredLocalID: config.activePostProcessorId,
-                configuredGemmaRepoID: config.postProcessorGemmaModel,
-                downloadedLocalIDs: { PostProcessorOption.downloadedIDs },
-                hasLocalDevOverride: { Qwen3PostProcessorConfig.devOverrideURL() != nil },
-                isGemmaAvailable: { Gemma4LiteRTModelStore.isAvailableLocally(model: $0) }
-            )
-            #endif
-            guard let resolved else {
+            guard let resolved = resolveOnDeviceCleanupTargetForEnablement() else {
                 updateConfig { $0.enablePostProcessor = false }
                 presentLocalModelSetupPrompt(forQuill: false)
                 return
             }
-            switch resolved {
-            case .local(let option):
-                if selectedPostProcessorBackend != .local || config.activePostProcessorId != option.id {
-                    updateConfig {
-                        $0.postProcessorBackend = TranscriptCleanupBackendOption.local.backend
-                        $0.activePostProcessorId = option.id
-                    }
-                }
-                selectedPostProcessorBackend = .local
-                appState.selectedPostProcessorBackend = .local
-                appState.activePostProcessor = option
-            case .gemma4LiteRT(let model):
-                if selectedPostProcessorBackend != .gemma4LiteRT || config.postProcessorGemmaModel != model.repoID {
-                    updateConfig {
-                        $0.postProcessorBackend = TranscriptCleanupBackendOption.gemma4LiteRT.backend
-                        $0.postProcessorGemmaModel = model.repoID
-                    }
-                }
-                selectedPostProcessorBackend = .gemma4LiteRT
-                appState.selectedPostProcessorBackend = .gemma4LiteRT
-            }
+            applyResolvedOnDeviceCleanupTarget(resolved)
         }
         updateConfig { $0.enablePostProcessor = enabled }
         preloadExperimentalTranscriptionFeatures()
     }
 
-    private func presentLocalModelSetupPrompt(forQuill: Bool) {
+    func presentLocalModelSetupPrompt(forQuill: Bool) {
         let feature = forQuill ? "Quill" : "Local cleanup"
         let alert = NSAlert()
         alert.messageText = "\(feature) needs a model"
@@ -15232,11 +15237,13 @@ public final class MuesliController: NSObject {
     }
 
     private func prepareCleanupForDictation() {
+        let effectiveCleanup = dictationModeCoordinator.currentResolvedMode
+            .effectiveCleanupEnabled(globalEnabled: config.enablePostProcessor)
         guard #available(macOS 15, *), !isDictationTestMode, !isMeetingRecording(),
-              config.enablePostProcessor,
+              effectiveCleanup,
               config.postProcessorBackend == TranscriptCleanupBackendOption.gemma4LiteRT.backend,
               config.postProcessorGemmaModel == Gemma4LiteRTModel.muesliCleanupV2.repoID,
-              canRunTranscriptCleanup(option: runtimePostProcessorOption()),
+              canRunTranscriptCleanup(option: runtimePostProcessorOption(), enabledOverride: effectiveCleanup),
               let traceID = dictationLatencyTraceID, cleanupWarmupTraceID != traceID else { return }
         cleanupWarmupTraceID = traceID
         cleanupWarmupTask?.cancel()
@@ -15265,8 +15272,12 @@ public final class MuesliController: NSObject {
     }
 
     private var shouldCaptureDictationContext: Bool {
-        config.enableScreenContext
-            && ((!selectedDictationProvider.isHosted && selectedBackend.isMuesliProASR) || config.enablePostProcessor)
+        let resolvedMode = dictationModeCoordinator.currentResolvedMode
+        let cleanupActive = (!selectedDictationProvider.isHosted && selectedBackend.isMuesliProASR)
+            ? resolvedMode.effectiveMuesliProCleanupEnabled
+            : resolvedMode.effectiveCleanupEnabled(globalEnabled: config.enablePostProcessor)
+        return config.enableScreenContext
+            && cleanupActive
             && !isDictationTestMode
     }
 
@@ -15309,6 +15320,7 @@ public final class MuesliController: NSObject {
         capturedDictationCorrectionTargetApp = nil
         capturedDictationFormattingRules = []
         buffersStreamingDictation = false
+        dictationModeCoordinator.reset()
         streamingCursorContext.reset()
     }
 
@@ -15733,25 +15745,63 @@ public final class MuesliController: NSObject {
 
     func finishStandardFormattingForTesting(_ text: String, duration: TimeInterval = 1,
                                            recording: DictationRecordingFile? = nil) {
+        let targetApp = dictationOutputTestHooks?.targetApplication()
+        let startingBundleID = targetApp?.bundleIdentifier
+        let browserURL = dictationOutputTestHooks?.browserURL()
+        let resolved = DictationModeResolver.resolve(
+            bundleID: startingBundleID,
+            url: browserURL,
+            modes: config.dictationModes,
+            legacyRules: config.dictationAppFormattingRules
+        )
+        let modeContext = DictationModePasteContext(
+            resolvedMode: resolved,
+            startingBundleID: startingBundleID,
+            modes: config.dictationModes,
+            legacyRules: config.dictationAppFormattingRules
+        )
         completeDictationPaste(text: text, duration: duration, appContext: "", startedAt: Date(),
             formattingRules: config.dictationAppFormattingRules, backend: "synthetic",
             bodhanMeasurement: nil,
             transcriptionModel: DictationModelIdentity(backend: "synthetic", model: "test", name: "Test"),
-            latencyTrace: nil, recording: recording)
+            latencyTrace: nil, recording: recording, modeContext: modeContext)
     }
     #endif
 
     private func captureDictationCorrectionTargetApp() {
-        capturedDictationCorrectionTargetApp = currentDictationTargetApp()
-        captureDictationFormatting(targetBundleID: capturedDictationCorrectionTargetApp?.bundleID)
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        capturedDictationCorrectionTargetApp = dictationTargetApp(from: frontmost)
+        captureDictationFormatting(
+            targetBundleID: capturedDictationCorrectionTargetApp?.bundleID,
+            targetPID: frontmost?.processIdentifier,
+            targetBundleURL: frontmost?.bundleURL
+        )
     }
 
-    private func captureDictationFormatting(targetBundleID: String?) {
+    private func captureDictationFormatting(
+        targetBundleID: String?,
+        targetPID: pid_t? = nil,
+        targetBundleURL: URL? = nil
+    ) {
         capturedDictationFormattingRules = isDictationTestMode ? []
             : DictationAppFormattingRule.activeRules(config.dictationAppFormattingRules)
+        let urlOverride: (() -> String?)?
+        #if DEBUG
+        urlOverride = dictationOutputTestHooks.map { hooks in { hooks.browserURL() } }
+        #else
+        urlOverride = nil
+        #endif
+        dictationModeCoordinator.beginSession(
+            enabled: !isDictationTestMode,
+            frontmostBundleID: targetBundleID,
+            frontmostPID: targetPID,
+            frontmostBundleURL: targetBundleURL,
+            modes: config.dictationModes,
+            legacyRules: capturedDictationFormattingRules,
+            urlOverride: urlOverride
+        )
         buffersStreamingDictation = currentDictationOutputMode == .paste
-            && DictationAppFormattingRule.shouldBufferStreaming(
-                bundleID: targetBundleID, rules: capturedDictationFormattingRules)
+            && dictationModeCoordinator.shouldBufferStreaming
     }
 
     private func receiveNemotronStreamingPartial(_ fullText: String, sessionID: UUID, isFinal: Bool = false) {
@@ -16419,7 +16469,8 @@ public final class MuesliController: NSObject {
                 backend: BackendOption.nemotron35Multilingual.backend, bodhanMeasurement: nil,
                 transcriptionModel: DictationModelIdentity(backend: BackendOption.nemotron35Multilingual.backend,
                     model: BackendOption.nemotron35Multilingual.model, name: BackendOption.nemotron35Multilingual.label),
-                latencyTrace: currentDictationLatencyTrace, recording: recording, recoveredAfterFailure: recoveredAfterFailure)
+                latencyTrace: currentDictationLatencyTrace, recording: recording, recoveredAfterFailure: recoveredAfterFailure,
+                modeContext: dictationModeCoordinator.makePasteContext())
             return
         }
 
@@ -16506,7 +16557,8 @@ public final class MuesliController: NSObject {
         transcriptionModel: DictationModelIdentity,
         latencyTrace: DictationLatencyTraceToken?,
         recording: DictationRecordingFile? = nil,
-        recoveredAfterFailure: Bool = false
+        recoveredAfterFailure: Bool = false,
+        modeContext: DictationModePasteContext? = nil
     ) {
         let analytics = dictationAnalytics
         let privacy = ContentPrivacy.session ?? dictationPrivacy
@@ -16555,8 +16607,9 @@ public final class MuesliController: NSObject {
         // dictation on the clipboard and showing the Copied card.
         let pasteTarget = probePasteTarget()
         if pasteTarget == .notText {
-            let copied = DictationAppFormattingRule.apply(text, bundleID: targetProvider()?.bundleIdentifier,
-                                                          rules: formattingRules)
+            let recipientBundleID = targetProvider()?.bundleIdentifier
+            let copied = modeContext.map { $0.formatting(forRecipientBundleID: recipientBundleID).apply(to: text) }
+                ?? DictationAppFormattingRule.apply(text, bundleID: recipientBundleID, rules: formattingRules)
             if PasteController.copyToClipboard(copied, pasteboard: pasteboard) {
                 fputs("[muesli-native] dictation_delivery=copied reason=no_text_target\n", stderr)
                 releaseStandardDictationState()
@@ -16588,9 +16641,17 @@ public final class MuesliController: NSObject {
         PasteController.paste(text: text, appendDictationSentenceSpace: true,
             prepareInsertionForTarget: { text, app in
                 let bundleID = app?.bundleIdentifier
-                let matchedRule = bundleID.flatMap { id in formattingRules.first(where: { $0.bundleID == id }) }
-                let appFormatted = DictationAppFormattingRule.apply(text, bundleID: bundleID, rules: formattingRules)
-                let forcePreserveCase = matchedRule?.formatting.letterCase == .lowercase
+                let resolvedFormatting: DictationAppFormatting
+                let appFormatted: String
+                if let modeContext {
+                    resolvedFormatting = modeContext.formatting(forRecipientBundleID: bundleID)
+                    appFormatted = resolvedFormatting.apply(to: text)
+                } else {
+                    let matchedRule = bundleID.flatMap { id in formattingRules.first(where: { $0.bundleID == id }) }
+                    resolvedFormatting = matchedRule?.formatting ?? .unchanged
+                    appFormatted = DictationAppFormattingRule.apply(text, bundleID: bundleID, rules: formattingRules)
+                }
+                let forcePreserveCase = resolvedFormatting.letterCase == .lowercase
                 let surrounding = readSurroundingText(app)
                 return DictationCursorFormatter.format(
                     appFormatted,
@@ -16916,7 +16977,18 @@ public final class MuesliController: NSObject {
                             tinyASRPack: self.config.resolvedTinyASRPack
                         )
                         let ppOption = self.runtimePostProcessorOption()
-                        await self.configureTranscriptCleanupForRuntime(option: ppOption)
+                        let resolvedMode = await self.dictationModeCoordinator.resolvedModeAwaitingURLIfNeeded()
+                        let modeCleanupEnabled = self.canRunTranscriptCleanup(
+                            option: ppOption,
+                            for: fallbackBackend,
+                            enabledOverride: resolvedMode.effectiveCleanupEnabled(globalEnabled: self.config.enablePostProcessor)
+                        )
+                        if modeCleanupEnabled {
+                            await self.configureTranscriptCleanupForRuntime(
+                                option: ppOption,
+                                systemPromptOverride: resolvedMode.effectiveSystemPrompt(config: self.config)
+                            )
+                        }
                         let result = try await self.transcriptionCoordinator.transcribeDictation(
                             at: wavURL,
                             backend: fallbackBackend,
@@ -16930,7 +17002,8 @@ public final class MuesliController: NSObject {
                             qwen3AsrLanguage: self.config.resolvedQwen3AsrLanguage,
                             parakeetLanguage: parakeetTranscriptionLanguage,
                             appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
-                            enablePostProcessor: self.canRunTranscriptCleanup(option: ppOption),
+                            enablePostProcessor: modeCleanupEnabled,
+                            muesliProCleanup: resolvedMode.effectiveMuesliProCleanupEnabled,
                             customWords: self.serializedCustomWords(),
                             appContext: promptContext,
                             timingRequestID: completionLatencyTrace?.id.uuidString
@@ -16943,7 +17016,18 @@ public final class MuesliController: NSObject {
                     }
                 } else {
                     let ppOption = self.runtimePostProcessorOption()
-                    await self.configureTranscriptCleanupForRuntime(option: ppOption)
+                    let resolvedMode = await self.dictationModeCoordinator.resolvedModeAwaitingURLIfNeeded()
+                    let modeCleanupEnabled = self.canRunTranscriptCleanup(
+                        option: ppOption,
+                        for: transcriptionBackend,
+                        enabledOverride: resolvedMode.effectiveCleanupEnabled(globalEnabled: self.config.enablePostProcessor)
+                    )
+                    if modeCleanupEnabled {
+                        await self.configureTranscriptCleanupForRuntime(
+                            option: ppOption,
+                            systemPromptOverride: resolvedMode.effectiveSystemPrompt(config: self.config)
+                        )
+                    }
                     let result = try await BufferedDictationFinalizer.transcribe(
                         session: liveContext?.session,
                         recordedSampleCount: liveContext == nil ? nil
@@ -16960,7 +17044,7 @@ public final class MuesliController: NSObject {
                                 outputLanguage: TranscriptionCoordinator.chineseOutputLanguage(backend: transcriptionBackend,
                                     whisper: whisperTranscriptionLanguage, qwen: self.config.resolvedQwen3AsrLanguage,
                                     cohere: transcriptionLanguage, nemotron: self.config.resolvedNemotron35Language),
-                                enablePostProcessor: self.canRunTranscriptCleanup(option: ppOption),
+                                enablePostProcessor: modeCleanupEnabled,
                                 customWords: self.serializedCustomWords(),
                                 appContext: promptContext,
                                 timingRequestID: completionLatencyTrace?.id.uuidString
@@ -16979,7 +17063,8 @@ public final class MuesliController: NSObject {
                                 qwen3AsrLanguage: self.config.resolvedQwen3AsrLanguage,
                                 parakeetLanguage: parakeetTranscriptionLanguage,
                                 appleSpeechLanguage: self.config.resolvedAppleSpeechLanguage,
-                                enablePostProcessor: self.canRunTranscriptCleanup(option: ppOption),
+                                enablePostProcessor: modeCleanupEnabled,
+                                muesliProCleanup: resolvedMode.effectiveMuesliProCleanupEnabled,
                                 customWords: self.serializedCustomWords(),
                                 appContext: promptContext,
                                 timingRequestID: completionLatencyTrace?.id.uuidString
@@ -17131,11 +17216,13 @@ public final class MuesliController: NSObject {
                         }
                         self.finishDictationLatencyTrace("buffered_live_completed", trace: completionLatencyTrace)
                     } else if outputMode == .paste {
+                        let pasteModeContext = self.dictationModeCoordinator.makePasteContext()
                         self.completeDictationPaste(text: text, duration: duration,
                             appContext: storageContext, startedAt: startedAt,
                             formattingRules: formattingRules, backend: completionBackend,
                             bodhanMeasurement: bodhanMeasurement, transcriptionModel: completionModel,
-                            latencyTrace: completionLatencyTrace, recording: recording)
+                            latencyTrace: completionLatencyTrace, recording: recording,
+                            modeContext: pasteModeContext)
                     } else {
                         self.releaseStandardDictationState()
                         self.markDictationLatency("user_visible_completion", trace: completionLatencyTrace)

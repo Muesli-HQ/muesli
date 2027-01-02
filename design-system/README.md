@@ -63,12 +63,25 @@ setup and Computer Use), Post-meeting hook script/timeout/details, and menu bar
 auto-stop connectivity note sits inside a collapsed `Connectivity check`
 disclosure while auto-stop is enabled.
 
-Within App Formatting, use sentence-case callout text for “Most-used apps”,
-body text for app names and caption text for usage. Each suggestion has a small
-accessible dismiss action beside Customize. Dismissal persists locally; Add App
-can still select any app. Omit repeated explanations, preview captions, and
-permanent footer paragraphs; keep concise formatting and buffering notes in a
-collapsed `Details` disclosure once an active rule exists.
+Within Dictation Profiles (replacing legacy App Formatting while migrating
+existing rules 1-to-1 on first visit), each per-app or per-website profile uses
+a single-open accordion row showing its icon (app icon, or direct-origin cached
+website favicon with adaptive tile backing and globe fallback), name or domain,
+effective behavior summary, and a trailing 28×28 red trash icon delete button.
+Expanded profile controls indent behind a 2pt border rail. **Add App…** and
+**Add Website** sit directly beneath configured profiles above **Most-used
+apps**, separated by dividers. Most-used apps use sentence-case callout text,
+body text for app names, and caption text for usage, with a small accessible
+dismiss action beside Customize. AI cleanup uses a toggle switch (inheriting
+the global default until overridden) and only appears when a compatible cleanup
+model or configured hosted provider is available (or Muesli Pro ASR built-in
+cleanup is active); otherwise the row redirects directly to `Models → Cleanup`
+or hosted provider setup. When global cleanup is off while one or more profiles
+enable cleanup, Dictation Cleanup keeps its source and model controls visible
+with a short active-profile note, and the status bar menu resolves the
+effective cleanup status on open without background polling. Cleanup preset
+controls remain manual-only and hide when cleanup is off, unavailable, or fixed
+by the active model.
 
 Time Turner shows its Screen history description and Set up action while
 disabled. Once enabled, Screen history drops its redundant description and

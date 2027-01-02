@@ -227,6 +227,7 @@ case "${shard}" in
       DictationPasteSpacingTests
       DictationCursorContextTests
       DictationAppFormattingTests
+      DictationModesTests
       QuillAssistantTests
       QuilTransformationTests
       QuilAvailabilityGateTests

@@ -242,14 +242,15 @@ struct DictationFormattingSetupCard: View {
 
     var body: some View {
         if !appState.config.dictationFormattingSetupDismissed,
+           appState.config.dictationModes.isEmpty,
            appState.config.dictationAppFormattingRules.isEmpty,
            appState.config.resolvedOnboardingUseCase.includesDictation {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Your words, formatted for each app").font(MuesliTheme.font(.headline))
-                Text("Prefer lowercase messages or fewer final periods? Set up formatting for your most-used apps.")
+                Text("Customize dictation by app or site").font(MuesliTheme.font(.headline))
+                Text("Skip AI cleanup in code editors, or use casual formatting in chat apps and websites.")
                     .font(MuesliTheme.font(.callout)).foregroundStyle(MuesliTheme.textSecondary)
                 HStack {
-                    Button("Set Up App Formatting") { controller.openDictationFormattingSettings() }
+                    Button("Set Up Profiles") { controller.openDictationFormattingSettings() }
                     Button("Skip") { controller.dismissDictationFormattingSetup() }
                         .buttonStyle(.borderless)
                 }

@@ -93,7 +93,13 @@ enum TranscriptCleanupClient {
         return trimmed.isEmpty ? defaultModel(for: backend) : trimmed
     }
 
-    static func hasRequiredSettings(for backend: TranscriptCleanupBackendOption, config: AppConfig, isChatGPTAuthenticated: Bool, modelOverride: String? = nil) -> Bool {
+    static func hasRequiredSettings(
+        for backend: TranscriptCleanupBackendOption,
+        config: AppConfig,
+        isChatGPTAuthenticated: Bool,
+        modelOverride: String? = nil,
+        isOpenRouterAuthenticated: Bool? = nil
+    ) -> Bool {
         if backend == .gemma4LiteRT {
             let model = Gemma4LiteRTModel.resolved(config.postProcessorGemmaModel)
             return Gemma4LiteRTModelStore.isAvailableLocally(model: model)
@@ -108,6 +114,10 @@ enum TranscriptCleanupClient {
         case .some(.gemini):
             return !MeetingSummaryClient.resolvedGeminiAPIKey(config: config).isEmpty
         case .some(.openRouter):
+            if let isOpenRouterAuthenticated {
+                return isOpenRouterAuthenticated
+                    || !config.openRouterAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
             return !resolvedOpenRouterAPIKey(config: config).isEmpty
         case .some(.ollama):
             return resolveConfiguredOllamaURL(config: config) != nil
