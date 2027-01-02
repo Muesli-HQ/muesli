@@ -27,6 +27,12 @@ enum BrowserURLDetector {
         "ai.perplexity.comet",
     ]
 
+    nonisolated static func cachedIsBrowser(bundleID: String?) -> Bool? {
+        guard let bundleID, !bundleID.isEmpty else { return false }
+        if knownBrowserBundleIDs.contains(bundleID) { return true }
+        return browserCache.withLock { $0[bundleID] }
+    }
+
     nonisolated static func isBrowser(bundleID: String?, bundleURL: URL?) -> Bool {
         guard let bundleID, !bundleID.isEmpty else { return false }
         if knownBrowserBundleIDs.contains(bundleID) { return true }
@@ -77,7 +83,7 @@ enum BrowserURLDetector {
             var focusedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
                let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
-                return focusedRef as! AXUIElement
+                return unsafeBitCast(focusedRef, to: AXUIElement.self)
             }
         }
         let systemWide = AXUIElementCreateSystemWide()
@@ -86,7 +92,7 @@ enum BrowserURLDetector {
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
               let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return nil }
-        let element = focusedRef as! AXUIElement
+        let element = unsafeBitCast(focusedRef, to: AXUIElement.self)
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success, pid == expectedPID else { return nil }
         return element
@@ -97,7 +103,7 @@ enum BrowserURLDetector {
         var windowRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
               let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else { return nil }
-        return windowRef as! AXUIElement
+        return unsafeBitCast(windowRef, to: AXUIElement.self)
     }
 
     private nonisolated static func enclosingWebAreaURL(
@@ -114,7 +120,7 @@ enum BrowserURLDetector {
                       let parentRef, CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
                     return nil
                 }
-                current = parentRef as! AXUIElement
+                current = unsafeBitCast(parentRef, to: AXUIElement.self)
             }
             guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
             if axString(current, attribute: kAXRoleAttribute as String, deadline: deadline) == "AXWebArea",

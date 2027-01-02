@@ -4,27 +4,41 @@ import UniformTypeIdentifiers
 @MainActor
 extension MuesliController {
     func updateDictationFormatting(bundleID: String, _ mutate: (inout DictationAppFormatting) -> Void) {
-        updateConfig {
-            guard let index = $0.dictationAppFormattingRules.firstIndex(where: { $0.bundleID == bundleID }) else { return }
-            mutate(&$0.dictationAppFormattingRules[index].formatting)
-            $0.dictationAppFormattingRules[index].templateID = nil
-            if $0.dictationAppFormattingRules[index].formatting == .unchanged {
-                $0.dictationAppFormattingRules.remove(at: index)
+        updateConfig { config in
+            if let index = config.dictationAppFormattingRules.firstIndex(where: { $0.bundleID == bundleID }) {
+                mutate(&config.dictationAppFormattingRules[index].formatting)
+                config.dictationAppFormattingRules[index].templateID = nil
+                if config.dictationAppFormattingRules[index].formatting == .unchanged {
+                    config.dictationAppFormattingRules.remove(at: index)
+                }
+                return
             }
+            let modeIndex = config.dictationModes.firstIndex(where: { $0.singleApp?.bundleID == bundleID })
+                ?? config.dictationModes.firstIndex(where: { $0.apps.contains(where: { $0.bundleID == bundleID }) })
+            guard let modeIndex else { return }
+            mutate(&config.dictationModes[modeIndex].formatting)
+            config.dictationModes[modeIndex].formattingTemplateID = nil
         }
     }
 
     func applyDictationFormattingTemplate(bundleID: String, templateID: String) {
         guard let template = (DictationFormattingTemplate.builtIns + config.dictationFormattingTemplates)
             .first(where: { $0.id == templateID }) else { return }
-        updateConfig {
-            guard let index = $0.dictationAppFormattingRules.firstIndex(where: { $0.bundleID == bundleID }) else { return }
-            if template.formatting == .unchanged {
-                $0.dictationAppFormattingRules.remove(at: index)
-            } else {
-                $0.dictationAppFormattingRules[index].formatting = template.formatting
-                $0.dictationAppFormattingRules[index].templateID = template.id
+        updateConfig { config in
+            if let index = config.dictationAppFormattingRules.firstIndex(where: { $0.bundleID == bundleID }) {
+                if template.formatting == .unchanged {
+                    config.dictationAppFormattingRules.remove(at: index)
+                } else {
+                    config.dictationAppFormattingRules[index].formatting = template.formatting
+                    config.dictationAppFormattingRules[index].templateID = template.id
+                }
+                return
             }
+            let modeIndex = config.dictationModes.firstIndex(where: { $0.singleApp?.bundleID == bundleID })
+                ?? config.dictationModes.firstIndex(where: { $0.apps.contains(where: { $0.bundleID == bundleID }) })
+            guard let modeIndex else { return }
+            config.dictationModes[modeIndex].formatting = template.formatting
+            config.dictationModes[modeIndex].formattingTemplateID = template.formatting == .unchanged ? nil : template.id
         }
     }
 
@@ -93,7 +107,15 @@ extension MuesliController {
     }
 
     func removeDictationFormattingApp(bundleID: String) {
-        updateConfig { $0.dictationAppFormattingRules.removeAll { $0.bundleID == bundleID } }
+        updateConfig { config in
+            config.dictationAppFormattingRules.removeAll { $0.bundleID == bundleID }
+            for index in config.dictationModes.indices.reversed() {
+                config.dictationModes[index].apps.removeAll { $0.bundleID == bundleID }
+                if config.dictationModes[index].apps.isEmpty && config.dictationModes[index].websites.isEmpty {
+                    config.dictationModes.remove(at: index)
+                }
+            }
+        }
     }
 
     func chooseDictationFormattingApp(onChoose: @escaping (String, String) -> Void) {

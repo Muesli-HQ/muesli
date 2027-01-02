@@ -64,33 +64,35 @@ enum WebsiteFaviconPolicy {
     static func decodeAndClassify(_ data: Data) -> WebsiteFaviconAsset? {
         guard !data.isEmpty, data.count <= maxBytes, let raw = NSImage(data: data) else { return nil }
 
-        let validReps = raw.representations.filter { rep in
-            let w = rep.pixelsWide
-            let h = rep.pixelsHigh
-            if w == 0 && h == 0 { return rep.size.width >= 1 && rep.size.height >= 1 }
-            return w >= minPixelDimension && h >= minPixelDimension
-                && w <= maxPixelDimension && h <= maxPixelDimension
-        }
-        let chosenRep = validReps.max { lhs, rhs in
-            (lhs.pixelsWide * lhs.pixelsHigh) < (rhs.pixelsWide * rhs.pixelsHigh)
-        }
-        guard let rep = chosenRep else {
-            // Fallback check for vector/size-only representations without pixel dimensions.
-            guard raw.size.width >= 1, raw.size.height >= 1 else { return nil }
+        let rasterReps = raw.representations.filter { $0.pixelsWide > 0 || $0.pixelsHigh > 0 }
+        if !rasterReps.isEmpty {
+            let validRasterReps = rasterReps.filter { rep in
+                let w = rep.pixelsWide
+                let h = rep.pixelsHigh
+                return w >= minPixelDimension && h >= minPixelDimension
+                    && w <= maxPixelDimension && h <= maxPixelDimension
+            }
+            guard let rep = validRasterReps.max(by: { lhs, rhs in
+                (lhs.pixelsWide * lhs.pixelsHigh) < (rhs.pixelsWide * rhs.pixelsHigh)
+            }) else {
+                return nil
+            }
             return renderAndClassify { context, rect in
                 NSGraphicsContext.saveGraphicsState()
                 let nsContext = NSGraphicsContext(cgContext: context, flipped: false)
                 NSGraphicsContext.current = nsContext
-                raw.draw(in: rect)
+                rep.draw(in: rect)
                 NSGraphicsContext.restoreGraphicsState()
             }
         }
 
+        // Vector/size-only fallback when no raster representation is present.
+        guard !raw.representations.isEmpty, raw.size.width >= 1, raw.size.height >= 1 else { return nil }
         return renderAndClassify { context, rect in
             NSGraphicsContext.saveGraphicsState()
             let nsContext = NSGraphicsContext(cgContext: context, flipped: false)
             NSGraphicsContext.current = nsContext
-            rep.draw(in: rect)
+            raw.draw(in: rect)
             NSGraphicsContext.restoreGraphicsState()
         }
     }
@@ -109,57 +111,57 @@ enum WebsiteFaviconPolicy {
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
 
-        guard let context = pixels.withUnsafeMutableBytes({ rawBuffer -> CGContext? in
-            guard let base = rawBuffer.baseAddress else { return nil }
-            return CGContext(
-                data: base,
-                width: side,
-                height: side,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo
-            )
-        }) else { return nil }
+        return pixels.withUnsafeMutableBytes { rawBuffer -> WebsiteFaviconAsset? in
+            guard let base = rawBuffer.baseAddress,
+                  let context = CGContext(
+                      data: base,
+                      width: side,
+                      height: side,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else { return nil }
 
-        context.interpolationQuality = .high
-        draw(context, CGRect(x: 0, y: 0, width: side, height: side))
+            context.interpolationQuality = .high
+            draw(context, CGRect(x: 0, y: 0, width: side, height: side))
 
-        let totalPixels = side * side
-        var transparentCount = 0
-        var visibleWeight = 0.0
-        var weightedLuminance = 0.0
+            let totalPixels = side * side
+            var transparentCount = 0
+            var visibleWeight = 0.0
+            var weightedLuminance = 0.0
 
-        for idx in stride(from: 0, to: pixels.count, by: 4) {
-            let a = pixels[idx + 3]
-            if a < 230 {
-                transparentCount += 1
+            for idx in stride(from: 0, to: rawBuffer.count, by: 4) {
+                let a = rawBuffer[idx + 3]
+                if a < 230 {
+                    transparentCount += 1
+                }
+                if a >= 64 {
+                    let alpha = Double(a) / 255.0
+                    let r = min(1.0, (Double(rawBuffer[idx]) / 255.0) / alpha)
+                    let g = min(1.0, (Double(rawBuffer[idx + 1]) / 255.0) / alpha)
+                    let b = min(1.0, (Double(rawBuffer[idx + 2]) / 255.0) / alpha)
+                    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    weightedLuminance += luminance * alpha
+                    visibleWeight += alpha
+                }
             }
-            if a >= 64 {
-                let alpha = Double(a) / 255.0
-                let r = min(1.0, (Double(pixels[idx]) / 255.0) / alpha)
-                let g = min(1.0, (Double(pixels[idx + 1]) / 255.0) / alpha)
-                let b = min(1.0, (Double(pixels[idx + 2]) / 255.0) / alpha)
-                let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                weightedLuminance += luminance * alpha
-                visibleWeight += alpha
+
+            // Discard completely empty/transparent icons so we fall back to the globe badge.
+            guard visibleWeight > 0, let cgImage = context.makeImage() else { return nil }
+
+            let backing: WebsiteFaviconBacking
+            if Double(transparentCount) / Double(totalPixels) < 0.05 {
+                backing = .fullBleed
+            } else if (weightedLuminance / visibleWeight) < 0.45 {
+                backing = .lightTile
+            } else {
+                backing = .darkTile
             }
+
+            let image = NSImage(cgImage: cgImage, size: NSSize(width: 28, height: 28))
+            return WebsiteFaviconAsset(image: image, backing: backing)
         }
-
-        // Discard completely empty/transparent icons so we fall back to the globe badge.
-        guard visibleWeight > 0, let cgImage = context.makeImage() else { return nil }
-
-        let backing: WebsiteFaviconBacking
-        if Double(transparentCount) / Double(totalPixels) < 0.05 {
-            backing = .fullBleed
-        } else if (weightedLuminance / visibleWeight) < 0.45 {
-            backing = .lightTile
-        } else {
-            backing = .darkTile
-        }
-
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: 28, height: 28))
-        return WebsiteFaviconAsset(image: image, backing: backing)
     }
 }
 
@@ -179,15 +181,27 @@ private final class WebsiteFaviconRedirectDelegate: NSObject, URLSessionTaskDele
     }
 }
 
+private enum WebsiteFaviconFetchError: Error {
+    case nonSuccessStatus
+    case responseTooLarge
+}
+
 @MainActor
 final class WebsiteFaviconLoader {
     static let shared = WebsiteFaviconLoader()
 
     typealias FetchHandler = @Sendable (URL) async throws -> (Data, URLResponse)
 
+    private enum CacheEntry {
+        case hit(WebsiteFaviconAsset)
+        case miss(expiresAt: Date)
+    }
+
     private let fetchData: FetchHandler
     private let cacheDirectory: URL?
-    private var memoryCache: [String: WebsiteFaviconAsset?] = [:]
+    private let negativeCacheTTL: TimeInterval
+    private let now: @Sendable () -> Date
+    private var memoryCache: [String: CacheEntry] = [:]
     private var inFlightTasks: [String: Task<WebsiteFaviconAsset?, Never>] = [:]
     private let session: URLSession?
 
@@ -196,9 +210,13 @@ final class WebsiteFaviconLoader {
         cacheDirectory: URL? = FileManager.default
             .urls(for: .cachesDirectory, in: .userDomainMask)
             .first?
-            .appendingPathComponent("Muesli/favicons", isDirectory: true)
+            .appendingPathComponent("Muesli/favicons", isDirectory: true),
+        negativeCacheTTL: TimeInterval = 60,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.cacheDirectory = cacheDirectory
+        self.negativeCacheTTL = negativeCacheTTL
+        self.now = now
         if let fetchData {
             self.session = nil
             self.fetchData = fetchData
@@ -211,21 +229,53 @@ final class WebsiteFaviconLoader {
             let delegate = WebsiteFaviconRedirectDelegate()
             let ephemeral = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
             self.session = ephemeral
-            self.fetchData = { url in try await ephemeral.data(from: url) }
+            self.fetchData = { url in
+                let (asyncBytes, response) = try await ephemeral.bytes(from: url)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                    asyncBytes.task.cancel()
+                    throw WebsiteFaviconFetchError.nonSuccessStatus
+                }
+                let maxBytes = WebsiteFaviconPolicy.maxBytes
+                if response.expectedContentLength > Int64(maxBytes) {
+                    asyncBytes.task.cancel()
+                    throw WebsiteFaviconFetchError.responseTooLarge
+                }
+                var data = Data()
+                if response.expectedContentLength > 0 {
+                    data.reserveCapacity(Int(response.expectedContentLength))
+                } else {
+                    data.reserveCapacity(min(maxBytes, 16 * 1024))
+                }
+                for try await byte in asyncBytes {
+                    if data.count >= maxBytes {
+                        asyncBytes.task.cancel()
+                        throw WebsiteFaviconFetchError.responseTooLarge
+                    }
+                    data.append(byte)
+                }
+                return (data, response)
+            }
         }
     }
 
     /// Pure in-memory lookup suitable for SwiftUI `body` (zero disk or network I/O).
     func cachedAsset(forPattern pattern: String) -> WebsiteFaviconAsset? {
         guard let host = WebsiteFaviconPolicy.hostForFetch(fromPattern: pattern),
-              let entry = memoryCache[host] else { return nil }
-        return entry
+              case .hit(let asset) = memoryCache[host] else { return nil }
+        return asset
     }
 
     func loadAsset(forPattern pattern: String) async -> WebsiteFaviconAsset? {
         guard let host = WebsiteFaviconPolicy.hostForFetch(fromPattern: pattern) else { return nil }
-        if let cached = memoryCache[host] {
-            return cached
+        if let entry = memoryCache[host] {
+            switch entry {
+            case .hit(let asset):
+                return asset
+            case .miss(let expiresAt):
+                if now() < expiresAt {
+                    return nil
+                }
+            }
         }
         if let existing = inFlightTasks[host] {
             return await existing.value
@@ -264,7 +314,11 @@ final class WebsiteFaviconLoader {
         inFlightTasks[host] = task
         let result = await task.value
         inFlightTasks[host] = nil
-        memoryCache[host] = .some(result)
+        if let result {
+            memoryCache[host] = .hit(result)
+        } else {
+            memoryCache[host] = .miss(expiresAt: now().addingTimeInterval(negativeCacheTTL))
+        }
         return result
     }
 }
@@ -327,7 +381,10 @@ struct WebsiteFaviconView: View {
         }
         .accessibilityHidden(true)
         .task(id: pattern) {
-            asset = await loader.loadAsset(forPattern: pattern)
+            asset = loader.cachedAsset(forPattern: pattern)
+            let loaded = await loader.loadAsset(forPattern: pattern)
+            guard !Task.isCancelled else { return }
+            asset = loaded
         }
     }
 }

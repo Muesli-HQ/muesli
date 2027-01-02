@@ -4665,6 +4665,9 @@ public final class MuesliController: NSObject {
                 $0.activeTranscriptCleanupPromptId = TranscriptCleanupPrompts.defaultID
                 $0.postProcessorSystemPrompt = PostProcessorOption.defaultSystemPrompt
             }
+            for index in $0.dictationModes.indices where $0.dictationModes[index].cleanupPromptPresetID == id {
+                $0.dictationModes[index].cleanupPromptPresetID = nil
+            }
         }
         preloadExperimentalTranscriptionFeatures()
     }
@@ -15793,6 +15796,7 @@ public final class MuesliController: NSObject {
         #endif
         dictationModeCoordinator.beginSession(
             enabled: !isDictationTestMode,
+            globalCleanupEnabled: config.enablePostProcessor,
             frontmostBundleID: targetBundleID,
             frontmostPID: targetPID,
             frontmostBundleURL: targetBundleURL,
@@ -16461,16 +16465,99 @@ public final class MuesliController: NSObject {
         if !config.maraudersMapUnlocked { checkMaraudersMapActivation(cleaned) }
 
         if outputMode == .paste, buffersStreamingDictation, !cleaned.isEmpty {
+            let promptContext = capturedDictationContext.map { DictationContextCapture.formatForPrompt($0) }
+            let storageAppContext = capturedDictationContext.map { DictationContextCapture.formatForStorage($0) }
+                ?? capturedDictationCorrectionTargetApp?.appContext
+                ?? ""
+            let formattingRules = capturedDictationFormattingRules
+            let completionLatencyTrace = currentDictationLatencyTrace
+            let streamingLang = streamingLanguage
+            let ppOption = runtimePostProcessorOption()
+            let immediateMode = dictationModeCoordinator.currentResolvedMode
+            let immediateWantsCleanup = !recoveredAfterFailure && canRunTranscriptCleanup(
+                option: ppOption,
+                for: .nemotron35Multilingual,
+                enabledOverride: immediateMode.effectiveCleanupEnabled(globalEnabled: config.enablePostProcessor)
+            )
+            let identity = DictationModelIdentity(
+                backend: BackendOption.nemotron35Multilingual.backend,
+                model: BackendOption.nemotron35Multilingual.model,
+                name: BackendOption.nemotron35Multilingual.label
+            )
             // This completion function is exclusive to the Nemotron 3.5 controller.
             // Pass its identity explicitly to the shared, backend-agnostic paste path.
-            completeDictationPaste(text: cleaned, duration: duration,
-                appContext: capturedDictationCorrectionTargetApp?.appContext ?? "", startedAt: startedAt,
-                formattingRules: capturedDictationFormattingRules,
-                backend: BackendOption.nemotron35Multilingual.backend, bodhanMeasurement: nil,
-                transcriptionModel: DictationModelIdentity(backend: BackendOption.nemotron35Multilingual.backend,
-                    model: BackendOption.nemotron35Multilingual.model, name: BackendOption.nemotron35Multilingual.label),
-                latencyTrace: currentDictationLatencyTrace, recording: recording, recoveredAfterFailure: recoveredAfterFailure,
-                modeContext: dictationModeCoordinator.makePasteContext())
+            if !dictationModeCoordinator.hasPendingURLTask && !immediateWantsCleanup {
+                completeDictationPaste(
+                    text: cleaned,
+                    duration: duration,
+                    appContext: storageAppContext,
+                    startedAt: startedAt,
+                    formattingRules: formattingRules,
+                    backend: BackendOption.nemotron35Multilingual.backend,
+                    bodhanMeasurement: nil,
+                    transcriptionModel: identity,
+                    latencyTrace: completionLatencyTrace,
+                    recording: recording,
+                    recoveredAfterFailure: recoveredAfterFailure,
+                    modeContext: dictationModeCoordinator.makePasteContext(resolved: immediateMode)
+                )
+                return
+            }
+            setState(.transcribing)
+            let transcriptionTaskID = UUID()
+            let task = privateContentTask(session: dictationPrivacy) { [weak self] in
+                guard let self else { return }
+                defer { self.clearInFlightDictationTranscription(id: transcriptionTaskID) }
+                let resolvedMode = await self.dictationModeCoordinator.resolvedModeAwaitingURLIfNeeded()
+                guard !Task.isCancelled, self.isCurrentDictationTranscription(id: transcriptionTaskID) else { return }
+                let modeContext = self.dictationModeCoordinator.makePasteContext(resolved: resolvedMode)
+                let modeCleanupEnabled = !recoveredAfterFailure && self.canRunTranscriptCleanup(
+                    option: ppOption,
+                    for: .nemotron35Multilingual,
+                    enabledOverride: resolvedMode.effectiveCleanupEnabled(globalEnabled: self.config.enablePostProcessor)
+                )
+                var deliveredText = cleaned
+                if modeCleanupEnabled {
+                    await self.configureTranscriptCleanupForRuntime(
+                        option: ppOption,
+                        systemPromptOverride: resolvedMode.effectiveSystemPrompt(config: self.config)
+                    )
+                    guard !Task.isCancelled, self.isCurrentDictationTranscription(id: transcriptionTaskID) else { return }
+                    let result = await self.transcriptionCoordinator.finalizeDictationTranscript(
+                        SpeechTranscriptionResult(text: finalText, segments: []),
+                        backend: .nemotron35Multilingual,
+                        outputLanguage: TranscriptionCoordinator.chineseOutputLanguage(
+                            backend: .nemotron35Multilingual,
+                            whisper: self.config.resolvedWhisperLanguage,
+                            qwen: self.config.resolvedQwen3AsrLanguage,
+                            cohere: self.config.resolvedCohereLanguage,
+                            nemotron: streamingLang
+                        ),
+                        enablePostProcessor: true,
+                        customWords: self.serializedCustomWords(),
+                        appContext: promptContext,
+                        timingRequestID: completionLatencyTrace?.id.uuidString
+                    )
+                    guard !Task.isCancelled, self.isCurrentDictationTranscription(id: transcriptionTaskID) else { return }
+                    let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { deliveredText = trimmed }
+                }
+                self.completeDictationPaste(
+                    text: deliveredText,
+                    duration: duration,
+                    appContext: storageAppContext,
+                    startedAt: startedAt,
+                    formattingRules: formattingRules,
+                    backend: BackendOption.nemotron35Multilingual.backend,
+                    bodhanMeasurement: nil,
+                    transcriptionModel: identity,
+                    latencyTrace: completionLatencyTrace,
+                    recording: recording,
+                    recoveredAfterFailure: recoveredAfterFailure,
+                    modeContext: modeContext
+                )
+            }
+            dictationTranscriptionTask = (transcriptionTaskID, task)
             return
         }
 

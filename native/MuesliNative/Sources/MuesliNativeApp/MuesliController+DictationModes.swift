@@ -3,17 +3,39 @@ import Foundation
 
 @MainActor
 extension MuesliController {
-    /// One-time upgrade from legacy App Formatting rules into per-app Dictation Profiles
-    /// when the user visits Dictation Profiles settings with no profiles yet.
+    /// Merges legacy app formatting rules with app triggers defined in `dictationModes`
+    /// for CLI and Finite Settings parity, deduplicating by `bundleID` with legacy rules winning.
+    static func cliFormattingRules(from config: AppConfig) -> [DictationAppFormattingRule] {
+        var rules = config.dictationAppFormattingRules
+        var seen = Set(rules.map(\.bundleID))
+        for mode in config.dictationModes {
+            for app in mode.apps where seen.insert(app.bundleID).inserted {
+                rules.append(DictationAppFormattingRule(
+                    bundleID: app.bundleID,
+                    appName: app.appName,
+                    formatting: mode.formatting,
+                    templateID: mode.formattingTemplateID
+                ))
+            }
+        }
+        return rules
+    }
+
+    /// One-time upgrade from legacy App Formatting rules into per-app Dictation Profiles.
     func migrateLegacyFormattingRulesToModesIfNeeded() {
-        guard config.dictationModes.isEmpty else { return }
+        guard !config.dictationAppFormattingRules.isEmpty else { return }
+        let existingBundleIDs = Set(config.dictationModes.flatMap { $0.apps.map(\.bundleID) })
         let migrated = DictationModeResolver.migrateLegacyRules(
             config.dictationAppFormattingRules,
             templates: config.dictationFormattingTemplates
-        )
-        guard !migrated.isEmpty else { return }
+        ).filter { mode in
+            guard let bundleID = mode.singleApp?.bundleID else { return false }
+            return !existingBundleIDs.contains(bundleID)
+        }
         updateConfig {
-            $0.dictationModes = migrated
+            if !migrated.isEmpty {
+                $0.dictationModes.append(contentsOf: migrated)
+            }
             $0.dictationAppFormattingRules = []
         }
     }

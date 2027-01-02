@@ -546,16 +546,22 @@ final class StatusBarController: NSObject, NSMenuDelegate, NSMenuItemValidation 
         let presentation = cleanupMenuPresentation(bundleID: bundleID, url: nil)
         cleanupMenuRootItem?.title = presentation.title
 
-        let hasWebsiteCleanupOverride = controller.config.dictationModes.contains {
-            $0.isEnabled && !$0.websites.isEmpty && $0.cleanup != .inherit
+        let hasWebsiteProfiles = controller.config.dictationModes.contains {
+            $0.isEnabled && !$0.websites.isEmpty
         }
-        guard hasWebsiteCleanupOverride,
-              let frontApp,
-              BrowserURLDetector.isBrowser(bundleID: bundleID, bundleURL: frontApp.bundleURL) else {
-            return
-        }
+        guard hasWebsiteProfiles, let frontApp else { return }
+        let cachedBrowser = BrowserURLDetector.cachedIsBrowser(bundleID: bundleID)
+        if cachedBrowser == false { return }
+        let bundleURL = frontApp.bundleURL
         let pid = frontApp.processIdentifier
         cleanupModeProbeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard cachedBrowser == true || BrowserURLDetector.isBrowser(bundleID: bundleID, bundleURL: bundleURL) else {
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    self.cleanupModeProbeTask = nil
+                }
+                return
+            }
             let url = BrowserURLDetector.activeURL(forProcessID: pid)
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.isTrackingMenu else { return }

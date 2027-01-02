@@ -19,7 +19,7 @@ extension MuesliController {
         let encoder = JSONEncoder()
         func contents(_ config: AppConfig) throws -> Data {
             switch id {
-            case "formatting_apps": return try encoder.encode(config.dictationAppFormattingRules)
+            case "formatting_apps": return try encoder.encode(Self.cliFormattingRules(from: config))
             case "formatting_templates": return try encoder.encode(DictationFormattingTemplate.builtIns + config.dictationFormattingTemplates)
             case "quiet_apps": return try encoder.encode(config.autoTypeDisabledApps.sorted())
             default: throw Failure.rejected("Unknown Settings collection.")
@@ -42,17 +42,26 @@ extension MuesliController {
         case "formatting_apps":
             if adding {
                 let name = try await installedAppName()
-                addDictationFormattingApp(bundleID: item, name: name)
+                addOrRevealDictationAppProfile(bundleID: item, appName: name)
+                if config.dictationAppFormattingRules.contains(where: { $0.bundleID == item }) {
+                    updateConfig { $0.dictationAppFormattingRules.removeAll { $0.bundleID == item } }
+                }
             } else {
                 removeDictationFormattingApp(bundleID: item)
             }
         case "formatting_templates":
             if adding {
-                guard let source = request.sourceApp,
-                      let rule = config.dictationAppFormattingRules.first(where: { $0.bundleID == source }) else {
+                guard let source = request.sourceApp else {
                     throw Failure.rejected("Use --from-app with an existing app formatting rule.")
                 }
-                try await saveDictationFormattingTemplate(name: item, from: rule)
+                if let rule = config.dictationAppFormattingRules.first(where: { $0.bundleID == source }) {
+                    try await saveDictationFormattingTemplate(name: item, from: rule)
+                } else if let mode = config.dictationModes.first(where: { $0.singleApp?.bundleID == source })
+                    ?? config.dictationModes.first(where: { $0.apps.contains(where: { $0.bundleID == source }) }) {
+                    try await saveDictationFormattingTemplate(name: item, from: mode)
+                } else {
+                    throw Failure.rejected("Use --from-app with an existing app formatting rule.")
+                }
             } else {
                 guard config.dictationFormattingTemplates.contains(where: { $0.id == item }) else {
                     throw Failure.rejected("Specify a saved template ID from settings get formatting_templates.")

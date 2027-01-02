@@ -42,6 +42,58 @@ struct DictationModesTests {
         #expect(DictationModeWebsiteMatcher.matchSpecificity(pattern: "localhost:3000", against: "http://localhost:3000/app") != nil)
     }
 
+    @Test("Website matcher handles percent-encoded paths, captured URL wildcards, and port specificity")
+    func websiteMatcherRegressions() throws {
+        // %20 in a pasted URL stays percent-encoded (no literal space) and matches encoded child paths.
+        let normalizedEncoded = DictationModeWebsiteMatcher.normalizePattern("https://example.com/my%20docs")
+        #expect(normalizedEncoded == "example.com/my%20docs")
+        #expect(normalizedEncoded?.contains(" ") == false)
+        #expect(DictationModeWebsiteMatcher.matchSpecificity(
+            pattern: "https://example.com/my%20docs",
+            against: "https://example.com/my%20docs/page"
+        ) != nil)
+
+        // Captured browser URLs containing '*' in query/fragment still parse and match host patterns.
+        let captured = "https://mail.google.com/mail/u/0/?q=foo*#inbox*"
+        let parsedCaptured = try #require(DictationModeWebsiteMatcher.parseCapturedURL(captured))
+        #expect(parsedCaptured.host == "mail.google.com")
+        #expect(parsedCaptured.path == "/mail/u/0")
+        #expect(DictationModeWebsiteMatcher.matchSpecificity(pattern: "mail.google.com", against: captured) != nil)
+
+        // Port-specific pattern beats an earlier host-only pattern on the same host.
+        let portSpec = try #require(DictationModeWebsiteMatcher.matchSpecificity(
+            pattern: "localhost:3000",
+            against: "http://localhost:3000/app"
+        ))
+        let hostOnlySpec = try #require(DictationModeWebsiteMatcher.matchSpecificity(
+            pattern: "localhost",
+            against: "http://localhost:3000/app"
+        ))
+        #expect(portSpec.hasPort)
+        #expect(!hostOnlySpec.hasPort)
+        #expect(portSpec > hostOnlySpec)
+
+        let genericLocalhost = DictationMode(
+            id: "localhost-generic",
+            name: "Localhost",
+            websites: [.init(pattern: "localhost")],
+            cleanup: .disabled
+        )
+        let portLocalhost = DictationMode(
+            id: "localhost-3000",
+            name: "Localhost 3000",
+            websites: [.init(pattern: "localhost:3000")],
+            cleanup: .enabled
+        )
+        let onPort3000 = DictationModeResolver.resolve(
+            bundleID: "com.google.Chrome",
+            url: "http://localhost:3000/app",
+            modes: [genericLocalhost, portLocalhost],
+            legacyRules: []
+        )
+        #expect(onPort3000.modeID == "localhost-3000")
+    }
+
     // MARK: - Resolution precedence & helpers
 
     @Test("Resolution prefers most-specific website, then app, then legacy rule, skipping disabled modes")
@@ -157,6 +209,51 @@ struct DictationModesTests {
         #expect(DictationModeResolver.shouldBufferStreaming(bundleID: "com.google.Chrome", isBrowser: true, modes: modes, legacyRules: []))
     }
 
+    @Test("shouldBufferStreaming buffers cleanup-only profiles and inherited prompt overrides when global cleanup is enabled")
+    func streamingBufferingCleanupOnlyAndCustomPrompt() {
+        let cleanupOnlyApp = DictationMode(
+            id: "cleanup-app",
+            name: "Mail",
+            apps: [.init(bundleID: "com.apple.Mail", appName: "Mail")],
+            cleanup: .enabled,
+            formatting: .unchanged
+        )
+        let cleanupOnlySite = DictationMode(
+            id: "cleanup-site",
+            name: "Gmail",
+            websites: [.init(pattern: "mail.google.com")],
+            cleanup: .enabled,
+            formatting: .unchanged
+        )
+        let inheritPromptApp = DictationMode(
+            id: "prompt-app",
+            name: "Notes",
+            apps: [.init(bundleID: "com.apple.Notes", appName: "Notes")],
+            cleanup: .inherit,
+            cleanupPromptPresetID: "custom_email",
+            formatting: .unchanged
+        )
+        let inheritPromptSite = DictationMode(
+            id: "prompt-site",
+            name: "Linear",
+            websites: [.init(pattern: "linear.app")],
+            cleanup: .inherit,
+            cleanupPromptPresetID: "custom_linear",
+            formatting: .unchanged
+        )
+
+        // Cleanup-only profiles buffer streaming even when global cleanup is off.
+        #expect(DictationModeResolver.shouldBufferStreaming(bundleID: "com.apple.Mail", isBrowser: false, modes: [cleanupOnlyApp], legacyRules: []))
+        #expect(DictationModeResolver.shouldBufferStreaming(bundleID: "com.google.Chrome", isBrowser: true, modes: [cleanupOnlySite], legacyRules: []))
+        #expect(!DictationModeResolver.shouldBufferStreaming(bundleID: "com.apple.TextEdit", isBrowser: false, modes: [cleanupOnlySite], legacyRules: []))
+
+        // Inherited cleanup with a custom prompt preset buffers only when global cleanup is enabled.
+        #expect(!DictationModeResolver.shouldBufferStreaming(bundleID: "com.apple.Notes", isBrowser: false, modes: [inheritPromptApp], legacyRules: [], globalCleanupEnabled: false))
+        #expect(DictationModeResolver.shouldBufferStreaming(bundleID: "com.apple.Notes", isBrowser: false, modes: [inheritPromptApp], legacyRules: [], globalCleanupEnabled: true))
+        #expect(!DictationModeResolver.shouldBufferStreaming(bundleID: "com.google.Chrome", isBrowser: true, modes: [inheritPromptSite], legacyRules: [], globalCleanupEnabled: false))
+        #expect(DictationModeResolver.shouldBufferStreaming(bundleID: "com.google.Chrome", isBrowser: true, modes: [inheritPromptSite], legacyRules: [], globalCleanupEnabled: true))
+    }
+
     @Test("Migrates legacy App Formatting rules 1-to-1 into per-app profiles")
     func migratesLegacyRules() {
         let saved = [DictationFormattingTemplate(id: "saved_1", name: "Slack Style", formatting: .init(finalPeriod: .remove))]
@@ -202,6 +299,64 @@ struct DictationModesTests {
         #expect(decoded.dictationModes[0].cleanup == .disabled)
         #expect(decoded.dictationModes[0].apps.count == 1)
         #expect(decoded.dictationModes[0].websites.count == 1)
+    }
+
+    @Test("AppConfig round-trips all dictationModes fields through JSON encoding and decoding")
+    func configRoundTripDictationModes() throws {
+        let mode = DictationMode(
+            id: "mode-roundtrip",
+            name: "Work Slack",
+            isEnabled: false,
+            apps: [.init(bundleID: "com.tinyspeck.slackmacgap", appName: "Slack")],
+            websites: [.init(pattern: "app.slack.com/client")],
+            cleanup: .enabled,
+            cleanupPromptPresetID: "preset_email",
+            formatting: .lowercaseChat,
+            formattingTemplateID: "saved_slack_1"
+        )
+        var config = AppConfig()
+        config.dictationModes = [mode]
+
+        let encoded = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: encoded)
+        #expect(decoded.dictationModes.count == 1)
+        let roundTripped = decoded.dictationModes[0]
+        #expect(roundTripped.id == mode.id)
+        #expect(roundTripped.name == mode.name)
+        #expect(roundTripped.isEnabled == mode.isEnabled)
+        #expect(roundTripped.apps == mode.apps)
+        #expect(roundTripped.websites == mode.websites)
+        #expect(roundTripped.cleanup == mode.cleanup)
+        #expect(roundTripped.cleanupPromptPresetID == mode.cleanupPromptPresetID)
+        #expect(roundTripped.formatting == mode.formatting)
+        #expect(roundTripped.formattingTemplateID == mode.formattingTemplateID)
+    }
+
+    @Test("AppConfig defaults malformed optional dictation mode IDs to nil without dropping the profile")
+    func configLossyDecodingMalformedOptionalIDs() throws {
+        let json = #"""
+        {
+          "dictation_modes": [
+            {
+              "id": "m-bad-ids",
+              "name": "Email",
+              "cleanup": "enabled",
+              "cleanupPromptPresetID": true,
+              "formattingTemplateID": 42,
+              "websites": [{"pattern": "mail.google.com"}]
+            }
+          ]
+        }
+        """#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: json)
+        #expect(decoded.dictationModes.count == 1)
+        let mode = decoded.dictationModes[0]
+        #expect(mode.id == "m-bad-ids")
+        #expect(mode.name == "Email")
+        #expect(mode.cleanup == .enabled)
+        #expect(mode.cleanupPromptPresetID == nil)
+        #expect(mode.formattingTemplateID == nil)
+        #expect(mode.websites == [.init(pattern: "mail.google.com")])
     }
 
     // MARK: - Coordinator & async browser URL capture
@@ -416,6 +571,106 @@ struct DictationModesTests {
 
         let oversized = Data(repeating: 0, count: WebsiteFaviconPolicy.maxBytes + 1)
         #expect(WebsiteFaviconPolicy.decodeAndClassify(oversized) == nil)
+    }
+
+    @Test("Favicon decoder rejects oversized raster dimensions even when compressed PNG fits under maxBytes")
+    func faviconDecodeRejectsOversizedRasterDimensions() throws {
+        let oversizedSide = 2049
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        let oversizedCtx = try #require(CGContext(
+            data: nil,
+            width: oversizedSide,
+            height: oversizedSide,
+            bitsPerComponent: 8,
+            bytesPerRow: oversizedSide,
+            space: graySpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        oversizedCtx.setFillColor(gray: 0.25, alpha: 1.0)
+        oversizedCtx.fill(CGRect(x: 0, y: 0, width: oversizedSide, height: oversizedSide))
+        let oversizedImage = try #require(oversizedCtx.makeImage())
+        let encodedPNG = try #require(NSBitmapImageRep(cgImage: oversizedImage).representation(using: .png, properties: [:]))
+        #expect(encodedPNG.count <= WebsiteFaviconPolicy.maxBytes)
+        #expect(WebsiteFaviconPolicy.decodeAndClassify(encodedPNG) == nil)
+    }
+
+    @Test("Favicon loader expires negative cache entries after negativeCacheTTL and retries")
+    @MainActor
+    func faviconLoaderNegativeCacheTTLExpiresAndRetries() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("muesli-favicon-ttl-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 32 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(srgbRed: 0.2, green: 0.6, blue: 0.3, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        let cgImage = try #require(ctx.makeImage())
+        let png = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
+
+        final class TestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: Date
+            init(_ start: Date) { self.current = start }
+            func now() -> Date {
+                lock.lock()
+                defer { lock.unlock() }
+                return current
+            }
+            func advance(by seconds: TimeInterval) {
+                lock.lock()
+                defer { lock.unlock() }
+                current = current.addingTimeInterval(seconds)
+            }
+        }
+        actor FetchState {
+            var count = 0
+            var shouldSucceed = false
+            func record() { count += 1 }
+            func enableSuccess() { shouldSucceed = true }
+            func snapshot() -> Int { count }
+            func succeeds() -> Bool { shouldSucceed }
+        }
+
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000))
+        let state = FetchState()
+        let loader = WebsiteFaviconLoader(
+            fetchData: { url in
+                await state.record()
+                if await state.succeeds() {
+                    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (png, response)
+                }
+                let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (Data(), response)
+            },
+            cacheDirectory: dir,
+            negativeCacheTTL: 60,
+            now: { clock.now() }
+        )
+
+        #expect(await loader.loadAsset(forPattern: "retry.example") == nil)
+        let afterFirstFailure = await state.snapshot()
+        #expect(afterFirstFailure == 2)
+
+        // Still inside TTL: negative cache suppresses retry.
+        clock.advance(by: 30)
+        #expect(await loader.loadAsset(forPattern: "retry.example") == nil)
+        #expect(await state.snapshot() == afterFirstFailure)
+
+        // Past TTL: loader retries and succeeds.
+        clock.advance(by: 31)
+        await state.enableSuccess()
+        let recovered = await loader.loadAsset(forPattern: "retry.example")
+        #expect(recovered?.backing == .fullBleed)
+        #expect(await state.snapshot() > afterFirstFailure)
     }
 
     @Test("Favicon loader falls back to favicon.ico and caches across memory and disk")
@@ -872,7 +1127,13 @@ struct DictationModesTests {
     func endToEndWebsiteModeOverridesBrowserAppRule() async throws {
         let (directory, database, _, controller, board) = try makeController()
         defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
-        guard let currentBundle = NSRunningApplication.current.bundleIdentifier else { return }
+        // `swift test` runs in an unbundled CLI runner where `NSRunningApplication.current.bundleIdentifier` is nil.
+        let targetApp = try #require(
+            NSRunningApplication.current.bundleIdentifier != nil
+                ? NSRunningApplication.current
+                : NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier != nil && !$0.isTerminated }
+        )
+        let currentBundle = try #require(targetApp.bundleIdentifier)
 
         controller.updateConfig {
             $0.dictationModes = [
@@ -894,7 +1155,7 @@ struct DictationModesTests {
         var pasted = ""
         controller.dictationOutputTestHooks = .init(
             pasteboard: board,
-            targetApplication: { .current },
+            targetApplication: { targetApp },
             dispatchPaste: { _ in
                 pasted = board.string(forType: .string) ?? ""
                 return true
@@ -911,6 +1172,90 @@ struct DictationModesTests {
 
         #expect(pasted == "hey sam ")
         #expect(try database.recentDictations().first?.rawText == "hey sam")
+    }
+
+    @Test("Deleting a custom transcript cleanup prompt clears dangling references on dictation profiles")
+    @MainActor
+    func deletingCleanupPromptClearsProfileReferences() throws {
+        let (directory, _, _, controller, board) = try makeController()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+
+        let deletedID = "custom_deleted_prompt"
+        let keptID = "custom_kept_prompt"
+        controller.updateConfig {
+            $0.customTranscriptCleanupPrompts = [
+                CustomTranscriptCleanupPrompt(id: deletedID, name: "Deleted", prompt: "Delete me."),
+                CustomTranscriptCleanupPrompt(id: keptID, name: "Kept", prompt: "Keep me."),
+            ]
+            $0.dictationModes = [
+                DictationMode(id: "m1", name: "Affected", cleanup: .enabled, cleanupPromptPresetID: deletedID),
+                DictationMode(id: "m2", name: "Unaffected", cleanup: .enabled, cleanupPromptPresetID: keptID),
+                DictationMode(id: "m3", name: "Default", cleanup: .inherit, cleanupPromptPresetID: nil),
+            ]
+        }
+
+        controller.deleteTranscriptCleanupPrompt(id: deletedID)
+
+        #expect(controller.config.customTranscriptCleanupPrompts.map(\.id) == [keptID])
+        #expect(controller.config.dictationModes.first { $0.id == "m1" }?.cleanupPromptPresetID == nil)
+        #expect(controller.config.dictationModes.first { $0.id == "m2" }?.cleanupPromptPresetID == keptID)
+        #expect(controller.config.dictationModes.first { $0.id == "m3" }?.cleanupPromptPresetID == nil)
+    }
+
+    @Test("CLI formatting_apps and formatting_templates --from-app bridge to migrated dictationModes")
+    @MainActor
+    func cliFormattingCollectionsBridgeMigratedModes() async throws {
+        let (directory, _, store, controller, board) = try makeController()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: directory) }
+
+        let appBundleID = "com.apple.TextEdit"
+        controller.updateConfig {
+            $0.dictationAppFormattingRules = [
+                DictationAppFormattingRule(
+                    bundleID: appBundleID,
+                    appName: "TextEdit",
+                    formatting: .lowercaseChat,
+                    templateID: "lowercase_chat"
+                ),
+            ]
+        }
+        controller.migrateLegacyFormattingRulesToModesIfNeeded()
+        #expect(controller.config.dictationAppFormattingRules.isEmpty)
+        #expect(controller.config.dictationModes.count == 1)
+
+        // Keep an unrelated profile to ensure remove only targets the migrated app.
+        let siteResult = controller.addOrRevealDictationWebsiteProfile(rawPattern: "mail.google.com")
+        let siteModeID = try #require(siteResult.mode?.id)
+
+        // `get formatting_apps` exposes the migrated mode as a formatting rule.
+        let getReply = try await controller.handleSettingsRequest(.init(.get, id: "formatting_apps"))
+        let rules = try JSONDecoder().decode([DictationAppFormattingRule].self, from: getReply)
+        let migratedRule = try #require(rules.first { $0.bundleID == appBundleID })
+        #expect(migratedRule.appName == "TextEdit")
+        #expect(migratedRule.formatting == .lowercaseChat)
+        #expect(migratedRule.templateID == "lowercase_chat")
+
+        // `add formatting_templates --from-app` saves a template from the migrated mode and links it.
+        let addTemplateReply = try await controller.handleSettingsRequest(
+            .init(.add, id: "formatting_templates", value: "Migrated Style", sourceApp: appBundleID)
+        )
+        let savedAfterAdd = try store.readSavedSettings()
+        let template = try #require(savedAfterAdd.dictationFormattingTemplates.first { $0.name == "Migrated Style" })
+        #expect(template.formatting == .lowercaseChat)
+        #expect(try JSONDecoder().decode([DictationFormattingTemplate].self, from: addTemplateReply).contains(template))
+        #expect(savedAfterAdd.dictationModes.first { $0.singleApp?.bundleID == appBundleID }?.formattingTemplateID == template.id)
+
+        // Removing the template clears the mode's template reference.
+        _ = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_templates", value: template.id))
+        #expect(try store.readSavedSettings().dictationModes.first { $0.singleApp?.bundleID == appBundleID }?.formattingTemplateID == nil)
+
+        // `remove formatting_apps` removes the migrated app profile without touching other profiles.
+        let removeReply = try await controller.handleSettingsRequest(.init(.remove, id: "formatting_apps", value: appBundleID))
+        let remainingRules = try JSONDecoder().decode([DictationAppFormattingRule].self, from: removeReply)
+        #expect(remainingRules.allSatisfy { $0.bundleID != appBundleID })
+        let savedAfterRemove = try store.readSavedSettings()
+        #expect(savedAfterRemove.dictationModes.allSatisfy { $0.singleApp?.bundleID != appBundleID })
+        #expect(savedAfterRemove.dictationModes.contains { $0.id == siteModeID })
     }
     #endif
 }

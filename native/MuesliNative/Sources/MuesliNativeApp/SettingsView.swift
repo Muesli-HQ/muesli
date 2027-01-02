@@ -147,6 +147,7 @@ struct SettingsView: View {
     @State private var isWaitingForClaudeCodeSignIn = false
     @State private var isShowingClaudeCodeAdvanced = false
     @State private var isShowingSummaryOutputAdvanced = false
+    @State private var revealHostedCleanupSetup = false
     @State private var isEnteringOpenRouterAPIKey = false
     @State private var manualOpenRouterAPIKey = ""
     @State private var pendingDataDestruction: PendingDataDestruction?
@@ -1470,7 +1471,7 @@ struct SettingsView: View {
                     description: "Built into \(appState.selectedBackend.label).",
                     controlWidth: meetingControlWidth
                 ) {
-                    Text("Always on")
+                    Text("On by default")
                         .font(MuesliTheme.body())
                         .foregroundStyle(MuesliTheme.textSecondary)
                 }
@@ -1482,7 +1483,7 @@ struct SettingsView: View {
                 settingsCompactRow("AI transcript cleanup", description: profileCleanupNote) {
                     settingsControl("transcript_cleanup")
                 }
-                if appState.config.enablePostProcessor || profileCleanupCount > 0 {
+                if appState.config.enablePostProcessor || profileCleanupCount > 0 || revealHostedCleanupSetup {
                     Divider().background(MuesliTheme.surfaceBorder)
                     if cleanupModelUsesFixedPrompt {
                         fixedCleanupPromptNotice
@@ -1522,6 +1523,9 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+        .onChange(of: appState.config.enablePostProcessor) { _, on in
+            if on { revealHostedCleanupSetup = false }
         }
     }
 
@@ -2341,7 +2345,12 @@ struct SettingsView: View {
             dictationCleanupSettingsSection
 
             settingsSection("Dictation Profiles", newFeature: .appFormatting) {
-                DictationModesSettingsView(appState: appState, controller: controller)
+                DictationModesSettingsView(
+                    appState: appState,
+                    controller: controller,
+                    isHostedCleanupSetupRevealed: revealHostedCleanupSetup,
+                    onRevealHostedCleanupSetup: { revealHostedCleanupSetup = true }
+                )
             }
             .id(FeatureTourTarget.appFormatting.rawValue)
             .featureTourTarget(.appFormatting)

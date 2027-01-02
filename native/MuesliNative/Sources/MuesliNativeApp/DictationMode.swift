@@ -138,9 +138,9 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
         apps = (try? c.decode(LossyConfigEntries<DictationModeAppTrigger>.self, forKey: .apps).values) ?? []
         websites = (try? c.decode(LossyConfigEntries<DictationModeWebsiteTrigger>.self, forKey: .websites).values) ?? []
         cleanup = (try? c.decodeIfPresent(DictationModeCleanupBehavior.self, forKey: .cleanup)) ?? .inherit
-        cleanupPromptPresetID = try c.decodeIfPresent(String.self, forKey: .cleanupPromptPresetID)
+        cleanupPromptPresetID = try? c.decodeIfPresent(String.self, forKey: .cleanupPromptPresetID)
         formatting = (try? c.decodeIfPresent(DictationAppFormatting.self, forKey: .formatting)) ?? .unchanged
-        formattingTemplateID = try c.decodeIfPresent(String.self, forKey: .formattingTemplateID)
+        formattingTemplateID = try? c.decodeIfPresent(String.self, forKey: .formattingTemplateID)
     }
 }
 
@@ -150,11 +150,13 @@ enum DictationModeWebsiteMatcher {
         let hasPath: Bool
         let pathLength: Int
         let hostLength: Int
+        let hasPort: Bool
 
         static func < (lhs: Self, rhs: Self) -> Bool {
             if lhs.hasPath != rhs.hasPath { return !lhs.hasPath && rhs.hasPath }
             if lhs.pathLength != rhs.pathLength { return lhs.pathLength < rhs.pathLength }
-            return lhs.hostLength < rhs.hostLength
+            if lhs.hostLength != rhs.hostLength { return lhs.hostLength < rhs.hostLength }
+            return !lhs.hasPort && rhs.hasPort
         }
     }
 
@@ -171,10 +173,14 @@ enum DictationModeWebsiteMatcher {
     /// Accepts a hostname, host/path, or pasted HTTP(S) URL.
     /// Rejects wildcards, whitespace, credentials, non-HTTP(S) schemes, and invalid DNS labels.
     static func normalizePattern(_ input: String) -> String? {
-        parse(input)?.canonical
+        parsePattern(input)?.canonical
     }
 
     static func parse(_ input: String) -> ParsedPattern? {
+        parsePattern(input)
+    }
+
+    static func parsePattern(_ input: String) -> ParsedPattern? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains(where: { $0.isWhitespace }),
@@ -193,13 +199,30 @@ enum DictationModeWebsiteMatcher {
         }
 
         guard let host = normalizedHost(rawHost) else { return nil }
-        let path = normalizedPath(components.path)
+        let path = normalizedPath(components.percentEncodedPath)
+        return ParsedPattern(host: host, port: components.port, path: path)
+    }
+
+    static func parseCapturedURL(_ rawURL: String) -> ParsedPattern? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let rawHost = components.host else { return nil }
+
+        if let port = components.port, !(1...65535).contains(port) {
+            return nil
+        }
+
+        guard let host = normalizedHost(rawHost) else { return nil }
+        let path = normalizedPath(components.percentEncodedPath)
         return ParsedPattern(host: host, port: components.port, path: path)
     }
 
     static func matchSpecificity(pattern: String, against rawURL: String) -> MatchSpecificity? {
-        guard let parsedPattern = parse(pattern),
-              let parsedURL = parse(rawURL) else { return nil }
+        guard let parsedPattern = parsePattern(pattern),
+              let parsedURL = parseCapturedURL(rawURL) else { return nil }
         guard parsedURL.host == parsedPattern.host || parsedURL.host.hasSuffix("." + parsedPattern.host) else {
             return nil
         }
@@ -214,7 +237,8 @@ enum DictationModeWebsiteMatcher {
         return MatchSpecificity(
             hasPath: !parsedPattern.path.isEmpty,
             pathLength: parsedPattern.path.count,
-            hostLength: parsedPattern.host.count
+            hostLength: parsedPattern.host.count,
+            hasPort: parsedPattern.port != nil
         )
     }
 
@@ -353,13 +377,23 @@ enum DictationModeResolver {
         bundleID: String?,
         isBrowser: Bool,
         modes: [DictationMode],
-        legacyRules: [DictationAppFormattingRule]
+        legacyRules: [DictationAppFormattingRule],
+        globalCleanupEnabled: Bool = false
     ) -> Bool {
-        if resolve(bundleID: bundleID, url: nil, modes: modes, legacyRules: legacyRules).formatting != .unchanged {
+        let resolved = resolve(bundleID: bundleID, url: nil, modes: modes, legacyRules: legacyRules)
+        if resolved.formatting != .unchanged
+            || resolved.cleanup == .enabled
+            || (globalCleanupEnabled && resolved.cleanup == .inherit && resolved.cleanupPromptPresetID != nil) {
             return true
         }
         if isBrowser,
-           modes.contains(where: { $0.isEnabled && !$0.websites.isEmpty && $0.formatting != .unchanged }) {
+           modes.contains(where: { mode in
+               mode.isEnabled && !mode.websites.isEmpty && (
+                   mode.formatting != .unchanged
+                   || mode.cleanup == .enabled
+                   || (globalCleanupEnabled && mode.cleanup == .inherit && mode.cleanupPromptPresetID != nil)
+               )
+           }) {
             return true
         }
         return false

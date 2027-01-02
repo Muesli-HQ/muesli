@@ -27,22 +27,26 @@ final class DictationModeCoordinator {
     private var sessionID: UUID?
     private var modes: [DictationMode] = []
     private var legacyRules: [DictationAppFormattingRule] = []
+    private var globalCleanupEnabled = false
     private var startingBundleID: String?
     private var startingIsBrowser = false
     private var immediateResolution: ResolvedDictationMode = .none
     private var capturedURL: String?
     private var urlTask: Task<Void, Never>?
 
+    var hasPendingURLTask: Bool { urlTask != nil }
+
     func beginSession(
         sessionID: UUID = UUID(),
         enabled: Bool,
+        globalCleanupEnabled: Bool = false,
         frontmostBundleID: String?,
         frontmostPID: pid_t?,
         frontmostBundleURL: URL?,
         modes: [DictationMode],
         legacyRules: [DictationAppFormattingRule],
         urlOverride: (() -> String?)? = nil,
-        browserCheck: (String?, URL?) -> Bool = BrowserURLDetector.isBrowser,
+        browserCheck: ((String?, URL?) -> Bool)? = nil,
         urlProbe: (@Sendable (pid_t) -> String?)? = nil
     ) {
         reset()
@@ -51,8 +55,8 @@ final class DictationModeCoordinator {
 
         self.modes = modes
         self.legacyRules = legacyRules
+        self.globalCleanupEnabled = globalCleanupEnabled
         startingBundleID = frontmostBundleID
-        startingIsBrowser = browserCheck(frontmostBundleID, frontmostBundleURL)
         immediateResolution = DictationModeResolver.resolve(
             bundleID: frontmostBundleID,
             url: nil,
@@ -61,7 +65,44 @@ final class DictationModeCoordinator {
         )
 
         let hasWebsiteRules = modes.contains { $0.isEnabled && !$0.websites.isEmpty }
-        guard startingIsBrowser && hasWebsiteRules else { return }
+        guard hasWebsiteRules else {
+            startingIsBrowser = false
+            return
+        }
+
+        if let browserCheck {
+            startingIsBrowser = browserCheck(frontmostBundleID, frontmostBundleURL)
+            guard startingIsBrowser else { return }
+        } else {
+            switch BrowserURLDetector.cachedIsBrowser(bundleID: frontmostBundleID) {
+            case .some(false):
+                startingIsBrowser = false
+                return
+            case .some(true):
+                startingIsBrowser = true
+            case nil:
+                startingIsBrowser = false
+                guard urlOverride == nil, let pid = frontmostPID else { return }
+                let probe = urlProbe ?? { BrowserURLDetector.activeURL(forProcessID: $0) }
+                urlTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    guard BrowserURLDetector.isBrowser(bundleID: frontmostBundleID, bundleURL: frontmostBundleURL) else {
+                        await MainActor.run { [weak self] in
+                            guard let self, !Task.isCancelled, self.sessionID == sessionID else { return }
+                            self.urlTask = nil
+                        }
+                        return
+                    }
+                    let url = probe(pid)
+                    await MainActor.run { [weak self] in
+                        guard let self, !Task.isCancelled, self.sessionID == sessionID else { return }
+                        self.startingIsBrowser = true
+                        self.capturedURL = url
+                        self.urlTask = nil
+                    }
+                }
+                return
+            }
+        }
 
         if let urlOverride {
             capturedURL = urlOverride()
@@ -96,7 +137,8 @@ final class DictationModeCoordinator {
             bundleID: startingBundleID,
             isBrowser: startingIsBrowser,
             modes: modes,
-            legacyRules: legacyRules
+            legacyRules: legacyRules,
+            globalCleanupEnabled: globalCleanupEnabled
         )
     }
 
@@ -122,6 +164,7 @@ final class DictationModeCoordinator {
         sessionID = nil
         modes = []
         legacyRules = []
+        globalCleanupEnabled = false
         startingBundleID = nil
         startingIsBrowser = false
         immediateResolution = .none

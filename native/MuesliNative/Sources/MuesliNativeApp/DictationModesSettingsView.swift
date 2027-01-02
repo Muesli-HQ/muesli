@@ -5,6 +5,8 @@ import MuesliCore
 struct DictationModesSettingsView: View {
     let appState: AppState
     let controller: MuesliController
+    var isHostedCleanupSetupRevealed: Bool = false
+    var onRevealHostedCleanupSetup: (() -> Void)? = nil
     @State private var usage: [InsightsUsage] = []
     @State private var loadFailed = false
     @State private var expandedModeID: String?
@@ -351,6 +353,10 @@ struct DictationModesSettingsView: View {
                     MuesliSettingControl(controller: controller, id: "dictation_mode_prompt_" + mode.id)
                 }
             }
+            if appState.dictationProvider.isHosted
+                && mode.cleanup.effectiveEnabled(globalEnabled: appState.config.enablePostProcessor) {
+                SettingsNote("Applies if hosted dictation falls back to a local model.", tone: .helper)
+            }
         case .builtInASR:
             SettingsRow(label: "AI cleanup", controlWidth: nil) {
                 MuesliSettingControl(controller: controller, id: "dictation_mode_cleanup_" + mode.id)
@@ -374,9 +380,9 @@ struct DictationModesSettingsView: View {
         case .needsHostedSetup(let provider):
             SettingsRow(label: "AI cleanup") {
                 HStack(spacing: 8) {
-                    if !appState.config.enablePostProcessor {
+                    if !appState.config.enablePostProcessor && !isHostedCleanupSetupRevealed {
                         compactRedirectButton("Set up \(provider)", systemImage: "arrow.up") {
-                            controller.setPostProcessorEnabled(true)
+                            onRevealHostedCleanupSetup?()
                         }
                     } else {
                         Text("Finish \(provider) setup above")
