@@ -18,7 +18,7 @@ enum NewFeature: String, CaseIterable {
     static func setting(_ id: String) -> Self? {
         if id == "buffered_live_dictation" { return .liveDictation }
         if id.hasPrefix("cotypist_") { return .autoType }
-        if id.hasPrefix("dictation_format_") { return .appFormatting }
+        if id.hasPrefix("dictation_format_") || id.hasPrefix("dictation_mode_") { return .appFormatting }
         return nil
     }
 }

@@ -2712,6 +2712,7 @@ struct AppConfig: Codable, Equatable {
     var postProcessorCustomLLMModel: String = ""
     var activeTranscriptCleanupPromptId: String = TranscriptCleanupPrompts.defaultID
     var customTranscriptCleanupPrompts: [CustomTranscriptCleanupPrompt] = []
+    var dictationModes: [DictationMode] = []
     var dictationAppFormattingRules: [DictationAppFormattingRule] = []
     var dictationFormattingTemplates: [DictationFormattingTemplate] = []
     var dictationFormattingSetupDismissed: Bool = false
@@ -2929,6 +2930,7 @@ struct AppConfig: Codable, Equatable {
         case postProcessorCustomLLMModel = "post_processor_custom_llm_model"
         case activeTranscriptCleanupPromptId = "active_transcript_cleanup_prompt_id"
         case customTranscriptCleanupPrompts = "custom_transcript_cleanup_prompts"
+        case dictationModes = "dictation_modes"
         case dictationAppFormattingRules = "dictation_app_formatting_rules"
         case dictationFormattingTemplates = "dictation_formatting_templates"
         case dictationFormattingSetupDismissed = "dictation_formatting_setup_dismissed"
@@ -3328,6 +3330,7 @@ struct AppConfig: Codable, Equatable {
         postProcessorOllamaModel = (try? c.decode(String.self, forKey: .postProcessorOllamaModel)) ?? defaults.postProcessorOllamaModel
         postProcessorLMStudioModel = (try? c.decode(String.self, forKey: .postProcessorLMStudioModel)) ?? defaults.postProcessorLMStudioModel
         postProcessorCustomLLMModel = (try? c.decode(String.self, forKey: .postProcessorCustomLLMModel)) ?? defaults.postProcessorCustomLLMModel
+        dictationModes = (try? c.decode(LossyConfigEntries<DictationMode>.self, forKey: .dictationModes).values) ?? []
         dictationAppFormattingRules = (try? c.decode(LossyConfigEntries<DictationAppFormattingRule>.self, forKey: .dictationAppFormattingRules).values) ?? []
         dictationFormattingTemplates = (try? c.decode(LossyConfigEntries<DictationFormattingTemplate>.self, forKey: .dictationFormattingTemplates).values) ?? []
         dictationFormattingSetupDismissed = (try? c.decode(Bool.self, forKey: .dictationFormattingSetupDismissed)) ?? false

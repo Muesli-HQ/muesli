@@ -319,22 +319,110 @@ extension MuesliController {
             }
         }
 
+        // Per-profile cleanup/formatting controls are voice eligible; prompt preset selection is manual-only.
+        // Profile identities and triggers stay behind one static discovery group.
+        for mode in config.dictationModes {
+            let modeID = mode.id
+            let displayName = mode.displayName
+            let discovery = MuesliSetting.Discovery(id: "dictation_modes", label: "Dictation profiles")
+            let unavailable: (String) -> String? = { _ in
+                self.config.dictationModes.contains { $0.id == modeID } ? nil : "This dictation profile was removed."
+            }
+            add("dictation_mode_cleanup_" + modeID, "AI cleanup in " + displayName,
+                [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],
+                read: { cfg in
+                    guard let current = cfg.dictationModes.first(where: { $0.id == modeID }) else { return "off" }
+                    let globalOn = (self.selectedDictationProvider == .local && self.selectedBackend.isMuesliProASR)
+                        || cfg.enablePostProcessor
+                    return current.cleanup.effectiveEnabled(globalEnabled: globalOn) ? "on" : "off"
+                },
+                discovery: discovery, unavailable: { value in
+                    if let reason = unavailable(value) { return reason }
+                    guard value == "on" else { return nil }
+                    switch self.dictationModeCleanupAvailability(availability: availability) {
+                    case .ready, .builtInASR:
+                        return nil
+                    case .needsLocalModelDownload:
+                        return "Download a compatible cleanup model in Models first."
+                    case .needsHostedSetup(let provider):
+                        return "Finish setting up \(provider) in Dictation Cleanup first."
+                    }
+                }) { value in
+                    try self.setDictationModeCleanup(modeID: modeID, enabled: value == "on")
+                }
+            let promptChoices = [Choice(id: "inherit", label: "Default preset")]
+                + TranscriptCleanupPrompts.presets(custom: config.customTranscriptCleanupPrompts).map { Choice(id: $0.id, label: $0.name) }
+            add("dictation_mode_prompt_" + modeID, "Cleanup preset in " + displayName,
+                promptChoices,
+                read: { $0.dictationModes.first { $0.id == modeID }?.cleanupPromptPresetID ?? "inherit" },
+                discovery: discovery,
+                voiceRestriction: "Prompt settings can only be changed manually in Settings.",
+                unavailable: { value in
+                    if let reason = unavailable(value) { return reason }
+                    guard value != "inherit" else { return nil }
+                    return self.dictationModeCleanupAvailability(availability: availability) == .ready
+                        ? nil : "Set up a cleanup model first."
+                }) { value in
+                    self.updateDictationMode(id: modeID) { $0.cleanupPromptPresetID = (value == "inherit" ? nil : value) }
+                }
+            let templates = DictationFormattingTemplate.builtIns + config.dictationFormattingTemplates
+            add("dictation_mode_format_preset_" + modeID, "Formatting in " + displayName,
+                templates.map { .init(id: $0.id, label: $0.name) },
+                read: { config in
+                    guard let current = config.dictationModes.first(where: { $0.id == modeID }) else { return "unchanged" }
+                    let proxyRule = DictationAppFormattingRule(
+                        bundleID: current.id,
+                        appName: current.displayName,
+                        formatting: current.formatting,
+                        templateID: current.formattingTemplateID
+                    )
+                    return DictationFormattingTemplate.selected(for: proxyRule, saved: config.dictationFormattingTemplates)?.id ?? "Custom"
+                },
+                discovery: discovery, unavailable: { value in
+                    if let reason = unavailable(value) { return reason }
+                    return (DictationFormattingTemplate.builtIns + self.config.dictationFormattingTemplates)
+                        .contains(where: { $0.id == value }) ? nil : "This template was removed."
+                }) { value in
+                    self.applyFormattingTemplateToDictationMode(modeID: modeID, templateID: value)
+                }
+            add("dictation_mode_format_case_" + modeID, "Capitalization in " + displayName,
+                DictationAppFormatting.LetterCase.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+                read: { $0.dictationModes.first { $0.id == modeID }?.formatting.letterCase.rawValue ?? "unchanged" },
+                discovery: discovery, unavailable: unavailable) { value in
+                    guard let option = DictationAppFormatting.LetterCase(rawValue: value) else { return }
+                    self.updateDictationMode(id: modeID) {
+                        $0.formatting.letterCase = option
+                        $0.formattingTemplateID = nil
+                    }
+                }
+            add("dictation_mode_format_period_" + modeID, "Final period in " + displayName,
+                DictationAppFormatting.FinalPeriod.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+                read: { $0.dictationModes.first { $0.id == modeID }?.formatting.finalPeriod.rawValue ?? "keep" },
+                discovery: discovery, unavailable: unavailable) { value in
+                    guard let option = DictationAppFormatting.FinalPeriod(rawValue: value) else { return }
+                    self.updateDictationMode(id: modeID) {
+                        $0.formatting.finalPeriod = option
+                        $0.formattingTemplateID = nil
+                    }
+                }
+        }
+
         // Per-app formatting is mechanical, so these controls are voice eligible.
         // App identities remain behind one static discovery group.
-        for rule in config.dictationAppFormattingRules {
+        for rule in Self.cliFormattingRules(from: config) {
             let bundleID = rule.bundleID
             let discovery = MuesliSetting.Discovery(id: "dictation_app_formatting", label: "Dictation formatting by app")
             let unavailable: (String) -> String? = { _ in
-                self.config.dictationAppFormattingRules.contains { $0.bundleID == bundleID }
+                Self.cliFormattingRules(from: self.config).contains { $0.bundleID == bundleID }
                     ? nil : "This app rule was removed."
             }
             let templates = DictationFormattingTemplate.builtIns + config.dictationFormattingTemplates
             add("dictation_format_preset_" + bundleID, "Template for " + rule.appName,
                 templates.map { .init(id: $0.id, label: $0.name) },
-                read: { config in
-                    guard let rule = config.dictationAppFormattingRules.first(where: { $0.bundleID == bundleID }) else { return "unchanged" }
+                read: { cfg in
+                    guard let rule = Self.cliFormattingRules(from: cfg).first(where: { $0.bundleID == bundleID }) else { return "unchanged" }
                     // A customized combination is a read-only menu placeholder, not another template.
-                    return DictationFormattingTemplate.selected(for: rule, saved: config.dictationFormattingTemplates)?.id ?? "Custom"
+                    return DictationFormattingTemplate.selected(for: rule, saved: cfg.dictationFormattingTemplates)?.id ?? "Custom"
                 },
                 discovery: discovery, unavailable: { value in
                     if let reason = unavailable(value) { return reason }
@@ -345,14 +433,14 @@ extension MuesliController {
                 }
             add("dictation_format_case_" + bundleID, "Capitalization in " + rule.appName,
                 DictationAppFormatting.LetterCase.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
-                read: { $0.dictationAppFormattingRules.first { $0.bundleID == bundleID }?.formatting.letterCase.rawValue ?? "unchanged" },
+                read: { Self.cliFormattingRules(from: $0).first { $0.bundleID == bundleID }?.formatting.letterCase.rawValue ?? "unchanged" },
                 discovery: discovery, unavailable: unavailable) { value in
                     guard let option = DictationAppFormatting.LetterCase(rawValue: value) else { return }
                     self.updateDictationFormatting(bundleID: bundleID) { $0.letterCase = option }
                 }
             add("dictation_format_period_" + bundleID, "Final period in " + rule.appName,
                 DictationAppFormatting.FinalPeriod.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
-                read: { $0.dictationAppFormattingRules.first { $0.bundleID == bundleID }?.formatting.finalPeriod.rawValue ?? "keep" },
+                read: { Self.cliFormattingRules(from: $0).first { $0.bundleID == bundleID }?.formatting.finalPeriod.rawValue ?? "keep" },
                 discovery: discovery, unavailable: unavailable) { value in
                     guard let option = DictationAppFormatting.FinalPeriod(rawValue: value) else { return }
                     self.updateDictationFormatting(bundleID: bundleID) { $0.finalPeriod = option }
