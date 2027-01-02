@@ -39,15 +39,15 @@ Speech recognition runs on your Mac by default. Hosted transcription and AI feat
 
 ## Features
 
-- **Dictation anywhere** — Hold a hotkey, double-tap for hands-free recording, or use Press to toggle (including while a meeting is recording). Text is pasted at your cursor, with optional filler removal and cleanup.
-- **Dictation audio retention & recovery** — Optionally keep long dictation recordings for playback and re-transcription (`Retranscribe with…`), and recover failed dictations locally without losing captured audio.
-- **Custom vocabulary and dictionary** — Add preferred spellings, aliases, and spoken shortcuts (phrase expansions). Import and export your dictionary as JSON for reuse in the app and CLI.
-- **Meeting transcription** — Capture microphone and system audio with speaker labels, enable live captions, batch-import multiple MP3/MP4/M4A/WAV files as separate meetings, or re-transcribe saved meetings with any downloaded model (including Muesli Pro ASR and Muesli Lite).
+- **Dictation anywhere** — Hold a hotkey, double-tap for hands-free recording, or use Press to toggle (including while a meeting is recording). Text is pasted at your cursor, with optional [filler removal and cleanup](https://muesli.works/blog/dictation-cleanup-models/).
+- **[Dictation audio retention & recovery](https://muesli.works/blog/recover-lost-dictation-mac/)** — Optionally keep long dictation recordings for playback and re-transcription (`Retranscribe with…`), and recover failed dictations locally without losing captured audio.
+- **[Custom vocabulary and dictionary](https://muesli.works/blog/dictation-dictionary-mac-iphone/)** — Add preferred spellings, aliases, and spoken shortcuts (phrase expansions). Import and export your dictionary as JSON for reuse in the app and CLI.
+- **Meeting transcription** — Capture microphone and system audio with speaker labels, enable live captions, batch-import [MP3/MP4/M4A/WAV files](https://muesli.works/blog/transcribe-audio-file-mac/) as separate meetings, or re-transcribe saved meetings with any downloaded model (including Muesli Pro ASR and Muesli Lite).
 - **Automatic speaker identification (Meeting Context)** — Opt in under **Settings → Meetings** to match speakers with names from your call window, Calendar, and Contacts, and click any speaker label to rename, revert, or link to **People**.
-- **Meeting video recording** — Record a selected window or display with meeting audio and play it back locally. Requires macOS Screen Recording and Microphone permissions; obtain permission from meeting participants before recording. See [meeting screen recording](docs/meeting-screen-recording.md).
-- **Vidshot (experimental)** — Record a selected window or screen region with microphone narration and annotations, then play or export locally. Enable it in Experimental settings. See [Vidshot](docs/feedback-capture.md).
-- **Meeting notes** — Use templates, paste and resize images directly in notes, re-summarize with another model, and export notes, transcripts, and answers as Markdown or PDF.
-- **Ask Meetings & Chat** — Chat with your meeting notes and transcripts beneath a saved meeting or from Chat. Use `@` to attach saved meetings, ask Chat to change app settings, import MCP servers from Codex or Claude Code (`@mention` a server per message), and open cited passages to check sources.
+- **[Meeting video recording](https://muesli.works/blog/record-meeting-screen-mac/)** — Record a selected window or display with meeting audio and play it back locally. Requires macOS Screen Recording and Microphone permissions; obtain permission from meeting participants before recording.
+- **Vidshot (experimental)** — Record a selected window or screen region with microphone narration and annotations, then play or export locally. Enable it in Experimental settings. [Show a coding agent how to reproduce a bug](https://muesli.works/blog/vidshot-bug-report-mac/).
+- **Meeting notes** — Use templates, paste and resize images directly in notes, re-summarize with another model, and export notes, transcripts, and answers as Markdown or PDF. You can also [import your Granola history](https://muesli.works/blog/import-granola-notes/).
+- **Ask Meetings & Chat** — Chat with your meeting notes and transcripts beneath a saved meeting or from Chat. Use `@` to attach saved meetings, ask Chat to change app settings, import MCP servers from Codex or Claude Code (`@mention` a server per message), and [check answers against the original transcript](https://muesli.works/blog/ask-meeting-transcripts-mac/).
 - **Your choice of AI** — Generate summaries with OpenAI or Anthropic API keys, OpenRouter, ChatGPT sign-in, Claude Code, Ollama, LM Studio, or a custom endpoint. Hosted providers receive the transcript for the requested task.
 - **Multilingual speech** — Choose among Parakeet, Nemotron, Whisper, Qwen3 ASR, SenseVoice, Cohere Transcribe 2 and Nano, Bodhan, Phonon-2.5, TinyASR, MedASR, and Apple Speech, and search the library by language or dialect. Bodhan Flex offers Native, Mixed, and Romanized output for Indic languages and English.
 - **Calendar and meeting detection** — Show upcoming events from macOS Calendar accounts, join meetings or open invite links from the menu bar, and optionally detect active meeting apps.
@@ -59,10 +59,10 @@ Speech recognition runs on your Mac by default. Hosted transcription and AI feat
 
 Opt in under **Settings → Experimental**; availability depends on your build and model setup.
 
-- **[Time Turner](docs/visual-memory.md)** — Search local screen history by text, app, and date, generate source-linked daily recaps with Timeline to-dos, exclude domains from capture, and query history through `muesli-cli time-turner`.
+- **[Time Turner](https://muesli.works/blog/time-turner-local-screen-history/)** — Search local screen history by text, app, and date, generate source-linked daily recaps with Timeline to-dos, exclude domains from capture, and query history through `muesli-cli time-turner`.
 - **Computer Use voice commands** — Control apps, browsers, and supported muesli settings with on-device Gemma on macOS 15+ or a connected ChatGPT account; AI prompt settings remain manual-only.
 - **Quill voice writing** — Rewrite selected text, create text at the cursor, or ask a question using a local or hosted model.
-- **AutoType typeahead** — Enable AutoType in Settings for on-device inline writing suggestions through the muesli input source (`Tab` accepts a suggestion; `⌥→` accepts one word). Off by default.
+- **[AutoType typeahead](https://muesli.works/blog/offline-autocomplete-mac/)** — Enable AutoType in Settings for on-device inline writing suggestions through the muesli input source (`Tab` accepts a suggestion; `⌥→` accepts one word). Off by default.
 
 ---
 
@@ -129,7 +129,7 @@ muesli-cli meetings get 42 # Replace 42 with an ID from the list
 muesli-cli transcribe interview.m4a --format json
 ```
 
-To configure the running app, use its bundled CLI. For example, `muesli-cli settings set dictation_activation_delay_ms 350` updates the delay in Shortcuts. Use `settings list --filter "activation delay"` to find related controls and `settings set --help` for examples. Edit credentials in native Settings. [Settings and Shortcuts CLI guide](skills/muesli-agent/references/cli-contract.md#settings-and-shortcuts)
+To configure the running app, use its bundled CLI. For example, `muesli-cli settings set dictation_activation_delay_ms 350` [changes how long you hold the dictation key](https://muesli.works/blog/dictation-hotkey-delay-mac/). Use `settings list --filter "activation delay"` to find related controls and `settings set --help` for examples. Edit credentials in native Settings. [Settings and Shortcuts CLI guide](skills/muesli-agent/references/cli-contract.md#settings-and-shortcuts)
 
 All transcription models in the app are also available through `transcribe --model`, including `apple-speech` (macOS 26 and compatible hardware), `muesli-pro`, `muesli-lite`, `cohere-transcribe`, `cohere-transcribe-nano`, `bodhan-core`, `bodhan-core-int8`, `bodhan-flex`, `bodhan-flex-int8`, `tinyasr`, `gemma4-e2b`, and `gemma4-e4b` (macOS 15+). The FluidAudio catalog also exposes `fluid-speech-pro`, `nemotron-unified`, `nemotron-3.5-transcribe-lite`, `bark-3.0-clean`, `canary-1b-v2`, `lfm3-audio-2b`. Use `--tinyasr-pack <id> --tinyasr-language <code|auto>` with TinyASR to choose a regional pack or language, `--canary-pair cs-en` with Canary for Czech-to-English translation, or `--diarize` with Transcribe Lite for speaker labels. Use `muesli-cli transcribe --help` for the full list. Downloads reuse the app’s model caches; Apple manages its own language assets. Apple Speech uses the system language, Cohere defaults to automatic language detection, and Bodhan defaults to Hindi. Gemma retains its experimental status.
 
@@ -158,11 +158,11 @@ muesli-cli transcribe interview.m4a --dictionary dictionary.json
 
 Choose and download models in the **Models** tab. English defaults to Parakeet Unified; multilingual options include Parakeet v3 and the families below. See [model language support](docs/model-language-support.md) for the full language matrix.
 
-For English medical dictation, pair **MedASR** in **Models → Dictation** with **MedGemma 2 E4B** in **Models → Cleanup** and enable **AI transcript cleanup** in **Settings → Dictations**.
+For [English medical dictation](https://muesli.works/blog/medical-dictation-mac-medasr/), pair **MedASR** in **Models → Dictation** with **MedGemma 2 E4B** in **Models → Cleanup** and enable **AI transcript cleanup** in **Settings → Dictations**.
 
 | Model family | Options | Approximate download |
 |---|---|---|
-| Muesli Pro ASR | One-pass English dictation, cleanup, and final meeting transcription with key-term and app context; Muesli Pro (8-bit) or Muesli Lite (4-bit); macOS 15+ | 2.1 GB / 1.2 GB |
+| Muesli Pro ASR | [One-pass English dictation](https://muesli.works/blog/one-pass-dictation-mac/), cleanup, and final meeting transcription with key-term and app context; Muesli Pro (8-bit) or Muesli Lite (4-bit); macOS 15+ | 2.1 GB / 1.2 GB |
 | Cohere Transcribe 2 (2B / Nano 450M) | Multilingual transcription (14 languages, auto-detect, word timestamps) | 2.2 GB / 480 MB |
 | Parakeet | Unified, v2, v3, Redux, and Realtime EOU | 220–565 MB |
 | Phonon-2.5 | Compact multilingual transcription in 25 languages; macOS 15+ | 290 MB |
@@ -173,7 +173,7 @@ For English medical dictation, pair **MedASR** in **Models → Dictation** with 
 | Fluid Speech Pro (Clean) | Dictation in 25 languages with fewer fillers and repetitions | 806 MB |
 | Bark 3.0 Clean | English dictation with fewer fillers and false starts | 447 MB |
 | Canary 1B v2 | Transcription in 25 languages and translation to and from English | 570 MB |
-| [TinyASR](docs/model-language-support.md) | Telegram's compact offline ASR — native streaming dictation, live captions, and meeting transcripts across 75 languages in 38 regional INT4 packs | ~35–44 MB |
+| [TinyASR](https://muesli.works/blog/tinyasr-offline-dictation-mac/) | Telegram's compact offline ASR — native streaming dictation, live captions, and meeting transcripts across 75 languages in 38 regional INT4 packs | ~35–44 MB |
 | MedASR | English medical dictation from Google (HAI-DEF terms) | 212 MB |
 | SenseVoice Small | Multilingual transcription | 240 MB |
 | Qwen3 ASR | Multilingual transcription | 1.3 GB |
@@ -185,7 +185,7 @@ For English medical dictation, pair **MedASR** in **Models → Dictation** with 
 | Muesli Pro Cleanup | English-only fine-tuned LFM3, Qwen 3.5, or Gemma 4 with app and screen context | 1.86 GB / 2.02 GB / 2.6 GB |
 | AutoType | Qwen 3.5 0.8B base (default), Qwen 3.5 2B base, or Gemma 4 E2B base; 4-bit | 424 MB / 1.06 GB / 3.6 GB |
 
-Download sizes are storage estimates, not RAM requirements. Native Apple Silicon **Metal** engines accelerate Bodhan, Cleanup Lite, Pro Cleanup, and Pro Cleanup LFM3; on macOS 26+, Muesli Pro ASR, Muesli Lite, and Cohere Transcribe 2 use native **Metal 4** with lower memory usage and speculative prompt-lookup decoding. Verified dictation and cleanup model updates are delivered over the air in **Models**.
+Download sizes are storage estimates, not RAM requirements. Native Apple Silicon **Metal** engines accelerate Bodhan, Cleanup Lite, Pro Cleanup, and Pro Cleanup LFM3; on macOS 26+, Muesli Pro ASR, Muesli Lite, and Cohere Transcribe 2 use native **[Metal 4](https://muesli.works/blog/metal-4-dictation-apple-silicon/)** with lower memory usage and speculative prompt-lookup decoding. You can [update dictation and cleanup models](https://muesli.works/blog/update-dictation-cleanup-models-mac/) independently of the app in **Models**.
 
 Gemma uses MLX Swift LM with a native Swift/MLX audio encoder and optional multi-token prediction (~190 MB per family; cannot be selected for transcription and cleanup simultaneously). Live transcription is off by default; enable it under **Settings → Meetings → Transcription** using Apple Speech, Nemotron 3.5 Multilingual, Parakeet Realtime EOU, or TinyASR (when selected as the meeting model).
 
@@ -206,7 +206,7 @@ Onboarding guides you through the macOS permissions needed for the features you 
 | Camera activity detection | Recognize webcam activation for optional meeting detection |
 | Calendar (optional) | Show upcoming meetings and reminders |
 
-For calendars, add Google, Exchange, or other accounts in **System Settings → Internet Accounts** with Calendars enabled. Grant Muesli Calendar access, then choose calendars under **Settings → Meetings → Calendars**. Muesli uses macOS Calendar through EventKit; direct Google Calendar sign-in is not available. Hiding a calendar in Muesli does not delete its events. See [calendar menu behaviour and links from the invite](docs/calendar-menu.md).
+For calendars, add Google, Exchange, or other accounts in **System Settings → Internet Accounts** with Calendars enabled. Grant Muesli Calendar access, then choose calendars under **Settings → Meetings → Calendars**. Muesli uses macOS Calendar through EventKit; direct Google Calendar sign-in is not available. Hiding a calendar in Muesli does not delete its events. See [how to join a meeting and open the agenda from the menu bar](https://muesli.works/blog/calendar-meetings-mac-menu-bar/).
 
 See [Help and troubleshooting](https://muesli.works/help) for setup and permission issues.
 
@@ -303,7 +303,7 @@ Muesli has been possible because of the generosity of companies such as:
 - [Best dictation apps for Mac](https://muesli.works/best-dictation-apps-mac) — a practical comparison of Mac dictation tools.
 - [Offline dictation for Mac](https://muesli.works/offline-dictation-mac) — why local-first voice typing matters.
 - [Local meeting transcription for Mac](https://muesli.works/local-meeting-transcription-mac) — meeting notes without adding a bot.
-- [Use Muesli meeting notes in ChatGPT and Codex](https://muesli.works/blog/muesli-chatgpt-codex-plugin/) — install the plugin and turn transcripts into notes and implementation plans.
+- [muesli models on Hugging Face](https://muesli.works/blog/muesli-models-hugging-face/) · Download cleanup models and Apple Silicon ports.
 - [Hinglish and Indic language meeting notes on Mac](https://muesli.works/blog/hinglish-indic-meeting-notes-mac/) — capture and review multilingual conversations with Muesli.
 - [Hinglish dictation on Mac](https://muesli.works/blog/hinglish-dictation-mac/) — Hindi-English voice typing with Muesli.
 - [Bodhan Indic speech-to-text on Mac](https://muesli.works/blog/bodhan-indic-transcription-mac/) — Bodhan Core and Flex for multilingual dictation and transcription.
