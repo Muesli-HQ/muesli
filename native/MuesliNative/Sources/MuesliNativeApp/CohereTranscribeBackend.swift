@@ -367,11 +367,12 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
         }
     }
 
+    var dictationSlot: DictationModelSlot {
+        DictationModelSlot.slot(id: rawValue)!
+    }
+
     var metalRepository: String {
-        switch self {
-        case .standard: return "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4"
-        case .nano: return "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4"
-        }
+        dictationSlot.bundled.repo
     }
 
     var metalCacheFolderName: String {
@@ -382,10 +383,7 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
     }
 
     var metalRevision: String {
-        switch self {
-        case .standard: return "28653b354d35fb964ddb6d894d9990d6422f0dc0"
-        case .nano: return "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8"
-        }
+        dictationSlot.bundled.revision
     }
 
     static func resolved(_ rawValue: String?) -> CohereTranscribeModel {
@@ -420,12 +418,7 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
     }
 
     func metalPlan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
-        let files = [
-            "weights.bin",
-            "index.json",
-            "vocab.json",
-            "alignment.json",
-        ]
+        let files = dictationSlot.bundled.files.map(\.path)
         return ManagedASRModelPlan(
             modelID: metalCacheFolderName,
             repository: metalRepository,
@@ -434,6 +427,20 @@ enum CohereTranscribeModel: String, CaseIterable, Sendable {
             selections: [.init(includedPaths: Set(files))],
             requiredArtifactAlternatives: files.map { [$0] }
         )
+    }
+
+    func isMetalAvailableLocally(
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let metalDir = metalPlan(modelsRoot: modelsRoot).cacheDirectory
+        return metalPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+            || DictationModelInstallation.installedRelease(
+                for: dictationSlot,
+                in: metalDir,
+                includeLegacyMLX: false,
+                fileManager: fileManager
+            ) != nil
     }
 
     func plan(modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot()) -> ManagedASRModelPlan {
@@ -610,39 +617,135 @@ enum CohereTranscribeModelStore {
             return isMetalBundle(at: dir, fileManager: fileManager)
                 || isMLXBundle(at: dir, fileManager: fileManager)
         }
-        if plan(for: model, modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
-            return true
-        }
         if CohereTranscribeModel.prefersMetal4Runtime {
+            if model.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager) {
+                return true
+            }
             return model.mlxPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
         }
-        return false
+        return model.mlxPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager)
+    }
+
+    private static let metalCommitLock = NSLock()
+
+    static func prepareFreshMetalStagingIfNeeded(
+        for model: CohereTranscribeModel,
+        release: DictationModelRelease,
+        slot: DictationModelSlot,
+        modelsRoot: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL? {
+        metalCommitLock.lock()
+        defer { metalCommitLock.unlock() }
+        if model.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager)
+            || model.mlxPlan(modelsRoot: modelsRoot).isAvailableLocally(fileManager: fileManager) {
+            return nil
+        }
+        return try DictationModelInstallation.prepareStaging(
+            for: release,
+            liveDirectory: slot.liveDirectory(modelsRoot: modelsRoot),
+            installed: nil,
+            fileManager: fileManager
+        )
+    }
+
+    static func commitMetalReleaseIfNeeded(
+        _ release: DictationModelRelease,
+        slot: DictationModelSlot,
+        staging: URL,
+        liveDirectory: URL,
+        fileManager: FileManager = .default
+    ) throws {
+        metalCommitLock.lock()
+        defer { metalCommitLock.unlock() }
+        if DictationModelInstallation.installedRelease(
+            for: slot,
+            in: liveDirectory,
+            includeLegacyMLX: false,
+            fileManager: fileManager
+        ) != nil {
+            try? fileManager.removeItem(at: staging)
+            return
+        }
+        try DictationModelInstallation.commit(
+            release,
+            staging: staging,
+            liveDirectory: liveDirectory,
+            fileManager: fileManager
+        )
     }
 
     static func resolvedDirectory(
         for model: CohereTranscribeModel = .standard,
+        modelsRoot: URL = ManagedASRModelPlans.fluidAudioModelsRoot(),
         allowDownload: Bool = true,
         progress: ((Double, String?) -> Void)? = nil,
-        progressSnapshot: ModelDownloadProgressHandler? = nil
+        progressSnapshot: ModelDownloadProgressHandler? = nil,
+        coordinator: ModelDownloadCoordinator = .shared,
+        fileManager: FileManager = .default
     ) async throws -> URL {
         if let override = ProcessInfo.processInfo.environment[CohereTranscribeConfig.envOverride], !override.isEmpty {
             let dir = URL(fileURLWithPath: override, isDirectory: true)
-            if !allowDownload, !isAvailableLocally(model: model) {
+            if !allowDownload, !isAvailableLocally(model: model, modelsRoot: modelsRoot, fileManager: fileManager) {
                 throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
                 ])
             }
             return dir
         }
-        let targetPlan = plan(for: model)
-        let fallbackMLXPlan = CohereTranscribeModel.prefersMetal4Runtime ? model.mlxPlan() : nil
-        if targetPlan.isAvailableLocally() {
-            return targetPlan.cacheDirectory
+        if CohereTranscribeModel.prefersMetal4Runtime {
+            let metalPlan = model.metalPlan(modelsRoot: modelsRoot)
+            if model.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager) {
+                return metalPlan.cacheDirectory
+            }
+            // Keep an already-installed legacy MLX bundle working without triggering a surprise
+            // multi-GB Metal download on launch; the Models page offers an opt-in Metal 4 update.
+            let fallbackMLXPlan = model.mlxPlan(modelsRoot: modelsRoot)
+            if fallbackMLXPlan.isAvailableLocally(fileManager: fileManager) {
+                return fallbackMLXPlan.cacheDirectory
+            }
+            if !allowDownload || ManagedASRModelDownloader.localOnly {
+                throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "\(model.option.label) is not downloaded.",
+                ])
+            }
+            let slot = model.dictationSlot
+            let release = slot.bundled
+            let live = slot.liveDirectory(modelsRoot: modelsRoot)
+            guard let staging = try prepareFreshMetalStagingIfNeeded(
+                for: model,
+                release: release,
+                slot: slot,
+                modelsRoot: modelsRoot,
+                fileManager: fileManager
+            ) else {
+                if model.isMetalAvailableLocally(modelsRoot: modelsRoot, fileManager: fileManager) {
+                    return live
+                }
+                return fallbackMLXPlan.cacheDirectory
+            }
+            try await coordinator.download(
+                release.manifest(id: slot.cacheFolderName),
+                to: staging
+            ) { snapshot in
+                progressSnapshot?(snapshot)
+                if let fraction = snapshot.fractionCompleted {
+                    progress?(fraction, snapshot.message)
+                }
+            }
+            try Task.checkCancellation()
+            try commitMetalReleaseIfNeeded(
+                release,
+                slot: slot,
+                staging: staging,
+                liveDirectory: live,
+                fileManager: fileManager
+            )
+            return live
         }
-        // Keep an already-installed legacy MLX bundle working without triggering a surprise
-        // multi-GB Metal download on launch; the Models page offers an opt-in Metal 4 update.
-        if let fallbackMLXPlan, fallbackMLXPlan.isAvailableLocally() {
-            return fallbackMLXPlan.cacheDirectory
+        let mlxPlan = model.mlxPlan(modelsRoot: modelsRoot)
+        if mlxPlan.isAvailableLocally(fileManager: fileManager) {
+            return mlxPlan.cacheDirectory
         }
         if !allowDownload {
             throw NSError(domain: "CohereTranscribe", code: 1, userInfo: [
@@ -650,9 +753,10 @@ enum CohereTranscribeModelStore {
             ])
         }
         return try await ManagedASRModelDownloader.downloadIfNeeded(
-            targetPlan,
+            mlxPlan,
             progress: progress,
-            progressSnapshot: progressSnapshot
+            progressSnapshot: progressSnapshot,
+            coordinator: coordinator
         )
     }
 
@@ -1322,6 +1426,9 @@ private final class CohereV2MetalEngine {
     init(model: CohereTranscribeModel, directory: URL) throws {
         self.model = model
         self.engine = try CohereMetal.Engine(folder: directory)
+        if let df = engine.dflash {
+            fputs("[muesli-native] Cohere Metal 4 loaded \(model.metalCacheFolderName) with DFlash 2 (S=\(df.proposals))\n", stderr)
+        }
     }
 
     func warmup() throws {

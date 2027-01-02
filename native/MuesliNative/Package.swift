@@ -164,7 +164,7 @@ let package = Package(
         .target(
             name: "CohereMetal",
             path: "Sources/CohereMetal",
-            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("LICENSE")]
+            resources: [.copy("Kernels.metal"), .copy("Alignment.metal"), .copy("DFlash.metal"), .copy("LICENSE")]
         ),
         // Pure-Swift Metal 4 engine for Muesli Pro / Lite ASR (LFM3-Audio-2B, macOS 26+ fast path).
         .target(
@@ -205,7 +205,7 @@ let package = Package(
                     path: "Tests/GemmaAudioEvaluationTests"),
         .testTarget(
             name: "MuesliTests",
-            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "TinyASR", "BodhanMetal", "PromptLookupDecoding", "Qwen35Metal", "LFM3Metal", "AudioGraphExceptionBridge", "ObjCExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
+            dependencies: ["GemmaAudioEvaluation", .product(name: "MLXNN", package: "mlx-swift"), "MuesliNativeApp", "MuesliLLM", "MuesliCore", "MuesliCLI", "TinyASR", "CohereMetal", "BodhanMetal", "PromptLookupDecoding", "Qwen35Metal", "LFM3Metal", "AudioGraphExceptionBridge", "ObjCExceptionBridge", "AudioGraphTestSupport", "LocalVQEBridge", .product(name: "ZIPFoundation", package: "ZIPFoundation")],
             path: "Tests/MuesliTests",
             sources: cleanupEvaluationOnly ? ["BackendTests.swift", "MuesliCleanupV2Tests.swift", "QuilTransformationTests.swift", "ComputerUseLocalPlannerBenchmarkTests.swift", "CleanupMLXEvaluationTests.swift", "PromptLookupDecodingTests.swift", "Qwen35MetalTests.swift", "LFM3MetalTests.swift", "GemmaAudioEndToEndTests.swift", "GemmaNativeAudioTests.swift", "BodhanBackendTests.swift", "BodhanArtifactValidationTests.swift", "BodhanLifecycleTests.swift", "BodhanMetalDecoderTests.swift", "AutoTypeModelComparisonTests.swift"] : nil,
             linkerSettings: [

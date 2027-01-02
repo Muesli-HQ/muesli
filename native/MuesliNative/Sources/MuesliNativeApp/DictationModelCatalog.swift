@@ -91,9 +91,12 @@ enum DictationModelCatalog {
         let document = try JSONDecoder().decode(Document.self, from: data)
         guard document.schema == 1 else { throw CatalogError.unsupportedSchema(document.schema) }
 
+        // This build always supports its own bundled releases whenever the host macOS
+        // version meets their floor; `minimumAppVersion` gates remote catalog entries
+        // for older app builds (and dev builds whose marketingVersion hasn't bumped yet).
         var latest = Dictionary(
             uniqueKeysWithValues: DictationModelSlot.all
-                .filter { $0.bundled.validationFailure(for: $0, appVersion: appVersion, macOSMajorVersion: macOSMajorVersion) == nil }
+                .filter { ($0.bundled.minimumMacOSVersion ?? 0) <= macOSMajorVersion }
                 .map { ($0.id, $0.bundled) }
         )
         for release in document.releases {

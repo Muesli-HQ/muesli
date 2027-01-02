@@ -211,6 +211,7 @@ case "${shard}" in
       Nemotron35LanguageTests
       CohereTranscribeLanguageTests
       CohereTranscribeUtilsTests
+      CohereDFlashTests
       WhisperKitLanguageTests
       WhisperKitTranscriberTests
       SpeechSegmentTests

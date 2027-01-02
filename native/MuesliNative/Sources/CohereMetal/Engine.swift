@@ -87,6 +87,11 @@ public final class Engine: ChunkModel {
     var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
     /// Lazy research state for word-gated micro-beam search (--beam, OFF by default).
     var beamState: BeamState?
+    /// Optional DFlash 2 speculative decoding sidecar (`draft_index.json` + `draft.bin`).
+    public private(set) var dflash: DFlash?
+    /// Toggle DFlash speculative decoding when a sidecar is loaded (defaults to `true` when loaded).
+    public var useDFlash: Bool = true
+    let cacheStrideLen: Int
 
     /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
     /// and reads 37% fewer bytes per token than int8.
@@ -99,7 +104,7 @@ public final class Engine: ChunkModel {
     }
 
     public init(folder: URL = Model.defaultFolder, int4: Set<Role> = Set(Role.allCases), rows: [Role: Int] = [:],
-                encoder: EncoderBackend = .gpu) throws {
+                encoder: EncoderBackend = .gpu, draftFolder: URL? = nil, draftProposals: Int = 15) throws {
         gpu = try GPU()
         model = try Model(device: gpu.device, folder: folder)
         cfg = model.config
@@ -160,9 +165,18 @@ public final class Engine: ChunkModel {
         convW = device.makeBuffer(bytes: convWeights, length: convWeights.count * 4)!
         // Serial dispatches let each stage reuse the previous stage's scratch. Keep sub0 free
         // for split-K from the sub2p -> x projection onward, then for the cross-KV transpose.
+        let dflashDisabled = ProcessInfo.processInfo.environment["COHERE_METAL_DISABLE_DFLASH"] == "1"
+        let explicitDraft = draftFolder
+        let resolvedDraftFolder: URL? = dflashDisabled
+            ? nil
+            : (explicitDraft ?? (DFlash.sidecarPresent(in: folder) ? folder : nil))
+        let hasDraft = resolvedDraftFolder != nil && draftProposals > 0
+        let clampedProposals = max(1, min(draftProposals, 15))
+        let cacheStride = hasDraft ? (maxLen + 16) : maxLen
+        cacheStrideLen = cacheStride
         let sub1Bytes = maxT2 * 32 * 256 * 2, sub2Bytes = maxT3 * 16 * 256 * 2
         let crossBytes = L * maxT3 * 2 * DD * 2
-        let cacheBytes = L * cfg.decoder.kv_heads * maxLen * cfg.decoder.head_dim * 2
+        let cacheBytes = L * cfg.decoder.kv_heads * cacheStride * cfg.decoder.head_dim * 2
         let tileBytes = (Self.subTileRows * 2 + 1) * 64 * 256 * 2
         sub0 = bp(max(tileBytes, sub1Bytes, crossBytes, cacheBytes))
         sub1 = bp(max(sub1Bytes, sub2Bytes, maxT3 * D * 4, crossBytes))
@@ -190,14 +204,14 @@ public final class Engine: ChunkModel {
                    model.buffer.contents().advanced(by: model.offset("dec.\(i).cross.kn")), cfg.decoder.head_dim * 4)
         }
         crossKNW = cknW
-        let R = Engine.maxRows
+        let R = hasDraft ? max(Engine.maxRows, 1 + clampedProposals) : Engine.maxRows
         xd = bp(R * DD * 4)
         dqkv = bp(R * (cfg.decoder.heads + 2 * cfg.decoder.kv_heads) * cfg.decoder.head_dim * 2)
         dah = bp(R * DD * 2)
         dq = bp(R * DD * 2)
         dh = bp(R * cfg.decoder.ffn * 2)
         logits = bp(cfg.decoder.vocab * 4)
-        tokens = b(maxLen * 4)
+        tokens = b(cacheStride * 4)
         state = b(32)
         indirectArgs = b(16 * 12)
         if neural != nil {
@@ -219,12 +233,23 @@ public final class Engine: ChunkModel {
             return device.makeBuffer(bytes: cs, length: cs.count * 8)!
         }
         encCosSin = ropeTablePacked(maxT3 + 8, D / cfg.encoder.heads, cfg.encoder.rope_theta)
-        decCosSin = ropeTablePacked(maxLen + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
+        decCosSin = ropeTablePacked(cacheStride + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta)
         try warmPipelines()
         guard cfg.decoder.dim == 1024 else { throw EngineError.badModel("dec_next expects a decoder width of 1024") }
         guard cfg.prompts.values.allSatisfy({ $0.values.allSatisfy { $0.count <= Engine.maxRows } }) else { throw EngineError.badModel("prompt longer than \(Engine.maxRows)") }
         encRefs = try resolveEncoder(subConv0W: subConv0WOff, subDw1W: subDw1WOff, subDw2W: subDw2WOff, encDwW: encDwWOffs)
         try quantizeDecoder(int4: int4, rows: rows)
+        if let resolvedDraftFolder, draftProposals > 0 {
+            if explicitDraft != nil {
+                dflash = try DFlash(gpu: gpu, model: model, dec: dec, int4Roles: int4Roles, folder: resolvedDraftFolder, proposals: clampedProposals)
+            } else {
+                do {
+                    dflash = try DFlash(gpu: gpu, model: model, dec: dec, int4Roles: int4Roles, folder: resolvedDraftFolder, proposals: clampedProposals)
+                } catch {
+                    fputs("[cohere-metal] ignoring incompatible DFlash sidecar in \(resolvedDraftFolder.path): \(error.localizedDescription)\n", stderr)
+                }
+            }
+        }
     }
 
     /// The decoder's matrices, by role. Each is stored as int8 (a scale per row) or 4-bit (a scale and offset per group
@@ -362,7 +387,7 @@ public final class Engine: ChunkModel {
                            multiRow: multiRow, multiPerGroup: 8, multiThreads: 256)
             }
         }
-        let cacheStride = dc.kv_heads * maxLen * dc.head_dim * 2
+        let cacheStride = dc.kv_heads * cacheStrideLen * dc.head_dim * 2
         dec = DecoderRefs(
             layers: try (0..<dc.layers).map { i in
                 let o = "dec.\(i)."
@@ -575,6 +600,8 @@ public final class Engine: ChunkModel {
             timing.cpuEncode = d.cpuEncode
             timing.tokens = d.ids.count
             timing.steps = d.steps
+            timing.guessRounds = d.guessRounds
+            timing.guessedRight = d.guessedRight
             return (detok.decode(d.ids), timing, d.hitCap, d.ids, d.probs)
         }
         let t0 = Date()
@@ -591,6 +618,8 @@ public final class Engine: ChunkModel {
         timing.cpuEncode = d.cpuEncode
         timing.tokens = d.ids.count
         timing.steps = d.steps
+        timing.guessRounds = d.guessRounds
+        timing.guessedRight = d.guessedRight
         return (detok.decode(d.ids), timing, d.hitCap, d.ids, d.probs)
     }
 
@@ -628,14 +657,17 @@ public final class Engine: ChunkModel {
     /// Returns the token ids, with `confidence` the softmax probability of each (otherwise none), the first command
     /// buffer, the steps encoded, the CPU time spent encoding the first, and whether the steps ran out before an end token.
     private func decode(T3: Int, cross: MTLBuffer, mode: Mode, language: String, confidence: Bool = false, prefix: (Pass) throws -> Void) throws
-        -> (ids: [Int], probs: [Float], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool) {
+        -> (ids: [Int], probs: [Float], cb: MTLCommandBuffer, steps: Int, cpuEncode: Double, hitCap: Bool, guessRounds: Int, guessedRight: Int) {
+        if let dflash, useDFlash, !confidence, skipDecLayers.isEmpty {
+            return try decodeDFlash(dflash: dflash, T3: T3, cross: cross, mode: mode, language: language, prefix: prefix)
+        }
         // decoder state
         let prompt = try cfg.prompt(language, mode)
         if confidence { try prepareBeamSearch() }
         let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
         for (i, id) in prompt.enumerated() { tok[i] = Int32(id) }
         let st = state.contents().assumingMemoryBound(to: Int32.self)
-        st[0] = Int32(prompt.count - 1); st[1] = 0; st[2] = Int32(prompt.count); st[3] = Int32(maxLen); st[4] = Int32(cfg.eos)
+        st[0] = Int32(prompt.count - 1); st[1] = 0; st[2] = Int32(prompt.count); st[3] = Int32(cacheStrideLen); st[4] = Int32(cfg.eos)
 
         let t1 = Date()
         let cb = gpu.queue.makeCommandBuffer()!
@@ -674,11 +706,11 @@ public final class Engine: ChunkModel {
         for c in inflight { c.waitUntilCompleted() }
         try Task.checkCancellation()
         if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
-        let written = prompt.count..<Self.tokensWritten(st, maxLen: maxLen)
+        let written = prompt.count..<min(Self.tokensWritten(st, maxLen: cacheStrideLen), prompt.count + maxSteps)
         let ids = written.map { Int(tok[$0]) }
         let probs = confidence ? Array(UnsafeBufferPointer(start: beamState!.probsBuf.contents().assumingMemoryBound(to: Float.self), count: maxLen)[written]) : []
         let hitCap = ids.count >= maxSteps && ids.last != cfg.eos
-        return (ids, probs, cb, encodedSteps, cpuEncode, hitCap)
+        return (ids, probs, cb, encodedSteps, cpuEncode, hitCap, 0, 0)
     }
 
     /// The prompt and the tokens decoded after it, from the decoder state. A step that ends the text leaves the position
