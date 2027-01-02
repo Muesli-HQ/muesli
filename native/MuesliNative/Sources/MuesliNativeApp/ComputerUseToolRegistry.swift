@@ -178,13 +178,13 @@ enum ComputerUseToolRegistry {
             "app_bundle_id": .string("Browser bundle identifier, currently com.google.Chrome."),
         ], risk: "foreground activation allowed"),
         definition(.navigateURL, "Navigate the selected browser tab to a safe http/https URL.", required: ["app_bundle_id", "url"], properties: [
-            "app_bundle_id": .string("Browser bundle identifier, currently com.google.Chrome."),
+            "app_bundle_id": .string("Bundle identifier of any installed browser, such as com.apple.Safari or com.google.Chrome."),
             "window_index": .integer("Optional 1-based browser window index."),
             "tab_index": .integer("Optional 1-based tab index."),
             "url": .string("http or https URL only."),
         ], risk: "rejects javascript:, file:, data:, shell-like strings, and unsafe URLs"),
         definition(.navigateActiveBrowserTab, "Navigate the active browser tab to a safe http/https URL without tab indexes. Prefer this immediately after open_new_browser_tab.", required: ["app_bundle_id", "url"], properties: [
-            "app_bundle_id": .string("Browser bundle identifier, currently com.google.Chrome."),
+            "app_bundle_id": .string("Bundle identifier of any installed browser, such as com.apple.Safari or com.google.Chrome."),
             "url": .string("http or https URL only."),
         ], risk: "rejects javascript:, file:, data:, shell-like strings, and unsafe URLs"),
         definition(.pageGetText, "Read visible/body text from a Chrome tab using read-only Apple Events JavaScript.", required: ["app_bundle_id"], properties: [

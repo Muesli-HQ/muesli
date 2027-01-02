@@ -274,6 +274,50 @@ struct ComputerUseExecutorTests {
         #expect(unsafe.status == .needsConfirmation)
     }
 
+    @Test("opens pages without Apple Events in Safari, and in Chrome when Apple Events are refused",
+          arguments: ["com.apple.Safari", "com.google.Chrome"])
+    func opensPagesWithoutAppleEvents(bundleID: String) async {
+        var opened: [String] = []
+        ComputerUseBrowserAutomation.runAppleScriptForTests = { _ in
+            throw NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not authorized to send Apple events to Google Chrome. (-1743)"])
+        }
+        ComputerUseBrowserAutomation.openURLForTests = { url, app in opened.append("\(app) \(url.absoluteString)") }
+        defer {
+            ComputerUseBrowserAutomation.runAppleScriptForTests = nil
+            ComputerUseBrowserAutomation.openURLForTests = nil
+        }
+
+        let result = await ComputerUseBrowserAutomation.navigate(
+            appBundleID: bundleID, windowIndex: nil, tabIndex: nil, url: "https://example.com")
+
+        #expect(result.status == .executed)
+        #expect(opened == ["\(bundleID) https://example.com"])
+    }
+
+    @Test("parses exact one-step commands", arguments: [
+        ("Open Safari", "launch_app", "com.apple.Safari", ""),
+        ("Open Finder.", "launch_app", "com.apple.finder", ""),
+        ("Go to example.com in Safari.", "navigate_url", "com.apple.Safari", "https://example.com"),
+        ("In Safari, go to example.com", "navigate_url", "com.apple.Safari", "https://example.com"),
+        ("In Google Chrome, go to example.com.", "navigate_url", "com.google.Chrome", "https://example.com"),
+    ])
+    @MainActor
+    func parsesQuickCommands(command: String, tool: String, bundleID: String, url: String) {
+        let call = ComputerUseQuickCommand.parse(command)
+        #expect(call?.tool.rawValue == tool)
+        #expect(call?.canonicalBundleID == bundleID)
+        #expect((call?.url ?? "") == url)
+    }
+
+    @Test("leaves anything longer or ambiguous to the planner", arguments: [
+        "Open Safari and search for cats", "Open settings", "Open the second email", "Go to my inbox in Chrome",
+        "Delete example.com in Safari", "In Safari, go to javascript:alert(1)", "",
+    ])
+    @MainActor
+    func leavesOtherCommandsToPlanner(command: String) {
+        #expect(ComputerUseQuickCommand.parse(command) == nil)
+    }
+
     @Test("navigate URL validates tab hints before targeting")
     func navigateURLValidatesTabHintsBeforeTargeting() {
         let script = ComputerUseBrowserAutomation.navigateScript(

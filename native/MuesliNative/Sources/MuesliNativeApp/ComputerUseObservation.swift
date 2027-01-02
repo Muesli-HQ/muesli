@@ -336,8 +336,9 @@ enum ComputerUseObservationCapture {
         registry: ComputerUseElementRegistry,
         includeScreenshot: Bool = false,
         target: ComputerUseObservationTarget? = nil,
-        maxCandidates: Int = 80,
-        maxDepth: Int = 8
+        maxCandidates: Int = 150,
+        maxDepth: Int = 24,
+        maxVisited: Int = 1200
     ) -> ComputerUseObservation {
         registry.clear()
         let app = runningApplication(for: target) ?? NSWorkspace.shared.frontmostApplication
@@ -374,7 +375,10 @@ enum ComputerUseObservationCapture {
         let focusedElementSnapshot = focusedElementSnapshot(requiredPID: app.processIdentifier)
         let focusedElement = focusedElementSnapshot?.observation
         let selectedText = selectedTextObservation(from: focusedElementSnapshot?.element)
-        let appInstructions = ComputerUseAppInstructionProvider.instructions(for: bundleID, appName: appName)
+        let appInstructions = [
+            accessibilityRefusalHint(axApp, appName: appName),
+            ComputerUseAppInstructionProvider.instructions(for: bundleID, appName: appName),
+        ].compactMap { $0 }.joined(separator: "\n")
 
         var candidates: [ComputerUseElementCandidate] = []
         var visited = Set<AXUIElement>()
@@ -386,7 +390,8 @@ enum ComputerUseObservationCapture {
             path: "0",
             depth: 0,
             maxDepth: maxDepth,
-            maxCandidates: maxCandidates
+            maxCandidates: maxCandidates,
+            maxVisited: maxVisited
         )
 
         return ComputerUseObservation(
@@ -398,7 +403,7 @@ enum ComputerUseObservationCapture {
             cursorPosition: cursorPositionObservation(),
             focusedElement: focusedElement,
             selectedText: selectedText,
-            appInstructions: appInstructions,
+            appInstructions: appInstructions.isEmpty ? nil : appInstructions,
             elements: candidates,
             capturedAt: capturedAt
         )
@@ -438,9 +443,10 @@ enum ComputerUseObservationCapture {
         path: String,
         depth: Int,
         maxDepth: Int,
-        maxCandidates: Int
+        maxCandidates: Int,
+        maxVisited: Int
     ) {
-        guard depth <= maxDepth, candidates.count < maxCandidates, !visited.contains(element) else { return }
+        guard depth <= maxDepth, candidates.count < maxCandidates, visited.count < maxVisited, !visited.contains(element) else { return }
         visited.insert(element)
 
         let nextIndex = candidates.count + 1
@@ -459,7 +465,8 @@ enum ComputerUseObservationCapture {
                 path: "\(path).\(index)",
                 depth: depth + 1,
                 maxDepth: maxDepth,
-                maxCandidates: maxCandidates
+                maxCandidates: maxCandidates,
+                maxVisited: maxVisited
             )
         }
     }
@@ -477,6 +484,9 @@ enum ComputerUseObservationCapture {
 
         let text = ComputerUseElementCandidate.normalizedText([title, label, value, help].joined(separator: " "))
         guard !role.isEmpty || !text.isEmpty else { return nil }
+        // Unlabelled layout containers spend the candidate budget before the walk
+        // reaches page content in web-based apps. Their children are still visited.
+        guard !text.isEmpty || !layoutRoles.contains(role) else { return nil }
 
         return ComputerUseElementCandidate(
             elementID: id,
@@ -492,6 +502,19 @@ enum ComputerUseObservationCapture {
             actionNames: actions,
             processID: pid
         )
+    }
+
+    private static let layoutRoles: Set<String> = [
+        "AXGroup", "AXSplitGroup", "AXScrollArea", "AXUnknown", "AXLayoutArea", "AXGenericElement",
+        "AXStaticText", "AXImage", "AXList", "AXRow", "AXCell",
+    ]
+
+    /// macOS answers apiDisabled for an app whose files were replaced by an update
+    /// while it was running, even when Muesli holds Accessibility permission.
+    private static func accessibilityRefusalHint(_ axApp: AXUIElement, appName: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXRoleAttribute as CFString, &value) == .apiDisabled else { return nil }
+        return "\(appName) is refusing accessibility access, so it has no elements and text entry cannot be verified. This usually means \(appName) updated and needs to be quit and reopened. navigate_url still works for browsers. If the task needs anything else in \(appName), use fail and tell the user to quit and reopen it."
     }
 
     nonisolated private static func elementIndex(from elementID: String) -> Int {
@@ -768,7 +791,7 @@ enum ComputerUseAppInstructionProvider {
     static func instructions(for bundleID: String, appName: String) -> String? {
         var hints: [String] = []
         if isBrowser(bundleID: bundleID, appName: appName) {
-            hints.append("Browser hint: for a new web task, open a fresh tab with command+t, then use navigate_url on the active tab without tab indexes. Use tab listing only when continuing or finding an existing tab. If DOM/page tools fail or return nothing, continue with AX, screenshot, keyboard, and mouse control.")
+            hints.append("Browser hint: to open a page, call navigate_url directly; it works in every browser. Use tab listing only when continuing or finding an existing tab. If DOM/page tools fail or return nothing, continue with AX, screenshot, keyboard, and mouse control.")
         }
         if isNativeRichTextApp(bundleID: bundleID, appName: appName) {
             hints.append("Native rich-text hint: focus the editable title/body before insertion, prefer paste_text for multi-word text, and verify the focused value or visible AX text changed before proceeding.")
