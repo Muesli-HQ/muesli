@@ -39,7 +39,7 @@ struct DictationModelUpdateTests {
     func signatureVerification() throws {
         let privateKey = Curve25519.Signing.PrivateKey()
         let publicKeyB64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
-        let release = sampleRelease(sequence: 2)
+        let release = sampleRelease(sequence: 3, minimumAppVersion: "0.8.10")
         let data = try JSONEncoder().encode(DictationModelCatalog.Document(schema: 1, releases: [release]))
         let sig = try privateKey.signature(for: data).base64EncodedString().data(using: .utf8)!
 
@@ -47,10 +47,10 @@ struct DictationModelUpdateTests {
             catalog: data,
             signature: sig,
             publicKey: publicKeyB64,
-            appVersion: "0.8.7",
+            appVersion: "0.8.10",
             macOSMajorVersion: 26
         )
-        #expect(latest[DictationModelSlot.cohereNanoID]?.sequence == 2)
+        #expect(latest[DictationModelSlot.cohereNanoID]?.sequence == 3)
 
         // Unsigned catalog is rejected unless allowUnsigned is explicitly set.
         #expect(throws: DictationModelCatalog.CatalogError.self) {
@@ -58,7 +58,7 @@ struct DictationModelUpdateTests {
                 catalog: data,
                 signature: nil,
                 publicKey: publicKeyB64,
-                appVersion: "0.8.7",
+                appVersion: "0.8.10",
                 macOSMajorVersion: 26,
                 allowUnsigned: false
             )
@@ -72,7 +72,7 @@ struct DictationModelUpdateTests {
                 catalog: tampered,
                 signature: sig,
                 publicKey: publicKeyB64,
-                appVersion: "0.8.7",
+                appVersion: "0.8.10",
                 macOSMajorVersion: 26
             )
         }
@@ -80,7 +80,7 @@ struct DictationModelUpdateTests {
 
     @Test("gates Metal 4 releases strictly to macOS 26+ and honors minimum_app_version")
     func osAndAppVersionGating() throws {
-        let release = sampleRelease(sequence: 2, minimumAppVersion: "0.8.8", minimumMacOSVersion: 26)
+        let release = sampleRelease(sequence: 3, minimumAppVersion: "0.8.11", minimumMacOSVersion: 26)
         let data = try JSONEncoder().encode(DictationModelCatalog.Document(schema: 1, releases: [release]))
 
         // macOS 15 skips Metal 4 releases completely (both bundled and catalog).
@@ -88,33 +88,43 @@ struct DictationModelUpdateTests {
             catalog: data,
             signature: nil,
             publicKey: "",
-            appVersion: "0.8.8",
+            appVersion: "0.8.11",
             macOSMajorVersion: 15,
             allowUnsigned: true
         )
         #expect(onMacOS15.isEmpty)
 
-        // macOS 26 on app 0.8.7 skips sequence 2 (requires 0.8.8), keeping bundled sequence 1.
+        // macOS 26 on app 0.8.10 skips sequence 3 (requires 0.8.11), keeping bundled sequence 2.
         let onOldApp = try DictationModelCatalog.latestReleases(
             catalog: data,
             signature: nil,
             publicKey: "",
-            appVersion: "0.8.7",
+            appVersion: "0.8.10",
             macOSMajorVersion: 26,
             allowUnsigned: true
         )
-        #expect(onOldApp[DictationModelSlot.cohereNanoID]?.sequence == 1)
+        #expect(onOldApp[DictationModelSlot.cohereNanoID]?.sequence == 2)
 
-        // macOS 26 on app 0.8.8 accepts sequence 2.
+        // macOS 26 on app 0.8.11 accepts sequence 3.
         let onNewApp = try DictationModelCatalog.latestReleases(
             catalog: data,
             signature: nil,
             publicKey: "",
-            appVersion: "0.8.8",
+            appVersion: "0.8.11",
             macOSMajorVersion: 26,
             allowUnsigned: true
         )
-        #expect(onNewApp[DictationModelSlot.cohereNanoID]?.sequence == 2)
+        #expect(onNewApp[DictationModelSlot.cohereNanoID]?.sequence == 3)
+
+        // Bundled Cohere DFlash v2 releases require app 0.8.10+ so 0.8.7-0.8.9 builds ignore them.
+        let stdSlot = try #require(DictationModelSlot.slot(id: DictationModelSlot.cohereStandardID))
+        let nanoSlot = try #require(DictationModelSlot.slot(id: DictationModelSlot.cohereNanoID))
+        #expect(DictationModelRelease.cohereStandardMetalV2.validationFailure(for: stdSlot, appVersion: "0.8.9", macOSMajorVersion: 26) != nil)
+        #expect(DictationModelRelease.cohereNanoMetalV2.validationFailure(for: nanoSlot, appVersion: "0.8.9", macOSMajorVersion: 26) != nil)
+        #expect(DictationModelRelease.cohereStandardMetalV2.validationFailure(for: stdSlot, appVersion: "0.8.10", macOSMajorVersion: 26) == nil)
+        #expect(DictationModelRelease.cohereNanoMetalV2.validationFailure(for: nanoSlot, appVersion: "0.8.10", macOSMajorVersion: 26) == nil)
+        #expect(DictationModelRelease.cohereStandardMetalV1.validationFailure(for: stdSlot, appVersion: "0.8.7", macOSMajorVersion: 26) == nil)
+        #expect(DictationModelRelease.cohereNanoMetalV1.validationFailure(for: nanoSlot, appVersion: "0.8.7", macOSMajorVersion: 26) == nil)
     }
 
     @Test("skips unknown future runtimes while keeping valid releases")
@@ -328,22 +338,165 @@ struct DictationModelUpdateTests {
         try handle.truncate(atOffset: UInt64(byteCount))
     }
 
-    @Test("published dictation catalog matches bundled releases")
+    @Test("published dictation catalog verifies signature and matches bundled releases")
     func publishedCatalogMatchesBundledReleases() throws {
         let url = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("docs/models/dictation-models.json")
+        let sigURL = url.appendingPathExtension("sig")
         let data = try Data(contentsOf: url)
+        let sigData = try Data(contentsOf: sigURL)
+        let latestOn0810 = try DictationModelCatalog.latestReleases(
+            catalog: data,
+            signature: sigData,
+            publicKey: DictationModelCatalog.productionPublicKey,
+            appVersion: "0.8.10",
+            macOSMajorVersion: 26
+        )
         let document = try JSONDecoder().decode(DictationModelCatalog.Document.self, from: data)
+        var matchedBundledSlots = Set<String>()
         for release in document.releases {
             let slot = try #require(DictationModelSlot.slot(id: release.slot))
-            #expect(release.validationFailure(for: slot, appVersion: "0.8.7", macOSMajorVersion: 26) == nil)
+            let floor = release.minimumAppVersion ?? "0.8.7"
+            #expect(release.validationFailure(for: slot, appVersion: floor, macOSMajorVersion: 26) == nil)
             if release.sequence == slot.bundled.sequence {
+                matchedBundledSlots.insert(slot.id)
                 #expect(release.revision == slot.bundled.revision)
+                #expect(release.repo == slot.bundled.repo)
+                #expect(release.minimumAppVersion == slot.bundled.minimumAppVersion)
                 #expect(release.files.sorted(by: { $0.path < $1.path }) == slot.bundled.files.sorted(by: { $0.path < $1.path }))
+                #expect(latestOn0810[slot.id] == slot.bundled)
             }
         }
+        #expect(matchedBundledSlots == Set(DictationModelSlot.all.map(\.id)))
+
+        // Shipped 0.8.9 apps must only accept Cohere sequence 1 from the published catalog (never v2 DFlash).
+        for cohereSlotID in [DictationModelSlot.cohereStandardID, DictationModelSlot.cohereNanoID] {
+            let slot = try #require(DictationModelSlot.slot(id: cohereSlotID))
+            let validFor089 = document.releases.filter {
+                $0.slot == cohereSlotID && $0.validationFailure(for: slot, appVersion: "0.8.9", macOSMajorVersion: 26) == nil
+            }
+            #expect(validFor089.map(\.sequence) == [1])
+            let validFor0810 = document.releases.filter {
+                $0.slot == cohereSlotID && $0.validationFailure(for: slot, appVersion: "0.8.10", macOSMajorVersion: 26) == nil
+            }
+            #expect(validFor0810.map(\.sequence).sorted() == [1, 2])
+        }
+    }
+
+    @MainActor
+    @Test("unmarked Cohere v1 installs stay usable offline and offer 30 MB DFlash v2 delta update")
+    func unmarkedCohereV1OffersDFlashV2Delta() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cohere-dflash-v1-v2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let nanoSlot = try #require(DictationModelSlot.slot(id: DictationModelSlot.cohereNanoID))
+        let stdSlot = try #require(DictationModelSlot.slot(id: DictationModelSlot.cohereStandardID))
+        let nanoLive = nanoSlot.liveDirectory(modelsRoot: root)
+
+        // Populate unmarked 0.8.9 v1 Cohere Nano install (4 base files, no draft.bin).
+        for file in DictationModelRelease.cohereNanoMetalV1.files {
+            try createSparseFile(at: nanoLive.appendingPathComponent(file.path), byteCount: file.size)
+        }
+        let v1Marker: [String: Any] = [
+            "modelID": nanoSlot.cacheFolderName,
+            "revision": DictationModelRelease.cohereNanoMetalV1.revision,
+            "manifestVersion": DictationModelRelease.cohereNanoMetalV1.revision,
+            "files": DictationModelRelease.cohereNanoMetalV1.files.map {
+                ["relativePath": $0.path, "expectedByteCount": $0.size]
+            },
+        ]
+        try JSONSerialization.data(withJSONObject: v1Marker)
+            .write(to: nanoLive.appendingPathComponent(".muesli-managed-model-complete.json"), options: .atomic)
+
+        // Unmarked v1 must resolve to sequence 1, remain locally available offline, and offer v2 delta.
+        let detectedV1 = DictationModelInstallation.installedRelease(for: nanoSlot, in: nanoLive, includeLegacyMLX: false)
+        #expect(detectedV1 == .cohereNanoMetalV1)
+        #expect(CohereTranscribeModel.nano.isMetalAvailableLocally(modelsRoot: root))
+        if CohereTranscribeModel.prefersMetal4Runtime {
+            #expect(CohereTranscribeModelStore.isAvailableLocally(model: .nano, modelsRoot: root))
+            let resolved = try await ManagedASRModelDownloader.$localOnly.withValue(true) {
+                try await CohereTranscribeModelStore.resolvedDirectory(for: .nano, modelsRoot: root, allowDownload: false)
+            }
+            #expect(resolved == nanoLive)
+        }
+
+        let library = ModelLibraryState()
+        library.latestDictationReleases[nanoSlot.id] = .cohereNanoMetalV2
+        library.installedDictationReleases[nanoSlot.id] = detectedV1
+        #expect(library.dictationModelUpdates[nanoSlot.id] == .cohereNanoMetalV2)
+
+        // Delta byte count downloads ONLY draft.bin + draft_index.json (~30 MB), APFS-cloning weights.bin.
+        #expect(DictationModelRelease.cohereNanoMetalV2.downloadByteCount(replacing: .cohereNanoMetalV1) == 31_424_512 + 9_675)
+        #expect(DictationModelRelease.cohereStandardMetalV2.downloadByteCount(replacing: .cohereStandardMetalV1) == 32_079_872 + 9_939)
+
+        // Staging v2 from v1 reuses all 4 unchanged base files and leaves only draft files to fetch.
+        let staging = try DictationModelInstallation.prepareStaging(
+            for: .cohereNanoMetalV2,
+            liveDirectory: nanoLive,
+            installed: detectedV1
+        )
+        for base in ["weights.bin", "index.json", "vocab.json", "alignment.json"] {
+            #expect(FileManager.default.fileExists(atPath: staging.appendingPathComponent(base).path))
+        }
+        #expect(!FileManager.default.fileExists(atPath: staging.appendingPathComponent("draft.bin").path))
+        #expect(!FileManager.default.fileExists(atPath: staging.appendingPathComponent("draft_index.json").path))
+        try createSparseFile(at: staging.appendingPathComponent("draft.bin"), byteCount: 31_424_512)
+        try createSparseFile(at: staging.appendingPathComponent("draft_index.json"), byteCount: 9_675)
+        try DictationModelInstallation.commit(.cohereNanoMetalV2, staging: staging, liveDirectory: nanoLive)
+
+        let detectedV2 = DictationModelInstallation.installedRelease(for: nanoSlot, in: nanoLive, includeLegacyMLX: false)
+        #expect(detectedV2 == .cohereNanoMetalV2)
+        library.installedDictationReleases[nanoSlot.id] = detectedV2
+        #expect(library.dictationModelUpdates[nanoSlot.id] == nil)
+
+        // Interrupted download state must prevent unmarked availability on Standard too.
+        let stdLive = stdSlot.liveDirectory(modelsRoot: root)
+        for file in DictationModelRelease.cohereStandardMetalV1.files {
+            try createSparseFile(at: stdLive.appendingPathComponent(file.path), byteCount: file.size)
+        }
+        try Data("{}".utf8).write(to: stdLive.appendingPathComponent(".muesli-download-state.json"))
+        #expect(!CohereTranscribeModel.standard.isMetalAvailableLocally(modelsRoot: root))
+
+        // Overlapping fresh Metal commits succeed cleanly and skip redundant staging once installed.
+        let freshRoot = root.appendingPathComponent("fresh", isDirectory: true)
+        try FileManager.default.createDirectory(at: freshRoot, withIntermediateDirectories: true)
+        let freshLive = nanoSlot.liveDirectory(modelsRoot: freshRoot)
+        let freshStaging = try #require(
+            try CohereTranscribeModelStore.prepareFreshMetalStagingIfNeeded(
+                for: .nano,
+                release: .cohereNanoMetalV2,
+                slot: nanoSlot,
+                modelsRoot: freshRoot
+            )
+        )
+        for file in DictationModelRelease.cohereNanoMetalV2.files {
+            try createSparseFile(at: freshStaging.appendingPathComponent(file.path), byteCount: file.size)
+        }
+        try CohereTranscribeModelStore.commitMetalReleaseIfNeeded(
+            .cohereNanoMetalV2,
+            slot: nanoSlot,
+            staging: freshStaging,
+            liveDirectory: freshLive
+        )
+        try CohereTranscribeModelStore.commitMetalReleaseIfNeeded(
+            .cohereNanoMetalV2,
+            slot: nanoSlot,
+            staging: freshStaging,
+            liveDirectory: freshLive
+        )
+        #expect(DictationModelInstallation.installedRelease(for: nanoSlot, in: freshLive, includeLegacyMLX: false) == .cohereNanoMetalV2)
+        #expect(
+            try CohereTranscribeModelStore.prepareFreshMetalStagingIfNeeded(
+                for: .nano,
+                release: .cohereNanoMetalV2,
+                slot: nanoSlot,
+                modelsRoot: freshRoot
+            ) == nil
+        )
     }
 
     @MainActor

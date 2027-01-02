@@ -193,15 +193,15 @@ struct DictationModelSlot: Sendable {
         DictationModelSlot(
             id: cohereStandardID,
             runtime: .cohereMetal4,
-            bundled: .cohereStandardMetalV1,
-            unmarkedLegacy: [.cohereStandardMetalV1],
+            bundled: .cohereStandardMetalV2,
+            unmarkedLegacy: [.cohereStandardMetalV2, .cohereStandardMetalV1],
             cacheFolderName: CohereTranscribeModel.standard.metalCacheFolderName
         ),
         DictationModelSlot(
             id: cohereNanoID,
             runtime: .cohereMetal4,
-            bundled: .cohereNanoMetalV1,
-            unmarkedLegacy: [.cohereNanoMetalV1],
+            bundled: .cohereNanoMetalV2,
+            unmarkedLegacy: [.cohereNanoMetalV2, .cohereNanoMetalV1],
             cacheFolderName: CohereTranscribeModel.nano.metalCacheFolderName
         ),
         DictationModelSlot(
@@ -429,6 +429,26 @@ extension DictationModelRelease {
         )
     }
 
+    static let cohereStandardMetalV2 = Self(
+        slot: DictationModelSlot.cohereStandardID,
+        version: "Cohere Transcribe 2",
+        sequence: 2,
+        runtime: .cohereMetal4,
+        notes: "Adds DFlash 2 speculative decoding (~31 MB download) — ~43% faster overall (~3.3× faster decoding) with identical output quality and minimal memory overhead (macOS 26+).",
+        minimumAppVersion: "0.8.10",
+        minimumMacOSVersion: 26,
+        "Muesli-HQ/cohere-transcribe-2.0-metal-q8q4",
+        "323f5b652fa17c6ceb2b2ae5d0b3f01020d8fa8f",
+        [
+            ("weights.bin", 2_192_146_432, "86679bb806e381f26bdfd236b4a13e85e1845bccf8cea9a63557d2a0a9503a36"),
+            ("index.json", 181_231, "2d61820cee343bec6c8cc7f587ccc87dd4fb8d1ba2fa9dd4dc4095bdf3ce2838"),
+            ("vocab.json", 170_589, "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"),
+            ("alignment.json", 599_106, "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"),
+            ("draft.bin", 32_079_872, "147754eb8c917cf9b5c8058518691926150bdffa702e5ef09fa30a379cf5520d"),
+            ("draft_index.json", 9_939, "425a4732974296ba2c1f72df76fd3e172642122223c1832fd8724f971c9c5378"),
+        ]
+    )
+
     static let cohereStandardMetalV1 = Self(
         slot: DictationModelSlot.cohereStandardID,
         version: "Cohere Transcribe 2",
@@ -444,6 +464,26 @@ extension DictationModelRelease {
             ("index.json", 181_231, "2d61820cee343bec6c8cc7f587ccc87dd4fb8d1ba2fa9dd4dc4095bdf3ce2838"),
             ("vocab.json", 170_589, "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"),
             ("alignment.json", 599_106, "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"),
+        ]
+    )
+
+    static let cohereNanoMetalV2 = Self(
+        slot: DictationModelSlot.cohereNanoID,
+        version: "Cohere Transcribe 2 Nano",
+        sequence: 2,
+        runtime: .cohereMetal4,
+        notes: "Adds DFlash 2 speculative decoding (~30 MB download) — ~64% faster overall (~2.5× faster decoding) with minimal memory overhead (macOS 26+).",
+        minimumAppVersion: "0.8.10",
+        minimumMacOSVersion: 26,
+        "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
+        "262ababaf0dff0075d39f9aee99b7442644d8aca",
+        [
+            ("weights.bin", 484_884_480, "c32f944353bd0b442c26bc0d7d7488d3707e336854e6038283236fb64047bd91"),
+            ("index.json", 93_690, "de8e0889760a76b8f28f29ce78341ef1bde7f123b2ca338f1ef4935d7de87bb3"),
+            ("vocab.json", 170_589, "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"),
+            ("alignment.json", 599_106, "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"),
+            ("draft.bin", 31_424_512, "aae620b1e180b3e71adb729a43bfa36d1035a225dc133464974214a7b635cfab"),
+            ("draft_index.json", 9_675, "31841632415b0fcad0d30fc9bba903c388dcdbbdd6b229ea9213d4e30abe5a95"),
         ]
     )
 
