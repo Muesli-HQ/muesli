@@ -470,7 +470,7 @@ struct MuesliCKSyncEngineTests {
             updatedAt: endedAt,
             isDeleted: false
         ))
-        try store.saveCloudSyncStateData(Data("1".utf8), forKey: SettingsSyncContract.replayMarkerKey)
+        try store.saveCloudSyncStateData(Data("1".utf8), forKey: MuesliCKSyncEngine.settingsReplayMarkerKey)
         var db: OpaquePointer?
         #expect(sqlite3_open(store.databasePath().path, &db) == SQLITE_OK)
         #expect(sqlite3_exec(db, "DROP TABLE settings_sync_items", nil, nil, nil) == SQLITE_OK)
@@ -481,7 +481,7 @@ struct MuesliCKSyncEngineTests {
 
         #expect(try store.textRecordForSync(recordName: local.id)?.text == "Newer server text")
         // Settings are read again on the next sync.
-        #expect(try store.cloudSyncStateData(forKey: SettingsSyncContract.replayMarkerKey) == nil)
+        #expect(try store.cloudSyncStateData(forKey: MuesliCKSyncEngine.settingsReplayMarkerKey) == nil)
     }
 
     @Test("a failed note save does not skip settings in the same fetch")
@@ -756,26 +756,31 @@ struct MuesliCKSyncEngineTests {
 
     @Test("CloudKit runtime requires both the private container and an explicit environment")
     func cloudEntitlementContractRejectsUnspecifiedEnvironment() {
-        let container = MuesliICloudSyncEngine.Schema.containerIdentifier
+        let container = "iCloud.com.example.mine"
         #expect(MuesliICloudSyncEngine.hasRequiredCloudEntitlements(
             containers: [container],
-            environment: "Production"
+            environment: "Production",
+            container: container
         ))
         #expect(MuesliICloudSyncEngine.hasRequiredCloudEntitlements(
             containers: container,
-            environment: "Development"
+            environment: "Development",
+            container: container
         ))
         #expect(!MuesliICloudSyncEngine.hasRequiredCloudEntitlements(
             containers: [container],
-            environment: ""
+            environment: "",
+            container: container
         ))
         #expect(!MuesliICloudSyncEngine.hasRequiredCloudEntitlements(
             containers: [container],
-            environment: "unspecified"
+            environment: "unspecified",
+            container: container
         ))
         #expect(!MuesliICloudSyncEngine.hasRequiredCloudEntitlements(
             containers: ["iCloud.example.wrong"],
-            environment: "Production"
+            environment: "Production",
+            container: container
         ))
     }
 

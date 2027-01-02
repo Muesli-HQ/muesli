@@ -556,6 +556,12 @@ jobs:
             /tmp/LocalVQE
           key: localvqe-${{ runner.os }}-${{ hashFiles('scripts/build_localvqe.sh') }}
 
+      - name: Test dev iCloud signing script
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        # Needs macOS (PlistBuddy); signs nothing, the tool calls are stubbed.
+        run: ./scripts/test_dev_sign_cloud.sh
+
       - name: Verify packaged CLI bundle
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         timeout-minutes: 20
