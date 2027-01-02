@@ -141,6 +141,8 @@ struct MeetingSessionResult {
     var speakerAttributions: [MeetingSpeakerAttribution] = []
     var discoveredParticipants: [SpeakerRosterCandidate] = []
     var summaryFailureMessage: String? = nil
+    /// Display name of the ASR model that produced `rawTranscript`.
+    var transcriptionModelName: String? = nil
 }
 
 extension MeetingSessionResult {
@@ -163,7 +165,9 @@ extension MeetingSessionResult {
         speakerAttributions newSpeakerAttributions: [MeetingSpeakerAttribution]? = nil,
         discoveredParticipants newDiscoveredParticipants: [SpeakerRosterCandidate]? = nil,
         summaryFailureMessage newSummaryFailureMessage: String? = nil,
-        replaceSummaryFailureMessage: Bool = false
+        replaceSummaryFailureMessage: Bool = false,
+        transcriptionModelName newTranscriptionModelName: String? = nil,
+        replaceTranscriptionModelName: Bool = false
     ) -> MeetingSessionResult {
         let resolvedStart = newStartTime ?? startTime
         let resolvedDuration = newDurationSeconds ?? durationSeconds
@@ -200,7 +204,10 @@ extension MeetingSessionResult {
             systemAudioCaptureStatus: systemAudioCaptureStatus,
             speakerAttributions: newSpeakerAttributions ?? speakerAttributions,
             discoveredParticipants: newDiscoveredParticipants ?? discoveredParticipants,
-            summaryFailureMessage: resolvedSummaryFailureMessage
+            summaryFailureMessage: resolvedSummaryFailureMessage,
+            transcriptionModelName: replaceTranscriptionModelName
+                ? newTranscriptionModelName
+                : (newTranscriptionModelName ?? transcriptionModelName)
         )
     }
 }
@@ -1362,6 +1369,8 @@ final class MeetingSession {
 
         var micTailFinalized = false
         var systemTailFinalized = false
+        // Without a live streaming session every chunk went through the selected model.
+        let hadStreamingSession = micPartialSession() != nil || systemPartialSession() != nil
         if usesStreamingFinalTranscript {
             async let micRetirement: Void = micChunkCollector.waitUntilRetired()
             async let systemRetirement: Void = systemChunkCollector.waitUntilRetired()
@@ -1726,8 +1735,26 @@ final class MeetingSession {
             systemAudioCaptureStatus: systemCaptureSnapshot?.analyticsStatus,
             speakerAttributions: speakerAttributionResult.attributions,
             discoveredParticipants: speakerAttributionResult.discoveredParticipants,
-            summaryFailureMessage: summaryFailureMessage
+            summaryFailureMessage: summaryFailureMessage,
+            transcriptionModelName: Self.transcriptionModelName(
+                finalBackend: finalBackend,
+                selected: selected,
+                usedStreamingSession: usesStreamingFinalTranscript && hadStreamingSession
+            )
         )
+    }
+
+    /// Names the model the recording used by default for its transcript: the
+    /// streaming captions model when it produces the final transcript,
+    /// otherwise the selected meeting model. Chunks the selected model filled
+    /// in as a fallback are part of the same pipeline and are not named; the
+    /// label exists so a re-transcription is not repeated with the same model.
+    static func transcriptionModelName(
+        finalBackend: BackendOption,
+        selected: BackendOption,
+        usedStreamingSession: Bool
+    ) -> String {
+        usedStreamingSession ? finalBackend.label : selected.label
     }
 
     static func calendarTitleCandidate(originalTitle: String, calendarEventID: String?) -> String? {

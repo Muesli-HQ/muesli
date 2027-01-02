@@ -570,6 +570,15 @@ struct MeetingDetailView: View {
                 if !isInProgress {
                     metadataDivider
                     metadataItem(systemImage: "doc.text", text: "\(meeting.wordCount) words")
+                    if let modelName = meeting.transcriptionModelName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !modelName.isEmpty {
+                        metadataDivider
+                        metadataItem(systemImage: "waveform", text: modelName)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help("Transcribed with \(modelName)")
+                            .accessibilityLabel("Transcribed with \(modelName)")
+                    }
                 }
                 if let label = SyncOriginDisplay.badgeLabel(forMeetingSource: meeting.source) {
                     SyncOriginBadge(label: label, help: SyncOriginDisplay.help(forMeetingSource: meeting.source))

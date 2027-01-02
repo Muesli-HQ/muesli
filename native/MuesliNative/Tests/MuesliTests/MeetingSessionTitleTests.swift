@@ -107,6 +107,20 @@ struct MeetingSessionTitleTests {
         #expect(title == "April Town Hall")
     }
 
+    @Test("saved model name is the recording's default transcription model")
+    func transcriptionModelName() {
+        let streaming = BackendOption.whisperSmall
+        let selected = BackendOption.parakeetUnified
+        // Fallback chunks from the selected model are not named.
+        #expect(MeetingSession.transcriptionModelName(
+            finalBackend: streaming, selected: selected, usedStreamingSession: true
+        ) == streaming.label)
+        // The streaming session never started, so the selected model was the default.
+        #expect(MeetingSession.transcriptionModelName(
+            finalBackend: streaming, selected: selected, usedStreamingSession: false
+        ) == selected.label)
+    }
+
     @Test("blank calendar event title falls through")
     func blankCalendarEventTitleFallsThrough() {
         let title = MeetingSession.calendarTitleCandidate(

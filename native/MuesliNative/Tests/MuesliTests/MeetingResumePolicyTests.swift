@@ -25,6 +25,17 @@ struct MeetingResumePolicyTests {
         #expect(combined.contains("second half"))
     }
 
+    @Test("combined model name lists each model once, in order")
+    func combinedTranscriptionModelName() {
+        let combine = MeetingResumePolicy.combinedTranscriptionModelName
+        #expect(combine("Parakeet v3", "Whisper Small") == "Parakeet v3 + Whisper Small")
+        #expect(combine("Parakeet v3", "Parakeet v3") == "Parakeet v3")
+        #expect(combine("Parakeet v3 + Whisper Small", "Whisper Small") == "Parakeet v3 + Whisper Small")
+        #expect(combine(nil, "Whisper Small") == "Whisper Small")
+        #expect(combine("Parakeet v3", nil) == "Parakeet v3")
+        #expect(combine(nil, "  ") == nil)
+    }
+
     @Test("combined transcript returns the prior unchanged when nothing new was captured")
     func combinedTranscriptNoNewContent() {
         #expect(MeetingResumePolicy.combinedResumeTranscript(prior: "only half", new: "   \n ") == "only half")

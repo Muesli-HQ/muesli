@@ -522,6 +522,9 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
     /// Aggregated on-screen context (app text + OCR) captured during the
     /// meeting; nil when screen context was disabled or nothing was captured.
     public let visualContext: String?
+    /// Display name of the ASR model that produced the current transcript;
+    /// nil when it was never recorded (older meetings, imports from elsewhere).
+    public let transcriptionModelName: String?
 
     public init(
         id: Int64,
@@ -548,7 +551,8 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
         source: MeetingSource = .meeting,
         followUpToID: Int64? = nil,
         followUpToRecordName: String? = nil,
-        visualContext: String? = nil
+        visualContext: String? = nil,
+        transcriptionModelName: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -575,6 +579,7 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
         self.followUpToID = followUpToID
         self.followUpToRecordName = followUpToRecordName
         self.visualContext = visualContext
+        self.transcriptionModelName = transcriptionModelName
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -602,6 +607,7 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
         case followUpToID
         case followUpToRecordName
         case visualContext
+        case transcriptionModelName
     }
 
     public init(from decoder: Decoder) throws {
@@ -631,7 +637,9 @@ public struct MeetingRecord: Identifiable, Codable, Sendable {
             source: (try? c.decode(MeetingSource.self, forKey: .source)) ?? .meeting,
             followUpToID: try c.decodeIfPresent(Int64.self, forKey: .followUpToID),
             followUpToRecordName: try c.decodeIfPresent(String.self, forKey: .followUpToRecordName),
-            visualContext: try c.decodeIfPresent(String.self, forKey: .visualContext)
+            visualContext: try c.decodeIfPresent(String.self, forKey: .visualContext),
+            // A display label; a malformed value must not reject the whole record.
+            transcriptionModelName: try? c.decodeIfPresent(String.self, forKey: .transcriptionModelName)
         )
     }
 

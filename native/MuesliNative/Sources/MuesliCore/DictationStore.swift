@@ -82,7 +82,7 @@ public final class DictationStore {
         return hasAudio + ", (SELECT preview FROM dictation_waveforms WHERE dictation_id = d.id)"
     }
     private static let meetingColumns = """
-    id, title, start_time, duration_seconds, raw_transcript, formatted_notes, word_count, folder_id, calendar_event_id, mic_audio_path, system_audio_path, saved_recording_path, meeting_status, manual_notes, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, follow_up_to_id, follow_up_to_record_name, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, notes_layout_version, previous_notes
+    id, title, start_time, duration_seconds, raw_transcript, formatted_notes, word_count, folder_id, calendar_event_id, mic_audio_path, system_audio_path, saved_recording_path, meeting_status, manual_notes, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, follow_up_to_id, follow_up_to_record_name, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, notes_layout_version, previous_notes, transcription_model_name
     """
 
     public init() {
@@ -179,6 +179,7 @@ public final class DictationStore {
             follow_up_to_id INTEGER REFERENCES meetings(id) ON DELETE SET NULL,
             follow_up_to_record_name TEXT,
             visual_context TEXT,
+            transcription_model_name TEXT,
             created_at TEXT DEFAULT (datetime('now'))
         );
         CREATE INDEX IF NOT EXISTS idx_meetings_start_time ON meetings(start_time DESC);
@@ -347,7 +348,8 @@ public final class DictationStore {
             "ALTER TABLE meeting_participants ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
             "ALTER TABLE meeting_participants ADD COLUMN is_suppressed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE meeting_participants ADD COLUMN person_id TEXT",
-            "ALTER TABLE meetings ADD COLUMN visual_context TEXT"
+            "ALTER TABLE meetings ADD COLUMN visual_context TEXT",
+            "ALTER TABLE meetings ADD COLUMN transcription_model_name TEXT"
         ] {
             guard sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK else { continue }
             // ADD COLUMN has no IF NOT EXISTS, so a duplicate column is the
@@ -2114,15 +2116,16 @@ public final class DictationStore {
         source: MeetingSource = .meeting,
         calendarOccurrence: CalendarOccurrenceReference? = nil,
         visualContext: String? = nil,
-        folderID: Int64? = nil
+        folderID: Int64? = nil,
+        transcriptionModelName: String? = nil
     ) throws -> Int64 {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
 
         let sql = """
         INSERT INTO meetings
-        (title, calendar_event_id, start_time, end_time, duration_seconds, raw_transcript, formatted_notes, mic_audio_path, system_audio_path, saved_recording_path, word_count, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, updated_at, sync_dirty, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, folder_id, notes_layout_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, (SELECT id FROM meeting_folders WHERE id = ?), 1)
+        (title, calendar_event_id, start_time, end_time, duration_seconds, raw_transcript, formatted_notes, mic_audio_path, system_audio_path, saved_recording_path, word_count, selected_template_id, selected_template_name, selected_template_kind, selected_template_prompt, source, updated_at, sync_dirty, calendar_occurrence_key, calendar_source, calendar_id, calendar_series_id, calendar_occurrence_start, visual_context, folder_id, notes_layout_version, transcription_model_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, (SELECT id FROM meeting_folders WHERE id = ?), 1, ?)
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -2168,6 +2171,7 @@ public final class DictationStore {
         } else {
             sqlite3_bind_null(statement, 24)
         }
+        bindOptionalText(transcriptionModelName, at: 25, statement: statement)
 
         guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
             throw lastError(db)
@@ -4137,6 +4141,7 @@ public final class DictationStore {
             UPDATE meetings
             SET title = 'Deleted Meeting',
                 raw_transcript = '',
+                transcription_model_name = NULL,
                 formatted_notes = NULL,
                 previous_notes = NULL,
                 manual_notes = '',
@@ -4314,6 +4319,7 @@ public final class DictationStore {
             UPDATE meetings
             SET title = 'Deleted Meeting',
                 raw_transcript = '',
+                transcription_model_name = NULL,
                 formatted_notes = NULL,
                 previous_notes = NULL,
                 manual_notes = '',
@@ -5317,7 +5323,8 @@ public final class DictationStore {
         selectedTemplateKind: MeetingTemplateKind? = nil,
         selectedTemplatePrompt: String? = nil,
         visualContext: String? = nil,
-        preserveExistingVisualContext: Bool = false
+        preserveExistingVisualContext: Bool = false,
+        transcriptionModelName: String? = nil
     ) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
@@ -5325,7 +5332,7 @@ public final class DictationStore {
         let sql = """
         UPDATE meetings
         SET \(Self.preserveLegacyNotesSQL(originalStatus: .recording))
-            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, \(visualContextClause)updated_at = ?, sync_dirty = 1
+            title = ?, calendar_event_id = ?, start_time = ?, end_time = ?, duration_seconds = ?, raw_transcript = ?, formatted_notes = ?, mic_audio_path = ?, system_audio_path = ?, saved_recording_path = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, \(visualContextClause)transcription_model_name = COALESCE(?, transcription_model_name), updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -5362,6 +5369,8 @@ public final class DictationStore {
             bindOptionalText(visualContext, at: nextIndex, statement: statement)
             nextIndex += 1
         }
+        bindOptionalText(transcriptionModelName, at: nextIndex, statement: statement)
+        nextIndex += 1
         sqlite3_bind_double(statement, nextIndex, Date().timeIntervalSince1970)
         sqlite3_bind_int64(statement, nextIndex + 1, id)
         guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
@@ -5785,7 +5794,8 @@ public final class DictationStore {
         selectedTemplateKind: MeetingTemplateKind,
         selectedTemplatePrompt: String,
         replacingSummary: Bool = true,
-        originalStatus: MeetingStatus? = nil
+        originalStatus: MeetingStatus? = nil,
+        transcriptionModelName: String? = nil
     ) throws {
         let db = try openDatabase()
         defer { sqlite3_close(db) }
@@ -5794,7 +5804,7 @@ public final class DictationStore {
         let sql = """
         UPDATE meetings
         SET \(replacingSummary ? Self.preserveLegacyNotesSQL(originalStatus: originalStatus) : "")
-            raw_transcript = ?, formatted_notes = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, updated_at = ?, sync_dirty = 1
+            raw_transcript = ?, formatted_notes = ?, meeting_status = ?, word_count = ?, selected_template_id = ?, selected_template_name = ?, selected_template_kind = ?, selected_template_prompt = ?, transcription_model_name = COALESCE(?, transcription_model_name), updated_at = ?, sync_dirty = 1
         WHERE id = ?
         """
         var statement: OpaquePointer?
@@ -5810,8 +5820,9 @@ public final class DictationStore {
         sqlite3_bind_text(statement, 6, (selectedTemplateName as NSString).utf8String, -1, nil)
         sqlite3_bind_text(statement, 7, (selectedTemplateKind.rawValue as NSString).utf8String, -1, nil)
         sqlite3_bind_text(statement, 8, (selectedTemplatePrompt as NSString).utf8String, -1, nil)
-        sqlite3_bind_double(statement, 9, Date().timeIntervalSince1970)
-        sqlite3_bind_int64(statement, 10, id)
+        bindOptionalText(transcriptionModelName, at: 9, statement: statement)
+        sqlite3_bind_double(statement, 10, Date().timeIntervalSince1970)
+        sqlite3_bind_int64(statement, 11, id)
         guard try GlobalSearchIndex.stepSourceWrite(statement) == SQLITE_DONE else {
             throw lastError(db)
         }
@@ -7487,6 +7498,8 @@ public final class DictationStore {
             end_time = excluded.end_time,
             duration_seconds = excluded.duration_seconds,
             raw_transcript = excluded.raw_transcript,
+            transcription_model_name = CASE WHEN excluded.raw_transcript IS meetings.raw_transcript
+                THEN meetings.transcription_model_name ELSE NULL END,
             formatted_notes = excluded.formatted_notes,
             meeting_status = excluded.meeting_status,
             manual_notes = excluded.manual_notes,
@@ -7653,7 +7666,8 @@ public final class DictationStore {
             source: source,
             followUpToID: followUpToID,
             followUpToRecordName: followUpToRecordName,
-            visualContext: optionalStringColumn(statement, index: 26)
+            visualContext: optionalStringColumn(statement, index: 26),
+            transcriptionModelName: optionalStringColumn(statement, index: 29)
         )
     }
 
